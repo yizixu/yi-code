@@ -1,5 +1,6 @@
 use crate::command::{command, executable};
 use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
 use std::{
     env,
     ffi::OsString,
@@ -11,7 +12,19 @@ use winreg::{
     enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE},
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EditorKind {
+    VsCode,
+    Zed,
+    Cursor,
+    Windsurf,
+    IntelliJ,
+    PyCharm,
+}
+
 pub struct Editor {
+    pub kind: EditorKind,
     pub name: &'static str,
     exe: &'static str,
     install_dir: &'static str,
@@ -20,36 +33,42 @@ pub struct Editor {
 
 pub const EDITORS: [Editor; 6] = [
     Editor {
+        kind: EditorKind::VsCode,
         name: "VS Code",
         exe: "Code.exe",
         install_dir: "Microsoft VS Code",
         jetbrains: false,
     },
     Editor {
+        kind: EditorKind::Zed,
         name: "Zed",
         exe: "Zed.exe",
         install_dir: "Zed",
         jetbrains: false,
     },
     Editor {
+        kind: EditorKind::Cursor,
         name: "Cursor",
         exe: "Cursor.exe",
         install_dir: "Cursor",
         jetbrains: false,
     },
     Editor {
+        kind: EditorKind::Windsurf,
         name: "Windsurf",
         exe: "Windsurf.exe",
         install_dir: "Windsurf",
         jetbrains: false,
     },
     Editor {
+        kind: EditorKind::IntelliJ,
         name: "IntelliJ IDEA",
         exe: "idea64.exe",
         install_dir: "IntelliJ IDEA",
         jetbrains: true,
     },
     Editor {
+        kind: EditorKind::PyCharm,
         name: "PyCharm",
         exe: "pycharm64.exe",
         install_dir: "PyCharm",

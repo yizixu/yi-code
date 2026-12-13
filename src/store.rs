@@ -482,21 +482,61 @@ impl Store {
     }
 
     pub fn close_session(&mut self, slug: &str) -> Result<()> {
+        self.close_session_avoid(slug, &std::collections::HashSet::new())
+    }
+
+    pub fn close_session_avoid(
+        &mut self,
+        slug: &str,
+        avoid: &std::collections::HashSet<String>,
+    ) -> Result<()> {
         let mut lib = self.library.clone();
         let (p, w, s) = lib.session_index(slug)?;
         let workspace = &mut lib.projects[p].workspaces[w];
         ensure!(workspace.sessions[s].is_open(), "会话标签已关闭");
         workspace.sessions[s].closed = true;
         if workspace.selected == Some(s) {
-            workspace.selected = workspace.sessions[s + 1..]
-                .iter()
-                .position(Conversation::is_open)
-                .map(|next| s + 1 + next)
-                .or_else(|| {
-                    workspace.sessions[..s]
-                        .iter()
-                        .rposition(Conversation::is_open)
-                });
+            workspace.selected = next_open_selection(&workspace.sessions, s, avoid);
+        }
+        self.save(lib)
+    }
+
+    pub fn close_sessions_avoid(
+        &mut self,
+        slugs: &[String],
+        avoid: &std::collections::HashSet<String>,
+    ) -> Result<()> {
+        if slugs.is_empty() {
+            return Ok(());
+        }
+        let targets: std::collections::HashSet<&str> = slugs.iter().map(String::as_str).collect();
+        let mut lib = self.library.clone();
+        let mut changed = false;
+        for project in &mut lib.projects {
+            for workspace in &mut project.workspaces {
+                let mut workspace_changed = false;
+                for session in &mut workspace.sessions {
+                    if session.is_open() && targets.contains(session.slug.as_str()) {
+                        session.closed = true;
+                        workspace_changed = true;
+                    }
+                }
+                if workspace_changed {
+                    changed = true;
+                    if let Some(selected) = workspace.selected
+                        && workspace
+                            .sessions
+                            .get(selected)
+                            .is_some_and(|session| !session.is_open())
+                    {
+                        workspace.selected =
+                            next_open_selection(&workspace.sessions, selected, avoid);
+                    }
+                }
+            }
+        }
+        if !changed {
+            return Ok(());
         }
         self.save(lib)
     }
@@ -702,6 +742,18 @@ impl Store {
         self.save(lib)
     }
 
+    pub fn rename_session(&mut self, slug: &str, name: String) -> Result<()> {
+        let mut lib = self.library.clone();
+        let conversation = lib.session_mut(slug)?;
+        let name = name.trim();
+        ensure!(
+            !name.is_empty() && name.chars().count() <= 80,
+            "会话名称需要 1 至 80 个字符"
+        );
+        conversation.name = name.to_owned();
+        self.save(lib)
+    }
+
     pub fn configure_session(&mut self, slug: &str, agent: Agent) -> Result<()> {
         let mut lib = self.library.clone();
         let conversation = lib.session_mut(slug)?;
@@ -711,6 +763,32 @@ impl Store {
         conversation.agent = agent;
         self.save(lib)
     }
+}
+
+fn next_open_selection(
+    sessions: &[Conversation],
+    closed_index: usize,
+    avoid: &std::collections::HashSet<String>,
+) -> Option<usize> {
+    let pick = |allow_avoided: bool| {
+        sessions
+            .get(closed_index + 1..)
+            .and_then(|tail| {
+                tail.iter()
+                    .position(|session| {
+                        session.is_open() && (allow_avoided || !avoid.contains(&session.slug))
+                    })
+                    .map(|next| closed_index + 1 + next)
+            })
+            .or_else(|| {
+                sessions[..closed_index.min(sessions.len())]
+                    .iter()
+                    .rposition(|session| {
+                        session.is_open() && (allow_avoided || !avoid.contains(&session.slug))
+                    })
+            })
+    };
+    pick(false).or_else(|| if avoid.is_empty() { pick(true) } else { None })
 }
 
 fn save_json(dir: &Path, name: &str, value: &impl Serialize) -> Result<()> {

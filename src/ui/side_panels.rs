@@ -1,13 +1,16 @@
 use super::{file_tree::FileTree, *};
-use gpui::component::tab::{Tab, TabBar};
+use gpui::{
+    assets::IconName as Asset,
+    base::{Tab as BaseTab, Tabs as BaseTabs},
+};
 
 pub(super) const SIDE_PANEL_INSET: f32 = 12.;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SideTab {
-    Terminal,
-    Review,
     Files,
+    Review,
+    Terminal,
 }
 
 impl SideTab {
@@ -25,9 +28,9 @@ impl SideTab {
 
     fn icon(self) -> Icon {
         match self {
-            Self::Terminal => Icon::new(IconName::SquareTerminal),
-            Self::Review => Icon::new(gpui::assets::IconName::GitBranch),
-            Self::Files => Icon::new(gpui::assets::IconName::Files),
+            Self::Terminal => Icon::new(Asset::SquareTerminal),
+            Self::Review => Icon::new(Asset::GitPullRequest),
+            Self::Files => Icon::new(Asset::Files),
         }
     }
 }
@@ -118,21 +121,22 @@ impl Workspace {
     }
 
     fn panel_picker(&self, cx: &Context<Self>) -> Div {
+        let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
         let mut list = col()
             .flex_1()
             .min_h_0()
-            .px_3()
+            .px_3p5()
             .pt_4()
-            .gap_1()
+            .gap_1p5()
             .track_focus(&self.picker_focus)
             .key_context("YiPanelPicker")
             .child(
                 div()
-                    .px_3()
+                    .px_2()
                     .pb_2()
                     .child(hint("打开面板", cx).font_weight(FontWeight::SEMIBOLD)),
             );
-        for tab in [SideTab::Terminal, SideTab::Review, SideTab::Files] {
+        for tab in [SideTab::Files, SideTab::Review, SideTab::Terminal] {
             if !tab.available(self.view.is_git) {
                 continue;
             }
@@ -146,17 +150,20 @@ impl Workspace {
                 Button::new(("choose-panel", tab as usize))
                     .ghost()
                     .w_full()
-                    .h(px(42.))
+                    .h(px(44.))
                     .px_3()
-                    .rounded_md()
+                    .rounded(px(11.))
+                    .bg(surfaces.over)
+                    .border_1()
+                    .border_color(surfaces.line)
                     .accessibility_label(label)
-                    .disabled(self.is_processing() || self.view.work_dir.is_none())
+                    .disabled(self.is_processing() || self.tx.is_none())
                     .child(
                         row()
                             .w_full()
                             .gap_3()
                             .text_color(cx.theme().foreground)
-                            .child(tab.icon().with_size(px(17.)))
+                            .child(tab.icon().with_size(px(17.)).text_color(cx.theme().ring))
                             .child(
                                 div()
                                     .text_sm()
@@ -176,8 +183,10 @@ impl Workspace {
                                     .w(px(24.))
                                     .h(px(22.))
                                     .justify_center()
-                                    .rounded_sm()
-                                    .bg(Surfaces::new(cx).card)
+                                    .rounded(px(6.))
+                                    .bg(surfaces.inset)
+                                    .border_1()
+                                    .border_color(surfaces.line)
                                     .child(hint(shortcut, cx).font_family(MONO)),
                             ),
                     )
@@ -187,54 +196,91 @@ impl Workspace {
         list
     }
 
-    fn panel_tabs(&self, cx: &Context<Self>) -> TabBar {
+    fn panel_tabs(&self, cx: &Context<Self>) -> Div {
+        let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
         let active = self.active_side_tab();
-        TabBar::new("side-panel-tabs")
-            .underline()
+        let visible: Vec<SideTab> = self.panels.visible(self.view.is_git).collect();
+        let count = visible.len();
+        let hover_bg = surfaces.over;
+        let hover_fg = cx.theme().foreground;
+        let tab_list = BaseTabs::new("side-panel-tabs")
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_1()
+            .min_w_0()
+            .gap_1()
+            .children(visible.into_iter().enumerate().map(|(i, tab)| {
+                let is_active = Some(tab) == active;
+                let icon_color = if is_active {
+                    cx.theme().ring
+                } else {
+                    surfaces.sub
+                };
+                BaseTab::new(("side-tab", tab as usize))
+                    .selected(is_active)
+                    .set_position(i + 1, count)
+                    .accessibility_label(tab.name())
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(34.))
+                    .px_1p5()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .gap_1()
+                    .rounded(px(10.))
+                    .border_1()
+                    .text_size(rems(0.8125))
+                    .cursor_pointer()
+                    .when(is_active, |t| {
+                        t.bg(surfaces.inspect_active_bg)
+                            .border_color(surfaces.inspect_active_border)
+                            .text_color(cx.theme().foreground)
+                            .font_weight(FontWeight::MEDIUM)
+                    })
+                    .when(!is_active, |t| {
+                        t.bg(transparent_black())
+                            .border_color(transparent_black())
+                            .text_color(surfaces.sub)
+                            .hover(move |style| style.bg(hover_bg).text_color(hover_fg))
+                    })
+                    .on_click(cx.listener(move |s, _, w, cx| s.click(Click::SideTab(tab), w, cx)))
+                    .child(tab.icon().with_size(px(14.)).text_color(icon_color))
+                    .child(div().whitespace_nowrap().child(tab.name()))
+                    .child(
+                        Button::new(("close-panel", tab as usize))
+                            .ghost()
+                            .xsmall()
+                            .size(px(16.))
+                            .flex_shrink_0()
+                            .rounded(px(4.))
+                            .icon(
+                                Icon::new(IconName::Close)
+                                    .with_size(px(10.))
+                                    .text_color(surfaces.mut_fg),
+                            )
+                            .accessibility_label(format!("关闭{}标签", tab.name()))
+                            .tooltip(format!("关闭{}标签", tab.name()))
+                            .disabled(self.is_processing() || self.tx.is_none())
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                s.click(Click::ClosePanel(tab), w, cx);
+                            })),
+                    )
+            }));
+
+        row()
+            .h(STRIP_HEIGHT)
             .w_full()
             .min_w_0()
-            .h(px(36.))
             .flex_shrink_0()
-            .px(px(SIDE_PANEL_INSET))
-            .when_some(
-                self.panels
-                    .visible(self.view.is_git)
-                    .position(|tab| Some(tab) == active),
-                |bar, i| bar.selected_index(i),
-            )
-            .children(self.panels.visible(self.view.is_git).map(|tab| {
-                Tab::new()
-                    .prefix(div().pr_1().child(tab.icon().small()))
-                    .label(tab.name())
-                    .when(Some(tab) == active, |t| t.font_weight(FontWeight::MEDIUM))
-                    .when(tab == SideTab::Review, |t| {
-                        let changes = self.view.files.chunk_by(|a, b| a.path == b.path).count();
-                        t.when(changes > 0, |t| {
-                            t.child(
-                                div()
-                                    .ml_1()
-                                    .px_1()
-                                    .rounded_sm()
-                                    .bg(cx.theme().secondary_hover)
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(changes.to_string()),
-                            )
-                        })
-                    })
-                    .suffix(
-                        self.toolbar_button(
-                            ("close-panel", tab as usize),
-                            format!("关闭{}标签", tab.name()),
-                            Icon::new(IconName::Close).text_color(cx.theme().muted_foreground),
-                            Click::ClosePanel(tab),
-                            cx,
-                        )
-                        .xsmall(),
-                    )
-                    .on_click(cx.listener(move |s, _, w, cx| s.click(Click::SideTab(tab), w, cx)))
-            }))
-            .suffix(
+            .px_2p5()
+            .gap_1()
+            .border_b_1()
+            .border_color(surfaces.line)
+            .child(tab_list)
+            .child(
                 self.toolbar_button(
                     "add-side-panel",
                     "添加面板",
@@ -243,6 +289,9 @@ impl Workspace {
                     cx,
                 )
                 .small()
+                .size(px(28.))
+                .flex_shrink_0()
+                .rounded(px(8.))
                 .selected(self.panels.choosing),
             )
     }

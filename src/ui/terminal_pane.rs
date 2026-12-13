@@ -1,6 +1,72 @@
 use super::*;
 use crate::terminal::TerminalTheme;
+use gpui::assets::IconName as Asset;
 use std::{cell::RefCell, ops::Range, rc::Rc};
+
+pub(super) struct TerminalTab {
+    pub(super) id: Uuid,
+    pub(super) title: String,
+    pub(super) session: Session,
+}
+
+#[derive(Default)]
+pub(super) struct TerminalGroup {
+    pub(super) tabs: Vec<TerminalTab>,
+    pub(super) active: usize,
+    next_index: usize,
+}
+
+impl TerminalGroup {
+    pub(super) fn spawn_tab(&mut self, dir: PathBuf, theme: TerminalTheme) -> &TerminalTab {
+        self.next_index += 1;
+        let title = if self.next_index == 1 {
+            "PowerShell".to_owned()
+        } else {
+            format!("PowerShell {}", self.next_index)
+        };
+        let tab = TerminalTab {
+            id: Uuid::new_v4(),
+            title,
+            session: Session::start(dir, theme),
+        };
+        self.tabs.push(tab);
+        self.active = self.tabs.len() - 1;
+        &self.tabs[self.active]
+    }
+
+    pub(super) fn active_tab(&self) -> Option<&TerminalTab> {
+        self.tabs.get(self.active).or_else(|| self.tabs.first())
+    }
+
+    pub(super) fn select(&mut self, id: Uuid) -> bool {
+        if let Some(idx) = self.tabs.iter().position(|tab| tab.id == id) {
+            self.active = idx;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn restart_active(&mut self, dir: PathBuf, theme: TerminalTheme) {
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.session = Session::start(dir, theme);
+        } else {
+            self.spawn_tab(dir, theme);
+        }
+    }
+
+    pub(super) fn close_tab(&mut self, id: Uuid) -> bool {
+        if let Some(idx) = self.tabs.iter().position(|tab| tab.id == id) {
+            self.tabs.remove(idx);
+            if self.active >= self.tabs.len() {
+                self.active = self.tabs.len().saturating_sub(1);
+            }
+            true
+        } else {
+            false
+        }
+    }
+}
 
 fn terminal_theme(cx: &App) -> TerminalTheme {
     let theme = cx.theme();
@@ -169,21 +235,28 @@ impl Workspace {
         let dir = workspace.directory(project).canonicalize()?;
         match action {
             T::Open { .. } => {
-                if self.terminals.get(&dir).is_some_and(|session| {
-                    matches!(session.updates.borrow().status, TerminalStatus::Exited(_))
-                }) {
-                    self.terminals.remove(&dir);
+                let theme = terminal_theme(cx);
+                let group = self.terminals.entry(dir.clone()).or_default();
+                let exited = group.active_tab().is_some_and(|tab| {
+                    matches!(
+                        tab.session.updates.borrow().status,
+                        TerminalStatus::Exited(_)
+                    )
+                });
+                if exited {
+                    group.restart_active(dir.clone(), theme);
+                } else if group.tabs.is_empty() {
+                    group.spawn_tab(dir.clone(), theme);
                 }
-                self.terminals
-                    .entry(dir.clone())
-                    .or_insert_with(|| Session::start(dir.clone(), terminal_theme(cx)));
                 Ok(json!({"workspace_id": id, "accepted": true}))
             }
             T::Read { .. } => {
                 let state = self
                     .terminals
                     .get(&dir)
+                    .and_then(TerminalGroup::active_tab)
                     .context("请先打开工作区终端")?
+                    .session
                     .updates
                     .borrow();
                 let (status, detail) = match &state.status {
@@ -203,7 +276,12 @@ impl Workspace {
                     !text.chars().any(char::is_control),
                     "终端输入含控制字符，请使用单行文本和 --enter"
                 );
-                let terminal = self.terminals.get(&dir).context("请先打开工作区终端")?;
+                let terminal = &self
+                    .terminals
+                    .get(&dir)
+                    .and_then(TerminalGroup::active_tab)
+                    .context("请先打开工作区终端")?
+                    .session;
                 ensure!(
                     matches!(terminal.updates.borrow().status, TerminalStatus::Running),
                     "工作区终端还未就绪"
@@ -231,39 +309,31 @@ impl Workspace {
 
     pub(super) fn sync_terminal_theme(&self, cx: &App) {
         let theme = terminal_theme(cx);
-        for session in self.terminals.values() {
-            session.theme.send_if_modified(|current| {
-                if *current == theme {
-                    return false;
-                }
-                *current = theme;
-                true
-            });
+        for group in self.terminals.values() {
+            for tab in &group.tabs {
+                tab.session.theme.send_if_modified(|current| {
+                    if *current == theme {
+                        return false;
+                    }
+                    *current = theme;
+                    true
+                });
+            }
         }
     }
 
-    pub(super) fn ensure_side_terminal(&mut self, restart: bool, cx: &mut Context<Self>) {
-        let Some(dir) = self.view.work_dir.clone() else {
+    fn attach_active_terminal(&mut self, dir: &PathBuf, cx: &mut Context<Self>) {
+        let Some(tab) = self.terminals.get(dir).and_then(TerminalGroup::active_tab) else {
+            self.terminal.clear();
             return;
         };
-        if restart
-            && self.terminals.get(&dir).is_some_and(|session| {
-                matches!(session.updates.borrow().status, TerminalStatus::Exited(_))
-            })
-        {
-            self.terminals.remove(&dir);
-        }
-        let session = self
-            .terminals
-            .entry(dir.clone())
-            .or_insert_with(|| Session::start(dir, terminal_theme(cx)));
-        let channel = session.channel.clone();
+        let channel = tab.session.channel.clone();
         if self.terminal.is_session(&channel) {
             return;
         }
+        let mut updates = tab.session.updates.clone();
         self.terminal.clear();
         self.terminal.channel = Some(channel.clone());
-        let mut updates = session.updates.clone();
         self.terminal.updates = updates.borrow_and_update().clone();
         self.terminal.watcher = Some(cx.spawn(async move |this, cx| {
             while updates.changed().await.is_ok() {
@@ -285,20 +355,114 @@ impl Workspace {
         }));
     }
 
+    pub(super) fn ensure_side_terminal(&mut self, restart: bool, cx: &mut Context<Self>) {
+        let Some(dir) = self.view.work_dir.clone() else {
+            return;
+        };
+        let theme = terminal_theme(cx);
+        let group = self.terminals.entry(dir.clone()).or_default();
+        if restart
+            && group.active_tab().is_some_and(|tab| {
+                matches!(
+                    tab.session.updates.borrow().status,
+                    TerminalStatus::Exited(_)
+                )
+            })
+        {
+            group.restart_active(dir.clone(), theme);
+        } else if group.tabs.is_empty() {
+            group.spawn_tab(dir.clone(), theme);
+        }
+        self.attach_active_terminal(&dir, cx);
+    }
+
+    fn spawn_side_terminal_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dir) = self.view.work_dir.clone() else {
+            return;
+        };
+        let theme = terminal_theme(cx);
+        self.terminals
+            .entry(dir.clone())
+            .or_default()
+            .spawn_tab(dir.clone(), theme);
+        self.attach_active_terminal(&dir, cx);
+        self.terminal.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn select_side_terminal_tab(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dir) = self.view.work_dir.clone() else {
+            return;
+        };
+        if let Some(group) = self.terminals.get_mut(&dir)
+            && group.select(id)
+        {
+            self.attach_active_terminal(&dir, cx);
+            self.terminal.focus.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn close_side_terminal_tab(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dir) = self.view.work_dir.clone() else {
+            return;
+        };
+        let empty = if let Some(group) = self.terminals.get_mut(&dir) {
+            group.close_tab(id);
+            group.tabs.is_empty()
+        } else {
+            return;
+        };
+        if empty {
+            self.terminals.remove(&dir);
+            self.terminal.clear();
+        } else {
+            self.attach_active_terminal(&dir, cx);
+            self.terminal.focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
     pub(super) fn side_terminal(&self, cx: &Context<Self>) -> Div {
-        let session = self
+        let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
+        let group = self
             .view
             .work_dir
             .as_ref()
             .and_then(|dir| self.terminals.get(dir));
-        let Some(session) = session else {
+        let Some(group) = group else {
             return col()
                 .track_focus(&self.terminal.focus)
                 .flex_1()
                 .justify_center()
                 .items_center()
-                .child(hint("选择可用的项目目录后打开终端", cx));
+                .gap_2()
+                .child(hint(
+                    if self.view.work_dir.is_some() {
+                        "当前没有打开的终端"
+                    } else {
+                        "选择可用的项目目录后打开终端"
+                    },
+                    cx,
+                ))
+                .when(self.view.work_dir.is_some(), |d| {
+                    d.child(
+                        Button::new("start-side-terminal")
+                            .small()
+                            .primary()
+                            .icon(Asset::Plus)
+                            .label("新建终端")
+                            .on_click(cx.listener(|s, _, w, cx| {
+                                s.spawn_side_terminal_tab(w, cx);
+                            })),
+                    )
+                });
         };
+        let Some(active_tab) = group.active_tab() else {
+            return col();
+        };
+        let active_id = active_tab.id;
+        let session = &active_tab.session;
         let status = &self.terminal.updates.status;
         let exited = matches!(status, TerminalStatus::Exited(_));
         let background = self.terminal.updates.screen.as_ref().map_or_else(
@@ -310,6 +474,8 @@ impl Workspace {
         } else {
             1.
         };
+        let hover_bg = surfaces.over;
+        let soft_fg = surfaces.soft;
         col()
             .flex_1()
             .min_h_0()
@@ -325,35 +491,112 @@ impl Workspace {
                     .bg(background.opacity(opacity))
                     .child(
                         row()
-                            .h(px(34.))
+                            .h(px(36.))
                             .flex_shrink_0()
-                            .gap_2()
-                            .px_3()
+                            .gap_1()
+                            .px_2()
                             .bg(cx.theme().secondary)
                             .border_b_1()
                             .border_color(cx.theme().border)
-                            .child(dot(matches!(status, TerminalStatus::Running), cx))
-                            .child(hint(
-                                if exited {
-                                    "终端已退出"
-                                } else {
-                                    "PowerShell"
-                                },
-                                cx,
-                            ))
+                            .child(
+                                row()
+                                    .id("terminal-tab-strip")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .overflow_x_scroll()
+                                    .children(group.tabs.iter().map(|tab| {
+                                        let id = tab.id;
+                                        let selected = id == active_id;
+                                        let running = matches!(
+                                            tab.session.updates.borrow().status,
+                                            TerminalStatus::Running
+                                        );
+                                        let title = if selected && exited {
+                                            format!("{} (已退出)", tab.title)
+                                        } else {
+                                            tab.title.clone()
+                                        };
+                                        row()
+                                            .id(SharedString::from(format!("terminal-tab-{id}")))
+                                            .h(px(26.))
+                                            .px_2()
+                                            .gap_1p5()
+                                            .flex_shrink_0()
+                                            .rounded(px(7.))
+                                            .border_1()
+                                            .text_xs()
+                                            .cursor_pointer()
+                                            .when(selected, |d| {
+                                                d.bg(surfaces.tint)
+                                                    .border_color(surfaces.accent_edge)
+                                                    .text_color(cx.theme().foreground)
+                                                    .font_weight(FontWeight::MEDIUM)
+                                            })
+                                            .when(!selected, |d| {
+                                                d.border_color(transparent_black())
+                                                    .text_color(surfaces.sub)
+                                                    .hover(move |s| {
+                                                        s.bg(hover_bg).text_color(soft_fg)
+                                                    })
+                                            })
+                                            .on_click(cx.listener(move |s, _, w, cx| {
+                                                s.select_side_terminal_tab(id, w, cx);
+                                            }))
+                                            .child(dot(running, cx))
+                                            .child(div().whitespace_nowrap().child(title))
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "close-terminal-tab-{id}"
+                                                )))
+                                                .ghost()
+                                                .xsmall()
+                                                .size(px(16.))
+                                                .rounded(px(4.))
+                                                .icon(
+                                                    Icon::new(IconName::Close)
+                                                        .with_size(px(10.))
+                                                        .text_color(surfaces.mut_fg),
+                                                )
+                                                .tooltip("关闭此终端")
+                                                .accessibility_label("关闭此终端")
+                                                .on_click(cx.listener(move |s, _, w, cx| {
+                                                    cx.stop_propagation();
+                                                    s.close_side_terminal_tab(id, w, cx);
+                                                })),
+                                            )
+                                    })),
+                            )
                             .when(exited, |d| {
                                 d.child(
                                     Button::new("reopen-side-terminal")
-                                        .small()
+                                        .xsmall()
                                         .ghost()
-                                        .label("重新打开终端")
+                                        .h(px(24.))
+                                        .px_2()
+                                        .rounded(px(6.))
+                                        .label("重新打开")
                                         .on_click(cx.listener(|s, _, w, cx| {
                                             s.ensure_side_terminal(true, cx);
                                             s.terminal.focus.focus(w, cx);
                                             cx.notify();
                                         })),
                                 )
-                            }),
+                            })
+                            .child(
+                                Button::new("new-side-terminal-tab")
+                                    .ghost()
+                                    .xsmall()
+                                    .size(px(24.))
+                                    .flex_shrink_0()
+                                    .rounded(px(6.))
+                                    .icon(Asset::Plus)
+                                    .tooltip("新建终端标签")
+                                    .accessibility_label("新建终端标签")
+                                    .on_click(cx.listener(|s, _, w, cx| {
+                                        s.spawn_side_terminal_tab(w, cx);
+                                    })),
+                            ),
                     )
                     .child(self.terminal_grid(session, cx)),
             )

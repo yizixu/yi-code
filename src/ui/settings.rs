@@ -16,6 +16,7 @@ enum Page {
     General,
     #[default]
     Appearance,
+    Notifications,
     Providers,
     About,
 }
@@ -44,11 +45,43 @@ impl SendKey {
     }
 }
 
-#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
 pub(super) struct General {
+    #[serde(default)]
     pub send_key: SendKey,
+    #[serde(default)]
     pub compact_mode: bool,
+    #[serde(default)]
     pub escape_stops_agent: bool,
+    #[serde(default = "default_true")]
+    pub desktop_notifications: bool,
+    #[serde(default = "default_true")]
+    pub notification_sound: bool,
+    #[serde(default = "default_true")]
+    pub notify_on_complete: bool,
+    #[serde(default = "default_true")]
+    pub notify_on_approval: bool,
+    #[serde(default = "default_true")]
+    pub notify_on_question: bool,
+}
+
+impl Default for General {
+    fn default() -> Self {
+        Self {
+            send_key: SendKey::default(),
+            compact_mode: false,
+            escape_stops_agent: false,
+            desktop_notifications: true,
+            notification_sound: true,
+            notify_on_complete: true,
+            notify_on_approval: true,
+            notify_on_question: true,
+        }
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -110,7 +143,7 @@ pub(super) struct Settings {
     provider_cards: [ProviderCard; 2],
     file: PathBuf,
     error: Option<String>,
-    focus: FocusHandle,
+    pub(super) focus: FocusHandle,
     previous_focus: Option<FocusHandle>,
     fonts: Entity<SelectState<SearchableVec<String>>>,
 }
@@ -187,7 +220,12 @@ impl Settings {
             .map(|error| format!("保存设置失败 · {error:#}"));
     }
 
-    fn update(&mut self, appearance: Appearance, w: &mut Window, cx: &mut Context<Workspace>) {
+    pub(super) fn update(
+        &mut self,
+        appearance: Appearance,
+        w: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
         if let Err(error) = self.save(appearance.clone(), self.general) {
             self.error = Some(format!("保存设置失败 · {error:#}"));
             self.fonts.update(cx, |fonts, cx| {
@@ -233,6 +271,11 @@ impl Workspace {
                 "send_key" => general.send_key = from_value(value)?,
                 "compact_mode" => general.compact_mode = from_value(value)?,
                 "escape_stops_agent" => general.escape_stops_agent = from_value(value)?,
+                "desktop_notifications" => general.desktop_notifications = from_value(value)?,
+                "notification_sound" => general.notification_sound = from_value(value)?,
+                "notify_on_complete" => general.notify_on_complete = from_value(value)?,
+                "notify_on_approval" => general.notify_on_approval = from_value(value)?,
+                "notify_on_question" => general.notify_on_question = from_value(value)?,
                 "left_sidebar_width" | "right_sidebar_width" => {
                     let width = from_value::<Option<f32>>(value)?;
                     let viewport = f32::from(w.viewport_size().width);
@@ -271,7 +314,14 @@ impl Workspace {
                 });
             } else if matches!(
                 key.as_str(),
-                "send_key" | "compact_mode" | "escape_stops_agent"
+                "send_key"
+                    | "compact_mode"
+                    | "escape_stops_agent"
+                    | "desktop_notifications"
+                    | "notification_sound"
+                    | "notify_on_complete"
+                    | "notify_on_approval"
+                    | "notify_on_question"
             ) {
                 self.update_general(general, w, cx);
             }
@@ -302,22 +352,25 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(super) fn settings_button(&self, cx: &Context<Self>) -> Button {
-        Button::new("settings-open")
-            .ghost()
-            .icon(gpui::assets::IconName::Settings)
-            .accessibility_label("设置")
-            .tooltip("设置")
-            .disabled(self.tx.is_none())
-            .on_click(cx.listener(|s, _, w, cx| {
-                s.settings.previous_focus = w.focused(cx);
-                s.settings.open = true;
-                s.settings.focus.focus(w, cx);
-                if s.settings.page == Page::Providers {
-                    s.refresh_providers(cx);
-                }
-                cx.notify();
-            }))
+    fn open_settings(&mut self, page: Option<Page>, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(page) = page {
+            self.settings.page = page;
+        }
+        self.settings.previous_focus = w.focused(cx);
+        self.settings.open = true;
+        self.settings.focus.focus(w, cx);
+        if self.settings.page == Page::Providers {
+            self.refresh_providers(cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn open_settings_dialog(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings(None, w, cx);
+    }
+
+    pub(super) fn open_providers_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings(Some(Page::Providers), w, cx);
     }
 
     fn close_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -332,10 +385,10 @@ impl Workspace {
 
     pub(super) fn settings_page(&self, cx: &Context<Self>) -> Div {
         use gpui::assets::IconName;
-        let surfaces = Surfaces::new(cx);
+        let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
         col()
             .size_full()
-            .bg(self.settings.appearance.window_color(cx))
+            .bg(self.settings.appearance.window_backdrop(cx))
             .font_family(cx.theme().font_family.clone())
             .text_size(rems(0.875))
             .text_color(cx.theme().foreground)
@@ -343,26 +396,22 @@ impl Workspace {
             .track_focus(&self.settings.focus)
             .on_action(cx.listener(|s, _: &CloseSettings, w, cx| s.close_settings(w, cx)))
             .child(window_title_bar(
-                TitleBar::new()
-                    .h(px(42.))
-                    .pl(px(10.))
-                    .bg(transparent_black())
-                    .border_b(px(0.))
-                    .child(
-                        row()
-                            .occlude()
-                            .gap_2()
-                            .child(
-                                Button::new("settings-back")
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::ArrowLeft)
-                                    .accessibility_label("返回工作区")
-                                    .tooltip("返回工作区（Esc）")
-                                    .on_click(cx.listener(|s, _, w, cx| s.close_settings(w, cx))),
-                            )
-                            .child(heading("设置").text_sm()),
-                    ),
+                AppTitleBar::new().child(
+                    row()
+                        .occlude()
+                        .gap_2()
+                        .child(
+                            Button::new("settings-back")
+                                .ghost()
+                                .size(px(32.))
+                                .rounded(px(9.))
+                                .icon(IconName::ArrowLeft)
+                                .accessibility_label("返回工作区")
+                                .tooltip("返回工作区（Esc / Ctrl+,）")
+                                .on_click(cx.listener(|s, _, w, cx| s.close_settings(w, cx))),
+                        )
+                        .child(heading("设置").text_sm()),
+                ),
             ))
             .child(
                 row()
@@ -374,29 +423,47 @@ impl Workspace {
                     .gap(px(PANEL_GAP))
                     .child(
                         col()
-                            .w(px(178.))
+                            .w(px(204.))
                             .flex_shrink_0()
-                            .p_2()
+                            .p_3()
                             .gap_1()
-                            .rounded_md()
+                            .rounded(PANE_RADIUS)
+                            .border_1()
+                            .border_color(surfaces.edge)
+                            .shadow(Surfaces::pane_shadow(cx))
                             .bg(surfaces.sidebar)
                             .children(
                                 [
                                     (Page::General, "通用", IconName::Settings),
                                     (Page::Appearance, "外观", IconName::Palette),
+                                    (Page::Notifications, "通知", IconName::Bell),
                                     (Page::Providers, "供应商", IconName::Cable),
                                     (Page::About, "关于", IconName::Info),
                                 ]
                                 .into_iter()
                                 .enumerate()
                                 .map(|(i, (page, name, icon))| {
+                                    let active = self.settings.page == page;
                                     Button::new(("settings-menu", i))
                                         .ghost()
                                         .w_full()
                                         .px_3()
                                         .h(px(38.))
-                                        .icon(icon)
-                                        .selected(self.settings.page == page)
+                                        .rounded(px(10.))
+                                        .border_1()
+                                        .border_color(if active {
+                                            surfaces.accent_edge
+                                        } else {
+                                            transparent_black()
+                                        })
+                                        .when(active, |b| {
+                                            b.bg(surfaces.tint).font_weight(FontWeight::MEDIUM)
+                                        })
+                                        .icon(Icon::new(icon).text_color(if active {
+                                            cx.theme().ring
+                                        } else {
+                                            surfaces.sub
+                                        }))
                                         .accessibility_label(name)
                                         .child(div().flex_1().child(name))
                                         .on_click(cx.listener(move |s, _, _, cx| {
@@ -413,7 +480,10 @@ impl Workspace {
                         col()
                             .flex_1()
                             .min_w_0()
-                            .rounded_md()
+                            .rounded(PANE_RADIUS)
+                            .border_1()
+                            .border_color(surfaces.edge)
+                            .shadow(Surfaces::pane_shadow(cx))
                             .overflow_hidden()
                             .bg(surfaces.content)
                             .child(
@@ -424,6 +494,7 @@ impl Workspace {
                                         .child(match self.settings.page {
                                             Page::General => self.general_options(cx),
                                             Page::Appearance => self.appearance_options(cx),
+                                            Page::Notifications => self.notification_options(cx),
                                             Page::Providers => self.provider_options(cx),
                                             Page::About => self.about(cx),
                                         }),
@@ -520,6 +591,153 @@ impl Workspace {
             })
     }
 
+    fn notification_options(&self, cx: &Context<Self>) -> Div {
+        let general = self.settings.general;
+        let desktop_notifications = Switch::new("settings-desktop-notifications")
+            .accessibility_label("后台桌面提醒")
+            .checked(general.desktop_notifications)
+            .color(cx.theme().ring)
+            .on_change(cx.listener(|s, enabled: &bool, w, cx| {
+                let mut general = s.settings.general;
+                general.desktop_notifications = *enabled;
+                s.update_general(general, w, cx);
+            }));
+        let notification_sound = Switch::new("settings-notification-sound")
+            .accessibility_label("提醒提示音")
+            .checked(general.notification_sound)
+            .color(cx.theme().ring)
+            .on_change(cx.listener(|s, enabled: &bool, w, cx| {
+                let mut general = s.settings.general;
+                general.notification_sound = *enabled;
+                s.update_general(general, w, cx);
+            }));
+        let notify_complete = Switch::new("settings-notify-complete")
+            .accessibility_label("本轮回复完成时提醒")
+            .checked(general.notify_on_complete)
+            .color(cx.theme().ring)
+            .on_change(cx.listener(|s, enabled: &bool, w, cx| {
+                let mut general = s.settings.general;
+                general.notify_on_complete = *enabled;
+                s.update_general(general, w, cx);
+            }));
+        let notify_approval = Switch::new("settings-notify-approval")
+            .accessibility_label("请求审批时提醒")
+            .checked(general.notify_on_approval)
+            .color(cx.theme().ring)
+            .on_change(cx.listener(|s, enabled: &bool, w, cx| {
+                let mut general = s.settings.general;
+                general.notify_on_approval = *enabled;
+                s.update_general(general, w, cx);
+            }));
+        let notify_question = Switch::new("settings-notify-question")
+            .accessibility_label("提问卡片出现时提醒")
+            .checked(general.notify_on_question)
+            .color(cx.theme().ring)
+            .on_change(cx.listener(|s, enabled: &bool, w, cx| {
+                let mut general = s.settings.general;
+                general.notify_on_question = *enabled;
+                s.update_general(general, w, cx);
+            }));
+        let test_button = Button::new("settings-test-notification")
+            .small()
+            .ghost()
+            .h(px(30.))
+            .px_3()
+            .rounded(px(8.))
+            .bg(cx.theme().secondary)
+            .border_1()
+            .border_color(cx.theme().border)
+            .label("发送测试提醒")
+            .on_click(cx.listener(|s, _, w, cx| {
+                if s.settings.general.notification_sound {
+                    crate::notify::play_sound(crate::notify::AlertKind::Completed);
+                }
+                w.push_notification(
+                    notification::Notification::info("后台通知与提示音工作正常。")
+                        .title("测试提醒"),
+                    cx,
+                );
+            }));
+        col()
+            .w_full()
+            .max_w(px(720.))
+            .mx_auto()
+            .gap_4()
+            .child(heading("通知"))
+            .child(
+                col()
+                    .px_4()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(Surfaces::new(cx).card)
+                    .child(option_row_with_hint(
+                        "后台桌面提醒",
+                        "窗口在后台时发送系统通知；前台切到其他会话时弹出应用内提醒。",
+                        desktop_notifications,
+                        cx,
+                    ))
+                    .child(
+                        option_row_with_hint(
+                            "提醒提示音",
+                            "触发后台提醒时播放系统提示音。",
+                            notification_sound,
+                            cx,
+                        )
+                        .border_t_1()
+                        .border_color(cx.theme().border),
+                    )
+                    .child(
+                        option_row_with_hint(
+                            "验证提醒效果",
+                            "立即触发一次应用内提醒并按当前设置播放提示音。",
+                            test_button,
+                            cx,
+                        )
+                        .border_t_1()
+                        .border_color(cx.theme().border),
+                    ),
+            )
+            .child(hint("触发场景", cx).font_weight(FontWeight::SEMIBOLD))
+            .child(
+                col()
+                    .px_4()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(Surfaces::new(cx).card)
+                    .child(option_row_with_hint(
+                        "本轮回复完成",
+                        "智能体在后台完成回复并进入空闲时提醒。",
+                        notify_complete,
+                        cx,
+                    ))
+                    .child(
+                        option_row_with_hint(
+                            "请求权限审批",
+                            "后台会话等待你批准命令或文件修改时提醒。",
+                            notify_approval,
+                            cx,
+                        )
+                        .border_t_1()
+                        .border_color(cx.theme().border),
+                    )
+                    .child(
+                        option_row_with_hint(
+                            "出现提问卡片",
+                            "后台会话弹出需要你选择的交互问题时提醒。",
+                            notify_question,
+                            cx,
+                        )
+                        .border_t_1()
+                        .border_color(cx.theme().border),
+                    ),
+            )
+            .when_some(self.settings.error.as_ref(), |d, err| {
+                d.child(error_message("settings-error", err, cx))
+            })
+    }
+
     fn appearance_options(&self, cx: &Context<Self>) -> Div {
         use gpui::assets::IconName;
         let prefs = &self.settings.appearance;
@@ -533,14 +751,28 @@ impl Workspace {
             ]
             .into_iter()
             .map(|(theme, label, icon)| {
+                let active = theme == prefs.theme;
                 Button::new(("theme", theme as usize))
                     .small()
                     .ghost()
                     .h(px(34.))
-                    .px_2()
+                    .px_2p5()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(if active {
+                        surfaces.accent_edge
+                    } else {
+                        transparent_black()
+                    })
+                    .when(active, |b| {
+                        b.bg(surfaces.tint).font_weight(FontWeight::MEDIUM)
+                    })
                     .label(label)
-                    .icon(icon)
-                    .selected(theme == prefs.theme)
+                    .icon(Icon::new(icon).text_color(if active {
+                        cx.theme().ring
+                    } else {
+                        surfaces.sub
+                    }))
                     .on_click(cx.listener(move |s, _, w, cx| {
                         let mut appearance = s.settings.appearance.clone();
                         appearance.theme = theme;
@@ -548,47 +780,43 @@ impl Workspace {
                     }))
             }),
         );
-        let accents = row().gap_1().children(
-            [
-                (Accent::Violet, "紫色"),
-                (Accent::Blue, "蓝色"),
-                (Accent::Teal, "青色"),
-                (Accent::Rose, "玫红"),
-                (Accent::Amber, "琥珀"),
-            ]
-            .into_iter()
-            .map(|(accent, label)| {
-                let active = prefs.accent == accent;
-                Button::new(("accent", accent as usize))
-                    .ghost()
-                    .size(px(34.))
-                    .px_0()
-                    .rounded_md()
-                    .accessibility_label(format!("主题色 · {label}"))
-                    .tooltip(label)
-                    .selected(active)
-                    .child(
-                        row()
-                            .size(px(20.))
-                            .flex_shrink_0()
-                            .justify_center()
-                            .rounded_full()
-                            .bg(accent.color(dark))
-                            .when(active, |d| {
-                                d.child(
-                                    Icon::new(IconName::Check).with_size(px(13.)).text_color(
-                                        if dark { gpui::black() } else { gpui::white() },
-                                    ),
-                                )
-                            }),
-                    )
-                    .on_click(cx.listener(move |s, _, w, cx| {
-                        let mut appearance = s.settings.appearance.clone();
-                        appearance.accent = accent;
-                        s.settings.update(appearance, w, cx);
-                    }))
-            }),
-        );
+        let accent_swatch = |accent: Accent| {
+            let label = accent.label();
+            let active = prefs.accent == accent;
+            Button::new(("accent", accent as usize))
+                .ghost()
+                .size(px(32.))
+                .px_0()
+                .rounded_md()
+                .accessibility_label(format!("主题色 · {label}"))
+                .tooltip(label)
+                .selected(active)
+                .child(
+                    row()
+                        .size(px(20.))
+                        .flex_shrink_0()
+                        .justify_center()
+                        .rounded_full()
+                        .bg(accent.color(dark))
+                        .when(active, |d| {
+                            d.child(
+                                Icon::new(IconName::Check)
+                                    .with_size(px(13.))
+                                    .text_color(if dark { gpui::black() } else { gpui::white() }),
+                            )
+                        }),
+                )
+                .on_click(cx.listener(move |s, _, w, cx| {
+                    let mut appearance = s.settings.appearance.clone();
+                    appearance.accent = accent;
+                    s.settings.update(appearance, w, cx);
+                }))
+        };
+        let accents = col().gap_1().children(Accent::ALL.chunks(6).map(|chunk| {
+            row()
+                .gap_1()
+                .children(chunk.iter().copied().map(&accent_swatch))
+        }));
         let size = prefs.size;
         let glass_switch = Switch::new("settings-frosted-glass")
             .accessibility_label("毛玻璃效果")
@@ -645,7 +873,7 @@ impl Workspace {
                             .border_color(cx.theme().border),
                     )
                     .child(
-                        option_row("主题色", accents)
+                        option_row_with_hint("主题色", prefs.accent.label(), accents, cx)
                             .border_t_1()
                             .border_color(cx.theme().border),
                     )
@@ -691,7 +919,7 @@ impl Workspace {
                     .border_color(cx.theme().border)
                     .bg(surfaces.card)
                     .child(
-                        row().py_4().gap_3().child(brand_logo()).child(
+                        row().py_4().gap_3().child(brand_logo(cx)).child(
                             col()
                                 .gap_1()
                                 .child(heading("yi-code").text_lg())

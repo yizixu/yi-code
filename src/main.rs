@@ -6,9 +6,11 @@ mod antigravity;
 mod attachment;
 mod codex_chat;
 mod command;
+mod commit_message;
 mod editors;
 mod file_preview;
 mod git;
+mod notify;
 mod providers;
 mod question;
 mod store;
@@ -28,16 +30,19 @@ fn main() {
         .run(|cx| {
             init(cx);
             ui::init(cx);
-            let bounds = Bounds::centered(None, size(px(1180.), px(760.)), cx);
+            let dir = yi_code::cli::default_data_dir();
+            let fallback = Bounds::centered(None, size(px(1180.), px(760.)), cx);
+            let displays: Vec<Bounds<Pixels>> =
+                cx.displays().into_iter().map(|d| d.bounds()).collect();
+            let window_bounds = ui::initial_window_bounds(&dir, &displays, fallback);
             let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_bounds: Some(window_bounds),
                 window_min_size: Some(size(px(880.), px(560.))),
                 focus: !cfg!(feature = "acp-smoke"),
                 ..TitleBar::window_options()
             };
             open_window(options, cx, |window, cx| {
                 window.set_window_title("yi-code · 本地开发工作台");
-                let dir = yi_code::cli::default_data_dir();
                 cx.new(|cx| ui::Workspace::new(dir, window, cx))
             })
             .expect("无法打开 GPUI 窗口");

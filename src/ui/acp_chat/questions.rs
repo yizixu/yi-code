@@ -1,11 +1,15 @@
 use super::*;
 use crate::question::{AnswerValue, FieldKind, QuestionField};
-use gpui::component::{checkbox::Checkbox, radio::Radio};
+use gpui::{
+    base::{Tab as BaseTab, Tabs as BaseTabs},
+    component::{checkbox::Checkbox, radio::Radio},
+};
 
 pub(super) struct QuestionCard {
     pub(super) token: Uuid,
     question: Question,
     fields: Vec<FieldState>,
+    active: usize,
     scroll: ScrollHandle,
 }
 
@@ -72,7 +76,18 @@ impl QuestionCard {
             token,
             question,
             fields,
+            active: 0,
             scroll: ScrollHandle::new(),
+        }
+    }
+
+    pub(super) fn set_active(&mut self, index: usize, cx: &mut Context<Workspace>) {
+        if let Some(clamped) = clamp_active_index(index, self.question.fields.len())
+            && self.active != clamped
+        {
+            self.active = clamped;
+            self.scroll.set_offset(point(px(0.), px(0.)));
+            cx.notify();
         }
     }
 
@@ -131,7 +146,8 @@ impl QuestionCard {
             };
         }
         if let Some(index) = first_error {
-            self.scroll.scroll_to_top_of_item(index);
+            self.active = index;
+            self.scroll.set_offset(point(px(0.), px(0.)));
             cx.notify();
             return None;
         }
@@ -139,7 +155,49 @@ impl QuestionCard {
     }
 }
 
+fn clamp_active_index(index: usize, count: usize) -> Option<usize> {
+    (count > 0).then(|| index.min(count - 1))
+}
+
+fn tab_label_fallback(label: &str, index: usize) -> String {
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        format!("问题 {}", index + 1)
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 impl FieldState {
+    fn is_answered(&self, field: &QuestionField, cx: &App) -> bool {
+        let input = || {
+            self.input
+                .as_ref()
+                .expect("question input")
+                .read(cx)
+                .value()
+        };
+        match &field.kind {
+            FieldKind::Choice { multiple: true, .. } => !self.selected.is_empty(),
+            FieldKind::Choice { options, other, .. } => match self.selected.first().copied() {
+                Some(index) if index == options.len() && other.is_some() => {
+                    !input().trim().is_empty()
+                }
+                Some(_) => true,
+                None => false,
+            },
+            FieldKind::Text { note, .. } => {
+                let value = input();
+                !value.is_empty() && (!*note || !value.trim().is_empty())
+            }
+            FieldKind::Integer { .. } | FieldKind::Number { .. } => !input().trim().is_empty(),
+            FieldKind::Toggle { .. } => !self.selected.is_empty(),
+        }
+    }
+
+    fn is_ready(&self, field: &QuestionField, cx: &App) -> bool {
+        self.answer(field, cx).is_ok()
+    }
     fn answer(&self, field: &QuestionField, cx: &App) -> Result<Option<AnswerValue>, String> {
         let input = || {
             self.input
@@ -271,6 +329,7 @@ impl Workspace {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let theme = cx.theme();
+        let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
         let answer = |skip| {
             Click::Chat(ChatAction::SubmitAnswer(
                 task.slug.clone(),
@@ -279,24 +338,343 @@ impl Workspace {
                 skip,
             ))
         };
+        let select_tab = |index| {
+            Click::Chat(ChatAction::SelectQuestionTab(
+                task.slug.clone(),
+                chat.generation,
+                card.token,
+                index,
+            ))
+        };
         let title = if card.question.source.is_empty() {
             "智能体提问".to_owned()
         } else {
             format!("提问 · {}", card.question.source)
         };
+        let total = card.question.fields.len();
+        let active = clamp_active_index(card.active, total).unwrap_or(0);
+        let answered_count = card
+            .question
+            .fields
+            .iter()
+            .zip(&card.fields)
+            .filter(|(field, state)| state.is_answered(field, cx))
+            .count();
+        let all_ready = card
+            .question
+            .fields
+            .iter()
+            .zip(&card.fields)
+            .all(|(field, state)| state.is_ready(field, cx));
+        let hover_bg = surfaces.over;
+        let hover_fg = theme.foreground;
+
+        let tabs_bar = (total > 1).then(|| {
+            let tabs = BaseTabs::new(SharedString::from(format!("question-tabs-{}", card.token)))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .children(
+                    card.question
+                        .fields
+                        .iter()
+                        .zip(&card.fields)
+                        .enumerate()
+                        .map(|(index, (field, state))| {
+                            let is_active = index == active;
+                            let answered = state.is_answered(field, cx);
+                            let has_error = state.error.is_some();
+                            let tab_title = tab_label_fallback(&field.label, index);
+                            let status_hint = if has_error {
+                                "（有待修正）"
+                            } else if answered {
+                                "（已作答）"
+                            } else if field.required {
+                                "（必填）"
+                            } else {
+                                "（可选）"
+                            };
+                            let tooltip_text =
+                                format!("{}. {}{}", index + 1, tab_title, status_hint);
+                            let badge = if has_error {
+                                row()
+                                    .size(px(16.))
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(theme.danger)
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme.danger_foreground)
+                                    .child("!")
+                            } else if answered {
+                                row()
+                                    .size(px(16.))
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(surfaces.positive.opacity(0.16))
+                                    .child(
+                                        Icon::new(IconName::Check)
+                                            .with_size(px(10.))
+                                            .text_color(surfaces.positive),
+                                    )
+                            } else {
+                                row()
+                                    .size(px(16.))
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(if is_active {
+                                        theme.primary.opacity(0.16)
+                                    } else {
+                                        surfaces.over
+                                    })
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if is_active {
+                                        theme.primary
+                                    } else {
+                                        surfaces.sub
+                                    })
+                                    .child(format!("{}", index + 1))
+                            };
+                            let tab_action = select_tab(index);
+                            BaseTab::new(("question-tab", index))
+                                .selected(is_active)
+                                .set_position(index + 1, total)
+                                .accessibility_label(tooltip_text.clone())
+                                .tooltip(move |w, cx| {
+                                    Tooltip::new(tooltip_text.clone()).build(w, cx)
+                                })
+                                .flex_shrink_0()
+                                .h(px(28.))
+                                .px_2()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .rounded(px(7.))
+                                .border_1()
+                                .text_xs()
+                                .cursor_pointer()
+                                .when(is_active, |t| {
+                                    t.bg(if has_error {
+                                        surfaces.inspect_active_bg
+                                    } else {
+                                        surfaces.tint
+                                    })
+                                    .border_color(if has_error {
+                                        theme.danger.opacity(0.65)
+                                    } else {
+                                        surfaces.accent_edge
+                                    })
+                                    .text_color(theme.foreground)
+                                    .font_weight(FontWeight::MEDIUM)
+                                })
+                                .when(!is_active, |t| {
+                                    t.bg(transparent_black())
+                                        .border_color(if has_error {
+                                            theme.danger.opacity(0.45)
+                                        } else {
+                                            transparent_black()
+                                        })
+                                        .text_color(if has_error {
+                                            theme.danger
+                                        } else {
+                                            surfaces.sub
+                                        })
+                                        .hover(move |style| style.bg(hover_bg).text_color(hover_fg))
+                                })
+                                .on_click(cx.listener(move |s, _, w, cx| {
+                                    s.click(tab_action.clone(), w, cx)
+                                }))
+                                .child(badge)
+                                .child(
+                                    div()
+                                        .max_w(px(140.))
+                                        .truncate()
+                                        .whitespace_nowrap()
+                                        .child(tab_title),
+                                )
+                                .when(field.required && !answered && !has_error, |t| {
+                                    t.child(div().text_color(theme.danger).child("*"))
+                                })
+                        }),
+                );
+            div()
+                .id(SharedString::from(format!(
+                    "question-tabs-wrap-{}",
+                    card.token
+                )))
+                .w_full()
+                .flex_shrink_0()
+                .overflow_x_scroll()
+                .rounded(px(9.))
+                .border_1()
+                .border_color(surfaces.line)
+                .bg(surfaces.inset)
+                .p(px(3.))
+                .child(tabs)
+        });
+
+        let active_field_view = if let (Some(field), Some(state)) =
+            (card.question.fields.get(active), card.fields.get(active))
+        {
+            col()
+                .id(("question-field", active))
+                .gap_1p5()
+                .min_w_0()
+                .child(
+                    row()
+                        .items_start()
+                        .gap_1p5()
+                        .child(
+                            label("question-label", field.label.clone())
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .min_w_0(),
+                        )
+                        .when(field.required, |d| {
+                            d.child(
+                                label("question-required", "必填")
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .flex_shrink_0(),
+                            )
+                        }),
+                )
+                .when_some(field.description.clone(), |d, description| {
+                    d.child(
+                        label("question-description", description)
+                            .text_sm()
+                            .text_color(theme.muted_foreground),
+                    )
+                })
+                .child(self.question_field(card, chat, task, active, field, state, cx))
+                .when_some(state.error.clone(), |d, error| {
+                    d.child(
+                        label("question-error", error)
+                            .text_xs()
+                            .text_color(theme.danger),
+                    )
+                })
+        } else {
+            col()
+                .id("question-empty-message")
+                .child(label("question-message", card.question.message.clone()).text_sm())
+        };
+
+        let footer = if total > 1 {
+            let has_prev = active > 0;
+            let has_next = active + 1 < total;
+            let next_btn = self.button(
+                "next-question",
+                "下一题",
+                select_tab(active + 1),
+                self.is_processing(),
+                cx,
+            );
+            let next_btn = if all_ready {
+                next_btn.ghost()
+            } else {
+                next_btn.primary()
+            };
+            let submit_btn = self.button(
+                "submit-answer",
+                "提交答案",
+                answer(false),
+                self.is_processing(),
+                cx,
+            );
+            let submit_btn = if !has_next || all_ready {
+                submit_btn.primary()
+            } else {
+                submit_btn.outline()
+            };
+            row()
+                .items_center()
+                .gap_2()
+                .flex_shrink_0()
+                .child(
+                    hint(
+                        format!(
+                            "第 {} / {} 题 · 已答 {}/{}",
+                            active + 1,
+                            total,
+                            answered_count,
+                            total
+                        ),
+                        cx,
+                    )
+                    .flex_1()
+                    .min_w_0(),
+                )
+                .child(
+                    self.button(
+                        "skip-question",
+                        "跳过",
+                        answer(true),
+                        self.is_processing(),
+                        cx,
+                    )
+                    .ghost(),
+                )
+                .when(has_prev, |d| {
+                    d.child(
+                        self.button(
+                            "prev-question",
+                            "上一题",
+                            select_tab(active - 1),
+                            self.is_processing(),
+                            cx,
+                        )
+                        .ghost(),
+                    )
+                })
+                .when(has_next, |d| d.child(next_btn))
+                .child(submit_btn)
+        } else {
+            row()
+                .justify_end()
+                .gap_2()
+                .flex_shrink_0()
+                .child(
+                    self.button(
+                        "skip-question",
+                        "跳过",
+                        answer(true),
+                        self.is_processing(),
+                        cx,
+                    )
+                    .ghost(),
+                )
+                .child(
+                    self.button(
+                        "submit-answer",
+                        "提交答案",
+                        answer(false),
+                        self.is_processing(),
+                        cx,
+                    )
+                    .primary(),
+                )
+        };
+
         col()
             .id(SharedString::from(format!("question-{}", card.token)))
             .role(Role::Group)
             .aria_label(title.clone())
             .min_h_0()
-            .max_h(px(300.))
+            .max_h(px(420.))
             .overflow_hidden()
             .rounded_md()
             .border_1()
             .border_color(theme.border)
-            .bg(Surfaces::new(cx).preview)
+            .bg(surfaces.preview)
             .p_3()
-            .gap_2()
+            .gap_2p5()
             .child(
                 row()
                     .gap_2()
@@ -310,112 +688,26 @@ impl Workspace {
                             .font_weight(FontWeight::SEMIBOLD),
                     )
                     .when(chat.questions.len() > 1, |d| {
-                        d.child(hint(format!("{} 个待回答", chat.questions.len()), cx))
+                        d.child(hint(format!("{} 组待回答", chat.questions.len()), cx))
                     }),
             )
+            .when(total > 0 && !card.question.message.is_empty(), |d| {
+                d.child(
+                    label("question-message", card.question.message.clone())
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .flex_shrink_0(),
+                )
+            })
+            .when_some(tabs_bar, |d, bar| d.child(bar))
             .child(
                 scroll_edges::VerticalScroll::new(
-                    col()
-                        .id("question-body")
-                        .gap_3()
-                        .pr_2()
-                        .children(
-                            card.question
-                                .fields
-                                .iter()
-                                .zip(&card.fields)
-                                .enumerate()
-                                .map(|(index, (field, state))| {
-                                    col()
-                                        .id(("question-field", index))
-                                        .gap_1p5()
-                                        .min_w_0()
-                                        .when(
-                                            index == 0 && !card.question.message.is_empty(),
-                                            |d| {
-                                                d.child(
-                                                    label(
-                                                        "question-message",
-                                                        card.question.message.clone(),
-                                                    )
-                                                    .text_sm()
-                                                    .mb_1(),
-                                                )
-                                            },
-                                        )
-                                        .child(
-                                            row()
-                                                .items_start()
-                                                .gap_1()
-                                                .child(
-                                                    label("question-label", field.label.clone())
-                                                        .text_sm()
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .min_w_0(),
-                                                )
-                                                .when(field.required, |d| {
-                                                    d.child(
-                                                        label("question-required", "必填")
-                                                            .text_xs()
-                                                            .text_color(theme.muted_foreground)
-                                                            .flex_shrink_0(),
-                                                    )
-                                                }),
-                                        )
-                                        .when_some(field.description.clone(), |d, description| {
-                                            d.child(
-                                                label("question-description", description)
-                                                    .text_sm()
-                                                    .text_color(theme.muted_foreground),
-                                            )
-                                        })
-                                        .child(self.question_field(
-                                            card, chat, task, index, field, state, cx,
-                                        ))
-                                        .when_some(state.error.clone(), |d, error| {
-                                            d.child(
-                                                label("question-error", error)
-                                                    .text_xs()
-                                                    .text_color(theme.danger),
-                                            )
-                                        })
-                                }),
-                        )
-                        .when(card.question.fields.is_empty(), |d| {
-                            d.child(
-                                label("question-message", card.question.message.clone()).text_sm(),
-                            )
-                        }),
+                    col().id("question-body").pr_1().child(active_field_view),
                 )
                 .track_scroll(&card.scroll)
                 .scrollbar(),
             )
-            .child(
-                row()
-                    .justify_end()
-                    .gap_2()
-                    .flex_shrink_0()
-                    .child(
-                        self.button(
-                            "skip-question",
-                            "跳过",
-                            answer(true),
-                            self.is_processing(),
-                            cx,
-                        )
-                        .ghost(),
-                    )
-                    .child(
-                        self.button(
-                            "submit-answer",
-                            "提交答案",
-                            answer(false),
-                            self.is_processing(),
-                            cx,
-                        )
-                        .primary(),
-                    ),
-            )
+            .child(footer)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -468,7 +760,7 @@ impl Workspace {
             } else {
                 theme.background.opacity(0.22)
             };
-            let id = ("question-option", option);
+            let id = ("question-option", index * 1024 + option);
             if multiple {
                 Checkbox::new(id)
                     .checked(selected)
@@ -541,5 +833,25 @@ impl Workspace {
                 ),
             _ => col().child(input(field.label.clone())),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{clamp_active_index, tab_label_fallback};
+
+    #[test]
+    fn clamp_active_index_bounds() {
+        assert_eq!(clamp_active_index(0, 0), None);
+        assert_eq!(clamp_active_index(0, 3), Some(0));
+        assert_eq!(clamp_active_index(2, 3), Some(2));
+        assert_eq!(clamp_active_index(5, 3), Some(2));
+    }
+
+    #[test]
+    fn tab_label_uses_trimmed_label_or_numbered_fallback() {
+        assert_eq!(tab_label_fallback("框架选择", 0), "框架选择");
+        assert_eq!(tab_label_fallback("  数据库  ", 1), "数据库");
+        assert_eq!(tab_label_fallback("   ", 2), "问题 3");
     }
 }

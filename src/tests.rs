@@ -598,3 +598,247 @@ fn terminal_recolors_existing_output_when_theme_changes() -> Result<()> {
     assert_eq!(after.lines[0][3].bg, Some(dark.cursor));
     Ok(())
 }
+
+#[test]
+fn closing_active_tab_skips_unread_sessions_and_preserves_workspace_last_session() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let project_dir = temp.path().join("demo");
+    fs::create_dir(&project_dir)?;
+    let mut store = Store::open(temp.path().join("data"))?;
+    store.add(&project_dir)?;
+    let p = store.library.selected.unwrap();
+    store.create_workspace(p, "界面优化".into(), Checkout::Project)?;
+    let read_a = new_named_session(&mut store, p, 0, "会话间通信")?;
+    let unread_b = new_named_session(&mut store, p, 0, "侧栏交互")?;
+    let read_c = new_named_session(&mut store, p, 0, "文件预览")?;
+
+    store.select_session(&read_a)?;
+    let unread = std::collections::HashSet::from([unread_b.clone()]);
+    store.close_session_avoid(&read_a, &unread)?;
+    // Must skip unread_b and pick read_c instead of accidentally viewing unread_b.
+    assert_eq!(store.library.session().unwrap().slug, read_c);
+
+    // When only unread tabs remain, closing the active tab must leave selection empty rather than auto-opening unread_b.
+    store.close_session_avoid(&read_c, &unread)?;
+    assert!(store.library.session().is_none());
+
+    // Selecting another workspace and returning restores the last active session.
+    store.select_session(&unread_b)?;
+    store.create_workspace(p, "会话恢复".into(), Checkout::Project)?;
+    let other_ws = new_named_session(&mut store, p, 1, "首屏性能")?;
+    assert_eq!(store.library.session().unwrap().slug, other_ws);
+    store.select_workspace(p, 0)?;
+    assert_eq!(store.library.session().unwrap().slug, unread_b);
+    Ok(())
+}
+
+#[test]
+fn batch_closing_tabs_supports_close_others_and_close_all() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let project_dir = temp.path().join("demo");
+    fs::create_dir(&project_dir)?;
+    let mut store = Store::open(temp.path().join("data"))?;
+    store.add(&project_dir)?;
+    let p = store.library.selected.unwrap();
+    store.create_workspace(p, "批量关闭".into(), Checkout::Project)?;
+    let a = new_named_session(&mut store, p, 0, "会话 A")?;
+    let b = new_named_session(&mut store, p, 0, "会话 B")?;
+    let c = new_named_session(&mut store, p, 0, "会话 C")?;
+
+    // Close others keeping B while C is currently active -> B remains open and becomes selected.
+    store.select_session(&c)?;
+    store.close_sessions_avoid(&[a.clone(), c.clone()], &std::collections::HashSet::new())?;
+    let open: Vec<&str> = store
+        .library
+        .workspace()
+        .unwrap()
+        .sessions
+        .iter()
+        .filter(|s| s.is_open())
+        .map(|s| s.slug.as_str())
+        .collect();
+    assert_eq!(open, vec![b.as_str()]);
+    assert_eq!(store.library.session().unwrap().slug, b);
+
+    // Close all -> no open tabs, selection becomes None, but all sessions stay persisted.
+    store.close_sessions_avoid(&[b], &std::collections::HashSet::new())?;
+    assert!(store.library.session().is_none());
+    assert_eq!(store.library.workspace().unwrap().sessions.len(), 3);
+    Ok(())
+}
+
+#[test]
+fn git_change_stats_reports_staged_working_and_untracked_line_counts() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let repo = temp.path().join("repo");
+    fs::create_dir(&repo)?;
+    git_cmd(&repo, &["init", "-b", "main"])?;
+    fs::write(repo.join("a.rs"), "line1\nline2\n")?;
+    git_cmd(&repo, &["add", "--", "."])?;
+    git_cmd(
+        &repo,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-m",
+            "init",
+        ],
+    )?;
+    fs::write(repo.join("a.rs"), "line1\nchanged\nadded\n")?;
+    git_cmd(&repo, &["add", "a.rs"])?;
+    fs::write(repo.join("a.rs"), "line1\nchanged\nadded\nworking\n")?;
+    fs::write(repo.join("new.md"), "# title\nbody\n")?;
+
+    let files = git::changes(&repo)?;
+    let stats = git::change_stats(&repo, &files);
+    let staged = files.iter().find(|f| f.area == git::Area::Staged).unwrap();
+    let working = files.iter().find(|f| f.area == git::Area::Working).unwrap();
+    let untracked = files
+        .iter()
+        .find(|f| f.area == git::Area::Untracked)
+        .unwrap();
+    assert_eq!(stats.get(staged), Some(&(2, 1)));
+    assert_eq!(stats.get(working), Some(&(1, 0)));
+    assert_eq!(stats.get(untracked), Some(&(2, 0)));
+    Ok(())
+}
+
+#[test]
+fn git_bulk_stage_discard_branch_and_history_work() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let repo = temp.path().join("repo");
+    fs::create_dir(&repo)?;
+    git_cmd(&repo, &["init", "-b", "main"])?;
+    fs::write(repo.join("a.txt"), "hello\n")?;
+    git_cmd(&repo, &["add", "--", "."])?;
+    git_cmd(
+        &repo,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-m",
+            "initial commit",
+        ],
+    )?;
+
+    // Bulk stage & unstage
+    fs::write(repo.join("a.txt"), "changed\n")?;
+    fs::write(repo.join("extra.txt"), "temp\n")?;
+    git::stage_all(&repo)?;
+    assert!(
+        git::changes(&repo)?
+            .iter()
+            .all(|c| c.area == git::Area::Staged)
+    );
+    git::unstage_all(&repo)?;
+    assert!(
+        git::changes(&repo)?
+            .iter()
+            .all(|c| c.area != git::Area::Staged)
+    );
+
+    // Discard working and untracked changes
+    let files = git::changes(&repo)?;
+    let working = files
+        .iter()
+        .find(|c| c.path == "a.txt" && c.area == git::Area::Working)
+        .unwrap()
+        .clone();
+    let untracked = files
+        .iter()
+        .find(|c| c.path == "extra.txt" && c.area == git::Area::Untracked)
+        .unwrap()
+        .clone();
+    git::discard(&repo, &working)?;
+    git::discard(&repo, &untracked)?;
+    assert!(git::changes(&repo)?.is_empty());
+    assert!(!repo.join("extra.txt").exists());
+    assert_eq!(fs::read_to_string(repo.join("a.txt"))?.trim(), "hello");
+
+    // Branch creation, listing & switching + commit history
+    git::checkout_branch(&repo, "feature/test", true)?;
+    assert_eq!(git::branch(&repo)?, "feature/test");
+    let branches = git::branches(&repo)?;
+    assert!(branches.contains(&"main".to_owned()));
+    assert!(branches.contains(&"feature/test".to_owned()));
+    git::checkout_branch(&repo, "main", false)?;
+    assert_eq!(git::branch(&repo)?, "main");
+    let commits = git::recent_commits(&repo, 5)?;
+    assert_eq!(commits.len(), 1);
+    assert_eq!(commits[0].subject, "initial commit");
+
+    // Selective batch stage, unstage, and discard
+    fs::write(repo.join("a.txt"), "v2\n")?;
+    fs::write(repo.join("b.txt"), "new-b\n")?;
+    fs::write(repo.join("c.txt"), "new-c\n")?;
+    git::stage_files(&repo, &["a.txt".into(), "b.txt".into()])?;
+    let after_stage = git::changes(&repo)?;
+    assert!(
+        after_stage
+            .iter()
+            .any(|c| c.path == "a.txt" && c.area == git::Area::Staged)
+    );
+    assert!(
+        after_stage
+            .iter()
+            .any(|c| c.path == "b.txt" && c.area == git::Area::Staged)
+    );
+    assert!(
+        after_stage
+            .iter()
+            .any(|c| c.path == "c.txt" && c.area == git::Area::Untracked)
+    );
+    git::unstage_files(&repo, &["a.txt".into(), "b.txt".into()])?;
+    let after_unstage = git::changes(&repo)?;
+    assert!(after_unstage.iter().all(|c| c.area != git::Area::Staged));
+    let to_discard: Vec<_> = after_unstage
+        .into_iter()
+        .filter(|c| c.path == "a.txt" || c.path == "b.txt")
+        .collect();
+    git::discard_files(&repo, &to_discard)?;
+    let remaining = git::changes(&repo)?;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].path, "c.txt");
+
+    // Commit context prefers staged changes when present, otherwise working/untracked changes.
+    let ctx_working = git::commit_context(&repo)?;
+    assert_eq!(ctx_working.scope_label, "工作区变更");
+    assert!(ctx_working.status.contains("c.txt"));
+    assert!(ctx_working.diff.contains("new-c"));
+    assert_eq!(
+        ctx_working.recent_subjects,
+        vec!["initial commit".to_owned()]
+    );
+
+    git::stage_files(&repo, &["c.txt".into()])?;
+    let ctx_staged = git::commit_context(&repo)?;
+    assert_eq!(ctx_staged.scope_label, "已暂存变更");
+    assert!(ctx_staged.diff.contains("new-c"));
+    Ok(())
+}
+
+#[test]
+fn renames_sessions_and_persists_name() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let data = temp.path().join("data");
+    let project = temp.path().join("proj");
+    fs::create_dir(&project)?;
+    let mut store = Store::open(data.clone())?;
+    store.add(&project)?;
+    let p = store.library.selected.unwrap();
+    store.create_workspace(p, "默认".into(), Checkout::Project)?;
+    let slug = new_named_session(&mut store, p, 0, "旧标题")?;
+    assert!(store.rename_session(&slug, "   ".into()).is_err());
+    store.rename_session(&slug, "  重构讨论  ".into())?;
+    assert_eq!(store.library.session().unwrap().name, "重构讨论");
+    drop(store);
+    let reloaded = Store::open(data)?;
+    assert_eq!(reloaded.library.session().unwrap().name, "重构讨论");
+    Ok(())
+}

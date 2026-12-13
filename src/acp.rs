@@ -65,6 +65,49 @@ pub enum Input {
     Answer(Uuid, Answer),
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TokenBreakdown {
+    pub total: u64,
+    pub input: u64,
+    pub cached_input: u64,
+    pub cache_write: u64,
+    pub output: u64,
+    pub reasoning: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ContextUsage {
+    pub context_used: Option<u64>,
+    pub context_size: Option<u64>,
+    pub total: Option<TokenBreakdown>,
+    pub last: Option<TokenBreakdown>,
+    pub cost_amount: Option<f64>,
+    pub cost_currency: Option<String>,
+}
+
+impl ContextUsage {
+    pub fn merge(&mut self, next: Self) {
+        if let Some(used) = next.context_used {
+            self.context_used = Some(used);
+        }
+        if let Some(size) = next.context_size {
+            self.context_size = Some(size);
+        }
+        if let Some(total) = next.total {
+            self.total = Some(total);
+        }
+        if let Some(last) = next.last {
+            self.last = Some(last);
+        }
+        if let Some(amount) = next.cost_amount {
+            self.cost_amount = Some(amount);
+        }
+        if let Some(currency) = next.cost_currency {
+            self.cost_currency = Some(currency);
+        }
+    }
+}
+
 pub enum Event {
     HistoryLoaded,
     Ready(SavedSession, Restore, Option<Vec<SessionConfigOption>>),
@@ -76,6 +119,7 @@ pub enum Event {
     ConfigSet(Result<Vec<SessionConfigOption>, String>),
     SteerResult(usize, Result<(), String>),
     Update(Box<SessionUpdate>),
+    Usage(ContextUsage),
     Permission(Uuid, Box<RequestPermissionRequest>),
     PermissionClosed(Uuid),
     Question(Uuid, Question),

@@ -4,7 +4,7 @@ use gpui::{
     base::motion::Easing,
     component::{
         clipboard::Clipboard,
-        text::{TextView, TextViewState, TextViewStyle},
+        text::{RangeHighlight, RenderedText, TextView, TextViewState, TextViewStyle},
     },
 };
 use serde_json::Value;
@@ -64,6 +64,47 @@ impl Transcript {
         if count != previous || self.row_starts.len() != old_rows {
             self.list.splice(old_rows..previous, count - old_rows);
         }
+    }
+
+    pub(super) fn scroll_to_row(&self, row_index: usize) {
+        self.list.pause_following_tail();
+        self.list.scroll_to(ListOffset {
+            item_ix: row_index,
+            offset_in_item: px(0.),
+        });
+    }
+
+    pub(super) fn search_rows(
+        &self,
+        entries: &[Entry],
+        tools: &HashMap<ToolCallId, Tool>,
+        query: &str,
+    ) -> Vec<usize> {
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let mut matched = Vec::new();
+        for (row_index, &first) in self.row_starts.iter().enumerate() {
+            let end = self
+                .row_starts
+                .get(row_index + 1)
+                .copied()
+                .unwrap_or(entries.len());
+            let hit = entries[first..end].iter().any(|entry| match entry {
+                Entry::Message(_, _, text, _) => text.to_lowercase().contains(&needle),
+                Entry::Thought { text, .. } => text.to_lowercase().contains(&needle),
+                Entry::Tools { ids } => ids.iter().any(|id| {
+                    tools
+                        .get(id)
+                        .is_some_and(|tool| tool.title.to_lowercase().contains(&needle))
+                }),
+            });
+            if hit {
+                matched.push(row_index);
+            }
+        }
+        matched
     }
 }
 
@@ -178,14 +219,22 @@ impl Tool {
 
 impl Chat {
     pub(super) fn restore_reply_timings(&mut self, timings: ReplyTimings) {
+        let mut latest = self.last_activity_at;
         for entry in &mut self.entries {
             if let Some(key) = self.reply_keys.key(entry)
                 && let Entry::Message(RoleInChat::Agent, _, _, Some(details)) = entry
                 && let Some(timing) = timings.get(&key)
             {
-                *details = MessageDetails::from(timing);
+                let converted = MessageDetails::from(timing);
+                if let Some(ended) = converted.ended_at
+                    && latest.is_none_or(|prev| ended > prev)
+                {
+                    latest = Some(ended);
+                }
+                *details = converted;
             }
         }
+        self.last_activity_at = latest;
         self.reply_timings = Some(timings);
     }
 
@@ -302,21 +351,25 @@ impl Chat {
 impl Workspace {
     pub(super) fn transcript_row(
         &self,
+        slug: &str,
         chat: &Chat,
         row_index: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let starts = &chat.transcript.row_starts;
+        let search_match = self.chats.search_match_state(row_index);
         let content = chat_column().when(row_index > 0, |d| d.pt_2());
         let content = if let Some(&first) = starts.get(row_index) {
             if let Entry::Message(role, _, text, timing) = &chat.entries[first] {
                 content.child(self.chat_message(
+                    slug,
                     first,
                     *role,
                     text,
                     timing.as_ref(),
                     chat,
+                    search_match,
                     window,
                     cx,
                 ))
@@ -329,6 +382,7 @@ impl Workspace {
                     first,
                     &chat.entries[first..end],
                     chat,
+                    search_match,
                     window,
                     cx,
                 ))
@@ -353,17 +407,24 @@ impl Workspace {
         div()
             .id(("transcript-row", row_index))
             .w_full()
-            .child(content)
+            .child(content.when(search_match == Some(true), |d| {
+                d.rounded(px(12.))
+                    .border_1()
+                    .border_color(cx.theme().ring.opacity(0.45))
+                    .bg(cx.theme().ring.opacity(0.04))
+            }))
     }
 
     #[allow(clippy::too_many_arguments)]
     fn chat_message(
         &self,
+        slug: &str,
         index: usize,
         role: RoleInChat,
         text: &str,
         timing: Option<&MessageDetails>,
         chat: &Chat,
+        search_match: Option<bool>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -378,13 +439,19 @@ impl Workspace {
         let images = timing
             .map(|details| details.images.as_slice())
             .unwrap_or(&[]);
+        let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
         let base = col().min_w_0().py_2().gap_1p5();
         let message = if is_user {
             base.self_end()
                 .max_w_full()
-                .px_3()
-                .rounded_lg()
-                .bg(Surfaces::new(cx).bubble)
+                .px_4()
+                .py_2p5()
+                .rounded_t(px(16.))
+                .rounded_bl(px(16.))
+                .rounded_br(px(5.))
+                .border_1()
+                .border_color(surfaces.accent_edge)
+                .bg(surfaces.bubble)
         } else {
             base.w_full()
         };
@@ -412,6 +479,14 @@ impl Workspace {
                 )
             })
             .when(!text.is_empty() || images.is_empty(), |d| {
+                let md_state = self.markdown_state_with_search(
+                    (ElementId::from(key.clone()), "message-md"),
+                    &text,
+                    search_match,
+                    true,
+                    window,
+                    cx,
+                );
                 d.child(
                     div()
                         .id(("acp-message", index))
@@ -424,18 +499,22 @@ impl Workspace {
                         })
                         .min_w_0()
                         .child(
-                            TextView::markdown(key.clone(), text.clone())
+                            TextView::new(&md_state)
                                 .markdown_extensions(crate::ui::math::extensions())
                                 .style(
                                     TextViewStyle::default()
                                         .code_block(
                                             StyleRefinement::default()
-                                                .pl_2()
+                                                .pl_3()
                                                 .pr_10()
-                                                .py_2()
-                                                .line_height(rems(1.5)),
+                                                .py_2p5()
+                                                .rounded(px(12.))
+                                                .bg(surfaces.inset)
+                                                .border_1()
+                                                .border_color(surfaces.line)
+                                                .line_height(rems(1.55)),
                                         )
-                                        .table(StyleRefinement::default().bg(cx.theme().secondary)),
+                                        .table(StyleRefinement::default().bg(surfaces.over)),
                                 )
                                 .scrollable(false)
                                 .selectable(true)
@@ -459,12 +538,18 @@ impl Workspace {
             .when(is_user, |d| d.self_end().max_w(relative(0.88)))
             .group(key.clone())
             .child(message)
-            .when(is_user || timing.is_some(), |d| {
+            .when(is_user || !streaming, |d| {
                 let footer_focus = window.use_keyed_state(
                     (ElementId::from(key.clone()), "footer-focus"),
                     cx,
                     |_, cx| cx.focus_handle().tab_stop(false),
                 );
+                let busy = self.is_processing();
+                let regen_slug = slug.to_owned();
+                let fork_slug = slug.to_owned();
+                let generation = chat.generation;
+                let can_regenerate = !is_user && find_turn_prompt(&chat.entries, index).is_some();
+                let is_latest_reply = !is_user && is_latest_agent_message(&chat.entries, index);
                 d.child(
                     row()
                         .id(("message-footer", index))
@@ -484,6 +569,76 @@ impl Workspace {
                                 .value(text)
                                 .tooltip("复制消息")
                                 .accessibility_label("复制消息"),
+                        )
+                        .when(can_regenerate, |r| {
+                            r.child(
+                                Button::new(("regenerate-message", index))
+                                    .ghost()
+                                    .xsmall()
+                                    .size(px(22.))
+                                    .rounded(px(6.))
+                                    .icon(
+                                        Icon::new(gpui::assets::IconName::RotateCcw)
+                                            .with_size(px(13.)),
+                                    )
+                                    .disabled(busy)
+                                    .tooltip(if is_latest_reply {
+                                        "重新生成回复"
+                                    } else {
+                                        "从此条消息分叉并重新生成"
+                                    })
+                                    .accessibility_label("重新生成回复")
+                                    .on_click(cx.listener(move |s, _, w, cx| {
+                                        s.click(
+                                            Click::Chat(ChatAction::Regenerate(
+                                                regen_slug.clone(),
+                                                generation,
+                                                index,
+                                            )),
+                                            w,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                        })
+                        .child(
+                            Button::new(("fork-message", index))
+                                .ghost()
+                                .xsmall()
+                                .size(px(22.))
+                                .rounded(px(6.))
+                                .icon(
+                                    Icon::new(gpui::assets::IconName::GitBranch).with_size(px(13.)),
+                                )
+                                .disabled(busy)
+                                .tooltip(if is_user {
+                                    "从此条提问分叉出新会话（可修改提问后对比方案）"
+                                } else {
+                                    "从这里分叉出新会话（携带此前上下文对比方案）"
+                                })
+                                .accessibility_label("从这里分叉出新会话")
+                                .on_click(cx.listener(move |s, _, w, cx| {
+                                    s.click(
+                                        Click::Chat(ChatAction::ForkFrom(
+                                            fork_slug.clone(),
+                                            generation,
+                                            index,
+                                        )),
+                                        w,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .when(
+                            timing.is_some_and(|t| t.elapsed.is_some() || t.ended_at.is_some()),
+                            |d| {
+                                d.child(div().w(px(1.)).h(px(12.)).mx_0p5().bg(surfaces.line))
+                                    .child(
+                                        Icon::new(gpui::assets::IconName::Clock)
+                                            .with_size(px(13.))
+                                            .text_color(surfaces.sub),
+                                    )
+                            },
                         )
                         .when_some(timing.and_then(|t| t.elapsed), |d, elapsed| {
                             d.child(hint(elapsed_label(elapsed), cx))
@@ -511,6 +666,7 @@ impl Workspace {
         first: usize,
         entries: &[Entry],
         chat: &Chat,
+        search_match: Option<bool>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
@@ -518,6 +674,7 @@ impl Workspace {
         let mut tools = 0;
         let mut failed = 0;
         let mut interrupted = 0;
+        let mut active_tools = 0;
         for entry in entries {
             match entry {
                 Entry::Thought { .. } => thoughts += 1,
@@ -527,6 +684,13 @@ impl Workspace {
                         let tool = &chat.tools[id];
                         interrupted += usize::from(tool.interrupted.is_some());
                         failed += usize::from(tool.status == ToolCallStatus::Failed);
+                        active_tools += usize::from(
+                            tool.interrupted.is_none()
+                                && matches!(
+                                    tool.status,
+                                    ToolCallStatus::Pending | ToolCallStatus::InProgress
+                                ),
+                        );
                     }
                 }
                 Entry::Message(..) => {
@@ -535,9 +699,30 @@ impl Workspace {
             }
         }
         let title = match (thoughts, tools) {
+            (0, tools) if active_tools == 0 && failed == 0 && interrupted == 0 => {
+                format!("已完成 {tools} 项操作")
+            }
             (0, tools) => format!("调用 {tools} 个工具"),
             (thoughts, 0) => format!("思考 {thoughts} 次"),
             (thoughts, tools) => format!("思考 {thoughts} 次 · 调用 {tools} 个工具"),
+        };
+        let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
+        let status_badge: AnyElement = if failed > 0 {
+            Icon::new(gpui::assets::IconName::CircleAlert)
+                .with_size(px(15.))
+                .text_color(surfaces.negative)
+                .into_any_element()
+        } else if active_tools > 0 {
+            gpui::component::spinner::Spinner::new()
+                .icon(Icon::new(gpui::assets::IconName::LoaderCircle))
+                .with_size(px(15.))
+                .color(cx.theme().ring)
+                .into_any_element()
+        } else {
+            Icon::new(gpui::assets::IconName::CircleCheck)
+                .with_size(px(15.))
+                .text_color(surfaces.positive)
+                .into_any_element()
         };
         let open = chat
             .activity_expanded
@@ -556,22 +741,23 @@ impl Workspace {
                 row()
                     .w_full()
                     .min_w_0()
-                    .pl(hover_outset + SUMMARY_CHEVRON_LEFT)
+                    .pl(hover_outset)
                     .pr(hover_outset)
-                    .gap_1p5()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(activity_chevron(progress, cx))
+                    .gap_2()
+                    .text_sm()
+                    .text_color(surfaces.soft)
+                    .child(status_badge)
                     .child(
                         div()
                             .font_weight(FontWeight::MEDIUM)
                             .truncate()
                             .child(title),
                     )
+                    .child(activity_chevron(progress, cx))
                     .when(failed > 0, |d| {
                         d.child(
                             hint(format!("{failed} 项失败"), cx)
-                                .text_color(Surfaces::new(cx).negative)
+                                .text_color(surfaces.negative)
                                 .flex_shrink_0(),
                         )
                     })
@@ -594,6 +780,7 @@ impl Workspace {
                             text,
                             *expanded,
                             chat.generation,
+                            search_match,
                             window,
                             cx,
                         ),
@@ -604,7 +791,7 @@ impl Workspace {
                 Entry::Tools { ids, .. } => {
                     for (tool_index, id) in ids.iter().enumerate() {
                         entries_view = entries_view.child(activity_branch(
-                            self.activity_tool(id, chat, window, cx),
+                            self.activity_tool(id, chat, search_match, window, cx),
                             offset + 1 == entries.len() && tool_index + 1 == ids.len(),
                             cx,
                         ));
@@ -624,12 +811,14 @@ impl Workspace {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn activity_thought(
         &self,
         index: usize,
         text: &str,
         expanded: bool,
         generation: Uuid,
+        search_match: Option<bool>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -655,6 +844,14 @@ impl Workspace {
         // Use the same device-pixel edge for each strip's position and clip.
         let band_edge =
             |window: &Window, index| window.pixel_snap(fade_start + band_height * index as f32);
+        let thought_md = self.markdown_state_with_search(
+            (key.clone(), "thought-md"),
+            &text,
+            search_match,
+            false,
+            window,
+            cx,
+        );
         let thought = col()
             .id(("acp-thought", index))
             .role(Role::Document)
@@ -665,7 +862,7 @@ impl Workspace {
             .text_color(cx.theme().muted_foreground)
             .child(activity_content(
                 div().child(
-                    TextView::markdown(key.clone(), text.clone())
+                    TextView::new(&thought_md)
                         .markdown_extensions(crate::ui::math::extensions())
                         .scrollable(false)
                         .selectable(true)
@@ -682,10 +879,14 @@ impl Workspace {
             ))
             // Clip progressively fainter slices of the text, leaving the glass surface untouched.
             .when(fading, |d| {
-                let fade_text = window.use_keyed_state((key, "fade-text"), cx, |_, cx| {
-                    TextViewState::markdown(&text, cx)
-                });
-                fade_text.update(cx, |state, cx| state.set_text(&text, cx));
+                let fade_text = self.markdown_state_with_search(
+                    (key, "fade-text"),
+                    &text,
+                    search_match,
+                    false,
+                    window,
+                    cx,
+                );
                 d.children(
                     fade_opacities
                         .into_iter()
@@ -764,6 +965,7 @@ impl Workspace {
         &self,
         id: &ToolCallId,
         chat: &Chat,
+        search_match: Option<bool>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -782,8 +984,8 @@ impl Workspace {
             _ => cx.theme().ring,
         };
         let icon = match tool.kind {
-            ToolKind::Read => IconName::FileText,
-            ToolKind::Edit => IconName::FilePen,
+            ToolKind::Read => IconName::FileCode,
+            ToolKind::Edit => IconName::FilePenLine,
             ToolKind::Search => IconName::Search,
             ToolKind::Fetch => IconName::Globe,
             ToolKind::Execute => IconName::SquareTerminal,
@@ -792,9 +994,26 @@ impl Workspace {
         let key = SharedString::from(format!("tool-{}", id.0));
         let details = tool.has_details();
         let expanded = tool.expanded;
+        let title_el: AnyElement = if let Some(query) = self.chats.search_query(cx) {
+            let ranges = find_match_ranges(&title, &query);
+            if ranges.is_empty() {
+                title.clone().into_any_element()
+            } else {
+                let bg = search_highlight_bg(search_match == Some(true), cx);
+                let style = HighlightStyle {
+                    background_color: Some(bg),
+                    ..Default::default()
+                };
+                StyledText::new(title.clone())
+                    .with_highlights(ranges.into_iter().map(|r| (r, style)))
+                    .into_any_element()
+            }
+        } else {
+            title.clone().into_any_element()
+        };
         let header = activity_row()
             .child(activity_icon(icon, cx))
-            .child(div().flex_1().min_w_0().truncate().child(title.clone()))
+            .child(div().flex_1().min_w_0().truncate().child(title_el))
             .child(hint(status, cx).text_color(color).flex_shrink_0());
         let accessible = format!("{title} · {status}");
         let mut node = col().min_w_0();
@@ -828,11 +1047,139 @@ impl Workspace {
         }
         node
     }
+
+    fn markdown_state_with_search(
+        &self,
+        key: impl Into<ElementId>,
+        text: &str,
+        search_match: Option<bool>,
+        reveal_active: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<TextViewState> {
+        let key = key.into();
+        let state =
+            window.use_keyed_state(key.clone(), cx, |_, cx| TextViewState::markdown(text, cx));
+        state.update(cx, |s, cx| s.set_text(text, cx));
+        let applied = window.use_keyed_state((key, "search-highlight-applied"), cx, |_, _| {
+            Option::<AppliedSearchHighlight>::None
+        });
+        let query = self.chats.search_query(cx);
+        let is_active = search_match == Some(true);
+        let bg = query.as_ref().map(|_| search_highlight_bg(is_active, cx));
+        let reveal_seq = if reveal_active && is_active {
+            Some(self.chats.search_jump_seq())
+        } else {
+            None
+        };
+        let rendered = state.read(cx).rendered_text();
+        let desired = AppliedSearchHighlight {
+            rendered: rendered.clone(),
+            query: query.clone().unwrap_or_default(),
+            background: bg,
+            reveal_seq,
+        };
+        let needs_update = applied.read(cx).as_ref() != Some(&desired);
+        if needs_update {
+            let prev_reveal = applied.read(cx).as_ref().and_then(|a| a.reveal_seq);
+            applied.update(cx, |slot, _| *slot = Some(desired));
+            state.update(cx, |s, cx| {
+                if let (Some(q), Some(background)) = (query.as_deref(), bg) {
+                    let ranges = find_match_ranges(rendered.as_str(), q);
+                    let first = ranges.first().cloned();
+                    if ranges.is_empty() {
+                        s.clear_range_highlights(cx);
+                    } else {
+                        let _ = s.set_range_highlights(
+                            ranges
+                                .into_iter()
+                                .map(|r| RangeHighlight::new(r, background)),
+                            cx,
+                        );
+                    }
+                    if reveal_seq.is_some()
+                        && reveal_seq != prev_reveal
+                        && let Some(first_range) = first
+                    {
+                        let _ = s.reveal_range(first_range, cx);
+                    }
+                } else {
+                    s.clear_range_highlights(cx);
+                }
+            });
+        }
+        state
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct AppliedSearchHighlight {
+    rendered: RenderedText,
+    query: String,
+    background: Option<Hsla>,
+    reveal_seq: Option<u64>,
+}
+
+fn search_highlight_bg(is_active_row: bool, cx: &App) -> Hsla {
+    let dark = cx.theme().is_dark();
+    let alpha = match (is_active_row, dark) {
+        (true, true) => 0.48,
+        (true, false) => 0.36,
+        (false, true) => 0.24,
+        (false, false) => 0.18,
+    };
+    cx.theme().ring.opacity(alpha)
+}
+
+fn find_match_ranges(haystack: &str, query: &str) -> Vec<std::ops::Range<usize>> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() || haystack.is_empty() {
+        return Vec::new();
+    }
+    if haystack.is_ascii() && needle.is_ascii() {
+        let lower = haystack.to_ascii_lowercase();
+        let mut ranges = Vec::new();
+        let mut offset = 0;
+        while let Some(pos) = lower[offset..].find(&needle) {
+            let start = offset + pos;
+            let end = start + needle.len();
+            ranges.push(start..end);
+            offset = end;
+        }
+        return ranges;
+    }
+    let mut lower = String::with_capacity(haystack.len());
+    let mut byte_map: Vec<(usize, usize)> = Vec::with_capacity(haystack.len());
+    for (orig_start, ch) in haystack.char_indices() {
+        let orig_end = orig_start + ch.len_utf8();
+        for lc in ch.to_lowercase() {
+            let before = lower.len();
+            lower.push(lc);
+            for _ in before..lower.len() {
+                byte_map.push((orig_start, orig_end));
+            }
+        }
+    }
+    let mut ranges = Vec::new();
+    let mut offset = 0;
+    while let Some(pos) = lower[offset..].find(&needle) {
+        let start_in_lower = offset + pos;
+        let end_in_lower = start_in_lower + needle.len();
+        if let (Some(&(orig_start, _)), Some(&(_, orig_end))) = (
+            byte_map.get(start_in_lower),
+            byte_map.get(end_in_lower.saturating_sub(1)),
+        ) && orig_start < orig_end
+            && haystack.is_char_boundary(orig_start)
+            && haystack.is_char_boundary(orig_end)
+        {
+            ranges.push(orig_start..orig_end);
+        }
+        offset = end_in_lower;
+    }
+    ranges
 }
 
 const ACTIVITY_CHEVRON_SIZE: Pixels = px(13.);
-// The chevron path starts inside its icon box. Align the visible stroke with the chat column.
-const SUMMARY_CHEVRON_LEFT: Pixels = px(-4.);
 
 fn activity_progress(id: ElementId, open: bool, window: &mut Window, cx: &mut App) -> f32 {
     transition(
@@ -877,8 +1224,8 @@ fn activity_content(content: Div, cap: Option<Pixels>, measured: Entity<Pixels>)
 
 fn activity_branch(content: impl IntoElement, last: bool, cx: &App) -> Div {
     let line = cx.theme().border;
-    let spine_left = SUMMARY_CHEVRON_LEFT + (ACTIVITY_CHEVRON_SIZE - px(1.)) / 2.;
-    let branch_width = px(11.);
+    let spine_left = px(7.);
+    let branch_width = px(13.);
     col()
         .relative()
         .min_w_0()
@@ -891,13 +1238,13 @@ fn activity_branch(content: impl IntoElement, last: bool, cx: &App) -> Div {
                 .top_0()
                 .w(px(1.))
                 .bg(line)
-                .map(|d| if last { d.h(px(13.)) } else { d.bottom_0() }),
+                .map(|d| if last { d.h(px(15.)) } else { d.bottom_0() }),
         )
         .child(
             div()
                 .absolute()
                 .left(spine_left)
-                .top(px(12.))
+                .top(px(14.))
                 .w(branch_width)
                 .h(px(1.))
                 .bg(line),
@@ -906,7 +1253,7 @@ fn activity_branch(content: impl IntoElement, last: bool, cx: &App) -> Div {
 }
 
 fn activity_row() -> Div {
-    row().w_full().min_w_0().h(px(25.)).gap_2().px_2().text_sm()
+    row().w_full().min_w_0().h(px(28.)).gap_2().px_2().text_sm()
 }
 
 fn activity_button(id: impl Into<ElementId>) -> Button {
@@ -914,7 +1261,7 @@ fn activity_button(id: impl Into<ElementId>) -> Button {
         .ghost()
         .small()
         .w_full()
-        .h(px(25.))
+        .h(px(28.))
         .px_0()
         .rounded_md()
 }
@@ -1190,5 +1537,61 @@ mod tests {
             Entry::Thought { text, expanded: true, .. }, Entry::Tools { .. },
             Entry::Thought { expanded: false, .. },
         ] if text == "第一段第二段"));
+    }
+
+    #[test]
+    fn searches_transcript_rows_across_messages_thoughts_and_tools() {
+        let mut chat = Chat::default();
+        chat.message(RoleInChat::User, None, "Hello World".into());
+        chat.message(RoleInChat::Thought, None, "checking cargo".into());
+        chat.tool_update(ToolCall::new("t1", "Run cargo test").into());
+        chat.message(RoleInChat::Agent, None, "All done!".into());
+        chat.transcript.sync(&chat.entries, false);
+
+        assert_eq!(
+            chat.transcript
+                .search_rows(&chat.entries, &chat.tools, "hello"),
+            vec![0]
+        );
+        assert_eq!(
+            chat.transcript
+                .search_rows(&chat.entries, &chat.tools, "CARGO"),
+            vec![1]
+        );
+        assert_eq!(
+            chat.transcript
+                .search_rows(&chat.entries, &chat.tools, "done"),
+            vec![2]
+        );
+        assert!(
+            chat.transcript
+                .search_rows(&chat.entries, &chat.tools, "   ")
+                .is_empty()
+        );
+
+        assert!(chat.transcript.list.is_following_tail());
+        chat.transcript.scroll_to_row(0);
+        assert!(!chat.transcript.list.is_following_tail());
+        assert_eq!(chat.transcript.list.logical_scroll_top().item_ix, 0);
+        chat.transcript.scroll_to_row(2);
+        assert!(!chat.transcript.list.is_following_tail());
+        assert_eq!(chat.transcript.list.logical_scroll_top().item_ix, 2);
+    }
+
+    #[test]
+    fn finds_case_insensitive_unicode_match_ranges() {
+        let ranges = super::find_match_ranges("PNG 解码与 base64 解码测试", "解码");
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(&"PNG 解码与 base64 解码测试"[ranges[0].clone()], "解码");
+        assert_eq!(&"PNG 解码与 base64 解码测试"[ranges[1].clone()], "解码");
+
+        let ascii = super::find_match_ranges("Cargo clippy and CARGO test", "cargo");
+        assert_eq!(ascii, vec![0..5, 17..22]);
+
+        // Multi-byte lowercase expansion (Turkish İ -> i + combining dot) must stay on UTF-8 char boundaries.
+        let turkish = "İstanbul test";
+        let t_ranges = super::find_match_ranges(turkish, "test");
+        assert_eq!(t_ranges.len(), 1);
+        assert_eq!(&turkish[t_ranges[0].clone()], "test");
     }
 }

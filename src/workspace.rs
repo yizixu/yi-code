@@ -5,7 +5,10 @@ use crate::{
     store::{Bot, Checkout, Library, PermissionMode, Store},
 };
 use anyhow::{Context, Result, ensure};
-use std::{collections::HashMap, path::PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+};
 
 #[derive(Clone, Debug)]
 pub enum Command {
@@ -15,6 +18,8 @@ pub enum Command {
     SelectWorkspace(usize, usize),
     SelectSession(String),
     CloseSession(String),
+    CloseSessionAvoid(String, HashSet<String>),
+    CloseSessionsAvoid(Vec<String>, HashSet<String>),
     NewWorkspace(usize, String, Checkout),
     EditWorkspace(String, String, Checkout),
     DeleteWorkspace(String),
@@ -26,9 +31,19 @@ pub enum Command {
     CommitCliDraft(String),
     File(git::Change),
     Stage(String, git::Change),
+    StageBatch(String, Vec<String>),
+    UnstageBatch(String, Vec<String>),
+    StageAll(String),
+    UnstageAll(String),
+    Discard(String, git::Change),
+    DiscardBatch(String, Vec<git::Change>),
+    CheckoutBranch(String, String, bool),
+    GitPull(String),
+    GitPush(String),
     Review(String),
     Commit(git::Review, String),
     Archive(String, bool),
+    RenameSession(String, String),
     Delete(String),
     SaveAcp(String, SavedSession, uuid::Uuid),
     SavePermissionMode(
@@ -48,7 +63,10 @@ pub struct View {
     pub workspace_error: Option<String>,
     pub is_git: bool,
     pub branch: String,
+    pub branches: Vec<String>,
+    pub commits: Vec<git::CommitSummary>,
     pub files: Vec<git::Change>,
+    pub file_stats: HashMap<git::Change, (usize, usize)>,
     pub file: Option<git::Change>,
     pub review: Option<git::Review>,
     pub head: String,
@@ -77,7 +95,18 @@ impl Backend {
         let refresh_directory = matches!(cmd, Command::Refresh);
         let refresh_git = matches!(
             cmd,
-            Command::RefreshGit | Command::Stage(..) | Command::Commit(..)
+            Command::RefreshGit
+                | Command::Stage(..)
+                | Command::StageBatch(..)
+                | Command::UnstageBatch(..)
+                | Command::StageAll(_)
+                | Command::UnstageAll(_)
+                | Command::Discard(..)
+                | Command::DiscardBatch(..)
+                | Command::CheckoutBranch(..)
+                | Command::GitPull(_)
+                | Command::GitPush(_)
+                | Command::Commit(..)
         );
         let result = self.apply(cmd);
         let workspace_changed = self.view.library.workspace().map(|w| &w.id)
@@ -116,8 +145,11 @@ impl Backend {
             self.view.review = None;
             self.view.git_error.clear();
             self.view.branch.clear();
+            self.view.branches.clear();
+            self.view.commits.clear();
             self.view.head.clear();
             self.view.files.clear();
+            self.view.file_stats.clear();
             self.view.patch = std::sync::Arc::default();
         }
         if refresh_git {
@@ -138,6 +170,12 @@ impl Backend {
             }
             Command::SelectSession(slug) => self.store.select_session(&slug)?,
             Command::CloseSession(slug) => self.store.close_session(&slug)?,
+            Command::CloseSessionAvoid(slug, avoid) => {
+                self.store.close_session_avoid(&slug, &avoid)?
+            }
+            Command::CloseSessionsAvoid(slugs, avoid) => {
+                self.store.close_sessions_avoid(&slugs, &avoid)?
+            }
             Command::NewWorkspace(project, name, checkout) => {
                 self.store.create_workspace(project, name, checkout)?;
                 self.local();
@@ -186,6 +224,67 @@ impl Backend {
                 );
                 self.view.file = Some(file);
             }
+            Command::StageBatch(slug, paths) => {
+                self.view.notice.clear();
+                let dir = self.checked_git_dir(&slug)?;
+                let count = paths.len();
+                git::stage_files(&dir, &paths)?;
+                self.view.notice = format!("已批量暂存 {count} 个文件");
+            }
+            Command::UnstageBatch(slug, paths) => {
+                self.view.notice.clear();
+                let dir = self.checked_git_dir(&slug)?;
+                let count = paths.len();
+                git::unstage_files(&dir, &paths)?;
+                self.view.notice = format!("已批量取消暂存 {count} 个文件");
+            }
+            Command::StageAll(slug) => {
+                self.view.notice.clear();
+                let dir = self.checked_git_dir(&slug)?;
+                git::stage_all(&dir)?;
+                self.view.notice = "已暂存全部变更".into();
+            }
+            Command::UnstageAll(slug) => {
+                self.view.notice.clear();
+                let dir = self.checked_git_dir(&slug)?;
+                git::unstage_all(&dir)?;
+                self.view.notice = "已取消全部暂存".into();
+            }
+            Command::Discard(slug, file) => {
+                self.view.notice.clear();
+                let dir = self.checked_git_dir(&slug)?;
+                git::discard(&dir, &file)?;
+                self.view.notice = format!("已丢弃改动 · {}", file.path);
+            }
+            Command::DiscardBatch(slug, files) => {
+                self.view.notice.clear();
+                let dir = self.checked_git_dir(&slug)?;
+                let count = files.len();
+                git::discard_files(&dir, &files)?;
+                self.view.notice = format!("已批量丢弃 {count} 个文件的改动");
+            }
+            Command::CheckoutBranch(slug, branch, create) => {
+                self.view.notice.clear();
+                let dir = self.checked_git_dir(&slug)?;
+                git::checkout_branch(&dir, &branch, create)?;
+                self.view.notice = if create {
+                    format!("已创建并切换到分支 · {}", branch.trim())
+                } else {
+                    format!("已切换到分支 · {}", branch.trim())
+                };
+            }
+            Command::GitPull(slug) => {
+                self.view.notice.clear();
+                let dir = self.checked_git_dir(&slug)?;
+                let summary = git::pull(&dir)?;
+                self.view.notice = format!("拉取成功 · {summary}");
+            }
+            Command::GitPush(slug) => {
+                self.view.notice.clear();
+                let dir = self.checked_git_dir(&slug)?;
+                let summary = git::push(&dir)?;
+                self.view.notice = format!("推送成功 · {summary}");
+            }
             Command::Review(slug) => {
                 self.view.notice.clear();
                 self.view.review = None;
@@ -213,6 +312,10 @@ impl Backend {
                     "已重新打开会话"
                 }
                 .into();
+            }
+            Command::RenameSession(slug, name) => {
+                self.store.rename_session(&slug, name)?;
+                self.view.notice = "会话已重命名".into();
             }
             Command::Delete(slug) => {
                 self.store.delete_session(&slug)?;
@@ -259,8 +362,11 @@ impl Backend {
         let v = &mut self.view;
         v.git_error.clear();
         v.branch.clear();
+        v.branches.clear();
+        v.commits.clear();
         v.head.clear();
         v.files.clear();
+        v.file_stats.clear();
         v.patch = std::sync::Arc::default();
         let Some(dir) = v.work_dir.as_deref().filter(|_| v.is_git) else {
             v.file = None;
@@ -269,8 +375,11 @@ impl Backend {
         };
         let result = (|| -> Result<()> {
             v.branch = git::branch(dir)?;
+            v.branches = git::branches(dir).unwrap_or_default();
+            v.commits = git::recent_commits(dir, 12).unwrap_or_default();
             v.head = git::head_summary(dir)?;
             v.files = git::changes(dir)?;
+            v.file_stats = git::change_stats(dir, &v.files);
             let chosen = v
                 .file
                 .as_ref()

@@ -144,6 +144,21 @@ pub(super) fn detect_trigger(text: &str, cursor: usize) -> Option<Trigger> {
     }
 }
 
+pub(super) fn append_mention_trigger(current: &str) -> (String, bool) {
+    if matches!(
+        detect_trigger(current, current.len()),
+        Some(trigger) if trigger.kind == TriggerKind::Mention && trigger.query.is_empty()
+    ) {
+        return (current.to_owned(), false);
+    }
+    let next = if current.is_empty() || current.ends_with(char::is_whitespace) {
+        format!("{current}@")
+    } else {
+        format!("{current} @")
+    };
+    (next, true)
+}
+
 pub(super) fn byte_offset_to_position(text: &str, offset: usize) -> Position {
     let offset = offset.min(text.len());
     let mut line = 0u32;
@@ -753,6 +768,26 @@ mod tests {
             })
         );
         assert_eq!(detect_trigger("# 标题", "# 标题".len()), None);
+    }
+
+    #[::core::prelude::v1::test]
+    fn appends_mention_trigger_and_detects_at_end() {
+        for (input, expected, expected_changed) in [
+            ("", "@", true),
+            ("看看", "看看 @", true),
+            ("看看 ", "看看 @", true),
+            ("第一行\n", "第一行\n@", true),
+            ("@", "@", false),
+            ("看看 @", "看看 @", false),
+        ] {
+            let (next, changed) = append_mention_trigger(input);
+            assert_eq!(next, expected);
+            assert_eq!(changed, expected_changed);
+            let trigger = detect_trigger(&next, next.len()).expect("mention trigger");
+            assert_eq!(trigger.kind, TriggerKind::Mention);
+            assert_eq!(trigger.query, "");
+            assert_eq!(trigger.range, (next.len() - 1)..next.len());
+        }
     }
 
     #[::core::prelude::v1::test]

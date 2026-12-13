@@ -1,0 +1,2373 @@
+use super::{attachments::DraftKind, *};
+use crate::acp::{ContextUsage, TokenBreakdown};
+use gpui::{
+    ClipboardItem,
+    assets::IconName as Asset,
+    component::{popover::Popover, progress::Progress},
+};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+const INSTRUCTION_CANDIDATES: &[&str] = &[
+    "AGENTS.md",
+    "CLAUDE.md",
+    "GEMINI.md",
+    ".cursorrules",
+    ".github/copilot-instructions.md",
+    ".codex/instructions.md",
+];
+
+const PREVIEW_TOUCHED_FILES: usize = 6;
+const PREVIEW_GIT_CHANGES: usize = 6;
+const PREVIEW_COMMANDS: usize = 5;
+const PREVIEW_HOST_PROMPT_LINES: usize = 5;
+const PREVIEW_HOST_PROMPT_CHARS: usize = 320;
+const MAX_PROMPT_PREVIEW_CHARS: usize = 4_000;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum DetailsSection {
+    TouchedFiles,
+    GitChanges,
+    Commands,
+    HostPrompt,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum DetailsTab {
+    #[default]
+    Overview,
+    Context,
+    Prompts,
+}
+
+impl DetailsTab {
+    const ALL: [Self; 3] = [Self::Overview, Self::Context, Self::Prompts];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Overview => "概览",
+            Self::Context => "上下文",
+            Self::Prompts => "提示词",
+        }
+    }
+}
+
+#[derive(Default)]
+struct TranscriptStats {
+    user_messages: usize,
+    agent_messages: usize,
+    thought_blocks: usize,
+    tool_total: usize,
+    tool_running: usize,
+    tool_failed: usize,
+    image_attachments: usize,
+    user_chars: usize,
+    agent_chars: usize,
+    thought_chars: usize,
+    total_elapsed: Duration,
+    prompts: Vec<PromptRecord>,
+    touched_files: Vec<String>,
+}
+
+struct PromptRecord {
+    index: usize,
+    text: String,
+    ended_at: Option<chrono::DateTime<chrono::Local>>,
+    steer: Option<SteerStatus>,
+    images: usize,
+}
+
+impl TranscriptStats {
+    fn from_chat(chat: Option<&Chat>) -> Self {
+        let Some(chat) = chat else {
+            return Self::default();
+        };
+        let mut stats = Self::default();
+        for entry in &chat.entries {
+            match entry {
+                Entry::Message(RoleInChat::User, _, text, details) => {
+                    stats.user_messages += 1;
+                    stats.user_chars += text.chars().count();
+                    let images = details.as_ref().map_or(0, |d| d.images.len());
+                    stats.image_attachments += images;
+                    stats.prompts.push(PromptRecord {
+                        index: stats.user_messages,
+                        text: text.clone(),
+                        ended_at: details.as_ref().and_then(|d| d.ended_at),
+                        steer: details.as_ref().and_then(|d| d.steer),
+                        images,
+                    });
+                }
+                Entry::Message(RoleInChat::Agent, _, text, details) => {
+                    stats.agent_messages += 1;
+                    stats.agent_chars += text.chars().count();
+                    if let Some(elapsed) = details.as_ref().and_then(|d| d.elapsed) {
+                        stats.total_elapsed += elapsed;
+                    }
+                }
+                Entry::Message(RoleInChat::Thought, _, text, _) => {
+                    stats.thought_blocks += 1;
+                    stats.thought_chars += text.chars().count();
+                }
+                Entry::Thought { text, .. } => {
+                    stats.thought_blocks += 1;
+                    stats.thought_chars += text.chars().count();
+                }
+                Entry::Tools { .. } => {}
+            }
+        }
+        let mut seen = HashSet::new();
+        for tool in chat.tools.values() {
+            stats.tool_total += 1;
+            match tool.status {
+                ToolCallStatus::Pending | ToolCallStatus::InProgress => stats.tool_running += 1,
+                ToolCallStatus::Failed => stats.tool_failed += 1,
+                _ => {}
+            }
+            for path in tool.paths() {
+                let normalized = normalize_tool_path(&path);
+                if normalized.as_os_str().is_empty() {
+                    continue;
+                }
+                let text = normalized.to_string_lossy().replace('\\', "/");
+                let key = text.to_ascii_lowercase();
+                if seen.insert(key) {
+                    stats.touched_files.push(text);
+                }
+            }
+        }
+        stats.touched_files.sort();
+        stats
+    }
+
+    fn total_chars(&self, injected_chars: usize) -> usize {
+        self.user_chars + self.agent_chars + self.thought_chars + injected_chars
+    }
+}
+
+fn format_tokens(count: u64) -> String {
+    if count >= 1_000_000 {
+        format!("{:.2}M", count as f64 / 1_000_000.0)
+    } else if count >= 10_000 {
+        format!("{:.1}k", count as f64 / 1_000.0)
+    } else if count >= 1_000 {
+        format!("{:.2}k", count as f64 / 1_000.0)
+    } else {
+        count.to_string()
+    }
+}
+
+fn format_tokens_exact(count: u64) -> String {
+    let digits = count.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (idx, ch) in digits.chars().rev().enumerate() {
+        if idx > 0 && idx % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out.chars().rev().collect()
+}
+
+fn estimate_tokens_from_text(text: &str) -> u64 {
+    let mut cjk = 0u64;
+    let mut other = 0u64;
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            other += 1;
+        } else {
+            cjk += 1;
+        }
+    }
+    // Rough heuristic: ~1 token per 4 ASCII chars, ~0.7 token per CJK/non-ASCII char.
+    (other.div_ceil(4) + (cjk * 7).div_ceil(10)).max(u64::from(!text.trim().is_empty()))
+}
+
+fn estimate_tokens_from_chars(chars: usize) -> u64 {
+    if chars == 0 {
+        return 0;
+    }
+    (chars as u64).div_ceil(3)
+}
+
+fn format_elapsed_short(elapsed: Duration) -> String {
+    let secs = elapsed.as_secs();
+    if secs == 0 {
+        let ms = elapsed.as_millis();
+        if ms == 0 {
+            "—".into()
+        } else {
+            format!("{ms}ms")
+        }
+    } else if secs < 60 {
+        format!("{secs}s")
+    } else {
+        let mins = secs / 60;
+        let rem = secs % 60;
+        if mins < 60 {
+            format!("{mins}m {rem}s")
+        } else {
+            let hours = mins / 60;
+            let rem_mins = mins % 60;
+            format!("{hours}h {rem_mins}m")
+        }
+    }
+}
+
+fn format_cost(amount: f64, currency: Option<&str>) -> String {
+    match currency {
+        Some("USD") | Some("usd") | None => format!("${amount:.4}"),
+        Some(code) => format!("{amount:.4} {code}"),
+    }
+}
+
+fn format_time(time: chrono::DateTime<chrono::Local>) -> String {
+    let today = chrono::Local::now().date_naive();
+    if time.date_naive() == today {
+        time.format("%H:%M:%S").to_string()
+    } else {
+        time.format("%m/%d %H:%M").to_string()
+    }
+}
+
+fn phase_label(phase: &Phase) -> &'static str {
+    match phase {
+        Phase::Offline => "离线",
+        Phase::Connecting => "连接中",
+        Phase::LoadingConfig => "加载配置中",
+        Phase::Saving => "保存会话中",
+        Phase::RestoringMode => "恢复权限模式中",
+        Phase::SwitchingMode => "切换权限模式中",
+        Phase::SwitchingModel => "切换模型中",
+        Phase::Idle => "就绪",
+        Phase::Prompting => "生成中",
+        Phase::Cancelling => "取消中",
+    }
+}
+
+fn restore_label(restore: Option<acp::Restore>, has_saved: bool) -> &'static str {
+    match restore {
+        Some(acp::Restore::Load) => "加载完整历史 (load)",
+        Some(acp::Restore::Resume) => "恢复远端线程 (resume)",
+        Some(acp::Restore::Unavailable) => "仅当前连接（不支持恢复）",
+        None if has_saved => "已持久化（待恢复）",
+        None => "新会话",
+    }
+}
+
+fn selected_choice_label(config: Option<&Arc<SelectConfig>>) -> Option<(String, Option<String>)> {
+    let config = config?;
+    let current = config.current.0.as_ref();
+    let choice = config
+        .choices
+        .iter()
+        .find(|choice| choice.value == config.current);
+    let name = choice
+        .map(|choice| choice.name.clone())
+        .unwrap_or_else(|| current.to_owned());
+    let detail = choice
+        .and_then(|choice| choice.description.clone())
+        .or_else(|| (name != current).then(|| current.to_owned()));
+    Some((name, detail))
+}
+
+fn usage_bar_color(ratio_pct: f32, surfaces: &Surfaces, cx: &App) -> Hsla {
+    if ratio_pct >= 90.0 {
+        surfaces.negative
+    } else if ratio_pct >= 75.0 {
+        surfaces.warning
+    } else {
+        cx.theme().ring
+    }
+}
+
+fn usage_percent(usage: &ContextUsage) -> Option<(f32, u64, u64)> {
+    let used = usage.context_used?;
+    let size = usage.context_size.filter(|&size| size > 0)?;
+    let pct = ((used as f64 / size as f64) * 100.0).clamp(0.0, 100.0) as f32;
+    Some((pct, used, size))
+}
+
+fn truncate_preview(text: &str, max_chars: usize) -> (String, bool) {
+    let count = text.chars().count();
+    if count <= max_chars {
+        (text.to_owned(), false)
+    } else {
+        let truncated: String = text.chars().take(max_chars).collect();
+        (format!("{truncated}\n…（已截断，完整内容请点复制）"), true)
+    }
+}
+
+fn preview_lines(text: &str, max_lines: usize, max_chars: usize) -> (String, bool) {
+    let lines: Vec<&str> = text.lines().collect();
+    let over_lines = lines.len() > max_lines;
+    let joined = if over_lines {
+        lines[..max_lines].join("\n")
+    } else {
+        text.to_owned()
+    };
+    if joined.chars().count() > max_chars {
+        let clipped: String = joined.chars().take(max_chars).collect();
+        (format!("{clipped}…"), true)
+    } else if over_lines {
+        (format!("{joined}\n…"), true)
+    } else {
+        (joined, false)
+    }
+}
+
+fn normalize_tool_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"))
+        && let Ok(url) = url::Url::parse(trimmed)
+        && let Ok(path) = url.to_file_path()
+    {
+        return dunce::simplified(&path).to_path_buf();
+    }
+    let decoded = percent_encoding::percent_decode_str(trimmed)
+        .decode_utf8()
+        .ok();
+    let text = decoded.as_deref().unwrap_or(trimmed);
+    let stripped = text
+        .strip_prefix('/')
+        .or_else(|| text.strip_prefix('\\'))
+        .filter(|rest| {
+            matches!(
+                rest.as_bytes(),
+                [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic()
+            )
+        })
+        .unwrap_or(text);
+    #[cfg(windows)]
+    let normalized = PathBuf::from(stripped.replace('/', "\\"));
+    #[cfg(not(windows))]
+    let normalized = PathBuf::from(stripped);
+    dunce::simplified(&normalized).to_path_buf()
+}
+
+fn resolve_workspace_file(raw: &str, work_dir: Option<&Path>) -> Option<Arc<Path>> {
+    let path = normalize_tool_path(raw);
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    let candidate = if path.is_absolute() {
+        path
+    } else {
+        work_dir?.join(path)
+    };
+    Some(Arc::from(dunce::simplified(&candidate)))
+}
+
+fn display_relative_path(raw: &str, work_dir: Option<&Path>) -> (String, bool) {
+    let normalized = normalize_tool_path(raw);
+    let normalized_str = normalized.to_string_lossy().replace('\\', "/");
+    if let Some(work_dir) = work_dir {
+        let base = dunce::simplified(work_dir)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let base_trimmed = base.trim_end_matches('/');
+        if normalized_str.len() > base_trimmed.len()
+            && normalized_str[..base_trimmed.len()].eq_ignore_ascii_case(base_trimmed)
+            && normalized_str.as_bytes().get(base_trimmed.len()) == Some(&b'/')
+        {
+            return (normalized_str[base_trimmed.len() + 1..].to_owned(), true);
+        }
+    }
+    let in_workspace = !normalized.is_absolute();
+    (normalized_str, in_workspace)
+}
+
+fn scan_instruction_files(dir: &Path) -> Vec<String> {
+    INSTRUCTION_CANDIDATES
+        .iter()
+        .filter(|rel| dir.join(rel).is_file())
+        .map(|rel| (*rel).to_owned())
+        .collect()
+}
+
+fn section_title(
+    label: impl Into<SharedString>,
+    count: Option<String>,
+    surfaces: &Surfaces,
+) -> Div {
+    row()
+        .justify_between()
+        .gap_2()
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(surfaces.sub)
+                .child(label.into()),
+        )
+        .when_some(count, |d, badge| {
+            d.child(div().text_xs().text_color(surfaces.mut_fg).child(badge))
+        })
+}
+
+fn details_card(surfaces: &Surfaces) -> Div {
+    col()
+        .w_full()
+        .p_3()
+        .gap_2()
+        .rounded(px(10.))
+        .bg(surfaces.card)
+        .border_1()
+        .border_color(surfaces.line)
+}
+
+fn copy_icon_button(id: impl Into<ElementId>, text: String, tooltip: &'static str) -> Button {
+    Button::new(id.into())
+        .ghost()
+        .xsmall()
+        .size(px(22.))
+        .flex_shrink_0()
+        .rounded(px(6.))
+        .icon(Asset::Copy)
+        .accessibility_label(tooltip)
+        .tooltip(tooltip)
+        .on_click(move |_, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+        })
+}
+
+fn kv_row(
+    id: impl Into<SharedString>,
+    label: &'static str,
+    value: String,
+    mono: bool,
+    copy_value: Option<String>,
+    surfaces: &Surfaces,
+    cx: &App,
+) -> Div {
+    let id = id.into();
+    row()
+        .w_full()
+        .min_w_0()
+        .justify_between()
+        .gap_3()
+        .text_xs()
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_color(surfaces.mut_fg)
+                .child(label),
+        )
+        .child(
+            row()
+                .flex_1()
+                .min_w_0()
+                .justify_end()
+                .gap_1()
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(surfaces.soft)
+                        .when(mono, |d| d.font_family(cx.theme().mono_font_family.clone()))
+                        .child(value),
+                )
+                .when_some(copy_value, |d, copy| {
+                    d.child(copy_icon_button(
+                        SharedString::from(format!("details-copy-{id}")),
+                        copy,
+                        "复制",
+                    ))
+                }),
+        )
+}
+
+fn metric_chip(label: &'static str, value: String, surfaces: &Surfaces, cx: &App) -> Div {
+    col()
+        .flex_1()
+        .min_w(px(72.))
+        .px_2()
+        .py_1p5()
+        .gap_0p5()
+        .rounded(px(8.))
+        .bg(surfaces.inset)
+        .border_1()
+        .border_color(surfaces.line)
+        .child(
+            div()
+                .text_size(px(11.))
+                .text_color(surfaces.mut_fg)
+                .child(label),
+        )
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_color(cx.theme().foreground)
+                .truncate()
+                .child(value),
+        )
+}
+
+fn token_breakdown_grid(
+    title: &'static str,
+    breakdown: &TokenBreakdown,
+    surfaces: &Surfaces,
+    cx: &App,
+) -> Div {
+    let cache_rate = (breakdown.input > 0 && breakdown.cached_input > 0).then(|| {
+        format!(
+            "缓存命中 {:.0}%",
+            (breakdown.cached_input as f64 / breakdown.input as f64 * 100.0).min(100.0)
+        )
+    });
+    col()
+        .gap_1p5()
+        .child(section_title(title, cache_rate, surfaces))
+        .child(
+            row()
+                .w_full()
+                .flex_wrap()
+                .gap_1p5()
+                .child(metric_chip(
+                    "总计",
+                    format_tokens(breakdown.total),
+                    surfaces,
+                    cx,
+                ))
+                .child(metric_chip(
+                    "输入",
+                    format_tokens(breakdown.input),
+                    surfaces,
+                    cx,
+                ))
+                .child(metric_chip(
+                    "缓存读",
+                    format_tokens(breakdown.cached_input),
+                    surfaces,
+                    cx,
+                ))
+                .when(breakdown.cache_write > 0, |d| {
+                    d.child(metric_chip(
+                        "缓存写",
+                        format_tokens(breakdown.cache_write),
+                        surfaces,
+                        cx,
+                    ))
+                })
+                .child(metric_chip(
+                    "输出",
+                    format_tokens(breakdown.output),
+                    surfaces,
+                    cx,
+                ))
+                .when(breakdown.reasoning > 0, |d| {
+                    d.child(metric_chip(
+                        "思考",
+                        format_tokens(breakdown.reasoning),
+                        surfaces,
+                        cx,
+                    ))
+                }),
+        )
+}
+
+impl Workspace {
+    pub(super) fn refresh_instruction_files(&mut self, cx: &mut Context<Self>) {
+        let dir = self.view.work_dir.clone();
+        self.chats.instruction_files_dir = dir.clone();
+        self.chats.instruction_files = dir
+            .as_deref()
+            .map(scan_instruction_files)
+            .unwrap_or_default();
+        cx.notify();
+    }
+
+    pub(in crate::ui) fn session_details_button(
+        &self,
+        task: &Conversation,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
+        let slug = task.slug.clone();
+        let chat = self.chats.tasks.get(&task.slug);
+        let usage_pct = chat.and_then(|chat| usage_percent(&chat.usage));
+        let tooltip = match usage_pct {
+            Some((pct, used, size)) => format!(
+                "会话详情 · 上下文 {pct:.0}% ({} / {})",
+                format_tokens(used),
+                format_tokens(size),
+            ),
+            None => "会话详情 · 上下文、配置与提示词".to_owned(),
+        };
+        let icon_color = usage_pct.and_then(|(pct, _, _)| {
+            if pct >= 90.0 {
+                Some(surfaces.negative)
+            } else if pct >= 75.0 {
+                Some(surfaces.warning)
+            } else {
+                None
+            }
+        });
+        let trigger_icon = match icon_color {
+            Some(color) => Icon::new(Asset::Info).text_color(color),
+            None => Icon::new(Asset::Info),
+        };
+        let weak_open = cx.weak_entity();
+        let weak_content = cx.weak_entity();
+        let popover_bg = cx.theme().popover;
+        let line = surfaces.line;
+        let shadow = Surfaces::pane_shadow(cx);
+
+        Popover::new(SharedString::from(format!("session-details-{slug}")))
+            .anchor(Anchor::TopRight)
+            .offset(px(6.))
+            .p_0()
+            .w(px(464.))
+            .bg(popover_bg)
+            .rounded(px(14.))
+            .border_1()
+            .border_color(line)
+            .shadow(shadow)
+            .trigger(
+                Button::new(SharedString::from(format!("session-details-btn-{slug}")))
+                    .ghost()
+                    .small()
+                    .size(px(30.))
+                    .flex_shrink_0()
+                    .rounded(px(8.))
+                    .icon(trigger_icon)
+                    .accessibility_label("会话详情")
+                    .tooltip(tooltip),
+            )
+            .on_open_change(move |open, _, cx| {
+                if *open {
+                    let _ = weak_open.update(cx, |workspace, cx| {
+                        workspace.refresh_instruction_files(cx);
+                    });
+                }
+            })
+            .content(move |_, _, cx| {
+                let Some(workspace) = weak_content.upgrade() else {
+                    return div().into_any_element();
+                };
+                workspace
+                    .read(cx)
+                    .render_session_details(&slug, weak_content.clone(), cx)
+                    .into_any_element()
+            })
+    }
+
+    fn resolve_session_context(
+        &self,
+        slug: &str,
+    ) -> Option<(&Conversation, Option<String>, Option<PathBuf>)> {
+        if let Some((project, workspace, task)) = self.view.library.session_workspace(slug) {
+            let scope = if project.name() == workspace.name {
+                workspace.name.clone()
+            } else {
+                format!("{} / {}", project.name(), workspace.name)
+            };
+            let dir = if self
+                .view
+                .library
+                .workspace()
+                .is_some_and(|active| active.id == workspace.id)
+            {
+                self.view
+                    .work_dir
+                    .clone()
+                    .or_else(|| Some(workspace.directory(project).to_path_buf()))
+            } else {
+                Some(workspace.directory(project).to_path_buf())
+            };
+            return Some((task, Some(scope), dir));
+        }
+        let task = self
+            .view
+            .library
+            .sessions()
+            .find(|session| session.slug == slug)?;
+        let dir = self
+            .view
+            .work_dir
+            .clone()
+            .or_else(|| task.acp.as_ref().map(|saved| saved.cwd.clone()));
+        Some((task, None, dir))
+    }
+
+    fn preview_injected_prompt(&self, slug: &str, agent: Agent) -> Option<(String, bool)> {
+        if let Some(prompt) = self
+            .chats
+            .tasks
+            .get(slug)
+            .and_then(|chat| chat.injected_prompt.as_ref())
+        {
+            return Some((prompt.clone(), true));
+        }
+        let workspace_id = self
+            .view
+            .library
+            .session_workspace(slug)
+            .map(|(_, workspace, _)| workspace.id.as_str())?;
+        let host = self
+            .cli_dir
+            .as_ref()
+            .and_then(|dir| yi_code::cli::HostContext::new(dir, workspace_id, slug))?;
+        let text = match agent {
+            Agent::CodexChat => host.instructions(),
+            Agent::AntigravityChat => host.prompt_prefix(),
+        };
+        Some((text, false))
+    }
+
+    fn build_session_summary_markdown(
+        &self,
+        task: &Conversation,
+        scope: Option<&str>,
+        work_dir: Option<&Path>,
+        chat: Option<&Chat>,
+        stats: &TranscriptStats,
+        injected: Option<&str>,
+    ) -> String {
+        let mut lines = Vec::new();
+        lines.push(format!("# 会话详情 · {}", task.name));
+        lines.push(format!("- 供应商：{}", task.agent.name()));
+        lines.push(format!("- 本地会话 ID：`{}`", task.slug));
+        let saved = task
+            .acp
+            .as_ref()
+            .or_else(|| chat.and_then(|c| c.session.as_ref()));
+        if let Some(saved) = saved {
+            lines.push(format!("- 供应商会话 ID：`{}`", saved.id.0));
+        }
+        if let Some(scope) = scope {
+            lines.push(format!("- 工作区：{scope}"));
+        }
+        if let Some(dir) = work_dir {
+            lines.push(format!("- 工作目录：`{}`", dir.display()));
+        }
+        if self.view.is_git && !self.view.branch.is_empty() {
+            lines.push(format!("- Git 分支：`{}`", self.view.branch));
+        }
+        if let Some((model, detail)) = selected_choice_label(chat.and_then(|c| c.models.as_ref())) {
+            let suffix = detail.map_or(String::new(), |d| format!(" ({d})"));
+            lines.push(format!("- 模型：{model}{suffix}"));
+        }
+        if let Some((thought, _)) = selected_choice_label(chat.and_then(|c| c.thoughts.as_ref())) {
+            lines.push(format!("- 思考深度：{thought}"));
+        }
+        if let Some((mode, _)) = selected_choice_label(chat.and_then(|c| c.modes.as_ref())) {
+            lines.push(format!("- 权限模式：{mode}"));
+        }
+        if let Some(usage) = chat.map(|c| &c.usage) {
+            if let Some((pct, used, size)) = usage_percent(usage) {
+                lines.push(format!("- 上下文窗口：{used} / {size} tokens ({pct:.1}%)"));
+            }
+            if let Some(total) = &usage.total {
+                lines.push(format!(
+                    "- 累计 Token：总计 {}（输入 {} / 缓存 {} / 输出 {} / 思考 {}）",
+                    total.total, total.input, total.cached_input, total.output, total.reasoning
+                ));
+            }
+        }
+        lines.push(format!(
+            "- 对话统计：{} 条提问 · {} 条回复 · {} 次工具调用 · 耗时 {}",
+            stats.user_messages,
+            stats.agent_messages,
+            stats.tool_total,
+            format_elapsed_short(stats.total_elapsed),
+        ));
+        if let Some(injected) = injected {
+            lines.push(String::new());
+            lines.push("## 注入提示词".into());
+            lines.push(injected.to_owned());
+        }
+        if !stats.prompts.is_empty() {
+            lines.push(String::new());
+            lines.push("## 用户提示词".into());
+            for record in &stats.prompts {
+                lines.push(format!("### #{}", record.index));
+                lines.push(record.text.clone());
+            }
+        }
+        lines.join("\n")
+    }
+
+    pub(super) fn export_chat_markdown(&self, slug: &str) -> Option<(String, String)> {
+        let (task, scope, work_dir) = self.resolve_session_context(slug)?;
+        let chat = self.chats.tasks.get(&task.slug);
+        let mut lines = Vec::new();
+        lines.push(format!("# {}", task.name));
+        lines.push(String::new());
+        lines.push(format!("- 供应商：{}", task.agent.name()));
+        lines.push(format!("- 会话 ID：`{}`", task.slug));
+        if let Some(scope) = scope {
+            lines.push(format!("- 工作区：{scope}"));
+        }
+        if let Some(dir) = work_dir {
+            lines.push(format!("- 工作目录：`{}`", dir.display()));
+        }
+        lines.push(format!(
+            "- 导出时间：{}",
+            chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
+        ));
+        lines.push(String::new());
+        lines.push("---".into());
+        lines.push(String::new());
+        if let Some(chat) = chat {
+            for entry in &chat.entries {
+                match entry {
+                    Entry::Message(RoleInChat::User, _, text, _) => {
+                        lines.push("## 用户".into());
+                        lines.push(String::new());
+                        lines.push(text.clone());
+                        lines.push(String::new());
+                    }
+                    Entry::Message(RoleInChat::Agent, _, text, _) => {
+                        lines.push(format!("## {}", task.agent.name()));
+                        lines.push(String::new());
+                        lines.push(text.clone());
+                        lines.push(String::new());
+                    }
+                    Entry::Message(RoleInChat::Thought, _, text, _)
+                    | Entry::Thought { text, .. } => {
+                        if !text.trim().is_empty() {
+                            lines.push("<details><summary>思考过程</summary>".into());
+                            lines.push(String::new());
+                            lines.push(text.clone());
+                            lines.push(String::new());
+                            lines.push("</details>".into());
+                            lines.push(String::new());
+                        }
+                    }
+                    Entry::Tools { ids } => {
+                        for id in ids {
+                            if let Some(tool) = chat.tools.get(id) {
+                                lines.push(format!("- 工具：`{}`", tool.title));
+                            }
+                        }
+                        lines.push(String::new());
+                    }
+                }
+            }
+        }
+        let safe_name: String = task
+            .name
+            .chars()
+            .map(|ch| {
+                if matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+                    || ch.is_control()
+                {
+                    '_'
+                } else {
+                    ch
+                }
+            })
+            .collect();
+        let filename = format!("{}.md", safe_name.trim().trim_matches('.'));
+        let filename = if filename == ".md" {
+            format!("{}.md", task.slug)
+        } else {
+            filename
+        };
+        Some((filename, lines.join("\n")))
+    }
+
+    pub(super) fn export_chat_to_file(
+        &self,
+        slug: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((filename, content)) = self.export_chat_markdown(slug) else {
+            window.push_notification(notification::Notification::error("找不到要导出的会话"), cx);
+            return;
+        };
+        let default_dir = self
+            .view
+            .work_dir
+            .clone()
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let rx = cx.prompt_for_new_path(&default_dir, Some(&filename));
+        window
+            .spawn(cx, async move |cx| {
+                let Ok(Ok(Some(path))) = rx.await else {
+                    return;
+                };
+                let write_res = std::fs::write(&path, content);
+                let _ = cx.update(|window, cx| match write_res {
+                    Ok(()) => window.push_notification(
+                        notification::Notification::success(format!("已导出到 {}", path.display()))
+                            .title("导出 Markdown"),
+                        cx,
+                    ),
+                    Err(err) => window.push_notification(
+                        notification::Notification::error(format!("导出失败（{err}）")),
+                        cx,
+                    ),
+                });
+            })
+            .detach();
+    }
+
+    fn render_session_details(&self, slug: &str, weak: WeakEntity<Self>, cx: &App) -> Div {
+        let surfaces = Surfaces::new(cx);
+        let Some((task, scope, work_dir)) = self.resolve_session_context(slug) else {
+            return col().p_4().child(hint("当前会话不可用或已归档。", cx));
+        };
+        let chat = self.chats.tasks.get(&task.slug);
+        let queue = self
+            .chats
+            .queues
+            .as_ref()
+            .ok()
+            .and_then(|q| q.get(&task.slug));
+        let status = self.chats.session_status(task);
+        let stats = TranscriptStats::from_chat(chat);
+        let injected = self.preview_injected_prompt(&task.slug, task.agent);
+        let active_tab = self.chats.details_tab;
+        let summary_md = self.build_session_summary_markdown(
+            task,
+            scope.as_deref(),
+            work_dir.as_deref(),
+            chat,
+            &stats,
+            injected.as_ref().map(|(text, _)| text.as_str()),
+        );
+
+        let header = col()
+            .px_3p5()
+            .pt_3()
+            .pb_2p5()
+            .gap_2p5()
+            .border_b_1()
+            .border_color(surfaces.line)
+            .child(
+                row()
+                    .w_full()
+                    .min_w_0()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        row()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_2()
+                            .child(agent_icon(task.agent, cx).with_size(px(16.)))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().foreground)
+                                    .child("会话详情"),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(surfaces.mut_fg)
+                                    .child(task.name.clone()),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .flex_shrink_0()
+                            .gap_1p5()
+                            .child(
+                                row()
+                                    .px_2()
+                                    .py_0p5()
+                                    .gap_1()
+                                    .rounded_full()
+                                    .bg(surfaces.over)
+                                    .border_1()
+                                    .border_color(surfaces.line)
+                                    .text_size(px(11.))
+                                    .text_color(surfaces.soft)
+                                    .child(navigation::status_icon(status, px(12.), cx))
+                                    .child(status.label()),
+                            )
+                            .child({
+                                let export_slug = task.slug.clone();
+                                let weak = weak.clone();
+                                Button::new(SharedString::from(format!(
+                                    "details-export-md-{}",
+                                    task.slug
+                                )))
+                                .ghost()
+                                .xsmall()
+                                .size(px(22.))
+                                .flex_shrink_0()
+                                .rounded(px(6.))
+                                .icon(Asset::Download)
+                                .accessibility_label("导出对话为 Markdown")
+                                .tooltip("导出对话为 Markdown")
+                                .on_click(
+                                    move |_, window, cx| {
+                                        let _ = weak.update(cx, |workspace, cx| {
+                                            workspace.export_chat_to_file(&export_slug, window, cx);
+                                        });
+                                    },
+                                )
+                            })
+                            .child(copy_icon_button(
+                                SharedString::from(format!("details-copy-all-{}", task.slug)),
+                                summary_md,
+                                "复制完整会话详情 (Markdown)",
+                            )),
+                    ),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .p_0p5()
+                    .gap_1()
+                    .rounded(px(9.))
+                    .bg(surfaces.inset)
+                    .border_1()
+                    .border_color(surfaces.line)
+                    .children(DetailsTab::ALL.into_iter().map(|tab| {
+                        let selected = active_tab == tab;
+                        let weak = weak.clone();
+                        let label = match tab {
+                            DetailsTab::Prompts if !stats.prompts.is_empty() => {
+                                format!("{} ({})", tab.label(), stats.prompts.len())
+                            }
+                            DetailsTab::Context
+                                if !stats.touched_files.is_empty()
+                                    || !self.chats.instruction_files.is_empty() =>
+                            {
+                                let count =
+                                    stats.touched_files.len() + self.chats.instruction_files.len();
+                                format!("{} ({count})", tab.label())
+                            }
+                            _ => tab.label().to_owned(),
+                        };
+                        let hover_bg = surfaces.over;
+                        let soft_fg = surfaces.soft;
+                        div()
+                            .id(SharedString::from(format!(
+                                "session-details-tab-{}",
+                                tab.label()
+                            )))
+                            .flex_1()
+                            .h(px(26.))
+                            .px_2()
+                            .rounded(px(7.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .cursor_pointer()
+                            .when(selected, |d| {
+                                d.bg(surfaces.tint)
+                                    .border_1()
+                                    .border_color(surfaces.accent_edge)
+                                    .text_color(cx.theme().ring)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                            })
+                            .when(!selected, |d| {
+                                d.text_color(surfaces.sub)
+                                    .hover(move |s| s.bg(hover_bg).text_color(soft_fg))
+                            })
+                            .on_click(move |_, _, cx| {
+                                let _ = weak.update(cx, |workspace, cx| {
+                                    workspace.chats.details_tab = tab;
+                                    cx.notify();
+                                });
+                            })
+                            .child(label)
+                    })),
+            );
+
+        let body_content = match active_tab {
+            DetailsTab::Overview => self.render_details_overview(
+                task,
+                scope.as_deref(),
+                work_dir.as_deref(),
+                chat,
+                queue,
+                &stats,
+                injected.as_ref().map(|(text, _)| text.as_str()),
+                &surfaces,
+                cx,
+            ),
+            DetailsTab::Context => self.render_details_context(
+                task,
+                work_dir.as_deref(),
+                chat,
+                &stats,
+                weak.clone(),
+                &surfaces,
+                cx,
+            ),
+            DetailsTab::Prompts => self.render_details_prompts(
+                task,
+                chat,
+                queue,
+                &stats,
+                injected,
+                weak.clone(),
+                &surfaces,
+                cx,
+            ),
+        };
+
+        col().w_full().min_w_0().child(header).child(
+            scroll_edges::VerticalScroll::new(
+                body_content
+                    .id(SharedString::from(format!(
+                        "session-details-scroll-{}-{}",
+                        task.slug,
+                        active_tab.label()
+                    )))
+                    .p_3p5()
+                    .gap_3(),
+            )
+            .scrollbar()
+            .max_h(px(520.)),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_details_overview(
+        &self,
+        task: &Conversation,
+        scope: Option<&str>,
+        work_dir: Option<&Path>,
+        chat: Option<&Chat>,
+        queue: Option<&VecDeque<QueuedMessage>>,
+        stats: &TranscriptStats,
+        injected: Option<&str>,
+        surfaces: &Surfaces,
+        cx: &App,
+    ) -> Div {
+        let phase = chat.map_or(&Phase::Offline, |c| &c.phase);
+        let usage = chat.map(|c| &c.usage);
+        let saved = task
+            .acp
+            .as_ref()
+            .or_else(|| chat.and_then(|c| c.session.as_ref()));
+        let injected_chars = injected.map_or(0, |s| s.chars().count());
+        let total_chars = stats.total_chars(injected_chars);
+
+        // 1. Context window & token usage card
+        let usage_card = {
+            let mut card = details_card(surfaces);
+            if let Some(usage) = usage
+                && let Some((pct, used, size)) = usage_percent(usage)
+            {
+                let color = usage_bar_color(pct, surfaces, cx);
+                card = card
+                    .child(section_title(
+                        "上下文窗口",
+                        Some(format!(
+                            "{} / {} ({pct:.1}%)",
+                            format_tokens(used),
+                            format_tokens(size),
+                        )),
+                        surfaces,
+                    ))
+                    .child(
+                        Progress::new(SharedString::from(format!(
+                            "details-context-progress-{}",
+                            task.slug
+                        )))
+                        .small()
+                        .value(pct)
+                        .color(color)
+                        .accessibility_label(format!("上下文占用 {pct:.1}%")),
+                    )
+                    .child(
+                        row()
+                            .justify_between()
+                            .text_size(px(11.))
+                            .text_color(surfaces.mut_fg)
+                            .child(format!(
+                                "已用 {} tokens · 剩余 {}",
+                                format_tokens_exact(used),
+                                format_tokens(size.saturating_sub(used)),
+                            ))
+                            .when_some(usage.cost_amount, |d, amount| {
+                                d.child(format!(
+                                    "费用 {}",
+                                    format_cost(amount, usage.cost_currency.as_deref())
+                                ))
+                            }),
+                    );
+                if let Some(total) = usage.total.as_ref().or(usage.last.as_ref()) {
+                    card = card.child(
+                        row()
+                            .w_full()
+                            .flex_wrap()
+                            .gap_1p5()
+                            .child(metric_chip(
+                                "累计输入",
+                                format_tokens(total.input),
+                                surfaces,
+                                cx,
+                            ))
+                            .child(metric_chip(
+                                "缓存命中",
+                                format_tokens(total.cached_input),
+                                surfaces,
+                                cx,
+                            ))
+                            .child(metric_chip(
+                                "累计输出",
+                                format_tokens(total.output),
+                                surfaces,
+                                cx,
+                            ))
+                            .when(total.reasoning > 0, |d| {
+                                d.child(metric_chip(
+                                    "思考 Token",
+                                    format_tokens(total.reasoning),
+                                    surfaces,
+                                    cx,
+                                ))
+                            }),
+                    );
+                }
+            } else if let Some(breakdown) = usage.and_then(|u| u.total.as_ref().or(u.last.as_ref()))
+            {
+                card = card.child(token_breakdown_grid(
+                    "Token 用量（未上报窗口上限）",
+                    breakdown,
+                    surfaces,
+                    cx,
+                ));
+            } else {
+                let est_tokens = estimate_tokens_from_chars(total_chars);
+                card = card
+                    .child(section_title(
+                        "上下文窗口",
+                        Some("等待运行时上报".into()),
+                        surfaces,
+                    ))
+                    .child(
+                        row()
+                            .w_full()
+                            .gap_1p5()
+                            .child(metric_chip(
+                                "本地估算",
+                                format!("~{} tok", format_tokens(est_tokens)),
+                                surfaces,
+                                cx,
+                            ))
+                            .child(metric_chip(
+                                "会话文本",
+                                format!("{} 字", format_tokens_exact(total_chars as u64)),
+                                surfaces,
+                                cx,
+                            ))
+                            .child(metric_chip(
+                                "注入提示词",
+                                format!("{} 字", format_tokens_exact(injected_chars as u64)),
+                                surfaces,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(surfaces.mut_fg)
+                            .child("首轮对话产生 Token 事件后将自动显示精确上下文占用与分布。"),
+                    );
+            }
+            card
+        };
+
+        // 2. Runtime & model configuration
+        let model_info = selected_choice_label(chat.and_then(|c| c.models.as_ref()));
+        let thought_info = selected_choice_label(chat.and_then(|c| c.thoughts.as_ref()));
+        let speed_info = selected_choice_label(chat.and_then(|c| c.speeds.as_ref()));
+        let mode_info = selected_choice_label(chat.and_then(|c| c.modes.as_ref())).or_else(|| {
+            task.permission_mode
+                .as_ref()
+                .map(|m| (m.value.0.to_string(), None))
+        });
+
+        let runtime_card = details_card(surfaces)
+            .child(section_title(
+                "运行时与配置",
+                Some(phase_label(phase).into()),
+                surfaces,
+            ))
+            .child(kv_row(
+                "provider",
+                "供应商",
+                task.agent.name().to_owned(),
+                false,
+                None,
+                surfaces,
+                cx,
+            ))
+            .child(kv_row(
+                "model",
+                "当前模型",
+                model_info
+                    .as_ref()
+                    .map(|(name, detail)| match detail {
+                        Some(detail) if !detail.is_empty() && detail != name => {
+                            format!("{name} · {detail}")
+                        }
+                        _ => name.clone(),
+                    })
+                    .unwrap_or_else(|| "连接后加载".into()),
+                false,
+                model_info.map(|(name, _)| name),
+                surfaces,
+                cx,
+            ))
+            .when_some(thought_info, |d, (name, _)| {
+                d.child(kv_row(
+                    "thought",
+                    "思考深度",
+                    name,
+                    false,
+                    None,
+                    surfaces,
+                    cx,
+                ))
+            })
+            .when_some(speed_info, |d, (name, _)| {
+                d.child(kv_row("speed", "响应速度", name, false, None, surfaces, cx))
+            })
+            .when_some(mode_info, |d, (name, detail)| {
+                let text = match detail {
+                    Some(detail) if !detail.is_empty() => format!("{name} ({detail})"),
+                    _ => name,
+                };
+                d.child(kv_row("mode", "权限模式", text, false, None, surfaces, cx))
+            })
+            .child(kv_row(
+                "restore",
+                "恢复策略",
+                restore_label(chat.and_then(|c| c.restore), saved.is_some()).to_owned(),
+                false,
+                None,
+                surfaces,
+                cx,
+            ))
+            .when_some(chat.and_then(|c| c.connected_at), |d, time| {
+                d.child(kv_row(
+                    "connected",
+                    "本次连接",
+                    format_time(time),
+                    true,
+                    None,
+                    surfaces,
+                    cx,
+                ))
+            })
+            .when_some(chat.and_then(|c| c.last_activity_at), |d, time| {
+                d.child(kv_row(
+                    "activity",
+                    "最近活动",
+                    format_time(time),
+                    true,
+                    None,
+                    surfaces,
+                    cx,
+                ))
+            });
+
+        // 3. Session identity & workspace metadata
+        let saved_id = saved.map(|s| s.id.0.to_string());
+        let dir_text = work_dir.map(|d| d.display().to_string());
+        let identity_card = details_card(surfaces)
+            .child(section_title("标识与工作区", None, surfaces))
+            .child(kv_row(
+                "slug",
+                "本地 ID",
+                task.slug.clone(),
+                true,
+                Some(task.slug.clone()),
+                surfaces,
+                cx,
+            ))
+            .child(kv_row(
+                "provider-id",
+                "远端线程 ID",
+                saved_id.clone().unwrap_or_else(|| "尚未分配".into()),
+                true,
+                saved_id,
+                surfaces,
+                cx,
+            ))
+            .child(kv_row(
+                "scope",
+                "所属工作区",
+                scope.unwrap_or("独立对话").to_owned(),
+                false,
+                None,
+                surfaces,
+                cx,
+            ))
+            .when_some(dir_text, |d, path| {
+                d.child(kv_row(
+                    "work-dir",
+                    "工作目录",
+                    path.clone(),
+                    true,
+                    Some(path),
+                    surfaces,
+                    cx,
+                ))
+            })
+            .when(self.view.is_git && !self.view.branch.is_empty(), |d| {
+                d.child(kv_row(
+                    "branch",
+                    "Git 分支",
+                    format!("{}（{} 处变更）", self.view.branch, self.view.files.len()),
+                    true,
+                    Some(self.view.branch.clone()),
+                    surfaces,
+                    cx,
+                ))
+            });
+
+        // 4. Activity stats
+        let pending_approvals = chat.map_or(0, |c| c.permissions.len());
+        let pending_questions = chat.map_or(0, |c| c.questions.len());
+        let queued_count = queue.map_or(0, VecDeque::len);
+        let tool_value = if stats.tool_failed > 0 {
+            format!("{} ({} 失败)", stats.tool_total, stats.tool_failed)
+        } else if stats.tool_running > 0 {
+            format!("{} ({} 运行)", stats.tool_total, stats.tool_running)
+        } else {
+            stats.tool_total.to_string()
+        };
+        let elapsed_summary = (!stats.total_elapsed.is_zero())
+            .then(|| format!("累计耗时 {}", format_elapsed_short(stats.total_elapsed)));
+        let stats_card = details_card(surfaces)
+            .child(section_title("对话活动统计", elapsed_summary, surfaces))
+            .child(
+                row()
+                    .w_full()
+                    .flex_wrap()
+                    .gap_1p5()
+                    .child(metric_chip(
+                        "提问",
+                        stats.user_messages.to_string(),
+                        surfaces,
+                        cx,
+                    ))
+                    .child(metric_chip(
+                        "回复",
+                        stats.agent_messages.to_string(),
+                        surfaces,
+                        cx,
+                    ))
+                    .child(metric_chip(
+                        "思考",
+                        stats.thought_blocks.to_string(),
+                        surfaces,
+                        cx,
+                    ))
+                    .child(metric_chip("工具", tool_value, surfaces, cx)),
+            )
+            .when(
+                pending_approvals > 0
+                    || pending_questions > 0
+                    || queued_count > 0
+                    || chat.and_then(|c| c.error.as_ref()).is_some(),
+                |d| {
+                    d.child(
+                        row()
+                            .flex_wrap()
+                            .gap_1p5()
+                            .when(pending_approvals > 0, |r| {
+                                r.child(status_pill(
+                                    format!("待审批 {pending_approvals}"),
+                                    surfaces.warning,
+                                    surfaces,
+                                ))
+                            })
+                            .when(pending_questions > 0, |r| {
+                                r.child(status_pill(
+                                    format!("待回答 {pending_questions}"),
+                                    surfaces.warning,
+                                    surfaces,
+                                ))
+                            })
+                            .when(queued_count > 0, |r| {
+                                r.child(status_pill(
+                                    format!("排队 {queued_count}"),
+                                    cx.theme().ring,
+                                    surfaces,
+                                ))
+                            })
+                            .when(chat.and_then(|c| c.error.as_ref()).is_some(), |r| {
+                                r.child(status_pill("存在错误".into(), surfaces.negative, surfaces))
+                            }),
+                    )
+                },
+            );
+
+        col()
+            .child(usage_card)
+            .child(runtime_card)
+            .child(identity_card)
+            .child(stats_card)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_details_context(
+        &self,
+        task: &Conversation,
+        work_dir: Option<&Path>,
+        chat: Option<&Chat>,
+        stats: &TranscriptStats,
+        weak: WeakEntity<Self>,
+        surfaces: &Surfaces,
+        cx: &App,
+    ) -> Div {
+        let mut container = col();
+
+        // 1. Detailed token breakdown (last vs total)
+        if let Some(usage) = chat.map(|c| &c.usage)
+            && (usage.last.is_some() || usage.total.is_some())
+        {
+            let mut card = details_card(surfaces);
+            if let Some(last) = &usage.last {
+                card = card.child(token_breakdown_grid("最近一轮上下文", last, surfaces, cx));
+            }
+            if let Some(total) = &usage.total {
+                card = card.child(token_breakdown_grid("会话累计消耗", total, surfaces, cx));
+            }
+            container = container.child(card);
+        }
+
+        // 2. Workspace instruction / rules files
+        let instructions_card = {
+            let mut card = details_card(surfaces).child(section_title(
+                "工作区规则与指令文件",
+                Some(format!("{} 个", self.chats.instruction_files.len())),
+                surfaces,
+            ));
+            if self.chats.instruction_files.is_empty() {
+                card = card.child(div().text_xs().text_color(surfaces.mut_fg).child(
+                    "未在当前工作目录检测到 AGENTS.md / CLAUDE.md / GEMINI.md 等规则文件。",
+                ));
+            } else {
+                for (idx, rel) in self.chats.instruction_files.iter().enumerate() {
+                    let target = work_dir.map(|dir| Arc::<Path>::from(dir.join(rel)));
+                    card = card.child(clickable_file_row(
+                        SharedString::from(format!("details-rule-{idx}-{}", task.slug)),
+                        rel.clone(),
+                        None,
+                        target,
+                        weak.clone(),
+                        surfaces,
+                        cx,
+                    ));
+                }
+            }
+            card
+        };
+        container = container.child(instructions_card);
+
+        // 3. Files touched by tools during this session
+        let touched_card = {
+            let total = stats.touched_files.len();
+            let expanded = self
+                .chats
+                .details_expanded
+                .contains(&DetailsSection::TouchedFiles);
+            let mut card = details_card(surfaces).child(section_title(
+                "本会话涉及的文件",
+                Some(format!("{total} 个")),
+                surfaces,
+            ));
+            if total == 0 {
+                card = card.child(
+                    div()
+                        .text_xs()
+                        .text_color(surfaces.mut_fg)
+                        .child("当前会话的工具调用尚未读取或修改文件。"),
+                );
+            } else {
+                let mut rows: Vec<(bool, String, Option<Arc<Path>>)> = stats
+                    .touched_files
+                    .iter()
+                    .map(|raw| {
+                        let (display, in_workspace) = display_relative_path(raw, work_dir);
+                        let target = resolve_workspace_file(raw, work_dir);
+                        (in_workspace, display, target)
+                    })
+                    .collect();
+                rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                let limit = if expanded {
+                    rows.len()
+                } else {
+                    PREVIEW_TOUCHED_FILES
+                };
+                card =
+                    card.child(col().gap_0p5().children(
+                        rows.into_iter().take(limit).enumerate().map(
+                            |(idx, (_, display, target))| {
+                                clickable_file_row(
+                                    SharedString::from(format!(
+                                        "details-touched-{idx}-{}",
+                                        task.slug
+                                    )),
+                                    display,
+                                    None,
+                                    target,
+                                    weak.clone(),
+                                    surfaces,
+                                    cx,
+                                )
+                            },
+                        ),
+                    ));
+                if total > PREVIEW_TOUCHED_FILES {
+                    card = card.child(section_expand_button(
+                        SharedString::from(format!("details-toggle-touched-{}", task.slug)),
+                        expanded,
+                        format!("展开全部 {total} 个文件"),
+                        DetailsSection::TouchedFiles,
+                        weak.clone(),
+                        surfaces,
+                    ));
+                }
+            }
+            card
+        };
+        container = container.child(touched_card);
+
+        // 4. Current Git modified files in workspace
+        if self.view.is_git {
+            let total = self.view.files.len();
+            let expanded = self
+                .chats
+                .details_expanded
+                .contains(&DetailsSection::GitChanges);
+            let mut git_card = details_card(surfaces).child(section_title(
+                "工作区 Git 变更上下文",
+                Some(format!("{total} 处")),
+                surfaces,
+            ));
+            if total == 0 {
+                git_card = git_card.child(
+                    div()
+                        .text_xs()
+                        .text_color(surfaces.mut_fg)
+                        .child("工作区当前干净，没有未提交修改。"),
+                );
+            } else {
+                let limit = if expanded { total } else { PREVIEW_GIT_CHANGES };
+                git_card = git_card.child(
+                    col()
+                        .gap_0p5()
+                        .children(self.view.files.iter().take(limit).enumerate().map(
+                            |(idx, change)| {
+                                let target = work_dir.map(|dir| {
+                                    Arc::<Path>::from(dunce::simplified(&dir.join(&change.path)))
+                                });
+                                let badge = format!("{} · {}", change.status, change.area.title());
+                                clickable_file_row(
+                                    SharedString::from(format!("details-git-{idx}-{}", task.slug)),
+                                    change.path.clone(),
+                                    Some(badge),
+                                    target,
+                                    weak.clone(),
+                                    surfaces,
+                                    cx,
+                                )
+                            },
+                        )),
+                );
+                if total > PREVIEW_GIT_CHANGES {
+                    git_card = git_card.child(section_expand_button(
+                        SharedString::from(format!("details-toggle-git-{}", task.slug)),
+                        expanded,
+                        format!("展开全部 {total} 处变更"),
+                        DetailsSection::GitChanges,
+                        weak.clone(),
+                        surfaces,
+                    ));
+                }
+            }
+            container = container.child(git_card);
+        }
+
+        // 5. Attachments (history + draft)
+        let drafts = chat.map_or(&[][..], |c| c.draft_attachments.as_slice());
+        if !drafts.is_empty() || stats.image_attachments > 0 {
+            let mut card = details_card(surfaces).child(section_title(
+                "附件上下文",
+                Some(format!(
+                    "历史图 {} · 待发 {}",
+                    stats.image_attachments,
+                    drafts.len()
+                )),
+                surfaces,
+            ));
+            for draft in drafts {
+                let (label, detail) = match &draft.kind {
+                    DraftKind::Image(img, _) => (
+                        img.name.clone(),
+                        format!("{}×{} · {}", img.width, img.height, img.mime_type),
+                    ),
+                    DraftKind::File(file, _) => (file.name.clone(), file.uri.clone()),
+                };
+                card = card.child(
+                    row()
+                        .w_full()
+                        .min_w_0()
+                        .justify_between()
+                        .gap_2()
+                        .text_xs()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(surfaces.soft)
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(11.))
+                                .text_color(surfaces.mut_fg)
+                                .child(detail),
+                        ),
+                );
+            }
+            container = container.child(card);
+        }
+
+        // 6. Available slash commands & skills
+        let commands = chat.map_or(&[][..], |c| c.available_commands.as_slice());
+        let commands_expanded = self
+            .chats
+            .details_expanded
+            .contains(&DetailsSection::Commands);
+        let mut cmd_card = details_card(surfaces).child(section_title(
+            "可用命令与技能",
+            Some(format!("{} 个", commands.len())),
+            surfaces,
+        ));
+        if commands.is_empty() {
+            cmd_card = cmd_card.child(
+                div()
+                    .text_xs()
+                    .text_color(surfaces.mut_fg)
+                    .child("当前运行时未上报额外斜杠命令。"),
+            );
+        } else {
+            let limit = if commands_expanded {
+                commands.len()
+            } else {
+                PREVIEW_COMMANDS
+            };
+            cmd_card = cmd_card.child(col().gap_1p5().children(commands.iter().take(limit).map(
+                |cmd| {
+                    col()
+                        .w_full()
+                        .min_w_0()
+                        .px_2p5()
+                        .py_2()
+                        .gap_1()
+                        .rounded(px(8.))
+                        .bg(surfaces.inset)
+                        .border_1()
+                        .border_color(surfaces.line)
+                        .child(
+                            row().child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded(px(5.))
+                                    .bg(cx.theme().ring.opacity(0.1))
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(cx.theme().ring)
+                                    .child(format!("/{}", cmd.name)),
+                            ),
+                        )
+                        .when(!cmd.description.trim().is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .line_height(rems(1.45))
+                                    .text_color(surfaces.sub)
+                                    .child(cmd.description.clone()),
+                            )
+                        })
+                },
+            )));
+            if commands.len() > PREVIEW_COMMANDS {
+                cmd_card = cmd_card.child(section_expand_button(
+                    SharedString::from(format!("details-toggle-commands-{}", task.slug)),
+                    commands_expanded,
+                    format!("展开全部 {} 个命令", commands.len()),
+                    DetailsSection::Commands,
+                    weak.clone(),
+                    surfaces,
+                ));
+            }
+        }
+        container = container.child(cmd_card);
+
+        container
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_details_prompts(
+        &self,
+        task: &Conversation,
+        chat: Option<&Chat>,
+        queue: Option<&VecDeque<QueuedMessage>>,
+        stats: &TranscriptStats,
+        injected: Option<(String, bool)>,
+        weak: WeakEntity<Self>,
+        surfaces: &Surfaces,
+        cx: &App,
+    ) -> Div {
+        let mut container = col();
+
+        // 1. System / Host injected prompt
+        let injection_mode = match task.agent {
+            Agent::CodexChat => "developerInstructions",
+            Agent::AntigravityChat => "首条消息前缀",
+        };
+        let host_expanded = self
+            .chats
+            .details_expanded
+            .contains(&DetailsSection::HostPrompt);
+        let mut system_card = details_card(surfaces);
+        if let Some((text, active)) = injected {
+            let chars = text.chars().count();
+            let est_tok = estimate_tokens_from_text(&text);
+            let status_note = if active {
+                "已注入"
+            } else {
+                "连接时注入"
+            };
+            let (collapsed_preview, can_expand) =
+                preview_lines(&text, PREVIEW_HOST_PROMPT_LINES, PREVIEW_HOST_PROMPT_CHARS);
+            let display_text = if host_expanded || !can_expand {
+                truncate_preview(&text, MAX_PROMPT_PREVIEW_CHARS).0
+            } else {
+                collapsed_preview
+            };
+            system_card = system_card
+                .child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            row()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(surfaces.sub)
+                                        .child("宿主注入提示词"),
+                                )
+                                .child(status_pill(
+                                    injection_mode.to_owned(),
+                                    cx.theme().ring,
+                                    surfaces,
+                                )),
+                        )
+                        .child(
+                            row()
+                                .gap_1()
+                                .child(
+                                    div().text_size(px(11.)).text_color(surfaces.mut_fg).child(
+                                        format!("{status_note} · {chars} 字 · ~{est_tok} tok"),
+                                    ),
+                                )
+                                .child(copy_icon_button(
+                                    SharedString::from(format!("details-copy-host-{}", task.slug)),
+                                    text,
+                                    "复制宿主注入提示词",
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .p_2p5()
+                        .rounded(px(8.))
+                        .bg(surfaces.inset)
+                        .border_1()
+                        .border_color(surfaces.line)
+                        .text_size(px(11.5))
+                        .line_height(rems(1.45))
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_color(surfaces.soft)
+                        .child(display_text),
+                )
+                .when(can_expand, |d| {
+                    d.child(section_expand_button(
+                        SharedString::from(format!("details-toggle-host-{}", task.slug)),
+                        host_expanded,
+                        "展开完整提示词".to_owned(),
+                        DetailsSection::HostPrompt,
+                        weak.clone(),
+                        surfaces,
+                    ))
+                });
+        } else {
+            system_card = system_card
+                .child(section_title(
+                    "宿主注入提示词",
+                    Some("未启用".into()),
+                    surfaces,
+                ))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(surfaces.mut_fg)
+                        .child("未检测到同目录 yi.exe CLI 宿主上下文，本次会话无宿主提示词注入。"),
+                );
+        }
+        container = container.child(system_card);
+
+        // 2. User prompts history
+        let mut history_card = details_card(surfaces).child(section_title(
+            "用户提示词记录",
+            Some(format!(
+                "{} 条 · {} 字",
+                stats.prompts.len(),
+                format_tokens_exact(stats.user_chars as u64)
+            )),
+            surfaces,
+        ));
+        if stats.prompts.is_empty() {
+            history_card = history_card.child(
+                div()
+                    .text_xs()
+                    .text_color(surfaces.mut_fg)
+                    .child("当前会话还没有已发送的用户提示词。"),
+            );
+        } else {
+            for record in &stats.prompts {
+                let chars = record.text.chars().count();
+                let est_tok = estimate_tokens_from_text(&record.text);
+                let (preview, _) = truncate_preview(&record.text, MAX_PROMPT_PREVIEW_CHARS);
+                history_card = history_card.child(
+                    col()
+                        .w_full()
+                        .p_2p5()
+                        .gap_1p5()
+                        .rounded(px(8.))
+                        .bg(surfaces.inset)
+                        .border_1()
+                        .border_color(surfaces.line)
+                        .child(
+                            row()
+                                .w_full()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    row()
+                                        .flex_wrap()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .font_family(cx.theme().mono_font_family.clone())
+                                                .text_color(cx.theme().foreground)
+                                                .child(format!("#{}", record.index)),
+                                        )
+                                        .when_some(record.ended_at, |r, time| {
+                                            r.child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .text_color(surfaces.mut_fg)
+                                                    .child(format_time(time)),
+                                            )
+                                        })
+                                        .when(record.steer.is_some(), |r| {
+                                            r.child(status_pill(
+                                                "插话".into(),
+                                                surfaces.warning,
+                                                surfaces,
+                                            ))
+                                        })
+                                        .when(record.images > 0, |r| {
+                                            r.child(status_pill(
+                                                format!("{} 张图", record.images),
+                                                cx.theme().ring,
+                                                surfaces,
+                                            ))
+                                        }),
+                                )
+                                .child(
+                                    row()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(surfaces.mut_fg)
+                                                .child(format!("{chars} 字 · ~{est_tok} tok")),
+                                        )
+                                        .child(copy_icon_button(
+                                            SharedString::from(format!(
+                                                "details-copy-prompt-{}-{}",
+                                                task.slug, record.index
+                                            )),
+                                            record.text.clone(),
+                                            "复制此提示词",
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .text_xs()
+                                .line_height(rems(1.45))
+                                .text_color(surfaces.soft)
+                                .child(preview),
+                        ),
+                );
+            }
+        }
+        container = container.child(history_card);
+
+        // 3. Queued prompts
+        if let Some(queue) = queue
+            && !queue.is_empty()
+        {
+            let mut queue_card = details_card(surfaces).child(section_title(
+                "待发送队列",
+                Some(format!("{} 条", queue.len())),
+                surfaces,
+            ));
+            for (idx, item) in queue.iter().enumerate() {
+                let (preview, _) = truncate_preview(&item.text, MAX_PROMPT_PREVIEW_CHARS);
+                queue_card = queue_card.child(
+                    col()
+                        .w_full()
+                        .p_2()
+                        .gap_1()
+                        .rounded(px(8.))
+                        .bg(surfaces.inset)
+                        .border_1()
+                        .border_color(surfaces.line)
+                        .child(
+                            row()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(cx.theme().ring)
+                                        .child(format!("排队 #{}", idx + 1)),
+                                )
+                                .child(copy_icon_button(
+                                    SharedString::from(format!(
+                                        "details-copy-queue-{}-{}",
+                                        task.slug, idx
+                                    )),
+                                    item.text.clone(),
+                                    "复制排队消息",
+                                )),
+                        )
+                        .child(div().text_xs().text_color(surfaces.soft).child(preview)),
+                );
+            }
+            container = container.child(queue_card);
+        }
+
+        // 4. Current composer draft
+        let is_active_session = super::task(&self.view).is_some_and(|t| t.slug == task.slug);
+        let draft = if is_active_session {
+            self.chats.input.read(cx).value().to_string()
+        } else {
+            chat.map(|c| c.draft.clone()).unwrap_or_default()
+        };
+        if !draft.trim().is_empty() {
+            let chars = draft.chars().count();
+            let est_tok = estimate_tokens_from_text(&draft);
+            let (preview, _) = truncate_preview(&draft, MAX_PROMPT_PREVIEW_CHARS);
+            container = container.child(
+                details_card(surfaces)
+                    .child(section_title(
+                        "当前输入草稿",
+                        Some(format!("{chars} 字 · ~{est_tok} tok")),
+                        surfaces,
+                    ))
+                    .child(
+                        div()
+                            .w_full()
+                            .p_2()
+                            .rounded(px(8.))
+                            .bg(surfaces.inset)
+                            .border_1()
+                            .border_color(surfaces.line)
+                            .text_xs()
+                            .text_color(surfaces.soft)
+                            .child(preview),
+                    ),
+            );
+        }
+
+        container
+    }
+}
+
+fn section_expand_button(
+    id: SharedString,
+    expanded: bool,
+    expand_label: String,
+    section: DetailsSection,
+    weak: WeakEntity<Workspace>,
+    surfaces: &Surfaces,
+) -> Stateful<Div> {
+    let hover_bg = surfaces.over;
+    let soft_fg = surfaces.soft;
+    let label = if expanded {
+        "收起".to_owned()
+    } else {
+        expand_label
+    };
+    let icon = if expanded {
+        Asset::ChevronUp
+    } else {
+        Asset::ChevronDown
+    };
+    row()
+        .id(id)
+        .w_full()
+        .h(px(28.))
+        .mt_0p5()
+        .px_2()
+        .gap_1()
+        .justify_center()
+        .rounded(px(7.))
+        .bg(surfaces.inset)
+        .border_1()
+        .border_color(surfaces.line)
+        .text_xs()
+        .text_color(surfaces.sub)
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg).text_color(soft_fg))
+        .on_click(move |_, _, cx| {
+            let _ = weak.update(cx, |workspace, cx| {
+                if !workspace.chats.details_expanded.remove(&section) {
+                    workspace.chats.details_expanded.insert(section);
+                }
+                cx.notify();
+            });
+        })
+        .child(label)
+        .child(Icon::new(icon).with_size(px(12.)))
+}
+
+fn status_pill(label: String, accent: Hsla, surfaces: &Surfaces) -> Div {
+    div()
+        .px_2()
+        .py_0p5()
+        .rounded_full()
+        .bg(accent.opacity(0.12))
+        .border_1()
+        .border_color(accent.opacity(0.24))
+        .text_size(px(11.))
+        .text_color(surfaces.soft)
+        .child(label)
+}
+
+fn clickable_file_row(
+    id: SharedString,
+    label: String,
+    badge: Option<String>,
+    target: Option<Arc<Path>>,
+    weak: WeakEntity<Workspace>,
+    surfaces: &Surfaces,
+    cx: &App,
+) -> Stateful<Div> {
+    let hover_bg = surfaces.over;
+    let can_open = target.is_some();
+    let tip = target
+        .as_ref()
+        .map(|file| file.display().to_string())
+        .unwrap_or_else(|| label.clone());
+    row()
+        .id(id)
+        .w_full()
+        .min_w_0()
+        .px_2()
+        .py_1()
+        .gap_2()
+        .rounded(px(7.))
+        .text_xs()
+        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+        .when(can_open, |d| {
+            d.cursor_pointer().hover(move |s| s.bg(hover_bg))
+        })
+        .child(
+            Icon::new(Asset::FileText)
+                .with_size(px(13.))
+                .text_color(surfaces.mut_fg),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_color(surfaces.soft)
+                .child(label),
+        )
+        .when_some(badge, |d, badge| {
+            d.child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(11.))
+                    .text_color(surfaces.mut_fg)
+                    .child(badge),
+            )
+        })
+        .when_some(target, |d, file| {
+            d.on_click(move |_, window, cx| {
+                let _ = weak.update(cx, |workspace, cx| {
+                    workspace.click(Click::SideTab(SideTab::Files), window, cx);
+                    if let Some(tree) = &workspace.panels.files {
+                        tree.update(cx, |tree, cx| {
+                            tree.open_preview(file.clone(), None, cx);
+                        });
+                    }
+                });
+            })
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Chat, ContextUsage, Entry, MessageDetails, RoleInChat, Tool, ToolCallId, ToolCallStatus,
+        TranscriptStats, display_relative_path, estimate_tokens_from_text, format_tokens,
+        format_tokens_exact, normalize_tool_path, preview_lines, resolve_workspace_file,
+        usage_percent,
+    };
+    use std::{path::Path, time::Duration};
+
+    #[test]
+    fn formats_token_counts_compactly_and_with_commas() {
+        assert_eq!(format_tokens(0), "0");
+        assert_eq!(format_tokens(842), "842");
+        assert_eq!(format_tokens(1_250), "1.25k");
+        assert_eq!(format_tokens(18_420), "18.4k");
+        assert_eq!(format_tokens(272_000), "272.0k");
+        assert_eq!(format_tokens(1_250_000), "1.25M");
+
+        assert_eq!(format_tokens_exact(0), "0");
+        assert_eq!(format_tokens_exact(999), "999");
+        assert_eq!(format_tokens_exact(12_345), "12,345");
+        assert_eq!(format_tokens_exact(1_234_567), "1,234,567");
+    }
+
+    #[test]
+    fn estimates_tokens_and_usage_percent() {
+        assert_eq!(estimate_tokens_from_text(""), 0);
+        assert!(estimate_tokens_from_text("hello world") >= 3);
+        assert!(estimate_tokens_from_text("你好世界测试上下文") >= 6);
+
+        let usage = ContextUsage {
+            context_used: Some(50_000),
+            context_size: Some(200_000),
+            ..Default::default()
+        };
+        let (pct, used, size) = usage_percent(&usage).expect("usage percentage");
+        assert!((pct - 25.0).abs() < 0.01);
+        assert_eq!(used, 50_000);
+        assert_eq!(size, 200_000);
+    }
+
+    #[test]
+    fn aggregates_transcript_stats() {
+        let mut chat = Chat::default();
+        chat.entries.push(Entry::Message(
+            RoleInChat::User,
+            Some("u1".into()),
+            "分析一下当前会话".into(),
+            None,
+        ));
+        chat.entries.push(Entry::Thought {
+            id: None,
+            text: "思考中".into(),
+            expanded: false,
+        });
+        chat.entries.push(Entry::Message(
+            RoleInChat::Agent,
+            Some("a1".into()),
+            "这是回复内容".into(),
+            Some(MessageDetails {
+                ended_at: None,
+                elapsed: Some(Duration::from_secs(12)),
+                steer: None,
+                images: Vec::new(),
+            }),
+        ));
+        let mut tool = Tool::default();
+        tool.title = "Read".into();
+        tool.status = ToolCallStatus::Completed;
+        chat.tools.insert(ToolCallId::from("t1"), tool);
+        let stats = TranscriptStats::from_chat(Some(&chat));
+        assert_eq!(stats.user_messages, 1);
+        assert_eq!(stats.agent_messages, 1);
+        assert_eq!(stats.thought_blocks, 1);
+        assert_eq!(stats.tool_total, 1);
+        assert_eq!(stats.total_elapsed, Duration::from_secs(12));
+        assert_eq!(stats.prompts.len(), 1);
+        assert_eq!(stats.prompts[0].text, "分析一下当前会话");
+    }
+
+    #[test]
+    fn normalizes_leading_slash_and_file_uri_windows_paths() {
+        let work_dir = Path::new(r"D:\code\yi-code");
+
+        assert_eq!(
+            normalize_tool_path("/D:/code/yi-code/src/ui.rs"),
+            Path::new(r"D:\code\yi-code\src\ui.rs")
+        );
+        assert_eq!(
+            normalize_tool_path("file:///D:/code/yi-code/src/ui.rs"),
+            Path::new(r"D:\code\yi-code\src\ui.rs")
+        );
+        assert_eq!(
+            display_relative_path("/D:/code/yi-code/src/ui.rs", Some(work_dir)),
+            ("src/ui.rs".to_owned(), true)
+        );
+        assert_eq!(
+            display_relative_path("/C:/Users/86572/.cargo/a.rs", Some(work_dir)),
+            ("C:/Users/86572/.cargo/a.rs".to_owned(), false)
+        );
+        let resolved =
+            resolve_workspace_file("/D:/code/yi-code/src/ui.rs", Some(work_dir)).expect("path");
+        assert!(!resolved.to_string_lossy().starts_with('/'));
+        assert!(resolved.is_absolute());
+    }
+
+    #[test]
+    fn previews_long_prompts_by_lines_and_chars() {
+        assert_eq!(preview_lines("a\nb\nc", 5, 100), ("a\nb\nc".into(), false));
+        let (clipped, truncated) = preview_lines("1\n2\n3\n4\n5\n6", 5, 100);
+        assert!(truncated);
+        assert_eq!(clipped, "1\n2\n3\n4\n5\n…");
+
+        let long_line = "x".repeat(40);
+        let (clipped_chars, truncated_chars) = preview_lines(&long_line, 5, 10);
+        assert!(truncated_chars);
+        assert_eq!(clipped_chars, format!("{}…", "x".repeat(10)));
+    }
+}

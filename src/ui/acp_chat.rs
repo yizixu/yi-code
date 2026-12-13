@@ -28,6 +28,7 @@ use uuid::Uuid;
 mod attachments;
 pub(in crate::ui) mod cli;
 mod composer;
+mod details;
 mod links;
 mod questions;
 mod queue;
@@ -45,17 +46,33 @@ pub(super) enum ChatAction {
     Open(String),
     Send(String, Uuid),
     AddAttachments(String, Uuid),
+    TriggerMention,
     Queued(Uuid, Uuid, QueuedAction),
     ResumeQueue(Uuid),
     SetConfig(String, Uuid, SessionConfigId, SessionConfigValueId),
     Cancel(String, Uuid),
     Decide(String, Uuid, Uuid, PermissionOptionId),
+    SelectQuestionTab(String, Uuid, Uuid, usize),
     SelectAnswer(String, Uuid, Uuid, usize, usize),
     SubmitAnswer(String, Uuid, Uuid, bool),
     ScrollToBottom(String),
     ToggleActivity(Uuid, usize, bool),
     ToggleThought(Uuid, usize),
     ToggleTool(Uuid, ToolCallId),
+    ToggleSearch,
+    SearchStep(isize),
+    CloseSearch,
+    ExportMarkdown(String),
+    Regenerate(String, Uuid, usize),
+    ForkFrom(String, Uuid, usize),
+    ClearForkSeed(String),
+}
+
+#[derive(Clone, Debug)]
+struct ForkSeed {
+    origin_name: String,
+    message_count: usize,
+    context_prompt: String,
 }
 
 #[derive(Clone, Copy)]
@@ -112,9 +129,61 @@ impl SessionStatus {
             Self::Offline => "未连接",
         }
     }
+}
 
-    pub(super) fn needs_attention(self) -> bool {
-        self < Self::Ready
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct NextUnread {
+    pub(super) slug: String,
+    pub(super) session_name: String,
+    pub(super) workspace_name: String,
+    pub(super) same_workspace: bool,
+}
+
+pub(super) fn select_next_unread<T: Ord>(
+    library: &Library,
+    unread_at: impl Fn(&Conversation) -> Option<T>,
+) -> Option<NextUnread> {
+    let current_workspace_id = library.workspace().map(|w| w.id.as_str());
+    let active_slug = library.session().map(|s| s.slug.as_str());
+    let mut best_same: Option<(T, NextUnread)> = None;
+    let mut best_other: Option<(T, NextUnread)> = None;
+    for (project, workspace) in library.workspaces() {
+        let same_workspace = current_workspace_id == Some(workspace.id.as_str());
+        let workspace_label = if project.scratch {
+            "对话".to_owned()
+        } else {
+            workspace.name.clone()
+        };
+        for session in &workspace.sessions {
+            if session.archived || Some(session.slug.as_str()) == active_slug {
+                continue;
+            }
+            let Some(completed_at) = unread_at(session) else {
+                continue;
+            };
+            let candidate = NextUnread {
+                slug: session.slug.clone(),
+                session_name: session.name.clone(),
+                workspace_name: workspace_label.clone(),
+                same_workspace,
+            };
+            let slot = if same_workspace {
+                &mut best_same
+            } else {
+                &mut best_other
+            };
+            if slot.as_ref().is_none_or(|(at, _)| completed_at < *at) {
+                *slot = Some((completed_at, candidate));
+            }
+        }
+    }
+    best_same.or(best_other).map(|(_, target)| target)
+}
+
+fn composer_placeholder(send_key: SendKey) -> String {
+    match send_key {
+        SendKey::Enter => "继续对话，输入 @ 引用文件，/ 使用命令".into(),
+        SendKey::ControlEnter => "继续对话，输入 @ 引用文件，/ 使用命令（Ctrl+Enter 发送）".into(),
     }
 }
 
@@ -212,12 +281,17 @@ struct Chat {
     timing_error: Option<String>,
     draft: String,
     draft_attachments: Vec<DraftAttachment>,
+    pending_fork: Option<ForkSeed>,
     attachment_import: Option<Uuid>,
     attachment_error: Option<String>,
     available_commands: Vec<AvailableCommand>,
+    usage: acp::ContextUsage,
+    injected_prompt: Option<String>,
+    connected_at: Option<chrono::DateTime<chrono::Local>>,
     transcript: Transcript,
     reading: ReadingState,
-    unread_completion: bool,
+    unread_completed_at: Option<chrono::DateTime<chrono::Local>>,
+    last_activity_at: Option<chrono::DateTime<chrono::Local>>,
     error: Option<String>,
     exiting_landing: bool,
     send_on_connect: bool,
@@ -264,12 +338,14 @@ impl Chat {
         images: Vec<Arc<RenderImage>>,
         steer: Option<SteerStatus>,
     ) {
+        let now = chrono::Local::now();
+        self.last_activity_at = Some(now);
         self.entries.push(Entry::Message(
             RoleInChat::User,
             None,
             text,
             Some(MessageDetails {
-                ended_at: Some(chrono::Local::now()),
+                ended_at: Some(now),
                 elapsed: None,
                 steer,
                 images,
@@ -285,7 +361,18 @@ impl Chat {
         message_id: Option<Uuid>,
     ) -> bool {
         let display = attachments.prompt_text(&text).into_owned();
-        if !self.send(acp::Input::Prompt(text, attachments)) {
+        self.start_prompt_with_display(text, display, attachments, previews, message_id)
+    }
+
+    fn start_prompt_with_display(
+        &mut self,
+        wire_text: String,
+        display: String,
+        attachments: Attachments,
+        previews: Vec<Arc<RenderImage>>,
+        message_id: Option<Uuid>,
+    ) -> bool {
+        if !self.send(acp::Input::Prompt(wire_text, attachments)) {
             return false;
         }
         self.phase = Phase::Prompting;
@@ -410,6 +497,8 @@ impl Chat {
             completed_at_ms: chrono::Utc::now().timestamp_millis(),
             elapsed: turn.started_at.elapsed(),
         };
+        self.last_activity_at = chrono::DateTime::from_timestamp_millis(timing.completed_at_ms)
+            .map(|time| time.with_timezone(&chrono::Local));
         self.message_replies
             .finish(turn.messages, &self.entries[turn.first_entry..], outcome);
         let mut last_reply = None;
@@ -501,6 +590,17 @@ impl Chat {
             self.available_commands = update.available_commands;
             return;
         }
+        if let SessionUpdate::UsageUpdate(update) = update {
+            self.usage.merge(acp::ContextUsage {
+                context_used: Some(update.used),
+                context_size: Some(update.size),
+                total: None,
+                last: None,
+                cost_amount: update.cost.as_ref().map(|cost| cost.amount),
+                cost_currency: update.cost.map(|cost| cost.currency),
+            });
+            return;
+        }
         match update {
             SessionUpdate::UserMessageChunk(chunk) => self.message(
                 RoleInChat::User,
@@ -541,12 +641,26 @@ pub(super) struct Chats {
     attachment_dir: PathBuf,
     provider_configs: HashMap<Agent, serde_json::Value>,
     popup: PopupState,
+    popup_scroll: ScrollHandle,
     file_index_dir: Option<PathBuf>,
     file_index: Vec<WorkspaceEntry>,
     file_index_loading: Option<PathBuf>,
+    details_tab: details::DetailsTab,
+    details_expanded: HashSet<details::DetailsSection>,
+    instruction_files_dir: Option<PathBuf>,
+    instruction_files: Vec<String>,
+    pub(super) search_open: bool,
+    search_input: Entity<InputState>,
+    search_matches: Vec<usize>,
+    search_cursor: usize,
+    search_jump_seq: u64,
 }
 
 impl Chats {
+    pub(super) fn has_open_popup(&self) -> bool {
+        self.popup.is_open()
+    }
+
     pub(super) fn provider_busy(&self, library: &Library, agent: Agent) -> bool {
         library
             .sessions()
@@ -615,25 +729,39 @@ impl Chats {
             TextareaState::new(w, cx)
                 .auto_grow(2, 5)
                 .submit_on_enter(send_key == SendKey::Enter)
-                .placeholder(format!(
-                    "输入消息（@ 文件 · # 上下文 · / 命令），{}",
-                    send_key.newline_hint()
-                ))
+                .placeholder(composer_placeholder(send_key))
         });
         cx.subscribe_in(&input, w, |s, _, event, w, cx| {
             match event {
                 InputEvent::Change => {
                     s.sync_composer_popup(cx);
+                    s.persist_active_draft(cx);
                 }
                 InputEvent::PressEnter {
                     shift: false,
                     secondary: false,
                 } => {
-                    if s.chats.popup.is_open() {
-                        s.apply_selected_popup_item(w, cx);
-                    } else if s.settings.general.send_key == SendKey::Enter {
+                    if s.chats.popup.is_open() && s.confirm_composer_popup(w, cx) {
+                        return;
+                    }
+                    if s.settings.general.send_key == SendKey::Enter {
                         s.send_chat_input(w, cx);
                     }
+                }
+                _ => {}
+            }
+            cx.notify();
+        })
+        .detach();
+        let search_input = cx.new(|cx| InputState::new(w, cx).placeholder("搜索当前会话消息…"));
+        cx.subscribe_in(&search_input, w, |s, _, event, _, cx| {
+            match event {
+                InputEvent::Change => {
+                    s.chats.search_cursor = 0;
+                    s.update_chat_search(0, cx);
+                }
+                InputEvent::PressEnter { shift, .. } => {
+                    s.update_chat_search(if *shift { -1 } else { 1 }, cx);
                 }
                 _ => {}
             }
@@ -648,10 +776,58 @@ impl Chats {
             attachment_dir,
             provider_configs: HashMap::new(),
             popup: PopupState::default(),
+            popup_scroll: ScrollHandle::new(),
             file_index_dir: None,
             file_index: Vec::new(),
             file_index_loading: None,
+            details_tab: details::DetailsTab::default(),
+            details_expanded: HashSet::new(),
+            instruction_files_dir: None,
+            instruction_files: Vec::new(),
+            search_open: false,
+            search_input,
+            search_matches: Vec::new(),
+            search_cursor: 0,
+            search_jump_seq: 0,
         }
+    }
+
+    pub(super) fn load_persisted_drafts(
+        &mut self,
+        drafts: &std::collections::BTreeMap<String, String>,
+    ) {
+        for (slug, text) in drafts {
+            if !text.trim().is_empty() {
+                self.tasks.entry(slug.clone()).or_default().draft = text.clone();
+            }
+        }
+    }
+
+    pub(super) fn search_match_state(&self, row_index: usize) -> Option<bool> {
+        if !self.search_open || self.search_matches.is_empty() {
+            return None;
+        }
+        let active = self.search_matches.get(self.search_cursor).copied();
+        if active == Some(row_index) {
+            Some(true)
+        } else if self.search_matches.contains(&row_index) {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn search_query(&self, cx: &App) -> Option<String> {
+        if !self.search_open {
+            return None;
+        }
+        let value = self.search_input.read(cx).value();
+        let trimmed = value.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    }
+
+    pub(super) fn search_jump_seq(&self) -> u64 {
+        self.search_jump_seq
     }
 
     pub(super) fn invalidate_file_index(&mut self) {
@@ -667,14 +843,7 @@ impl Chats {
     ) {
         self.input.update(cx, |input, cx| {
             input.set_submit_on_enter(send_key == SendKey::Enter, cx);
-            input.set_placeholder(
-                format!(
-                    "输入消息（@ 文件 · # 上下文 · / 命令），{}",
-                    send_key.newline_hint()
-                ),
-                w,
-                cx,
-            );
+            input.set_placeholder(composer_placeholder(send_key), w, cx);
         });
     }
 
@@ -725,7 +894,7 @@ impl Chats {
         {
             return SessionStatus::Queued;
         }
-        if chat.is_some_and(|chat| chat.unread_completion) {
+        if chat.is_some_and(|chat| chat.unread_completed_at.is_some()) {
             return SessionStatus::Unread;
         }
         if chat.is_some_and(|chat| chat.phase != Phase::Offline) {
@@ -733,6 +902,32 @@ impl Chats {
         } else {
             SessionStatus::Offline
         }
+    }
+
+    pub(super) fn unread_at(&self, slug: &str) -> Option<chrono::DateTime<chrono::Local>> {
+        self.tasks
+            .get(slug)
+            .and_then(|chat| chat.unread_completed_at)
+    }
+
+    pub(super) fn last_activity_at(&self, slug: &str) -> Option<chrono::DateTime<chrono::Local>> {
+        self.tasks.get(slug).and_then(|chat| chat.last_activity_at)
+    }
+
+    pub(super) fn unread_slugs(&self) -> HashSet<String> {
+        self.tasks
+            .iter()
+            .filter(|(_, chat)| chat.unread_completed_at.is_some())
+            .map(|(slug, _)| slug.clone())
+            .collect()
+    }
+
+    pub(super) fn next_unread_target(&self, library: &Library) -> Option<NextUnread> {
+        select_next_unread(library, |session| {
+            (self.session_status(session) == SessionStatus::Unread)
+                .then(|| self.unread_at(&session.slug))
+                .flatten()
+        })
     }
 
     pub fn saved(
@@ -823,6 +1018,160 @@ impl Workspace {
         }
     }
 
+    pub(super) fn open_chat_search(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.chats.search_open = true;
+        self.update_chat_search(0, cx);
+        self.chats.search_input.focus_handle(cx).focus(w, cx);
+        cx.notify();
+    }
+
+    pub(super) fn close_chat_search(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.chats.search_open = false;
+        self.chats.search_matches.clear();
+        self.chats.search_cursor = 0;
+        self.chats.input.focus_handle(cx).focus(w, cx);
+        cx.notify();
+    }
+
+    fn update_chat_search(&mut self, step: isize, cx: &Context<Self>) {
+        let query = self.chats.search_input.read(cx).value().to_string();
+        let Some(slug) = task(&self.view).map(|t| t.slug.clone()) else {
+            self.chats.search_matches.clear();
+            self.chats.search_cursor = 0;
+            return;
+        };
+        let Some(chat) = self.chats.tasks.get_mut(&slug) else {
+            self.chats.search_matches.clear();
+            self.chats.search_cursor = 0;
+            return;
+        };
+        let matches = chat
+            .transcript
+            .search_rows(&chat.entries, &chat.tools, &query);
+        if matches.is_empty() {
+            self.chats.search_matches.clear();
+            self.chats.search_cursor = 0;
+            return;
+        }
+        let len = matches.len();
+        let next = if step == 0 {
+            self.chats.search_cursor.min(len - 1)
+        } else {
+            (self.chats.search_cursor as isize + step).rem_euclid(len as isize) as usize
+        };
+        let target_row = matches[next];
+        self.chats.search_matches = matches;
+        self.chats.search_cursor = next;
+        self.chats.search_jump_seq = self.chats.search_jump_seq.wrapping_add(1);
+        chat.reading = ReadingState::History;
+        chat.transcript.scroll_to_row(target_row);
+    }
+
+    fn render_chat_search_bar(&self, window: &Window, cx: &Context<Self>) -> Div {
+        let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
+        let query_empty = self.chats.search_input.read(cx).value().trim().is_empty();
+        let total = self.chats.search_matches.len();
+        let focused = self.chats.search_input.focus_handle(cx).is_focused(window);
+        let status = if query_empty {
+            String::new()
+        } else if total == 0 {
+            "无匹配".to_owned()
+        } else {
+            format!("{} / {total}", self.chats.search_cursor + 1)
+        };
+        let border = if focused {
+            cx.theme().ring
+        } else if total > 0 {
+            surfaces.accent_edge
+        } else {
+            surfaces.line
+        };
+        chat_column().pt_2().pb_1().child(
+            row()
+                .w_full()
+                .h(px(36.))
+                .px_2p5()
+                .gap_1p5()
+                .rounded(px(11.))
+                .bg(surfaces.card)
+                .border_1()
+                .border_color(border)
+                .child(
+                    Icon::new(gpui::assets::IconName::Search)
+                        .with_size(px(14.))
+                        .text_color(if focused || total > 0 {
+                            cx.theme().ring
+                        } else {
+                            surfaces.sub
+                        }),
+                )
+                .child(
+                    div().flex_1().min_w_0().child(
+                        Input::new(&self.chats.search_input)
+                            .appearance(false)
+                            .cleanable(true)
+                            .aria_label("搜索当前会话消息"),
+                    ),
+                )
+                .when(!status.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .flex_shrink_0()
+                            .px_1()
+                            .text_xs()
+                            .font_family(MONO)
+                            .text_color(if total == 0 {
+                                surfaces.negative
+                            } else {
+                                surfaces.sub
+                            })
+                            .child(status),
+                    )
+                })
+                .child(
+                    Button::new("chat-search-prev")
+                        .ghost()
+                        .xsmall()
+                        .size(px(24.))
+                        .rounded(px(6.))
+                        .icon(gpui::assets::IconName::ChevronUp)
+                        .tooltip("上一条（Shift+Enter）")
+                        .accessibility_label("上一条匹配")
+                        .disabled(total == 0)
+                        .on_click(cx.listener(|s, _, w, cx| {
+                            s.click(Click::Chat(ChatAction::SearchStep(-1)), w, cx);
+                        })),
+                )
+                .child(
+                    Button::new("chat-search-next")
+                        .ghost()
+                        .xsmall()
+                        .size(px(24.))
+                        .rounded(px(6.))
+                        .icon(gpui::assets::IconName::ChevronDown)
+                        .tooltip("下一条（Enter）")
+                        .accessibility_label("下一条匹配")
+                        .disabled(total == 0)
+                        .on_click(cx.listener(|s, _, w, cx| {
+                            s.click(Click::Chat(ChatAction::SearchStep(1)), w, cx);
+                        })),
+                )
+                .child(
+                    Button::new("chat-search-close")
+                        .ghost()
+                        .xsmall()
+                        .size(px(24.))
+                        .rounded(px(6.))
+                        .icon(IconName::Close)
+                        .tooltip("关闭搜索（Esc）")
+                        .accessibility_label("关闭搜索")
+                        .on_click(cx.listener(|s, _, w, cx| {
+                            s.click(Click::Chat(ChatAction::CloseSearch), w, cx);
+                        })),
+                ),
+        )
+    }
+
     pub(super) fn stop_active_chat(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(task) = task(&self.view)
             && let Some(chat) = self.chats.tasks.get(&task.slug)
@@ -848,18 +1197,27 @@ impl Workspace {
             return false;
         }
         if let Some(previous) = previous {
-            self.chats.tasks.entry(previous).or_default().draft =
-                self.chats.input.read(cx).value().to_string();
+            let text = self.chats.input.read(cx).value().to_string();
+            self.chats.tasks.entry(previous.clone()).or_default().draft = text.clone();
+            if self.ui_state.set_draft(&previous, &text) {
+                self.schedule_ui_state_save(cx);
+            }
         }
         if let Some(next) = &next {
             let chat = self.chats.tasks.entry(next.clone()).or_default();
-            chat.unread_completion = false;
+            if self.form.is_none() {
+                chat.unread_completed_at = None;
+            }
             let draft = chat.draft.as_str();
             self.chats
                 .input
                 .update(cx, |i, cx| i.set_value(draft, w, cx));
         }
         self.chats.popup.close();
+        self.chats.details_expanded.clear();
+        self.chats.search_open = false;
+        self.chats.search_matches.clear();
+        self.chats.search_cursor = 0;
         next.is_some()
     }
 
@@ -889,6 +1247,10 @@ impl Workspace {
             .cli_dir
             .as_ref()
             .and_then(|dir| yi_code::cli::HostContext::new(dir, &workspace.id, &slug));
+        let injected_prompt = host.as_ref().map(|host| match task.agent {
+            Agent::CodexChat => host.instructions(),
+            Agent::AntigravityChat => host.prompt_prefix(),
+        });
         let chat = self.chats.tasks.entry(slug.clone()).or_default();
         if chat.phase != Phase::Offline {
             return;
@@ -908,6 +1270,9 @@ impl Workspace {
         };
         chat.phase = Phase::Connecting;
         chat.error = None;
+        chat.usage = acp::ContextUsage::default();
+        chat.injected_prompt = injected_prompt;
+        chat.connected_at = Some(chrono::Local::now());
         chat.entries.clear();
         chat.activity_expanded.clear();
         chat.active_turn = None;
@@ -953,12 +1318,51 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let ChatAction::ExportMarkdown(target) = &action {
+            self.export_chat_to_file(target, w, cx);
+            return;
+        }
         let Some(task) = task(&self.view) else {
             return;
         };
         if self.form.is_some()
-            || (self.pending_command.is_some() && !matches!(action, ChatAction::ScrollToBottom(_)))
+            || (self.pending_command.is_some()
+                && !matches!(
+                    action,
+                    ChatAction::ScrollToBottom(_)
+                        | ChatAction::ToggleSearch
+                        | ChatAction::SearchStep(_)
+                        | ChatAction::CloseSearch
+                ))
         {
+            return;
+        }
+        if matches!(action, ChatAction::ToggleSearch) {
+            self.open_chat_search(w, cx);
+            return;
+        }
+        if matches!(action, ChatAction::CloseSearch) {
+            self.close_chat_search(w, cx);
+            return;
+        }
+        if let ChatAction::SearchStep(step) = action {
+            self.update_chat_search(step, cx);
+            cx.notify();
+            return;
+        }
+        if let ChatAction::ClearForkSeed(target) = action {
+            if let Some(chat) = self.chats.tasks.get_mut(&target) {
+                chat.pending_fork = None;
+                cx.notify();
+            }
+            return;
+        }
+        if let ChatAction::Regenerate(target, generation, index) = action {
+            self.regenerate_from_message(&target, generation, index, cx);
+            return;
+        }
+        if let ChatAction::ForkFrom(target, generation, index) = action {
+            self.fork_from_message(&target, generation, index, cx);
             return;
         }
         let slug = task.slug.clone();
@@ -1038,6 +1442,10 @@ impl Workspace {
                                 attachments::keep(std::mem::take(&mut chat.draft_attachments));
                                 chat.attachment_error = None;
                                 self.chats.input.update(cx, |i, cx| i.set_value("", w, cx));
+                                if self.ui_state.set_draft(&slug, "") {
+                                    self.ui_state_save_task = None;
+                                    let _ = self.ui_state.save(&self.ui_state_dir);
+                                }
                             }
                         }
                         Err(error) => chat.queue_error = Some(error.clone()),
@@ -1048,7 +1456,14 @@ impl Workspace {
                 let is_draft = task.draft;
                 let was_empty = chat.entries.is_empty();
                 let attachment_title = attachments.files.first().map(|file| file.name.clone());
-                if chat.start_prompt(text.clone(), attachments, previews, None) {
+                let fork_seed = chat.pending_fork.take();
+                let display = attachments.prompt_text(&text).into_owned();
+                let wire_text = if let Some(fork) = &fork_seed {
+                    format!("{}\n\n---\n\n{text}", fork.context_prompt)
+                } else {
+                    text.clone()
+                };
+                if chat.start_prompt_with_display(wire_text, display, attachments, previews, None) {
                     attachments::keep(std::mem::take(&mut chat.draft_attachments));
                     chat.attachment_error = None;
                     chat.follow_reply();
@@ -1071,6 +1486,10 @@ impl Workspace {
                         .detach();
                     }
                     self.chats.input.update(cx, |i, cx| i.set_value("", w, cx));
+                    if self.ui_state.set_draft(&slug, "") {
+                        self.ui_state_save_task = None;
+                        let _ = self.ui_state.save(&self.ui_state_dir);
+                    }
                     let next_title = if current_name == "新会话"
                         || current_name.starts_with("快速会话 ")
                     {
@@ -1089,6 +1508,8 @@ impl Workspace {
                     {
                         let _ = tx.send(Command::CommitDraft(slug, next_title));
                     }
+                } else if let Some(fork) = fork_seed {
+                    chat.pending_fork = Some(fork);
                 }
             }
             ChatAction::AddAttachments(target, generation)
@@ -1099,6 +1520,21 @@ impl Workspace {
                     && chat.attachment_import.is_none() =>
             {
                 self.choose_chat_attachments(slug, generation, cx);
+                return;
+            }
+            ChatAction::TriggerMention if provider_available && chat.phase.accepts_input() => {
+                self.chats.popup.dismissed = None;
+                self.chats.input.update(cx, |input, cx| {
+                    let current = input.value().to_string();
+                    let (next, changed) = composer::append_mention_trigger(&current);
+                    let position = composer::byte_offset_to_position(&next, next.len());
+                    if changed {
+                        input.replace_all(next, w, cx);
+                    }
+                    input.set_cursor_position(position, w, cx);
+                });
+                self.sync_composer_popup(cx);
+                cx.notify();
                 return;
             }
             ChatAction::Queued(generation, id, action)
@@ -1165,6 +1601,19 @@ impl Workspace {
                 }) && chat.send(acp::Input::Decide(token, option))
                 {
                     chat.permissions.retain(|p| p.token != token);
+                }
+            }
+            ChatAction::SelectQuestionTab(target, generation, token, index)
+                if target == slug
+                    && generation == chat.generation
+                    && chat.phase == Phase::Prompting =>
+            {
+                if let Some(card) = chat
+                    .questions
+                    .front_mut()
+                    .filter(|card| card.token == token)
+                {
+                    card.set_active(index, cx);
                 }
             }
             ChatAction::SelectAnswer(target, generation, token, field, option)
@@ -1256,6 +1705,8 @@ impl Workspace {
         let mut config_updated = false;
         let mut cli_error: Option<String> = None;
         let mut disconnected: Option<String> = None;
+        let mut alert_kind: Option<crate::notify::AlertKind> = None;
+        let background = !selected || !w.is_window_active();
         match event {
             acp::Event::HistoryLoaded => {
                 if chat.phase != Phase::Connecting || chat.entries.is_empty() {
@@ -1332,6 +1783,9 @@ impl Workspace {
                 }
             }
             acp::Event::Update(_) => {}
+            acp::Event::Usage(usage) => {
+                chat.usage.merge(usage);
+            }
             acp::Event::SteerResult(entry, result) => {
                 chat.message_replies
                     .confirm_steer(entry, result.as_ref().err().map(String::as_str));
@@ -1400,6 +1854,9 @@ impl Workspace {
             acp::Event::Permission(token, request) => {
                 if chat.phase == Phase::Prompting {
                     chat.permissions.push(Permission { token, request });
+                    if background {
+                        alert_kind = Some(crate::notify::AlertKind::Approval);
+                    }
                 }
             }
             acp::Event::PermissionClosed(token) => chat.permissions.retain(|p| p.token != token),
@@ -1407,6 +1864,9 @@ impl Workspace {
                 if chat.phase == Phase::Prompting {
                     chat.questions
                         .push_back(questions::QuestionCard::new(token, question, w, cx));
+                    if background {
+                        alert_kind = Some(crate::notify::AlertKind::Question);
+                    }
                 } else {
                     chat.send(acp::Input::Answer(token, Answer::Cancel));
                 }
@@ -1416,7 +1876,10 @@ impl Workspace {
                 let advance_queue = chat.phase != Phase::Cancelling
                     && !matches!(reason, StopReason::Cancelled | StopReason::Refusal);
                 if !selected && advance_queue && reason == StopReason::EndTurn {
-                    chat.unread_completion = true;
+                    chat.unread_completed_at = Some(chrono::Local::now());
+                }
+                if background && advance_queue && reason == StopReason::EndTurn {
+                    alert_kind = Some(crate::notify::AlertKind::Completed);
                 }
                 chat.permissions.clear();
                 chat.questions.clear();
@@ -1485,12 +1948,71 @@ impl Workspace {
         if refresh_git {
             self.run_silent(Command::RefreshGit);
         }
+        if let Some(kind) = alert_kind {
+            self.notify_chat_event(slug, kind, w, cx);
+        }
         cx.notify();
+    }
+
+    fn notify_chat_event(
+        &self,
+        slug: &str,
+        kind: crate::notify::AlertKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let general = self.settings.general;
+        let enabled_for_kind = match kind {
+            crate::notify::AlertKind::Completed => general.notify_on_complete,
+            crate::notify::AlertKind::Approval => general.notify_on_approval,
+            crate::notify::AlertKind::Question => general.notify_on_question,
+        };
+        if !enabled_for_kind {
+            return;
+        }
+        if general.notification_sound {
+            crate::notify::play_sound(kind);
+        }
+        if !general.desktop_notifications {
+            return;
+        }
+        let session_name = self
+            .view
+            .library
+            .sessions()
+            .find(|task| task.slug == slug)
+            .map(|task| task.name.as_str())
+            .unwrap_or("会话");
+        let (title, body) = match kind {
+            crate::notify::AlertKind::Approval => {
+                ("需要审批", format!("{session_name} 正在等待你的权限确认"))
+            }
+            crate::notify::AlertKind::Question => {
+                ("等待回答", format!("{session_name} 提出了需要回答的问题"))
+            }
+            crate::notify::AlertKind::Completed => {
+                ("回复已完成", format!("{session_name} 已完成本轮回复"))
+            }
+        };
+        if !window.is_window_active() {
+            crate::notify::send_windows_toast(&format!("yi-code · {title}"), &body);
+        } else {
+            let notice = match kind {
+                crate::notify::AlertKind::Approval | crate::notify::AlertKind::Question => {
+                    notification::Notification::warning(body).title(title)
+                }
+                crate::notify::AlertKind::Completed => {
+                    notification::Notification::info(body).title(title)
+                }
+            };
+            window.push_notification(notice, cx);
+        }
     }
 
     pub(super) fn render_chat(
         &self,
         task: &Conversation,
+        show_floating_details: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -1532,7 +2054,7 @@ impl Workspace {
         if let Some(chat) = visible_chat {
             let slug = task.slug.clone();
             let render_row = cx.processor(move |s, index, window, cx| {
-                s.transcript_row(&s.chats.tasks[&slug], index, window, cx)
+                s.transcript_row(&slug, &s.chats.tasks[&slug], index, window, cx)
                     .into_any_element()
             });
             transcript = transcript.child(
@@ -1644,9 +2166,9 @@ impl Workspace {
             let primary = Button::new("chat-action")
                 .primary()
                 .icon(icon)
-                .w(px(46.))
-                .h(px(32.))
-                .rounded(px(8.))
+                .w(px(48.))
+                .h(px(34.))
+                .rounded(px(10.))
                 .accessibility_label(label)
                 .tooltip(tooltip)
                 .disabled(disabled)
@@ -1661,6 +2183,7 @@ impl Workspace {
                             .ghost()
                             .icon(gpui::assets::IconName::Pause)
                             .size(px(32.))
+                            .rounded(px(9.))
                             .accessibility_label("取消本轮")
                             .tooltip(stop_tooltip)
                             .disabled(busy || *phase == Phase::Cancelling)
@@ -1672,43 +2195,7 @@ impl Workspace {
                 .child(primary)
                 .into_any_element()
         };
-        let location = self.view.work_dir.as_deref().map_or(String::new(), |dir| {
-            dunce::simplified(dir).display().to_string()
-        });
-        let branch_label = if self.is_processing() {
-            "处理中…"
-        } else if !self.view.branch.is_empty() {
-            &self.view.branch
-        } else {
-            "本地"
-        };
-        let branch_tip = if self
-            .view
-            .library
-            .workspace()
-            .is_some_and(|w| w.worktree.is_some())
-        {
-            format!("Worktree · {branch_label}\n{location}")
-        } else {
-            format!("{branch_label}\n{location}")
-        };
-        let branch_name = SharedString::from(format!("当前分支 · {branch_label}"));
-        let branch_info = row()
-            .id("workspace-branch")
-            .role(Role::Label)
-            .aria_label(branch_name.clone())
-            .aria_value(branch_name)
-            .min_w_0()
-            .max_w(px(190.))
-            .h(px(24.))
-            .px_1p5()
-            .gap_1()
-            .text_sm()
-            .text_color(cx.theme().foreground)
-            .tooltip(move |w, cx| Tooltip::new(branch_tip.clone()).build(w, cx))
-            .child(Icon::new(gpui::assets::IconName::GitBranch).small())
-            .child(div().min_w_0().truncate().child(branch_label.to_owned()));
-        let surfaces = Surfaces::new(cx);
+        let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
         let popup_panel = if *phase != Phase::Offline && input_enabled {
             self.render_composer_popup(task, chat, cx)
         } else {
@@ -1717,17 +2204,19 @@ impl Workspace {
         let composer = col()
             .id("chat-composer")
             .flex_shrink_0()
-            .px_2()
-            .py_2()
-            .gap_1p5()
-            .rounded_xl()
-            .bg(surfaces.card)
+            .px_3p5()
+            .pt_3()
+            .pb_2p5()
+            .gap_2()
+            .rounded(px(18.))
+            .bg(surfaces.composer)
             .border_1()
             .border_color(if self.chats.input.focus_handle(cx).is_focused(window) {
                 cx.theme().ring
             } else {
-                cx.theme().border
+                surfaces.accent_edge
             })
+            .shadow(Surfaces::pane_shadow(cx))
             .when(input_enabled, |d| {
                 d.on_drop(cx.listener(|s, paths: &ExternalPaths, _, cx| {
                     if let Some((slug, generation)) = s.attachment_target() {
@@ -1746,6 +2235,61 @@ impl Workspace {
                     }
                 }))
             })
+            .when_some(
+                chat.and_then(|chat| chat.pending_fork.as_ref()),
+                |d, fork| {
+                    let clear_slug = task.slug.clone();
+                    d.child(
+                        row()
+                            .id("fork-context-banner")
+                            .w_full()
+                            .px_2p5()
+                            .py_1p5()
+                            .gap_2()
+                            .rounded(px(9.))
+                            .bg(surfaces.tint)
+                            .border_1()
+                            .border_color(surfaces.accent_edge)
+                            .child(
+                                Icon::new(gpui::assets::IconName::GitBranch)
+                                    .with_size(px(13.))
+                                    .text_color(cx.theme().ring)
+                                    .flex_shrink_0(),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(cx.theme().foreground)
+                                    .child(format!(
+                                        "已从「{}」分叉 · 首条消息将自动附带前 {} 条历史上下文",
+                                        fork.origin_name, fork.message_count
+                                    )),
+                            )
+                            .child(
+                                Button::new("clear-fork-seed")
+                                    .ghost()
+                                    .xsmall()
+                                    .size(px(20.))
+                                    .rounded(px(5.))
+                                    .icon(IconName::Close)
+                                    .tooltip("移除分叉上下文（作为全新会话发送）")
+                                    .accessibility_label("移除分叉上下文")
+                                    .on_click(cx.listener(move |s, _, w, cx| {
+                                        s.click(
+                                            Click::Chat(ChatAction::ClearForkSeed(
+                                                clear_slug.clone(),
+                                            )),
+                                            w,
+                                            cx,
+                                        );
+                                    })),
+                            ),
+                    )
+                },
+            )
             .when_some(chat.filter(|_| *phase != Phase::Offline), |d, chat| {
                 d.when(!chat.draft_attachments.is_empty(), |d| {
                     d.child(
@@ -1770,9 +2314,14 @@ impl Workspace {
                 })
             })
             .when(*phase != Phase::Offline, |d| {
+                let popup_open = self.chats.popup.is_open();
                 d.child(
                     div()
-                        .key_context("YiChatInput")
+                        .key_context(if popup_open {
+                            "YiChatInput YiChatPopup"
+                        } else {
+                            "YiChatInput"
+                        })
                         .capture_action(cx.listener(
                             |s, _: &gpui::component::input::Paste, _, cx| {
                                 if s.paste_chat_attachments(cx) {
@@ -1780,15 +2329,25 @@ impl Workspace {
                                 }
                             },
                         ))
-                        .capture_key_down(cx.listener(|s, event: &KeyDownEvent, w, cx| {
-                            s.handle_chat_input_key(event, w, cx);
+                        .on_action(cx.listener(|s, _: &PopupUp, _, cx| {
+                            s.move_composer_popup(-1, cx);
+                        }))
+                        .on_action(cx.listener(|s, _: &PopupDown, _, cx| {
+                            s.move_composer_popup(1, cx);
+                        }))
+                        .on_action(cx.listener(|s, _: &PopupConfirm, w, cx| {
+                            if !s.confirm_composer_popup(w, cx) {
+                                cx.propagate();
+                            }
+                        }))
+                        .on_action(cx.listener(|s, _: &PopupDismiss, _, cx| {
+                            s.dismiss_composer_popup(cx);
                         }))
                         .on_action(cx.listener(|s, _: &SendChat, w, cx| {
-                            if s.chats.popup.is_open() {
-                                s.apply_selected_popup_item(w, cx);
-                            } else if s.settings.general.send_key == SendKey::ControlEnter {
-                                s.send_chat_input(w, cx);
+                            if s.chats.popup.is_open() && s.confirm_composer_popup(w, cx) {
+                                return;
                             }
+                            s.send_chat_input(w, cx);
                         }))
                         .child(
                             Textarea::new(&self.chats.input)
@@ -1810,6 +2369,61 @@ impl Workspace {
                             .min_w_0()
                             .flex_wrap()
                             .gap_1()
+                            .when_some(
+                                chat.and_then(|chat| chat.pending_fork.as_ref()),
+                                |d, fork| {
+                                    let clear_slug = task.slug.clone();
+                                    d.child(
+                        row()
+                            .id("fork-context-banner")
+                            .w_full()
+                            .px_2p5()
+                            .py_1p5()
+                            .gap_2()
+                            .rounded(px(9.))
+                            .bg(surfaces.tint)
+                            .border_1()
+                            .border_color(surfaces.accent_edge)
+                            .child(
+                                Icon::new(gpui::assets::IconName::GitBranch)
+                                    .with_size(px(13.))
+                                    .text_color(cx.theme().ring)
+                                    .flex_shrink_0(),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(cx.theme().foreground)
+                                    .child(format!(
+                                        "已从「{}」分叉 · 首条消息将自动附带前 {} 条历史上下文",
+                                        fork.origin_name, fork.message_count
+                                    )),
+                            )
+                            .child(
+                                Button::new("clear-fork-seed")
+                                    .ghost()
+                                    .xsmall()
+                                    .size(px(20.))
+                                    .rounded(px(5.))
+                                    .icon(IconName::Close)
+                                    .tooltip("移除分叉上下文（作为全新会话发送）")
+                                    .accessibility_label("移除分叉上下文")
+                                    .on_click(cx.listener(move |s, _, w, cx| {
+                                        s.click(
+                                            Click::Chat(ChatAction::ClearForkSeed(
+                                                clear_slug.clone(),
+                                            )),
+                                            w,
+                                            cx,
+                                        );
+                                    })),
+                            ),
+                    )
+                                },
+                            )
                             .when_some(chat.filter(|_| *phase != Phase::Offline), |d, chat| {
                                 let action =
                                     ChatAction::AddAttachments(task.slug.clone(), chat.generation);
@@ -1817,8 +2431,8 @@ impl Workspace {
                                     Button::new("chat-add-attachments")
                                         .ghost()
                                         .icon(gpui::assets::IconName::Paperclip)
-                                        .size(px(28.))
-                                        .rounded_md()
+                                        .size(px(30.))
+                                        .rounded(px(9.))
                                         .accessibility_label("添加附件")
                                         .tooltip("添加附件 · 支持多选、拖入、Ctrl+V")
                                         .disabled(
@@ -1828,6 +2442,20 @@ impl Workspace {
                                             s.click(Click::Chat(action.clone()), w, cx)
                                         })),
                                 )
+                                .child(
+                                    Button::new("chat-trigger-mention")
+                                        .ghost()
+                                        .icon(gpui::assets::IconName::AtSign)
+                                        .size(px(30.))
+                                        .rounded(px(9.))
+                                        .accessibility_label("引用文件")
+                                        .tooltip("引用文件（@）")
+                                        .disabled(!input_enabled)
+                                        .on_click(cx.listener(|s, _, w, cx| {
+                                            s.click(Click::Chat(ChatAction::TriggerMention), w, cx)
+                                        })),
+                                )
+                                .child(div().w(px(1.)).h(px(16.)).mx_1().bg(surfaces.line))
                             })
                             .child(self.model_selector(task, chat, send_ready, cx))
                             .when_some(
@@ -1836,12 +2464,11 @@ impl Workspace {
                             )
                             .when_some(self.speed_selector(task, chat, send_ready, cx), |d, el| {
                                 d.child(el)
-                            })
-                            .when_some(self.mode_selector(task, chat, send_ready, cx), |d, el| {
-                                d.child(el)
-                            })
-                            .when(self.view.is_git, |d| d.child(branch_info)),
+                            }),
                     )
+                    .when_some(self.mode_selector(task, chat, send_ready, cx), |d, el| {
+                        d.child(el)
+                    })
                     .child(send_button),
             );
         let dock_spring = SpringAnimation::new(SpringConfig::new(220.0, 28.0, 1.0))
@@ -1856,10 +2483,14 @@ impl Workspace {
         let show_hero = landing || exiting_landing;
         col()
             .key_context("YiChat")
+            .relative()
             .flex_1()
             .min_h_0()
             .min_w_0()
             .overflow_hidden()
+            .when(self.chats.search_open, |d| {
+                d.child(self.render_chat_search_bar(window, cx))
+            })
             .child(transcript_viewport(
                 transcript,
                 visible_chat,
@@ -2025,6 +2656,15 @@ impl Workspace {
                     el.h(px((bottom_lift * t).max(0.0)))
                 },
             ))
+            .when(show_floating_details, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top_2p5()
+                        .right_3()
+                        .child(self.session_details_button(task, cx)),
+                )
+            })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2101,7 +2741,7 @@ impl Workspace {
         let button = Button::new(SharedString::from(format!("chat-model-{}", task.slug)))
             .small()
             .ghost()
-            .icon(IconName::Cpu)
+            .icon(agent_icon(task.agent, cx).with_size(px(15.)))
             .child(div().max_w(px(180.)).truncate().child(label.to_owned()))
             .accessibility_label(format!("选择模型 · {label}"))
             .tooltip(format!("模型 · {label}"))
@@ -2485,7 +3125,7 @@ fn mode_presentation<'a>(id: &str, name: Option<&'a str>, warning: Hsla) -> (&'a
 }
 
 pub(super) fn chat_column() -> Div {
-    col().w_full().max_w(px(752.)).mx_auto().px_4()
+    col().w_full().max_w(px(820.)).mx_auto().px_5()
 }
 
 fn transcript_viewport(
@@ -2703,63 +3343,59 @@ pub(super) fn segment_group(cx: &App) -> Div {
 }
 
 impl Workspace {
-    fn handle_chat_input_key(
-        &mut self,
-        event: &KeyDownEvent,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let ks = &event.keystroke;
+    pub(super) fn dismiss_composer_popup(&mut self, cx: &mut Context<Self>) {
+        if !self.chats.popup.is_open() {
+            return;
+        }
+        let (text, cursor) = {
+            let input = self.chats.input.read(cx);
+            (input.value().to_string(), input.cursor())
+        };
+        self.chats.popup.dismiss(&text, cursor);
+        cx.notify();
+    }
+
+    fn move_composer_popup(&mut self, delta: isize, cx: &mut Context<Self>) {
         if !self.chats.popup.is_open() {
             return;
         }
         let Some(task) = task(&self.view).cloned() else {
             self.chats.popup.close();
-            return;
-        };
-        let items = self.composer_popup_items(&task, self.chats.tasks.get(&task.slug));
-        if ks.key == "escape" {
-            let (text, cursor) = {
-                let input = self.chats.input.read(cx);
-                (input.value().to_string(), input.cursor())
-            };
-            self.chats.popup.dismiss(&text, cursor);
-            cx.stop_propagation();
             cx.notify();
             return;
-        }
-        if items.is_empty() {
+        };
+        let len = self
+            .composer_popup_items(&task, self.chats.tasks.get(&task.slug))
+            .len();
+        if len == 0 {
             return;
         }
-        match ks.key.as_str() {
-            "up" if !ks.modifiers.control && !ks.modifiers.alt => {
-                let len = items.len();
-                self.chats.popup.selected = if self.chats.popup.selected == 0 {
-                    len - 1
-                } else {
-                    self.chats.popup.selected - 1
-                };
-                cx.stop_propagation();
-                cx.notify();
-            }
-            "down" if !ks.modifiers.control && !ks.modifiers.alt => {
-                let len = items.len();
-                self.chats.popup.selected = (self.chats.popup.selected + 1) % len;
-                cx.stop_propagation();
-                cx.notify();
-            }
-            "tab" if !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.shift => {
-                let idx = self.chats.popup.selected.min(items.len() - 1);
-                self.apply_popup_item(items[idx].clone(), w, cx);
-                cx.stop_propagation();
-            }
-            "enter" if !ks.modifiers.shift && !ks.modifiers.control && !ks.modifiers.alt => {
-                let idx = self.chats.popup.selected.min(items.len() - 1);
-                self.apply_popup_item(items[idx].clone(), w, cx);
-                cx.stop_propagation();
-            }
-            _ => {}
+        let current = self.chats.popup.selected.min(len - 1);
+        let next = if delta < 0 {
+            if current == 0 { len - 1 } else { current - 1 }
+        } else {
+            (current + 1) % len
+        };
+        self.chats.popup.selected = next;
+        self.chats.popup_scroll.scroll_to_item(next);
+        cx.notify();
+    }
+
+    fn confirm_composer_popup(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.chats.popup.is_open() {
+            return false;
         }
+        let Some(task) = task(&self.view).cloned() else {
+            self.chats.popup.close();
+            return false;
+        };
+        let items = self.composer_popup_items(&task, self.chats.tasks.get(&task.slug));
+        if items.is_empty() {
+            return false;
+        }
+        let idx = self.chats.popup.selected.min(items.len() - 1);
+        self.apply_popup_item(items[idx].clone(), w, cx);
+        true
     }
 
     fn sync_composer_popup(&mut self, cx: &mut Context<Self>) {
@@ -2840,18 +3476,151 @@ impl Workspace {
         )
     }
 
-    fn apply_selected_popup_item(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(task) = task(&self.view).cloned() else {
-            self.chats.popup.close();
+    fn regenerate_from_message(
+        &mut self,
+        slug: &str,
+        generation: Uuid,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((_, workspace, task)) = self.view.library.session_workspace(slug) else {
             return;
         };
-        let items = self.composer_popup_items(&task, self.chats.tasks.get(&task.slug));
-        if items.is_empty() {
-            self.chats.popup.close();
+        let workspace_id = workspace.id.clone();
+        let origin_name = task.name.clone();
+        let agent = task.agent;
+        let Some(chat) = self
+            .chats
+            .tasks
+            .get(slug)
+            .filter(|c| c.generation == generation)
+        else {
+            return;
+        };
+        let Some((user_index, prompt_text)) = find_turn_prompt(&chat.entries, index) else {
+            return;
+        };
+        let has_queue = self
+            .chats
+            .queues
+            .as_ref()
+            .ok()
+            .and_then(|q| q.get(slug))
+            .is_some();
+        let can_inline = is_latest_agent_message(&chat.entries, index)
+            && chat.phase == Phase::Idle
+            && !has_queue
+            && self.settings.can_use_provider(agent);
+        if can_inline {
+            let wire_text = format!(
+                "请针对我上一条请求重新生成一次回复（尝试更清晰或不同的实现方案）：\n\n{prompt_text}"
+            );
+            let display = format!("↻ 重新生成\n\n{prompt_text}");
+            if let Some(chat) = self.chats.tasks.get_mut(slug)
+                && chat.start_prompt_with_display(
+                    wire_text,
+                    display,
+                    Attachments::default(),
+                    Vec::new(),
+                    None,
+                )
+            {
+                chat.follow_reply();
+                cx.notify();
+            }
             return;
         }
-        let idx = self.chats.popup.selected.min(items.len() - 1);
-        self.apply_popup_item(items[idx].clone(), w, cx);
+        if !self.settings.can_use_provider(agent) {
+            self.error = Some(format!(
+                "{} 当前不可用，请在供应商设置中检查。",
+                agent.name()
+            ));
+            cx.notify();
+            return;
+        }
+        let prior = build_fork_context(&origin_name, &chat.entries[..user_index]);
+        let wire_prompt = match prior {
+            Some((_, ctx)) => format!(
+                "{ctx}\n\n---\n\n请基于以上上下文，针对以下请求重新生成回复（提供新的实现思路或更优方案）：\n\n{prompt_text}"
+            ),
+            None => prompt_text,
+        };
+        let new_slug = format!("fork-{}", Uuid::new_v4().simple());
+        let title = build_fork_title(&origin_name, "重生成");
+        if let Err(error) = self.chats.queue_first_prompt(&new_slug, wire_prompt) {
+            self.error = Some(format!("无法创建重生成会话 · {error:#}"));
+            cx.notify();
+            return;
+        }
+        self.run(
+            Command::CreateSession(workspace_id, new_slug.clone(), title, agent, true),
+            cx,
+        );
+        if self.pending_command.is_none() {
+            self.discard_first_prompt(&new_slug);
+        }
+    }
+
+    fn fork_from_message(
+        &mut self,
+        slug: &str,
+        generation: Uuid,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((_, workspace, task)) = self.view.library.session_workspace(slug) else {
+            return;
+        };
+        let workspace_id = workspace.id.clone();
+        let origin_name = task.name.clone();
+        let agent = task.agent;
+        if !self.settings.can_use_provider(agent) {
+            self.error = Some(format!(
+                "{} 当前不可用，请在供应商设置中检查。",
+                agent.name()
+            ));
+            cx.notify();
+            return;
+        }
+        let Some(chat) = self
+            .chats
+            .tasks
+            .get(slug)
+            .filter(|c| c.generation == generation)
+        else {
+            return;
+        };
+        let Some(entry) = chat.entries.get(index) else {
+            return;
+        };
+        let (context_slice, prefill_draft) = match entry {
+            Entry::Message(RoleInChat::User, _, text, _) => (&chat.entries[..index], text.clone()),
+            Entry::Message(RoleInChat::Agent, ..) => (&chat.entries[..=index], String::new()),
+            _ => return,
+        };
+        let fork_seed = build_fork_context(&origin_name, context_slice).map(
+            |(message_count, context_prompt)| ForkSeed {
+                origin_name: origin_name.clone(),
+                message_count,
+                context_prompt,
+            },
+        );
+        let new_slug = format!("fork-{}", Uuid::new_v4().simple());
+        let title = build_fork_title(&origin_name, "分叉");
+        {
+            let forked = self.chats.tasks.entry(new_slug.clone()).or_default();
+            forked.pending_fork = fork_seed;
+            if !prefill_draft.trim().is_empty() {
+                forked.draft = prefill_draft.clone();
+                if self.ui_state.set_draft(&new_slug, &prefill_draft) {
+                    self.save_ui_state_now();
+                }
+            }
+        }
+        self.run(
+            Command::CreateSession(workspace_id, new_slug, title, agent, true),
+            cx,
+        );
     }
 
     fn apply_popup_item(&mut self, item: PopupItem, w: &mut Window, cx: &mut Context<Self>) {
@@ -2992,13 +3761,19 @@ impl Workspace {
                                     .px_2()
                                     .gap_2()
                                     .rounded_md()
-                                    .cursor_pointer()
-                                    .bg(if active {
-                                        cx.theme().secondary
+                                    .border_1()
+                                    .border_color(if active {
+                                        surfaces.accent_edge
                                     } else {
                                         gpui::transparent_black()
                                     })
-                                    .hover(|s| s.bg(cx.theme().secondary))
+                                    .cursor_pointer()
+                                    .bg(if active {
+                                        surfaces.tint
+                                    } else {
+                                        gpui::transparent_black()
+                                    })
+                                    .when(!active, |d| d.hover(|s| s.bg(cx.theme().secondary)))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |s, _, w, cx| {
@@ -3006,11 +3781,11 @@ impl Workspace {
                                             cx.stop_propagation();
                                         }),
                                     )
-                                    .child(
-                                        Icon::new(item.icon)
-                                            .small()
-                                            .text_color(cx.theme().muted_foreground),
-                                    )
+                                    .child(Icon::new(item.icon).small().text_color(if active {
+                                        cx.theme().ring
+                                    } else {
+                                        cx.theme().muted_foreground
+                                    }))
                                     .child(
                                         div()
                                             .text_sm()
@@ -3047,9 +3822,414 @@ impl Workspace {
                             }),
                         ),
                     )
+                    .track_scroll(&self.chats.popup_scroll)
                     .max_h(px(230.))
                     .into_any_element()
                 }),
         )
+    }
+}
+
+const MAX_FORK_CONTEXT_CHARS: usize = 16_000;
+const MAX_FORK_MESSAGE_CHARS: usize = 3_000;
+
+fn find_turn_prompt(entries: &[Entry], index: usize) -> Option<(usize, String)> {
+    let end = index.min(entries.len().saturating_sub(1));
+    if entries.is_empty() {
+        return None;
+    }
+    for i in (0..=end).rev() {
+        if let Entry::Message(RoleInChat::User, _, text, _) = &entries[i] {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                return Some((i, trimmed.to_owned()));
+            }
+        }
+    }
+    None
+}
+
+fn is_latest_agent_message(entries: &[Entry], index: usize) -> bool {
+    if !matches!(
+        entries.get(index),
+        Some(Entry::Message(RoleInChat::Agent, ..))
+    ) {
+        return false;
+    }
+    !entries.get(index + 1..).unwrap_or(&[]).iter().any(|entry| {
+        matches!(
+            entry,
+            Entry::Message(RoleInChat::User | RoleInChat::Agent, ..)
+        )
+    })
+}
+
+fn build_fork_context(origin_name: &str, entries: &[Entry]) -> Option<(usize, String)> {
+    let mut turns: Vec<(&'static str, String)> = Vec::new();
+    for entry in entries {
+        if let Entry::Message(role, _, text, _) = entry
+            && matches!(role, RoleInChat::User | RoleInChat::Agent)
+        {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let speaker = if *role == RoleInChat::User {
+                "用户"
+            } else {
+                "助手"
+            };
+            let snippet = truncate_chars(trimmed, MAX_FORK_MESSAGE_CHARS);
+            turns.push((speaker, snippet));
+        }
+    }
+    if turns.is_empty() {
+        return None;
+    }
+    let total = turns.len();
+    // Keep the most recent turns within MAX_FORK_CONTEXT_CHARS.
+    let mut kept = Vec::new();
+    let mut used = 0usize;
+    for (speaker, body) in turns.into_iter().rev() {
+        let block = format!("[{speaker}]\n{body}");
+        let len = block.chars().count() + 2;
+        if !kept.is_empty() && used + len > MAX_FORK_CONTEXT_CHARS {
+            break;
+        }
+        used += len;
+        kept.push(block);
+    }
+    kept.reverse();
+    let omitted = total.saturating_sub(kept.len());
+    let mut out = format!(
+        "[会话分叉上下文]\n以下为从原会话「{origin_name}」分叉前的历史对话（共 {total} 条消息"
+    );
+    if omitted > 0 {
+        out.push_str(&format!("，已省略最早 {omitted} 条"));
+    }
+    out.push_str("），请基于此上下文继续或探索新的实现方案：\n\n");
+    out.push_str(&kept.join("\n\n"));
+    Some((total, out))
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        text.to_owned()
+    } else {
+        let mut out: String = text.chars().take(max_chars).collect();
+        out.push_str("\n…（已截断）");
+        out
+    }
+}
+
+fn build_fork_title(origin_name: &str, suffix: &str) -> String {
+    let base = origin_name
+        .trim()
+        .trim_end_matches(" · 分叉")
+        .trim_end_matches(" · 重生成")
+        .trim_end_matches(" · 重试")
+        .trim();
+    let base = if base.is_empty() { "会话" } else { base };
+    let tail = format!(" · {suffix}");
+    let max_base = 80usize.saturating_sub(tail.chars().count());
+    let trimmed: String = base.chars().take(max_base).collect();
+    format!("{trimmed}{tail}")
+}
+
+#[cfg(test)]
+mod unread_tests {
+    use super::select_next_unread;
+    use crate::{
+        agent::Agent,
+        store::{Checkout, Store},
+    };
+    use std::collections::HashMap;
+
+    #[test]
+    fn next_unread_prefers_earliest_in_current_workspace_then_cross_workspace() -> anyhow::Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let project_dir = temp.path().join("demo");
+        std::fs::create_dir(&project_dir)?;
+        let mut store = Store::open(temp.path().join("data"))?;
+        store.add(&project_dir)?;
+        let p = store.library.selected.unwrap();
+        store.create_workspace(p, "界面优化".into(), Checkout::Project)?;
+        let ws0 = store.library.workspace().unwrap().id.clone();
+        store.create_session(
+            &ws0,
+            "s-active".into(),
+            "会话间通信".into(),
+            Agent::CodexChat,
+            true,
+        )?;
+        store.create_session(
+            &ws0,
+            "s-later".into(),
+            "图片粘贴".into(),
+            Agent::CodexChat,
+            false,
+        )?;
+        store.create_session(
+            &ws0,
+            "s-early".into(),
+            "侧栏交互".into(),
+            Agent::CodexChat,
+            false,
+        )?;
+
+        store.create_workspace(p, "会话恢复".into(), Checkout::Project)?;
+        let ws1 = store.library.workspace().unwrap().id.clone();
+        store.create_session(
+            &ws1,
+            "r-early".into(),
+            "历史回放".into(),
+            Agent::CodexChat,
+            false,
+        )?;
+        store.create_session(
+            &ws1,
+            "r-later".into(),
+            "缓存校验".into(),
+            Agent::CodexChat,
+            false,
+        )?;
+
+        store.select_session("s-active")?;
+        let mut timestamps = HashMap::from([
+            ("r-early".to_owned(), 10u64),
+            ("s-early".to_owned(), 20u64),
+            ("s-later".to_owned(), 30u64),
+            ("r-later".to_owned(), 40u64),
+        ]);
+
+        let next =
+            select_next_unread(&store.library, |s| timestamps.get(&s.slug).copied()).unwrap();
+        assert!(next.same_workspace);
+        assert_eq!(next.slug, "s-early");
+        assert_eq!(next.session_name, "侧栏交互");
+
+        timestamps.remove("s-early");
+        timestamps.remove("s-later");
+        let cross =
+            select_next_unread(&store.library, |s| timestamps.get(&s.slug).copied()).unwrap();
+        assert!(!cross.same_workspace);
+        assert_eq!(cross.slug, "r-early");
+        assert_eq!(cross.workspace_name, "会话恢复");
+        assert_eq!(cross.session_name, "历史回放");
+        Ok(())
+    }
+
+    #[test]
+    fn fork_helpers_find_turn_prompt_build_context_and_trim_titles() {
+        use super::{
+            Entry, RoleInChat, build_fork_context, build_fork_title, find_turn_prompt,
+            is_latest_agent_message,
+        };
+        let entries = vec![
+            Entry::Message(RoleInChat::User, None, "实现缓存层".into(), None),
+            Entry::Message(RoleInChat::Agent, None, "可以用 LRU 缓存。".into(), None),
+            Entry::Message(RoleInChat::User, None, "改成带 TTL 的".into(), None),
+            Entry::Message(
+                RoleInChat::Agent,
+                None,
+                "已补充 TTL 过期逻辑。".into(),
+                None,
+            ),
+        ];
+
+        assert_eq!(
+            find_turn_prompt(&entries, 1),
+            Some((0, "实现缓存层".into()))
+        );
+        assert_eq!(
+            find_turn_prompt(&entries, 3),
+            Some((2, "改成带 TTL 的".into()))
+        );
+        assert!(!is_latest_agent_message(&entries, 1));
+        assert!(is_latest_agent_message(&entries, 3));
+
+        let (count, ctx) = build_fork_context("架构讨论", &entries[..=1]).unwrap();
+        assert_eq!(count, 2);
+        assert!(ctx.contains("架构讨论"));
+        assert!(ctx.contains("实现缓存层"));
+        assert!(ctx.contains("可以用 LRU 缓存。"));
+        assert!(!ctx.contains("TTL"));
+
+        assert_eq!(build_fork_title("架构讨论", "分叉"), "架构讨论 · 分叉");
+        assert_eq!(
+            build_fork_title("架构讨论 · 分叉", "重生成"),
+            "架构讨论 · 重生成"
+        );
+        assert!(
+            build_fork_title(&"很长的标题".repeat(30), "分叉")
+                .chars()
+                .count()
+                <= 80
+        );
+    }
+
+    #[gpui::test]
+    fn composer_popup_and_global_shortcuts_work_end_to_end(cx: &mut gpui::TestAppContext) {
+        use super::{Phase, SideTab, Workspace};
+        use crate::ui::settings::SendKey;
+        use gpui::Focusable;
+        use std::path::Path;
+
+        cx.update(|cx| {
+            gpui::init(cx);
+            crate::ui::init(cx);
+        });
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Store::open(root.path().join("library")).unwrap();
+        store.new_session(0, 0, Agent::AntigravityChat).unwrap();
+        let slug = store.library.session().unwrap().slug.clone();
+        let unavailable_dir = root.path().join("no-backend");
+        std::fs::write(&unavailable_dir, []).unwrap();
+
+        let (workspace, cx) = cx.add_window_view(|w, cx| {
+            let mut workspace = Workspace::new(unavailable_dir, w, cx);
+            workspace.error = None;
+            workspace.view.library = store.library.clone();
+            workspace.view.work_dir = store.library.directory().map(Path::to_path_buf);
+            workspace.chats.tasks.entry(slug.clone()).or_default().phase = Phase::Idle;
+            workspace
+        });
+
+        // 1. Focus composer, trigger `/`, test down/up/escape.
+        cx.update(|w, cx| {
+            let input = workspace.read(cx).chats.input.clone();
+            input.focus_handle(cx).focus(w, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_input("/");
+        cx.run_until_parked();
+        workspace.read_with(cx, |ws, _| {
+            assert!(ws.chats.popup.is_open(), "popup should open on `/`");
+            assert_eq!(ws.chats.popup.selected, 0);
+        });
+
+        cx.simulate_keystrokes("down");
+        cx.run_until_parked();
+        workspace.read_with(cx, |ws, _| {
+            assert_eq!(ws.chats.popup.selected, 1, "`down` should select item 1");
+        });
+
+        cx.simulate_keystrokes("up");
+        cx.run_until_parked();
+        workspace.read_with(cx, |ws, _| {
+            assert_eq!(ws.chats.popup.selected, 0, "`up` should wrap back to 0");
+        });
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        workspace.read_with(cx, |ws, _| {
+            assert!(!ws.chats.popup.is_open(), "`escape` should dismiss popup");
+        });
+
+        // 2. Re-open `/p`, confirm via `tab`.
+        cx.simulate_input("p");
+        cx.run_until_parked();
+        workspace.read_with(cx, |ws, _| {
+            assert!(ws.chats.popup.is_open());
+        });
+        cx.simulate_keystrokes("tab");
+        cx.run_until_parked();
+        workspace.read_with(cx, |ws, cx| {
+            assert!(
+                !ws.chats.popup.is_open(),
+                "`tab` should apply and close popup"
+            );
+            let val = ws.chats.input.read(cx).value().to_string();
+            assert!(
+                !val.is_empty() && val != "/p",
+                "`tab` should replace `/p` with selected command template, got: {val:?}"
+            );
+        });
+
+        // 3. Confirm via `enter` in ControlEnter send mode without inserting newline.
+        cx.update(|w, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.settings.general.send_key = SendKey::ControlEnter;
+                ws.chats.set_send_key(SendKey::ControlEnter, w, cx);
+            });
+            let input = workspace.read(cx).chats.input.clone();
+            input.update(cx, |s, cx| s.set_value("", w, cx));
+        });
+        cx.run_until_parked();
+        cx.simulate_input("/r");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        workspace.read_with(cx, |ws, cx| {
+            assert!(!ws.chats.popup.is_open(), "`enter` should apply popup item");
+            let val = ws.chats.input.read(cx).value().to_string();
+            assert!(
+                !val.starts_with("/r\n") && val != "/r",
+                "`enter` should apply popup item without inserting newline, got: {val:?}"
+            );
+        });
+
+        // 4. Global shortcuts from inside Input: Ctrl+F -> Esc, Ctrl+B, Ctrl+K -> Ctrl+L, Ctrl+1 -> Ctrl+1.
+        cx.simulate_keystrokes("ctrl-f");
+        cx.run_until_parked();
+        workspace.read_with(cx, |ws, _| {
+            assert!(
+                ws.chats.search_open,
+                "`ctrl-f` should open chat search from Input"
+            );
+        });
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        workspace.read_with(cx, |ws, _| {
+            assert!(!ws.chats.search_open, "`escape` should close chat search");
+        });
+
+        let sidebar_before = workspace.read_with(cx, |ws, _| ws.left_sidebar_open);
+        cx.simulate_keystrokes("ctrl-b");
+        cx.run_until_parked();
+        workspace.read_with(cx, |ws, _| {
+            assert_eq!(
+                ws.left_sidebar_open, !sidebar_before,
+                "`ctrl-b` should toggle sidebar"
+            );
+        });
+
+        cx.simulate_keystrokes("ctrl-k");
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            let search_focus = workspace.read(cx).sidebar_search.focus_handle(cx);
+            assert!(
+                search_focus.is_focused(w),
+                "`ctrl-k` should focus sidebar search"
+            );
+        });
+
+        cx.simulate_keystrokes("ctrl-l");
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            let input_focus = workspace.read(cx).chats.input.focus_handle(cx);
+            assert!(
+                input_focus.is_focused(w),
+                "`ctrl-l` should jump back to chat input from sidebar"
+            );
+        });
+
+        cx.simulate_keystrokes("ctrl-1");
+        cx.run_until_parked();
+        workspace.read_with(cx, |ws, _| {
+            assert!(
+                ws.panels.open && ws.active_side_tab() == Some(SideTab::Files),
+                "`ctrl-1` should open Files panel"
+            );
+        });
+        cx.simulate_keystrokes("ctrl-1");
+        cx.run_until_parked();
+        workspace.read_with(cx, |ws, _| {
+            assert!(
+                !ws.panels.open,
+                "second `ctrl-1` should collapse Files panel"
+            );
+        });
     }
 }

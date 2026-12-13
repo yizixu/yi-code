@@ -36,6 +36,7 @@ pub(super) struct FileTree {
     rows: Vec<(usize, FileRow)>,
     scroll: UniformListScrollHandle,
     preview: Option<Entity<FilePreview>>,
+    last_selected: Option<Arc<Path>>,
 }
 
 #[derive(Default)]
@@ -52,6 +53,7 @@ impl FileTree {
             rows: Vec::new(),
             scroll: UniformListScrollHandle::default(),
             preview: None,
+            last_selected: None,
         };
         tree.load(tree.root.clone(), cx);
         tree.rebuild_rows();
@@ -74,6 +76,7 @@ impl FileTree {
         line: Option<u32>,
         cx: &mut Context<Self>,
     ) {
+        self.last_selected = Some(path.clone());
         let preview = cx.new(|cx| FilePreview::new(path, line, cx));
         cx.subscribe(&preview, |tree, _, OpenPreview(path), cx| {
             tree.open_preview(path.as_path().into(), None, cx);
@@ -224,16 +227,27 @@ impl Render for FileTree {
             .min_w_0()
             .pb_1()
             .child(
-                div()
+                row()
                     .id("file-tree-root")
                     .flex_shrink_0()
-                    .px_3()
-                    .py_2()
+                    .px_3p5()
+                    .pt_3()
+                    .pb_2()
+                    .gap_2()
                     .tooltip(path_tooltip(path))
                     .child(
-                        hint(title.into_owned(), cx)
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .truncate(),
+                            .child(title.into_owned()),
+                    )
+                    .child(
+                        Icon::new(gpui::assets::IconName::FolderTree)
+                            .with_size(px(15.))
+                            .text_color(cx.theme().ring),
                     ),
             )
             .child(
@@ -264,11 +278,18 @@ impl FileTree {
                 );
             }
         };
+        let surfaces = Surfaces::new(cx);
         let expanded = self.expanded.contains(&entry.path);
+        let selected = !entry.directory && self.last_selected.as_ref() == Some(&entry.path);
         let icon = match (entry.directory, expanded) {
             (true, true) => IconName::FolderOpen,
             (true, false) => IconName::Folder,
             (false, _) => IconName::FileText,
+        };
+        let icon_color = if selected || (entry.directory && expanded) {
+            cx.theme().ring
+        } else {
+            cx.theme().muted_foreground
         };
         let disclosure = if expanded {
             IconName::ChevronDown
@@ -297,7 +318,7 @@ impl FileTree {
                 Icon::new(icon)
                     .small()
                     .flex_shrink_0()
-                    .text_color(cx.theme().muted_foreground),
+                    .text_color(icon_color),
             )
             .child(
                 div()
@@ -305,6 +326,10 @@ impl FileTree {
                     .truncate()
                     .ml_1()
                     .text_sm()
+                    .when(selected, |d| {
+                        d.font_weight(FontWeight::MEDIUM)
+                            .text_color(cx.theme().foreground)
+                    })
                     .child(entry.name.clone()),
             );
 
@@ -315,6 +340,14 @@ impl FileTree {
             .w_full()
             .h_full()
             .px_0()
+            .rounded(px(7.))
+            .border_1()
+            .border_color(if selected {
+                surfaces.accent_edge
+            } else {
+                transparent_black()
+            })
+            .when(selected, |b| b.bg(surfaces.tint))
             .accessibility_label(entry.name.clone())
             .tooltip(dunce::simplified(&path).display().to_string())
             .child(content)

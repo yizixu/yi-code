@@ -1,0 +1,219 @@
+use crate::{agent::Agent, antigravity, command, git};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use std::path::Path;
+
+pub struct GeneratedCommit {
+    pub message: String,
+    pub agent: Agent,
+    pub scope_label: &'static str,
+}
+
+pub fn build_prompt(ctx: &git::CommitContext) -> String {
+    let mut prompt = String::new();
+    prompt.push_str(
+        "请根据以下 Git 变更生成一条清晰、准确的中文提交说明（Commit Message）。\n\
+要求：\n\
+1. 使用 Conventional Commits 格式（如 feat: / fix: / refactor: / style: / docs: / test: / chore:）。\n\
+2. 第一行标题简明扼要（不超过 50 个汉字或 72 个字符），末尾不加句号。\n\
+3. 若改动包含多个独立点，可在空一行后补充 2~4 条简洁的 `- ` 列表说明；单一改动只需一行标题。\n\
+4. 不要调用任何工具，不要输出代码块围栏、引号、前缀或任何解释，只输出最终提交说明正文。\n",
+    );
+    if !ctx.branch.is_empty() {
+        prompt.push_str(&format!("\n当前分支：{}\n", ctx.branch));
+    }
+    prompt.push_str(&format!("变更范围：{}\n", ctx.scope_label));
+    if !ctx.recent_subjects.is_empty() {
+        prompt.push_str("\n最近提交风格参考：\n");
+        for subject in &ctx.recent_subjects {
+            prompt.push_str("- ");
+            prompt.push_str(subject);
+            prompt.push('\n');
+        }
+    }
+    if !ctx.status.is_empty() {
+        prompt.push_str("\n文件统计：\n");
+        prompt.push_str(&ctx.status);
+        prompt.push('\n');
+    }
+    if !ctx.diff.is_empty() {
+        prompt.push_str("\n差异内容：\n");
+        prompt.push_str(&ctx.diff);
+        prompt.push('\n');
+    }
+    prompt
+}
+
+pub fn sanitize_commit_message(raw: &str) -> String {
+    let normalized = raw.replace("\r\n", "\n");
+    let mut text = normalized.trim();
+    if let Some(rest) = text.strip_prefix("```") {
+        let after_lang = rest.find('\n').map_or(rest, |idx| &rest[idx + 1..]);
+        if let Some(inner) = after_lang.trim_end().strip_suffix("```") {
+            text = inner.trim();
+        }
+    }
+    for prefix in [
+        "Commit Message:",
+        "Commit message:",
+        "commit message:",
+        "提交说明：",
+        "提交说明:",
+        "提交信息：",
+        "提交信息:",
+    ] {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            text = rest.trim();
+        }
+    }
+    if ((text.starts_with('"') && text.ends_with('"'))
+        || (text.starts_with('\'') && text.ends_with('\''))
+        || (text.starts_with('`') && text.ends_with('`')))
+        && text.len() >= 2
+    {
+        text = text[1..text.len() - 1].trim();
+    }
+    let mut cleaned = Vec::new();
+    let mut blank_run = 0usize;
+    for line in text.lines() {
+        let trimmed = line.trim_end();
+        if trimmed.is_empty() {
+            blank_run += 1;
+            if blank_run <= 1 && !cleaned.is_empty() {
+                cleaned.push("");
+            }
+        } else {
+            blank_run = 0;
+            cleaned.push(trimmed);
+        }
+    }
+    while cleaned.last() == Some(&"") {
+        cleaned.pop();
+    }
+    cleaned.join("\n")
+}
+
+fn run_codex(dir: &Path, prompt: &str) -> Result<String> {
+    let output_file = tempfile::Builder::new()
+        .prefix("yi-commit-msg-")
+        .suffix(".txt")
+        .tempfile()
+        .context("无法创建临时输出文件")?;
+    let output_path = output_file.path().to_path_buf();
+    let mut cmd = command::codex_command()?;
+    cmd.args([
+        "exec",
+        "--ephemeral",
+        "--sandbox",
+        "read-only",
+        "--skip-git-repo-check",
+        "-c",
+        "model_reasoning_effort=low",
+        "--color",
+        "never",
+        "-o",
+    ])
+    .arg(&output_path)
+    .arg("-C")
+    .arg(dir)
+    .arg("-");
+    let stdout = command::text(command::run(&mut cmd, Some(prompt.as_bytes()), &[0])?);
+    let file_text = std::fs::read_to_string(&output_path).unwrap_or_default();
+    let raw = if !file_text.trim().is_empty() {
+        file_text
+    } else {
+        stdout
+    };
+    let message = sanitize_commit_message(&raw);
+    ensure!(!message.is_empty(), "Codex 返回了空的提交说明");
+    Ok(message)
+}
+
+fn run_antigravity(dir: &Path, prompt: &str) -> Result<String> {
+    let installed = antigravity::installed()?;
+    // Keep within Windows CreateProcess 32K command-line limit when passing --print directly.
+    let prompt_arg: String = prompt.chars().take(12_000).collect();
+    let mut cmd = command::command(&installed.path);
+    cmd.current_dir(dir)
+        .args([
+            "--output-format",
+            "text",
+            "--disable-slash-commands",
+            "--effort",
+            "low",
+            "--print-timeout",
+            "45s",
+            "--print",
+        ])
+        .arg(&prompt_arg);
+    let stdout = command::text(command::run(&mut cmd, None, &[0])?);
+    let message = sanitize_commit_message(&stdout);
+    ensure!(!message.is_empty(), "Antigravity 返回了空的提交说明");
+    Ok(message)
+}
+
+pub fn generate(dir: &Path, agents: &[Agent]) -> Result<GeneratedCommit> {
+    ensure!(
+        !agents.is_empty(),
+        "请先在设置中启用至少一个可用的 AI 供应商"
+    );
+    let ctx = git::commit_context(dir)?;
+    let prompt = build_prompt(&ctx);
+    let mut errors = Vec::new();
+    for &agent in agents {
+        let attempt = match agent {
+            Agent::CodexChat => run_codex(dir, &prompt),
+            Agent::AntigravityChat => run_antigravity(dir, &prompt),
+        };
+        match attempt {
+            Ok(message) => {
+                return Ok(GeneratedCommit {
+                    message,
+                    agent,
+                    scope_label: ctx.scope_label,
+                });
+            }
+            Err(err) => errors.push(format!("{}：{err:#}", agent.name())),
+        }
+    }
+    if errors.len() == 1 {
+        bail!("{}", errors.remove(0));
+    }
+    Err(anyhow!("无法生成提交说明（{}）", errors.join("；")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{build_prompt, sanitize_commit_message};
+    use crate::git::CommitContext;
+
+    #[test]
+    fn sanitizes_fences_prefixes_quotes_and_blank_lines() {
+        assert_eq!(
+            sanitize_commit_message("```text\nfeat: 新增批量暂存\n\n\n- 支持多选\n```"),
+            "feat: 新增批量暂存\n\n- 支持多选"
+        );
+        assert_eq!(
+            sanitize_commit_message("提交说明：\"fix: 修复路径规范化问题\""),
+            "fix: 修复路径规范化问题"
+        );
+        assert_eq!(
+            sanitize_commit_message("Commit message: `chore: 清理无用导入`"),
+            "chore: 清理无用导入"
+        );
+    }
+
+    #[test]
+    fn builds_prompt_with_branch_scope_history_and_diff() {
+        let prompt = build_prompt(&CommitContext {
+            scope_label: "已暂存变更",
+            branch: "main".into(),
+            status: "src/ui.rs | 12 ++++++------".into(),
+            diff: "+fn demo() {}".into(),
+            recent_subjects: vec!["feat: 添加通知菜单".into()],
+        });
+        assert!(prompt.contains("当前分支：main"));
+        assert!(prompt.contains("变更范围：已暂存变更"));
+        assert!(prompt.contains("feat: 添加通知菜单"));
+        assert!(prompt.contains("+fn demo() {}"));
+    }
+}

@@ -193,7 +193,7 @@ fn live_status_str(
         "failed"
     } else if queues.as_ref().is_ok_and(|q| q.get(slug).is_some()) {
         "queued"
-    } else if chat.unread_completion {
+    } else if chat.unread_completed_at.is_some() {
         "unread"
     } else if chat.phase != Phase::Offline {
         "ready"

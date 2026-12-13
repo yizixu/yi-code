@@ -230,14 +230,83 @@ impl Rpc {
 }
 
 pub(crate) fn probe_models() -> Result<Vec<SessionConfigOption>> {
+    probe(async |rpc| {
+        let val = rpc
+            .request("model/list", json!({}), Duration::from_secs(8))
+            .await?;
+        let catalog = parse_models(&val);
+        let current_model = catalog.first().map(|m| m.id.as_str()).unwrap_or_default();
+        let current_effort = default_effort_for(&catalog, current_model);
+        let current_tier =
+            default_tier_for(&catalog, current_model).unwrap_or_else(|| "default".to_owned());
+        Ok(build_session_config(
+            &catalog,
+            current_model,
+            current_effort.as_deref(),
+            &current_tier,
+        )
+        .unwrap_or_default())
+    })
+}
+
+pub(crate) fn probe_account() -> Result<(Value, Option<Value>)> {
+    probe(async |rpc| {
+        let result = rpc
+            .request(
+                "account/read",
+                json!({"refreshToken": false}),
+                Duration::from_secs(8),
+            )
+            .await?;
+        let account = result.get("account").context("缺少 Codex 账号状态")?;
+        let limits = if account["type"] == "chatgpt" {
+            rpc.request(
+                "account/rateLimits/read",
+                json!({}),
+                Duration::from_secs(12),
+            )
+            .await
+            .ok()
+        } else {
+            None
+        };
+        Ok((account.clone(), limits))
+    })
+}
+
+pub(crate) fn reset_limits(credit_id: &str) -> Result<String> {
+    probe(async |rpc| {
+        let result = rpc
+            .request(
+                "account/rateLimitResetCredit/consume",
+                json!({"creditId":credit_id, "idempotencyKey": uuid::Uuid::new_v4().to_string()}),
+                Duration::from_secs(15),
+            )
+            .await
+            .map_err(|_| anyhow!("无法确认重置结果，请刷新并核对剩余次数。"))?;
+        reset_outcome(&result).map(str::to_owned)
+    })
+}
+
+fn reset_outcome(result: &Value) -> Result<&'static str> {
+    match result["outcome"].as_str() {
+        Some("reset") => Ok("Codex 额度已重置"),
+        Some("nothingToReset") => Ok("当前额度无需重置"),
+        Some("noCredit") => Err(anyhow!("没有可用的重置次数")),
+        Some("alreadyRedeemed") => Err(anyhow!("该次重置已使用")),
+        _ => Err(anyhow!("无法确认重置结果，请核对剩余次数。")),
+    }
+}
+
+fn probe<T>(query: impl AsyncFnOnce(&Rpc) -> Result<T>) -> Result<T> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .context("无法创建 Codex 探测运行时")?
-        .block_on(probe_models_async())
+        .block_on(probe_async(query))
 }
 
-async fn probe_models_async() -> Result<Vec<SessionConfigOption>> {
+async fn probe_async<T>(query: impl AsyncFnOnce(&Rpc) -> Result<T>) -> Result<T> {
     let mut command = command::codex_command()?;
     command.args(["app-server", "--stdio"]);
 
@@ -309,23 +378,7 @@ async fn probe_models_async() -> Result<Vec<SessionConfigOption>> {
         )
         .await?;
         rpc.notify("initialized", None).await?;
-        let val = rpc
-            .request("model/list", json!({}), Duration::from_secs(8))
-            .await?;
-        let catalog = parse_models(&val);
-        let current_model = catalog.first().map(|m| m.id.as_str()).unwrap_or_default();
-        let current_effort = default_effort_for(&catalog, current_model);
-        let current_tier =
-            default_tier_for(&catalog, current_model).unwrap_or_else(|| "default".to_owned());
-        Ok::<_, anyhow::Error>(
-            build_session_config(
-                &catalog,
-                current_model,
-                current_effort.as_deref(),
-                &current_tier,
-            )
-            .unwrap_or_default(),
-        )
+        query(&rpc).await
     }
     .await;
 
@@ -1173,6 +1226,47 @@ async fn handle_server_request(
     let _ = events.try_send(Event::Permission(token, Box::new(request)));
 }
 
+fn parse_token_breakdown(value: &Value) -> Option<acp::TokenBreakdown> {
+    let obj = value.as_object()?;
+    let get = |key: &str| obj.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let input = get("inputTokens");
+    let cached_input = get("cachedInputTokens");
+    let cache_write = get("cacheWriteInputTokens");
+    let output = get("outputTokens");
+    let reasoning = get("reasoningOutputTokens");
+    let total = get("totalTokens").max(input.saturating_add(output));
+    Some(acp::TokenBreakdown {
+        total,
+        input,
+        cached_input,
+        cache_write,
+        output,
+        reasoning,
+    })
+}
+
+fn parse_codex_token_usage(params: &Value) -> Option<acp::ContextUsage> {
+    let usage = params.get("tokenUsage")?;
+    let last = usage.get("last").and_then(parse_token_breakdown);
+    let total = usage.get("total").and_then(parse_token_breakdown);
+    let context_size = usage
+        .get("modelContextWindow")
+        .and_then(Value::as_u64)
+        .filter(|&size| size > 0);
+    let context_used = last.as_ref().map(|item| item.total.max(item.input));
+    if context_used.is_none() && context_size.is_none() && total.is_none() {
+        return None;
+    }
+    Some(acp::ContextUsage {
+        context_used,
+        context_size,
+        total,
+        last,
+        cost_amount: None,
+        cost_currency: None,
+    })
+}
+
 fn handle_notification(
     method: &str,
     params: Value,
@@ -1190,6 +1284,11 @@ fn handle_notification(
                     }
                     !resolved
                 });
+            }
+        }
+        "thread/tokenUsage/updated" => {
+            if let Some(usage) = parse_codex_token_usage(&params) {
+                let _ = events.try_send(Event::Usage(usage));
             }
         }
         "turn/started" => {
@@ -1736,6 +1835,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reset_results_distinguish_noop_and_unavailable_credits() {
+        let outcome = |value: &str| reset_outcome(&json!({"outcome":value}));
+        assert_eq!(outcome("reset").unwrap(), "Codex 额度已重置");
+        assert_eq!(outcome("nothingToReset").unwrap(), "当前额度无需重置");
+        for value in ["noCredit", "alreadyRedeemed", "unknown"] {
+            assert!(outcome(value).is_err());
+        }
+    }
+
+    #[test]
     fn restored_turn_places_timing_on_the_final_reply() {
         let (events, received) = async_channel::unbounded();
         replay_turn(
@@ -1850,6 +1959,42 @@ mod tests {
             Event::Update(u) if matches!(*u, SessionUpdate::AgentMessageChunk(_))
         ));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn parses_codex_thread_token_usage_notification() {
+        let params = json!({
+            "threadId": "thr_1",
+            "turnId": "turn_1",
+            "tokenUsage": {
+                "modelContextWindow": 272000,
+                "last": {
+                    "totalTokens": 18420,
+                    "inputTokens": 17200,
+                    "cachedInputTokens": 12000,
+                    "cacheWriteInputTokens": 400,
+                    "outputTokens": 1220,
+                    "reasoningOutputTokens": 500
+                },
+                "total": {
+                    "totalTokens": 42000,
+                    "inputTokens": 38000,
+                    "cachedInputTokens": 24000,
+                    "cacheWriteInputTokens": 800,
+                    "outputTokens": 4000,
+                    "reasoningOutputTokens": 1500
+                }
+            }
+        });
+        let parsed = parse_codex_token_usage(&params).expect("token usage");
+        assert_eq!(parsed.context_used, Some(18420));
+        assert_eq!(parsed.context_size, Some(272000));
+        let total = parsed.total.expect("total breakdown");
+        assert_eq!(total.input, 38000);
+        assert_eq!(total.cached_input, 24000);
+        assert_eq!(total.cache_write, 800);
+        assert_eq!(total.output, 4000);
+        assert_eq!(total.reasoning, 1500);
     }
 
     #[test]
