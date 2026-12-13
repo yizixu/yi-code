@@ -1,0 +1,1932 @@
+use crate::{
+    acp::{self, Event, Input, Restore, SavedSession},
+    attachment::Attachments,
+    command,
+    question::{self, Answer, Question},
+    store::Conversation,
+};
+use agent_client_protocol::v1::schema::{
+    AvailableCommand, AvailableCommandsUpdate, Content, ContentBlock, ContentChunk,
+    PermissionOption, PermissionOptionId, PermissionOptionKind, RequestPermissionRequest,
+    SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption, SessionId,
+    SessionUpdate, StopReason, TextContent, ToolCall, ToolCallContent, ToolCallId,
+    ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+};
+use anyhow::{Context, Result, anyhow, ensure};
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    process::Stdio,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicI64, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    process::{ChildStdin, Command},
+    sync::oneshot,
+    time::timeout,
+};
+use uuid::Uuid;
+
+const PERMISSION_MODE: &str = "permission_mode";
+
+struct PermissionMode {
+    id: &'static str,
+    profile: &'static str,
+    approval: &'static str,
+    reviewer: &'static str,
+    description: &'static str,
+}
+
+const PERMISSION_MODES: [PermissionMode; 4] = [
+    PermissionMode {
+        id: "ask",
+        profile: ":read-only",
+        approval: "on-request",
+        reviewer: "user",
+        description: "默认只读。需要编辑或在沙箱外执行时，由你审批。",
+    },
+    PermissionMode {
+        id: "workspace",
+        profile: ":workspace",
+        approval: "on-request",
+        reviewer: "user",
+        description: "允许编辑工作区文件，超出沙箱权限的操作由你审批。",
+    },
+    PermissionMode {
+        id: "auto-review",
+        profile: ":workspace",
+        approval: "on-request",
+        reviewer: "auto_review",
+        description: "允许编辑工作区文件，审批请求交给 Codex 自动审查。",
+    },
+    PermissionMode {
+        id: "full-access",
+        profile: ":danger-full-access",
+        approval: "never",
+        reviewer: "user",
+        description: "关闭 Codex 沙箱，允许按当前系统账户权限执行，且无需审批。",
+    },
+];
+
+struct PermissionModes {
+    current: Option<&'static str>,
+    available: Vec<&'static PermissionMode>,
+}
+
+impl PermissionModes {
+    fn new(thread: &Value, profiles: &[Value], requirements: &Value) -> Self {
+        let allows = |key: &str, value: &str| {
+            requirements[key]
+                .as_array()
+                .is_none_or(|allowed| allowed.iter().any(|option| option.as_str() == Some(value)))
+        };
+        let available: Vec<_> = PERMISSION_MODES
+            .iter()
+            .filter(|mode| {
+                profiles.iter().any(|profile| {
+                    profile["id"].as_str() == Some(mode.profile)
+                        && profile["allowed"].as_bool() == Some(true)
+                }) && allows("allowedApprovalPolicies", mode.approval)
+                    && allows("allowedApprovalsReviewers", mode.reviewer)
+            })
+            .collect();
+        let current = available
+            .iter()
+            .find(|mode| {
+                thread["activePermissionProfile"]["id"].as_str() == Some(mode.profile)
+                    && thread["approvalPolicy"].as_str() == Some(mode.approval)
+                    && (mode.approval == "never"
+                        || thread["approvalsReviewer"].as_str() == Some(mode.reviewer))
+            })
+            .map(|mode| mode.id);
+        Self { current, available }
+    }
+
+    fn config(&self) -> Option<SessionConfigOption> {
+        if self.available.is_empty() {
+            return None;
+        }
+        Some(
+            SessionConfigOption::select(
+                PERMISSION_MODE,
+                "权限模式",
+                self.current.unwrap_or("custom"),
+                self.available
+                    .iter()
+                    .map(|mode| {
+                        SessionConfigSelectOption::new(mode.id, mode.id)
+                            .description(mode.description.to_owned())
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .category(SessionConfigOptionCategory::Mode),
+        )
+    }
+}
+
+struct PendingApproval {
+    rpc_id: Value,
+    choices: Vec<String>,
+}
+
+type QuestionResponse = fn(&Answer) -> Value;
+
+struct PendingQuestion {
+    rpc_id: Value,
+    response: QuestionResponse,
+}
+
+#[derive(Default)]
+struct State {
+    thread_id: String,
+    turn_id: Option<String>,
+    streamed_items: HashSet<String>,
+    tool_outputs: HashMap<String, String>,
+    approvals: HashMap<Uuid, PendingApproval>,
+    questions: HashMap<Uuid, PendingQuestion>,
+}
+
+type RpcWaiter = oneshot::Sender<Result<Value, String>>;
+
+struct Rpc {
+    stdin: Arc<tokio::sync::Mutex<ChildStdin>>,
+    next_id: AtomicI64,
+    pending: Arc<Mutex<HashMap<i64, RpcWaiter>>>,
+}
+
+impl Rpc {
+    fn new(stdin: ChildStdin) -> Self {
+        Self {
+            stdin: Arc::new(tokio::sync::Mutex::new(stdin)),
+            next_id: AtomicI64::new(1),
+            pending: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    async fn send_json(&self, value: &Value) -> Result<()> {
+        let mut line = serde_json::to_string(value)?;
+        line.push('\n');
+        let mut stdin = self.stdin.lock().await;
+        stdin.write_all(line.as_bytes()).await?;
+        stdin.flush().await?;
+        Ok(())
+    }
+
+    async fn notify(&self, method: &str, params: Option<Value>) -> Result<()> {
+        let msg = match params {
+            Some(p) => json!({ "jsonrpc": "2.0", "method": method, "params": p }),
+            None => json!({ "jsonrpc": "2.0", "method": method }),
+        };
+        self.send_json(&msg).await
+    }
+
+    async fn request(&self, method: &str, params: Value, limit: Duration) -> Result<Value> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().unwrap().insert(id, tx);
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        if let Err(error) = self.send_json(&msg).await {
+            self.pending.lock().unwrap().remove(&id);
+            return Err(error);
+        }
+        match timeout(limit, rx).await {
+            Ok(Ok(Ok(value))) => Ok(value),
+            Ok(Ok(Err(message))) => Err(anyhow!("{method} 失败：{message}")),
+            Ok(Err(_)) => Err(anyhow!("Codex 服务在响应 {method} 前已退出")),
+            Err(_) => {
+                self.pending.lock().unwrap().remove(&id);
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("等待 Codex {method} 响应超时"),
+                )
+                .into())
+            }
+        }
+    }
+
+    async fn respond(&self, id: Value, result: Value) -> Result<()> {
+        self.send_json(&json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+            .await
+    }
+
+    async fn respond_error(&self, id: Value, code: i32, message: &str) -> Result<()> {
+        self.send_json(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": code, "message": message },
+        }))
+        .await
+    }
+}
+
+pub(crate) fn probe_models() -> Result<Vec<SessionConfigOption>> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("无法创建 Codex 探测运行时")?
+        .block_on(probe_models_async())
+}
+
+async fn probe_models_async() -> Result<Vec<SessionConfigOption>> {
+    let mut command = command::codex_command()?;
+    command.args(["app-server", "--stdio"]);
+
+    let job = command::process_job().context("无法创建 Codex 进程作业")?;
+    let mut child = Command::from(command)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .context("无法启动 Codex app-server")?;
+    command::assign_job(&job, child.raw_handle().context("Codex 进程已退出")?)
+        .context("无法将 Codex 进程绑定到探测生命周期")?;
+
+    let stdin = child.stdin.take().context("Codex 缺少标准输入")?;
+    let stdout = child.stdout.take().context("Codex 缺少标准输出")?;
+    let rpc = Arc::new(Rpc::new(stdin));
+    let reader_rpc = rpc.clone();
+    let reader_handle = tokio::spawn(async move {
+        let mut lines = BufReader::new(stdout).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            if msg.get("method").is_none()
+                && let Some(id) = msg.get("id").and_then(Value::as_i64)
+                && let Some(tx) = reader_rpc.pending.lock().unwrap().remove(&id)
+            {
+                if let Some(err) = msg.get("error") {
+                    let text = err
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("未知错误")
+                        .to_owned();
+                    let _ = tx.send(Err(text));
+                } else {
+                    let _ = tx.send(Ok(msg.get("result").cloned().unwrap_or(Value::Null)));
+                }
+            }
+        }
+        let waiters: Vec<_> = reader_rpc
+            .pending
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, tx)| tx)
+            .collect();
+        for tx in waiters {
+            let _ = tx.send(Err("Codex 进程已关闭".into()));
+        }
+    });
+
+    let probed = async {
+        rpc.request(
+            "initialize",
+            json!({
+                "clientInfo": {
+                    "name": "yi-code",
+                    "title": "yi-code",
+                    "version": env!("CARGO_PKG_VERSION"),
+                },
+                "capabilities": { "experimentalApi": true },
+            }),
+            Duration::from_secs(8),
+        )
+        .await?;
+        rpc.notify("initialized", None).await?;
+        let val = rpc
+            .request("model/list", json!({}), Duration::from_secs(8))
+            .await?;
+        let catalog = parse_models(&val);
+        let current_model = catalog.first().map(|m| m.id.as_str()).unwrap_or_default();
+        let current_effort = default_effort_for(&catalog, current_model);
+        let current_tier =
+            default_tier_for(&catalog, current_model).unwrap_or_else(|| "default".to_owned());
+        Ok::<_, anyhow::Error>(
+            build_session_config(
+                &catalog,
+                current_model,
+                current_effort.as_deref(),
+                &current_tier,
+            )
+            .unwrap_or_default(),
+        )
+    }
+    .await;
+
+    reader_handle.abort();
+    let _ = child.start_kill();
+    probed
+}
+
+pub(crate) async fn connect(
+    task: Conversation,
+    directory: PathBuf,
+    commands: async_channel::Receiver<Input>,
+    events: &async_channel::Sender<Event>,
+    host: Option<&yi_code::cli::HostContext>,
+) -> Result<()> {
+    let (cwd, canonical) = acp::resolve_cwd(&task, &directory)?;
+    let mut command = command::codex_command()?;
+    command.args([
+        "--enable",
+        "default_mode_request_user_input",
+        "app-server",
+        "--stdio",
+    ]);
+    if let Some(host) = host {
+        host.configure(&mut command);
+    }
+
+    let job = command::process_job().context("无法创建 Codex 进程作业")?;
+    let mut child = Command::from(command)
+        .current_dir(&cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .context("无法启动 Codex app-server")?;
+    command::assign_job(&job, child.raw_handle().context("Codex 进程已退出")?)
+        .context("无法将 Codex 进程绑定到窗口生命周期")?;
+
+    let stdin = child.stdin.take().context("Codex 缺少标准输入")?;
+    let stdout = child.stdout.take().context("Codex 缺少标准输出")?;
+    let rpc = Arc::new(Rpc::new(stdin));
+    let state = Arc::new(Mutex::new(State::default()));
+
+    let reader_rpc = rpc.clone();
+    let reader_state = state.clone();
+    let reader_events = events.clone();
+    let reader_handle = tokio::spawn(async move {
+        let mut lines = BufReader::new(stdout).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            let has_id = msg.get("id").is_some();
+            let method = msg.get("method").and_then(Value::as_str);
+            match (has_id, method) {
+                (true, None) => {
+                    if let Some(id) = msg.get("id").and_then(Value::as_i64)
+                        && let Some(tx) = reader_rpc.pending.lock().unwrap().remove(&id)
+                    {
+                        if let Some(err) = msg.get("error") {
+                            let text = err
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("未知错误")
+                                .to_owned();
+                            let _ = tx.send(Err(text));
+                        } else {
+                            let _ = tx.send(Ok(msg.get("result").cloned().unwrap_or(Value::Null)));
+                        }
+                    }
+                }
+                (true, Some(method)) => {
+                    let id = msg.get("id").cloned().unwrap_or(Value::Null);
+                    let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                    handle_server_request(
+                        method,
+                        id,
+                        params,
+                        &reader_rpc,
+                        &reader_state,
+                        &reader_events,
+                    )
+                    .await;
+                }
+                (false, Some(method)) => {
+                    let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                    handle_notification(method, params, &reader_state, &reader_events);
+                }
+                (false, None) => {}
+            }
+        }
+        // Fail any outstanding RPCs when stdout closes.
+        let waiters: Vec<_> = reader_rpc
+            .pending
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, tx)| tx)
+            .collect();
+        for tx in waiters {
+            let _ = tx.send(Err("Codex 进程已关闭".into()));
+        }
+        let _ = reader_events.try_send(Event::Disconnected("Codex 服务连接已关闭".into()));
+    });
+
+    rpc.request(
+        "initialize",
+        json!({
+            "clientInfo": {
+                "name": "yi-code",
+                "title": "yi-code",
+                "version": env!("CARGO_PKG_VERSION"),
+            },
+            "capabilities": { "experimentalApi": true },
+        }),
+        Duration::from_secs(20),
+    )
+    .await?;
+    rpc.notify("initialized", None).await?;
+
+    let cwd_str = cwd.to_string_lossy().into_owned();
+    let resumed = task.acp.is_some();
+    let (method, mut params) = if let Some(saved) = &task.acp {
+        (
+            "thread/resume",
+            json!({"threadId": saved.id.0.as_ref(), "cwd": cwd_str}),
+        )
+    } else {
+        ("thread/start", json!({"cwd": cwd_str}))
+    };
+    if let Some(host) = host {
+        params["developerInstructions"] = json!(host.instructions());
+    }
+    let load_thread = async {
+        let response = rpc.request(method, params, Duration::from_secs(30)).await?;
+        let thread = response.get("thread").context("Codex 未返回 thread 对象")?;
+        let thread_id = thread
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .context("Codex 未返回有效线程标识")?
+            .to_owned();
+        if let Some(saved) = &task.acp {
+            ensure!(thread_id == saved.id.0.as_ref(), "Codex 返回了不同的会话");
+            if let Some(turns) = thread.get("turns").and_then(Value::as_array)
+                && !turns.is_empty()
+            {
+                for turn in turns {
+                    replay_turn(turn, events);
+                }
+                let _ = events.try_send(Event::HistoryLoaded);
+            }
+        }
+        Ok::<_, anyhow::Error>((response, thread_id))
+    };
+    let (thread_res, catalog, profiles, requirements, skills) = tokio::join!(
+        load_thread,
+        rpc.request("model/list", json!({}), Duration::from_secs(15)),
+        rpc.request(
+            "permissionProfile/list",
+            json!({"cwd": cwd_str, "limit": 100}),
+            Duration::from_secs(5)
+        ),
+        rpc.request(
+            "configRequirements/read",
+            Value::Null,
+            Duration::from_secs(5)
+        ),
+        rpc.request(
+            "skills/list",
+            json!({"cwds": [cwd_str]}),
+            Duration::from_secs(5)
+        ),
+    );
+    let (thread_res, thread_id) = thread_res?;
+    let catalog = catalog.map(|val| parse_models(&val)).unwrap_or_default();
+
+    let thread = &thread_res["thread"];
+    let mut current_model = thread_res
+        .get("model")
+        .and_then(Value::as_str)
+        .or_else(|| thread.get("model").and_then(Value::as_str))
+        .unwrap_or_default()
+        .to_owned();
+    if current_model.is_empty()
+        && let Some(first) = catalog.first()
+    {
+        current_model = first.id.clone();
+    }
+    let mut current_effort = thread_res
+        .get("reasoningEffort")
+        .and_then(Value::as_str)
+        .or_else(|| thread.get("reasoningEffort").and_then(Value::as_str))
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| default_effort_for(&catalog, &current_model));
+    let mut current_tier = thread_res
+        .get("serviceTier")
+        .and_then(Value::as_str)
+        .or_else(|| thread.get("serviceTier").and_then(Value::as_str))
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| default_tier_for(&catalog, &current_model))
+        .unwrap_or_else(|| "default".to_owned());
+
+    let mut modes = profiles
+        .ok()
+        .zip(requirements.ok())
+        .and_then(|(profiles, requirements)| {
+            Some(PermissionModes::new(
+                &thread_res,
+                profiles["data"].as_array()?,
+                &requirements["requirements"],
+            ))
+        });
+
+    state.lock().unwrap().thread_id = thread_id.clone();
+    let mut config = build_session_config(
+        &catalog,
+        &current_model,
+        current_effort.as_deref(),
+        &current_tier,
+    )
+    .unwrap_or_default();
+    config.extend(modes.as_ref().and_then(PermissionModes::config));
+    let session = SavedSession {
+        id: SessionId::new(thread_id.clone()),
+        cwd: canonical,
+    };
+    if events
+        .try_send(Event::Ready(session, Restore::Load, Some(config)))
+        .is_err()
+    {
+        reader_handle.abort();
+        return Ok(());
+    }
+    if let Ok(skills_val) = skills {
+        let commands = parse_skill_commands(&skills_val);
+        if !commands.is_empty() {
+            let _ = events.try_send(Event::Update(Box::new(
+                SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(commands)),
+            )));
+        }
+    }
+
+    let mut selected_model: Option<String> = None;
+    let mut selected_effort: Option<String> = None;
+    let mut selected_tier: Option<Option<String>> = None;
+    let mut name_new_thread = !resumed;
+    while let Ok(input) = commands.recv().await {
+        match input {
+            Input::Prompt(text, attachments) => {
+                {
+                    let mut st = state.lock().unwrap();
+                    st.streamed_items.clear();
+                    st.tool_outputs.clear();
+                }
+                let mut params = json!({
+                    "threadId": thread_id,
+                    "input": build_codex_user_input(&text, &attachments),
+                });
+                if let Some(model) = &selected_model {
+                    params["model"] = json!(model);
+                }
+                if let Some(effort) = &selected_effort {
+                    params["effort"] = json!(effort);
+                }
+                if let Some(tier) = &selected_tier {
+                    params["serviceTier"] = match tier {
+                        Some(id) => json!(id),
+                        None => Value::Null,
+                    };
+                }
+                match rpc
+                    .request("turn/start", params, Duration::from_secs(30))
+                    .await
+                {
+                    Ok(resp) => {
+                        name_new_thread = false;
+                        if let Some(turn_id) = resp
+                            .get("turn")
+                            .and_then(|t| t.get("id"))
+                            .and_then(Value::as_str)
+                        {
+                            state.lock().unwrap().turn_id = Some(turn_id.to_owned());
+                        }
+                    }
+                    Err(error) => {
+                        let _ = events.try_send(Event::PromptError(format!("{error:#}")));
+                    }
+                }
+            }
+            Input::Steer {
+                entry,
+                text,
+                attachments,
+            } => {
+                let (active_turn, waiting) = {
+                    let state = state.lock().unwrap();
+                    (state.turn_id.clone(), !state.questions.is_empty())
+                };
+                let result = if waiting {
+                    Err("请先回答智能体的问题".into())
+                } else if let Some(turn_id) = active_turn {
+                    rpc.request(
+                        "turn/steer",
+                        json!({
+                            "threadId": thread_id,
+                            "expectedTurnId": turn_id,
+                            "input": build_codex_user_input(&text, &attachments),
+                        }),
+                        Duration::from_secs(10),
+                    )
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| format!("{error:#}"))
+                } else {
+                    Err("本轮已结束".into())
+                };
+                let _ = events.try_send(Event::SteerResult(entry, result));
+            }
+            Input::SetConfig(config_id, value, category) => {
+                let next = value.0.to_string();
+                if category == SessionConfigOptionCategory::Mode {
+                    let Some(modes) = modes
+                        .as_mut()
+                        .filter(|_| config_id.0.as_ref() == PERMISSION_MODE)
+                    else {
+                        let _ =
+                            events.try_send(Event::ConfigSet(Err("Codex 权限模式不可用".into())));
+                        continue;
+                    };
+                    let Some(mode) = modes.available.iter().find(|mode| mode.id == next) else {
+                        let _ = events.try_send(Event::ConfigSet(Err(
+                            "当前 Codex 配置不允许此权限模式".into(),
+                        )));
+                        continue;
+                    };
+                    // Naming a new thread flushes Codex's lazy history before the first prompt.
+                    if name_new_thread {
+                        if let Err(error) = rpc
+                            .request(
+                                "thread/name/set",
+                                json!({"threadId": thread_id, "name": task.name}),
+                                Duration::from_secs(10),
+                            )
+                            .await
+                        {
+                            let _ = events.try_send(Event::ConfigSet(Err(format!(
+                                "无法保存 Codex 会话以恢复权限模式：{error:#}"
+                            ))));
+                            continue;
+                        }
+                        name_new_thread = false;
+                    }
+                    match rpc
+                        .request(
+                            "thread/settings/update",
+                            json!({"threadId": thread_id, "permissions": mode.profile,
+                            "approvalPolicy": mode.approval, "approvalsReviewer": mode.reviewer}),
+                            Duration::from_secs(10),
+                        )
+                        .await
+                    {
+                        Ok(_) => modes.current = Some(mode.id),
+                        Err(error)
+                            if error
+                                .downcast_ref::<std::io::Error>()
+                                .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut) =>
+                        {
+                            return Err(error.context("权限模式状态未知，请重新连接以核对当前设置"));
+                        }
+                        Err(error) => {
+                            let _ = events.try_send(Event::ConfigSet(Err(format!(
+                                "切换 Codex 权限模式失败：{error:#}"
+                            ))));
+                            continue;
+                        }
+                    }
+                } else {
+                    match config_id.0.as_ref() {
+                        "reasoning_effort" => {
+                            selected_effort = Some(next.clone());
+                            current_effort = Some(next);
+                        }
+                        "service_tier" => {
+                            current_tier = next.clone();
+                            selected_tier = Some(if next == "default" { None } else { Some(next) });
+                        }
+                        _ => {
+                            selected_model = Some(next.clone());
+                            current_model = next;
+                            let supported = efforts_for(&catalog, &current_model);
+                            if current_effort
+                                .as_ref()
+                                .is_none_or(|e| !supported.is_empty() && !supported.contains(e))
+                            {
+                                current_effort = default_effort_for(&catalog, &current_model);
+                                selected_effort = current_effort.clone();
+                            }
+                            let tiers = tiers_for(&catalog, &current_model);
+                            if current_tier != "default"
+                                && !tiers.iter().any(|(id, _)| id == &current_tier)
+                            {
+                                current_tier = default_tier_for(&catalog, &current_model)
+                                    .unwrap_or_else(|| "default".to_owned());
+                                selected_tier = Some(if current_tier == "default" {
+                                    None
+                                } else {
+                                    Some(current_tier.clone())
+                                });
+                            }
+                        }
+                    }
+                }
+                let mut updated = build_session_config(
+                    &catalog,
+                    &current_model,
+                    current_effort.as_deref(),
+                    &current_tier,
+                )
+                .unwrap_or_default();
+                updated.extend(modes.as_ref().and_then(PermissionModes::config));
+                let _ = events.try_send(Event::ConfigSet(Ok(updated)));
+            }
+            Input::Cancel => {
+                let active_turn = state.lock().unwrap().turn_id.clone();
+                if let Some(turn_id) = active_turn {
+                    let _ = rpc
+                        .request(
+                            "turn/interrupt",
+                            json!({
+                                "threadId": thread_id,
+                                "turnId": turn_id,
+                            }),
+                            Duration::from_secs(10),
+                        )
+                        .await;
+                }
+            }
+            Input::Decide(token, option_id) => {
+                let approval = state.lock().unwrap().approvals.remove(&token);
+                if let Some(approval) = approval {
+                    let choice = option_id.0.to_string();
+                    let decision = if approval.choices.contains(&choice) {
+                        choice
+                    } else {
+                        "decline".to_owned()
+                    };
+                    let _ = rpc
+                        .respond(approval.rpc_id, json!({ "decision": decision }))
+                        .await;
+                    let _ = events.try_send(Event::PermissionClosed(token));
+                }
+            }
+            Input::Answer(token, answer) => {
+                let pending = state.lock().unwrap().questions.remove(&token);
+                if let Some(pending) = pending {
+                    rpc.respond(pending.rpc_id, (pending.response)(&answer))
+                        .await?;
+                    let _ = events.try_send(Event::QuestionClosed(token));
+                }
+            }
+        }
+    }
+
+    reader_handle.abort();
+    let _ = child.start_kill();
+    Ok(())
+}
+
+struct ModelEntry {
+    id: String,
+    display_name: String,
+    efforts: Vec<String>,
+    default_effort: Option<String>,
+    service_tiers: Vec<(String, String)>,
+    default_service_tier: Option<String>,
+}
+
+fn parse_models(result: &Value) -> Vec<ModelEntry> {
+    let mut models = Vec::new();
+    let Some(data) = result.get("data").and_then(Value::as_array) else {
+        return models;
+    };
+    for item in data {
+        if item.get("hidden").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let Some(model) = item
+            .get("model")
+            .and_then(Value::as_str)
+            .or_else(|| item.get("id").and_then(Value::as_str))
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let display = item
+            .get("displayName")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(model);
+        let efforts = item
+            .get("supportedReasoningEfforts")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(|opt| {
+                        opt.get("reasoningEffort")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let default_effort = item
+            .get("defaultReasoningEffort")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let service_tiers = item
+            .get("serviceTiers")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(|tier| {
+                        let id = tier
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())?;
+                        let name = tier
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(id);
+                        Some((id.to_owned(), name.to_owned()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let default_service_tier = item
+            .get("defaultServiceTier")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        models.push(ModelEntry {
+            id: model.to_owned(),
+            display_name: display.to_owned(),
+            efforts,
+            default_effort,
+            service_tiers,
+            default_service_tier,
+        });
+    }
+    models
+}
+
+fn find_model<'a>(catalog: &'a [ModelEntry], current: &str) -> Option<&'a ModelEntry> {
+    if let Some(exact) = catalog.iter().find(|m| m.id == current) {
+        return Some(exact);
+    }
+    let tail = current.rsplit('/').next().unwrap_or(current);
+    catalog
+        .iter()
+        .find(|m| m.id.rsplit('/').next() == Some(tail))
+}
+
+fn efforts_for(catalog: &[ModelEntry], current: &str) -> Vec<String> {
+    if let Some(entry) = find_model(catalog, current)
+        && !entry.efforts.is_empty()
+    {
+        return entry.efforts.clone();
+    }
+    ["low", "medium", "high", "xhigh"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+}
+
+fn default_effort_for(catalog: &[ModelEntry], current: &str) -> Option<String> {
+    if let Some(entry) = find_model(catalog, current) {
+        if let Some(default) = &entry.default_effort {
+            return Some(default.clone());
+        }
+        if let Some(first) = entry.efforts.first() {
+            return Some(first.clone());
+        }
+    }
+    Some("medium".to_owned())
+}
+
+fn tiers_for(catalog: &[ModelEntry], current: &str) -> Vec<(String, String)> {
+    if let Some(entry) = find_model(catalog, current)
+        && !entry.service_tiers.is_empty()
+    {
+        return entry.service_tiers.clone();
+    }
+    vec![("priority".to_owned(), "Fast".to_owned())]
+}
+
+fn default_tier_for(catalog: &[ModelEntry], current: &str) -> Option<String> {
+    find_model(catalog, current).and_then(|e| e.default_service_tier.clone())
+}
+
+fn effort_label(effort: &str) -> String {
+    match effort {
+        "none" => "关闭".into(),
+        "minimal" => "极低".into(),
+        "low" => "低".into(),
+        "medium" => "中".into(),
+        "high" => "高".into(),
+        "xhigh" => "极高".into(),
+        other => other.to_owned(),
+    }
+}
+
+fn build_session_config(
+    catalog: &[ModelEntry],
+    current_model: &str,
+    current_effort: Option<&str>,
+    current_tier: &str,
+) -> Option<Vec<SessionConfigOption>> {
+    let mut result = Vec::new();
+    let mut model_options: Vec<SessionConfigSelectOption> = catalog
+        .iter()
+        .map(|m| SessionConfigSelectOption::new(m.id.clone(), m.display_name.clone()))
+        .collect();
+    if !current_model.is_empty() && !catalog.iter().any(|m| m.id == current_model) {
+        model_options.insert(
+            0,
+            SessionConfigSelectOption::new(current_model.to_owned(), current_model.to_owned()),
+        );
+    }
+    if !model_options.is_empty() {
+        let current_id = if current_model.is_empty() {
+            model_options[0].value.0.to_string()
+        } else {
+            current_model.to_owned()
+        };
+        result.push(
+            SessionConfigOption::select("model", "模型", current_id, model_options)
+                .category(SessionConfigOptionCategory::Model),
+        );
+    }
+
+    let mut efforts = efforts_for(catalog, current_model);
+    if let Some(effort) = current_effort.filter(|e| !e.is_empty())
+        && !efforts.iter().any(|e| e == effort)
+    {
+        efforts.insert(0, effort.to_owned());
+    }
+    if !efforts.is_empty() {
+        let current_eff = current_effort
+            .filter(|e| !e.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| efforts[0].clone());
+        let effort_options: Vec<SessionConfigSelectOption> = efforts
+            .into_iter()
+            .map(|e| SessionConfigSelectOption::new(e.clone(), effort_label(&e)))
+            .collect();
+        result.push(
+            SessionConfigOption::select(
+                "reasoning_effort",
+                "思考程度",
+                current_eff,
+                effort_options,
+            )
+            .category(SessionConfigOptionCategory::ThoughtLevel),
+        );
+    }
+
+    let mut tiers = vec![("default".to_owned(), "标准".to_owned())];
+    for (id, name) in tiers_for(catalog, current_model) {
+        if !tiers.iter().any(|(existing, _)| existing == &id) {
+            tiers.push((id, name));
+        }
+    }
+    if !current_tier.is_empty() && !tiers.iter().any(|(id, _)| id == current_tier) {
+        tiers.push((current_tier.to_owned(), current_tier.to_owned()));
+    }
+    let active_tier = if current_tier.is_empty() {
+        "default".to_owned()
+    } else {
+        current_tier.to_owned()
+    };
+    let tier_options: Vec<SessionConfigSelectOption> = tiers
+        .into_iter()
+        .map(|(id, name)| SessionConfigSelectOption::new(id, name))
+        .collect();
+    result.push(
+        SessionConfigOption::select("service_tier", "速度模式", active_tier, tier_options)
+            .category(SessionConfigOptionCategory::Speed),
+    );
+
+    (!result.is_empty()).then_some(result)
+}
+
+async fn handle_server_request(
+    method: &str,
+    rpc_id: Value,
+    params: Value,
+    rpc: &Arc<Rpc>,
+    state: &Arc<Mutex<State>>,
+    events: &async_channel::Sender<Event>,
+) {
+    let question: Option<(Option<Question>, QuestionResponse)> = match method {
+        "item/tool/requestUserInput" => Some((
+            Question::from_codex_user_input(&params),
+            question::codex_user_input_response,
+        )),
+        "mcpServer/elicitation/request" => Some((
+            Question::from_codex_mcp(&params),
+            question::codex_mcp_response,
+        )),
+        _ => None,
+    };
+    if let Some((question, response)) = question {
+        let Some(question) = question else {
+            let _ = rpc.respond_error(rpc_id, -32602, "不支持此提问格式").await;
+            return;
+        };
+        let token = Uuid::new_v4();
+        {
+            let mut state = state.lock().unwrap();
+            if params["threadId"].as_str() == Some(state.thread_id.as_str())
+                && !state.thread_id.is_empty()
+                && !matches!((state.turn_id.as_deref(), params["turnId"].as_str()),
+                    (Some(active), Some(requested)) if active != requested)
+                && events.try_send(Event::Question(token, question)).is_ok()
+            {
+                state
+                    .questions
+                    .insert(token, PendingQuestion { rpc_id, response });
+                return;
+            }
+        }
+        let _ = rpc.respond(rpc_id, response(&Answer::Cancel)).await;
+        return;
+    }
+
+    let (title, kind, item_id, raw_input, choices) = match method {
+        "item/commandExecution/requestApproval" => {
+            let item_id = params
+                .get("itemId")
+                .and_then(Value::as_str)
+                .unwrap_or("command")
+                .to_owned();
+            let command = params
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or("执行命令")
+                .to_owned();
+            let mut input = serde_json::Map::new();
+            input.insert("command".into(), json!(command));
+            if let Some(cwd) = params.get("cwd").and_then(Value::as_str) {
+                input.insert("cwd".into(), json!(cwd));
+            }
+            if let Some(reason) = params.get("reason").and_then(Value::as_str) {
+                input.insert("reason".into(), json!(reason));
+            }
+            (
+                command,
+                ToolKind::Execute,
+                item_id,
+                Value::Object(input),
+                vec![
+                    ("accept", "允许执行", PermissionOptionKind::AllowOnce),
+                    (
+                        "acceptForSession",
+                        "本会话持续允许",
+                        PermissionOptionKind::AllowAlways,
+                    ),
+                    ("decline", "拒绝执行", PermissionOptionKind::RejectOnce),
+                ],
+            )
+        }
+        "item/fileChange/requestApproval" => {
+            let item_id = params
+                .get("itemId")
+                .and_then(Value::as_str)
+                .unwrap_or("file-change")
+                .to_owned();
+            let mut input = serde_json::Map::new();
+            if let Some(reason) = params.get("reason").and_then(Value::as_str) {
+                input.insert("reason".into(), json!(reason));
+            }
+            if let Some(root) = params.get("grantRoot").and_then(Value::as_str) {
+                input.insert("grantRoot".into(), json!(root));
+            }
+            (
+                "修改工作区文件".to_owned(),
+                ToolKind::Edit,
+                item_id,
+                Value::Object(input),
+                vec![
+                    ("accept", "允许修改", PermissionOptionKind::AllowOnce),
+                    (
+                        "acceptForSession",
+                        "本会话持续允许",
+                        PermissionOptionKind::AllowAlways,
+                    ),
+                    ("decline", "拒绝修改", PermissionOptionKind::RejectOnce),
+                ],
+            )
+        }
+        _ => {
+            let _ = rpc
+                .respond_error(rpc_id, -32601, "客户端未实现该请求")
+                .await;
+            return;
+        }
+    };
+
+    let token = Uuid::new_v4();
+    let thread_id = {
+        let mut st = state.lock().unwrap();
+        st.approvals.insert(
+            token,
+            PendingApproval {
+                rpc_id,
+                choices: choices.iter().map(|(id, _, _)| (*id).to_owned()).collect(),
+            },
+        );
+        st.thread_id.clone()
+    };
+
+    let tool_call = ToolCallUpdate::new(
+        ToolCallId::new(item_id),
+        ToolCallUpdateFields::new()
+            .title(title)
+            .kind(kind)
+            .raw_input(raw_input),
+    );
+    let options = choices
+        .into_iter()
+        .map(|(id, name, kind)| PermissionOption::new(PermissionOptionId::new(id), name, kind))
+        .collect();
+    let request = RequestPermissionRequest::new(SessionId::new(thread_id), tool_call, options);
+    let _ = events.try_send(Event::Permission(token, Box::new(request)));
+}
+
+fn handle_notification(
+    method: &str,
+    params: Value,
+    state: &Arc<Mutex<State>>,
+    events: &async_channel::Sender<Event>,
+) {
+    match method {
+        "serverRequest/resolved" => {
+            let mut state = state.lock().unwrap();
+            if params["threadId"].as_str() == Some(state.thread_id.as_str()) {
+                state.questions.retain(|token, pending| {
+                    let resolved = pending.rpc_id == params["requestId"];
+                    if resolved {
+                        let _ = events.try_send(Event::QuestionClosed(*token));
+                    }
+                    !resolved
+                });
+            }
+        }
+        "turn/started" => {
+            if let Some(id) = params
+                .get("turn")
+                .and_then(|t| t.get("id"))
+                .and_then(Value::as_str)
+            {
+                state.lock().unwrap().turn_id = Some(id.to_owned());
+            }
+        }
+        "turn/completed" => {
+            let stale: Vec<Uuid> = {
+                let mut st = state.lock().unwrap();
+                st.turn_id = None;
+                st.questions.clear();
+                st.approvals.drain().map(|(token, _)| token).collect()
+            };
+            for token in stale {
+                let _ = events.try_send(Event::PermissionClosed(token));
+            }
+            let turn = params.get("turn");
+            let status = turn
+                .and_then(|t| t.get("status"))
+                .and_then(Value::as_str)
+                .unwrap_or("completed");
+            match status {
+                "interrupted" => {
+                    let _ = events.try_send(Event::End(StopReason::Cancelled));
+                }
+                "failed" => {
+                    let message = turn
+                        .and_then(|t| t.get("error"))
+                        .and_then(|e| e.get("message"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("Codex 本轮执行失败")
+                        .to_owned();
+                    let _ = events.try_send(Event::PromptError(message));
+                }
+                _ => {
+                    let _ = events.try_send(Event::End(StopReason::EndTurn));
+                }
+            }
+        }
+        "item/agentMessage/delta" => {
+            if let Some(delta) = params.get("delta").and_then(Value::as_str)
+                && !delta.is_empty()
+            {
+                let item_id = params
+                    .get("itemId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                if let Some(id) = &item_id {
+                    state.lock().unwrap().streamed_items.insert(id.clone());
+                }
+                let mut chunk = ContentChunk::new(ContentBlock::Text(TextContent::new(delta)));
+                chunk.message_id = item_id.map(Into::into);
+                let _ = events.try_send(Event::Update(Box::new(SessionUpdate::AgentMessageChunk(
+                    chunk,
+                ))));
+            }
+        }
+        "item/reasoning/summaryPartAdded" => {
+            if params
+                .get("summaryIndex")
+                .and_then(Value::as_u64)
+                .is_some_and(|idx| idx > 0)
+            {
+                let item_id = params
+                    .get("itemId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let mut chunk = ContentChunk::new(ContentBlock::Text(TextContent::new("\n\n")));
+                chunk.message_id = item_id.map(Into::into);
+                let _ = events.try_send(Event::Update(Box::new(SessionUpdate::AgentThoughtChunk(
+                    chunk,
+                ))));
+            }
+        }
+        "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
+            if let Some(delta) = params.get("delta").and_then(Value::as_str)
+                && !delta.is_empty()
+            {
+                let item_id = params
+                    .get("itemId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                if let Some(id) = &item_id {
+                    state.lock().unwrap().streamed_items.insert(id.clone());
+                }
+                let mut chunk = ContentChunk::new(ContentBlock::Text(TextContent::new(delta)));
+                chunk.message_id = item_id.map(Into::into);
+                let _ = events.try_send(Event::Update(Box::new(SessionUpdate::AgentThoughtChunk(
+                    chunk,
+                ))));
+            }
+        }
+        "item/commandExecution/outputDelta" => {
+            if let (Some(item_id), Some(delta)) = (
+                params.get("itemId").and_then(Value::as_str),
+                params.get("delta").and_then(Value::as_str),
+            ) {
+                let aggregated = {
+                    let mut st = state.lock().unwrap();
+                    let buf = st.tool_outputs.entry(item_id.to_owned()).or_default();
+                    buf.push_str(delta);
+                    if buf.len() > 24_000 {
+                        let cut = buf.len() - 24_000;
+                        let start = buf.ceil_char_boundary(cut);
+                        buf.drain(..start);
+                    }
+                    buf.clone()
+                };
+                let update = ToolCallUpdate::new(
+                    ToolCallId::new(item_id),
+                    ToolCallUpdateFields::new()
+                        .content(vec![ToolCallContent::Content(Content::new(aggregated))]),
+                );
+                let _ = events.try_send(Event::Update(Box::new(SessionUpdate::ToolCallUpdate(
+                    update,
+                ))));
+            }
+        }
+        "item/started" => {
+            if let Some(item) = params.get("item")
+                && let Some(call) = tool_call_from_item(item, ToolCallStatus::InProgress)
+            {
+                let _ = events.try_send(Event::Update(Box::new(SessionUpdate::ToolCall(call))));
+            }
+        }
+        "item/completed" => {
+            if let Some(item) = params.get("item") {
+                handle_completed_item(item, state, events);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn handle_completed_item(
+    item: &Value,
+    state: &Arc<Mutex<State>>,
+    events: &async_channel::Sender<Event>,
+) {
+    let kind = item.get("type").and_then(Value::as_str).unwrap_or_default();
+    let item_id = item
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    match kind {
+        "agentMessage" => {
+            let already = state.lock().unwrap().streamed_items.contains(&item_id);
+            if !already
+                && let Some(text) = item.get("text").and_then(Value::as_str)
+                && !text.is_empty()
+            {
+                let mut chunk = ContentChunk::new(ContentBlock::Text(TextContent::new(text)));
+                if !item_id.is_empty() {
+                    chunk.message_id = Some(item_id.into());
+                }
+                let _ = events.try_send(Event::Update(Box::new(SessionUpdate::AgentMessageChunk(
+                    chunk,
+                ))));
+            }
+        }
+        "reasoning" => {
+            let already = state.lock().unwrap().streamed_items.contains(&item_id);
+            if !already {
+                let text = reasoning_text(item);
+                if !text.is_empty() {
+                    let mut chunk = ContentChunk::new(ContentBlock::Text(TextContent::new(text)));
+                    if !item_id.is_empty() {
+                        chunk.message_id = Some(item_id.into());
+                    }
+                    let _ = events.try_send(Event::Update(Box::new(
+                        SessionUpdate::AgentThoughtChunk(chunk),
+                    )));
+                }
+            }
+        }
+        _ => {
+            if let Some(update) = tool_update_from_completed_item(item) {
+                let _ = events.try_send(Event::Update(Box::new(SessionUpdate::ToolCallUpdate(
+                    update,
+                ))));
+            }
+        }
+    }
+}
+
+fn replay_turn(turn: &Value, events: &async_channel::Sender<Event>) {
+    let Some(items) = turn.get("items").and_then(Value::as_array) else {
+        return;
+    };
+    for item in items {
+        replay_item(item, events);
+    }
+    let last_reply = items.iter().rev().find(|item| {
+        item.get("type").and_then(Value::as_str) == Some("agentMessage")
+            && item
+                .get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|text| !text.trim().is_empty())
+    });
+    if let Some(id) = last_reply
+        .and_then(|item| item.get("id"))
+        .and_then(Value::as_str)
+    {
+        let _ = events.try_send(Event::HistoryReply {
+            id: id.to_owned(),
+            completed_at: turn
+                .get("completedAt")
+                .and_then(Value::as_i64)
+                .and_then(chrono::DateTime::from_timestamp_secs),
+            elapsed: turn
+                .get("durationMs")
+                .and_then(Value::as_u64)
+                .map(Duration::from_millis),
+        });
+    }
+}
+
+fn build_codex_user_input(text: &str, attachments: &Attachments) -> Vec<Value> {
+    let mut input = Vec::with_capacity(attachments.images.len() + 1);
+    let text = attachments.prompt_text(text);
+    if !text.is_empty() || attachments.images.is_empty() {
+        input.push(json!({
+            "type": "text",
+            "text": text,
+            "text_elements": [],
+        }));
+    }
+    for image in &attachments.images {
+        input.push(json!({
+            "type": "image",
+            "url": format!("data:{};base64,{}", image.mime_type, image.data),
+        }));
+    }
+    input
+}
+
+fn parse_skill_commands(value: &Value) -> Vec<AvailableCommand> {
+    let mut seen = HashSet::new();
+    let mut commands = Vec::new();
+    let Some(entries) = value.get("data").and_then(Value::as_array) else {
+        return commands;
+    };
+    for entry in entries {
+        let Some(skills) = entry.get("skills").and_then(Value::as_array) else {
+            continue;
+        };
+        for skill in skills {
+            if skill.get("enabled").and_then(Value::as_bool) == Some(false) {
+                continue;
+            }
+            let Some(name) = skill
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+            else {
+                continue;
+            };
+            if !seen.insert(name.to_owned()) {
+                continue;
+            }
+            let description = skill
+                .get("shortDescription")
+                .and_then(Value::as_str)
+                .or_else(|| skill.get("description").and_then(Value::as_str))
+                .unwrap_or("")
+                .trim();
+            commands.push(AvailableCommand::new(
+                name.to_owned(),
+                description.to_owned(),
+            ));
+        }
+    }
+    commands
+}
+
+fn replay_item(item: &Value, events: &async_channel::Sender<Event>) {
+    let kind = item.get("type").and_then(Value::as_str).unwrap_or_default();
+    let item_id = item.get("id").and_then(Value::as_str).map(str::to_owned);
+    match kind {
+        "userMessage" => {
+            let mut text_parts = Vec::new();
+            let mut image_count = 0usize;
+            if let Some(parts) = item.get("content").and_then(Value::as_array) {
+                for part in parts {
+                    match part.get("type").and_then(Value::as_str) {
+                        Some("text") => {
+                            if let Some(t) = part.get("text").and_then(Value::as_str) {
+                                text_parts.push(t);
+                            }
+                        }
+                        Some("image" | "localImage") => image_count += 1,
+                        _ => {}
+                    }
+                }
+            }
+            let mut text = text_parts.join("\n");
+            if image_count > 0 && text.trim().is_empty() {
+                text = format!("[已附带 {image_count} 张图片]");
+            } else if image_count > 0 {
+                text = format!("[已附带 {image_count} 张图片]\n{text}");
+            }
+            if !text.is_empty() {
+                let mut chunk = ContentChunk::new(ContentBlock::Text(TextContent::new(text)));
+                chunk.message_id = item_id.map(Into::into);
+                let _ = events.try_send(Event::Update(Box::new(SessionUpdate::UserMessageChunk(
+                    chunk,
+                ))));
+            }
+        }
+        "agentMessage" => {
+            if let Some(text) = item.get("text").and_then(Value::as_str)
+                && !text.is_empty()
+            {
+                let mut chunk = ContentChunk::new(ContentBlock::Text(TextContent::new(text)));
+                chunk.message_id = item_id.map(Into::into);
+                let _ = events.try_send(Event::Update(Box::new(SessionUpdate::AgentMessageChunk(
+                    chunk,
+                ))));
+            }
+        }
+        "reasoning" => {
+            let text = reasoning_text(item);
+            if !text.is_empty() {
+                let mut chunk = ContentChunk::new(ContentBlock::Text(TextContent::new(text)));
+                chunk.message_id = item_id.map(Into::into);
+                let _ = events.try_send(Event::Update(Box::new(SessionUpdate::AgentThoughtChunk(
+                    chunk,
+                ))));
+            }
+        }
+        _ => {
+            if let Some(call) = tool_call_from_item(item, item_status(item)) {
+                let _ = events.try_send(Event::Update(Box::new(SessionUpdate::ToolCall(call))));
+            }
+            if let Some(update) = tool_update_from_completed_item(item) {
+                let _ = events.try_send(Event::Update(Box::new(SessionUpdate::ToolCallUpdate(
+                    update,
+                ))));
+            }
+        }
+    }
+}
+
+fn reasoning_text(item: &Value) -> String {
+    for field in ["summary", "content"] {
+        if let Some(arr) = item.get(field).and_then(Value::as_array) {
+            let joined = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !joined.is_empty() {
+                return joined;
+            }
+        }
+    }
+    String::new()
+}
+
+fn item_status(item: &Value) -> ToolCallStatus {
+    match item.get("status").and_then(Value::as_str) {
+        Some("completed") => ToolCallStatus::Completed,
+        Some("failed" | "declined") => ToolCallStatus::Failed,
+        Some("inProgress") => ToolCallStatus::InProgress,
+        _ => ToolCallStatus::Completed,
+    }
+}
+
+fn tool_call_from_item(item: &Value, status: ToolCallStatus) -> Option<ToolCall> {
+    let kind = item.get("type").and_then(Value::as_str)?;
+    let id = item.get("id").and_then(Value::as_str)?.to_owned();
+    match kind {
+        "commandExecution" => {
+            let command = item
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or("执行命令")
+                .to_owned();
+            let mut input = serde_json::Map::new();
+            input.insert("command".into(), json!(command));
+            if let Some(cwd) = item.get("cwd").and_then(Value::as_str) {
+                input.insert("cwd".into(), json!(cwd));
+            }
+            Some(
+                ToolCall::new(id, command)
+                    .kind(ToolKind::Execute)
+                    .status(status)
+                    .raw_input(Value::Object(input)),
+            )
+        }
+        "fileChange" => {
+            let paths = file_change_paths(item);
+            let title = if paths.is_empty() {
+                "文件变更".to_owned()
+            } else {
+                format!("修改 {}", paths.join(" · "))
+            };
+            let locations: Vec<ToolCallLocation> = paths
+                .into_iter()
+                .map(|p| ToolCallLocation::new(PathBuf::from(p)))
+                .collect();
+            Some(
+                ToolCall::new(id, title)
+                    .kind(ToolKind::Edit)
+                    .status(status)
+                    .locations(locations),
+            )
+        }
+        "mcpToolCall" => {
+            let server = item.get("server").and_then(Value::as_str).unwrap_or("mcp");
+            let tool = item.get("tool").and_then(Value::as_str).unwrap_or("call");
+            let mut call = ToolCall::new(id, format!("{server} / {tool}"))
+                .kind(ToolKind::Other)
+                .status(status);
+            if let Some(args) = item.get("arguments") {
+                call = call.raw_input(args.clone());
+            }
+            Some(call)
+        }
+        "webSearch" => {
+            let query = item
+                .get("query")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("网页搜索")
+                .to_owned();
+            Some(
+                ToolCall::new(id, query)
+                    .kind(ToolKind::Search)
+                    .status(status),
+            )
+        }
+        _ => None,
+    }
+}
+
+fn tool_update_from_completed_item(item: &Value) -> Option<ToolCallUpdate> {
+    let kind = item.get("type").and_then(Value::as_str)?;
+    let id = item.get("id").and_then(Value::as_str)?.to_owned();
+    let status = item_status(item);
+    match kind {
+        "commandExecution" => {
+            let mut fields = ToolCallUpdateFields::new().status(status);
+            let output = item
+                .get("aggregatedOutput")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let exit = item.get("exitCode").and_then(Value::as_i64);
+            let summary = match (output.is_empty(), exit) {
+                (false, Some(code)) if code != 0 => format!("{output}\n[退出码 {code}]"),
+                (false, _) => output.to_owned(),
+                (true, Some(code)) => format!("[退出码 {code}]"),
+                (true, None) => String::new(),
+            };
+            if !summary.is_empty() {
+                fields = fields.content(vec![ToolCallContent::Content(Content::new(summary))]);
+            }
+            Some(ToolCallUpdate::new(ToolCallId::new(id), fields))
+        }
+        "fileChange" => {
+            let mut fields = ToolCallUpdateFields::new().status(status);
+            let paths = file_change_paths(item);
+            if !paths.is_empty() {
+                fields = fields.locations(
+                    paths
+                        .into_iter()
+                        .map(|p| ToolCallLocation::new(PathBuf::from(p)))
+                        .collect::<Vec<_>>(),
+                );
+            }
+            let diffs = file_change_diffs(item);
+            if !diffs.is_empty() {
+                fields = fields.content(
+                    diffs
+                        .into_iter()
+                        .map(|d| ToolCallContent::Content(Content::new(d)))
+                        .collect::<Vec<_>>(),
+                );
+            }
+            Some(ToolCallUpdate::new(ToolCallId::new(id), fields))
+        }
+        "mcpToolCall" => {
+            let mut fields = ToolCallUpdateFields::new().status(status);
+            if let Some(error) = item.get("error").filter(|v| !v.is_null()) {
+                fields = fields.raw_output(error.clone());
+            } else if let Some(result) = item.get("result").filter(|v| !v.is_null()) {
+                fields = fields.raw_output(result.clone());
+            }
+            Some(ToolCallUpdate::new(ToolCallId::new(id), fields))
+        }
+        "webSearch" => Some(ToolCallUpdate::new(
+            ToolCallId::new(id),
+            ToolCallUpdateFields::new().status(status),
+        )),
+        _ => None,
+    }
+}
+
+fn file_change_paths(item: &Value) -> Vec<String> {
+    item.get("changes")
+        .and_then(Value::as_array)
+        .map(|changes| {
+            changes
+                .iter()
+                .filter_map(|c| c.get("path").and_then(Value::as_str).map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn file_change_diffs(item: &Value) -> Vec<String> {
+    item.get("changes")
+        .and_then(Value::as_array)
+        .map(|changes| {
+            changes
+                .iter()
+                .filter_map(|c| {
+                    let diff = c.get("diff").and_then(Value::as_str)?;
+                    if diff.is_empty() {
+                        return None;
+                    }
+                    let path = c.get("path").and_then(Value::as_str).unwrap_or_default();
+                    if path.is_empty() || diff.starts_with("diff ") || diff.starts_with("--- ") {
+                        Some(diff.to_owned())
+                    } else {
+                        Some(format!("--- {path}\n{diff}"))
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restored_turn_places_timing_on_the_final_reply() {
+        let (events, received) = async_channel::unbounded();
+        replay_turn(
+            &json!({
+                "completedAt": 1_700_000_000,
+                "durationMs": 1540,
+                "items": [
+                    { "type": "agentMessage", "id": "progress", "text": "查看配置" },
+                    { "type": "agentMessage", "id": "answer", "text": "已完成" }
+                ]
+            }),
+            &events,
+        );
+        assert!(matches!(received.try_recv(), Ok(Event::Update(_))));
+        assert!(matches!(received.try_recv(), Ok(Event::Update(_))));
+        let Ok(Event::HistoryReply {
+            id,
+            completed_at: Some(completed_at),
+            elapsed: Some(elapsed),
+        }) = received.try_recv()
+        else {
+            panic!("历史回复缺少完成信息");
+        };
+        assert_eq!(id, "answer");
+        assert_eq!(completed_at.timestamp(), 1_700_000_000);
+        assert_eq!(elapsed, Duration::from_millis(1540));
+        assert!(received.is_empty());
+    }
+
+    #[test]
+    fn permission_modes_use_server_profiles_and_managed_requirements() {
+        let profiles = json!([
+            { "id": ":read-only", "allowed": true },
+            { "id": ":workspace", "allowed": true },
+            { "id": ":danger-full-access", "allowed": false }
+        ]);
+        let thread = json!({
+            "activePermissionProfile": { "id": ":workspace" },
+            "approvalPolicy": "on-request",
+            "approvalsReviewer": "user"
+        });
+        let requirements = json!({ "allowedApprovalsReviewers": ["user"] });
+        let modes = PermissionModes::new(&thread, profiles.as_array().unwrap(), &requirements);
+        assert_eq!(modes.current, Some("workspace"));
+        assert_eq!(
+            modes
+                .available
+                .iter()
+                .map(|mode| mode.id)
+                .collect::<Vec<_>>(),
+            ["ask", "workspace"]
+        );
+        let custom = PermissionModes::new(&json!({}), profiles.as_array().unwrap(), &requirements);
+        assert_eq!(custom.current, None);
+    }
+
+    #[test]
+    fn parses_codex_model_list_and_builds_selector_config() {
+        let payload = json!({
+            "data": [
+                {
+                    "id": "m1",
+                    "model": "gpt-5",
+                    "displayName": "GPT-5",
+                    "hidden": false,
+                    "defaultReasoningEffort": "medium",
+                    "supportedReasoningEfforts": [
+                        { "reasoningEffort": "low", "description": "" },
+                        { "reasoningEffort": "medium", "description": "" },
+                        { "reasoningEffort": "high", "description": "" }
+                    ],
+                    "serviceTiers": [
+                        { "id": "priority", "name": "Fast", "description": "2x speed" },
+                        { "id": "ultrafast", "name": "Ultrafast", "description": "" }
+                    ]
+                },
+                { "id": "m2", "model": "hidden-model", "displayName": "Hidden", "hidden": true },
+                { "id": "m3", "model": "o3", "displayName": "o3", "hidden": false }
+            ]
+        });
+        let catalog = parse_models(&payload);
+        assert_eq!(catalog.len(), 2);
+        let config = build_session_config(&catalog, "gpt-5", Some("high"), "priority").unwrap();
+        assert_eq!(config.len(), 3);
+        assert_eq!(config[0].category, Some(SessionConfigOptionCategory::Model));
+        assert_eq!(
+            config[1].category,
+            Some(SessionConfigOptionCategory::ThoughtLevel)
+        );
+        assert_eq!(config[2].category, Some(SessionConfigOptionCategory::Speed));
+    }
+
+    #[test]
+    fn maps_codex_delta_and_completed_items_to_acp_updates() {
+        let (tx, rx) = async_channel::unbounded();
+        let state = Arc::new(Mutex::new(State::default()));
+        handle_notification(
+            "item/agentMessage/delta",
+            json!({ "itemId": "msg-1", "delta": "你好" }),
+            &state,
+            &tx,
+        );
+        handle_notification(
+            "item/completed",
+            json!({ "item": { "type": "agentMessage", "id": "msg-1", "text": "你好" } }),
+            &state,
+            &tx,
+        );
+        // Should emit only once (delta already streamed, completed doesn't duplicate).
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Event::Update(u) if matches!(*u, SessionUpdate::AgentMessageChunk(_))
+        ));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    #[ignore = "需要本机已登录的 Codex CLI"]
+    fn live_codex_app_server_roundtrip() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let task = Conversation {
+            archived: false,
+            closed: false,
+            draft: false,
+            name: "codex-smoke".into(),
+            slug: "codex-smoke".into(),
+            agent: crate::agent::Agent::CodexChat,
+            acp: None,
+            permission_mode: None,
+        };
+        let (conn, rx) = acp::Connection::open(task, temp.path().to_path_buf(), None)?;
+        let mut ready = false;
+        let mut model_count = 0usize;
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while std::time::Instant::now() < deadline {
+            if let Ok(event) = rx.recv_blocking() {
+                match event {
+                    Event::Ready(saved, restore, config) => {
+                        println!(
+                            "READY session={} restore={:?}",
+                            saved.id.0,
+                            restore == Restore::Load
+                        );
+                        if let Some(opts) = config {
+                            for o in opts {
+                                if let agent_client_protocol::v1::schema::SessionConfigKind::Select(s) = o.kind
+                                    && let agent_client_protocol::v1::schema::SessionConfigSelectOptions::Ungrouped(v) = s.options
+                                {
+                                    model_count = v.len();
+                                    println!("MODELS current={} count={}", s.current_value.0, v.len());
+                                }
+                            }
+                        }
+                        ready = true;
+                        break;
+                    }
+                    Event::Disconnected(err) => anyhow::bail!("disconnected before ready: {err}"),
+                    _ => {}
+                }
+            }
+        }
+        anyhow::ensure!(ready, "timed out waiting for Ready");
+        anyhow::ensure!(model_count > 0, "expected at least one model");
+        assert!(conn.send(Input::Prompt(
+            "只回复 OK 两个字母，不要运行任何工具。".into(),
+            Attachments::default(),
+        )));
+        let mut reply = String::new();
+        let mut ended = false;
+        let turn_deadline = std::time::Instant::now() + Duration::from_secs(45);
+        while std::time::Instant::now() < turn_deadline {
+            match rx.recv_blocking() {
+                Ok(Event::Update(u)) => {
+                    if let SessionUpdate::AgentMessageChunk(c) = *u
+                        && let ContentBlock::Text(t) = c.content
+                    {
+                        reply.push_str(&t.text);
+                    }
+                }
+                Ok(Event::End(reason)) => {
+                    println!("END reason={reason:?} reply={reply:?}");
+                    ended = true;
+                    break;
+                }
+                Ok(Event::PromptError(e)) => anyhow::bail!("prompt error: {e}"),
+                Ok(Event::Disconnected(e)) => anyhow::bail!("disconnected during turn: {e}"),
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        anyhow::ensure!(ended && !reply.trim().is_empty(), "did not receive reply");
+        Ok(())
+    }
+}

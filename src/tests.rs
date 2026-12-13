@@ -1,0 +1,600 @@
+use crate::{
+    agent::Agent,
+    git,
+    store::{Bot, Checkout, Store},
+    workspace::{Backend, Command},
+};
+use anyhow::{Context, Result, ensure};
+use std::{fs, path::Path};
+use uuid::Uuid;
+
+fn git_cmd(path: &Path, args: &[&str]) -> Result<()> {
+    let out = std::process::Command::new("git.exe")
+        .arg("-C")
+        .arg(path)
+        .args(args)
+        .output()?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(())
+}
+
+#[test]
+fn bot_config_and_runs_persist_independently_in_their_workspace() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let data = root.path().join("data");
+    let project = root.path().join("project");
+    fs::create_dir(&project)?;
+    let id = Uuid::new_v4();
+    let workspace_id;
+    {
+        let mut store = Store::open(data.clone())?;
+        store.add(&project)?;
+        let p = store.library.selected.unwrap();
+        store.create_workspace(p, "审查".into(), Checkout::Project)?;
+        workspace_id = store.library.workspace().unwrap().id.clone();
+        store.create_workspace(p, "其他工作区".into(), Checkout::Project)?;
+        let other = store.library.workspace().unwrap().id.clone();
+        let mut bot = Bot {
+            id,
+            name: " 检查改动 ".into(),
+            agent: Agent::CodexChat,
+            prompt: " 列出需要补测的地方。 ".into(),
+        };
+        store.save_bot(&workspace_id, bot.clone())?;
+        assert!(
+            store
+                .run_bot(&other, id, "wrong-workspace".into(), true)
+                .is_err()
+        );
+        store.new_session(p, 0, Agent::AntigravityChat)?;
+        store.run_bot(&workspace_id, id, "first-run".into(), true)?;
+        bot.prompt = "按严重程度列出回归风险。".into();
+        store.save_bot(&workspace_id, bot)?;
+        store.run_bot(&workspace_id, id, "second-run".into(), true)?;
+        assert!(
+            store
+                .run_bot(&workspace_id, id, "first-run".into(), true)
+                .is_err()
+        );
+        let workspace = store.library.workspace().unwrap();
+        assert_eq!(workspace.sessions.len(), 3);
+        assert_eq!(workspace.session().unwrap().slug, "second-run");
+    }
+    let mut store = Store::open(data)?;
+    let workspace = store.library.workspace().unwrap();
+    let bot = workspace.bot(id).unwrap();
+    assert_eq!(bot.name, "检查改动");
+    assert_eq!(bot.prompt, "按严重程度列出回归风险。");
+    assert_eq!(workspace.sessions.len(), 2);
+    assert!(
+        workspace
+            .sessions
+            .iter()
+            .all(|session| session.agent == Agent::CodexChat)
+    );
+    store.delete_bot(&workspace_id, id)?;
+    let workspace = store.library.workspace().unwrap();
+    assert!(workspace.bots.is_empty());
+    assert_eq!(workspace.sessions.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn changes_belong_to_selected_worktree() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let main = temp.path().join("主 仓库");
+    fs::create_dir(&main)?;
+    git_cmd(&main, &["init", "-b", "main"])?;
+    fs::write(main.join("说明.txt"), "base\n")?;
+    git_cmd(&main, &["add", "--", "."])?;
+    git_cmd(
+        &main,
+        &[
+            "-c",
+            "user.name=Smoke",
+            "-c",
+            "user.email=yi@example.invalid",
+            "commit",
+            "-m",
+            "test: 初始化隔离工作树",
+        ],
+    )?;
+    let wt = temp.path().join("任务 空格");
+    git::worktree(&main, &wt, "yi/中文任务")?;
+    fs::write(wt.join("说明.txt"), "staged\n")?;
+    git_cmd(&wt, &["add", "说明.txt"])?;
+    fs::write(wt.join("说明.txt"), "pending\n")?;
+    fs::write(wt.join("新增 [1].txt"), "new line\n")?;
+    let files = git::changes(&wt)?;
+    assert_eq!(files.len(), 3);
+    let find = |area| {
+        files
+            .iter()
+            .find(|f| f.area == area)
+            .context("缺少对应的变更")
+    };
+    let staged = find(git::Area::Staged)?;
+    let pending = find(git::Area::Working)?;
+    assert_eq!(staged.path, pending.path);
+    let staged_patch = git::diff(&wt, staged)?;
+    assert!(staged_patch.contains("+staged") && !staged_patch.contains("pending"));
+    assert!(git::diff(&wt, pending)?.contains("+pending"));
+    let new = find(git::Area::Untracked)?;
+    assert!(git::diff(&wt, new)?.contains("+new line"));
+    let preview = git::review(&wt)?;
+    assert_eq!(preview.files, ["说明.txt"]);
+    git_cmd(&wt, &["config", "user.name", "Smoke"])?;
+    git_cmd(&wt, &["config", "user.email", "smoke@example.invalid"])?;
+    git::toggle_stage(&wt, new)?;
+    assert!(git::commit(&preview, "test: 应当拒绝过期确认").is_err());
+    let added = git::changes(&wt)?
+        .into_iter()
+        .find(|f| f.path == new.path)
+        .context("新增路径")?;
+    git::toggle_stage(&wt, &added)?;
+    assert_eq!(fs::read_to_string(wt.join(&new.path))?, "new line\n");
+    assert!(git::commit(&preview, "  ").is_err());
+    let head = git::summary(&wt, "HEAD")?;
+    let hook = main.join(".git/hooks/pre-commit");
+    fs::write(
+        &hook,
+        "#!/bin/sh\ngit --literal-pathspecs add -- '新增 [1].txt'\n",
+    )?;
+    let error = git::commit(&preview, "test: 拒绝执行中暂存变化")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("重新核对"), "{error}");
+    assert_eq!(git::summary(&wt, "HEAD")?, head);
+    fs::remove_file(hook)?;
+    git::toggle_stage(&wt, &added)?;
+    let done = git::commit(&git::review(&wt)?, "fix: 提交已暂存版本")?;
+    assert!(done.contains("fix: 提交已暂存版本"));
+    assert_eq!(git::changes(&wt)?.len(), 2);
+    assert!(git::diff(&wt, pending)?.contains("-staged"));
+    assert!(git::changes(&main)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn workspace_lock_and_invalid_state() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().to_owned();
+    let store = Store::open(root.clone())?;
+    assert!(Store::open(root.clone()).is_err());
+    drop(store);
+    let state = root.join("library/workspace.json");
+    fs::write(&state, "{broken")?;
+    assert!(Store::open(root).is_err());
+    assert_eq!(fs::read_to_string(state)?, "{broken");
+    Ok(())
+}
+
+#[test]
+fn scratch_workspace_starts_without_git_repo() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut store = Store::open(temp.path().to_owned())?;
+    assert_eq!(store.library.projects.len(), 1);
+    assert!(store.library.projects[0].scratch);
+    assert_eq!(store.library.projects[0].name(), "对话");
+    assert!(store.library.workspace().is_some());
+    store.new_session(0, 0, Agent::AntigravityChat)?;
+    assert_eq!(store.library.session().unwrap().name, "新会话");
+    assert!(store.library.directory().unwrap().is_dir());
+    Ok(())
+}
+
+fn new_named_session(
+    store: &mut Store,
+    project: usize,
+    workspace: usize,
+    name: &str,
+) -> Result<String> {
+    store.new_session(project, workspace, Agent::CodexChat)?;
+    let slug = store
+        .library
+        .session()
+        .context("应当自动选中新会话")?
+        .slug
+        .clone();
+    store.commit_draft(&slug, Some(name.to_owned()))?;
+    Ok(slug)
+}
+
+#[test]
+fn plain_project_requires_workspace_and_restores_selected_tabs() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let folder = temp.path().join("普通 项目");
+    let data = temp.path().join("data");
+    fs::create_dir(&folder)?;
+    fs::write(folder.join("note.txt"), "hello")?;
+    let mut store = Store::open(data.clone())?;
+    assert!(store.add(&folder.join("missing")).is_err());
+    assert!(store.add(&folder.join("note.txt")).is_err());
+    store.add(&folder)?;
+    store.add(&folder.join("."))?;
+    assert_eq!(store.library.projects.len(), 2);
+    let project = store.library.selected.unwrap();
+    assert!(store.new_session(project, 0, Agent::CodexChat).is_err());
+    assert!(
+        store
+            .create_workspace(project, "不适用".into(), Checkout::NewWorktree)
+            .is_err()
+    );
+    store.create_workspace(project, "规划".into(), Checkout::Project)?;
+    let first = new_named_session(&mut store, project, 0, "会话 A")?;
+    let second = new_named_session(&mut store, project, 0, "会话 B")?;
+    store.select_session(&first)?;
+    store.create_workspace(project, "实现".into(), Checkout::Project)?;
+    let third = new_named_session(&mut store, project, 1, "会话 C")?;
+    assert_eq!(store.library.workspace().unwrap().sessions.len(), 1);
+    assert_eq!(
+        store.library.directory().unwrap().canonicalize()?,
+        folder.canonicalize()?
+    );
+    drop(store);
+
+    let mut backend = Backend::new(Store::open(data.clone())?);
+    let (view, error) = backend.execute(Command::Refresh);
+    assert!(error.is_none() && !view.is_git);
+    assert_eq!(view.library.workspace().unwrap().name, "实现");
+    assert_eq!(view.library.session().unwrap().slug, third);
+    let (view, error) = backend.execute(Command::SelectWorkspace(project, 0));
+    assert!(error.is_none());
+    assert_eq!(view.library.workspace().unwrap().sessions.len(), 2);
+    assert_eq!(view.library.session().unwrap().slug, first);
+    let (view, error) = backend.execute(Command::SelectSession(second.clone()));
+    assert!(error.is_none());
+    assert_eq!(view.library.session().unwrap().slug, second);
+    let (view, error) = backend.execute(Command::Archive(second.clone(), true));
+    assert!(error.is_none());
+    assert_eq!(view.library.session().unwrap().slug, first);
+    let (view, error) = backend.execute(Command::Archive(second.clone(), false));
+    assert!(error.is_none());
+    assert_eq!(view.library.session().unwrap().slug, second);
+    assert!(!folder.join(".git").exists());
+    Ok(())
+}
+
+#[test]
+fn workspace_edits_preserve_identity_and_deletion_keeps_selection_valid() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let folder = temp.path().join("project");
+    let data = temp.path().join("data");
+    fs::create_dir(&folder)?;
+    fs::write(folder.join("keep.txt"), "keep")?;
+    let mut store = Store::open(data.clone())?;
+    store.add(&folder)?;
+    let p = store.library.selected.unwrap();
+    for name in ["一", "二", "三"] {
+        store.create_workspace(p, name.into(), Checkout::Project)?;
+    }
+    let first = store.library.projects[p].workspaces[0].id.clone();
+    let middle = store.library.projects[p].workspaces[1].id.clone();
+    let last = store.library.projects[p].workspaces[2].id.clone();
+    let session = new_named_session(&mut store, p, 1, "有记录的会话")?;
+    store.select_workspace(p, 2)?;
+    assert!(
+        store
+            .edit_workspace(&middle, "三".into(), Checkout::Project)
+            .is_err()
+    );
+    store.edit_workspace(&middle, " 修改后的名称 ".into(), Checkout::Project)?;
+    assert_eq!(store.library.workspace().unwrap().id, last);
+    store.delete_workspace(&first)?;
+    assert_eq!(store.library.projects[p].selected, Some(1));
+    assert_eq!(store.library.workspace().unwrap().id, last);
+    drop(store);
+
+    let mut store = Store::open(data)?;
+    assert_eq!(store.library.workspace().unwrap().id, last);
+    store.delete_workspace(&last)?;
+    assert_eq!(store.library.workspace().unwrap().id, middle);
+    assert_eq!(store.library.workspace().unwrap().name, "修改后的名称");
+    assert_eq!(store.library.session().unwrap().slug, session);
+    assert!(store.delete_workspace("scratch").is_err());
+    store.delete_workspace(&middle)?;
+    assert_eq!(store.library.selected, Some(p));
+    assert!(store.library.workspace().is_none());
+    assert!(store.library.sessions().all(|task| task.slug != session));
+    assert_eq!(fs::read_to_string(folder.join("keep.txt"))?, "keep");
+    Ok(())
+}
+
+#[test]
+fn git_project_supports_workspace_worktree_bindings() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let repo = temp.path().join("demo-repo");
+    fs::create_dir(&repo)?;
+    git_cmd(&repo, &["init", "-b", "main"])?;
+    fs::write(repo.join("README.md"), "hello\n")?;
+    git_cmd(&repo, &["add", "."])?;
+    git_cmd(
+        &repo,
+        &[
+            "-c",
+            "user.name=Smoke",
+            "-c",
+            "user.email=yi@example.invalid",
+            "commit",
+            "-m",
+            "init",
+        ],
+    )?;
+    let linked = temp.path().join("已有 工作树");
+    git::worktree(&repo, &linked, "yi/existing")?;
+    let worktrees = git::worktrees(&repo)?;
+    assert!(
+        worktrees
+            .iter()
+            .any(|w| w.dir == linked.canonicalize().unwrap() && w.branch == "yi/existing")
+    );
+    let mut store = Store::open(temp.path().join("data"))?;
+    store.add(&repo)?;
+    let p = store.library.selected.unwrap();
+    store.create_workspace(p, "主目录".into(), Checkout::Project)?;
+    assert_eq!(
+        store.library.directory().unwrap().canonicalize()?,
+        repo.canonicalize()?
+    );
+    assert!(
+        store
+            .create_workspace(
+                p,
+                "无关目录".into(),
+                Checkout::ExistingWorktree(temp.path().to_owned())
+            )
+            .is_err()
+    );
+    store.create_workspace(
+        p,
+        "已有目录".into(),
+        Checkout::ExistingWorktree(linked.clone()),
+    )?;
+    assert_eq!(
+        store.library.directory().unwrap().canonicalize()?,
+        linked.canonicalize()?
+    );
+    store.create_workspace(p, "新目录".into(), Checkout::NewWorktree)?;
+    let workspace = store.library.workspace().unwrap();
+    let worktree = store.library.directory().unwrap().to_owned();
+    assert_eq!(
+        git::branch(&worktree)?,
+        format!("yi/{}", &workspace.id[..12])
+    );
+    fs::write(worktree.join("workspace.txt"), "worktree change\n")?;
+    let a = new_named_session(&mut store, p, 2, "开发")?;
+    let _ = new_named_session(&mut store, p, 2, "审查")?;
+    let mut backend = Backend::new(store);
+    let (initial, err) = backend.execute(Command::Refresh);
+    assert!(err.is_none() && initial.workspace_error.is_none());
+    assert!(initial.is_git && initial.files.is_empty());
+    assert_eq!(initial.work_dir, Some(worktree.canonicalize()?));
+    let (before, err) = backend.execute(Command::RefreshGit);
+    assert!(err.is_none() && before.git_error.is_empty());
+    let (after, err) = backend.execute(Command::SelectSession(a));
+    assert!(err.is_none() && after.git_error.is_empty());
+    assert_eq!(before.work_dir, after.work_dir);
+    assert_eq!(before.files, after.files);
+    let dir = after.work_dir.unwrap();
+    assert_eq!(
+        crate::acp::resolve_cwd(after.library.session().unwrap(), &dir)?.1,
+        worktree.canonicalize()?
+    );
+    let ws_id = after.library.workspace().unwrap().id.clone();
+    let checkout = after.library.workspace().unwrap().checkout();
+    let (_, err) = backend.execute(Command::EditWorkspace(
+        ws_id.clone(),
+        "新名称".into(),
+        Checkout::Project,
+    ));
+    assert!(err.is_some());
+    let (renamed, err) = backend.execute(Command::EditWorkspace(
+        ws_id.clone(),
+        "新名称".into(),
+        checkout,
+    ));
+    assert!(err.is_none());
+    assert_eq!(renamed.library.workspace().unwrap().name, "新名称");
+    assert_eq!(renamed.files, after.files);
+    let change = after
+        .files
+        .iter()
+        .find(|f| f.path == "workspace.txt")
+        .unwrap()
+        .clone();
+    let (_, err) = backend.execute(Command::Stage(ws_id.clone(), change.clone()));
+    assert!(err.is_none());
+    let (review, err) = backend.execute(Command::Review(ws_id.clone()));
+    assert!(err.is_none() && review.review.is_some());
+    let (_, err) = backend.execute(Command::SelectWorkspace(p, 0));
+    assert!(err.is_none());
+    let (_, err) = backend.execute(Command::Stage(ws_id.clone(), change));
+    assert!(err.is_some());
+    let primary = backend.store.library.workspace().unwrap().id.clone();
+    let (rebound, err) = backend.execute(Command::EditWorkspace(
+        primary.clone(),
+        "绑定现有工作树".into(),
+        Checkout::ExistingWorktree(linked.clone()),
+    ));
+    assert!(err.is_none());
+    assert_eq!(rebound.library.workspace().unwrap().id, primary);
+    assert_eq!(rebound.work_dir, Some(linked.canonicalize()?));
+    let (deleted, err) = backend.execute(Command::DeleteWorkspace(ws_id));
+    assert!(err.is_none());
+    assert_eq!(deleted.library.workspace().unwrap().id, primary);
+    assert!(deleted.library.sessions().next().is_none());
+    assert_eq!(
+        fs::read_to_string(worktree.join("workspace.txt"))?,
+        "worktree change\n"
+    );
+    let retained = worktree.canonicalize()?;
+    assert!(
+        git::worktrees(&repo)?
+            .iter()
+            .any(|tree| tree.dir == retained)
+    );
+    Ok(())
+}
+
+#[test]
+fn drafts_are_kept_in_tabs_until_exit_and_never_persisted() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().to_owned();
+    let existing;
+    {
+        let mut store = Store::open(root.clone())?;
+        existing = new_named_session(&mut store, 0, 0, "已有会话")?;
+        store.new_session(0, 0, Agent::AntigravityChat)?;
+        let draft = store.library.session().unwrap().slug.clone();
+        store.configure_session(&draft, Agent::CodexChat)?;
+        assert_eq!(store.library.session().unwrap().agent, Agent::CodexChat);
+        store.save_acp(
+            &draft,
+            crate::acp::SavedSession {
+                id: "thread-unused".into(),
+                cwd: store.library.directory().unwrap().canonicalize()?,
+            },
+        )?;
+        store.select_session(&existing)?;
+        assert_eq!(store.library.workspace().unwrap().sessions.len(), 2);
+        store.new_session(0, 0, Agent::AntigravityChat)?;
+        assert_eq!(store.library.session().unwrap().slug, draft);
+    }
+    let reopened = Store::open(root)?;
+    assert_eq!(reopened.library.workspace().unwrap().sessions.len(), 1);
+    assert_eq!(reopened.library.session().unwrap().slug, existing);
+    Ok(())
+}
+
+#[test]
+fn closing_tabs_preserves_sessions_and_restores_the_nearest_open_tab() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().to_owned();
+    let mut store = Store::open(root.clone())?;
+    let first = new_named_session(&mut store, 0, 0, "甲")?;
+    let middle = new_named_session(&mut store, 0, 0, "乙")?;
+    let last = new_named_session(&mut store, 0, 0, "丙")?;
+    store.select_session(&middle)?;
+    store.close_session(&first)?;
+    assert_eq!(store.library.session().unwrap().slug, middle);
+    store.close_session(&middle)?;
+    assert_eq!(store.library.session().unwrap().slug, last);
+    store.close_session(&last)?;
+    assert!(store.library.session().is_none());
+    let saved = crate::acp::SavedSession {
+        id: "closed-session".into(),
+        cwd: store.library.directory().unwrap().canonicalize()?,
+    };
+    store.save_acp(&middle, saved.clone())?;
+    drop(store);
+
+    let mut store = Store::open(root)?;
+    assert!(store.library.session().is_none());
+    assert_eq!(store.library.workspace().unwrap().sessions.len(), 3);
+    assert_eq!(
+        store.library.workspace().unwrap().open_sessions().count(),
+        0
+    );
+    store.select_session(&middle)?;
+    assert_eq!(store.library.session().unwrap().acp.as_ref(), Some(&saved));
+    assert_eq!(
+        store.library.workspace().unwrap().open_sessions().count(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn removing_conversations_preserves_the_workspace_directory() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().to_owned();
+    let folder = root.join("project");
+    fs::create_dir(&folder)?;
+    let mut store = Store::open(root.join("data"))?;
+    store.add(&folder)?;
+    let p = store.library.selected.unwrap();
+    store.create_workspace(p, "临时工作区".into(), Checkout::Project)?;
+    let slug = new_named_session(&mut store, p, 0, "临时会话")?;
+    store.delete_session(&slug)?;
+    drop(store);
+    let reopened = Store::open(root.join("data"))?;
+    assert!(reopened.library.session().is_none());
+    assert_eq!(
+        reopened.library.directory().unwrap().canonicalize()?,
+        folder.canonicalize()?
+    );
+    Ok(())
+}
+
+#[test]
+fn terminal_renders_split_vt_messages_after_resize() -> Result<()> {
+    use crate::terminal::{Emulator, TerminalTheme};
+    let theme = TerminalTheme {
+        dark: true,
+        foreground: 0xe6e7ee,
+        background: 0x171a22,
+        cursor: 0x78c8b7,
+    };
+    let mut emu = Emulator::new(25, 5, theme)?;
+    emu.feed("启动\r\n".as_bytes());
+    emu.resize(30, 6)?;
+    let bytes = "\x1b[38;2;255;0;0m中文\x1b[0m\x1b[48;2;16;22;27mX\x1b[0m";
+    for chunk in bytes.as_bytes().chunks(3) {
+        emu.feed(chunk);
+    }
+    let frame = emu.screen()?;
+    assert_eq!(frame.lines.len(), 6);
+    assert!(frame.text.contains("启动\n中文"), "{}", frame.text);
+    assert!(frame.lines.iter().flatten().any(|span| span.fg == 0xff0000
+        && span.bg.is_none()
+        && span.text == "中文"
+        && span.width == 4));
+    assert!(
+        frame
+            .lines
+            .iter()
+            .flatten()
+            .any(|span| span.text == "X" && span.bg == Some(0x10161b))
+    );
+    Ok(())
+}
+
+#[test]
+fn terminal_recolors_existing_output_when_theme_changes() -> Result<()> {
+    use crate::terminal::{Emulator, TerminalTheme};
+    let light = TerminalTheme {
+        dark: false,
+        foreground: 0x24242b,
+        background: 0xf5f7fb,
+        cursor: 0x216c62,
+    };
+    let dark = TerminalTheme {
+        dark: true,
+        foreground: 0xe6e7ee,
+        background: 0x171a22,
+        cursor: 0x78c8b7,
+    };
+    let mut emu = Emulator::new(25, 5, light)?;
+    emu.feed(b"plain\x1b[32mANSI\x1b[38;2;12;34;56;48;2;78;90;12mRGB\x1b[0m");
+    let before = emu.screen()?;
+    emu.set_theme(dark)?;
+    let after = emu.screen()?;
+
+    assert_eq!(before.text, after.text);
+    assert_eq!(before.background, light.background);
+    assert_eq!(after.background, dark.background);
+    assert_eq!(before.lines[0][0].fg, light.foreground);
+    assert_eq!(after.lines[0][0].fg, dark.foreground);
+    assert_eq!(after.lines[0][0].bg, None);
+    assert_ne!(before.lines[0][1].fg, after.lines[0][1].fg);
+    assert_eq!(before.lines[0][2].fg, 0x0c2238);
+    assert_eq!(after.lines[0][2].fg, 0x0c2238);
+    assert_eq!(after.lines[0][2].bg, Some(0x4e5a0c));
+    assert_eq!(before.lines[0][3].bg, Some(light.cursor));
+    assert_eq!(after.lines[0][3].bg, Some(dark.cursor));
+    Ok(())
+}

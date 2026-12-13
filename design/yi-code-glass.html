@@ -1,0 +1,845 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>yi-code · 毛玻璃工作台设计稿</title>
+<style>
+* {box-sizing:border-box}
+body {margin:0;background:var(--background,#151727);color:var(--foreground,#fff);font-family:"Segoe UI Variable Text","Microsoft YaHei UI","Microsoft YaHei",sans-serif}
+button,input,textarea {font:inherit;color:inherit;outline:none;background:none;border:0;margin:0;padding:0}
+button {cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:9px;border-radius:9px;white-space:nowrap;transition:background .16s,color .16s,box-shadow .16s}
+button:hover {background:var(--over);color:var(--fg)}
+button:active {background:var(--on)}
+button:focus-visible,input:focus-visible,textarea:focus-visible {outline:2px solid var(--lilac);outline-offset:2px}
+button:disabled {pointer-events:none}
+[hidden]{display:none!important}
+svg {display:block;flex:none}
+.ico {width:18px;height:18px;stroke:currentColor;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round;fill:none}
+.ico.agent{stroke:none;color:var(--lilac)}
+.small {width:15px;height:15px}
+.tiny {width:13px;height:13px}
+.flex {display:flex;align-items:center}
+.spacer {flex:1}
+.soft {color:var(--soft)}
+.faint {color:var(--sub)}
+.mono,code,pre {font-family:"Cascadia Mono",Consolas,monospace}
+.pos {color:var(--green)}
+.neg {color:var(--red)}
+.ib {width:34px;height:34px;color:var(--soft);flex:none}
+.divider {width:1px;height:18px;background:var(--line);margin:0 7px}
+#stage {overflow:hidden;position:relative;border-radius:var(--radius,0px)}
+#desktop {
+ --fg:#f5f6ff;--soft:#d7daed;--sub:#adb4d0;--mut:#929bb9;
+ --line:#d0dbff24;--edge:#e0e5ff3b;--over:#e3eaff12;--on:#e3eaff20;
+ --glass:#12162d96;--paper:#131629d9;--tint:#a8a0ff27;--lilac:#beb7ff;--ink:#201f41;
+ --bubble:#7069b348;--accent-edge:#cac9ff38;--inset:#0b0e1f65;--green:#72ddbe;--red:#ff99ae;--blue:#8dcaff;--gold:#efbc87;
+ --add:#48cc9c18;--remove:#f865841c;--menu:#25293e;--edit:#dce3ff12;
+ --rail:256px;--review:364px;
+ color:var(--fg);background:#10152c;
+ position:relative;width:1480px;height:934px;overflow:hidden;isolation:isolate;
+ transform-origin:top left;font-size:15px;-webkit-font-smoothing:antialiased;
+}
+#desktop.light {
+ --fg:#19223c;--soft:#35405f;--sub:#51607f;--mut:#65718b;--line:#31376324;--edge:#ffffffc0;
+ --over:#3542630c;--on:#49578d1e;--glass:#f5f7ff85;--paper:#fcfcffe5;
+ --tint:#7774dd25;--lilac:#574cba;--ink:white;--bubble:#dcdafa;--accent-edge:#7771b734;
+ --inset:#ebecf7ad;--green:#007556;--red:#b53754;--blue:#235cab;--gold:#93571a;
+ --add:#21b2821a;--remove:#f055741c;--menu:#f8f9ff;--edit:#ffffff80;
+}
+#wall {position:absolute;inset:0;width:100%;height:100%;z-index:-2}
+.light .tree {border-color:var(--line)}
+.light .tree .nav:before {background:var(--line)}
+.light .inspect.is {background:#ffffffa8;box-shadow:inset 0 0 0 1px #ffffffad,0 2px 5px #15244914}
+.light .top-pill,.light .branch {background:#ffffff55}
+.light #wall {filter:brightness(1.55) saturate(.73)}
+.light:before {content:"";position:absolute;inset:0;background:#e5ecffbf;z-index:-1}
+#desktop.left-closed {--rail:0px}
+#desktop.right-closed {--review:0px}
+.left-closed .rail,.right-closed .review {visibility:hidden}
+.top {height:66px;padding:0 22px;gap:8px;font-size:14px}
+.brand {width:250px;gap:10px;margin-right:21px}
+.mark {width:34px;height:34px;border-radius:11px;background:linear-gradient(145deg,#343852,#0e1020);border:1px solid #ffffff2e;box-shadow:0 3px 8px #0a0e273d,inset 0 1px 1px #ffffff21}
+.brand b {font:650 21px "Segoe UI Variable Display","Segoe UI",sans-serif;letter-spacing:-.7px}
+.brand .ib+.ib {margin-left:-7px}
+.crumb {gap:12px;color:var(--soft)}
+.crumb strong {font-weight:600;color:var(--fg)}
+.branch,.top-pill {height:33px;padding:0 12px;gap:9px;background:var(--over);color:var(--soft);border:1px solid var(--line);border-radius:10px}
+.branch {margin-left:9px;font:14px Consolas,monospace}
+.top-pill:hover,.branch:hover {background:var(--on)}
+.system {gap:4px;margin-left:9px}
+.system .ib {width:38px}
+.system svg {width:16px;height:16px}
+.shell {height:calc(100% - 66px);display:grid;grid-template-columns:var(--rail) minmax(0,1fr) var(--review);padding:0 15px 15px;gap:13px;transition:grid-template-columns .24s ease}
+.pane {min-width:0;border-radius:22px;border:1px solid var(--edge);background:linear-gradient(140deg,#ffffff09,transparent 48%),var(--glass);backdrop-filter:blur(25px) saturate(115%);box-shadow:inset 0 1px #ffffff14,inset 1px 0 #ffffff06,0 9px 26px #080f2327;display:flex;flex-direction:column;overflow:hidden;position:relative}
+.rail {padding:16px 12px 12px}
+.search {gap:10px;border:1px solid var(--line);background:var(--inset);border-radius:12px;height:41px;padding:0 11px;margin:0 2px;font-size:14px;color:var(--sub)}
+.search input {min-width:0;flex:1;color:var(--fg)}
+.search input:focus-visible {outline:none}
+.search:focus-within {border-color:var(--lilac)}
+::placeholder {color:var(--sub)}
+kbd {font:12px "Segoe UI",sans-serif;background:var(--over);border:1px solid var(--line);border-radius:5px;padding:1px 5px}
+.section {height:36px;margin:18px 0 4px;padding:0 2px 0 12px;font-size:13px;letter-spacing:1px;color:var(--sub);font-weight:600}
+.section .ib {color:var(--soft)}
+.nav {height:41px;gap:12px;padding:0 12px;width:100%;justify-content:flex-start;color:var(--soft);font-size:15px;flex-shrink:0}
+.nav .time {font-size:12px;color:var(--sub);margin-left:auto}
+.nav .agent {width:17px;height:17px}
+.rule {border-top:1px solid var(--line);margin:17px 10px 0}
+.rule+.section {margin-top:12px}
+.project {margin:2px 0}
+.project .root {padding-left:11px;font-weight:600;gap:10px;color:var(--fg);font-size:16px;height:43px}
+.root .chev {color:var(--sub);margin-left:auto}
+.root .folder {color:var(--soft);width:19px;height:19px}
+.tree {margin:1px 0 6px 20px;border-left:1px solid var(--edge);padding-left:11px;display:grid;gap:3px}
+.tree .nav {gap:10px;height:40px;position:relative;padding:0 10px;font-size:14px}
+.tree .nav:before {content:"";width:10px;height:1px;background:var(--edge);position:absolute;left:-12px}
+.tree .picked {background:linear-gradient(100deg,var(--tint),var(--over));box-shadow:0 0 0 1px var(--accent-edge) inset;color:var(--fg);font-weight:600}
+.picked>.ico:first-child {color:var(--lilac)}
+.state {margin-left:auto;width:17px;height:17px;stroke-width:2.1}
+.running {animation:spin 2.4s linear infinite;color:var(--lilac)}
+@keyframes spin {to {transform:rotate(360deg)}}
+.archive {color:var(--soft);margin-top:8px;font-size:14px}
+.center {background:linear-gradient(160deg,#ffffff05,transparent 32%),var(--paper)}
+.strip {height:61px;flex:none;gap:6px;border-bottom:1px solid var(--line);padding:0 14px;font-size:14px;color:var(--sub)}
+.tab {display:flex;align-items:center;gap:10px;padding:0 11px 0 14px;height:36px;border-radius:11px;cursor:pointer}
+.inspect.is {color:var(--fg);background:var(--on);box-shadow:0 0 0 1px var(--line) inset,0 2px 5px #12152a14}
+.tab {color:color-mix(in srgb,var(--sub) 75%,var(--mut))}
+.tab:not(.is):hover {color:var(--soft);background:color-mix(in srgb,var(--over) 65%,transparent)}
+.tab.is {color:color-mix(in srgb,var(--soft) 72%,var(--sub));background:var(--over);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--line) 54%,transparent)}
+.light .tab.is {background:#46568113}
+.tab.is .agent {color:color-mix(in srgb,var(--lilac) 68%,var(--sub))}
+.tab .x {margin-left:5px;color:var(--mut)}
+.tab .x:hover {color:var(--fg);background:var(--on);border-radius:4px;box-shadow:0 0 0 3px var(--on)}
+.shell .strip {background:linear-gradient(105deg,#ffffff04,#ffffff01)}
+#desktop .rail .picked:hover {background-color:var(--over)}
+#desktop .rail .picked:active {background-color:var(--on)}
+
+.tab .agent {width:17px;height:17px}
+.tab:not(.is) .agent {opacity:.8}
+.feed {overflow:auto;scrollbar-width:none;scrollbar-color:var(--line) transparent;flex:1;padding:27px 32px 6px;font-size:16px;line-height:1.8}
+.reading {max-width:820px;margin:0 auto}
+.user {width:fit-content;max-width:92%;margin:0 0 21px auto;background:var(--bubble);border:1px solid var(--accent-edge);box-shadow:inset 0 1px #ffffff05;padding:12px 19px;border-radius:18px 18px 5px 18px}
+.reading p {margin:0 0 12px}
+.workflow {margin:12px 0 14px;padding:0;font-size:14px}
+.activity {height:32px;gap:10px;color:var(--soft);font-size:14px;display:flex}
+.activity .time {color:var(--sub);font-size:13px;margin-left:3px}
+.activity .chev {transition:transform .2s}
+[aria-expanded=false] .chev {transform:rotate(-90deg)}
+.steps {margin:5px 0 0 8px;padding:1px 0;position:relative;display:grid;gap:1px}
+.steps:before {position:absolute;content:"";top:0;bottom:19px;width:1px;background:var(--line)}
+.step {display:flex;align-items:center;gap:11px;height:35px;padding:0 0 0 22px;position:relative;color:var(--sub)}
+.step:before {position:absolute;height:1px;background:var(--line);left:0;content:"";width:13px}
+.step code {font-size:14px;color:var(--soft)}
+.step .pos {margin-left:3px}
+.step .neg,.step .pos {font:13px Consolas,monospace}
+.step .tail {margin-left:auto;font-size:13px;color:var(--sub)}
+.step .ico {width:16px;height:16px}
+.answer {font-weight:600;font-size:19px;letter-spacing:.1px;margin:0 0 9px}
+.reading p code {padding:2px 6px;color:var(--lilac);font-size:15px;border-radius:5px;background:var(--over)}
+.codebox {margin:14px 0 15px;border-radius:14px;background:var(--inset);border:1px solid var(--line);overflow:hidden}
+.codebox .head {height:37px;padding:0 10px 0 16px;color:var(--sub);font-size:13px;gap:8px;border-bottom:1px solid var(--line);background:var(--over)}
+.codebox pre {padding:13px 18px 16px;margin:0;font-size:15px;line-height:1.75;color:var(--soft);overflow:auto}
+.kw {color:var(--lilac)}
+.param {color:var(--blue)}
+.val {color:var(--gold)}
+.meta {gap:9px;color:var(--sub);font-size:13px;margin-top:13px}
+.meta .ib {width:24px;height:24px}
+.meta .ib:first-child {margin-left:-4px}
+.meta .dot {height:3px;width:3px;border-radius:50%;background:var(--mut)}
+.compose-wrap {padding:13px 32px 27px}
+.compose {padding:18px 16px 13px;border-radius:19px;background:linear-gradient(120deg,#9492ef14,transparent 55%,#a49bff12),var(--edit);border:1px solid var(--accent-edge);box-shadow:inset 0 1px #ffffff0c,0 9px 24px #08091c20;max-width:820px;margin:0 auto}
+.compose:focus-within {border-color:var(--lilac)}
+.compose textarea {display:block;width:100%;resize:none;height:64px;font:16px/1.6 "Microsoft YaHei UI",sans-serif;padding:0 4px;outline:none}
+.tools {gap:3px;color:var(--soft);font-size:14px}
+.tools .pick {height:33px;padding:0 8px;gap:7px}
+.tools .ib {width:32px}
+.tools .divider {margin:0 5px}
+.tools .pick .tiny,.branch .tiny {color:var(--sub)}
+.send {width:49px;height:35px;border-radius:11px;background:linear-gradient(135deg,#ffffff2e,transparent),var(--lilac);color:var(--ink);box-shadow:0 2px 8px #0e143333,inset 0 1px #fff5}
+.send .ico {stroke-width:2.35;width:20px;height:20px}
+.send:hover {background:var(--lilac);color:var(--ink);filter:brightness(1.08)}
+.review .strip {padding:0 12px;gap:4px}
+.inspect {height:36px;padding:0 12px;border-radius:10px;gap:8px;flex:1}
+.inspect .ico {width:17px;height:17px}
+.inspect.is .ico {color:var(--lilac)}
+.review-content {display:flex;flex-direction:column;flex:1;min-height:0}
+.review-body {padding:16px 15px 0;flex:1;min-height:0;overflow:auto;scrollbar-width:none}
+.review-title {gap:9px;font-size:15px;font-weight:600;padding-left:5px}
+.count {font:13px "Segoe UI",sans-serif;border-radius:7px;color:var(--soft);background:var(--on);padding:1px 7px}
+.review-title .ib {width:25px;height:30px}
+.review-title .ico {width:16px;height:16px}
+.listing {display:grid;gap:3px;margin:11px 0 19px}
+.file {height:40px;width:100%;padding:0 10px;gap:9px;color:var(--soft);text-align:left;justify-content:flex-start;font:14px "Segoe UI",sans-serif}
+.file.selected {background:var(--on);color:var(--fg)}
+.file .ico {color:var(--gold);width:17px;height:17px}
+.file .md {color:var(--blue)}
+.file small {color:var(--sub);font-size:12px}
+.file .pos,.file .neg {font:13px Consolas,monospace;min-width:22px;text-align:right}
+.diff-box {border:1px solid var(--line);border-radius:14px;background:var(--inset);overflow:hidden}
+.diff-head {padding:0 10px 0 13px;gap:7px;height:42px;font:14px "Segoe UI",sans-serif;color:var(--soft)}
+.diff-head .ib {width:25px}
+.diff-box .path {font:12px/32px Consolas,monospace;color:var(--sub);background:var(--over);padding-left:14px;border-top:1px solid var(--line);border-bottom:1px solid var(--line)}
+.diff-body {padding:9px 0 12px;overflow-x:auto;scrollbar-width:thin}
+.line {height:25px;display:flex;align-items:center;white-space:pre;color:var(--soft);font:13px Consolas,monospace}
+.line .ln {color:var(--mut);width:38px;text-align:right;flex:none}
+.line .sig {width:25px;flex:none;text-align:center}
+.line.add {background:var(--add)}
+.line.del {background:var(--remove)}
+.add .sig {color:var(--green)}
+.del .sig {color:var(--red)}
+.commit {margin:18px 15px 19px}
+.commit textarea {height:73px;padding:13px 14px;width:100%;resize:none;border-radius:13px;background:var(--inset);border:1px solid var(--line);font-size:14px;display:block}
+.commit button {margin-top:10px;background:var(--tint);border:1px solid var(--accent-edge);color:var(--fg);width:100%;height:39px;border-radius:12px;font-weight:500;font-size:14px}
+.commit button:hover {background:var(--on)}
+.commit .ico {color:var(--lilac)}
+.side-alt {padding:21px 18px;line-height:1.85;font-size:14px}
+.side-alt .nav {font-family:Consolas,monospace}
+.terminal {white-space:pre-wrap;overflow-wrap:anywhere;padding:22px 19px;display:block}
+.pop {position:absolute;z-index:10;min-width:180px;padding:6px;border:1px solid var(--edge);border-radius:14px;background:var(--menu);box-shadow:0 10px 30px #080b224d}
+.pop button {font-size:14px;height:36px;width:100%;justify-content:flex-start;padding:0 11px;display:flex}
+.pop button:hover {background:var(--on)}
+@media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+#desktop.wide:not(.right-closed){--review:488px}
+.wide .tools [data-action=speed]{display:none}
+
+#desktop {--rail:272px}
+#desktop.left-closed {--rail:0px}
+.rail {overflow-y:auto;scrollbar-width:none}
+.rail>*:not(.spacer){flex-shrink:0}
+.workspace {position:relative;min-width:0}
+.workspace:before {content:"";width:10px;height:1px;position:absolute;left:-12px;top:20px;background:var(--line)}
+.work-row {gap:4px;padding-right:5px;border-radius:10px}
+.work-row:has(> :nth-child(4)) {gap:2px}
+.work-row:has(> :nth-child(4)) .work-count {min-width:31px;padding:0 2px;gap:3px}
+.work-row:has(> :nth-child(4)) .work-name {gap:6px}
+.work-row:hover {background-color:var(--over)}
+.work-row:active {background-color:var(--on)}
+.work-name {height:40px;padding:0 6px 0 8px;flex:1;min-width:0;font-size:14px;justify-content:flex-start;color:var(--soft)}
+.work-name span {overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.work-name:hover,.work-name:active {background:transparent}
+.picked .work-name {color:var(--fg)}
+.work-count {font:600 13px "Segoe UI",sans-serif;font-variant-numeric:tabular-nums;gap:4px;height:29px;min-width:37px;padding:0 5px;border-radius:8px;flex:none}
+.work-count.progress {color:var(--lilac);background:color-mix(in srgb,var(--lilac) 11%,transparent)}
+.work-count[aria-expanded=true] {box-shadow:inset 0 0 0 1px color-mix(in srgb,currentColor 32%,transparent)}
+.work-count.pos,.next-unread {background:color-mix(in srgb,var(--green) 10%,transparent)}
+.work-count.val {background:color-mix(in srgb,var(--gold) 10%,transparent)}
+.work-row .work-count:hover,.next-unread:hover {background:var(--on)}
+.work-count .ico {width:16px;height:16px;stroke-width:2}
+.status-list {background:var(--inset);border:1px solid var(--line);padding:4px;margin:4px 0 7px;border-radius:12px;max-height:192px;overflow:auto;scrollbar-width:thin}
+.status-list button {height:36px;width:100%;justify-content:flex-start;padding:0 8px;gap:8px;font-size:13px;color:var(--soft)}
+.status-list time {margin-left:auto;font-size:12px;font-variant-numeric:tabular-nums;color:var(--sub)}
+.next-unread {flex:none;gap:7px;padding:0 10px;height:32px;font-size:13px;color:var(--green)}
+.tabs-scroll {position:relative;display:flex;gap:4px;min-width:0;overflow-x:auto;scrollbar-width:none}
+.tabs-scroll .tab {padding:0 10px;gap:7px;font-size:13px;flex:none}
+.tabs-scroll .x {margin-left:2px}
+.tab.is {font-weight:500}
+.nav.is {background:var(--tint)}
+#otherChat .meta {gap:7px;margin-top:20px}
+#otherChat .summary {margin-top:21px;border-top:1px solid var(--line);padding:18px 0 0;gap:8px;color:var(--sub);font-size:14px}
+.light .work-count.pos,.light .next-unread {color:#005f49}
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs><symbol id="i-chevron-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6" /></symbol>
+<symbol id="i-terminal" viewBox="0 0 24 24"><path d="M12 19h8" />
+  <path d="m4 17 6-6-6-6" /></symbol>
+<symbol id="i-copy" viewBox="0 0 24 24"><rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" /></symbol>
+<symbol id="i-panel-left" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2" />
+  <path d="M9 3v18" /></symbol>
+<symbol id="i-settings" viewBox="0 0 24 24"><path d="M9.671 4.136a2.34 2.34 0 0 1 4.659 0 2.34 2.34 0 0 0 3.319 1.915 2.34 2.34 0 0 1 2.33 4.033 2.34 2.34 0 0 0 0 3.831 2.34 2.34 0 0 1-2.33 4.033 2.34 2.34 0 0 0-3.319 1.915 2.34 2.34 0 0 1-4.659 0 2.34 2.34 0 0 0-3.32-1.915 2.34 2.34 0 0 1-2.33-4.033 2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.319-1.915" />
+  <circle cx="12" cy="12" r="3" /></symbol>
+<symbol id="i-folder-open" viewBox="0 0 24 24"><path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2" /></symbol>
+<symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6" /></symbol>
+<symbol id="i-layers" viewBox="0 0 24 24"><path d="M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z" />
+  <path d="M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12" />
+  <path d="M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17" /></symbol>
+<symbol id="i-git-branch" viewBox="0 0 24 24"><path d="M15 6a9 9 0 0 0-9 9V3" />
+  <circle cx="18" cy="6" r="3" />
+  <circle cx="6" cy="18" r="3" /></symbol>
+<symbol id="i-bot" viewBox="0 0 24 24"><path d="M12 8V4H8" />
+  <rect width="16" height="12" x="4" y="8" rx="2" />
+  <path d="M2 14h2" />
+  <path d="M20 14h2" />
+  <path d="M15 13v2" />
+  <path d="M9 13v2" /></symbol>
+<symbol id="i-code-xml" viewBox="0 0 24 24"><path d="m18 16 4-4-4-4" />
+  <path d="m6 8-4 4 4 4" />
+  <path d="m14.5 4-5 16" /></symbol>
+<symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4" />
+  <path d="M12 2v2" />
+  <path d="M12 20v2" />
+  <path d="m4.93 4.93 1.41 1.41" />
+  <path d="m17.66 17.66 1.41 1.41" />
+  <path d="M2 12h2" />
+  <path d="M20 12h2" />
+  <path d="m6.34 17.66-1.41 1.41" />
+  <path d="m19.07 4.93-1.41 1.41" /></symbol>
+<symbol id="i-panel-right" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2" />
+  <path d="M15 3v18" /></symbol>
+<symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14" /></symbol>
+<symbol id="i-square" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2" /></symbol>
+<symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18" />
+  <path d="m6 6 12 12" /></symbol>
+<symbol id="i-search" viewBox="0 0 24 24"><path d="m21 21-4.34-4.34" />
+  <circle cx="11" cy="11" r="8" /></symbol>
+<symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14" />
+  <path d="M12 5v14" /></symbol>
+<symbol id="i-codex" viewBox="0 0 24 24"><path fill="currentColor" fill-rule="evenodd" clip-rule="evenodd" d="M8.086.457a6.105 6.105 0 013.046-.415c1.333.153 2.521.72 3.564 1.7a.117.117 0 00.107.029c1.408-.346 2.762-.224 4.061.366l.063.03.154.076c1.357.703 2.33 1.77 2.918 3.198.278.679.418 1.388.421 2.126a5.655 5.655 0 01-.18 1.631.167.167 0 00.04.155 5.982 5.982 0 011.578 2.891c.385 1.901-.01 3.615-1.183 5.14l-.182.22a6.063 6.063 0 01-2.934 1.851.162.162 0 00-.108.102c-.255.736-.511 1.364-.987 1.992-1.199 1.582-2.962 2.462-4.948 2.451-1.583-.008-2.986-.587-4.21-1.736a.145.145 0 00-.14-.032c-.518.167-1.04.191-1.604.185a5.924 5.924 0 01-2.595-.622 6.058 6.058 0 01-2.146-1.781c-.203-.269-.404-.522-.551-.821a7.74 7.74 0 01-.495-1.283 6.11 6.11 0 01-.017-3.064.166.166 0 00.008-.074.115.115 0 00-.037-.064 5.958 5.958 0 01-1.38-2.202 5.196 5.196 0 01-.333-1.589 6.915 6.915 0 01.188-2.132c.45-1.484 1.309-2.648 2.577-3.493.282-.188.55-.334.802-.438.286-.12.573-.22.861-.304a.129.129 0 00.087-.087A6.016 6.016 0 015.635 2.31C6.315 1.464 7.132.846 8.086.457zm-.804 7.85a.848.848 0 00-1.473.842l1.694 2.965-1.688 2.848a.849.849 0 001.46.864l1.94-3.272a.849.849 0 00.007-.854l-1.94-3.393zm5.446 6.24a.849.849 0 000 1.695h4.848a.849.849 0 000-1.696h-4.848z"/></symbol>
+<symbol id="i-antigravity" viewBox="0 0 24 24"><path fill="currentColor" d="M19.94 20.59c1.09.82 2.73.27 1.23-1.23C16.67 15 17.62 3 12.03 3S7.39 15 2.89 19.36c-1.64 1.64.14 2.05 1.23 1.23c4.23-2.86 3.95-7.91 7.91-7.91s3.68 5.05 7.91 7.91"/></symbol>
+<symbol id="i-folder-plus" viewBox="0 0 24 24"><path d="M12 10v6" />
+  <path d="M9 13h6" />
+  <path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" /></symbol>
+<symbol id="i-ellipsis" viewBox="0 0 24 24"><circle cx="12" cy="12" r="1" />
+  <circle cx="19" cy="12" r="1" />
+  <circle cx="5" cy="12" r="1" /></symbol>
+<symbol id="i-loader-circle" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-6.219-8.56" /></symbol>
+<symbol id="i-circle-check" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" />
+  <path d="m16 9-5.5 5.5L8 12" /></symbol>
+<symbol id="i-circle-alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" />
+  <line x1="12" x2="12" y1="8" y2="12" />
+  <line x1="12" x2="12.01" y1="16" y2="16" /></symbol>
+<symbol id="i-folder" viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" /></symbol>
+<symbol id="i-archive" viewBox="0 0 24 24"><rect width="20" height="5" x="2" y="3" rx="1" />
+  <path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8" />
+  <path d="M10 12h4" /></symbol>
+<symbol id="i-list-collapse" viewBox="0 0 24 24"><path d="M10 5h11" />
+  <path d="M10 12h11" />
+  <path d="M10 19h11" />
+  <path d="m3 10 3-3-3-3" />
+  <path d="m3 20 3-3-3-3" /></symbol>
+<symbol id="i-file-code" viewBox="0 0 24 24"><path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z" />
+  <path d="M14 2v5a1 1 0 0 0 1 1h5" />
+  <path d="M10 12.5 8 15l2 2.5" />
+  <path d="m14 12.5 2 2.5-2 2.5" /></symbol>
+<symbol id="i-file-pen-line" viewBox="0 0 24 24"><path d="M14.364 13.634a2 2 0 0 0-.506.854l-.837 2.87a.5.5 0 0 0 .62.62l2.87-.837a2 2 0 0 0 .854-.506l4.013-4.009a1 1 0 0 0-3.004-3.004z" />
+  <path d="M14.487 7.858A1 1 0 0 1 14 7V2" />
+  <path d="M20 19.645V20a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l2.516 2.516" />
+  <path d="M8 18h1" /></symbol>
+<symbol id="i-square-terminal" viewBox="0 0 24 24"><path d="m7 11 2-2-2-2" />
+  <path d="M11 13h4" />
+  <rect width="18" height="18" x="3" y="3" rx="2" ry="2" /></symbol>
+<symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" />
+  <path d="M12 6v6l4 2" /></symbol>
+<symbol id="i-paperclip" viewBox="0 0 24 24"><path d="m16 6-8.414 8.586a2 2 0 0 0 2.829 2.829l8.414-8.586a4 4 0 1 0-5.657-5.657l-8.379 8.551a6 6 0 1 0 8.485 8.485l8.379-8.551" /></symbol>
+<symbol id="i-at-sign" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4" />
+  <path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8" /></symbol>
+<symbol id="i-brain" viewBox="0 0 24 24"><path d="M12 18V5" />
+  <path d="M15 13a4.17 4.17 0 0 1-3-4 4.17 4.17 0 0 1-3 4" />
+  <path d="M17.598 6.5A3 3 0 1 0 12 5a3 3 0 1 0-5.598 1.5" />
+  <path d="M17.997 5.125a4 4 0 0 1 2.526 5.77" />
+  <path d="M18 18a4 4 0 0 0 2-7.464" />
+  <path d="M19.967 17.483A4 4 0 1 1 12 18a4 4 0 1 1-7.967-.517" />
+  <path d="M6 18a4 4 0 0 1-2-7.464" />
+  <path d="M6.003 5.125a4 4 0 0 0-2.526 5.77" /></symbol>
+<symbol id="i-zap" viewBox="0 0 24 24"><path d="M15.914 4a1.5 1.5 0 00-2.474-1.561l-9 9A1.5 1.5 0 005.5 14h4.002a.5.5 0 01.471.666L8.086 20a1.5 1.5 0 002.475 1.56l9-9A1.5 1.5 0 0018.5 10h-3.997a.5.5 0 01-.472-.667z" /></symbol>
+<symbol id="i-shield-check" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z" />
+  <path d="m9 12 2 2 4-4" /></symbol>
+<symbol id="i-corner-down-left" viewBox="0 0 24 24"><path d="M20 4v7a4 4 0 0 1-4 4H4" />
+  <path d="m9 10-5 5 5 5" /></symbol>
+<symbol id="i-files" viewBox="0 0 24 24"><path d="M15 2h-4a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V8" />
+  <path d="M16.706 2.706A2.4 2.4 0 0 0 15 2v5a1 1 0 0 0 1 1h5a2.4 2.4 0 0 0-.706-1.706z" />
+  <path d="M5 7a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h8a2 2 0 0 0 1.732-1" /></symbol>
+<symbol id="i-git-pull-request" viewBox="0 0 24 24"><circle cx="18" cy="18" r="3" />
+  <circle cx="6" cy="6" r="3" />
+  <path d="M13 6h3a2 2 0 0 1 2 2v7" />
+  <line x1="6" x2="6" y1="9" y2="21" /></symbol>
+<symbol id="i-refresh-cw" viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8" />
+  <path d="M21 3v5h-5" />
+  <path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16" />
+  <path d="M8 16H3v5" /></symbol>
+<symbol id="i-file-text" viewBox="0 0 24 24"><path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z" />
+  <path d="M14 2v5a1 1 0 0 0 1 1h5" />
+  <path d="M10 9H8" />
+  <path d="M16 13H8" />
+  <path d="M16 17H8" /></symbol>
+<symbol id="i-file-diff" viewBox="0 0 24 24"><path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z" />
+  <path d="M9 10h6" />
+  <path d="M12 13V7" />
+  <path d="M9 17h6" /></symbol>
+<symbol id="i-maximize-2" viewBox="0 0 24 24"><path d="M15 3h6v6" />
+  <path d="m21 3-7 7" />
+  <path d="m3 21 7-7" />
+  <path d="M9 21H3v-6" /></symbol>
+<symbol id="i-git-commit-horizontal" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3" />
+  <line x1="3" x2="9" y1="12" y2="12" />
+  <line x1="15" x2="21" y1="12" y2="12" /></symbol>
+<symbol id="i-folder-tree" viewBox="0 0 24 24"><path d="M20 10a1 1 0 0 0 1-1V6a1 1 0 0 0-1-1h-2.5a1 1 0 0 1-.8-.4l-.9-1.2A1 1 0 0 0 15 3h-2a1 1 0 0 0-1 1v5a1 1 0 0 0 1 1Z" />
+  <path d="M20 21a1 1 0 0 0 1-1v-3a1 1 0 0 0-1-1h-2.9a1 1 0 0 1-.88-.55l-.42-.85a1 1 0 0 0-.92-.6H13a1 1 0 0 0-1 1v5a1 1 0 0 0 1 1Z" />
+  <path d="M3 5a2 2 0 0 0 2 2h3" />
+  <path d="M3 3v13a2 2 0 0 0 2 2h3" /></symbol>
+<symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.985 12.486a9 9 0 1 1-9.473-9.472c.405-.022.617.46.402.803a6 6 0 0 0 8.268 8.268c.344-.215.825-.004.803.401" /></symbol>
+<symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5" /></symbol></defs></svg>
+<div id="stage"><main id="desktop" aria-label="yi-code 桌面设计稿">
+<svg id="wall" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1480 934" preserveAspectRatio="none" aria-hidden="true">
+<defs>
+  <linearGradient id="space" x2=".98" y2=".65">
+    <stop stop-color="#273350"/><stop offset=".4" stop-color="#13182b"/><stop offset=".8" stop-color="#222640"/><stop offset="1" stop-color="#14182b"/>
+  </linearGradient>
+  <radialGradient id="sky"><stop stop-color="#6774cc"/><stop offset="1" stop-color="#434b9a" stop-opacity="0"/></radialGradient>
+  <radialGradient id="dawn"><stop stop-color="#ae7db6"/><stop offset="1" stop-color="#a05c9e" stop-opacity="0"/></radialGradient>
+  <linearGradient id="fold" x1=".48" y1=".04" x2=".64" y2=".96">
+    <stop stop-color="#858bd9"/><stop offset=".16" stop-color="#5060ab"/><stop offset=".47" stop-color="#2b3567"/><stop offset="1" stop-color="#181e45"/>
+  </linearGradient>
+  <linearGradient id="satin" x1=".37" y1="0" x2=".62" y2="1">
+    <stop stop-color="#dda2ba"/><stop offset=".15" stop-color="#9875c0"/><stop offset=".49" stop-color="#534b91"/><stop offset="1" stop-color="#222541"/>
+  </linearGradient>
+  <linearGradient id="silk" x1=".12" y1=".25" x2=".8" y2=".58">
+    <stop stop-color="#757cc4"/><stop offset=".45" stop-color="#262c55"/><stop offset=".68" stop-color="#222855"/><stop offset="1" stop-color="#3c5497"/>
+  </linearGradient>
+</defs>
+<path fill="url(#space)" d="M0 0h1480v934H0z"/>
+<ellipse cx="1250" cy="220" rx="570" ry="480" fill="url(#sky)" opacity=".61"/>
+<ellipse cx="70" cy="697" rx="510" ry="457" fill="url(#dawn)" opacity=".86"/>
+<path fill="url(#fold)" opacity=".82" d="M-100 368C202 432 190 808 568 721S1110 117 1630 170V990H-100Z"/>
+<path fill="url(#satin)" d="M-80 716C211 293 483 1195 913 610Q1301 85 1580 285V980H-80Z"/>
+<path fill="url(#silk)" d="M-100 843C145 687 367 878 581 845C924 792 1139 336 1547 405V1060H-100Z"/>
+<path fill="url(#fold)" opacity=".61" d="M-30 916C225 536 519 1102 930 870S1332 637 1514 692V1010H-30Z"/>
+<path fill="#0c1028" opacity=".24" d="M0 0h1480v934H0z"/>
+<defs>
+  <linearGradient id="ribbon" x1=".12" y1=".18" x2=".43" y2=".8">
+    <stop stop-color="#534b9f" stop-opacity="0"/>
+    <stop offset=".35" stop-color="#edb7dd" stop-opacity=".87"/>
+    <stop offset=".49" stop-color="#9e95ea" stop-opacity=".94"/>
+    <stop offset=".72" stop-color="#7678d2" stop-opacity=".6"/>
+    <stop offset="1" stop-color="#1a1c43" stop-opacity=".2"/>
+  </linearGradient>
+  <linearGradient id="edgeflow" x1=".83" y1=".06" x2=".95" y2=".58">
+    <stop stop-color="#899aff" stop-opacity=".04"/>
+    <stop offset=".38" stop-color="#92d2ff" stop-opacity=".82"/>
+    <stop offset=".56" stop-color="#8f9aff" stop-opacity=".44"/>
+    <stop offset="1" stop-color="#19264a" stop-opacity="0"/>
+  </linearGradient>
+  <radialGradient id="ice"><stop stop-color="#839ff0"/><stop offset="1" stop-color="#9386ed" stop-opacity="0"/></radialGradient>
+  <filter id="silhouette" x="-40%" y="-60%" width="180%" height="220%"><feGaussianBlur stdDeviation="5"/></filter>
+</defs>
+<ellipse cx="48" cy="0" rx="335" ry="370" fill="url(#sky)" opacity=".55"/>
+<ellipse cx="990" cy="965" rx="290" ry="300" fill="url(#ice)" opacity=".76"/>
+<g filter="url(#silhouette)">
+  <path fill="url(#ribbon)" d="M-40 930Q101 436 344 705T887 786Q470 1152 -40 930Z"/>
+  <path fill="url(#edgeflow)" d="M940 670Q1110 360 1284 376T1550 100V660Z"/>
+  <path fill="url(#silk)" d="M-40 774C232 1094 330 407 557 733C667 891 515 990 446 1032H-40Z" opacity=".72"/>
+</g>
+<ellipse cx="148" cy="766" rx="274" ry="138" fill="url(#dawn)" opacity=".38"/>
+</svg>
+<header class="top flex">
+  <div class="brand flex">
+    <svg class="mark" viewBox="0 0 100 100" aria-hidden="true"><path d="M69 24 36 77" stroke="#f3f4ff" stroke-width="13.5" stroke-linecap="round"/><circle cx="33" cy="35" r="9.2" fill="#a197ff"/></svg>
+    <b>yi-code</b><span class="spacer"></span><button class="ib" title="切换左侧栏" aria-label="切换左侧栏" data-action="left"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24"><use href="#i-panel-left"/></svg></button><button class="ib" title="设置" aria-label="设置" data-action="settings"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24"><use href="#i-settings"/></svg></button>
+  </div>
+  <div class="crumb flex"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24"><use href="#i-folder-open"/></svg><span id="projectName">yi-code</span><svg class="ico tiny faint" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-chevron-right"/></svg><svg class="ico " aria-hidden="true" viewBox="0 0 24 24"><use href="#i-layers"/></svg><strong id="workName">界面优化</strong></div>
+  <button class="branch" data-action="branch"><svg class="ico small" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-git-branch"/></svg><span>main</span><svg class="ico tiny" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-chevron-down"/></svg></button>
+  <span class="spacer"></span>
+  <button class="top-pill" data-action="bot"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24"><use href="#i-bot"/></svg>Bot<svg class="ico tiny" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-chevron-down"/></svg></button>
+  <button class="top-pill" data-action="ide"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24"><use href="#i-code-xml"/></svg><span>在 VS Code 中打开</span><svg class="ico tiny" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-chevron-down"/></svg></button>
+  <span class="divider"></span><button class="ib" title="切换深浅主题" aria-label="切换深浅主题" data-action="theme"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24"><use href="#i-sun"/></svg></button><button class="ib" title="切换右侧栏" aria-label="切换右侧栏" data-action="right"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24"><use href="#i-panel-right"/></svg></button>
+  <div class="system flex"><button class="ib" title="最小化" aria-label="最小化" disabled><svg class="ico " aria-hidden="true" viewBox="0 0 24 24"><use href="#i-minus"/></svg></button><button class="ib" title="最大化" aria-label="最大化" disabled><svg class="ico " aria-hidden="true" viewBox="0 0 24 24"><use href="#i-square"/></svg></button><button class="ib" title="关闭" aria-label="关闭" disabled><svg class="ico " aria-hidden="true" viewBox="0 0 24 24"><use href="#i-x"/></svg></button></div>
+</header>
+<div class="shell">
+  <aside class="rail pane">
+    <label class="search flex"><svg class="ico small" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-search"/></svg><input type="search" aria-label="搜索" placeholder="搜索"><kbd>Ctrl K</kbd></label>
+    <div class="section flex">对话<span class="spacer"></span><button class="ib" title="新建对话" aria-label="新建对话" data-action="new"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24"><use href="#i-plus"/></svg></button></div>
+    <button class="nav" data-chat="Rust 生命周期"><svg class="ico agent " aria-hidden="true" viewBox="0 0 24 24"><use href="#i-codex"/></svg>Rust 生命周期<span class="time">10:24</span></button>
+    <button class="nav" data-chat="整理本周工作"><svg class="ico agent " aria-hidden="true" viewBox="0 0 24 24"><use href="#i-antigravity"/></svg>整理本周工作<span class="time">昨天</span></button>
+    <div class="rule"></div>
+    <div class="section flex">项目<span class="spacer"></span><button class="ib" title="添加项目" aria-label="添加项目" data-action="project"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24"><use href="#i-folder-plus"/></svg></button></div>
+    <div class="project"><button class="nav root" aria-expanded="true" data-action="fold"><svg class="ico folder" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-folder-open"/></svg>yi-code<svg class="ico chev small" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-chevron-down"/></svg></button><div class="tree" ><button class="nav picked" data-work="界面优化"><svg class="ico small" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-layers"/></svg>界面优化<svg class="ico state soft" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-ellipsis"/></svg></button><button class="nav " data-work="会话恢复"><svg class="ico small" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-layers"/></svg>会话恢复<svg class="ico state running" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-loader-circle"/></svg></button><button class="nav " data-work="命令行工具"><svg class="ico small" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-layers"/></svg>命令行工具<svg class="ico state pos" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-circle-check"/></svg></button></div></div>
+    <div class="project"><button class="nav root" aria-expanded="true" data-action="fold"><svg class="ico folder" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-folder-open"/></svg>agent-work-log<svg class="ico chev small" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-chevron-down"/></svg></button><div class="tree" ><button class="nav " data-work="周报助手"><svg class="ico small" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-layers"/></svg>周报助手<svg class="ico state val" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-circle-alert"/></svg></button><button class="nav " data-work="日志同步"><svg class="ico small" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-layers"/></svg>日志同步</button></div></div>
+    <div class="project"><button class="nav root" aria-expanded="false" data-action="fold"><svg class="ico folder" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-folder"/></svg>design-system<svg class="ico chev small" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-chevron-down"/></svg></button><div class="tree" hidden><button class="nav " data-work="默认工作区"><svg class="ico small" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-layers"/></svg>默认工作区</button></div></div>
+    <span class="spacer"></span>
+    <div class="rule"></div>
+    <button class="nav archive" data-action="archive"><svg class="ico small" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-archive"/></svg>已归档<span class="spacer"></span><svg class="ico tiny" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-chevron-right"/></svg></button>
+  </aside>
+  <section class="center pane">
+    <nav class="strip flex">
+      <button class="ib" title="新建会话" aria-label="新建会话" data-action="new"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24"><use href="#i-plus"/></svg></button><span class="spacer"></span><button class="ib" title="会话列表" aria-label="会话列表" data-action="sessions"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24"><use href="#i-list-collapse"/></svg></button>
+    </nav>
+    <div class="feed">
+      <div class="reading" id="conversation">
+        <div class="user">支持按消息 ID 等待回复，超时后还可以继续等。</div>
+        <p>我会沿用队列里的消息 ID，把它和实际执行的轮次关联起来。</p>
+        <div class="workflow">
+          <button class="activity" aria-expanded="true" data-action="fold"><svg class="ico pos" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-circle-check"/></svg>已完成 3 项操作 <svg class="ico chev small" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-chevron-down"/></svg> </button>
+          <div class="steps">
+            <div class="step"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24"><use href="#i-file-code"/></svg>读取<code>src/ui/acp_chat.rs</code><span class="tail"></span></div>
+            <div class="step"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24"><use href="#i-file-pen-line"/></svg>修改<code>src/cli.rs</code><span class="pos">+48</span><span class="neg">−12</span><span class="tail">另 2 个文件</span></div>
+            <div class="step"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24"><use href="#i-square-terminal"/></svg>运行<code>cargo test --locked</code><span class="tail">37 项通过</span></div>
+          </div>
+        </div>
+        <h2 class="answer">已支持按消息 ID 等待回复</h2>
+        <p>发送消息后，使用回执中的 <code>message_id</code> 就能拿到对应轮次的回复。</p>
+        <div class="codebox">
+  <div class="head flex"><svg class="ico small" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-terminal"/></svg>PowerShell<span class="spacer"></span><button class="ib" title="复制代码" aria-label="复制代码" data-action="copy"><svg class="ico small" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-copy"/></svg></button></div>
+  <pre><span class="kw">.\yi.exe</span> session wait <span class="param">$sessionId $messageId</span> <span class="val">--timeout</span> 120 <span class="val">--json</span></pre>
+</div>
+        <p>超时后，目标会话会继续执行。用同一个 ID 再次等待即可。<br>遇到审批或追问时，命令会先返回当前状态。</p>
+        <div class="meta flex"><button class="ib" title="复制回复" aria-label="复制回复" data-action="copy"><svg class="ico small" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-copy"/></svg></button><span class="divider"></span><svg class="ico small" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-clock"/></svg>1 分 26 秒<span class="dot"></span>14:32</div>
+      </div>
+      <div id="otherChat" class="reading" hidden></div>
+    </div>
+    <div class="compose-wrap"><div class="compose">
+      <textarea placeholder="继续对话，输入 @ 引用文件，/ 使用命令" aria-label="消息内容"></textarea>
+      <div class="tools flex">
+        <button class="ib" title="添加附件" aria-label="添加附件" data-action="attachment"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24"><use href="#i-paperclip"/></svg></button><button class="ib" title="引用文件" aria-label="引用文件" data-action="mention"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24"><use href="#i-at-sign"/></svg></button><span class="divider"></span>
+        <button class="pick" data-action="model"><svg class="ico agent small" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-codex"/></svg><span>GPT-5.4</span><svg class="ico tiny" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-chevron-down"/></svg></button><button class="pick" data-action="reason"><svg class="ico small" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-brain"/></svg><span>高</span><svg class="ico tiny" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-chevron-down"/></svg></button><button class="pick" data-action="speed"><svg class="ico small" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-zap"/></svg><span>标准</span><svg class="ico tiny" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-chevron-down"/></svg></button>
+        <span class="spacer"></span><button class="pick" data-action="security"><svg class="ico small" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-shield-check"/></svg><span>按需审批</span><svg class="ico tiny" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-chevron-down"/></svg></button>
+        <button class="send" aria-label="发送消息" title="发送消息" data-action="send"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24"><use href="#i-corner-down-left"/></svg></button>
+      </div>
+    </div></div>
+  </section>
+  <aside class="review pane">
+    <nav class="strip flex"><button class="inspect " data-panel="0" aria-pressed="false"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24"><use href="#i-files"/></svg>文件</button><button class="inspect is" data-panel="1" aria-pressed="true"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24"><use href="#i-git-pull-request"/></svg>审查</button><button class="inspect " data-panel="2" aria-pressed="false"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24"><use href="#i-square-terminal"/></svg>终端</button><button class="ib" title="打开面板" aria-label="打开面板" data-action="panels"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24"><use href="#i-plus"/></svg></button></nav>
+    <div class="review-content" data-side="1">
+      <div class="review-body">
+        <div class="review-title flex">工作区变更<span class="count">3</span><span class="spacer"></span><button class="ib" title="刷新变更" aria-label="刷新变更" data-action="refresh"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24"><use href="#i-refresh-cw"/></svg></button><button class="ib" title="变更操作" aria-label="变更操作" data-action="changes"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24"><use href="#i-ellipsis"/></svg></button></div>
+        <div class="listing">
+        <button class="file selected" data-file="0"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24"><use href="#i-file-code"/></svg>cli.rs <small>src</small><span class="spacer"></span><span class="pos">+48</span><span class="neg">−12</span></button>
+<button class="file " data-file="1"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24"><use href="#i-file-code"/></svg>acp_chat.rs <small>src/ui</small><span class="spacer"></span><span class="pos">+26</span><span class="neg">−5</span></button>
+<button class="file " data-file="2"><svg class="ico md" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-file-text"/></svg>README.md <small></small><span class="spacer"></span><span class="pos">+8</span><span class="neg">−2</span></button>
+        </div>
+        <div class="diff-box">
+          <div class="diff-head flex"><svg class="ico small" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-file-diff"/></svg><span id="diffName">src/cli.rs</span><span class="spacer"></span><button class="ib" title="放大预览" aria-label="放大预览" data-action="diff"><svg class="ico small" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-maximize-2"/></svg></button></div>
+          <div id="lines"></div>
+        </div>
+      </div>
+      <div class="commit">
+        <textarea placeholder="填写提交说明…" aria-label="提交说明"></textarea>
+        <button data-action="commit"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24"><use href="#i-git-commit-horizontal"/></svg>提交更改</button>
+      </div>
+    </div>
+    <div class="review-content side-alt" data-side="0" hidden>
+      <div class="review-title flex">yi-code<span class="spacer"></span><svg class="ico " aria-hidden="true" viewBox="0 0 24 24"><use href="#i-folder-tree"/></svg></div>
+      <div class="listing"><button class="nav" data-action="fold" aria-expanded="false"><svg class="ico chev small" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-chevron-down"/></svg><svg class="ico small" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-folder"/></svg>assets</button><div class="tree" hidden><button class="nav" data-action="mention"><svg class="ico small" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-folder"/></svg>icons</button><button class="nav" data-action="mention"><svg class="ico small" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-file-code"/></svg>yi-code.ico</button></div><button class="nav" data-action="fold" aria-expanded="false"><svg class="ico chev small" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-chevron-down"/></svg><svg class="ico small" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-folder"/></svg>scripts</button><div class="tree" hidden><button class="nav" data-action="mention"><svg class="ico small" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-file-code"/></svg>cli-smoke.py</button></div><button class="nav" data-action="fold" aria-expanded="true"><svg class="ico chev small" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-chevron-down"/></svg><svg class="ico small" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-folder"/></svg>src</button><div class="tree" ><button class="nav" data-action="mention"><svg class="ico small" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-folder"/></svg>ui</button><button class="nav" data-action="mention"><svg class="ico small" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-file-code"/></svg>acp.rs</button><button class="nav" data-action="mention"><svg class="ico small" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-file-code"/></svg>cli.rs</button><button class="nav" data-action="mention"><svg class="ico small" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-file-code"/></svg>main.rs</button><button class="nav" data-action="mention"><svg class="ico small" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-file-code"/></svg>store.rs</button></div>
+      <button class="nav" data-action="mention"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24"><use href="#i-file-text"/></svg>README.md</button></div>
+    </div>
+    <div class="review-content terminal mono" data-side="2" hidden><span class="faint">PowerShell</span>
+PS D:\code\yi-code&gt; cargo test --locked
+<span class="pos">Finished</span> test profile in 3.21s
+running 35 tests
+..................................i
+<span class="pos">test result: ok.</span> 34 passed
+0 failed · 1 ignored
+
+PS D:\code\yi-code&gt; ▋</div>
+  </aside>
+</div>
+<div class="pop" hidden></div>
+</main></div>
+<script>
+const find = selector => document.querySelector(selector);
+const all = selector => [...document.querySelectorAll(selector)];
+const desktop = find('#desktop');
+const stage = find('#stage');
+const pop = find('.pop');
+const composer = find('.compose textarea');
+const source = find('#conversation');
+const alternate = find('#otherChat');
+const changes = [
+  ['src/cli.rs', '@@ -318,5 +318,11 @@', 318,
+    ['     },','-    /// 查看待发消息','+    /// 等待指定消息的回复','+    Wait {','+        id: String,','+        message: Uuid,','+        #[arg(long)]','+        timeout: u32,','+    },','     Queue {','         id: String,','     },']],
+  ['src/ui/acp_chat.rs','@@ -182,4 +182,5 @@',182,
+    [' struct ActiveTurn {','     first_entry: usize,','     started_at: Instant,','+    messages: Vec<Uuid>,',' }']],
+  ['README.md','@@ -23,2 +23,3 @@',23,
+    [' 会话间通信','+按消息 ID 等待回复。','+超时后可以继续等待。','-查看最近的消息。']]
+];
+function showChange(index) {
+  const [file,range,start,lines] = changes[index];
+  find('#diffName').textContent = file;
+  all('.file').forEach((row, position) => row.classList.toggle('selected', position === index));
+  let number = start;
+  const diff = lines.map(line => {
+    const sign = line[0];
+    const type = sign === '+' ? 'add' : sign === '-' ? 'del' : '';
+    const code = line.slice(1).replaceAll('<','&lt;').replace(/(String|Uuid|Instant|usize|u32|Vec|Wait|Queue|ActiveTurn)/g, '<span class="param">$1</span>').replace(/(\/\/\/.*)/g, '<span class="faint">$1</span>').replace(/(#\[.*\])/g, '<span class="val">$1</span>');
+    return '<div class="line '+type+'"><span class="ln">'+(sign==='-' ? '' : number++)+'</span><span class="sig">'+sign+'</span><span>'+code+'</span></div>';
+  }).join('');
+  find('#lines').innerHTML = '<div class="path">'+range+'</div><div class="diff-body">'+diff+'</div>';
+}
+function fit() {
+  const scale = stage.clientWidth / desktop.offsetWidth;
+  desktop.style.transform = 'scale('+scale+')';
+  stage.style.height = Math.ceil(desktop.offsetHeight * scale)+'px';
+}
+function toggleTheme() {
+  const light = desktop.classList.toggle('light');
+  find('[data-action="theme"] use').setAttribute('href',light?'#i-moon':'#i-sun');
+}
+function selectPanel(index) {
+  all('[data-side]').forEach(view => view.hidden = view.dataset.side !== String(index));
+  all('[data-panel]').forEach(tab => {
+    tab.classList.toggle('is',tab.dataset.panel===String(index));
+    tab.setAttribute('aria-pressed',tab.classList.contains('is'));
+  });
+}
+const workspaces = [
+  { name:'界面优化', last:'会话间通信', tabs:['会话间通信','侧栏交互','文件预览','图片粘贴'], expanded:'unread',
+    unread:[['侧栏交互','14:18'],['文件预览','14:23'],['图片粘贴','14:29']] },
+  { name:'会话恢复', last:'首屏性能', tabs:['首屏性能','缓存校验','历史回放'], unread:[['历史回放','14:31']], running:[['首屏性能'],['缓存校验']] },
+  { name:'命令行工具', last:'配置参数', tabs:['配置参数','运行测试','写入配置','更新脚本'], unread:[], running:[['运行测试']], approval:[['写入配置'],['更新脚本']] },
+  { name:'周报助手', last:'本周总结', tabs:['本周总结'], unread:[], approval:[['本周总结']] },
+  { name:'日志同步', last:'同步进度', tabs:['同步进度'], unread:[] },
+  { name:'默认工作区', last:'设计规范', tabs:['设计规范'], unread:[] }
+];
+const statusTypes = [
+  {key:'approval', label:'待审批', icon:'circle-alert', tone:'val', color:'val'},
+  {key:'running', label:'正在回复', icon:'loader-circle', tone:'progress', color:'running'},
+  {key:'unread', label:'已完成未读', icon:'circle-check', tone:'pos', color:'pos'}
+];
+const workRows = all('.rail [data-work]');
+const sessionBar = find('.center .strip');
+const tabs = document.createElement('div');
+tabs.className='tabs-scroll';
+sessionBar.prepend(tabs);
+const nextUnread = document.createElement('button');
+nextUnread.className='next-unread';
+nextUnread.dataset.action='next-unread';
+sessionBar.insertBefore(nextUnread,sessionBar.querySelector('[data-action=sessions]'));
+let currentWorkspace = workspaces[0];
+let activeChat = currentWorkspace.last;
+const closedTabs = new Set();
+const drafts = new Map();
+function glyph(name,classes='small') {
+  return '<svg viewBox="0 0 24 24" class="ico '+classes+'" aria-hidden="true"><use href="#i-'+name+'"/></svg>';
+}
+function agentFor(name) {
+  return ['侧栏交互','图片粘贴','本周总结','整理本周工作'].includes(name) ? 'antigravity' : 'codex';
+}
+function sessionGlyph(name,space) {
+  const status=statusTypes.find(type=>space?.[type.key]?.some(([title])=>title===name));
+  if (status) return glyph(status.icon,'small '+status.color);
+  return glyph(agentFor(name),'small agent');
+}
+function statusCounter(space,type) {
+  const sessions=space[type.key];
+  if (!sessions?.length) return '';
+  const expanded=space.expanded===type.key;
+  const count=sessions.length;
+  const title=count===1 ? type.label+' · '+sessions[0][0] :
+    (expanded?'收起':'展开')+' '+count+' 条'+type.label+'会话';
+  const action=count===1 ? 'data-target="'+sessions[0][0]+'"' :
+    'aria-expanded="'+expanded+'" data-toggle="'+type.key+'"';
+  return '<button class="work-count '+type.tone+'" title="'+title+'" aria-label="'+title+'" '+action+'>'+
+    glyph(type.icon,'small '+type.color)+count+'</button>';
+}
+function renderSidebar() {
+  workspaces.forEach(space=>{
+    const {name,expanded}=space;
+    const counters=statusTypes.map(type=>statusCounter(space,type)).join('');
+    const list=space[expanded]?.map(([chat,time])=>
+      '<button data-target="'+chat+'" title="查看 '+chat+'">'+sessionGlyph(chat,space)+chat+
+      (time?'<time>'+time+'</time>':'')+'</button>').join('');
+    space.row.innerHTML='<div class="work-row flex'+(currentWorkspace===space?' picked':'')+'">'+
+      '<button class="work-name" data-work="'+name+'" title="回到 '+space.last+'">'+glyph('layers')+'<span>'+name+'</span></button>'+
+      counters+'</div>'+(list?'<div class="status-list">'+list+'</div>':'');
+  });
+}
+function renderTabs() {
+  const names=currentWorkspace?.tabs||[activeChat];
+  const targetSpace = currentWorkspace?.unread.length ? currentWorkspace :
+    workspaces.filter(space=>space.unread.length)
+      .sort((first,second)=>first.unread[0][1].localeCompare(second.unread[0][1]))[0];
+  tabs.innerHTML=names.filter(name=>!closedTabs.has(name)).map(name=>{
+    const selected=name===activeChat;
+    return '<button class="tab'+(selected?' is':'')+'" aria-pressed="'+selected+'" data-chat="'+name+'">'+
+      sessionGlyph(name,currentWorkspace)+name+glyph('x','x tiny')+'</button>';
+  }).join('');
+  nextUnread.hidden=!targetSpace;
+  if (targetSpace) {
+    const title=targetSpace.unread[0][0];
+    const label=targetSpace===currentWorkspace?title:targetSpace.name+' / '+title;
+    nextUnread.innerHTML=glyph('circle-check')+'下一条 · '+label+glyph('chevron-right','tiny');
+    nextUnread.title='打开未读会话 · '+label;
+    nextUnread.onclick=()=>showSession(targetSpace,title);
+  } else {
+    nextUnread.onclick=null;
+  }
+  const selected=tabs.querySelector('.is');
+  if (selected) tabs.scrollLeft=Math.max(0,selected.offsetLeft+selected.offsetWidth-tabs.clientWidth);
+  const model=find('[data-action="model"]');
+  const agent=agentFor(activeChat);
+  model.querySelector('use').setAttribute('href','#i-'+agent);
+  model.querySelector('span').textContent=agent==='codex'?'GPT-5.4':'Gemini 4 Neon';
+}
+function showSession(workspace,name) {
+  drafts.set(activeChat,composer.value);
+  currentWorkspace=workspace;
+  activeChat=name;
+  closedTabs.delete(name);
+  composer.value=drafts.get(name)||'';
+  if (workspace) {
+    const projectTree=workspace.row.closest('.tree');
+    projectTree.hidden=false;
+    projectTree.previousElementSibling.setAttribute('aria-expanded','true');
+    workspace.last=name;
+    workspace.unread=workspace.unread.filter(([title])=>title!==name);
+    find('#projectName').textContent=workspace.row.closest('.project').querySelector('.root').textContent;
+    find('#workName').textContent=workspace.name;
+    find('.branch').hidden=false;
+  } else {
+    find('#projectName').textContent='对话';
+    find('#workName').textContent=name;
+    find('.branch').hidden=true;
+  }
+  openChat(name);
+  renderSidebar();
+  renderTabs();
+  find('.feed').scrollTop=0;
+}
+for (const row of workRows) {
+  const workspace=workspaces.find(space=>space.name===row.dataset.work);
+  const wrapper=document.createElement('div');
+  wrapper.className='workspace';
+  row.replaceWith(wrapper);
+  workspace.row=wrapper;
+}
+const conversations = {
+  '图片粘贴':['修一下粘贴截图后没有预览的问题。','现在粘贴截图后，输入框会立即显示缩略图。发送前可以单独移除任意一张图片。','14:29'],
+  '首屏性能':['长会话恢复时，能直接定位到最后一条消息吗？','正在对比不同长度会话的首屏渲染耗时。'],
+  '缓存校验':['检查恢复会话时的缓存命中率。','正在核对本地缓存和历史记录。'],
+  '更新脚本':['更新命令行验收脚本。','脚本修改需要写入权限，正在等待审批。'],
+  '历史回放':['确认重开后还能看到用时和完成时间。','已经检查了重复提问和连续回复。重开后，每一轮的用时和完成时间都能正确对应。','14:31'],
+  '配置参数':['怎么指定新会话的模型？','创建会话时通过 --model 指定模型，也可以在会话中切换。'],
+  '写入配置':['保存本次模型配置。','等待审批后才能写入项目配置文件。'],
+  '运行测试':['检查命令行的回执。','正在运行命令行测试。'],
+  '本周总结':['请把本周的改动整理成周报。','周报已整理完成，正在等待写入文件的审批。'],
+  '同步进度':['最近的日志同步了吗？','今天的工作日志已经同步。'],
+  '设计规范':['统一工作台圆角。','主面板使用 22 像素圆角，输入框和弹出菜单采用更小的圆角。'],
+  '侧栏交互':['工作区里只展示需要关注的会话。','侧栏已经按工作区归集了需要审批、正在运行和已完成未读的会话。每条会话的状态会同步到对应标签。','14:18'],
+  '文件预览':['文件预览支持 Markdown 和公式吗？','支持。点击右侧的文件页签，选择 Markdown 文件即可查看排版和公式。','14:23'],
+  'Rust 生命周期':['如何理解 Rust 的生命周期？','生命周期用来描述引用在程序中有效的范围。编译器会检查引用的使用是否超出了数据的有效期。'],
+  '整理本周工作':['帮我整理本周的主要改动。','本周完成了会话间通信、附件上传和文件预览。'],
+  '会话恢复':['重启后能继续发送排队的消息吗？','待发队列随会话保存。重启后点击继续发送即可。'],
+  '命令行工具':['如何查看本地会话？','在终端执行 .\\yi.exe session list --json。']
+};
+function openChat(name) {
+  source.hidden = name !== '会话间通信';
+  alternate.hidden = !source.hidden;
+  alternate.replaceChildren();
+  all('[data-chat]').forEach(tab => {
+    const on = tab.dataset.chat === name;
+    tab.classList.toggle('is', on);
+    tab.setAttribute('aria-pressed',on);
+  });
+  if (source.hidden) {
+    const [prompt,reply,time] = conversations[name] || [name, ''];
+    const title = document.createElement('div');
+    title.className = reply ? 'user' : 'answer';
+    title.textContent = prompt;
+    alternate.append(title,document.createTextNode(reply));
+    if (time) {
+      const meta=document.createElement('div');
+      meta.className='meta flex';
+      meta.innerHTML=glyph('clock')+'完成于 '+time;
+      alternate.append(meta);
+    }
+  }
+}
+function options(anchor, items, choose) {
+  pop.replaceChildren();
+  for (const item of items) {
+    const option = document.createElement('button');
+    option.textContent = item;
+    option.onclick = () => { pop.hidden = true; choose(item) };
+    pop.append(option);
+  }
+  pop.hidden = false;
+  const bounds = anchor.getBoundingClientRect();
+  const scale = desktop.getBoundingClientRect().width / desktop.offsetWidth;
+  const top = (bounds.top-stage.getBoundingClientRect().top)/scale;
+  pop.style.left = Math.min((bounds.left-stage.getBoundingClientRect().left)/scale,desktop.offsetWidth-pop.offsetWidth-16)+'px';
+  pop.style.top = (top + anchor.offsetHeight + pop.offsetHeight > desktop.offsetHeight-12 ? top-pop.offsetHeight-8 : top+anchor.offsetHeight+8)+'px';
+  pop.querySelector('button').focus({preventScroll:true});
+}
+const settings = {
+  branch:['main','feat/chat','fix/restore'], model:['GPT-5.4','GPT-5.3-Codex','Gemini 4 Neon'], speed:['标准','快速'], security:['按需审批','只读','完全访问'], reason:['低','中','高','极高'], ide:['在 VS Code 中打开','在 Zed 中打开']
+};
+const choices = {
+  new:['Codex','Antigravity'], settings:['外观 · 切换主题','通用','供应商','关于 yi-code'], panels:['文件','审查','终端'],
+  archive:['整理本周工作','Rust 生命周期'],
+  bot:['周报助手','代码审查','新建 Bot'],project:['添加本地目录','新建工作区'],changes:['暂存全部','查看变更摘要'], attachment:['图片','文件'],mention:['src/cli.rs','README.md'],
+  commit:['预览提交','取消']
+};
+desktop.addEventListener('click',event => {
+  const control = event.target.closest('button');
+  if (pop.contains(event.target)) return;
+  pop.hidden = true;
+  if (!control) return;
+  const {action,work,chat,panel,file} = control.dataset;
+  if (chat && event.target.closest('.x')) {
+    closedTabs.add(chat);
+    const next=currentWorkspace?.tabs.find(name=>!closedTabs.has(name) && !currentWorkspace.unread.some(([title])=>title===name));
+    if (chat===activeChat) showSession(currentWorkspace,next||'新会话');
+    else renderTabs();
+    return;
+  }
+  if (chat) showSession(control.closest('.rail')?null:currentWorkspace,chat);
+  if (panel!==undefined) selectPanel(panel);
+  if (file!==undefined) showChange(Number(file));
+  const workspace=workspaces.find(space=>space.row===control.closest('.workspace'));
+  if (work) showSession(workspace,workspace.last);
+  if (control.dataset.toggle) {
+    workspace.expanded=workspace.expanded===control.dataset.toggle ? null : control.dataset.toggle;
+    renderSidebar();
+    workspace.row.querySelector('[data-toggle="'+control.dataset.toggle+'"]').focus({preventScroll:true});
+    workspace.row.scrollIntoView({block:'nearest'});
+  }
+  if (control.dataset.target) showSession(workspace,control.dataset.target);
+  if (action==='sessions') {
+    const names=currentWorkspace?.tabs||[activeChat];
+    options(control,names,item=>showSession(currentWorkspace,item));
+  }
+  if (action==='left'||action==='right') desktop.classList.toggle(action+'-closed');
+  if (action==='theme') toggleTheme();
+  if (action==='diff') desktop.classList.toggle('wide');
+  if (action==='fold') {
+    const section = control.nextElementSibling;
+    section.hidden = !section.hidden;
+    control.setAttribute('aria-expanded',!section.hidden);
+  }
+  if (action==='copy') {
+    const text = control.closest('.codebox')?.querySelector('pre').textContent || source.innerText;
+    navigator.clipboard?.writeText(text).then(()=>{
+      const glyph=control.querySelector('use');
+      glyph.setAttribute('href','#i-check');
+      setTimeout(()=>glyph.setAttribute('href','#i-copy'),1000);
+    }).catch(()=>{});
+  }
+  if (action==='refresh') control.animate([{transform:'rotate(0)'},{transform:'rotate(360deg)'}],350);
+  if (action==='send' && composer.value.trim()) {
+    const bubble=document.createElement('div');
+    bubble.className='user';
+    bubble.textContent=composer.value;
+    (source.hidden?alternate:source).append(bubble);
+    composer.value='';
+    find('.feed').scrollTop=find('.feed').scrollHeight;
+  }
+  if (settings[action]) options(control,settings[action],item=>control.querySelector('span').textContent=item);
+  if (choices[action]) options(control,choices[action],item=>{
+    if (action==='panels') selectPanel(choices.panels.indexOf(item));
+    if (action==='archive') showSession(null,item);
+    if (action==='settings' && item.includes('切换主题')) toggleTheme();
+    if (action==='new') {
+      const title='新会话 · '+item;
+      const owner=control.closest('.rail')?null:currentWorkspace;
+      if (owner && !owner.tabs.includes(title)) owner.tabs.push(title);
+      showSession(owner,title);
+      composer.focus();
+    }
+    if (action==='mention') {composer.value+='@'+item+' '; composer.focus()}
+  });
+});
+document.addEventListener('keydown',event=>{
+  if (event.key==='Escape') pop.hidden=true;
+  if (event.ctrlKey && event.key==='k') {event.preventDefault();find('.search input').focus()}
+});
+find('.search input').oninput = event=>{
+  const query=event.target.value.toLowerCase();
+  all('.project,.rail [data-chat]').forEach(row=>row.hidden=!row.textContent.toLowerCase().includes(query));
+};
+showSession(currentWorkspace,activeChat);
+showChange(0);
+fit();
+new ResizeObserver(fit).observe(stage);
+
+</script>
+</body></html>

@@ -1,0 +1,385 @@
+"""Local, deterministic ACP peer for the acp-smoke build. No network."""
+
+import json
+import os
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+
+sys.stdout.reconfigure(encoding="utf-8")
+sys.stdin.reconfigure(encoding="utf-8")
+cwd = Path.cwd().resolve()
+root = Path(os.environ["YI_CODE_ACP_FIXTURE"]).resolve()
+assert root.is_dir()
+assert cwd.is_relative_to(root.parent)
+key = os.environ["YI_CODE_ACP_TEST_SESSION"]
+assert Path(key).name == key
+resume = key.startswith("resume-")
+unsupported = key.startswith("none-") or (root / f"{key}.disable").exists()
+auth = key.startswith("auth-")
+saved = root / f"{key}.json"
+trace = root / f"{key}.jsonl"
+session = None
+prompt = None
+permission = None
+question = None
+cancelled = False
+current_model = "fast"
+
+
+def model_config():
+    if unsupported:
+        return []
+    return [{
+        "id": "test-provider", "name": "推理模型", "category": "model", "type": "select",
+        "currentValue": current_model,
+        "options": [{"group": "local", "name": "本地模拟", "options": [
+            {"value": "fast", "name": "模拟快速"},
+            {"value": "deep", "name": "模拟深度"},
+            {"value": "denied", "name": "模拟受限"},
+        ]}],
+    }]
+
+
+def record(**entry):
+    with trace.open("a", encoding="utf-8") as stream:
+        stream.write(
+            json.dumps({"pid": os.getpid(), **entry}, ensure_ascii=False) + "\n"
+        )
+
+
+def frame(**entry):
+    print(json.dumps({"jsonrpc": "2.0", **entry}, ensure_ascii=False), flush=True)
+
+
+def update(update_type, target=None, **data):
+    frame(
+        method="session/update",
+        params={
+            "sessionId": target or session,
+            "update": {"sessionUpdate": update_type, **data},
+        },
+    )
+
+
+def message(text, kind="agent_message_chunk", target=None):
+    update(kind, target=target, content={"type": "text", "text": text})
+
+
+def finish(reason="end_turn"):
+    global prompt
+    frame(id=prompt, result={"stopReason": reason})
+    prompt = None
+
+
+def history(text):
+    with (root / f"{key}.history").open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(text, ensure_ascii=False) + "\n")
+
+
+def rich_reply():
+    file = str(cwd / "config.toml")
+    message("先读取配置，核对当前的超时时间。", "agent_thought_chunk")
+    update("tool_call", toolCallId="read-config", title="读取 config.toml", kind="read", status="in_progress", locations=[{"path": file, "line": 1}])
+    update("tool_call", toolCallId="edit-config", title="更新超时设置", kind="edit", status="pending", rawInput={"timeout": 30})
+    update("tool_call_update", toolCallId="read-config", status="completed", rawOutput={"timeout": 10})
+    update("tool_call_update", toolCallId="edit-config", status="completed", content=[{"type": "diff", "path": file, "oldText": "timeout = 10\n", "newText": "timeout = 30\n"}])
+    message("\n\n".join(f"核对步骤 {i}。" for i in range(1, 9)), "agent_thought_chunk")
+    for chunk in ["## 配置摘要\n\n将 **请求超", "时** 调整为 `30` 秒。\n\n- 读取配置\n- 更新参数\n\n", "| 参数 | 值 |\n| --- | --- |\n| timeout | 30 |\n\n```toml\n", "timeout = 30\n```\n"]:
+        message(chunk)
+
+
+record(start=str(cwd))
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request.get("method")
+    params = request.get("params", {})
+    request_id = request.get("id")
+    if method == "session/prompt" and params["prompt"][0].get("text", "").startswith("[yi-code CLI]\n"):
+        instructions, text = params["prompt"][0]["text"].split("\n[/yi-code CLI]\n\n", 1)
+        assert "YI_CODE_CLI" in instructions
+        assert os.environ["YI_CODE_SESSION_ID"] == key
+        identity = subprocess.check_output(
+            [os.environ["YI_CODE_CLI"], "whoami", "--json"],
+            encoding="utf-8", timeout=8, creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        identity = json.loads(identity)["result"]
+        assert identity["session_id"] == key
+        record(cli_injected=True, workspace=identity["workspace_id"])
+        params["prompt"][0]["text"] = text
+    record(request=request)
+    if method == "initialize":
+        assert params["protocolVersion"] == 1
+        assert params["clientInfo"]["name"] == "yi-code"
+        caps = params.get("clientCapabilities", {})
+        assert not any(caps.get("fs", {}).values()) and not caps.get("terminal")
+        assert caps.get("elicitation") == {"form": {}}
+        frame(
+            id=request_id,
+            result={
+                "protocolVersion": 1,
+                "agentInfo": {"name": "yi-fixture", "version": "1"},
+                "agentCapabilities": {
+                    "loadSession": not resume and not unsupported,
+                    "sessionCapabilities": {"resume": {}}
+                    if resume and not unsupported
+                    else {},
+                },
+            },
+        )
+    elif method == "session/new":
+        assert Path(params["cwd"]).resolve() == cwd
+        assert not params.get("mcpServers")
+        if auth:
+            frame(
+                id=request_id,
+                error={"code": -32000, "message": "Authentication required"},
+            )
+            continue
+        session = str(uuid.uuid4())
+        saved.write_text(json.dumps({"id": session, "cwd": str(cwd)}), encoding="utf-8")
+        frame(id=request_id, result={"sessionId": session, "configOptions": model_config()})
+    elif method in {"session/load", "session/resume"}:
+        state = json.loads(saved.read_text(encoding="utf-8"))
+        assert Path(params["cwd"]).resolve() == cwd == Path(state["cwd"])
+        assert not unsupported and method == (
+            "session/resume" if resume else "session/load"
+        )
+        assert params["sessionId"] == state["id"]
+        session = state["id"]
+        current_model = state.get("model", "fast")
+        message("错误会话回放", target="wrong")
+        if method == "session/load":
+            log = root / f"{key}.history"
+            for line in log.read_text(encoding="utf-8").splitlines() if log.exists() else []:
+                text = json.loads(line)
+                message(text, "user_message_chunk")
+                if text == "检查配置渲染":
+                    rich_reply()
+                elif text == "合成流式回复":
+                    message("流式前段 · ")
+                    update("tool_call", toolCallId="replayed-stream", title="合成进度", status="completed")
+                    message("流式后段 · " + text)
+                else:
+                    message("历史回放 · " + text)
+            record(history_replayed=True)
+            deadline = time.monotonic() + 12
+            while (root / "hold-load").exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+        frame(id=request_id, result={"configOptions": model_config()})
+    elif method == "session/set_config_option":
+        assert params["sessionId"] == session and params["configId"] == "test-provider"
+        assert params["value"] in ("fast", "deep", "denied") and prompt is None
+        if params["value"] == "denied":
+            frame(id=request_id, error={"code": -32602, "message": "模型不可用"})
+            continue
+        current_model = params["value"]
+        saved.write_text(json.dumps({"id": session, "cwd": str(cwd), "model": current_model}), encoding="utf-8")
+        frame(id=request_id, result={"configOptions": model_config()})
+    elif method == "session/prompt":
+        assert params["sessionId"] == session
+        text = params["prompt"][0].get("text", "")
+        if prompt is not None:
+            assert permission is None
+            if text == "拒绝这条插话":
+                frame(id=request_id, error={"code": -32603, "message": "模拟插话未接受"})
+                continue
+            assert text in {"插话内容", "插话后完成"}
+            finish()
+            prompt = request_id
+            history(text)
+            message("模拟收到插话")
+            if text == "插话后完成":
+                finish()
+            continue
+        prompt = request_id
+        record(prompt_model=current_model)
+        cancelled = False
+        history(text)
+        if text == "模拟错误":
+            frame(
+                id=prompt,
+                error={
+                    "code": -32603,
+                    "message": "故意触发",
+                    "data": "不得显示的模拟敏感错误载荷",
+                },
+            )
+            prompt = None
+        elif text == "检查配置渲染":
+            rich_reply()
+            finish()
+        elif text == "模拟断开":
+            sys.exit(0)
+        elif text == "取消等待回复":
+            continue
+        elif text.startswith("验收附件") or not text:
+            message("已收到附件消息")
+            finish()
+        elif text in {"回答表单", "跳过表单", "取消表单"}:
+            question = f"question-{prompt}"
+            frame(id=question, method="elicitation/create", params={
+                "sessionId": session,
+                "mode": "form",
+                "message": "请确认本次构建参数。",
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": {
+                        "channel": {
+                            "type": "string", "title": "发布渠道",
+                            "oneOf": [
+                                {"const": "stable", "title": "稳定版", "description": "面向正式环境"},
+                                {"const": "beta", "title": "试用版", "description": "先在测试环境验证"},
+                            ],
+                        },
+                        "jobs": {"type": "integer", "title": "并行任务数", "minimum": 1},
+                        "targets": {"type": "array", "title": "目标平台",
+                                    "items": {"type": "string", "enum": ["Windows", "Linux"]},
+                                    "minItems": 1},
+                        "report": {"type": "boolean", "title": "生成报告"},
+                        "note": {"type": "string", "title": "备注"},
+                    },
+                    "required": ["channel", "jobs", "targets"],
+                },
+            })
+        elif text == "插话验收":
+            message("原回复正在进行")
+            continue
+        elif text == "滚动验收":
+            deadline = time.monotonic() + 15
+            while (root / "hold-first-reply").exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            current_model = "deep"
+            update("config_option_update", configOptions=model_config())
+            for index in range(45):
+                message(f"消息序号 {index:02d}\n\n")
+            deadline = time.monotonic() + 45
+            while (root / "hold-scroll").exists():
+                assert time.monotonic() < deadline
+                time.sleep(0.05)
+            message("滚动验收末段")
+            finish()
+        elif text in {"允许写入", "拒绝写入", "取消审批", "关窗审批", "断线审批"}:
+            tool = {
+                "toolCallId": f"tool-{prompt}",
+                "title": "写入合成文件",
+                "kind": "edit",
+            }
+            file = cwd / f"{text}.txt"
+            locations = [{"path": str(file)}]
+            update("tool_call", **tool, status="pending", locations=locations)
+            message("错误会话消息", target="wrong")
+            if text == "关窗审批":
+                marker = root / f"{key}.detached"
+                child = subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-c",
+                        "import sys,time; from pathlib import Path; time.sleep(4); Path(sys.argv[1]).touch()",
+                        str(marker),
+                    ],
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                record(child=child.pid)
+            opts = [
+                {
+                    "optionId": "fixture-reject",
+                    "name": "Reject once",
+                    "kind": "reject_once",
+                },
+                {"optionId": "fixture-allow", "name": "Allow once", "kind": "allow_once"},
+                {"optionId": "fixture-reject-always", "name": "Always reject", "kind": "reject_always"},
+                {"optionId": "fixture-allow-always", "name": "Always allow", "kind": "allow_always"},
+            ]
+            frame(
+                id="foreign",
+                method="session/request_permission",
+                params={
+                    "sessionId": "wrong",
+                    "toolCall": {**tool, "title": "错误会话审批"},
+                    "options": opts,
+                },
+            )
+            permission = f"permission-{prompt}"
+            frame(
+                id=permission,
+                method="session/request_permission",
+                params={
+                    "sessionId": session,
+                    "toolCall": {
+                        **tool,
+                        "locations": locations,
+                        "rawInput": {"path": str(file)},
+                    },
+                    "options": opts,
+                },
+            )
+        else:
+            message("流式前段 · ")
+            update(
+                "tool_call",
+                toolCallId=f"stream-{prompt}",
+                title="合成进度",
+                status="in_progress",
+            )
+            gate = {
+                "合成流式回复": "continue-stream",
+                "紧凑模式验收": "continue-compact",
+                "队列等待": "continue-queue",
+            }.get(text)
+            if gate:
+                deadline = time.monotonic() + 20
+                while not (root / gate).exists():
+                    assert time.monotonic() < deadline
+                    time.sleep(0.05)
+            message("流式后段 · " + text)
+            update(
+                "tool_call_update", toolCallId=f"stream-{prompt}", status="completed"
+            )
+            finish()
+    elif method == "session/cancel":
+        assert params["sessionId"] == session
+        cancelled = True
+        if permission is None and question is None:
+            finish("cancelled")
+    elif request_id == "foreign":
+        assert request["result"]["outcome"] == {"outcome": "cancelled"}
+        if text == "断线审批":
+            sys.exit(0)
+    elif question is not None and request_id == question:
+        result = request.get("result", {})
+        record(answered=result)
+        expected = {"回答表单": "accept", "跳过表单": "decline", "取消表单": "cancel"}[text]
+        assert result.get("action") == expected
+        question = None
+        if expected == "cancel":
+            if cancelled:
+                finish("cancelled")
+        else:
+            message("表单已提交" if expected == "accept" else "表单已跳过")
+            finish()
+    elif request_id == permission:
+        outcome = request["result"]["outcome"]
+        if outcome["outcome"] == "cancelled":
+            permission = None
+            if cancelled:
+                finish("cancelled")
+            continue
+        choice = outcome["optionId"]
+        assert not cancelled and choice in {option["optionId"] for option in opts}
+        allowed = choice in {"fixture-allow", "fixture-allow-always"}
+        if allowed:
+            file.write_text("APPROVAL-ACP-GIT\n", encoding="utf-8")
+        update(
+            "tool_call_update",
+            toolCallId=tool["toolCallId"],
+            status="completed" if allowed else "failed",
+        )
+        message("模拟写入完成" if allowed else "模拟拒绝完成")
+        permission = None
+        finish()

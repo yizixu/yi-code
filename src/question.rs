@@ -1,0 +1,500 @@
+//! Structured questions an agent asks the user, independent of the wire protocol.
+//!
+//! ACP `elicitation/create` (form mode), Codex `item/tool/requestUserInput` and
+//! Codex `mcpServer/elicitation/request` (form mode) all map to [`Question`],
+//! and the user's reply comes back as an [`Answer`].
+
+use agent_client_protocol::v1::schema::{
+    ElicitationContentValue, ElicitationPropertySchema, ElicitationSchema, MultiSelectItems,
+};
+use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Question {
+    /// Who is asking, e.g. an MCP server name. Empty when it is the agent itself.
+    pub source: String,
+    pub message: String,
+    pub fields: Vec<QuestionField>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct QuestionField {
+    pub id: String,
+    pub label: String,
+    pub description: Option<String>,
+    pub kind: FieldKind,
+    pub required: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum FieldKind {
+    Choice {
+        options: Vec<ChoiceOption>,
+        multiple: bool,
+        /// Offer a free-text "other" answer, and mask it when the value is true.
+        other: Option<bool>,
+        default: Vec<String>,
+        min: Option<u64>,
+        max: Option<u64>,
+    },
+    Text {
+        secret: bool,
+        default: String,
+        min: Option<u32>,
+        max: Option<u32>,
+        note: bool,
+    },
+    Number {
+        default: Option<f64>,
+        min: Option<f64>,
+        max: Option<f64>,
+    },
+    Integer {
+        default: Option<i64>,
+        min: Option<i64>,
+        max: Option<i64>,
+    },
+    Toggle {
+        default: Option<bool>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChoiceOption {
+    pub value: String,
+    pub label: String,
+    pub description: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AnswerValue {
+    Text(String),
+    Note(String),
+    Integer(i64),
+    Number(f64),
+    Bool(bool),
+    Many(Vec<String>),
+}
+
+pub enum Answer {
+    Submit(Vec<(String, AnswerValue)>),
+    Decline,
+    Cancel,
+}
+
+fn non_empty(value: Option<String>) -> Option<String> {
+    value.filter(|value| !value.trim().is_empty())
+}
+
+impl Question {
+    /// Map a form-mode elicitation schema. Fields the client cannot render are
+    /// dropped; if a required one is dropped the question cannot be answered.
+    pub fn from_schema(
+        source: String,
+        message: String,
+        schema: &ElicitationSchema,
+    ) -> Option<Self> {
+        let required = schema.required.clone().unwrap_or_default();
+        if required
+            .iter()
+            .any(|id| !schema.properties.contains_key(id))
+        {
+            return None;
+        }
+        let mut fields = Vec::with_capacity(schema.properties.len());
+        for (id, property) in &schema.properties {
+            let is_required = required.contains(id);
+            let (title, description, kind) = match property {
+                ElicitationPropertySchema::String(s) => {
+                    let options: Vec<ChoiceOption> = if let Some(one_of) = &s.one_of {
+                        one_of
+                            .iter()
+                            .map(|o| ChoiceOption {
+                                value: o.value.clone(),
+                                label: o.title.clone(),
+                                description: non_empty(o.description.clone()),
+                            })
+                            .collect()
+                    } else {
+                        s.enum_values
+                            .iter()
+                            .flatten()
+                            .map(|v| ChoiceOption {
+                                value: v.clone(),
+                                label: v.clone(),
+                                description: None,
+                            })
+                            .collect()
+                    };
+                    let kind = if options.is_empty() {
+                        FieldKind::Text {
+                            secret: false,
+                            default: s.default.clone().unwrap_or_default(),
+                            min: s.min_length,
+                            max: s.max_length,
+                            note: false,
+                        }
+                    } else {
+                        FieldKind::Choice {
+                            options,
+                            multiple: false,
+                            other: None,
+                            default: s.default.clone().into_iter().collect(),
+                            min: None,
+                            max: None,
+                        }
+                    };
+                    (s.title.clone(), s.description.clone(), kind)
+                }
+                ElicitationPropertySchema::Number(n) => (
+                    n.title.clone(),
+                    n.description.clone(),
+                    FieldKind::Number {
+                        default: n.default,
+                        min: n.minimum,
+                        max: n.maximum,
+                    },
+                ),
+                ElicitationPropertySchema::Integer(n) => (
+                    n.title.clone(),
+                    n.description.clone(),
+                    FieldKind::Integer {
+                        default: n.default,
+                        min: n.minimum,
+                        max: n.maximum,
+                    },
+                ),
+                ElicitationPropertySchema::Boolean(b) => (
+                    b.title.clone(),
+                    b.description.clone(),
+                    FieldKind::Toggle { default: b.default },
+                ),
+                ElicitationPropertySchema::Array(a) => {
+                    let options = match &a.items {
+                        MultiSelectItems::String(items) => items
+                            .values
+                            .iter()
+                            .map(|v| ChoiceOption {
+                                value: v.clone(),
+                                label: v.clone(),
+                                description: None,
+                            })
+                            .collect(),
+                        MultiSelectItems::Titled(items) => items
+                            .options
+                            .iter()
+                            .map(|o| ChoiceOption {
+                                value: o.value.clone(),
+                                label: o.title.clone(),
+                                description: non_empty(o.description.clone()),
+                            })
+                            .collect(),
+                        _ if is_required => return None,
+                        _ => continue,
+                    };
+                    (
+                        a.title.clone(),
+                        a.description.clone(),
+                        FieldKind::Choice {
+                            options,
+                            multiple: true,
+                            other: None,
+                            default: a.default.clone().unwrap_or_default(),
+                            min: a.min_items,
+                            max: a.max_items,
+                        },
+                    )
+                }
+                _ => {
+                    if is_required {
+                        return None;
+                    }
+                    continue;
+                }
+            };
+            fields.push(QuestionField {
+                id: id.clone(),
+                label: non_empty(title).unwrap_or_else(|| id.clone()),
+                description: non_empty(description),
+                kind,
+                required: is_required,
+            });
+        }
+        let message = non_empty(Some(message))
+            .or_else(|| non_empty(schema.description.clone()))
+            .or_else(|| non_empty(schema.title.clone()))
+            .unwrap_or_default();
+        Some(Self {
+            source,
+            message,
+            fields,
+        })
+    }
+
+    /// Map Codex `item/tool/requestUserInput` params.
+    pub fn from_codex_user_input(params: &Value) -> Option<Self> {
+        let questions = params.get("questions")?.as_array()?;
+        let fields: Vec<QuestionField> = questions
+            .iter()
+            .filter_map(|q| {
+                let id = q.get("id")?.as_str()?.to_owned();
+                let text = |key: &str| q.get(key).and_then(Value::as_str).map(str::to_owned);
+                let header = non_empty(text("header"));
+                let question = non_empty(text("question"));
+                let flag = |key: &str| q.get(key).and_then(Value::as_bool).unwrap_or(false);
+                let options: Vec<ChoiceOption> = q
+                    .get("options")
+                    .and_then(Value::as_array)
+                    .map(|options| {
+                        options
+                            .iter()
+                            .filter_map(|o| {
+                                let label = o.get("label")?.as_str()?.to_owned();
+                                Some(ChoiceOption {
+                                    value: label.clone(),
+                                    label,
+                                    description: non_empty(
+                                        o.get("description")
+                                            .and_then(Value::as_str)
+                                            .map(str::to_owned),
+                                    ),
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let kind = if options.is_empty() {
+                    FieldKind::Text {
+                        secret: flag("isSecret"),
+                        default: String::new(),
+                        min: None,
+                        max: None,
+                        note: true,
+                    }
+                } else {
+                    FieldKind::Choice {
+                        options,
+                        multiple: false,
+                        other: flag("isOther").then(|| flag("isSecret")),
+                        default: Vec::new(),
+                        min: None,
+                        max: None,
+                    }
+                };
+                let (label, description) = match (header, question) {
+                    (Some(header), question) => (header, question),
+                    (None, Some(question)) => (question, None),
+                    (None, None) => (id.clone(), None),
+                };
+                Some(QuestionField {
+                    id,
+                    label,
+                    description,
+                    kind,
+                    required: true,
+                })
+            })
+            .collect();
+        (!fields.is_empty()).then(|| Self {
+            source: String::new(),
+            message: String::new(),
+            fields,
+        })
+    }
+
+    /// Map Codex `mcpServer/elicitation/request` params in form mode.
+    pub fn from_codex_mcp(params: &Value) -> Option<Self> {
+        if params.get("mode").and_then(Value::as_str) != Some("form") {
+            return None;
+        }
+        let schema: ElicitationSchema =
+            serde_json::from_value(params.get("requestedSchema")?.clone()).ok()?;
+        let source = params
+            .get("serverName")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let message = params
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        Self::from_schema(source, message, &schema)
+    }
+}
+
+impl AnswerValue {
+    fn to_json(&self) -> Value {
+        match self {
+            Self::Text(text) | Self::Note(text) => json!(text),
+            Self::Integer(n) => json!(n),
+            Self::Number(n) => json!(n),
+            Self::Bool(b) => json!(b),
+            Self::Many(values) => json!(values),
+        }
+    }
+
+    fn to_strings(&self) -> Vec<String> {
+        match self {
+            Self::Text(text) => vec![text.clone()],
+            Self::Note(text) => vec![format!("user_note: {text}")],
+            Self::Integer(n) => vec![n.to_string()],
+            Self::Number(n) => vec![n.to_string()],
+            Self::Bool(b) => vec![b.to_string()],
+            Self::Many(values) => values.clone(),
+        }
+    }
+}
+
+/// ACP `elicitation/create` accepted content.
+pub fn acp_content(values: &[(String, AnswerValue)]) -> BTreeMap<String, ElicitationContentValue> {
+    values
+        .iter()
+        .map(|(id, value)| {
+            let value = match value {
+                AnswerValue::Text(text) | AnswerValue::Note(text) => {
+                    ElicitationContentValue::String(text.clone())
+                }
+                AnswerValue::Integer(n) => ElicitationContentValue::Integer(*n),
+                AnswerValue::Number(n) => ElicitationContentValue::Number(*n),
+                AnswerValue::Bool(b) => ElicitationContentValue::Boolean(*b),
+                AnswerValue::Many(values) => ElicitationContentValue::StringArray(values.clone()),
+            };
+            (id.clone(), value)
+        })
+        .collect()
+}
+
+/// Codex `item/tool/requestUserInput` response. Skipping sends no answers.
+pub fn codex_user_input_response(answer: &Answer) -> Value {
+    let mut answers = Map::new();
+    if let Answer::Submit(values) = answer {
+        for (id, value) in values {
+            answers.insert(id.clone(), json!({ "answers": value.to_strings() }));
+        }
+    }
+    json!({ "answers": answers })
+}
+
+/// Codex `mcpServer/elicitation/request` response.
+pub fn codex_mcp_response(answer: &Answer) -> Value {
+    match answer {
+        Answer::Submit(values) => {
+            let content: Map<String, Value> = values
+                .iter()
+                .map(|(id, value)| (id.clone(), value.to_json()))
+                .collect();
+            json!({ "action": "accept", "content": content })
+        }
+        Answer::Decline => json!({ "action": "decline", "content": null }),
+        Answer::Cancel => json!({ "action": "cancel", "content": null }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_codex_user_input_and_answers() {
+        let params = json!({
+            "itemId": "i", "threadId": "t", "turnId": "u", "isBlocking": true,
+            "questions": [
+                {"id": "db", "header": "数据库", "question": "用哪个数据库？", "isOther": true,
+                 "options": [{"label": "Postgres", "description": "推荐"}, {"label": "SQLite", "description": ""}]},
+                {"id": "token", "header": "", "question": "访问令牌", "isSecret": true}
+            ]
+        });
+        let q = Question::from_codex_user_input(&params).unwrap();
+        assert_eq!(q.fields.len(), 2);
+        assert_eq!(q.fields[0].label, "数据库");
+        assert_eq!(q.fields[0].description.as_deref(), Some("用哪个数据库？"));
+        let FieldKind::Choice {
+            options,
+            other,
+            multiple,
+            ..
+        } = &q.fields[0].kind
+        else {
+            panic!("choice expected");
+        };
+        assert_eq!(*other, Some(false));
+        assert!(!*multiple);
+        assert_eq!(options[0].description.as_deref(), Some("推荐"));
+        assert_eq!(options[1].description, None);
+        assert_eq!(q.fields[1].label, "访问令牌");
+        assert!(matches!(
+            q.fields[1].kind,
+            FieldKind::Text { secret: true, .. }
+        ));
+
+        let answer = Answer::Submit(vec![
+            ("db".into(), AnswerValue::Text("Postgres".into())),
+            ("token".into(), AnswerValue::Note("abc".into())),
+        ]);
+        assert_eq!(
+            codex_user_input_response(&answer),
+            json!({"answers": {"db": {"answers": ["Postgres"]}, "token": {"answers": ["user_note: abc"]}}})
+        );
+        assert_eq!(
+            codex_user_input_response(&Answer::Decline),
+            json!({"answers": {}})
+        );
+    }
+
+    #[test]
+    fn maps_form_schema_fields() {
+        let params = json!({
+            "serverName": "deploy", "threadId": "t", "mode": "form", "message": "确认部署参数",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "env": {"type": "string", "title": "环境",
+                            "oneOf": [{"const": "prod", "title": "生产"}, {"const": "dev", "title": "开发"}]},
+                    "replicas": {"type": "integer", "title": "副本数", "default": 2},
+                    "notify": {"type": "boolean", "title": "通知"},
+                    "regions": {"type": "array", "items": {"type": "string", "enum": ["us", "eu"]}},
+                    "note": {"type": "string"}
+                },
+                "required": ["env"]
+            }
+        });
+        let q = Question::from_codex_mcp(&params).unwrap();
+        assert_eq!(q.source, "deploy");
+        assert_eq!(q.message, "确认部署参数");
+        let env = q.fields.iter().find(|f| f.id == "env").unwrap();
+        assert!(env.required);
+        assert!(
+            matches!(&env.kind, FieldKind::Choice { options, multiple: false, .. } if options[0].label == "生产")
+        );
+        let replicas = q.fields.iter().find(|f| f.id == "replicas").unwrap();
+        assert!(matches!(
+            replicas.kind,
+            FieldKind::Integer {
+                default: Some(2),
+                ..
+            }
+        ));
+        let regions = q.fields.iter().find(|f| f.id == "regions").unwrap();
+        assert!(
+            matches!(&regions.kind, FieldKind::Choice { multiple: true, options, .. } if options.len() == 2)
+        );
+        assert_eq!(
+            q.fields.iter().find(|f| f.id == "note").unwrap().label,
+            "note"
+        );
+
+        let answer = Answer::Submit(vec![
+            ("env".into(), AnswerValue::Text("prod".into())),
+            ("replicas".into(), AnswerValue::Integer(3)),
+            ("regions".into(), AnswerValue::Many(vec!["eu".into()])),
+        ]);
+        assert_eq!(
+            codex_mcp_response(&answer),
+            json!({"action": "accept", "content": {"env": "prod", "replicas": 3, "regions": ["eu"]}})
+        );
+        assert_eq!(codex_mcp_response(&Answer::Decline)["action"], "decline");
+        assert!(Question::from_codex_mcp(&json!({"mode": "url", "url": "x"})).is_none());
+    }
+}

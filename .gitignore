@@ -1,0 +1,11 @@
+/target/
+/.local/
+/data/
+/evidence/
+/.ruff_cache/
+/*.exe
+/*.pdb
+__pycache__/
+*.py[cod]
+.DS_Store
+Thumbs.db
