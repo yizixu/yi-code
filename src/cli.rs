@@ -57,10 +57,15 @@ pub enum Command {
         #[command(subcommand)]
         action: Session,
     },
-    /// 管理或运行工作区 Bot
+    /// 管理或运行全局 Bot
     Bot {
         #[command(subcommand)]
         action: Bot,
+    },
+    /// 读取或维护全局、项目和 Bot 记忆
+    Memory {
+        #[command(subcommand)]
+        action: Memory,
     },
     /// 操作工作区的 PowerShell 终端
     Terminal {
@@ -104,6 +109,8 @@ pub enum Command {
 pub enum ProviderName {
     Codex,
     Antigravity,
+    Opencode,
+    Codebuddy,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -235,7 +242,7 @@ pub enum Workspace {
         #[arg(long)]
         project_dir: bool,
     },
-    /// 删除工作区记录、Bot 和会话
+    /// 删除工作区记录和会话
     Delete {
         id: String,
         #[arg(long)]
@@ -368,13 +375,12 @@ pub enum Session {
 
 #[derive(Subcommand, Serialize, Deserialize)]
 pub enum Bot {
-    /// 列出指定工作区的 Bot
-    List { workspace: String },
+    /// 列出全局 Bot
+    List,
     /// 查看 Bot 配置
-    Show { workspace: String, id: Uuid },
-    /// 新建或更新 Bot，传入 ID 时更新
+    Show { id: Uuid },
+    /// 新建全局 Bot，传入 ID 时更新
     Save {
-        workspace: String,
         #[arg(long)]
         id: Option<Uuid>,
         #[arg(long)]
@@ -388,17 +394,50 @@ pub enum Bot {
     },
     /// 删除 Bot 配置并保留已有会话
     Delete {
-        workspace: String,
         id: Uuid,
         #[arg(long)]
         confirm: bool,
     },
-    /// 使用 Bot 创建新会话并发送任务
+    /// 在指定工作区使用 Bot 创建新会话并发送任务
     Run {
         workspace: String,
         id: Uuid,
         #[arg(long)]
         activate: bool,
+    },
+}
+
+#[derive(Subcommand, Serialize, Deserialize)]
+pub enum Memory {
+    /// 列出全局、项目和 Bot 记忆目标
+    Targets,
+    /// 查看记忆列表（target 支持 global、project、project:KEY、self 或 Bot UUID）
+    List {
+        #[arg(long, default_value = "global")]
+        target: String,
+    },
+    /// 新增一条记忆（target 支持 global、project、project:KEY、self 或 Bot UUID）
+    Add {
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        text: String,
+    },
+    /// 修改指定序号（从 1 开始）的记忆内容
+    Update {
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        index: usize,
+        #[arg(long)]
+        text: String,
+    },
+    /// 删除指定序号（从 1 开始）的记忆
+    Delete {
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        index: usize,
     },
 }
 
@@ -566,13 +605,21 @@ pub const DATA_DIR: &str = "YI_CODE_DATA_DIR";
 pub const SESSION_ID: &str = "YI_CODE_SESSION_ID";
 pub const WORKSPACE_ID: &str = "YI_CODE_WORKSPACE_ID";
 pub const CLI_PATH: &str = "YI_CODE_CLI";
-pub const INSTRUCTIONS: &str = "本会话由 yi-code 托管。若当前任务涉及操作工作台或跨会话协作，在 PowerShell 中用 `& $env:YI_CODE_CLI ... --json` 调用（用固定 ID 指定目标，优先一条命令完成；`--json` 统一返回 `{\"ok\":true,\"result\":...}`）：\n- 查工作区/供应商/可用模型：`catalog`、`provider models [--agent codex|antigravity]`、`status`、`whoami`\n- 一步建会话并配置/发消息：`session new <WORKSPACE_ID> --agent <codex|antigravity> [--model <V>] [--effort <V>] [--speed <V>] [--config KEY=VALUE] [--text <TEXT>] [--activate]`\n- 修改配置/发消息/读历史：`session config <ID> [KEY=VALUE ...] [--model <V>] [--effort <V>]`、`session send <ID> --text <TEXT>`、`session read <ID>`、`session show <ID>`（`<ID>` 同时支持 `chat-/bot-` ID 与 `provider_session_id`）\n- 等指定消息的回复：用发送回执中的 `message_id` 执行 `session wait <ID> <MESSAGE_ID> [--timeout <秒数>]`。结果在 `replies` 中，先检查 `state`；`--timeout 0` 只查状态。等待超时可使用同一个 ID 继续等待。\n- 环境提示：除 `--help`/`whoami` 外，其余命令通过本机命名管道连接 `yi-code`，在受限沙箱中会报 `os error 5`；执行时请关闭 Profile（`-NoProfile` / `login: false`）并直接申请沙箱外权限（如 Codex 使用 `sandbox_permissions: require_escalated`）。\n- 其他命令见 `--help`、`workspace --help`、`bot --help`。按用户授权操作，涉及审批交由用户确认。";
+pub const INSTRUCTIONS: &str = r#"本会话由 yi-code 托管。若当前任务涉及操作工作台或跨会话协作，在 PowerShell 中用 `& $env:YI_CODE_CLI ... --json` 调用（用固定 ID 指定目标，优先一条命令完成，`--json` 统一返回 `{"ok":true,"result":...}`）。
+- 查工作区、供应商和可用模型可用 `catalog`、`provider models [--agent codex|antigravity|opencode|codebuddy]`、`status`、`whoami`。
+- 一步建会话并配置或发消息可用 `session new <WORKSPACE_ID> --agent <codex|antigravity|opencode|codebuddy> [--model <V>] [--effort <V>] [--speed <V>] [--config KEY=VALUE] [--text <TEXT>] [--activate]`。
+- 修改配置、发消息和读历史可用 `session config <ID> [KEY=VALUE ...] [--model <V>] [--effort <V>]`、`session send <ID> --text <TEXT>`、`session read <ID>`、`session show <ID>`（`<ID>` 同时支持 `chat-/bot-` ID 与 `provider_session_id`）。
+- 用发送回执中的 `message_id` 执行 `session wait <ID> <MESSAGE_ID> [--timeout <秒数>]` 等待指定消息的回复。结果在 `replies` 中，先检查 `state`，`--timeout 0` 只查状态。等待超时可使用同一个 ID 继续等待。
+- 除 `--help`/`whoami` 外，其余命令通过本机命名管道连接 `yi-code`，在受限沙箱中会报 `os error 5`。执行时请关闭 Profile（`-NoProfile` / `login: false`）并直接申请沙箱外权限（如 Codex 使用 `sandbox_permissions: require_escalated`）。
+- 其他命令见 `--help`、`workspace --help`、`bot --help`。按用户授权操作，涉及审批交由用户确认。"#;
 
 pub struct HostContext {
     executable: PathBuf,
     data_dir: PathBuf,
     workspace: String,
     session: String,
+    persona_section: Option<String>,
+    memory_section: Option<String>,
 }
 
 impl HostContext {
@@ -583,7 +630,25 @@ impl HostContext {
             data_dir: data_dir.to_owned(),
             workspace: workspace.to_owned(),
             session: session.to_owned(),
+            persona_section: None,
+            memory_section: None,
         })
+    }
+
+    pub fn with_persona_section(mut self, section: impl Into<String>) -> Self {
+        let section = section.into();
+        if !section.trim().is_empty() {
+            self.persona_section = Some(section);
+        }
+        self
+    }
+
+    pub fn with_memory_section(mut self, section: impl Into<String>) -> Self {
+        let section = section.into();
+        if !section.trim().is_empty() {
+            self.memory_section = Some(section);
+        }
+        self
     }
 
     pub fn configure(&self, command: &mut std::process::Command) {
@@ -595,10 +660,22 @@ impl HostContext {
     }
 
     pub fn instructions(&self) -> String {
-        format!(
+        let mut parts = Vec::new();
+        if let Some(persona) = &self.persona_section
+            && !persona.trim().is_empty()
+        {
+            parts.push(persona.trim().to_owned());
+        }
+        parts.push(format!(
             "当前会话：workspace_id={}，session_id={}\n{INSTRUCTIONS}",
             self.workspace, self.session
-        )
+        ));
+        if let Some(section) = &self.memory_section
+            && !section.trim().is_empty()
+        {
+            parts.push(section.trim().to_owned());
+        }
+        parts.join("\n\n")
     }
 
     pub fn prompt_prefix(&self) -> String {
@@ -612,7 +689,13 @@ pub fn prompt_prefix() -> String {
 
 pub fn user_text(text: &str) -> &str {
     text.strip_prefix("[yi-code CLI]\n")
-        .and_then(|text| text.split_once("\n[/yi-code CLI]\n\n"))
+        .or_else(|| text.strip_prefix("[yi-code CLI]\r\n"))
+        .and_then(|body| {
+            body.split_once("\n[/yi-code CLI]\n\n")
+                .or_else(|| body.split_once("\r\n[/yi-code CLI]\r\n\r\n"))
+                .or_else(|| body.split_once("\n[/yi-code CLI]\n"))
+                .or_else(|| body.split_once("\r\n[/yi-code CLI]\r\n"))
+        })
         .map_or(text, |(_, rest)| rest)
 }
 
@@ -1046,11 +1129,16 @@ mod tests {
             data_dir: PathBuf::from("data"),
             workspace: "ws-42".into(),
             session: "chat-99".into(),
-        };
+            persona_section: None,
+            memory_section: None,
+        }
+        .with_persona_section("[Bot 角色设定]\n当前身份：秘书\n回答简洁直接。");
         let prefixed = format!("{}你好世界", host.prompt_prefix());
+        assert!(prefixed.contains("[Bot 角色设定]"));
         assert!(prefixed.contains("workspace_id=ws-42"));
         assert!(prefixed.contains("session_id=chat-99"));
         assert!(prefixed.contains("YI_CODE_CLI"));
+        assert_eq!(user_text(&prefixed), "你好世界");
         assert_eq!(user_text(&prefixed), "你好世界");
         assert_eq!(user_text("普通消息"), "普通消息");
     }

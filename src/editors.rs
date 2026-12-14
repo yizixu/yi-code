@@ -143,3 +143,24 @@ pub fn open(exe: &Path, directory: &Path) -> Result<()> {
         .context("无法启动编辑器")?;
     Ok(())
 }
+
+pub fn open_file(path: &Path, preferred: Option<EditorKind>) -> Result<()> {
+    ensure!(path.is_file(), "文件不存在");
+    let target = dunce::simplified(path);
+    if let Some(kind) = preferred
+        && let Some(editor) = EDITORS.iter().find(|e| e.kind == kind)
+        && let Some(exe) = editor.locate()
+    {
+        command(&exe)
+            .arg(target)
+            .spawn()
+            .context("无法使用编辑器打开文件")?;
+        return Ok(());
+    }
+    command(Path::new("cmd.exe"))
+        .args(["/C", "start", ""])
+        .arg(target)
+        .spawn()
+        .context("无法打开文件")?;
+    Ok(())
+}

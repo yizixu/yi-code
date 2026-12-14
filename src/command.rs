@@ -126,6 +126,200 @@ pub fn codex_npm_prefix() -> Result<PathBuf> {
     Ok(prefix)
 }
 
+pub fn opencode_npm_entries(prefix: &Path) -> [PathBuf; 3] {
+    [
+        prefix.join("node_modules/opencode-ai/bin/opencode.exe"),
+        prefix.join("node_modules/opencode-windows-x64/bin/opencode.exe"),
+        prefix.join("node_modules/opencode-ai/bin/opencode"),
+    ]
+}
+
+pub fn opencode_npm_prefix() -> Result<PathBuf> {
+    if let Ok(shim) = executable("opencode.cmd")
+        && let Some(prefix) = shim.parent()
+        && opencode_npm_entries(prefix).iter().any(|p| p.is_file())
+    {
+        return Ok(prefix.to_path_buf());
+    }
+    let prefix = npm_global_prefix()?;
+    ensure!(
+        opencode_npm_entries(&prefix).iter().any(|p| p.is_file()),
+        "找不到 OpenCode 的 npm 入口"
+    );
+    Ok(prefix)
+}
+
+pub fn opencode_command() -> Result<Command> {
+    if let Ok(exe) = executable("opencode.exe") {
+        return Ok(command(&exe));
+    }
+    if let Ok(prefix) = opencode_npm_prefix() {
+        for entry in opencode_npm_entries(&prefix) {
+            if entry.is_file() {
+                if entry
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+                {
+                    return Ok(command(&entry));
+                }
+                let mut cmd = command(&executable("node.exe")?);
+                cmd.arg(entry);
+                return Ok(cmd);
+            }
+        }
+    }
+    if let Ok(shim) = executable("opencode.cmd") {
+        let mut cmd = command(&executable("cmd.exe")?);
+        cmd.args(["/d", "/s", "/c"]).arg(shim);
+        return Ok(cmd);
+    }
+    bail!("未发现 OpenCode CLI")
+}
+
+pub fn codebuddy_npm_package_dir(prefix: &Path) -> PathBuf {
+    prefix.join("node_modules/@tencent-ai/codebuddy-code")
+}
+
+pub fn codebuddy_npm_entry(prefix: &Path) -> PathBuf {
+    codebuddy_npm_package_dir(prefix).join("bin/codebuddy")
+}
+
+pub fn codebuddy_npm_package_healthy(prefix: &Path) -> bool {
+    codebuddy_npm_entry(prefix).is_file()
+        && codebuddy_npm_package_dir(prefix)
+            .join("package.json")
+            .is_file()
+}
+
+pub fn codebuddy_npm_prefix() -> Result<PathBuf> {
+    for shim_name in ["codebuddy.cmd", "cbc.cmd", "codebuddy-code.cmd"] {
+        if let Ok(shim) = executable(shim_name)
+            && let Some(prefix) = shim.parent()
+            && codebuddy_npm_package_healthy(prefix)
+        {
+            return Ok(prefix.to_path_buf());
+        }
+    }
+    let prefix = npm_global_prefix()?;
+    ensure!(
+        codebuddy_npm_package_healthy(&prefix),
+        "找不到完整的 CodeBuddy npm 安装"
+    );
+    Ok(prefix)
+}
+
+pub fn codebuddy_command() -> Result<Command> {
+    if let Ok(exe) = executable("codebuddy.exe") {
+        return Ok(command(&exe));
+    }
+    if let Ok(prefix) = codebuddy_npm_prefix() {
+        let mut cmd = command(&executable("node.exe")?);
+        cmd.arg(codebuddy_npm_entry(&prefix));
+        return Ok(cmd);
+    }
+    for shim_name in ["codebuddy.cmd", "cbc.cmd"] {
+        if let Ok(shim) = executable(shim_name) {
+            let mut cmd = command(&executable("cmd.exe")?);
+            cmd.args(["/d", "/s", "/c"]).arg(shim);
+            return Ok(cmd);
+        }
+    }
+    bail!("未发现 CodeBuddy CLI")
+}
+
+pub enum InteractiveConsoleOutcome {
+    Exited(std::process::ExitStatus),
+    Completed,
+}
+
+/// Runs a command inside a visible Windows console window with UTF-8 output,
+/// a friendly guidance banner, and pause-on-error so users can read failures
+/// when launched from the GUI subsystem.
+///
+/// While the console is open, `is_complete` is polled periodically; as soon as
+/// it returns `true`, the console process tree is closed cleanly so the user
+/// does not have to exit an interactive REPL manually.
+pub fn run_interactive_console(
+    cmd: Command,
+    title: &str,
+    banner: &str,
+    mut is_complete: impl FnMut() -> bool,
+) -> Result<InteractiveConsoleOutcome> {
+    const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+    let program = cmd.get_program().to_os_string();
+    let args: Vec<_> = cmd.get_args().map(ToOwned::to_owned).collect();
+    let envs: Vec<_> = cmd
+        .get_envs()
+        .map(|(k, v)| (k.to_os_string(), v.map(ToOwned::to_owned)))
+        .collect();
+    let current_dir = cmd.get_current_dir().map(Path::to_path_buf);
+
+    let script_path =
+        std::env::temp_dir().join(format!("yi-code-auth-{}.cmd", uuid::Uuid::new_v4()));
+    let mut invoke = String::from("\"%YI_AUTH_EXE%\"");
+    for i in 0..args.len() {
+        invoke.push_str(&format!(" \"%YI_AUTH_ARG_{i}%\""));
+    }
+    let safe_title = title.replace(['\r', '\n', '&', '|', '<', '>', '^', '%'], " ");
+    let safe_banner = banner.replace(['\r', '\n', '&', '|', '<', '>', '^', '%'], " ");
+    let script = format!(
+        "@echo off\r\nchcp 65001 >nul\r\ntitle {safe_title}\r\necho.\r\necho   {safe_banner}\r\necho.\r\n{invoke}\r\nset \"YI_EXIT=%ERRORLEVEL%\"\r\nif not \"%YI_EXIT%\"==\"0\" (\r\n  echo.\r\n  echo   命令已退出（错误码 %YI_EXIT%），按任意键关闭窗口…\r\n  pause >nul\r\n)\r\nexit /b %YI_EXIT%\r\n"
+    );
+    std::fs::write(&script_path, script.as_bytes()).context("无法创建终端启动脚本")?;
+
+    let mut launcher = Command::new(executable("cmd.exe")?);
+    launcher
+        .creation_flags(CREATE_NEW_CONSOLE)
+        .args(["/d", "/c"])
+        .arg(&script_path)
+        .env("YI_AUTH_EXE", &program);
+    for (i, arg) in args.iter().enumerate() {
+        launcher.env(format!("YI_AUTH_ARG_{i}"), arg);
+    }
+    for (key, value) in envs {
+        match value {
+            Some(v) => {
+                launcher.env(key, v);
+            }
+            None => {
+                launcher.env_remove(key);
+            }
+        }
+    }
+    if let Some(dir) = current_dir {
+        launcher.current_dir(dir);
+    }
+    let job = process_job().ok();
+    let mut child = match launcher.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            let _ = std::fs::remove_file(&script_path);
+            return Err(error).context("无法打开终端窗口");
+        }
+    };
+    if let Some(job) = &job {
+        let _ = assign_job(job, child.as_raw_handle());
+    }
+    let outcome = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(InteractiveConsoleOutcome::Exited(status)),
+            Ok(None) => {
+                if is_complete() {
+                    std::thread::sleep(std::time::Duration::from_millis(400));
+                    drop(job);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Ok(InteractiveConsoleOutcome::Completed);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            }
+            Err(error) => break Err(error).context("等待终端窗口退出失败"),
+        }
+    };
+    let _ = std::fs::remove_file(&script_path);
+    outcome
+}
+
 pub fn process_job() -> io::Result<OwnedHandle> {
     // The job is only held by yi-code. Closing its handle ends all assigned processes.
     let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };

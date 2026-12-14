@@ -3,6 +3,7 @@ use agent_client_protocol::v1::schema::{SessionConfigId, SessionConfigValueId};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashSet,
     fs::{self, File, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
@@ -29,6 +30,8 @@ pub struct Conversation {
     pub acp: Option<SavedSession>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<PermissionMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<Uuid>,
 }
 
 impl Conversation {
@@ -42,6 +45,7 @@ impl Conversation {
             agent,
             acp: None,
             permission_mode: None,
+            bot_id: None,
         }
     }
 
@@ -80,8 +84,6 @@ pub struct WorkArea {
     pub worktree: Option<PathBuf>,
     pub sessions: Vec<Conversation>,
     pub selected: Option<usize>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub bots: Vec<Bot>,
 }
 
 impl WorkArea {
@@ -92,7 +94,6 @@ impl WorkArea {
             worktree,
             sessions: Vec::new(),
             selected: None,
-            bots: Vec::new(),
         }
     }
 
@@ -114,10 +115,6 @@ impl WorkArea {
 
     pub fn open_sessions(&self) -> impl Iterator<Item = &Conversation> {
         self.sessions.iter().filter(|session| session.is_open())
-    }
-
-    pub fn bot(&self, id: Uuid) -> Option<&Bot> {
-        self.bots.iter().find(|bot| bot.id == id)
     }
 
     fn restore_selection(&mut self, previous_slug: Option<String>) {
@@ -156,6 +153,10 @@ impl Project {
             .into_owned()
     }
 
+    pub fn memory_key(&self) -> String {
+        crate::memory::project_memory_key(&self.dir)
+    }
+
     pub fn workspace(&self) -> Option<&WorkArea> {
         self.selected.and_then(|i| self.workspaces.get(i))
     }
@@ -179,9 +180,27 @@ impl Project {
 pub struct Library {
     pub projects: Vec<Project>,
     pub selected: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub global_bots: Vec<Bot>,
 }
 
 impl Library {
+    pub fn global_bot(&self, id: Uuid) -> Option<&Bot> {
+        self.global_bots.iter().find(|bot| bot.id == id)
+    }
+
+    pub fn project_by_memory_key(&self, key: &str) -> Option<&Project> {
+        self.projects
+            .iter()
+            .find(|project| !project.scratch && project.memory_key() == key)
+    }
+
+    pub fn scratch_workspace(&self) -> Option<&WorkArea> {
+        self.projects
+            .iter()
+            .find(|project| project.scratch)
+            .and_then(|project| project.workspaces.first())
+    }
     pub fn project(&self) -> Option<&Project> {
         self.selected.and_then(|i| self.projects.get(i))
     }
@@ -204,9 +223,11 @@ impl Library {
             })
     }
 
-    pub fn project_workspace(&self, id: &str) -> Option<&WorkArea> {
-        self.workspace_index(id)
-            .map(|(p, w)| &self.projects[p].workspaces[w])
+    pub fn workspace_by_id(&self, id: &str) -> Option<&WorkArea> {
+        self.projects
+            .iter()
+            .flat_map(|project| &project.workspaces)
+            .find(|workspace| workspace.id == id)
     }
 
     pub fn directory(&self) -> Option<&Path> {
@@ -285,7 +306,7 @@ impl Store {
         let dir = root.join("library");
         fs::create_dir_all(&dir)?;
         let path = dir.join("workspace.json");
-        let library = if path.try_exists()? {
+        let library: Library = if path.try_exists()? {
             command::read_json(&path).context("无法读取工作区状态")?
         } else {
             let scratch = dir.join("scratch");
@@ -298,6 +319,7 @@ impl Store {
                     selected: Some(0),
                 }],
                 selected: Some(0),
+                global_bots: Vec::new(),
             }
         };
         Ok(Self {
@@ -494,9 +516,18 @@ impl Store {
         let (p, w, s) = lib.session_index(slug)?;
         let workspace = &mut lib.projects[p].workspaces[w];
         ensure!(workspace.sessions[s].is_open(), "会话标签已关闭");
+        let was_draft = workspace.sessions[s].draft;
         workspace.sessions[s].closed = true;
         if workspace.selected == Some(s) {
             workspace.selected = next_open_selection(&workspace.sessions, s, avoid);
+        }
+        if was_draft {
+            workspace.sessions.remove(s);
+            if let Some(selected) = workspace.selected.as_mut()
+                && *selected > s
+            {
+                *selected -= 1;
+            }
         }
         self.save(lib)
     }
@@ -532,6 +563,19 @@ impl Store {
                         workspace.selected =
                             next_open_selection(&workspace.sessions, selected, avoid);
                     }
+                    let selected_slug = workspace
+                        .selected
+                        .and_then(|idx| workspace.sessions.get(idx))
+                        .map(|session| session.slug.clone());
+                    workspace
+                        .sessions
+                        .retain(|session| !(session.draft && session.closed));
+                    workspace.selected = selected_slug.and_then(|slug| {
+                        workspace
+                            .sessions
+                            .iter()
+                            .position(|session| session.slug == slug)
+                    });
                 }
             }
         }
@@ -545,15 +589,19 @@ impl Store {
         let mut lib = self.library.clone();
         let p = lib.projects.get_mut(project).context("项目已变化")?;
         let w = p.workspaces.get_mut(workspace).context("请先创建工作区")?;
-        let selected = w.sessions.iter().position(|s| s.draft).unwrap_or_else(|| {
-            w.sessions.push(Conversation::new(
-                format!("chat-{}", Uuid::new_v4().simple()),
-                "新会话".into(),
-                agent,
-                true,
-            ));
-            w.sessions.len() - 1
-        });
+        let selected = w
+            .sessions
+            .iter()
+            .position(|s| s.draft && !s.closed)
+            .unwrap_or_else(|| {
+                w.sessions.push(Conversation::new(
+                    format!("chat-{}", Uuid::new_v4().simple()),
+                    "新会话".into(),
+                    agent,
+                    true,
+                ));
+                w.sessions.len() - 1
+            });
         w.sessions[selected].closed = false;
         w.selected = Some(selected);
         p.selected = Some(workspace);
@@ -561,62 +609,75 @@ impl Store {
         self.save(lib)
     }
 
-    pub fn save_bot(&mut self, workspace_id: &str, mut bot: Bot) -> Result<()> {
+    pub fn save_global_bot(&mut self, mut bot: Bot) -> Result<()> {
         let mut lib = self.library.clone();
-        let (p, w) = lib.workspace_index(workspace_id).context("工作区已移除")?;
-        let bots = &mut lib.projects[p].workspaces[w].bots;
         let name = bot.name.trim();
         ensure!(
             !name.is_empty() && name.chars().count() <= 60,
             "Bot 名称需要 1 至 60 个字符"
         );
-        ensure!(!bot.prompt.trim().is_empty(), "请输入任务指令");
+        ensure!(!bot.prompt.trim().is_empty(), "请输入角色设定");
         ensure!(
-            !bots
+            !lib.global_bots
                 .iter()
                 .any(|item| item.id != bot.id && item.name.eq_ignore_ascii_case(name)),
-            "此工作区已有同名 Bot"
+            "已有同名全局 Bot"
         );
         bot.name = name.to_owned();
         bot.prompt = bot.prompt.trim().to_owned();
-        if let Some(current) = bots.iter_mut().find(|item| item.id == bot.id) {
+        if let Some(current) = lib.global_bots.iter_mut().find(|item| item.id == bot.id) {
             *current = bot;
         } else {
-            bots.push(bot);
+            lib.global_bots.push(bot);
         }
         self.save(lib)
     }
 
-    pub fn delete_bot(&mut self, workspace_id: &str, id: Uuid) -> Result<()> {
+    pub fn delete_global_bot(&mut self, id: Uuid) -> Result<()> {
         let mut lib = self.library.clone();
-        let (p, w) = lib.workspace_index(workspace_id).context("工作区已移除")?;
-        let bots = &mut lib.projects[p].workspaces[w].bots;
-        let index = bots
+        let index = lib
+            .global_bots
             .iter()
             .position(|bot| bot.id == id)
-            .context("Bot 已移除")?;
-        bots.remove(index);
+            .context("全局 Bot 已移除")?;
+        lib.global_bots.remove(index);
         self.save(lib)
     }
 
-    pub fn run_bot(
+    pub fn run_global_bot(
         &mut self,
-        workspace_id: &str,
+        target_workspace_id: &str,
         id: Uuid,
         slug: String,
         activate: bool,
     ) -> Result<()> {
         let bot = self
             .library
-            .project_workspace(workspace_id)
-            .and_then(|workspace| workspace.bot(id))
-            .context("Bot 已移除")?;
-        let title = format!(
-            "{} · {}",
-            bot.name,
-            chrono::Local::now().format("%m-%d %H:%M:%S")
-        );
-        self.create_session(workspace_id, slug, title, bot.agent, activate)
+            .global_bot(id)
+            .context("全局 Bot 已移除")?
+            .clone();
+        let is_scratch = self
+            .library
+            .scratch_workspace()
+            .is_some_and(|ws| ws.id == target_workspace_id);
+        let has_existing_global = self.library.scratch_workspace().is_some_and(|ws| {
+            ws.sessions
+                .iter()
+                .any(|session| !session.archived && session.bot_id == Some(id))
+        });
+        let title = if is_scratch && !has_existing_global {
+            bot.name.clone()
+        } else {
+            format!("{} · 新话题", bot.name)
+        };
+        self.create_session_with_bot(
+            target_workspace_id,
+            slug,
+            title,
+            bot.agent,
+            activate,
+            Some(id),
+        )
     }
 
     pub fn create_session(
@@ -626,6 +687,18 @@ impl Store {
         title: String,
         agent: Agent,
         activate: bool,
+    ) -> Result<()> {
+        self.create_session_with_bot(workspace_id, slug, title, agent, activate, None)
+    }
+
+    pub(crate) fn create_session_with_bot(
+        &mut self,
+        workspace_id: &str,
+        slug: String,
+        title: String,
+        agent: Agent,
+        activate: bool,
+        bot_id: Option<Uuid>,
     ) -> Result<()> {
         let mut lib = self.library.clone();
         let (p, w) = lib
@@ -652,7 +725,8 @@ impl Store {
             !title.is_empty() && title.chars().count() <= 80,
             "会话名称需要 1 至 80 个字符"
         );
-        let session = Conversation::new(slug, title.to_owned(), agent, false);
+        let mut session = Conversation::new(slug, title.to_owned(), agent, false);
+        session.bot_id = bot_id.filter(|id| self.library.global_bot(*id).is_some());
         let workspace = &mut project.workspaces[w];
         workspace.sessions.push(session);
         if activate {
@@ -694,6 +768,72 @@ impl Store {
         workspace.sessions.remove(s);
         workspace.restore_selection(selection);
         self.save(lib)
+    }
+
+    pub fn archive_sessions(&mut self, slugs: &[String], archived: bool) -> Result<usize> {
+        let targets: HashSet<&str> = slugs.iter().map(String::as_str).collect();
+        if targets.is_empty() {
+            return Ok(0);
+        }
+        let mut lib = self.library.clone();
+        let mut count = 0usize;
+        for project in &mut lib.projects {
+            for workspace in &mut project.workspaces {
+                let selection = workspace.session().map(|s| s.slug.clone());
+                let mut touched = false;
+                let mut idx = 0;
+                while idx < workspace.sessions.len() {
+                    let is_target = targets.contains(workspace.sessions[idx].slug.as_str());
+                    if is_target && workspace.sessions[idx].archived != archived {
+                        touched = true;
+                        count += 1;
+                        if archived && workspace.sessions[idx].draft {
+                            workspace.sessions.remove(idx);
+                            continue;
+                        }
+                        workspace.sessions[idx].archived = archived;
+                        if !archived {
+                            workspace.sessions[idx].closed = false;
+                        }
+                    }
+                    idx += 1;
+                }
+                if touched && archived {
+                    workspace.restore_selection(selection);
+                }
+            }
+        }
+        if count > 0 {
+            self.save(lib)?;
+        }
+        Ok(count)
+    }
+
+    pub fn delete_sessions(&mut self, slugs: &[String]) -> Result<usize> {
+        let targets: HashSet<&str> = slugs.iter().map(String::as_str).collect();
+        if targets.is_empty() {
+            return Ok(0);
+        }
+        let mut lib = self.library.clone();
+        let mut count = 0usize;
+        for project in &mut lib.projects {
+            for workspace in &mut project.workspaces {
+                let selection = workspace.session().map(|s| s.slug.clone());
+                let before = workspace.sessions.len();
+                workspace
+                    .sessions
+                    .retain(|session| !targets.contains(session.slug.as_str()));
+                let removed = before - workspace.sessions.len();
+                if removed > 0 {
+                    count += removed;
+                    workspace.restore_selection(selection);
+                }
+            }
+        }
+        if count > 0 {
+            self.save(lib)?;
+        }
+        Ok(count)
     }
 
     pub fn save_acp(&mut self, slug: &str, session: SavedSession) -> Result<()> {
@@ -761,6 +901,37 @@ impl Store {
         conversation.acp = None;
         conversation.permission_mode = None;
         conversation.agent = agent;
+        self.save(lib)
+    }
+
+    pub fn assign_session_bot(&mut self, slug: &str, bot_id: Option<Uuid>) -> Result<()> {
+        let mut lib = self.library.clone();
+        let bot = match bot_id {
+            Some(id) => Some(lib.global_bot(id).context("全局 Bot 已移除")?.clone()),
+            None => None,
+        };
+        let conversation = lib.session_mut(slug)?;
+        ensure!(conversation.draft, "只可在首次发送消息前切换 Bot");
+        conversation.acp = None;
+        conversation.permission_mode = None;
+        match bot {
+            Some(bot) => {
+                conversation.bot_id = Some(bot.id);
+                conversation.agent = bot.agent;
+                if conversation.name == "新会话"
+                    || conversation.name.starts_with("快速会话 ")
+                    || conversation.name.ends_with(" · 新话题")
+                {
+                    conversation.name = format!("{} · 新话题", bot.name);
+                }
+            }
+            None => {
+                conversation.bot_id = None;
+                if conversation.name.ends_with(" · 新话题") {
+                    conversation.name = "新会话".into();
+                }
+            }
+        }
         self.save(lib)
     }
 }

@@ -14,11 +14,11 @@ use agent_client_protocol::{
         CreateElicitationResponse, ElicitationAcceptAction, ElicitationAction,
         ElicitationCapabilities, ElicitationFormCapabilities, ElicitationMode, ElicitationScope,
         ImageContent, Implementation, InitializeRequest, LoadSessionRequest, NewSessionRequest,
-        PermissionOptionId, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
-        RequestPermissionResponse, ResumeSessionRequest, SelectedPermissionOutcome,
-        SessionConfigId, SessionConfigOption, SessionConfigOptionCategory, SessionConfigValueId,
-        SessionId, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, StopReason,
-        TextContent,
+        PermissionOptionId, PlanCapabilities, PromptRequest, RequestPermissionOutcome,
+        RequestPermissionRequest, RequestPermissionResponse, ResumeSessionRequest,
+        SelectedPermissionOutcome, SessionConfigId, SessionConfigOption,
+        SessionConfigOptionCategory, SessionConfigValueId, SessionId, SessionNotification,
+        SessionUpdate, SetSessionConfigOptionRequest, StopReason, TextContent,
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -192,6 +192,7 @@ impl Connection {
 struct Route {
     id: Option<SessionId>,
     turn: Option<Uuid>,
+    saw_cli_prefix: bool,
     pending: HashMap<Uuid, PendingPermission>,
     questions: HashMap<Uuid, oneshot::Sender<Answer>>,
 }
@@ -222,8 +223,6 @@ async fn connect(
 ) -> Result<()> {
     let (cwd, canonical) = resolve_cwd(&task, &directory)?;
 
-    #[cfg(not(feature = "acp-smoke"))]
-    let official = antigravity::installed()?;
     #[cfg(feature = "acp-smoke")]
     let mut command = {
         // This target is built separately for Windows GUI acceptance.
@@ -234,11 +233,28 @@ async fn connect(
             .env("YI_CODE_ACP_TEST_SESSION", &task.slug);
         command
     };
+    let agent = task.agent;
     #[cfg(not(feature = "acp-smoke"))]
-    let mut command = {
-        let mut command = command::command(&official.path);
-        command.arg("acp");
-        command
+    let (mut command, _official_guard) = match agent {
+        crate::agent::Agent::AntigravityChat => {
+            let official = antigravity::installed()?;
+            let mut command = command::command(&official.path);
+            command.arg("acp");
+            (command, Some(official))
+        }
+        crate::agent::Agent::OpenCodeChat => {
+            let mut command = command::opencode_command()?;
+            command.arg("acp");
+            (command, None)
+        }
+        crate::agent::Agent::CodeBuddyChat => {
+            let mut command = command::codebuddy_command()?;
+            command.arg("--acp");
+            (command, None)
+        }
+        crate::agent::Agent::CodexChat => {
+            anyhow::bail!("Codex 使用 App-Server 协议，不通过 ACP 启动")
+        }
     };
     if let Some(host) = host {
         host.configure(&mut command);
@@ -251,9 +267,9 @@ async fn connect(
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
-        .context("无法启动 Antigravity ACP")?;
+        .with_context(|| format!("无法启动 {} ACP", task.agent.name()))?;
     #[cfg(not(feature = "acp-smoke"))]
-    drop(official);
+    drop(_official_guard);
     crate::command::assign_job(&job, child.raw_handle().context("ACP 进程已退出")?)
         .context("无法将 ACP 进程绑定到窗口生命周期")?;
     let stdin = child.stdin.take().context("ACP 缺少标准输入")?;
@@ -270,7 +286,14 @@ async fn connect(
     let client = sdk::Client.v1()
         .on_receive_notification(
             async move |event: SessionNotification, _| {
-                if updates.lock().unwrap().id.as_ref() == Some(&event.session_id) {
+                let mut route = updates.lock().unwrap();
+                if route.id.as_ref() == Some(&event.session_id) {
+                    if let SessionUpdate::UserMessageChunk(chunk) = &event.update
+                        && let ContentBlock::Text(text) = &chunk.content
+                        && text.text.contains("[yi-code CLI]")
+                    {
+                        route.saw_cli_prefix = true;
+                    }
                     let _ = update_events.try_send(Event::Update(Box::new(event.update)));
                 }
                 Ok(())
@@ -380,12 +403,16 @@ async fn connect(
         .connect_with(transport, async |wire: sdk::v1::ConnectionTo<sdk::Agent>| {
             let hello = InitializeRequest::new(ProtocolVersion::V1)
                 .client_info(Implementation::new("yi-code", env!("CARGO_PKG_VERSION")))
-                .client_capabilities(ClientCapabilities::new().elicitation(
-                    ElicitationCapabilities::new().form(ElicitationFormCapabilities::new()),
-                ));
+                .client_capabilities(
+                    ClientCapabilities::new()
+                        .elicitation(
+                            ElicitationCapabilities::new().form(ElicitationFormCapabilities::new()),
+                        )
+                        .plan(PlanCapabilities::new()),
+                );
             let init = match timeout(Duration::from_secs(30), wire.send_request(hello).block_task()).await {
                 Ok(Ok(init)) => init,
-                Ok(Err(error)) => return Ok(Err(protocol_error("初始化", &error))),
+                Ok(Err(error)) => return Ok(Err(protocol_error(agent, "初始化", &error))),
                 Err(_) => return Ok(Err(anyhow::anyhow!("等待 ACP 初始化超时"))),
             };
             if init.protocol_version != ProtocolVersion::V1 {
@@ -400,7 +427,8 @@ async fn connect(
                 Restore::Unavailable
             };
             // Loading a session may stream its history before the runtime acknowledges it.
-            let (operation, deadline) = if task.acp.is_some() {
+            let restored = task.acp.is_some();
+            let (operation, deadline) = if restored {
                 ("恢复会话", Duration::from_secs(120))
             } else {
                 ("创建会话", Duration::from_secs(30))
@@ -411,18 +439,18 @@ async fn connect(
                     let config = match restore {
                         Restore::Load => {
                             wire.send_request(LoadSessionRequest::new(saved.id.clone(), &cwd))
-                                .block_task().await.map_err(|error| protocol_error("加载会话", &error))?.config_options
+                                .block_task().await.map_err(|error| protocol_error(agent, "加载会话", &error))?.config_options
                         }
                         Restore::Resume => {
                             wire.send_request(ResumeSessionRequest::new(saved.id.clone(), &cwd))
-                                .block_task().await.map_err(|error| protocol_error("续接会话", &error))?.config_options
+                                .block_task().await.map_err(|error| protocol_error(agent, "续接会话", &error))?.config_options
                         }
                         Restore::Unavailable => anyhow::bail!("当前运行时未声明恢复能力，原会话已保留"),
                     };
                     (saved.id, config)
                 } else {
                     let response = wire.send_request(NewSessionRequest::new(&cwd))
-                        .block_task().await.map_err(|error| protocol_error("创建会话", &error))?;
+                        .block_task().await.map_err(|error| protocol_error(agent, "创建会话", &error))?;
                     (response.session_id, response.config_options)
                 };
                 ensure!(!id.0.is_empty(), "运行时未返回有效会话标识");
@@ -438,7 +466,11 @@ async fn connect(
             if events.try_send(Event::Ready(session, restore, config)).is_err() {
                 return Ok(Ok(()));
             }
-            let mut cli_prefix = host.map(cli::HostContext::prompt_prefix);
+            let already_injected = route.lock().unwrap().saw_cli_prefix
+                || (restored && restore == Restore::Resume);
+            let mut cli_prefix = (!already_injected)
+                .then(|| host.map(cli::HostContext::prompt_prefix))
+                .flatten();
             loop {
                 let input = tokio::select! {
                     biased;
@@ -461,14 +493,14 @@ async fn connect(
                             return Ok(Err(anyhow::anyhow!("{operation}超时，请重新连接以核对当前设置")));
                         };
                         let config = reply.map(|r| r.config_options)
-                            .map_err(|e| protocol_error(operation, &e).to_string());
+                            .map_err(|e| protocol_error(agent, operation, &e).to_string());
                         let _ = events.try_send(Event::ConfigSet(config));
                     }
                     Ok(Input::Prompt(mut text, attachments)) => {
                         if let Some(prefix) = cli_prefix.take() {
                             text.insert_str(0, &prefix);
                         }
-                        if let Err(error) = prompt(&wire, &id, text, attachments, &commands, events, &route).await {
+                        if let Err(error) = prompt(agent, &wire, &id, text, attachments, &commands, events, &route).await {
                             return Ok(Err(error));
                         }
                     }
@@ -481,7 +513,7 @@ async fn connect(
             }
         });
     tokio::select! {
-        result = client => result.map_err(|error| protocol_error("连接", &error))?,
+        result = client => result.map_err(|error| protocol_error(agent, "连接", &error))?,
         _ = child.wait() => anyhow::bail!("ACP 进程已退出，连接已断开"),
     }
 }
@@ -501,7 +533,9 @@ fn build_prompt_blocks(text: String, attachments: Attachments) -> Vec<ContentBlo
     blocks
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn prompt(
+    agent: crate::agent::Agent,
     wire: &sdk::v1::ConnectionTo<sdk::Agent>,
     id: &SessionId,
     text: String,
@@ -530,7 +564,7 @@ async fn prompt(
                     let reported = match &result {
                         Ok(reply) if reply.stop_reason == StopReason::Cancelled => Err("本轮已取消".into()),
                         Ok(_) => Ok(()),
-                        Err(e) => Err(protocol_error("插话", e).to_string()),
+                        Err(e) => Err(protocol_error(agent, "插话", e).to_string()),
                     };
                     let _ = events.try_send(Event::SteerResult(entry, reported));
                 }
@@ -565,7 +599,7 @@ async fn prompt(
                 Ok(Input::Cancel) if cancel_deadline.is_none() => {
                     end_turn(route);
                     wire.send_notification(CancelNotification::new(id.clone()))
-                        .map_err(|error| protocol_error("取消", &error))?;
+                        .map_err(|error| protocol_error(agent, "取消", &error))?;
                     cancel_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(5));
                 }
                 Ok(Input::Decide(token, choice)) => {
@@ -590,7 +624,7 @@ async fn prompt(
     let (_, result) = newest.context("ACP 未返回本轮结果")?;
     let event = match result {
         Ok(result) => Event::End(result.stop_reason),
-        Err(error) => Event::PromptError(protocol_error("发送消息", &error).to_string()),
+        Err(error) => Event::PromptError(protocol_error(agent, "发送消息", &error).to_string()),
     };
     let _ = events.try_send(event);
     Ok(())
@@ -603,13 +637,27 @@ fn end_turn(route: &Mutex<Route>) {
     route.questions.clear();
 }
 
-fn protocol_error(operation: &str, error: &sdk::Error) -> anyhow::Error {
+fn protocol_error(
+    agent: crate::agent::Agent,
+    operation: &str,
+    error: &sdk::Error,
+) -> anyhow::Error {
     let code = i32::from(error.code);
     if code == -32000 {
-        return anyhow::anyhow!(
-            "Antigravity 需要登录。请在本机交互式运行官方 agy 完成登录后重试。https://antigravity.google/docs/ide/extensions/acp/#authentication"
-        );
+        let message = match agent {
+            crate::agent::Agent::AntigravityChat => {
+                "Antigravity 需要登录。请点击「立即登录」完成浏览器认证后重试。"
+            }
+            crate::agent::Agent::CodeBuddyChat => {
+                "CodeBuddy 登录已过期或尚未登录。请点击「立即登录」并在终端输入 /login 完成认证后重试。"
+            }
+            crate::agent::Agent::OpenCodeChat => {
+                "OpenCode 尚未完成模型认证。请点击「立即登录」在终端完成配置后重试。"
+            }
+            crate::agent::Agent::CodexChat => "Codex 需要登录。请点击「立即登录」完成认证后重试。",
+        };
+        return anyhow::anyhow!("{message}");
     }
     // Runtime error payloads and stderr may contain authentication details.
-    anyhow::anyhow!("ACP {operation}失败（错误码 {code}）")
+    anyhow::anyhow!("{} {operation}失败（错误码 {code}）", agent.name())
 }

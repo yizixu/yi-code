@@ -6,11 +6,12 @@ use crate::{
     store::Conversation,
 };
 use agent_client_protocol::v1::schema::{
-    AvailableCommand, AvailableCommandsUpdate, Content, ContentBlock, ContentChunk,
-    PermissionOption, PermissionOptionId, PermissionOptionKind, RequestPermissionRequest,
-    SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption, SessionId,
-    SessionUpdate, StopReason, TextContent, ToolCall, ToolCallContent, ToolCallId,
-    ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+    AvailableCommand, AvailableCommandsUpdate, Content, ContentBlock, ContentChunk, ImageContent,
+    PermissionOption, PermissionOptionId, PermissionOptionKind, Plan, PlanEntry, PlanEntryPriority,
+    PlanEntryStatus, PlanUpdate, PlanUpdateContent, RequestPermissionRequest, SessionConfigOption,
+    SessionConfigOptionCategory, SessionConfigSelectOption, SessionId, SessionUpdate, StopReason,
+    TextContent, ToolCall, ToolCallContent, ToolCallId, ToolCallLocation, ToolCallStatus,
+    ToolCallUpdate, ToolCallUpdateFields, ToolKind,
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use serde_json::{Value, json};
@@ -147,6 +148,7 @@ struct State {
     turn_id: Option<String>,
     streamed_items: HashSet<String>,
     tool_outputs: HashMap<String, String>,
+    plan_deltas: HashMap<String, String>,
     approvals: HashMap<Uuid, PendingApproval>,
     questions: HashMap<Uuid, PendingQuestion>,
 }
@@ -640,6 +642,7 @@ pub(crate) async fn connect(
                     let mut st = state.lock().unwrap();
                     st.streamed_items.clear();
                     st.tool_outputs.clear();
+                    st.plan_deltas.clear();
                 }
                 let mut params = json!({
                     "threadId": thread_id,
@@ -1267,6 +1270,55 @@ fn parse_codex_token_usage(params: &Value) -> Option<acp::ContextUsage> {
     })
 }
 
+fn parse_codex_plan_update(params: &Value) -> Option<Plan> {
+    let items = params.get("plan").and_then(Value::as_array)?;
+    let entries: Vec<PlanEntry> = items
+        .iter()
+        .filter_map(|item| {
+            let content = item
+                .get("step")
+                .or_else(|| item.get("content"))
+                .and_then(Value::as_str)?
+                .trim();
+            if content.is_empty() {
+                return None;
+            }
+            let status = match item.get("status").and_then(Value::as_str) {
+                Some("completed") => PlanEntryStatus::Completed,
+                Some("inProgress" | "in_progress") => PlanEntryStatus::InProgress,
+                _ => PlanEntryStatus::Pending,
+            };
+            let priority = match item.get("priority").and_then(Value::as_str) {
+                Some("high") => PlanEntryPriority::High,
+                Some("low") => PlanEntryPriority::Low,
+                _ => PlanEntryPriority::Medium,
+            };
+            Some(PlanEntry::new(content.to_owned(), priority, status))
+        })
+        .collect();
+    let mut plan = Plan::new(entries);
+    if let Some(explanation) = params
+        .get("explanation")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let mut meta = serde_json::Map::new();
+        meta.insert("explanation".into(), Value::String(explanation.to_owned()));
+        plan = plan.meta(meta);
+    }
+    Some(plan)
+}
+
+fn plan_item_text(item: &Value) -> Option<String> {
+    item.get("text")
+        .or_else(|| item.get("content"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
 fn handle_notification(
     method: &str,
     params: Value,
@@ -1289,6 +1341,41 @@ fn handle_notification(
         "thread/tokenUsage/updated" => {
             if let Some(usage) = parse_codex_token_usage(&params) {
                 let _ = events.try_send(Event::Usage(usage));
+            }
+        }
+        "turn/plan/updated" => {
+            let thread_matches = {
+                let current = &state.lock().unwrap().thread_id;
+                current.is_empty()
+                    || params
+                        .get("threadId")
+                        .and_then(Value::as_str)
+                        .is_none_or(|id| id == current)
+            };
+            if thread_matches && let Some(plan) = parse_codex_plan_update(&params) {
+                let _ = events.try_send(Event::Update(Box::new(SessionUpdate::Plan(plan))));
+            }
+        }
+        "item/plan/delta" => {
+            if let (Some(item_id), Some(delta)) = (
+                params.get("itemId").and_then(Value::as_str),
+                params.get("delta").and_then(Value::as_str),
+            ) && !delta.is_empty()
+            {
+                let aggregated = {
+                    let mut st = state.lock().unwrap();
+                    let buf = st.plan_deltas.entry(item_id.to_owned()).or_default();
+                    buf.push_str(delta);
+                    if buf.len() > 64_000 {
+                        let cut = buf.len() - 64_000;
+                        let start = buf.ceil_char_boundary(cut);
+                        buf.drain(..start);
+                    }
+                    buf.clone()
+                };
+                let update =
+                    PlanUpdate::new(PlanUpdateContent::markdown(item_id.to_owned(), aggregated));
+                let _ = events.try_send(Event::Update(Box::new(SessionUpdate::PlanUpdate(update))));
             }
         }
         "turn/started" => {
@@ -1470,6 +1557,20 @@ fn handle_completed_item(
                 }
             }
         }
+        "plan" => {
+            if !item_id.is_empty() {
+                state.lock().unwrap().plan_deltas.remove(&item_id);
+            }
+            if let Some(text) = plan_item_text(item) {
+                let plan_id = if item_id.is_empty() {
+                    "codex-plan".to_owned()
+                } else {
+                    item_id
+                };
+                let update = PlanUpdate::new(PlanUpdateContent::markdown(plan_id, text));
+                let _ = events.try_send(Event::Update(Box::new(SessionUpdate::PlanUpdate(update))));
+            }
+        }
         _ => {
             if let Some(update) = tool_update_from_completed_item(item) {
                 let _ = events.try_send(Event::Update(Box::new(SessionUpdate::ToolCallUpdate(
@@ -1577,7 +1678,8 @@ fn replay_item(item: &Value, events: &async_channel::Sender<Event>) {
     match kind {
         "userMessage" => {
             let mut text_parts = Vec::new();
-            let mut image_count = 0usize;
+            let mut images = Vec::new();
+            let mut unresolved_images = 0usize;
             if let Some(parts) = item.get("content").and_then(Value::as_array) {
                 for part in parts {
                     match part.get("type").and_then(Value::as_str) {
@@ -1586,20 +1688,48 @@ fn replay_item(item: &Value, events: &async_channel::Sender<Event>) {
                                 text_parts.push(t);
                             }
                         }
-                        Some("image" | "localImage") => image_count += 1,
+                        Some("image") => {
+                            if let Some(image) = part
+                                .get("url")
+                                .and_then(Value::as_str)
+                                .and_then(parse_data_url_image)
+                            {
+                                images.push(image);
+                            } else {
+                                unresolved_images += 1;
+                            }
+                        }
+                        Some("localImage") => {
+                            if let Some(image) = part
+                                .get("path")
+                                .and_then(Value::as_str)
+                                .and_then(load_local_image_content)
+                            {
+                                images.push(image);
+                            } else {
+                                unresolved_images += 1;
+                            }
+                        }
                         _ => {}
                     }
                 }
             }
             let mut text = text_parts.join("\n");
-            if image_count > 0 && text.trim().is_empty() {
-                text = format!("[已附带 {image_count} 张图片]");
-            } else if image_count > 0 {
-                text = format!("[已附带 {image_count} 张图片]\n{text}");
+            if unresolved_images > 0 && text.trim().is_empty() && images.is_empty() {
+                text = format!("[已附带 {unresolved_images} 张图片]");
+            } else if unresolved_images > 0 {
+                text = format!("[已附带 {unresolved_images} 张图片]\n{text}");
             }
             if !text.is_empty() {
                 let mut chunk = ContentChunk::new(ContentBlock::Text(TextContent::new(text)));
-                chunk.message_id = item_id.map(Into::into);
+                chunk.message_id = item_id.clone().map(Into::into);
+                let _ = events.try_send(Event::Update(Box::new(SessionUpdate::UserMessageChunk(
+                    chunk,
+                ))));
+            }
+            for image in images {
+                let mut chunk = ContentChunk::new(ContentBlock::Image(image));
+                chunk.message_id = item_id.clone().map(Into::into);
                 let _ = events.try_send(Event::Update(Box::new(SessionUpdate::UserMessageChunk(
                     chunk,
                 ))));
@@ -1626,6 +1756,13 @@ fn replay_item(item: &Value, events: &async_channel::Sender<Event>) {
                 ))));
             }
         }
+        "plan" => {
+            if let Some(text) = plan_item_text(item) {
+                let plan_id = item_id.unwrap_or_else(|| "codex-plan".to_owned());
+                let update = PlanUpdate::new(PlanUpdateContent::markdown(plan_id, text));
+                let _ = events.try_send(Event::Update(Box::new(SessionUpdate::PlanUpdate(update))));
+            }
+        }
         _ => {
             if let Some(call) = tool_call_from_item(item, item_status(item)) {
                 let _ = events.try_send(Event::Update(Box::new(SessionUpdate::ToolCall(call))));
@@ -1637,6 +1774,55 @@ fn replay_item(item: &Value, events: &async_channel::Sender<Event>) {
             }
         }
     }
+}
+
+fn parse_data_url_image(url: &str) -> Option<ImageContent> {
+    let rest = url.strip_prefix("data:")?;
+    let (meta, data) = rest.split_once(',')?;
+    let mime = meta.strip_suffix(";base64")?.trim();
+    if !mime.starts_with("image/") || data.trim().is_empty() {
+        return None;
+    }
+    Some(ImageContent::new(data.trim().to_owned(), mime.to_owned()))
+}
+
+fn load_local_image_content(path: &str) -> Option<ImageContent> {
+    const MAX_BYTES: u64 = 20 * 1024 * 1024;
+    let path = std::path::Path::new(path);
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_BYTES {
+        return None;
+    }
+    let format = image::ImageFormat::from_path(path).ok()?;
+    let bytes = std::fs::read(path).ok()?;
+    Some(ImageContent::new(
+        encode_base64(&bytes),
+        format.to_mime_type().to_owned(),
+    ))
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        let n = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
 }
 
 fn reasoning_text(item: &Value) -> String {
@@ -1998,6 +2184,47 @@ mod tests {
     }
 
     #[test]
+    fn parses_codex_turn_plan_updated() {
+        let params = json!({
+            "threadId": "thread-1",
+            "turnId": "turn-1",
+            "explanation": "按模块逐步重构并验证测试",
+            "plan": [
+                { "step": "检查现有协议映射", "status": "completed" },
+                { "step": "实现统一任务卡片 UI", "status": "inProgress", "priority": "high" },
+                { "step": "补充单元测试并编译", "status": "pending" },
+                { "step": "   ", "status": "pending" }
+            ]
+        });
+        let plan = parse_codex_plan_update(&params).expect("parsed plan");
+        assert_eq!(plan.entries.len(), 3);
+        assert_eq!(plan.entries[0].content, "检查现有协议映射");
+        assert_eq!(plan.entries[0].status, PlanEntryStatus::Completed);
+        assert_eq!(plan.entries[1].status, PlanEntryStatus::InProgress);
+        assert_eq!(plan.entries[1].priority, PlanEntryPriority::High);
+        assert_eq!(plan.entries[2].status, PlanEntryStatus::Pending);
+        assert_eq!(
+            plan.meta
+                .as_ref()
+                .and_then(|m| m.get("explanation"))
+                .and_then(Value::as_str),
+            Some("按模块逐步重构并验证测试")
+        );
+    }
+
+    #[test]
+    fn parses_codex_empty_plan_as_clear() {
+        let params = json!({
+            "threadId": "thread-1",
+            "turnId": "turn-1",
+            "plan": []
+        });
+        let plan = parse_codex_plan_update(&params).expect("empty plan");
+        assert!(plan.entries.is_empty());
+        assert!(plan.meta.is_none());
+    }
+
+    #[test]
     #[ignore = "需要本机已登录的 Codex CLI"]
     fn live_codex_app_server_roundtrip() -> Result<()> {
         let temp = tempfile::tempdir()?;
@@ -2010,6 +2237,7 @@ mod tests {
             agent: crate::agent::Agent::CodexChat,
             acp: None,
             permission_mode: None,
+            bot_id: None,
         };
         let (conn, rx) = acp::Connection::open(task, temp.path().to_path_buf(), None)?;
         let mut ready = false;

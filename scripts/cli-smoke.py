@@ -106,7 +106,15 @@ def main():
             assert not yi("git", "status", workspace)["changes"]
             assert yi("settings", "set", "compact_mode", "true")["general"]["compact_mode"]
             source = yi("session", "new", workspace, "--agent", "antigravity", "--name", "发件人", "--activate")["session_id"]
-            target = yi("session", "new", workspace, "--agent", "antigravity", "--name", "接收人", "--text", "队列等待")["session_id"]
+            permissions = ("settings", "set", "default_full_access")
+            assert not yi(*permissions, "false")["chat_defaults"]["default_full_access"]
+            assert run(*permissions, "true", sender=source)[0] != 0
+            assert not yi("settings", "get")["chat_defaults"]["default_full_access"]
+            first = yi("session", "new", workspace, "--agent", "antigravity", "--name", "接收人", "--text", "队列等待")
+            target = first["session_id"]
+            assert first["workspace_id"] == workspace and first["state"] == "queued"
+            first_wait_args = ("session", "wait", target, first["message_id"])
+            assert yi(*first_wait_args, "--timeout", "0")["state"] in ("queued", "running")
             assert source != target and yi("status")["session_id"] == source
             try:
                 wait_for(lambda: prompt_texts(target) == ["队列等待"], "first prompt")
@@ -123,11 +131,39 @@ def main():
             assert timed_out["state"] == "queued" and timed_out["timed_out"]
             assert run("session", "wait", source, receipt["message_id"], "--timeout", "0")[0] != 0
             next_receipt = yi("session", "send", target, "--text", "第二次交接验收", sender=source)
+
+            def session_ids():
+                return {item["id"] for item in yi("session", "list", "--workspace", workspace, "--archived")}
+
+            queues_file = data / "library" / "queued-messages.json"
+            original_sessions = session_ids()
+            original_queues = json.loads(queues_file.read_text(encoding="utf-8"))
+            for model, expected_error in (("nonexistent", "可选值"), ("denied", "错误码 -32602")):
+                previous_traces = {path.stem for path in fixture.glob("*.jsonl")}
+                code, failure = run(
+                    "session", "new", workspace, "--agent", "antigravity", "--model", model,
+                    "--text", "配置失败时不可发送",
+                )
+                assert code != 0 and expected_error in failure["error"], failure
+                assert session_ids() == original_sessions
+                assert json.loads(queues_file.read_text(encoding="utf-8")) == original_queues
+                assert yi("status")["session_id"] == source
+                traces = {path.stem for path in fixture.glob("*.jsonl")}
+                failed_session, = traces - previous_traces - original_sessions
+                assert not prompt_texts(failed_session)
+                attempted = [
+                    event["request"]["params"]["value"] for event in history(failed_session)
+                    if event.get("request", {}).get("method") == "session/set_config_option"
+                ]
+                assert attempted == ([model] if model == "denied" else [])
+
             with ThreadPoolExecutor(max_workers=1) as worker:
                 waiting = worker.submit(yi, *wait_args, "--timeout", "8", sender=source)
                 (fixture / "continue-queue").touch()
                 handoff = waiting.result(timeout=10)
             assert handoff["state"] == "completed" and handoff["message_id"] == receipt["message_id"]
+            first_reply = yi(*first_wait_args, "--timeout", "0")
+            assert first_reply["state"] == "completed" and "队列等待" in "".join(first_reply["replies"])
             assert "会话交接验收" in "".join(handoff["replies"])
             assert all("队列等待" not in reply and "第二次交接验收" not in reply for reply in handoff["replies"])
             next_reply = yi("session", "wait", target, next_receipt["message_id"], "--timeout", "8")
@@ -200,10 +236,34 @@ def main():
             missing_code, missing_body = run("session", "show", "missing-session-id")
             assert missing_code != 0 and "provider_session_id" in missing_body["error"]
 
-            bot = yi("bot", "save", workspace, "--name", "摘要", "--agent", "antigravity", "--text", "Bot 验收")["bot_id"]
+            defaults = yi("settings", "set", "default_models", json.dumps({"antigravity": "deep"}))
+            assert defaults["chat_defaults"]["default_models"]["antigravity"] == "deep"
+            for options, expected_model in (
+                ((), "deep"),
+                (("--wait",), "deep"),
+                (("--wait", "--config", "test-provider=fast"), "fast"),
+            ):
+                created = yi(
+                    "session", "new", workspace, "--agent", "antigravity", "--text", "默认模型验收", *options,
+                )
+                assert created["state"] in ("queued", "submitted")
+                if options:
+                    assert created["config"][0]["current"] == expected_model
+                result = yi("session", "wait", created["session_id"], created["message_id"], "--timeout", "8")
+                assert result["state"] == "completed", result
+                prompt_models = [
+                    event["prompt_model"] for event in history(created["session_id"]) if "prompt_model" in event
+                ]
+                assert prompt_models == [expected_model]
+
+            bot = yi("bot", "save", "--name", "摘要", "--agent", "antigravity", "--text", "Bot 验收")["bot_id"]
+            assert yi("bot", "show", bot)["name"] == "摘要"
+            assert yi("catalog")["global_bot_count"] == len(yi("bot", "list")) == 1
+            assert run("bot", "run", "missing-workspace", bot)[0] != 0
             run_id = yi("bot", "run", workspace, bot)["session_id"]
             wait_for(lambda: prompt_texts(run_id) == ["Bot 验收"], "Bot prompt")
-            yi("bot", "delete", workspace, bot, "--confirm")
+            yi("bot", "delete", bot, "--confirm")
+            assert yi("catalog")["global_bot_count"] == 0
             assert yi("session", "show", run_id)["id"] == run_id
             yi("terminal", "open", workspace)
             wait_for(lambda: yi("terminal", "read", workspace)["status"] == "running", "terminal ready")

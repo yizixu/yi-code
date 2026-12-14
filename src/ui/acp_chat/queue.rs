@@ -64,14 +64,16 @@ impl Workspace {
                             .gap_2()
                             .pl_1p5()
                             .pr_1()
-                            .child(
+                            .child({
+                                let tip = raw_preview.clone();
                                 label(id, preview)
                                     .aria_label(raw_preview)
                                     .flex_1()
                                     .min_w_0()
                                     .text_sm()
-                                    .truncate(),
-                            )
+                                    .truncate()
+                                    .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                            })
                             .child(self.queued_message_menu(
                                 chat,
                                 message,
@@ -108,15 +110,29 @@ impl Workspace {
                 IconName::CornerDownLeft,
                 QueuedAction::Steer,
                 provider_available && chat.can_steer(),
+                false,
             ),
             (
                 "移到队首",
-                IconName::ArrowUp,
+                IconName::ArrowUpToLine,
                 QueuedAction::MoveToFront,
                 index != 0,
+                false,
             ),
-            ("取回编辑", IconName::Pencil, QueuedAction::Edit, can_edit),
-            ("移出队列", IconName::X, QueuedAction::Remove, true),
+            (
+                "取回编辑",
+                IconName::Pencil,
+                QueuedAction::Edit,
+                can_edit,
+                false,
+            ),
+            (
+                "移出队列",
+                IconName::Trash,
+                QueuedAction::Remove,
+                true,
+                true,
+            ),
         ];
         Button::new(SharedString::from(format!("queued-message-menu-{id}")))
             .small()
@@ -126,8 +142,11 @@ impl Workspace {
             .tooltip("待发消息操作")
             .disabled(disabled)
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
-                for (label, icon, action, enabled) in actions.iter().cloned() {
+                for (label, icon, action, enabled, sep_before) in actions.iter().cloned() {
                     let workspace = workspace.clone();
+                    if sep_before {
+                        menu = menu.separator();
+                    }
                     menu = menu.item(
                         PopupMenuItem::new(label)
                             .icon(icon)

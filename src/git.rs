@@ -1,8 +1,12 @@
 use crate::command::{command, executable, run, text};
 use anyhow::{Context, Result, ensure};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::ErrorKind;
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
 fn git(dir: &Path) -> Result<Command> {
     let mut cmd = command(&executable("git.exe")?);
@@ -306,14 +310,11 @@ fn untracked_diff(dir: &Path, path: &str) -> Result<String> {
 
 pub fn toggle_stage(dir: &Path, file: &Change) -> Result<()> {
     ensure!(changes(dir)?.contains(file), "文件状态已变化，请重新选择");
-    let mut cmd = git(dir)?;
     if file.area == Area::Staged {
-        cmd.args(["restore", "--staged", "--"]);
+        unstage_files(dir, std::slice::from_ref(&file.path))
     } else {
-        cmd.args(["add", "--"]);
+        stage_files(dir, std::slice::from_ref(&file.path))
     }
-    run(cmd.arg(&file.path), None, &[0])?;
-    Ok(())
 }
 
 pub fn stage_files(dir: &Path, paths: &[String]) -> Result<()> {
@@ -333,21 +334,69 @@ pub fn unstage_files(dir: &Path, paths: &[String]) -> Result<()> {
     if paths.is_empty() {
         return Ok(());
     }
-    let mut restore = git(dir)?;
-    restore.args(["restore", "--staged", "--"]);
-    for path in paths {
-        restore.arg(path);
-    }
-    if run(&mut restore, None, &[0]).is_ok() {
-        return Ok(());
-    }
-    let mut cached = git(dir)?;
-    cached.args(["rm", "-r", "--cached", "--"]);
-    for path in paths {
-        cached.arg(path);
-    }
-    run(&mut cached, None, &[0])?;
+    // A path reset uses the empty tree when HEAD is unborn.
+    run(
+        git(dir)?.args(["reset", "-q", "--"]).args(paths),
+        None,
+        &[0],
+    )?;
     Ok(())
+}
+
+fn check_discard_parent(dir: &Path) -> Result<()> {
+    match fs::symlink_metadata(dir.join(".git")) {
+        Ok(_) => anyhow::bail!("不能丢弃嵌套 Git 仓库中的文件 {}", dir.display()),
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("无法检查嵌套 Git 仓库"),
+    }
+    // Git status can list files inside a bare repository individually.
+    if dir.join("HEAD").try_exists()? {
+        let git_dir = run(
+            git(dir)?.args(["--git-dir=.", "rev-parse", "--resolve-git-dir", "."]),
+            None,
+            &[0, 128],
+        )?;
+        ensure!(
+            git_dir.is_empty(),
+            "不能丢弃嵌套 Git 仓库中的文件 {}",
+            dir.display()
+        );
+    }
+    Ok(())
+}
+
+fn discard_target(base: &Path, file: &Change) -> Result<PathBuf> {
+    let path = &file.path;
+    ensure!(
+        !path.contains(['\\', ':', '\0'])
+            && path
+                .split('/')
+                .all(|part| !matches!(part, "" | "." | "..") && !part.eq_ignore_ascii_case(".git")),
+        "不能丢弃目录或无效路径 {path}"
+    );
+    let mut target = base.to_path_buf();
+    let mut parts = path.split('/').peekable();
+    while let Some(part) = parts.next() {
+        target.push(part);
+        let metadata = match fs::symlink_metadata(&target) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound && file.area == Area::Working => {
+                return Ok(base.join(path));
+            }
+            Err(error) => return Err(error).with_context(|| format!("无法检查文件 {path}")),
+        };
+        ensure!(
+            metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+            "不能丢弃重解析链接或经由链接访问的文件 {path}"
+        );
+        if parts.peek().is_some() {
+            ensure!(metadata.is_dir(), "文件的上级路径不是目录 {path}");
+            check_discard_parent(&target)?;
+        } else {
+            ensure!(metadata.is_file(), "只能丢弃普通文件 {path}");
+        }
+    }
+    Ok(target)
 }
 
 pub fn discard_files(dir: &Path, files: &[Change]) -> Result<()> {
@@ -355,8 +404,11 @@ pub fn discard_files(dir: &Path, files: &[Change]) -> Result<()> {
         return Ok(());
     }
     let current = changes(dir)?;
+    let root = root(dir)?;
+    let base = root.canonicalize().context("工作区目录不存在")?;
     let mut working = Vec::new();
     let mut untracked = Vec::new();
+    let mut seen = HashSet::new();
     for file in files {
         ensure!(file.area != Area::Staged, "请先取消暂存再丢弃改动");
         ensure!(
@@ -364,34 +416,42 @@ pub fn discard_files(dir: &Path, files: &[Change]) -> Result<()> {
             "文件状态已变化（{}），请重新选择",
             file.path
         );
+        discard_target(&base, file)?;
+        if !seen.insert(&file.path) {
+            continue;
+        }
         if file.area == Area::Untracked {
-            untracked.push(&file.path);
+            untracked.push(file);
         } else {
             working.push(&file.path);
         }
     }
     if !working.is_empty() {
-        let mut cmd = git(dir)?;
-        cmd.args(["checkout", "--"]);
-        for path in working {
-            cmd.arg(path);
+        // Checkout can recreate a symlink or submodule even if its worktree path is missing.
+        let entries = run(
+            git(&root)?
+                .args(["ls-files", "--stage", "-z", "--error-unmatch", "--"])
+                .args(&working),
+            None,
+            &[0],
+        )?;
+        for entry in std::str::from_utf8(&entries)?.split_terminator('\0') {
+            let (mode, path) = entry.split_once('\t').context("暂存区记录无效")?;
+            ensure!(
+                (mode.starts_with("100644 ") || mode.starts_with("100755 "))
+                    && mode.ends_with(" 0"),
+                "只能还原暂存区的普通文件 {path}"
+            );
         }
-        run(&mut cmd, None, &[0])?;
+        run(
+            git(&root)?.args(["checkout", "--"]).args(working),
+            None,
+            &[0],
+        )?;
     }
-    if !untracked.is_empty() {
-        let base = dir.canonicalize().context("工作区目录不存在")?;
-        for path in untracked {
-            let target = dir.join(path);
-            let canonical = target
-                .canonicalize()
-                .with_context(|| format!("找不到文件 {path}"))?;
-            ensure!(canonical.starts_with(&base), "文件路径超出工作区范围");
-            if canonical.is_dir() {
-                std::fs::remove_dir_all(&canonical).context("无法删除未跟踪目录")?;
-            } else {
-                std::fs::remove_file(&canonical).context("无法删除未跟踪文件")?;
-            }
-        }
+    for file in untracked {
+        let target = discard_target(&base, file)?;
+        fs::remove_file(target).with_context(|| format!("无法删除未跟踪文件 {}", file.path))?;
     }
     Ok(())
 }
@@ -402,46 +462,11 @@ pub fn stage_all(dir: &Path) -> Result<()> {
 }
 
 pub fn unstage_all(dir: &Path) -> Result<()> {
-    let restore = run(
-        git(dir)?.args(["restore", "--staged", "--", "."]),
-        None,
-        &[0],
-    );
-    if restore.is_ok() {
-        return Ok(());
-    }
-    // Fallback for repositories with an unborn HEAD.
-    run(
-        git(dir)?.args(["rm", "-r", "--cached", "--", "."]),
-        None,
-        &[0],
-    )?;
-    Ok(())
+    unstage_files(dir, &[".".into()])
 }
 
 pub fn discard(dir: &Path, file: &Change) -> Result<()> {
-    ensure!(file.area != Area::Staged, "请先取消暂存再丢弃改动");
-    ensure!(changes(dir)?.contains(file), "文件状态已变化，请重新选择");
-    if file.area == Area::Untracked {
-        let base = dir.canonicalize().context("工作区目录不存在")?;
-        let target = dir.join(&file.path);
-        let canonical = target
-            .canonicalize()
-            .with_context(|| format!("找不到文件 {}", file.path))?;
-        ensure!(canonical.starts_with(&base), "文件路径超出工作区范围");
-        if canonical.is_dir() {
-            std::fs::remove_dir_all(&canonical).context("无法删除未跟踪目录")?;
-        } else {
-            std::fs::remove_file(&canonical).context("无法删除未跟踪文件")?;
-        }
-        return Ok(());
-    }
-    run(
-        git(dir)?.args(["checkout", "--"]).arg(&file.path),
-        None,
-        &[0],
-    )?;
-    Ok(())
+    discard_files(dir, std::slice::from_ref(file))
 }
 
 pub fn branches(dir: &Path) -> Result<Vec<String>> {
@@ -473,6 +498,79 @@ pub fn checkout_branch(dir: &Path, branch: &str, create: bool) -> Result<()> {
     }
     run(&mut cmd, None, &[0])?;
     Ok(())
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SyncStatus {
+    pub upstream: Option<String>,
+    pub ahead: usize,
+    pub behind: usize,
+}
+
+pub fn sync_status(dir: &Path) -> SyncStatus {
+    let upstream = read(
+        dir,
+        [
+            "rev-parse",
+            "--abbrev-ref",
+            "--symbolic-full-name",
+            "@{upstream}",
+        ],
+    )
+    .ok()
+    .map(|s| s.trim().to_owned())
+    .filter(|s| !s.is_empty());
+
+    if let Some(upstream) = upstream {
+        let (ahead, behind) = read(
+            dir,
+            ["rev-list", "--left-right", "--count", "HEAD...@{upstream}"],
+        )
+        .ok()
+        .map(|out| parse_ahead_behind(&out))
+        .unwrap_or((0, 0));
+        return SyncStatus {
+            upstream: Some(upstream),
+            ahead,
+            behind,
+        };
+    }
+
+    // Branch has no configured upstream yet: if any remote exists, count local
+    // commits not yet reachable from any remote-tracking ref.
+    let has_remote = read(dir, ["remote"]).is_ok_and(|out| !out.trim().is_empty());
+    if !has_remote {
+        return SyncStatus::default();
+    }
+    let ahead = read(dir, ["rev-list", "--count", "HEAD", "--not", "--remotes"])
+        .ok()
+        .and_then(|out| out.trim().parse().ok())
+        .unwrap_or(0);
+    SyncStatus {
+        upstream: None,
+        ahead,
+        behind: 0,
+    }
+}
+
+fn parse_ahead_behind(output: &str) -> (usize, usize) {
+    let mut parts = output.split_whitespace();
+    let ahead = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let behind = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    (ahead, behind)
+}
+
+pub fn fetch(dir: &Path) -> Result<String> {
+    let mut cmd = git(dir)?;
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    cmd.args(["fetch", "--prune"]);
+    let output = text(run(&mut cmd, None, &[0])?);
+    Ok(output
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .map(|line| line.trim().to_owned())
+        .unwrap_or_else(|| "远端信息已更新".into()))
 }
 
 pub fn pull(dir: &Path) -> Result<String> {
@@ -603,10 +701,19 @@ pub struct Review {
 }
 pub fn review(dir: &Path) -> Result<Review> {
     let branch = read(dir, ["symbolic-ref", "HEAD"])?;
-    let head = read(dir, ["rev-parse", "HEAD"])?;
+    let mut head = text(run(
+        git(dir)?.args(["rev-parse", "--verify", "--quiet", "HEAD"]),
+        None,
+        &[0, 1],
+    )?);
     let tree = read(dir, ["write-tree"])?;
-    let paths = run(
-        git(dir)?.args([
+    let mut cmd = git(dir)?;
+    if head.is_empty() {
+        // Reference transactions use the repository's null object ID for an unborn branch.
+        head = "0".repeat(tree.len());
+        cmd.args(["ls-tree", "--full-tree", "-r", "--name-only", "-z", &tree]);
+    } else {
+        cmd.args([
             "diff",
             "--name-only",
             "--no-renames",
@@ -614,10 +721,9 @@ pub fn review(dir: &Path) -> Result<Review> {
             &head,
             &tree,
             "--",
-        ]),
-        None,
-        &[0],
-    )?;
+        ]);
+    }
+    let paths = run(&mut cmd, None, &[0])?;
     let files: Vec<_> = std::str::from_utf8(&paths)?
         .split_terminator('\0')
         .map(str::to_owned)
@@ -718,4 +824,209 @@ pub fn check_worktree(path: &Path) -> Result<()> {
         "工作树目录已移动"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn init_repo(dir: &Path, format: &str) -> Result<()> {
+        read(dir, ["init", "-q", "-b", "main", format])?;
+        for (key, value) in [
+            ("user.name", "Audit Test"),
+            ("user.email", "audit@example.invalid"),
+            ("core.autocrlf", "false"),
+            ("core.hooksPath", ".git/hooks"),
+            ("commit.gpgsign", "false"),
+        ] {
+            read(dir, ["config", "--local", key, value])?;
+        }
+        fs::create_dir_all(dir.join(".git/hooks"))?;
+        Ok(())
+    }
+
+    fn changed(dir: &Path, path: &str, area: Area) -> Result<Change> {
+        changes(dir)?
+            .into_iter()
+            .find(|file| file.path == path && file.area == area)
+            .with_context(|| format!("缺少 {area:?} {path}"))
+    }
+
+    #[test]
+    fn discard_preflights_the_batch_before_restoring_or_deleting_files() -> Result<()> {
+        let repo = tempfile::tempdir()?;
+        let dir = repo.path();
+        init_repo(dir, "--object-format=sha1")?;
+        fs::create_dir(dir.join("removed"))?;
+        fs::write(dir.join("removed/deleted.txt"), "restore missing parent")?;
+        fs::write(dir.join("working.txt"), "staged version")?;
+        fs::write(dir.join("replaced.txt"), "staged file")?;
+        stage_all(dir)?;
+        fs::remove_file(dir.join("removed/deleted.txt"))?;
+        fs::remove_dir(dir.join("removed"))?;
+        fs::write(dir.join("working.txt"), "working version")?;
+        fs::create_dir(dir.join("ordinary"))?;
+        fs::write(dir.join("ordinary/new[1].txt"), "untracked")?;
+        fs::remove_file(dir.join("replaced.txt"))?;
+        fs::create_dir(dir.join("replaced.txt"))?;
+        fs::write(dir.join("replaced.txt/keep.txt"), "keep directory contents")?;
+        fs::create_dir(dir.join("nested"))?;
+        read(&dir.join("nested"), ["init", "-q"])?;
+        fs::write(dir.join("nested/data.txt"), "nested repository")?;
+        read(dir, ["init", "-q", "--bare", "bare"])?;
+
+        let working = changed(dir, "working.txt", Area::Working)?;
+        let untracked = changed(dir, "ordinary/new[1].txt", Area::Untracked)?;
+        for unsafe_file in [
+            changed(dir, "nested/", Area::Untracked)?,
+            changed(dir, "bare/HEAD", Area::Untracked)?,
+            changed(dir, "replaced.txt", Area::Working)?,
+        ] {
+            assert!(discard(dir, &unsafe_file).is_err(), "{}", unsafe_file.path);
+            assert!(
+                discard_files(dir, &[untracked.clone(), working.clone(), unsafe_file]).is_err()
+            );
+            assert_eq!(
+                fs::read_to_string(dir.join(&working.path))?,
+                "working version"
+            );
+            assert_eq!(fs::read_to_string(dir.join(&untracked.path))?, "untracked");
+        }
+        assert_eq!(
+            fs::read_to_string(dir.join("nested/data.txt"))?,
+            "nested repository"
+        );
+        assert!(dir.join("bare/HEAD").is_file());
+        assert!(dir.join("replaced.txt/keep.txt").is_file());
+
+        let deleted = changed(dir, "removed/deleted.txt", Area::Working)?;
+        discard_files(dir, &[working, untracked, deleted])?;
+        assert_eq!(
+            fs::read_to_string(dir.join("working.txt"))?,
+            "staged version"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("removed/deleted.txt"))?,
+            "restore missing parent"
+        );
+        assert!(!dir.join("ordinary/new[1].txt").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn discard_rejects_a_junction_parent_and_an_index_symlink() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().join("repo");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(dir.join("linked"))?;
+        fs::create_dir(&outside)?;
+        init_repo(&dir, "--object-format=sha1")?;
+        fs::write(dir.join("linked/data.txt"), "index contents")?;
+        fs::write(outside.join("data.txt"), "outside target")?;
+        stage_all(&dir)?;
+        fs::remove_file(dir.join("linked/data.txt"))?;
+        fs::remove_dir(dir.join("linked"))?;
+        run(
+            command(&executable("powershell.exe")?)
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "New-Item -ItemType Junction -Path $env:YI_TEST_LINK -Target $env:YI_TEST_TARGET -ErrorAction Stop | Out-Null",
+                ])
+                .env("YI_TEST_LINK", dir.join("linked"))
+                .env("YI_TEST_TARGET", &outside),
+            None,
+            &[0],
+        )?;
+        let linked = changed(&dir, "linked/data.txt", Area::Working)?;
+        let error = discard(&dir, &linked).unwrap_err();
+        assert!(error.to_string().contains("重解析链接"), "{error}");
+        assert_eq!(
+            fs::read_to_string(outside.join("data.txt"))?,
+            "outside target"
+        );
+
+        let oid = text(run(
+            git(&dir)?.args(["hash-object", "-w", "--stdin"]),
+            Some(b"linked/data.txt"),
+            &[0],
+        )?);
+        read(
+            &dir,
+            [
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("120000,{oid},missing-link"),
+            ],
+        )?;
+        let linked = changed(&dir, "missing-link", Area::Working)?;
+        let error = discard(&dir, &linked).unwrap_err();
+        assert!(error.to_string().contains("暂存区的普通文件"), "{error}");
+        assert!(!dir.join("missing-link").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn unborn_head_supports_unstaging_review_and_a_guarded_first_commit() -> Result<()> {
+        for (format, oid_len) in [("--object-format=sha1", 40), ("--object-format=sha256", 64)] {
+            let repo = tempfile::tempdir()?;
+            let dir = repo.path();
+            init_repo(dir, format)?;
+            let a = "说明 [1].txt".to_string();
+            let b = "pending.txt".to_string();
+            fs::write(dir.join(&a), "initial A")?;
+            fs::write(dir.join(&b), "initial B")?;
+            stage_all(dir)?;
+
+            fs::write(dir.join(&a), "edited A")?;
+            toggle_stage(dir, &changed(dir, &a, Area::Staged)?)?;
+            changed(dir, &a, Area::Untracked)?;
+            changed(dir, &b, Area::Staged)?;
+            stage_files(dir, std::slice::from_ref(&a))?;
+            fs::write(dir.join(&b), "edited B")?;
+            unstage_files(dir, &[a.clone(), b.clone()])?;
+            assert_eq!(fs::read_to_string(dir.join(&a))?, "edited A");
+            assert_eq!(fs::read_to_string(dir.join(&b))?, "edited B");
+            assert!(
+                changes(dir)?
+                    .iter()
+                    .all(|file| file.area == Area::Untracked)
+            );
+            stage_all(dir)?;
+            unstage_all(dir)?;
+            assert!(review(dir).unwrap_err().to_string().contains("没有已暂存"));
+
+            stage_files(dir, std::slice::from_ref(&a))?;
+            let reviewed = review(dir)?;
+            assert_eq!(reviewed.head, "0".repeat(oid_len));
+            assert_eq!(reviewed.files.as_slice(), std::slice::from_ref(&a));
+            stage_files(dir, std::slice::from_ref(&b))?;
+            assert!(commit(&reviewed, "test: 过期的首次核对").is_err());
+            unstage_files(dir, std::slice::from_ref(&b))?;
+
+            let hook = dir.join(".git/hooks/pre-commit");
+            fs::write(&hook, "#!/bin/sh\ngit add -- pending.txt\n")?;
+            let error = commit(&reviewed, "test: 拒绝提交期间的暂存变化").unwrap_err();
+            assert!(error.to_string().contains("重新核对"), "{error}");
+            assert!(read(dir, ["show-ref", "--verify", "refs/heads/main"]).is_err());
+            unstage_files(dir, std::slice::from_ref(&b))?;
+
+            fs::write(&hook, "#!/bin/sh\ngit symbolic-ref HEAD refs/heads/other\n")?;
+            let error = commit(&reviewed, "test: 拒绝提交期间的分支变化").unwrap_err();
+            assert!(error.to_string().contains("重新核对"), "{error}");
+            assert!(read(dir, ["for-each-ref", "refs/heads/"])?.is_empty());
+            read(dir, ["symbolic-ref", "HEAD", "refs/heads/main"])?;
+            fs::remove_file(hook)?;
+
+            let result = commit(&reviewed, "test: 首次提交")?;
+            assert!(result.contains("test: 首次提交"), "{result}");
+            let parents = read(dir, ["rev-list", "--parents", "-n", "1", "HEAD"])?;
+            assert_eq!(parents, read(dir, ["rev-parse", "HEAD"])?);
+            assert_eq!(read(dir, ["rev-parse", "HEAD^{tree}"])?, reviewed.tree);
+            changed(dir, &b, Area::Untracked)?;
+        }
+        Ok(())
+    }
 }

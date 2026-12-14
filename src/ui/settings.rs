@@ -1,4 +1,8 @@
 use super::*;
+use agent_client_protocol::v1::schema::{
+    SessionConfigKind, SessionConfigOptionCategory, SessionConfigSelectOption,
+    SessionConfigSelectOptions, SessionConfigValueId,
+};
 use anyhow::{Context as _, Result};
 use gpui::component::{
     menu::DropdownMenu,
@@ -9,7 +13,9 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, io::Write, path::Path};
 
 mod providers;
+mod updates;
 use providers::{ProviderCard, ProviderPreferences};
+use updates::UpdateState;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Page {
@@ -99,6 +105,131 @@ impl Default for SidebarWidths {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum DefaultThoughtLevel {
+    #[default]
+    Auto,
+    None,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    XHigh,
+}
+
+impl DefaultThoughtLevel {
+    pub(super) const ALL: [Self; 7] = [
+        Self::Auto,
+        Self::None,
+        Self::Minimal,
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::XHigh,
+    ];
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "跟随供应商默认",
+            Self::None => "关闭",
+            Self::Minimal => "极低",
+            Self::Low => "低",
+            Self::Medium => "中",
+            Self::High => "高",
+            Self::XHigh => "极高",
+        }
+    }
+
+    pub(super) fn match_choice(
+        self,
+        choices: &[SessionConfigSelectOption],
+    ) -> Option<SessionConfigValueId> {
+        let candidates: &[&str] = match self {
+            Self::Auto => return None,
+            Self::None => &["none", "off", "disabled", "minimal", "low"],
+            Self::Minimal => &["minimal", "low", "none"],
+            Self::Low => &["low", "minimal", "medium"],
+            Self::Medium => &["medium", "default", "high", "low"],
+            Self::High => &["high", "xhigh", "max", "medium"],
+            Self::XHigh => &["xhigh", "max", "ultra", "high"],
+        };
+        for target in candidates {
+            if let Some(choice) = choices
+                .iter()
+                .find(|choice| choice.value.0.eq_ignore_ascii_case(target))
+            {
+                return Some(choice.value.clone());
+            }
+        }
+        None
+    }
+}
+
+pub(super) fn provider_config_key(agent: Agent) -> &'static str {
+    match agent {
+        Agent::AntigravityChat => "antigravity",
+        Agent::CodexChat => "codex",
+        Agent::OpenCodeChat => "opencode",
+        Agent::CodeBuddyChat => "codebuddy",
+    }
+}
+
+pub(super) fn match_full_access_choice(
+    choices: &[SessionConfigSelectOption],
+) -> Option<SessionConfigValueId> {
+    const CANDIDATES: &[&str] = &[
+        "full-access",
+        "full_access",
+        "bypasspermissions",
+        "bypass_permissions",
+        "bypass",
+        "yolo",
+        "auto",
+    ];
+    for target in CANDIDATES {
+        if let Some(choice) = choices
+            .iter()
+            .find(|choice| choice.value.0.eq_ignore_ascii_case(target))
+        {
+            return Some(choice.value.clone());
+        }
+    }
+    None
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub(super) struct ChatDefaults {
+    #[serde(default)]
+    pub default_full_access: bool,
+    #[serde(default)]
+    pub default_thought_level: DefaultThoughtLevel,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub default_models: BTreeMap<String, String>,
+}
+
+impl ChatDefaults {
+    pub(super) fn default_model(&self, agent: Agent) -> Option<&str> {
+        self.default_models
+            .get(provider_config_key(agent))
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    }
+
+    pub(super) fn set_default_model(&mut self, agent: Agent, value: Option<String>) {
+        let key = provider_config_key(agent).to_owned();
+        match value.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()) {
+            Some(v) => {
+                self.default_models.insert(key, v);
+            }
+            None => {
+                self.default_models.remove(&key);
+            }
+        }
+    }
+}
+
 #[derive(Default, Deserialize, Serialize)]
 struct Preferences {
     #[serde(flatten)]
@@ -106,9 +237,13 @@ struct Preferences {
     #[serde(default)]
     general: General,
     #[serde(default)]
+    chat_defaults: ChatDefaults,
+    #[serde(default)]
     sidebar_widths: SidebarWidths,
     #[serde(default)]
     providers: ProviderPreferences,
+    #[serde(default)]
+    updates: crate::updater::UpdateConfig,
 }
 
 impl Preferences {
@@ -138,9 +273,12 @@ pub(super) struct Settings {
     pub(super) open: bool,
     pub(super) appearance: Appearance,
     pub(super) general: General,
+    pub(super) chat_defaults: ChatDefaults,
     pub(super) sidebar_widths: SidebarWidths,
     providers: ProviderPreferences,
-    provider_cards: [ProviderCard; 2],
+    provider_cards: [ProviderCard; Agent::ALL.len()],
+    updates: UpdateState,
+    codex_models_probing: bool,
     file: PathBuf,
     error: Option<String>,
     pub(super) focus: FocusHandle,
@@ -158,8 +296,10 @@ impl Settings {
         let Preferences {
             mut appearance,
             general,
+            chat_defaults,
             sidebar_widths,
             providers,
+            updates,
         } = preferences;
         let mut families = cx.text_system().all_font_names();
         families.sort_unstable_by_key(|name| name.to_lowercase());
@@ -187,14 +327,18 @@ impl Settings {
         .detach();
         w.set_background_appearance(appearance.background_appearance());
         appearance.apply(w, cx);
+        let updates = UpdateState::new(updates, w, cx);
         Self {
             page: Page::Appearance,
             open: false,
             appearance,
             general,
+            chat_defaults,
             sidebar_widths,
             providers,
             provider_cards: Default::default(),
+            updates,
+            codex_models_probing: false,
             file,
             error,
             focus: cx.focus_handle(),
@@ -204,11 +348,22 @@ impl Settings {
     }
 
     fn save(&self, appearance: Appearance, general: General) -> Result<()> {
+        self.save_all(appearance, general, self.chat_defaults.clone())
+    }
+
+    fn save_all(
+        &self,
+        appearance: Appearance,
+        general: General,
+        chat_defaults: ChatDefaults,
+    ) -> Result<()> {
         Preferences {
             appearance,
             general,
+            chat_defaults,
             sidebar_widths: self.sidebar_widths.clone(),
             providers: self.providers,
+            updates: self.updates.config.clone(),
         }
         .save(&self.file)
     }
@@ -247,6 +402,7 @@ impl Workspace {
     pub(super) fn cli_settings(
         &mut self,
         action: yi_code::cli::Settings,
+        sender: Option<&str>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<serde_json::Value> {
@@ -256,6 +412,7 @@ impl Workspace {
             let value = serde_json::from_str(&value).unwrap_or(Value::String(value));
             let mut appearance = self.settings.appearance.clone();
             let mut general = self.settings.general;
+            let mut chat_defaults = self.settings.chat_defaults.clone();
             match key.as_str() {
                 "theme" => appearance.theme = from_value(value)?,
                 "accent" => appearance.accent = from_value(value)?,
@@ -276,6 +433,12 @@ impl Workspace {
                 "notify_on_complete" => general.notify_on_complete = from_value(value)?,
                 "notify_on_approval" => general.notify_on_approval = from_value(value)?,
                 "notify_on_question" => general.notify_on_question = from_value(value)?,
+                "default_full_access" => {
+                    super::cli_commands::require_terminal_user(sender, "修改新会话默认权限")?;
+                    chat_defaults.default_full_access = from_value(value)?;
+                }
+                "default_thought_level" => chat_defaults.default_thought_level = from_value(value)?,
+                "default_models" => chat_defaults.default_models = from_value(value)?,
                 "left_sidebar_width" | "right_sidebar_width" => {
                     let width = from_value::<Option<f32>>(value)?;
                     let viewport = f32::from(w.viewport_size().width);
@@ -324,14 +487,22 @@ impl Workspace {
                     | "notify_on_question"
             ) {
                 self.update_general(general, w, cx);
+            } else if matches!(
+                key.as_str(),
+                "default_full_access" | "default_thought_level" | "default_models"
+            ) {
+                self.update_chat_defaults(chat_defaults, cx);
             }
             if let Some(error) = &self.settings.error {
                 bail!("{error}");
             }
         }
-        Ok(
-            json!({"appearance": self.settings.appearance, "general": self.settings.general, "sidebar_widths": self.settings.sidebar_widths}),
-        )
+        Ok(json!({
+            "appearance": self.settings.appearance,
+            "general": self.settings.general,
+            "chat_defaults": self.settings.chat_defaults,
+            "sidebar_widths": self.settings.sidebar_widths,
+        }))
     }
 
     fn update_general(&mut self, general: General, w: &mut Window, cx: &mut Context<Self>) {
@@ -352,6 +523,77 @@ impl Workspace {
         cx.notify();
     }
 
+    fn update_chat_defaults(&mut self, defaults: ChatDefaults, cx: &mut Context<Self>) {
+        match self.settings.save_all(
+            self.settings.appearance.clone(),
+            self.settings.general,
+            defaults.clone(),
+        ) {
+            Ok(()) => {
+                self.settings.chat_defaults = defaults;
+                self.settings.error = None;
+            }
+            Err(error) => self.settings.error = Some(format!("保存设置失败 · {error:#}")),
+        }
+        cx.notify();
+    }
+
+    pub(super) fn cache_discovered_models(
+        &mut self,
+        agent: Agent,
+        choices: &[SessionConfigSelectOption],
+        cx: &mut Context<Self>,
+    ) {
+        let mapped: Vec<state_store::CachedModelChoice> = choices
+            .iter()
+            .map(|choice| state_store::CachedModelChoice {
+                value: choice.value.0.to_string(),
+                name: choice.name.clone(),
+            })
+            .collect();
+        if self
+            .ui_state
+            .set_known_models(provider_config_key(agent), mapped)
+        {
+            self.schedule_ui_state_save(cx);
+        }
+    }
+
+    fn probe_codex_models_for_settings(&mut self, cx: &mut Context<Self>) {
+        if self.settings.codex_models_probing || !self.settings.can_probe_provider(Agent::CodexChat)
+        {
+            return;
+        }
+        self.settings.codex_models_probing = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let probed = cx
+                .background_executor()
+                .spawn(async move { crate::codex_chat::probe_models() })
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                s.settings.codex_models_probing = false;
+                if let Ok(config) = probed
+                    && let Some(model_opt) = config
+                        .iter()
+                        .find(|opt| opt.category == Some(SessionConfigOptionCategory::Model))
+                    && let SessionConfigKind::Select(select) = &model_opt.kind
+                {
+                    let choices: Vec<SessionConfigSelectOption> = match &select.options {
+                        SessionConfigSelectOptions::Ungrouped(v) => v.clone(),
+                        SessionConfigSelectOptions::Grouped(g) => {
+                            g.iter().flat_map(|grp| grp.options.clone()).collect()
+                        }
+                        _ => Vec::new(),
+                    };
+                    s.cache_discovered_models(Agent::CodexChat, &choices, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn open_settings(&mut self, page: Option<Page>, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(page) = page {
             self.settings.page = page;
@@ -361,6 +603,13 @@ impl Workspace {
         self.settings.focus.focus(w, cx);
         if self.settings.page == Page::Providers {
             self.refresh_providers(cx);
+        } else if self.settings.page == Page::General
+            && !self
+                .ui_state
+                .known_models
+                .contains_key(provider_config_key(Agent::CodexChat))
+        {
+            self.probe_codex_models_for_settings(cx);
         }
         cx.notify();
     }
@@ -371,6 +620,10 @@ impl Workspace {
 
     pub(super) fn open_providers_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.open_settings(Some(Page::Providers), w, cx);
+    }
+
+    pub(super) fn open_about_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings(Some(Page::About), w, cx);
     }
 
     fn close_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -465,11 +718,36 @@ impl Workspace {
                                             surfaces.sub
                                         }))
                                         .accessibility_label(name)
-                                        .child(div().flex_1().child(name))
+                                        .child(
+                                            row()
+                                                .flex_1()
+                                                .justify_between()
+                                                .gap_2()
+                                                .child(div().flex_1().child(name))
+                                                .when(
+                                                    page == Page::About
+                                                        && self.has_available_update(),
+                                                    |r| {
+                                                        r.child(
+                                                            div()
+                                                                .size(px(6.))
+                                                                .rounded_full()
+                                                                .flex_shrink_0()
+                                                                .bg(cx.theme().ring),
+                                                        )
+                                                    },
+                                                ),
+                                        )
                                         .on_click(cx.listener(move |s, _, _, cx| {
                                             s.settings.page = page;
                                             if page == Page::Providers {
                                                 s.refresh_providers(cx);
+                                            } else if page == Page::General
+                                                && !s.ui_state.known_models.contains_key(
+                                                    provider_config_key(Agent::CodexChat),
+                                                )
+                                            {
+                                                s.probe_codex_models_for_settings(cx);
                                             }
                                             cx.notify();
                                         }))
@@ -551,6 +829,193 @@ impl Workspace {
                 general.escape_stops_agent = *enabled;
                 s.update_general(general, w, cx);
             }));
+        let defaults = self.settings.chat_defaults.clone();
+        let default_full_access = Switch::new("settings-default-full-access")
+            .accessibility_label("新建会话默认完全访问")
+            .checked(defaults.default_full_access)
+            .color(cx.theme().ring)
+            .on_change(cx.listener(|s, enabled: &bool, _, cx| {
+                let mut next = s.settings.chat_defaults.clone();
+                next.default_full_access = *enabled;
+                s.update_chat_defaults(next, cx);
+            }));
+
+        let weak_thought = cx.weak_entity();
+        let current_thought = defaults.default_thought_level;
+        let thought_dropdown = Button::new("settings-default-thought")
+            .min_w(px(156.))
+            .h(px(32.))
+            .bg(cx.theme().secondary)
+            .border_color(cx.theme().input)
+            .dropdown_caret(true)
+            .label(current_thought.label())
+            .accessibility_label(format!("默认思考程度 · {}", current_thought.label()))
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+                for level in DefaultThoughtLevel::ALL {
+                    let weak = weak_thought.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(level.label())
+                            .checked(current_thought == level)
+                            .on_click(move |_, _, cx| {
+                                let _ = weak.update(cx, |s, cx| {
+                                    let mut next = s.settings.chat_defaults.clone();
+                                    next.default_thought_level = level;
+                                    s.update_chat_defaults(next, cx);
+                                });
+                            }),
+                    );
+                }
+                menu
+            });
+
+        let enabled_agents: Vec<Agent> = Agent::ALL
+            .into_iter()
+            .filter(|agent| self.settings.provider_enabled(*agent))
+            .collect();
+        let model_rows: Vec<Div> = enabled_agents
+            .into_iter()
+            .enumerate()
+            .map(|(idx, agent)| {
+                let key = provider_config_key(agent);
+                let choices = self
+                    .ui_state
+                    .known_models
+                    .get(key)
+                    .cloned()
+                    .unwrap_or_default();
+                let current_val = defaults.default_model(agent).map(str::to_owned);
+                let current_label = match &current_val {
+                    None => "跟随供应商默认".to_owned(),
+                    Some(val) => choices
+                        .iter()
+                        .find(|c| c.value.eq_ignore_ascii_case(val))
+                        .map_or_else(|| val.clone(), |c| c.name.clone()),
+                };
+                let tip_label = current_label.clone();
+                let weak_model = cx.weak_entity();
+                let is_codex = agent == Agent::CodexChat;
+                let probing_codex = is_codex && self.settings.codex_models_probing;
+
+                let dropdown_label = if probing_codex && choices.is_empty() && current_val.is_none()
+                {
+                    "读取模型列表中…".to_owned()
+                } else {
+                    current_label
+                };
+                let dropdown_choices = choices.clone();
+                let current_val_menu = current_val.clone();
+                let dropdown = Button::new(SharedString::from(format!("settings-model-{key}")))
+                    .min_w(px(176.))
+                    .max_w(px(240.))
+                    .h(px(32.))
+                    .bg(cx.theme().secondary)
+                    .border_color(cx.theme().input)
+                    .dropdown_caret(true)
+                    .tooltip(tip_label)
+                    .accessibility_label(format!("{} 默认模型 · {dropdown_label}", agent.name()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_left()
+                            .child(dropdown_label),
+                    )
+                    .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+                        let weak_reset = weak_model.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new("跟随供应商默认")
+                                .checked(current_val_menu.is_none())
+                                .on_click(move |_, _, cx| {
+                                    let _ = weak_reset.update(cx, |s, cx| {
+                                        let mut next = s.settings.chat_defaults.clone();
+                                        next.set_default_model(agent, None);
+                                        s.update_chat_defaults(next, cx);
+                                    });
+                                }),
+                        );
+                        if dropdown_choices.is_empty() {
+                            menu = menu.separator().label(if is_codex {
+                                "点击右侧刷新按钮或新建一次 Codex 会话以载入模型"
+                            } else {
+                                "打开一次该供应商会话后将自动载入可选模型"
+                            });
+                        } else {
+                            menu = menu.separator();
+                            for choice in &dropdown_choices {
+                                let weak = weak_model.clone();
+                                let value = choice.value.clone();
+                                let checked = current_val_menu
+                                    .as_deref()
+                                    .is_some_and(|v| v.eq_ignore_ascii_case(&value));
+                                menu = menu.item(
+                                    PopupMenuItem::new(choice.name.clone())
+                                        .checked(checked)
+                                        .on_click(move |_, _, cx| {
+                                            let _ = weak.update(cx, |s, cx| {
+                                                let mut next = s.settings.chat_defaults.clone();
+                                                next.set_default_model(agent, Some(value.clone()));
+                                                s.update_chat_defaults(next, cx);
+                                            });
+                                        }),
+                                );
+                            }
+                        }
+                        menu
+                    });
+
+                let right_controls = row()
+                    .gap_1p5()
+                    .items_center()
+                    .when(is_codex, |r| {
+                        r.child(
+                            Button::new("settings-refresh-codex-models")
+                                .ghost()
+                                .icon(gpui::assets::IconName::RefreshCw)
+                                .size(px(30.))
+                                .rounded(px(8.))
+                                .tooltip("刷新 Codex 可选模型列表")
+                                .accessibility_label("刷新 Codex 可选模型列表")
+                                .disabled(probing_codex)
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    s.probe_codex_models_for_settings(cx);
+                                })),
+                        )
+                    })
+                    .child(dropdown);
+
+                let subtitle = if choices.is_empty() {
+                    if is_codex {
+                        "尚未缓存模型列表，可点击刷新按钮获取"
+                    } else {
+                        "打开一次该供应商会话后自动载入可选模型"
+                    }
+                } else {
+                    "新建该供应商会话时自动切换为所选模型"
+                };
+
+                let row_el = settings_row(
+                    col()
+                        .gap_1()
+                        .child(
+                            row()
+                                .gap_1p5()
+                                .items_center()
+                                .child(agent_icon(agent, cx).with_size(px(14.)))
+                                .child(option_label(agent.name())),
+                        )
+                        .child(hint(subtitle, cx)),
+                    right_controls,
+                )
+                .min_h(px(62.));
+                if idx > 0 {
+                    row_el.border_t_1().border_color(cx.theme().border)
+                } else {
+                    row_el
+                }
+            })
+            .collect();
+
         col()
             .w_full()
             .max_w(px(720.))
@@ -586,6 +1051,43 @@ impl Workspace {
                         .border_color(cx.theme().border),
                     ),
             )
+            .child(hint("新会话默认配置", cx).font_weight(FontWeight::SEMIBOLD))
+            .child(
+                col()
+                    .px_4()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(Surfaces::new(cx).card)
+                    .child(option_row_with_hint(
+                        "默认「完全访问」权限",
+                        "新建会话自动切换为「完全访问」（若供应商无该档位则自动使用自动审批）；仅作用于新会话，不覆盖历史会话。",
+                        default_full_access,
+                        cx,
+                    ))
+                    .child(
+                        option_row_with_hint(
+                            "默认思考程度",
+                            "新建会话自动应用该思考程度；若所选模型不支持此档位，将自动匹配最接近的可用档位。",
+                            thought_dropdown,
+                            cx,
+                        )
+                        .border_t_1()
+                        .border_color(cx.theme().border),
+                    ),
+            )
+            .when(!model_rows.is_empty(), |d| {
+                d.child(hint("各供应商默认模型", cx).font_weight(FontWeight::SEMIBOLD))
+                    .child(
+                        col()
+                            .px_4()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .bg(Surfaces::new(cx).card)
+                            .children(model_rows),
+                    )
+            })
             .when_some(self.settings.error.as_ref(), |d, err| {
                 d.child(error_message("settings-error", err, cx))
             })
@@ -942,12 +1444,17 @@ impl Workspace {
                     .child(
                         option_row(
                             "支持的运行时",
-                            hint("Codex、Antigravity、PowerShell", cx).text_sm(),
+                            hint("Codex、Antigravity、OpenCode、CodeBuddy、PowerShell", cx)
+                                .text_sm(),
                         )
                         .border_t_1()
                         .border_color(cx.theme().border),
                     ),
             )
+            .child(self.update_section(cx))
+            .when_some(self.settings.error.as_ref(), |d, err| {
+                d.child(error_message("settings-error", err, cx))
+            })
     }
 }
 
@@ -963,6 +1470,8 @@ fn option_row_with_hint(
 ) -> Div {
     settings_row(
         col()
+            .flex_1()
+            .min_w_0()
             .gap_1()
             .child(option_label(label))
             .child(hint(description, cx)),
@@ -973,13 +1482,15 @@ fn option_row_with_hint(
 
 fn settings_row(label: impl IntoElement, control: impl IntoElement) -> Div {
     row()
+        .w_full()
+        .min_w_0()
         .min_h(px(56.))
         .py_2()
-        .gap_2()
+        .gap_4()
         .justify_between()
         .text_sm()
-        .child(label)
-        .child(control)
+        .child(div().flex_1().min_w_0().child(label))
+        .child(div().flex_shrink_0().child(control))
 }
 
 fn option_label(label: &'static str) -> Stateful<Div> {
@@ -990,4 +1501,89 @@ fn option_label(label: &'static str) -> Stateful<Div> {
         .aria_value(label)
         .font_weight(FontWeight::MEDIUM)
         .child(label)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Agent, ChatDefaults, DefaultThoughtLevel, SessionConfigSelectOption,
+        match_full_access_choice,
+    };
+
+    fn opt(value: &str, name: &str) -> SessionConfigSelectOption {
+        SessionConfigSelectOption::new(value.to_owned(), name.to_owned())
+    }
+
+    #[test]
+    fn matches_thought_level_with_graceful_fallback() {
+        let choices = vec![opt("low", "低"), opt("medium", "中"), opt("high", "高")];
+        assert_eq!(DefaultThoughtLevel::Auto.match_choice(&choices), None);
+        assert_eq!(
+            DefaultThoughtLevel::High
+                .match_choice(&choices)
+                .as_ref()
+                .map(|v| v.0.as_ref()),
+            Some("high")
+        );
+        // XHigh falls back cleanly to High when model only supports up to high
+        assert_eq!(
+            DefaultThoughtLevel::XHigh
+                .match_choice(&choices)
+                .as_ref()
+                .map(|v| v.0.as_ref()),
+            Some("high")
+        );
+        // Minimal falls back cleanly to Low
+        assert_eq!(
+            DefaultThoughtLevel::Minimal
+                .match_choice(&choices)
+                .as_ref()
+                .map(|v| v.0.as_ref()),
+            Some("low")
+        );
+    }
+
+    #[test]
+    fn matches_full_access_across_provider_mode_names() {
+        let codex_modes = vec![
+            opt("ask", "ask"),
+            opt("workspace", "workspace"),
+            opt("full-access", "full-access"),
+        ];
+        assert_eq!(
+            match_full_access_choice(&codex_modes)
+                .as_ref()
+                .map(|v| v.0.as_ref()),
+            Some("full-access")
+        );
+
+        let acp_modes = vec![opt("default", "默认"), opt("auto", "自动审批")];
+        assert_eq!(
+            match_full_access_choice(&acp_modes)
+                .as_ref()
+                .map(|v| v.0.as_ref()),
+            Some("auto")
+        );
+    }
+
+    #[test]
+    fn chat_defaults_roundtrip_per_provider_models() {
+        let mut defaults = ChatDefaults {
+            default_full_access: true,
+            default_thought_level: DefaultThoughtLevel::High,
+            ..Default::default()
+        };
+        defaults.set_default_model(Agent::CodexChat, Some("gpt-5.4".into()));
+        defaults.set_default_model(Agent::AntigravityChat, Some("claude-sonnet".into()));
+
+        let json = serde_json::to_string(&defaults).unwrap();
+        let restored: ChatDefaults = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored, defaults);
+        assert_eq!(restored.default_model(Agent::CodexChat), Some("gpt-5.4"));
+        assert_eq!(
+            restored.default_model(Agent::AntigravityChat),
+            Some("claude-sonnet")
+        );
+        assert_eq!(restored.default_model(Agent::OpenCodeChat), None);
+    }
 }

@@ -299,87 +299,29 @@ impl Workspace {
         }
     }
 
-    pub(super) fn diff(&self, cx: &Context<Self>) -> Div {
-        let v = &self.view;
+    pub(super) fn diff(&self, viewport_h: f32, cx: &Context<Self>) -> Div {
+        let compact = viewport_h < 680.;
         let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
-        let unique_changes = v.files.chunk_by(|a, b| a.path == b.path).count();
-        let has_staged = v.files.iter().any(|f| f.area == Area::Staged);
-        let has_unstaged = v.files.iter().any(|f| f.area != Area::Staged);
-        let workspace_id = v.library.workspace().map(|w| w.id.clone());
-        let selected_file = v.file.clone();
-        let weak = cx.weak_entity();
-        let branches = v.branches.clone();
-        let current_branch = v.branch.clone();
-        let branch_button = workspace_id.as_ref().map(|wid| {
-            let wid = wid.clone();
-            let weak = weak.clone();
-            let current = current_branch.clone();
-            let branch_label = if current.is_empty() {
-                "分支".to_owned()
-            } else {
-                current.clone()
-            };
-            Button::new("review-branch-switch")
-                .ghost()
-                .small()
-                .h(px(26.))
-                .px_2()
-                .rounded(px(7.))
-                .bg(surfaces.over)
-                .border_1()
-                .border_color(surfaces.line)
-                .disabled(self.is_processing() || self.tx.is_none())
-                .tooltip(format!("切换分支 · 当前 {branch_label}"))
-                .accessibility_label(format!("切换分支 · {branch_label}"))
-                .child(
-                    row()
-                        .gap_1()
-                        .text_xs()
-                        .font_family(MONO)
-                        .text_color(surfaces.soft)
-                        .child(Icon::new(Asset::GitBranch).with_size(px(12.)))
-                        .child(div().max_w(px(96.)).truncate().child(branch_label))
-                        .child(Icon::new(Asset::ChevronDown).with_size(px(11.))),
-                )
-                .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
-                    for branch in &branches {
-                        let is_current = branch == &current;
-                        let target = branch.clone();
-                        let wid = wid.clone();
-                        let weak = weak.clone();
-                        let mut item = PopupMenuItem::new(branch.clone()).checked(is_current);
-                        if !is_current {
-                            item = item.on_click(move |_, w, cx| {
-                                let _ = weak.update(cx, |s, cx| {
-                                    s.click(
-                                        Click::Run(Command::CheckoutBranch(
-                                            wid.clone(),
-                                            target.clone(),
-                                            false,
-                                        )),
-                                        w,
-                                        cx,
-                                    )
-                                });
-                            });
-                        }
-                        menu = menu.item(item);
-                    }
-                    if !branches.is_empty() {
-                        menu = menu.separator();
-                    }
-                    let wid_new = wid.clone();
-                    let weak_new = weak.clone();
-                    menu.item(PopupMenuItem::new("新建分支…").icon(Asset::Plus).on_click(
-                        move |_, w, cx| {
-                            let _ = weak_new.update(cx, |s, cx| {
-                                s.click(Click::Form(Form::NewBranch(wid_new.clone())), w, cx)
-                            });
-                        },
-                    ))
-                })
-        });
-        let header = row()
+        let workspace_id = self.view.library.workspace().map(|w| w.id.as_str());
+        col()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .child(self.review_header(workspace_id, &surfaces, cx))
+            .map(|panel| self.review_changes(panel, viewport_h, workspace_id, &surfaces, cx))
+            .when_some(workspace_id, |panel, wid| {
+                panel.child(self.review_commit_controls(wid, compact, &surfaces, cx))
+            })
+    }
+
+    fn review_header(
+        &self,
+        workspace_id: Option<&str>,
+        surfaces: &Surfaces,
+        cx: &Context<Self>,
+    ) -> Div {
+        let unique_changes = self.view.files.chunk_by(|a, b| a.path == b.path).count();
+        row()
             .flex_shrink_0()
             .px_3p5()
             .pt_3()
@@ -403,782 +345,971 @@ impl Workspace {
                         .child(unique_changes.to_string()),
                 )
             })
-            .children(branch_button)
+            .children(workspace_id.map(|wid| self.review_branch_button(wid, surfaces, cx)))
             .child(div().flex_1())
-            .when_some(workspace_id.as_ref(), |d, wid| {
-                d.child(
-                    self.toolbar_button(
-                        "review-pull",
-                        "拉取远端（git pull --ff-only）",
-                        Asset::ArrowDown,
-                        Click::Run(Command::GitPull(wid.clone())),
-                        cx,
-                    )
-                    .small()
-                    .size(px(26.))
-                    .rounded(px(7.)),
-                )
-                .child(
-                    self.toolbar_button(
-                        "review-push",
-                        "推送到远端（git push）",
-                        Asset::ArrowUp,
-                        Click::Run(Command::GitPush(wid.clone())),
-                        cx,
-                    )
-                    .small()
-                    .size(px(26.))
-                    .rounded(px(7.)),
-                )
+            .when_some(workspace_id, |d, wid| {
+                d.children(self.review_sync_buttons(wid, surfaces, cx))
             })
             .child(
-                self.toolbar_button(
-                    "review-refresh",
-                    "刷新变更",
-                    Asset::RefreshCw,
-                    Click::Run(Command::RefreshGit),
-                    cx,
-                )
-                .small()
-                .size(px(26.))
-                .rounded(px(7.)),
-            )
-            .child(
-                Button::new("review-actions")
+                Button::new("review-refresh")
                     .ghost()
                     .small()
                     .size(px(26.))
                     .rounded(px(7.))
-                    .icon(Asset::Ellipsis)
-                    .tooltip("变更操作")
-                    .accessibility_label("变更操作")
+                    .icon(Asset::RefreshCw)
+                    .tooltip("刷新变更并获取远端更新")
+                    .accessibility_label("刷新变更并获取远端更新")
                     .disabled(self.is_processing() || self.tx.is_none())
-                    .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
-                        if let Some(wid) = &workspace_id {
-                            if has_unstaged {
-                                let wid = wid.clone();
-                                let weak = weak.clone();
-                                menu = menu.item(
-                                    PopupMenuItem::new("暂存全部变更")
-                                        .icon(Asset::Plus)
-                                        .on_click(move |_, w, cx| {
-                                            let _ = weak.update(cx, |s, cx| {
-                                                s.click(
-                                                    Click::Run(Command::StageAll(wid.clone())),
-                                                    w,
-                                                    cx,
-                                                )
-                                            });
-                                        }),
-                                );
-                            }
-                            if has_staged {
-                                let wid = wid.clone();
-                                let weak = weak.clone();
-                                menu = menu.item(
-                                    PopupMenuItem::new("取消全部暂存")
-                                        .icon(Asset::Minus)
-                                        .on_click(move |_, w, cx| {
-                                            let _ = weak.update(cx, |s, cx| {
-                                                s.click(
-                                                    Click::Run(Command::UnstageAll(wid.clone())),
-                                                    w,
-                                                    cx,
-                                                )
-                                            });
-                                        }),
-                                );
-                            }
-                        }
-                        if let (Some(wid), Some(file)) = (&workspace_id, &selected_file) {
-                            let label = if file.area == Area::Staged {
-                                "取消暂存当前文件"
-                            } else {
-                                "暂存当前文件"
-                            };
-                            let wid_stage = wid.clone();
-                            let file_stage = file.clone();
-                            let weak_stage = weak.clone();
-                            menu =
-                                menu.item(PopupMenuItem::new(label).on_click(move |_, w, cx| {
-                                    let _ = weak_stage.update(cx, |s, cx| {
+                    .on_click(cx.listener(|s, _, w, cx| {
+                        s.click(Click::Run(Command::RefreshGit), w, cx);
+                        s.maybe_auto_fetch_git(true, cx);
+                    })),
+            )
+            .child(self.review_actions(workspace_id, cx))
+    }
+
+    fn review_branch_button(
+        &self,
+        wid: &str,
+        surfaces: &Surfaces,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let wid = wid.to_owned();
+        let weak = cx.weak_entity();
+        let branches = self.view.branches.clone();
+        let current = self.view.branch.clone();
+        let branch_label = if current.is_empty() {
+            "分支".to_owned()
+        } else {
+            current.clone()
+        };
+        Button::new("review-branch-switch")
+            .ghost()
+            .small()
+            .h(px(26.))
+            .px_2()
+            .rounded(px(7.))
+            .bg(surfaces.over)
+            .border_1()
+            .border_color(surfaces.line)
+            .disabled(self.is_processing() || self.tx.is_none())
+            .tooltip(format!("切换分支 · 当前 {branch_label}"))
+            .accessibility_label(format!("切换分支 · {branch_label}"))
+            .child(
+                row()
+                    .gap_1()
+                    .text_xs()
+                    .font_family(MONO)
+                    .text_color(surfaces.soft)
+                    .child(Icon::new(Asset::GitBranch).with_size(px(12.)))
+                    .child(div().max_w(px(96.)).truncate().child(branch_label))
+                    .child(Icon::new(Asset::ChevronDown).with_size(px(11.))),
+            )
+            .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
+                for branch in &branches {
+                    let is_current = branch == &current;
+                    let target = branch.clone();
+                    let wid = wid.clone();
+                    let weak = weak.clone();
+                    let mut item = PopupMenuItem::new(branch.clone()).checked(is_current);
+                    if !is_current {
+                        item = item.on_click(move |_, w, cx| {
+                            let _ = weak.update(cx, |s, cx| {
+                                s.click(
+                                    Click::Run(Command::CheckoutBranch(
+                                        wid.clone(),
+                                        target.clone(),
+                                        false,
+                                    )),
+                                    w,
+                                    cx,
+                                )
+                            });
+                        });
+                    }
+                    menu = menu.item(item);
+                }
+                if !branches.is_empty() {
+                    menu = menu.separator();
+                }
+                let wid_new = wid.clone();
+                let weak_new = weak.clone();
+                menu.item(PopupMenuItem::new("新建分支…").icon(Asset::Plus).on_click(
+                    move |_, w, cx| {
+                        let _ = weak_new.update(cx, |s, cx| {
+                            s.click(Click::Form(Form::NewBranch(wid_new.clone())), w, cx)
+                        });
+                    },
+                ))
+            })
+    }
+
+    fn review_sync_buttons(
+        &self,
+        wid: &str,
+        surfaces: &Surfaces,
+        cx: &Context<Self>,
+    ) -> [Button; 2] {
+        let v = &self.view;
+        let upstream = v.sync.upstream.as_deref();
+        let behind = v.sync.behind;
+        let ahead = v.sync.ahead;
+        let fetching = self.review_fetching.as_ref() == v.work_dir.as_ref() && v.work_dir.is_some();
+        let pull_tooltip = match (upstream, behind, fetching) {
+            (Some(u), n, _) if n > 0 => {
+                format!("有 {n} 个远端提交待拉取（{u} · git pull --ff-only）")
+            }
+            (Some(u), _, true) => {
+                format!("正在获取远端更新（{u}）…")
+            }
+            (Some(u), _, false) => {
+                format!("拉取远端（已与 {u} 同步 · git pull --ff-only）")
+            }
+            (None, _, true) => "正在检查远端更新…".into(),
+            (None, _, false) => "拉取远端（当前分支未关联上游 · git pull --ff-only）".into(),
+        };
+        let push_tooltip = match (upstream, ahead) {
+            (Some(u), n) if n > 0 => {
+                format!("有 {n} 个本地提交待推送（{u} · git push）")
+            }
+            (None, n) if n > 0 => {
+                format!("有 {n} 个本地提交尚未推送到远端（当前分支未关联上游 · git push）")
+            }
+            (Some(u), _) => format!("推送到远端（已与 {u} 同步 · git push）"),
+            (None, _) => "推送到远端（当前分支未关联上游 · git push）".into(),
+        };
+        let busy = self.is_processing() || self.tx.is_none();
+        let sync_btn = |id: &'static str,
+                        tooltip: String,
+                        icon: Asset,
+                        count: usize,
+                        action: Click| {
+            let has_pending = count > 0;
+            Button::new(id)
+                .ghost()
+                .small()
+                .h(px(26.))
+                .when(has_pending, |b| {
+                    b.px_1p5()
+                        .bg(surfaces.tint)
+                        .border_1()
+                        .border_color(surfaces.accent_edge)
+                })
+                .when(!has_pending, |b| b.w(px(26.)))
+                .rounded(px(7.))
+                .disabled(busy)
+                .accessibility_label(tooltip.clone())
+                .tooltip(tooltip)
+                .child(
+                    row()
+                        .justify_center()
+                        .gap(px(2.))
+                        .text_color(if has_pending {
+                            cx.theme().ring
+                        } else {
+                            surfaces.soft
+                        })
+                        .child(Icon::new(icon).with_size(px(if has_pending { 13. } else { 14. })))
+                        .when(has_pending, |r| {
+                            r.child(
+                                div()
+                                    .font_family(MONO)
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(count.to_string()),
+                            )
+                        }),
+                )
+                .on_click(cx.listener(move |s, _, w, cx| s.click(action.clone(), w, cx)))
+        };
+        [
+            sync_btn(
+                "review-pull",
+                pull_tooltip,
+                Asset::ArrowDown,
+                behind,
+                Click::Run(Command::GitPull(wid.to_owned())),
+            ),
+            sync_btn(
+                "review-push",
+                push_tooltip,
+                Asset::ArrowUp,
+                ahead,
+                Click::Run(Command::GitPush(wid.to_owned())),
+            ),
+        ]
+    }
+
+    fn review_actions(&self, workspace_id: Option<&str>, cx: &Context<Self>) -> impl IntoElement {
+        let v = &self.view;
+        let has_staged = v.files.iter().any(|f| f.area == Area::Staged);
+        let has_unstaged = v.files.iter().any(|f| f.area != Area::Staged);
+        let workspace_id = workspace_id.map(str::to_owned);
+        let selected_file = v.file.clone();
+        let weak = cx.weak_entity();
+        Button::new("review-actions")
+            .ghost()
+            .small()
+            .size(px(26.))
+            .rounded(px(7.))
+            .icon(Asset::Ellipsis)
+            .tooltip("变更操作")
+            .accessibility_label("变更操作")
+            .disabled(self.is_processing() || self.tx.is_none())
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+                if let Some(wid) = &workspace_id {
+                    let wid_fetch = wid.clone();
+                    let weak_fetch = weak.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new("获取远端更新（git fetch）")
+                            .icon(Asset::CloudDownload)
+                            .on_click(move |_, w, cx| {
+                                let _ = weak_fetch.update(cx, |s, cx| {
+                                    s.click(Click::Run(Command::GitFetch(wid_fetch.clone())), w, cx)
+                                });
+                            }),
+                    );
+                    if has_unstaged {
+                        let wid = wid.clone();
+                        let weak = weak.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new("暂存全部变更")
+                                .icon(Asset::Plus)
+                                .on_click(move |_, w, cx| {
+                                    let _ = weak.update(cx, |s, cx| {
+                                        s.click(Click::Run(Command::StageAll(wid.clone())), w, cx)
+                                    });
+                                }),
+                        );
+                    }
+                    if has_staged {
+                        let wid = wid.clone();
+                        let weak = weak.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new("取消全部暂存")
+                                .icon(Asset::Minus)
+                                .on_click(move |_, w, cx| {
+                                    let _ = weak.update(cx, |s, cx| {
+                                        s.click(Click::Run(Command::UnstageAll(wid.clone())), w, cx)
+                                    });
+                                }),
+                        );
+                    }
+                }
+                if let (Some(wid), Some(file)) = (&workspace_id, &selected_file) {
+                    let label = if file.area == Area::Staged {
+                        "取消暂存当前文件"
+                    } else {
+                        "暂存当前文件"
+                    };
+                    let wid_stage = wid.clone();
+                    let file_stage = file.clone();
+                    let weak_stage = weak.clone();
+                    menu = menu.item(PopupMenuItem::new(label).on_click(move |_, w, cx| {
+                        let _ = weak_stage.update(cx, |s, cx| {
+                            s.click(
+                                Click::Run(Command::Stage(wid_stage.clone(), file_stage.clone())),
+                                w,
+                                cx,
+                            )
+                        });
+                    }));
+                    if file.area != Area::Staged {
+                        let wid_discard = wid.clone();
+                        let file_discard = file.clone();
+                        let weak_discard = weak.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new("丢弃当前文件改动")
+                                .icon(Asset::Undo2)
+                                .on_click(move |_, w, cx| {
+                                    let _ = weak_discard.update(cx, |s, cx| {
                                         s.click(
-                                            Click::Run(Command::Stage(
-                                                wid_stage.clone(),
-                                                file_stage.clone(),
+                                            Click::Form(Form::DiscardFiles(
+                                                wid_discard.clone(),
+                                                vec![file_discard.clone()],
                                             )),
                                             w,
                                             cx,
                                         )
                                     });
-                                }));
-                            if file.area != Area::Staged {
-                                let wid_discard = wid.clone();
-                                let file_discard = file.clone();
-                                let weak_discard = weak.clone();
-                                menu = menu.item(
-                                    PopupMenuItem::new("丢弃当前文件改动")
-                                        .icon(Asset::Undo2)
-                                        .on_click(move |_, w, cx| {
-                                            let _ = weak_discard.update(cx, |s, cx| {
-                                                s.click(
-                                                    Click::Form(Form::DiscardFiles(
-                                                        wid_discard.clone(),
-                                                        vec![file_discard.clone()],
-                                                    )),
-                                                    w,
-                                                    cx,
-                                                )
-                                            });
-                                        }),
-                                );
-                            }
-                        }
-                        if let Some(wid) = &workspace_id {
-                            let wid = wid.clone();
-                            let weak = weak.clone();
-                            menu = menu.separator().item(
-                                PopupMenuItem::new("核对并提交")
-                                    .icon(Asset::GitCommitHorizontal)
-                                    .on_click(move |_, w, cx| {
-                                        let _ = weak.update(cx, |s, cx| {
-                                            s.click(Click::Run(Command::Review(wid.clone())), w, cx)
-                                        });
-                                    }),
-                            );
-                        }
-                        let weak_refresh = weak.clone();
-                        menu.item(
-                            PopupMenuItem::new("刷新变更")
-                                .icon(Asset::RefreshCw)
-                                .on_click(move |_, w, cx| {
-                                    let _ = weak_refresh.update(cx, |s, cx| {
-                                        s.click(Click::Run(Command::RefreshGit), w, cx)
-                                    });
                                 }),
-                        )
-                    }),
-            );
-
-        col()
-            .flex_1()
-            .min_h_0()
-            .min_w_0()
-            .child(header)
-            .map(|panel| {
-                if v.files.is_empty() {
-                    return panel.child(
-                        col().flex_1().justify_center().items_center().gap_2().when(
-                            v.git_error.is_empty(),
-                            |d| {
-                                d.child(
-                                    Icon::new(Asset::CircleCheck)
-                                        .with_size(px(26.))
-                                        .text_color(surfaces.positive),
-                                )
-                                .child(hint("工作树干净", cx))
-                            },
-                        ),
+                        );
+                    }
+                }
+                if let Some(wid) = &workspace_id {
+                    let wid = wid.clone();
+                    let weak = weak.clone();
+                    menu = menu.separator().item(
+                        PopupMenuItem::new("核对并提交")
+                            .icon(Asset::GitCommitHorizontal)
+                            .on_click(move |_, w, cx| {
+                                let _ = weak.update(cx, |s, cx| {
+                                    s.click(Click::Run(Command::Review(wid.clone())), w, cx)
+                                });
+                            }),
                     );
                 }
-                let workspace_id_for_groups = v.library.workspace().map(|w| w.id.clone());
-                let checked_items: Vec<Change> = v
-                    .files
-                    .iter()
-                    .filter(|f| self.review_selected.contains(*f))
-                    .cloned()
-                    .collect();
-                let batch_bar = (!checked_items.is_empty()).then(|| {
-                    let wid = workspace_id_for_groups.clone();
-                    let unstaged_files: Vec<Change> = checked_items
-                        .iter()
-                        .filter(|f| f.area != Area::Staged)
-                        .cloned()
-                        .collect();
-                    let unstaged_paths: Vec<String> =
-                        unstaged_files.iter().map(|f| f.path.clone()).collect();
-                    let staged_paths: Vec<String> = checked_items
-                        .iter()
-                        .filter(|f| f.area == Area::Staged)
-                        .map(|f| f.path.clone())
-                        .collect();
-                    let total_checked = checked_items.len();
-                    let busy = self.is_processing() || self.tx.is_none();
-                    row()
-                        .flex_shrink_0()
-                        .mx_3()
-                        .mb_1p5()
-                        .px_2p5()
-                        .py_1p5()
-                        .gap_1p5()
-                        .flex_wrap()
-                        .rounded(px(10.))
-                        .bg(surfaces.tint)
+                let weak_refresh = weak.clone();
+                menu.item(
+                    PopupMenuItem::new("刷新变更")
+                        .icon(Asset::RefreshCw)
+                        .on_click(move |_, w, cx| {
+                            let _ = weak_refresh.update(cx, |s, cx| {
+                                s.click(Click::Run(Command::RefreshGit), w, cx);
+                                s.maybe_auto_fetch_git(true, cx);
+                            });
+                        }),
+                )
+            })
+    }
+
+    fn review_changes(
+        &self,
+        panel: Div,
+        viewport_h: f32,
+        workspace_id: Option<&str>,
+        surfaces: &Surfaces,
+        cx: &Context<Self>,
+    ) -> Div {
+        let v = &self.view;
+        if v.files.is_empty() {
+            return panel.child(col().flex_1().justify_center().items_center().gap_2().when(
+                v.git_error.is_empty(),
+                |d| {
+                    d.child(
+                        Icon::new(Asset::CircleCheck)
+                            .with_size(px(26.))
+                            .text_color(surfaces.positive),
+                    )
+                    .child(hint("工作树干净", cx))
+                },
+            ));
+        }
+        let mut files = col().id("git-files").relative().px_3().pb_2().gap_2();
+        for area in [Area::Staged, Area::Working, Area::Untracked] {
+            let group: Vec<(usize, &Change)> = v
+                .files
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| f.area == area)
+                .collect();
+            if !group.is_empty() {
+                files = files.child(self.review_group(area, group, workspace_id, surfaces, cx));
+            }
+        }
+        let compact = viewport_h < 680.;
+        let files_max_h = if v.file.is_some() {
+            let chrome_h = if compact { 275. } else { 315. };
+            let middle_h = (viewport_h - chrome_h).max(200.);
+            (middle_h * 0.36).clamp(76., 250.)
+        } else {
+            260.
+        };
+        panel
+            .children(self.review_batch_bar(workspace_id, surfaces, cx))
+            .child(
+                scroll_edges::VerticalScroll::new(files)
+                    .track_scroll(&self.panels.file_scroll)
+                    .max_h(px(files_max_h))
+                    .scrollbar(),
+            )
+            .when_some(v.file.as_ref(), |d, f| {
+                d.child(self.review_preview(f, compact, surfaces, cx))
+            })
+    }
+
+    fn review_batch_bar(
+        &self,
+        workspace_id: Option<&str>,
+        surfaces: &Surfaces,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
+        let v = &self.view;
+        let checked_items: Vec<Change> = v
+            .files
+            .iter()
+            .filter(|f| self.review_selected.contains(*f))
+            .cloned()
+            .collect();
+        (!checked_items.is_empty()).then(|| {
+            let unstaged_files: Vec<Change> = checked_items
+                .iter()
+                .filter(|f| f.area != Area::Staged)
+                .cloned()
+                .collect();
+            let unstaged_paths: Vec<String> =
+                unstaged_files.iter().map(|f| f.path.clone()).collect();
+            let staged_paths: Vec<String> = checked_items
+                .iter()
+                .filter(|f| f.area == Area::Staged)
+                .map(|f| f.path.clone())
+                .collect();
+            let total_checked = checked_items.len();
+            let busy = self.is_processing() || self.tx.is_none();
+            row()
+                .flex_shrink_0()
+                .mx_3()
+                .mb_1p5()
+                .px_2p5()
+                .py_1p5()
+                .gap_1p5()
+                .flex_wrap()
+                .rounded(px(10.))
+                .bg(surfaces.tint)
+                .border_1()
+                .border_color(surfaces.accent_edge)
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(cx.theme().foreground)
+                        .child(format!("已选 {total_checked} 项")),
+                )
+                .child(div().flex_1())
+                .when_some(
+                    workspace_id.filter(|_| !unstaged_paths.is_empty()),
+                    |r, wid| {
+                        let wid_stage = wid.to_owned();
+                        let paths_stage = unstaged_paths.clone();
+                        let count = paths_stage.len();
+                        let wid_discard = wid.to_owned();
+                        let files_discard = unstaged_files.clone();
+                        r.child(
+                            Button::new("batch-stage-checked")
+                                .primary()
+                                .xsmall()
+                                .h(px(24.))
+                                .px_2()
+                                .rounded(px(6.))
+                                .disabled(busy)
+                                .label(format!("暂存 ({count})"))
+                                .on_click(cx.listener(move |s, _, w, cx| {
+                                    s.click(
+                                        Click::Run(Command::StageBatch(
+                                            wid_stage.clone(),
+                                            paths_stage.clone(),
+                                        )),
+                                        w,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            Button::new("batch-discard-checked")
+                                .ghost()
+                                .xsmall()
+                                .h(px(24.))
+                                .px_2()
+                                .rounded(px(6.))
+                                .disabled(busy)
+                                .tooltip("批量丢弃选中的未暂存改动")
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(surfaces.negative)
+                                        .child(format!("丢弃 ({count})")),
+                                )
+                                .on_click(cx.listener(move |s, _, w, cx| {
+                                    s.click(
+                                        Click::Form(Form::DiscardFiles(
+                                            wid_discard.clone(),
+                                            files_discard.clone(),
+                                        )),
+                                        w,
+                                        cx,
+                                    );
+                                })),
+                        )
+                    },
+                )
+                .when_some(
+                    workspace_id.filter(|_| !staged_paths.is_empty()),
+                    |r, wid| {
+                        let wid_unstage = wid.to_owned();
+                        let paths_unstage = staged_paths.clone();
+                        let count = paths_unstage.len();
+                        r.child(
+                            Button::new("batch-unstage-checked")
+                                .ghost()
+                                .xsmall()
+                                .h(px(24.))
+                                .px_2()
+                                .rounded(px(6.))
+                                .bg(surfaces.over)
+                                .border_1()
+                                .border_color(surfaces.line)
+                                .disabled(busy)
+                                .label(format!("取消暂存 ({count})"))
+                                .on_click(cx.listener(move |s, _, w, cx| {
+                                    s.click(
+                                        Click::Run(Command::UnstageBatch(
+                                            wid_unstage.clone(),
+                                            paths_unstage.clone(),
+                                        )),
+                                        w,
+                                        cx,
+                                    );
+                                })),
+                        )
+                    },
+                )
+                .child(
+                    Button::new("batch-clear-checked")
+                        .ghost()
+                        .xsmall()
+                        .size(px(22.))
+                        .rounded(px(6.))
+                        .icon(IconName::Close)
+                        .tooltip("取消选择")
+                        .accessibility_label("取消选择")
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.clear_review_selection(cx);
+                        })),
+                )
+        })
+    }
+
+    fn review_group(
+        &self,
+        area: Area,
+        group: Vec<(usize, &Change)>,
+        workspace_id: Option<&str>,
+        surfaces: &Surfaces,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let collapsed = self.review_collapsed.contains(&area);
+        let card_border = if area == Area::Staged {
+            surfaces.positive.opacity(0.32)
+        } else {
+            surfaces.line
+        };
+        col()
+            .id(SharedString::from(format!("review-group-{area:?}")))
+            .w_full()
+            .flex_shrink_0()
+            .rounded(px(11.))
+            .border_1()
+            .border_color(card_border)
+            .bg(surfaces.preview)
+            .overflow_hidden()
+            .child(self.review_group_header(area, &group, workspace_id, surfaces, cx))
+            .when(!collapsed, |card| {
+                card.child(
+                    col().flex_shrink_0().p_1().gap(px(2.)).children(
+                        group
+                            .into_iter()
+                            .map(|(i, f)| self.review_file(i, f, workspace_id, surfaces, cx)),
+                    ),
+                )
+            })
+    }
+
+    fn review_group_header(
+        &self,
+        area: Area,
+        group: &[(usize, &Change)],
+        workspace_id: Option<&str>,
+        surfaces: &Surfaces,
+        cx: &Context<Self>,
+    ) -> Div {
+        let count = group.len();
+        let collapsed = self.review_collapsed.contains(&area);
+        let checked_in_group = group
+            .iter()
+            .filter(|(_, f)| self.review_selected.contains(*f))
+            .count();
+        let all_checked = checked_in_group == count;
+        let accent = area_accent(area, surfaces);
+        let header_bg = if area == Area::Staged {
+            surfaces.positive.opacity(0.08)
+        } else {
+            surfaces.inset
+        };
+        let group_paths: Vec<String> = group.iter().map(|(_, f)| f.path.clone()).collect();
+        let bulk_action = workspace_id.map(|wid| {
+            if area == Area::Staged {
+                (
+                    Asset::Minus,
+                    "全部取消",
+                    "取消暂存本组全部文件",
+                    Command::UnstageBatch(wid.to_owned(), group_paths),
+                )
+            } else {
+                (
+                    Asset::Plus,
+                    "全部暂存",
+                    "暂存本组全部文件",
+                    Command::StageBatch(wid.to_owned(), group_paths),
+                )
+            }
+        });
+        row()
+            .h(px(32.))
+            .flex_shrink_0()
+            .px_2()
+            .gap_1p5()
+            .bg(header_bg)
+            .when(collapsed, |r| r.rounded(px(10.)))
+            .when(!collapsed, |r| {
+                r.rounded_t(px(10.))
+                    .border_b_1()
+                    .border_color(surfaces.line)
+            })
+            .child(
+                row()
+                    .id(SharedString::from(format!("group-toggle-{area:?}")))
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .gap_1p5()
+                    .cursor_pointer()
+                    .tooltip(move |w, cx| {
+                        Tooltip::new(if collapsed {
+                            "点击展开本组"
+                        } else {
+                            "点击折叠本组"
+                        })
+                        .build(w, cx)
+                    })
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.toggle_review_collapse(area, cx);
+                    }))
+                    .child(
+                        Icon::new(if collapsed {
+                            IconName::ChevronRight
+                        } else {
+                            IconName::ChevronDown
+                        })
+                        .with_size(px(13.))
+                        .text_color(surfaces.sub),
+                    )
+                    .child(div().size(px(7.)).rounded_full().flex_shrink_0().bg(accent))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(cx.theme().foreground)
+                            .child(area.title()),
+                    )
+                    .child(
+                        div()
+                            .px_1p5()
+                            .py(px(1.))
+                            .rounded_full()
+                            .bg(accent.opacity(0.14))
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_family(MONO)
+                            .text_color(accent)
+                            .child(count.to_string()),
+                    )
+                    .when(checked_in_group > 0, |r| {
+                        r.child(
+                            div()
+                                .px_1p5()
+                                .py(px(1.))
+                                .rounded_full()
+                                .bg(surfaces.tint)
+                                .text_size(px(10.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(cx.theme().ring)
+                                .child(format!("已选 {checked_in_group}")),
+                        )
+                    }),
+            )
+            .child(
+                Button::new(SharedString::from(format!("group-check-{area:?}")))
+                    .ghost()
+                    .xsmall()
+                    .h(px(22.))
+                    .px_1p5()
+                    .rounded(px(6.))
+                    .when(all_checked, |b| b.bg(surfaces.tint))
+                    .tooltip(if all_checked {
+                        "取消全选本组"
+                    } else {
+                        "全选本组（支持 Shift 连选）"
+                    })
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(if all_checked {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if all_checked {
+                                cx.theme().ring
+                            } else {
+                                surfaces.sub
+                            })
+                            .child(if all_checked {
+                                "取消全选"
+                            } else {
+                                "全选"
+                            }),
+                    )
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.toggle_review_group(area, cx);
+                    })),
+            )
+            .when_some(bulk_action, |r, (icon, label, tip, cmd)| {
+                let is_staged = area == Area::Staged;
+                let pill_bg = if is_staged {
+                    surfaces.over
+                } else {
+                    surfaces.positive.opacity(0.12)
+                };
+                let pill_border = if is_staged {
+                    surfaces.line
+                } else {
+                    surfaces.positive.opacity(0.28)
+                };
+                let pill_fg = if is_staged {
+                    surfaces.soft
+                } else {
+                    surfaces.positive_badge_fg
+                };
+                r.child(
+                    Button::new(SharedString::from(format!("bulk-stage-{area:?}")))
+                        .ghost()
+                        .xsmall()
+                        .h(px(22.))
+                        .px_2()
+                        .rounded(px(6.))
+                        .bg(pill_bg)
                         .border_1()
-                        .border_color(surfaces.accent_edge)
+                        .border_color(pill_border)
+                        .disabled(self.is_processing() || self.tx.is_none())
+                        .tooltip(tip)
+                        .child(
+                            row()
+                                .gap_1()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pill_fg)
+                                .child(Icon::new(icon).with_size(px(11.)))
+                                .child(label),
+                        )
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            s.click(Click::Run(cmd.clone()), w, cx);
+                        })),
+                )
+            })
+    }
+
+    fn review_commit_controls(
+        &self,
+        wid: &str,
+        compact: bool,
+        surfaces: &Surfaces,
+        cx: &Context<Self>,
+    ) -> Div {
+        let v = &self.view;
+        let wid = wid.to_owned();
+        let has_staged = v.files.iter().any(|f| f.area == Area::Staged);
+        col()
+            .flex_shrink_0()
+            .px_3p5()
+            .pt(px(if compact { 6. } else { 10. }))
+            .pb(px(if compact { 10. } else { 14. }))
+            .gap(px(if compact { 6. } else { 8. }))
+            .when(!v.head.is_empty(), |d| {
+                d.child(self.review_commit_history(surfaces, cx))
+            })
+            .child(
+                col()
+                    .rounded(px(12.))
+                    .bg(surfaces.inset)
+                    .border_1()
+                    .border_color(surfaces.line)
+                    .px_2p5()
+                    .pt_1p5()
+                    .pb_1p5()
+                    .gap_1()
+                    .child(
+                        row()
+                            .justify_between()
+                            .gap_2()
+                            .child(div().text_size(px(11.)).text_color(surfaces.mut_fg).child(
+                                if has_staged {
+                                    "提交说明 · 将基于已暂存变更生成"
+                                } else if !v.files.is_empty() {
+                                    "提交说明 · 将基于工作区变更生成"
+                                } else {
+                                    "提交说明"
+                                },
+                            ))
+                            .child(self.ai_commit_button("review-ai-generate", cx)),
+                    )
+                    .child(
+                        Textarea::new(&self.review_message)
+                            .appearance(false)
+                            .aria_label("审查提交说明")
+                            .disabled(self.is_processing() || self.review_ai_generating),
+                    ),
+            )
+            .child(
+                Button::new("review")
+                    .ghost()
+                    .w_full()
+                    .h(px(if compact { 32. } else { 36. }))
+                    .rounded(px(11.))
+                    .bg(surfaces.tint)
+                    .border_1()
+                    .border_color(surfaces.accent_edge)
+                    .disabled(self.is_processing() || self.tx.is_none())
+                    .accessibility_label("核对并提交")
+                    .tooltip("核对已暂存内容并提交更改")
+                    .child(
+                        row()
+                            .gap_2()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(cx.theme().foreground)
+                            .child(
+                                Icon::new(Asset::GitCommitHorizontal)
+                                    .with_size(px(16.))
+                                    .text_color(cx.theme().ring),
+                            )
+                            .child("核对并提交"),
+                    )
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        s.click(Click::Run(Command::Review(wid.clone())), w, cx)
+                    })),
+            )
+    }
+
+    fn review_commit_history(&self, surfaces: &Surfaces, cx: &Context<Self>) -> Popover {
+        let v = &self.view;
+        let commits = v.commits.clone();
+        let popover_bg = cx.theme().popover;
+        let line = surfaces.line;
+        let shadow = Surfaces::pane_shadow(cx);
+        Popover::new("review-commit-history")
+            .anchor(Anchor::BottomLeft)
+            .offset(px(6.))
+            .p_0()
+            .w(px(340.))
+            .bg(popover_bg)
+            .rounded(px(12.))
+            .border_1()
+            .border_color(line)
+            .shadow(shadow)
+            .trigger(
+                Button::new("review-head")
+                    .ghost()
+                    .xsmall()
+                    .w_full()
+                    .h(px(24.))
+                    .px_1()
+                    .rounded(px(6.))
+                    .tooltip(format!("{}\n点击查看最近提交记录", v.head))
+                    .child(
+                        row()
+                            .w_full()
+                            .min_w_0()
+                            .gap_1p5()
+                            .child(
+                                Icon::new(Asset::GitCommitHorizontal)
+                                    .with_size(px(13.))
+                                    .text_color(surfaces.sub),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(surfaces.sub)
+                                    .child(v.head.clone()),
+                            ),
+                    ),
+            )
+            .content(move |_, window, cx| {
+                let surfaces = Surfaces::new(cx);
+                let max_h = (f32::from(window.viewport_size().height) - 220.).clamp(140., 320.);
+                let mut list = col().p_3().gap_1p5().child(
+                    row()
+                        .justify_between()
                         .child(
                             div()
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(cx.theme().foreground)
-                                .child(format!("已选 {total_checked} 项")),
-                        )
-                        .child(div().flex_1())
-                        .when_some(
-                            wid.as_ref().filter(|_| !unstaged_paths.is_empty()),
-                            |r, wid| {
-                                let wid_stage = wid.clone();
-                                let paths_stage = unstaged_paths.clone();
-                                let count = paths_stage.len();
-                                let wid_discard = wid.clone();
-                                let files_discard = unstaged_files.clone();
-                                r.child(
-                                    Button::new("batch-stage-checked")
-                                        .primary()
-                                        .xsmall()
-                                        .h(px(24.))
-                                        .px_2()
-                                        .rounded(px(6.))
-                                        .disabled(busy)
-                                        .label(format!("暂存 ({count})"))
-                                        .on_click(cx.listener(move |s, _, w, cx| {
-                                            s.click(
-                                                Click::Run(Command::StageBatch(
-                                                    wid_stage.clone(),
-                                                    paths_stage.clone(),
-                                                )),
-                                                w,
-                                                cx,
-                                            );
-                                        })),
-                                )
-                                .child(
-                                    Button::new("batch-discard-checked")
-                                        .ghost()
-                                        .xsmall()
-                                        .h(px(24.))
-                                        .px_2()
-                                        .rounded(px(6.))
-                                        .disabled(busy)
-                                        .tooltip("批量丢弃选中的未暂存改动")
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(surfaces.negative)
-                                                .child(format!("丢弃 ({count})")),
-                                        )
-                                        .on_click(cx.listener(move |s, _, w, cx| {
-                                            s.click(
-                                                Click::Form(Form::DiscardFiles(
-                                                    wid_discard.clone(),
-                                                    files_discard.clone(),
-                                                )),
-                                                w,
-                                                cx,
-                                            );
-                                        })),
-                                )
-                            },
-                        )
-                        .when_some(
-                            wid.as_ref().filter(|_| !staged_paths.is_empty()),
-                            |r, wid| {
-                                let wid_unstage = wid.clone();
-                                let paths_unstage = staged_paths.clone();
-                                let count = paths_unstage.len();
-                                r.child(
-                                    Button::new("batch-unstage-checked")
-                                        .ghost()
-                                        .xsmall()
-                                        .h(px(24.))
-                                        .px_2()
-                                        .rounded(px(6.))
-                                        .bg(surfaces.over)
-                                        .border_1()
-                                        .border_color(surfaces.line)
-                                        .disabled(busy)
-                                        .label(format!("取消暂存 ({count})"))
-                                        .on_click(cx.listener(move |s, _, w, cx| {
-                                            s.click(
-                                                Click::Run(Command::UnstageBatch(
-                                                    wid_unstage.clone(),
-                                                    paths_unstage.clone(),
-                                                )),
-                                                w,
-                                                cx,
-                                            );
-                                        })),
-                                )
-                            },
+                                .text_color(surfaces.sub)
+                                .child("最近提交记录"),
                         )
                         .child(
-                            Button::new("batch-clear-checked")
-                                .ghost()
-                                .xsmall()
-                                .size(px(22.))
-                                .rounded(px(6.))
-                                .icon(IconName::Close)
-                                .tooltip("取消选择")
-                                .accessibility_label("取消选择")
-                                .on_click(cx.listener(|s, _, _, cx| {
-                                    s.clear_review_selection(cx);
-                                })),
-                        )
-                });
-                let mut files = col().id("git-files").relative().px_3().pb_2().gap_2();
-                for area in [Area::Staged, Area::Working, Area::Untracked] {
-                    let group: Vec<(usize, &Change)> = v
-                        .files
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, f)| f.area == area)
-                        .collect();
-                    let count = group.len();
-                    if count > 0 {
-                        let collapsed = self.review_collapsed.contains(&area);
-                        let checked_in_group = group
-                            .iter()
-                            .filter(|(_, f)| self.review_selected.contains(*f))
-                            .count();
-                        let all_checked = checked_in_group == count;
-                        let accent = area_accent(area, &surfaces);
-                        let card_border = if area == Area::Staged {
-                            surfaces.positive.opacity(0.32)
-                        } else {
-                            surfaces.line
-                        };
-                        let header_bg = if area == Area::Staged {
-                            surfaces.positive.opacity(0.08)
-                        } else {
-                            surfaces.inset
-                        };
-                        let group_paths: Vec<String> =
-                            group.iter().map(|(_, f)| f.path.clone()).collect();
-                        let bulk_action = workspace_id_for_groups.as_ref().map(|wid| {
-                            if area == Area::Staged {
-                                (
-                                    Asset::Minus,
-                                    "全部取消",
-                                    "取消暂存本组全部文件",
-                                    Command::UnstageBatch(wid.clone(), group_paths),
-                                )
-                            } else {
-                                (
-                                    Asset::Plus,
-                                    "全部暂存",
-                                    "暂存本组全部文件",
-                                    Command::StageBatch(wid.clone(), group_paths),
-                                )
-                            }
-                        });
-                        let header = row()
-                            .h(px(32.))
-                            .flex_shrink_0()
-                            .px_2()
-                            .gap_1p5()
-                            .bg(header_bg)
-                            .when(collapsed, |r| r.rounded(px(10.)))
-                            .when(!collapsed, |r| {
-                                r.rounded_t(px(10.))
-                                    .border_b_1()
-                                    .border_color(surfaces.line)
-                            })
-                            .child(
-                                row()
-                                    .id(SharedString::from(format!("group-toggle-{area:?}")))
-                                    .flex_1()
-                                    .min_w_0()
-                                    .h_full()
-                                    .gap_1p5()
-                                    .cursor_pointer()
-                                    .tooltip(move |w, cx| {
-                                        Tooltip::new(if collapsed {
-                                            "点击展开本组"
-                                        } else {
-                                            "点击折叠本组"
-                                        })
-                                        .build(w, cx)
-                                    })
-                                    .on_click(cx.listener(move |s, _, _, cx| {
-                                        s.toggle_review_collapse(area, cx);
-                                    }))
-                                    .child(
-                                        Icon::new(if collapsed {
-                                            IconName::ChevronRight
-                                        } else {
-                                            IconName::ChevronDown
-                                        })
-                                        .with_size(px(13.))
-                                        .text_color(surfaces.sub),
-                                    )
-                                    .child(
-                                        div()
-                                            .size(px(7.))
-                                            .rounded_full()
-                                            .flex_shrink_0()
-                                            .bg(accent),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(cx.theme().foreground)
-                                            .child(area.title()),
-                                    )
-                                    .child(
-                                        div()
-                                            .px_1p5()
-                                            .py(px(1.))
-                                            .rounded_full()
-                                            .bg(accent.opacity(0.14))
-                                            .text_size(px(11.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .font_family(MONO)
-                                            .text_color(accent)
-                                            .child(count.to_string()),
-                                    )
-                                    .when(checked_in_group > 0, |r| {
-                                        r.child(
-                                            div()
-                                                .px_1p5()
-                                                .py(px(1.))
-                                                .rounded_full()
-                                                .bg(surfaces.tint)
-                                                .text_size(px(10.))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(cx.theme().ring)
-                                                .child(format!("已选 {checked_in_group}")),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!("group-check-{area:?}")))
-                                    .ghost()
-                                    .xsmall()
-                                    .h(px(22.))
-                                    .px_1p5()
-                                    .rounded(px(6.))
-                                    .when(all_checked, |b| b.bg(surfaces.tint))
-                                    .tooltip(if all_checked {
-                                        "取消全选本组"
-                                    } else {
-                                        "全选本组（支持 Shift 连选）"
-                                    })
-                                    .child(
-                                        div()
-                                            .text_size(px(11.))
-                                            .font_weight(if all_checked {
-                                                FontWeight::MEDIUM
-                                            } else {
-                                                FontWeight::NORMAL
-                                            })
-                                            .text_color(if all_checked {
-                                                cx.theme().ring
-                                            } else {
-                                                surfaces.sub
-                                            })
-                                            .child(if all_checked {
-                                                "取消全选"
-                                            } else {
-                                                "全选"
-                                            }),
-                                    )
-                                    .on_click(cx.listener(move |s, _, _, cx| {
-                                        s.toggle_review_group(area, cx);
-                                    })),
-                            )
-                            .when_some(bulk_action, |r, (icon, label, tip, cmd)| {
-                                let is_staged = area == Area::Staged;
-                                let pill_bg = if is_staged {
-                                    surfaces.over
-                                } else {
-                                    surfaces.positive.opacity(0.12)
-                                };
-                                let pill_border = if is_staged {
-                                    surfaces.line
-                                } else {
-                                    surfaces.positive.opacity(0.28)
-                                };
-                                let pill_fg = if is_staged {
-                                    surfaces.soft
-                                } else {
-                                    surfaces.positive_badge_fg
-                                };
-                                r.child(
-                                    Button::new(SharedString::from(format!("bulk-stage-{area:?}")))
-                                        .ghost()
-                                        .xsmall()
-                                        .h(px(22.))
-                                        .px_2()
-                                        .rounded(px(6.))
-                                        .bg(pill_bg)
-                                        .border_1()
-                                        .border_color(pill_border)
-                                        .disabled(self.is_processing() || self.tx.is_none())
-                                        .tooltip(tip)
-                                        .child(
-                                            row()
-                                                .gap_1()
-                                                .text_size(px(11.))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(pill_fg)
-                                                .child(Icon::new(icon).with_size(px(11.)))
-                                                .child(label),
-                                        )
-                                        .on_click(cx.listener(move |s, _, w, cx| {
-                                            s.click(Click::Run(cmd.clone()), w, cx);
-                                        })),
-                                )
-                            });
-
-                        let card = col()
-                            .id(SharedString::from(format!("review-group-{area:?}")))
-                            .w_full()
-                            .flex_shrink_0()
-                            .rounded(px(11.))
-                            .border_1()
-                            .border_color(card_border)
-                            .bg(surfaces.preview)
-                            .overflow_hidden()
-                            .child(header)
-                            .when(!collapsed, |card| {
-                                card.child(col().flex_shrink_0().p_1().gap(px(2.)).children(
-                                    group.into_iter().map(|(i, f)| {
-                                        self.review_file(
-                                            i,
-                                            f,
-                                            workspace_id_for_groups.as_deref(),
-                                            &surfaces,
-                                            cx,
-                                        )
-                                    }),
-                                ))
-                            });
-                        files = files.child(card);
-                    }
-                }
-                panel
-                    .children(batch_bar)
-                    .child(
-                        scroll_edges::VerticalScroll::new(files)
-                            .track_scroll(&self.panels.file_scroll)
-                            .max_h(relative(0.36))
-                            .scrollbar(),
-                    )
-                    .when_some(v.file.as_ref(), |d, f| {
-                        d.child(self.review_preview(f, &surfaces, cx))
-                    })
-            })
-            .when_some(v.library.workspace(), |panel, workspace| {
-                let wid = workspace.id.clone();
-                panel.child(
-                    col()
-                        .flex_shrink_0()
-                        .px_3p5()
-                        .pt_2p5()
-                        .pb_3p5()
-                        .gap_2()
-                        .when(!v.head.is_empty(), |d| {
-                            let commits = v.commits.clone();
-                            let popover_bg = cx.theme().popover;
-                            let line = surfaces.line;
-                            let shadow = Surfaces::pane_shadow(cx);
-                            d.child(
-                                Popover::new("review-commit-history")
-                                    .anchor(Anchor::BottomLeft)
-                                    .offset(px(6.))
-                                    .p_0()
-                                    .w(px(340.))
-                                    .bg(popover_bg)
-                                    .rounded(px(12.))
-                                    .border_1()
-                                    .border_color(line)
-                                    .shadow(shadow)
-                                    .trigger(
-                                        Button::new("review-head")
-                                            .ghost()
-                                            .xsmall()
-                                            .w_full()
-                                            .h(px(24.))
-                                            .px_1()
-                                            .rounded(px(6.))
-                                            .tooltip(format!("{}\n点击查看最近提交记录", v.head))
-                                            .child(
-                                                row()
-                                                    .w_full()
-                                                    .min_w_0()
-                                                    .gap_1p5()
-                                                    .child(
-                                                        Icon::new(Asset::GitCommitHorizontal)
-                                                            .with_size(px(13.))
-                                                            .text_color(surfaces.sub),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .flex_1()
-                                                            .min_w_0()
-                                                            .truncate()
-                                                            .text_xs()
-                                                            .text_color(surfaces.sub)
-                                                            .child(v.head.clone()),
-                                                    ),
-                                            ),
-                                    )
-                                    .content(move |_, _, cx| {
-                                        let surfaces = Surfaces::new(cx);
-                                        let mut list = col().p_3().gap_1p5().child(
-                                            row()
-                                                .justify_between()
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(surfaces.sub)
-                                                        .child("最近提交记录"),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_size(px(11.))
-                                                        .text_color(surfaces.mut_fg)
-                                                        .child("点击复制哈希"),
-                                                ),
-                                        );
-                                        if commits.is_empty() {
-                                            list = list.child(hint("暂无提交记录", cx));
-                                        } else {
-                                            for (idx, commit) in commits.iter().enumerate() {
-                                                let hash = commit.hash.clone();
-                                                let hover_bg = surfaces.over;
-                                                list = list.child(
-                                                    col()
-                                                        .id(("commit-history-item", idx))
-                                                        .px_2()
-                                                        .py_1p5()
-                                                        .gap_0p5()
-                                                        .rounded(px(7.))
-                                                        .cursor_pointer()
-                                                        .hover(move |s| s.bg(hover_bg))
-                                                        .on_click(move |_, window, cx| {
-                                                            cx.write_to_clipboard(
-                                                                ClipboardItem::new_string(
-                                                                    hash.clone(),
-                                                                ),
-                                                            );
-                                                            window.push_notification(
-                                                                notification::Notification::info(
-                                                                    format!(
-                                                                        "已复制提交哈希 {hash}"
-                                                                    ),
-                                                                ),
-                                                                cx,
-                                                            );
-                                                        })
-                                                        .child(
-                                                            row()
-                                                                .justify_between()
-                                                                .gap_2()
-                                                                .child(
-                                                                    div()
-                                                                        .text_xs()
-                                                                        .font_family(MONO)
-                                                                        .font_weight(
-                                                                            FontWeight::SEMIBOLD,
-                                                                        )
-                                                                        .text_color(cx.theme().ring)
-                                                                        .child(commit.hash.clone()),
-                                                                )
-                                                                .child(
-                                                                    div()
-                                                                        .text_size(px(11.))
-                                                                        .text_color(surfaces.mut_fg)
-                                                                        .child(commit.time.clone()),
-                                                                ),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .text_xs()
-                                                                .text_color(surfaces.soft)
-                                                                .truncate()
-                                                                .child(commit.subject.clone()),
-                                                        ),
-                                                );
-                                            }
-                                        }
-                                        scroll_edges::VerticalScroll::new(
-                                            list.id("commit-history-scroll"),
-                                        )
-                                        .scrollbar()
-                                        .max_h(px(320.))
-                                    }),
-                            )
-                        })
-                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(surfaces.mut_fg)
+                                .child("点击复制哈希"),
+                        ),
+                );
+                if commits.is_empty() {
+                    list = list.child(hint("暂无提交记录", cx));
+                } else {
+                    for (idx, commit) in commits.iter().enumerate() {
+                        let hash = commit.hash.clone();
+                        let hover_bg = surfaces.over;
+                        list = list.child(
                             col()
-                                .rounded(px(12.))
-                                .bg(surfaces.inset)
-                                .border_1()
-                                .border_color(surfaces.line)
-                                .px_2p5()
-                                .pt_1p5()
-                                .pb_1p5()
-                                .gap_1()
+                                .id(("commit-history-item", idx))
+                                .px_2()
+                                .py_1p5()
+                                .gap_0p5()
+                                .rounded(px(7.))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover_bg))
+                                .on_click(move |_, window, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(hash.clone()));
+                                    window.push_notification(
+                                        notification::Notification::info(format!(
+                                            "已复制提交哈希 {hash}"
+                                        )),
+                                        cx,
+                                    );
+                                })
                                 .child(
                                     row()
                                         .justify_between()
                                         .gap_2()
                                         .child(
                                             div()
+                                                .text_xs()
+                                                .font_family(MONO)
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(cx.theme().ring)
+                                                .child(commit.hash.clone()),
+                                        )
+                                        .child(
+                                            div()
                                                 .text_size(px(11.))
                                                 .text_color(surfaces.mut_fg)
-                                                .child(if has_staged {
-                                                    "提交说明 · 将基于已暂存变更生成"
-                                                } else if !v.files.is_empty() {
-                                                    "提交说明 · 将基于工作区变更生成"
-                                                } else {
-                                                    "提交说明"
-                                                }),
-                                        )
-                                        .child(self.ai_commit_button("review-ai-generate", cx)),
-                                )
-                                .child(
-                                    Textarea::new(&self.review_message)
-                                        .appearance(false)
-                                        .aria_label("审查提交说明")
-                                        .disabled(
-                                            self.is_processing() || self.review_ai_generating,
+                                                .child(commit.time.clone()),
                                         ),
-                                ),
-                        )
-                        .child(
-                            Button::new("review")
-                                .ghost()
-                                .w_full()
-                                .h(px(36.))
-                                .rounded(px(11.))
-                                .bg(surfaces.tint)
-                                .border_1()
-                                .border_color(surfaces.accent_edge)
-                                .disabled(self.is_processing() || self.tx.is_none())
-                                .accessibility_label("核对并提交")
-                                .tooltip("核对已暂存内容并提交更改")
-                                .child(
-                                    row()
-                                        .gap_2()
-                                        .text_sm()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(cx.theme().foreground)
-                                        .child(
-                                            Icon::new(Asset::GitCommitHorizontal)
-                                                .with_size(px(16.))
-                                                .text_color(cx.theme().ring),
-                                        )
-                                        .child("核对并提交"),
                                 )
-                                .on_click(cx.listener(move |s, _, w, cx| {
-                                    s.click(Click::Run(Command::Review(wid.clone())), w, cx)
-                                })),
-                        ),
-                )
+                                .child({
+                                    let tip = format!(
+                                        "{} · {}\n{}",
+                                        commit.hash, commit.time, commit.subject
+                                    );
+                                    div()
+                                        .id(("commit-history-subj", idx))
+                                        .text_xs()
+                                        .text_color(surfaces.soft)
+                                        .truncate()
+                                        .tooltip(move |w, cx| {
+                                            Tooltip::new(tip.clone()).build(w, cx)
+                                        })
+                                        .child(commit.subject.clone())
+                                }),
+                        );
+                    }
+                }
+                scroll_edges::VerticalScroll::new(list.id("commit-history-scroll"))
+                    .scrollbar()
+                    .max_h(px(max_h))
             })
     }
 
@@ -1190,31 +1321,11 @@ impl Workspace {
         surfaces: &Surfaces,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let (directory, name) = file.path.rsplit_once('/').unwrap_or(("", &file.path));
-        let is_doc = matches!(
-            name.rsplit_once('.').map(|(_, ext)| ext),
-            Some("md" | "txt" | "rst" | "adoc")
-        );
-        let file_icon = if is_doc {
-            Icon::new(Asset::FileText).text_color(surfaces.info)
-        } else {
-            Icon::new(Asset::FileCode).text_color(surfaces.warning)
-        };
-        let status_color = match file.status {
-            'A' | '?' => surfaces.positive,
-            'D' | 'U' => surfaces.negative,
-            _ => cx.theme().ring,
-        };
-        let stats = self.view.file_stats.get(file).copied();
         let selected = self.view.file.as_ref() == Some(file);
         let checked = self.review_selected.contains(file);
-        let action = Click::SelectFile(file.clone());
         let file_for_check = file.clone();
         let hover_bg = surfaces.over;
-        let busy = self.is_processing() || self.tx.is_none();
         let row_group = SharedString::from(format!("review-file-row-{index}"));
-        let file_label = format!("{} · {}", file.area.title(), file.path);
-        let file_tooltip = file_label.clone();
         row()
             .id(("file-row", index))
             .group(row_group.clone())
@@ -1237,7 +1348,6 @@ impl Workspace {
             })
             .when(!selected && checked, |d| d.bg(surfaces.tint.opacity(0.55)))
             .when(!selected && !checked, |d| d.hover(move |s| s.bg(hover_bg)))
-            .on_click(cx.listener(move |s, _, w, cx| s.click(action.clone(), w, cx)))
             .child(
                 div()
                     .id(("file-check", index))
@@ -1265,180 +1375,222 @@ impl Workspace {
                         cx,
                     )),
             )
-            .child(
-                row()
-                    .id(("file", index))
-                    .role(Role::Button)
-                    .aria_label(file_label)
-                    .tooltip(move |w, cx| Tooltip::new(file_tooltip.clone()).build(w, cx))
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .px_1()
-                    .gap_1p5()
-                    .child(file_icon.with_size(px(14.)))
-                    .child(
-                        row()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_1p5()
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_sm()
-                                    .text_color(if selected {
-                                        cx.theme().foreground
-                                    } else {
-                                        surfaces.soft
-                                    })
-                                    .when(selected, |d| d.font_weight(FontWeight::MEDIUM))
-                                    .child(name.to_owned()),
-                            )
-                            .when(!directory.is_empty(), |d| {
-                                d.child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_xs()
-                                        .text_color(surfaces.sub)
-                                        .child(directory.to_owned()),
-                                )
-                            }),
-                    )
-                    .map(|r| {
-                        if let Some((add, del)) = stats {
-                            r.child(
-                                row()
-                                    .flex_shrink_0()
-                                    .gap_1()
-                                    .text_xs()
-                                    .font_family(MONO)
-                                    .when(add > 0, |d| {
-                                        d.child(
-                                            div()
-                                                .text_color(surfaces.positive)
-                                                .child(format!("+{add}")),
-                                        )
-                                    })
-                                    .when(del > 0, |d| {
-                                        d.child(
-                                            div()
-                                                .text_color(surfaces.negative)
-                                                .child(format!("−{del}")),
-                                        )
-                                    })
-                                    .when(add == 0 && del == 0, |d| {
-                                        d.child(
-                                            div()
-                                                .text_color(status_color)
-                                                .child(file.status.to_string()),
-                                        )
-                                    }),
-                            )
-                        } else {
-                            r.child(
-                                div()
-                                    .w(px(16.))
-                                    .flex_shrink_0()
-                                    .text_center()
-                                    .font_family(MONO)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_xs()
-                                    .text_color(status_color)
-                                    .child(file.status.to_string()),
-                            )
-                        }
-                    }),
-            )
+            .child(self.review_file_button(index, file, surfaces, cx))
             .when_some(workspace_id, |r, wid| {
-                let wid = wid.to_owned();
-                let target = file.clone();
-                let is_staged = file.area == Area::Staged;
-                let wid_discard = wid.clone();
-                let target_discard = target.clone();
-                r.child(
-                    row()
-                        .flex_shrink_0()
-                        .gap_0p5()
-                        .when(!is_staged, |actions| {
-                            actions.child(
-                                Button::new(("row-discard", index))
-                                    .ghost()
-                                    .xsmall()
-                                    .size(px(22.))
-                                    .rounded(px(6.))
-                                    .opacity(0.65)
-                                    .group_hover(row_group.clone(), |s| s.opacity(1.))
-                                    .icon(
-                                        Icon::new(Asset::Undo2)
-                                            .with_size(px(12.))
-                                            .text_color(surfaces.negative),
-                                    )
-                                    .tooltip("丢弃改动")
-                                    .accessibility_label(format!("丢弃 · {}", file.path))
-                                    .disabled(busy)
-                                    .on_click(cx.listener(move |s, _, w, cx| {
-                                        cx.stop_propagation();
-                                        s.click(
-                                            Click::Form(Form::DiscardFiles(
-                                                wid_discard.clone(),
-                                                vec![target_discard.clone()],
-                                            )),
-                                            w,
-                                            cx,
-                                        );
-                                    })),
-                            )
-                        })
-                        .child(
-                            Button::new(("row-stage", index))
-                                .ghost()
-                                .xsmall()
-                                .size(px(22.))
-                                .rounded(px(6.))
-                                .opacity(0.75)
-                                .group_hover(row_group, |s| s.opacity(1.))
-                                .icon(
-                                    Icon::new(if is_staged { Asset::Minus } else { Asset::Plus })
-                                        .with_size(px(12.))
-                                        .text_color(if is_staged {
-                                            surfaces.sub
-                                        } else {
-                                            surfaces.positive
-                                        }),
-                                )
-                                .tooltip(if is_staged {
-                                    "取消暂存"
-                                } else {
-                                    "暂存此文件"
-                                })
-                                .accessibility_label(format!(
-                                    "{} · {}",
-                                    if is_staged { "取消暂存" } else { "暂存" },
-                                    file.path
-                                ))
-                                .disabled(busy)
-                                .on_click(cx.listener(move |s, _, w, cx| {
-                                    cx.stop_propagation();
-                                    s.click(
-                                        Click::Run(Command::Stage(wid.clone(), target.clone())),
-                                        w,
-                                        cx,
-                                    );
-                                })),
-                        ),
-                )
+                r.child(self.review_file_actions(index, file, wid, row_group, surfaces, cx))
             })
     }
 
-    fn review_preview(&self, file: &Change, surfaces: &Surfaces, cx: &Context<Self>) -> Div {
+    fn review_file_button(
+        &self,
+        index: usize,
+        file: &Change,
+        surfaces: &Surfaces,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let (directory, name) = file.path.rsplit_once('/').unwrap_or(("", &file.path));
+        let is_doc = matches!(
+            name.rsplit_once('.').map(|(_, ext)| ext),
+            Some("md" | "txt" | "rst" | "adoc")
+        );
+        let file_icon = if is_doc {
+            Icon::new(Asset::FileText).text_color(surfaces.info)
+        } else {
+            Icon::new(Asset::FileCode).text_color(surfaces.warning)
+        };
+        let status_color = match file.status {
+            'A' | '?' => surfaces.positive,
+            'D' | 'U' => surfaces.negative,
+            _ => cx.theme().ring,
+        };
+        let stats = self.view.file_stats.get(file).copied();
+        let selected = self.view.file.as_ref() == Some(file);
+        let action = Click::SelectFile(file.clone());
+        let file_label = format!("{} · {}", file.area.title(), file.path);
+        let file_tooltip = file_label.clone();
+        row()
+            .id(("file", index))
+            .role(Role::Button)
+            .aria_label(file_label)
+            .on_click(cx.listener(move |s, _, w, cx| s.click(action.clone(), w, cx)))
+            .tooltip(move |w, cx| Tooltip::new(file_tooltip.clone()).build(w, cx))
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .px_1()
+            .gap_1p5()
+            .child(file_icon.with_size(px(14.)))
+            .child(
+                row()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1p5()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .text_color(if selected {
+                                cx.theme().foreground
+                            } else {
+                                surfaces.soft
+                            })
+                            .when(selected, |d| d.font_weight(FontWeight::MEDIUM))
+                            .child(name.to_owned()),
+                    )
+                    .when(!directory.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(surfaces.sub)
+                                .child(directory.to_owned()),
+                        )
+                    }),
+            )
+            .map(|r| {
+                if let Some((add, del)) = stats {
+                    r.child(
+                        row()
+                            .flex_shrink_0()
+                            .gap_1()
+                            .text_xs()
+                            .font_family(MONO)
+                            .when(add > 0, |d| {
+                                d.child(
+                                    div().text_color(surfaces.positive).child(format!("+{add}")),
+                                )
+                            })
+                            .when(del > 0, |d| {
+                                d.child(
+                                    div().text_color(surfaces.negative).child(format!("−{del}")),
+                                )
+                            })
+                            .when(add == 0 && del == 0, |d| {
+                                d.child(
+                                    div()
+                                        .text_color(status_color)
+                                        .child(file.status.to_string()),
+                                )
+                            }),
+                    )
+                } else {
+                    r.child(
+                        div()
+                            .w(px(16.))
+                            .flex_shrink_0()
+                            .text_center()
+                            .font_family(MONO)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_xs()
+                            .text_color(status_color)
+                            .child(file.status.to_string()),
+                    )
+                }
+            })
+    }
+
+    fn review_file_actions(
+        &self,
+        index: usize,
+        file: &Change,
+        wid: &str,
+        row_group: SharedString,
+        surfaces: &Surfaces,
+        cx: &Context<Self>,
+    ) -> Div {
+        let busy = self.is_processing() || self.tx.is_none();
+        let wid = wid.to_owned();
+        let target = file.clone();
+        let is_staged = file.area == Area::Staged;
+        let wid_discard = wid.clone();
+        let target_discard = target.clone();
+        row()
+            .flex_shrink_0()
+            .gap_0p5()
+            .when(!is_staged, |actions| {
+                actions.child(
+                    Button::new(("row-discard", index))
+                        .ghost()
+                        .xsmall()
+                        .size(px(22.))
+                        .rounded(px(6.))
+                        .opacity(0.65)
+                        .group_hover(row_group.clone(), |s| s.opacity(1.))
+                        .icon(
+                            Icon::new(Asset::Undo2)
+                                .with_size(px(12.))
+                                .text_color(surfaces.negative),
+                        )
+                        .tooltip("丢弃改动")
+                        .accessibility_label(format!("丢弃 · {}", file.path))
+                        .disabled(busy)
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            cx.stop_propagation();
+                            s.click(
+                                Click::Form(Form::DiscardFiles(
+                                    wid_discard.clone(),
+                                    vec![target_discard.clone()],
+                                )),
+                                w,
+                                cx,
+                            );
+                        })),
+                )
+            })
+            .child(
+                Button::new(("row-stage", index))
+                    .ghost()
+                    .xsmall()
+                    .size(px(22.))
+                    .rounded(px(6.))
+                    .opacity(0.75)
+                    .group_hover(row_group, |s| s.opacity(1.))
+                    .icon(
+                        Icon::new(if is_staged { Asset::Minus } else { Asset::Plus })
+                            .with_size(px(12.))
+                            .text_color(if is_staged {
+                                surfaces.sub
+                            } else {
+                                surfaces.positive
+                            }),
+                    )
+                    .tooltip(if is_staged {
+                        "取消暂存"
+                    } else {
+                        "暂存此文件"
+                    })
+                    .accessibility_label(format!(
+                        "{} · {}",
+                        if is_staged { "取消暂存" } else { "暂存" },
+                        file.path
+                    ))
+                    .disabled(busy)
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        cx.stop_propagation();
+                        s.click(
+                            Click::Run(Command::Stage(wid.clone(), target.clone())),
+                            w,
+                            cx,
+                        );
+                    })),
+            )
+    }
+
+    fn review_preview(
+        &self,
+        file: &Change,
+        compact: bool,
+        surfaces: &Surfaces,
+        cx: &Context<Self>,
+    ) -> Div {
         let v = &self.view;
         let (content, truncated) = patch_content(&v.patch);
         col()
             .flex_1()
-            .min_h_0()
+            .min_h(px(if compact { 130. } else { 150. }))
             .min_w_0()
             .mx_3p5()
             .mt_1()
@@ -1447,98 +1599,11 @@ impl Workspace {
             .border_1()
             .border_color(surfaces.line)
             .bg(surfaces.inset)
-            .child(
-                row()
-                    .flex_shrink_0()
-                    .h(px(38.))
-                    .gap_2()
-                    .px_3()
-                    .border_b_1()
-                    .border_color(surfaces.line)
-                    .child(
-                        Icon::new(Asset::FileDiff)
-                            .with_size(px(14.))
-                            .text_color(surfaces.sub),
-                    )
-                    .child(
-                        div()
-                            .id("review-path")
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .text_color(surfaces.soft)
-                            .tooltip({
-                                let path = file.path.clone();
-                                move |w, cx| Tooltip::new(path.clone()).build(w, cx)
-                            })
-                            .child(file.path.clone()),
-                    )
-                    .when_some(v.library.workspace(), |d, workspace| {
-                        d.when(file.area != Area::Staged, |d| {
-                            let wid = workspace.id.clone();
-                            let target = file.clone();
-                            d.child(
-                                Button::new("discard-file")
-                                    .ghost()
-                                    .small()
-                                    .size(px(26.))
-                                    .rounded(px(7.))
-                                    .icon(
-                                        Icon::new(Asset::Undo2)
-                                            .with_size(px(13.))
-                                            .text_color(surfaces.negative),
-                                    )
-                                    .tooltip("丢弃此文件的未暂存改动")
-                                    .accessibility_label("丢弃文件改动")
-                                    .disabled(self.is_processing())
-                                    .on_click(cx.listener(move |s, _, w, cx| {
-                                        s.click(
-                                            Click::Form(Form::DiscardFiles(
-                                                wid.clone(),
-                                                vec![target.clone()],
-                                            )),
-                                            w,
-                                            cx,
-                                        );
-                                    })),
-                            )
-                        })
-                        .child(
-                            self.button(
-                                "stage-file",
-                                if file.area == Area::Staged {
-                                    "取消暂存"
-                                } else {
-                                    "暂存文件"
-                                },
-                                Click::Run(Command::Stage(workspace.id.clone(), file.clone())),
-                                self.is_processing(),
-                                cx,
-                            )
-                            .h(px(26.))
-                            .px_2()
-                            .rounded(px(7.))
-                            .text_xs(),
-                        )
-                    })
-                    .child(
-                        Button::new("toggle-diff-wide")
-                            .ghost()
-                            .small()
-                            .size(px(26.))
-                            .rounded(px(7.))
-                            .icon(Asset::Maximize2)
-                            .tooltip("放大预览 Diff")
-                            .accessibility_label("放大预览")
-                            .on_click(
-                                cx.listener(|s, _, w, cx| s.click(Click::ToggleDiffModal, w, cx)),
-                            ),
-                    ),
-            )
+            .child(self.review_preview_header(file, compact, surfaces, cx))
             .child(
                 col()
                     .id("patch")
+                    .accessibility_id("patch")
                     .role(Role::Document)
                     .aria_label(format!("{} 的变更内容", file.path))
                     .aria_value(v.patch.clone())
@@ -1588,31 +1653,148 @@ impl Workspace {
             })
     }
 
+    fn review_preview_header(
+        &self,
+        file: &Change,
+        compact: bool,
+        surfaces: &Surfaces,
+        cx: &Context<Self>,
+    ) -> Div {
+        let v = &self.view;
+        row()
+            .flex_shrink_0()
+            .h(px(if compact { 34. } else { 38. }))
+            .gap_2()
+            .px_3()
+            .border_b_1()
+            .border_color(surfaces.line)
+            .child(
+                Icon::new(Asset::FileDiff)
+                    .with_size(px(14.))
+                    .text_color(surfaces.sub),
+            )
+            .child(
+                div()
+                    .id("review-path")
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .text_color(surfaces.soft)
+                    .tooltip({
+                        let path = file.path.clone();
+                        move |w, cx| Tooltip::new(path.clone()).build(w, cx)
+                    })
+                    .child(file.path.clone()),
+            )
+            .when_some(v.library.workspace(), |d, workspace| {
+                d.when(file.area != Area::Staged, |d| {
+                    let wid = workspace.id.clone();
+                    let target = file.clone();
+                    d.child(
+                        Button::new("discard-file")
+                            .ghost()
+                            .small()
+                            .size(px(26.))
+                            .rounded(px(7.))
+                            .icon(
+                                Icon::new(Asset::Undo2)
+                                    .with_size(px(13.))
+                                    .text_color(surfaces.negative),
+                            )
+                            .tooltip("丢弃此文件的未暂存改动")
+                            .accessibility_label("丢弃文件改动")
+                            .disabled(self.is_processing())
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                s.click(
+                                    Click::Form(Form::DiscardFiles(
+                                        wid.clone(),
+                                        vec![target.clone()],
+                                    )),
+                                    w,
+                                    cx,
+                                );
+                            })),
+                    )
+                })
+                .child({
+                    let is_staged = file.area == Area::Staged;
+                    let pill_bg = if is_staged {
+                        surfaces.over
+                    } else {
+                        surfaces.positive.opacity(0.12)
+                    };
+                    let pill_border = if is_staged {
+                        surfaces.line
+                    } else {
+                        surfaces.positive.opacity(0.28)
+                    };
+                    let pill_fg = if is_staged {
+                        surfaces.soft
+                    } else {
+                        surfaces.positive_badge_fg
+                    };
+                    let icon = if is_staged { Asset::Minus } else { Asset::Plus };
+                    let label = if is_staged {
+                        "取消暂存"
+                    } else {
+                        "暂存文件"
+                    };
+                    let wid = workspace.id.clone();
+                    let target = file.clone();
+                    Button::new("stage-file")
+                        .ghost()
+                        .xsmall()
+                        .h(px(22.))
+                        .px_2()
+                        .rounded(px(6.))
+                        .bg(pill_bg)
+                        .border_1()
+                        .border_color(pill_border)
+                        .disabled(self.is_processing())
+                        .accessibility_label(label)
+                        .tooltip(label)
+                        .child(
+                            row()
+                                .gap_1()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pill_fg)
+                                .child(Icon::new(icon).with_size(px(11.)))
+                                .child(label),
+                        )
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            s.click(
+                                Click::Run(Command::Stage(wid.clone(), target.clone())),
+                                w,
+                                cx,
+                            );
+                        }))
+                })
+            })
+            .child(
+                Button::new("toggle-diff-wide")
+                    .ghost()
+                    .small()
+                    .size(px(26.))
+                    .rounded(px(7.))
+                    .icon(Asset::Maximize2)
+                    .tooltip("放大预览 Diff")
+                    .accessibility_label("放大预览")
+                    .on_click(cx.listener(|s, _, w, cx| s.click(Click::ToggleDiffModal, w, cx))),
+            )
+    }
+
     pub(super) fn review_diff_modal(
         &self,
         surfaces: &Surfaces,
         cx: &Context<Self>,
-    ) -> Option<Stateful<Div>> {
+    ) -> Option<AnyElement> {
         let v = &self.view;
         let file = v.file.as_ref()?;
-        let ordered: Vec<&Change> = [Area::Staged, Area::Working, Area::Untracked]
-            .into_iter()
-            .flat_map(|area| v.files.iter().filter(move |f| f.area == area))
-            .collect();
-        let total = ordered.len();
-        let position = ordered.iter().position(|f| *f == file);
-        let prev_file = position
-            .filter(|_| total > 1)
-            .map(|i| ordered[(i + total - 1) % total].clone());
-        let next_file = position
-            .filter(|_| total > 1)
-            .map(|i| ordered[(i + 1) % total].clone());
-        let stats = v.file_stats.get(file).copied();
         let (content, truncated) = patch_content(&v.patch);
-        let accent = area_accent(file.area, surfaces);
         let dark = cx.theme().is_dark();
         let backdrop = Hsla::from(rgba(if dark { 0x050712a8 } else { 0x10182b52 }));
-        let busy = self.is_processing() || self.tx.is_none();
 
         Some(
             div()
@@ -1648,218 +1830,11 @@ impl Workspace {
                         .shadow(Surfaces::pane_shadow(cx))
                         .occlude()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(
-                            row()
-                                .flex_shrink_0()
-                                .h(px(46.))
-                                .px_3p5()
-                                .gap_2()
-                                .rounded_t(px(13.))
-                                .bg(surfaces.preview)
-                                .border_b_1()
-                                .border_color(surfaces.line)
-                                .child(
-                                    row()
-                                        .flex_shrink_0()
-                                        .px_2()
-                                        .py(px(2.))
-                                        .gap_1()
-                                        .rounded_full()
-                                        .bg(accent.opacity(0.14))
-                                        .child(div().size(px(6.)).rounded_full().bg(accent))
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(accent)
-                                                .child(file.area.title()),
-                                        ),
-                                )
-                                .child(
-                                    Icon::new(Asset::FileDiff)
-                                        .with_size(px(15.))
-                                        .text_color(surfaces.sub),
-                                )
-                                .child(
-                                    div()
-                                        .id("diff-modal-path")
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .font_family(MONO)
-                                        .text_sm()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(cx.theme().foreground)
-                                        .tooltip({
-                                            let path = file.path.clone();
-                                            move |w, cx| Tooltip::new(path.clone()).build(w, cx)
-                                        })
-                                        .child(file.path.clone()),
-                                )
-                                .when_some(stats, |r, (add, del)| {
-                                    r.child(
-                                        row()
-                                            .flex_shrink_0()
-                                            .gap_1()
-                                            .text_xs()
-                                            .font_family(MONO)
-                                            .when(add > 0, |d| {
-                                                d.child(
-                                                    div()
-                                                        .text_color(surfaces.positive)
-                                                        .child(format!("+{add}")),
-                                                )
-                                            })
-                                            .when(del > 0, |d| {
-                                                d.child(
-                                                    div()
-                                                        .text_color(surfaces.negative)
-                                                        .child(format!("−{del}")),
-                                                )
-                                            }),
-                                    )
-                                })
-                                .when_some(position.filter(|_| total > 0), |r, idx| {
-                                    r.child(
-                                        row()
-                                            .flex_shrink_0()
-                                            .gap_0p5()
-                                            .px_1()
-                                            .rounded(px(8.))
-                                            .bg(surfaces.inset)
-                                            .border_1()
-                                            .border_color(surfaces.line)
-                                            .child(
-                                                Button::new("diff-modal-prev")
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .size(px(24.))
-                                                    .rounded(px(6.))
-                                                    .icon(IconName::ChevronLeft)
-                                                    .tooltip("上一个文件")
-                                                    .accessibility_label("上一个文件")
-                                                    .disabled(prev_file.is_none() || busy)
-                                                    .when_some(prev_file, |b, prev| {
-                                                        b.on_click(cx.listener(
-                                                            move |s, _, w, cx| {
-                                                                s.click(
-                                                                    Click::SelectFile(prev.clone()),
-                                                                    w,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        ))
-                                                    }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .px_1()
-                                                    .text_xs()
-                                                    .font_family(MONO)
-                                                    .text_color(surfaces.sub)
-                                                    .child(format!("{} / {total}", idx + 1)),
-                                            )
-                                            .child(
-                                                Button::new("diff-modal-next")
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .size(px(24.))
-                                                    .rounded(px(6.))
-                                                    .icon(IconName::ChevronRight)
-                                                    .tooltip("下一个文件")
-                                                    .accessibility_label("下一个文件")
-                                                    .disabled(next_file.is_none() || busy)
-                                                    .when_some(next_file, |b, next| {
-                                                        b.on_click(cx.listener(
-                                                            move |s, _, w, cx| {
-                                                                s.click(
-                                                                    Click::SelectFile(next.clone()),
-                                                                    w,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        ))
-                                                    }),
-                                            ),
-                                    )
-                                })
-                                .when_some(v.library.workspace(), |r, workspace| {
-                                    let wid = workspace.id.clone();
-                                    let target = file.clone();
-                                    let is_staged = file.area == Area::Staged;
-                                    r.child(div().w(px(1.)).h(px(18.)).bg(surfaces.line))
-                                        .when(!is_staged, |d| {
-                                            let wid_discard = wid.clone();
-                                            let target_discard = target.clone();
-                                            d.child(
-                                                Button::new("diff-modal-discard")
-                                                    .ghost()
-                                                    .small()
-                                                    .h(px(28.))
-                                                    .px_2()
-                                                    .rounded(px(7.))
-                                                    .tooltip("丢弃此文件的未暂存改动")
-                                                    .accessibility_label("丢弃文件改动")
-                                                    .disabled(busy)
-                                                    .child(
-                                                        row()
-                                                            .gap_1()
-                                                            .text_xs()
-                                                            .text_color(surfaces.negative)
-                                                            .child(
-                                                                Icon::new(Asset::Undo2)
-                                                                    .with_size(px(13.)),
-                                                            )
-                                                            .child("丢弃"),
-                                                    )
-                                                    .on_click(cx.listener(move |s, _, w, cx| {
-                                                        s.click(
-                                                            Click::Form(Form::DiscardFiles(
-                                                                wid_discard.clone(),
-                                                                vec![target_discard.clone()],
-                                                            )),
-                                                            w,
-                                                            cx,
-                                                        );
-                                                    })),
-                                            )
-                                        })
-                                        .child(
-                                            self.button(
-                                                "diff-modal-stage",
-                                                if is_staged {
-                                                    "取消暂存"
-                                                } else {
-                                                    "暂存文件"
-                                                },
-                                                Click::Run(Command::Stage(wid, target)),
-                                                busy,
-                                                cx,
-                                            )
-                                            .h(px(28.))
-                                            .px_2p5()
-                                            .rounded(px(7.))
-                                            .text_xs()
-                                            .when(!is_staged, |b| b.primary()),
-                                        )
-                                })
-                                .child(
-                                    Button::new("diff-modal-close")
-                                        .ghost()
-                                        .small()
-                                        .size(px(28.))
-                                        .rounded(px(7.))
-                                        .icon(Asset::X)
-                                        .tooltip("关闭预览（Esc）")
-                                        .accessibility_label("关闭放大预览")
-                                        .on_click(cx.listener(|s, _, _, cx| {
-                                            s.set_diff_modal_open(false, cx);
-                                        })),
-                                ),
-                        )
+                        .child(self.review_modal_header(file, surfaces, cx))
                         .child(
                             col()
                                 .id("diff-modal-patch")
+                                .accessibility_id("diff-modal-patch")
                                 .role(Role::Document)
                                 .aria_label(format!("{} 的变更内容", file.path))
                                 .aria_value(v.patch.clone())
@@ -1901,9 +1876,262 @@ impl Workspace {
                                     .border_t_1()
                                     .border_color(surfaces.line),
                             )
-                        }),
-                ),
+                        })
+                        .with_animation(
+                            "diff-modal-card-enter",
+                            Animation::new(Duration::from_millis(190)),
+                            |el, t| {
+                                let ease = 1. - (1. - t).powi(3);
+                                el.mt(px(10. * (1. - ease))).opacity(ease)
+                            },
+                        ),
+                )
+                .with_animation(
+                    "diff-modal-backdrop-enter",
+                    Animation::new(Duration::from_millis(150)),
+                    move |el, t| {
+                        let ease = 1. - (1. - t).powi(3);
+                        el.bg(backdrop.opacity(backdrop.a * ease))
+                    },
+                )
+                .into_any_element(),
         )
+    }
+
+    fn review_modal_header(&self, file: &Change, surfaces: &Surfaces, cx: &Context<Self>) -> Div {
+        let v = &self.view;
+        let ordered: Vec<&Change> = [Area::Staged, Area::Working, Area::Untracked]
+            .into_iter()
+            .flat_map(|area| v.files.iter().filter(move |f| f.area == area))
+            .collect();
+        let total = ordered.len();
+        let position = ordered.iter().position(|f| *f == file);
+        let prev_file = position
+            .filter(|_| total > 1)
+            .map(|i| ordered[(i + total - 1) % total].clone());
+        let next_file = position
+            .filter(|_| total > 1)
+            .map(|i| ordered[(i + 1) % total].clone());
+        let stats = v.file_stats.get(file).copied();
+        let accent = area_accent(file.area, surfaces);
+        let busy = self.is_processing() || self.tx.is_none();
+        row()
+            .flex_shrink_0()
+            .h(px(46.))
+            .px_3p5()
+            .gap_2()
+            .rounded_t(px(13.))
+            .bg(surfaces.preview)
+            .border_b_1()
+            .border_color(surfaces.line)
+            .child(
+                row()
+                    .flex_shrink_0()
+                    .px_2()
+                    .py(px(2.))
+                    .gap_1()
+                    .rounded_full()
+                    .bg(accent.opacity(0.14))
+                    .child(div().size(px(6.)).rounded_full().bg(accent))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(accent)
+                            .child(file.area.title()),
+                    ),
+            )
+            .child(
+                Icon::new(Asset::FileDiff)
+                    .with_size(px(15.))
+                    .text_color(surfaces.sub),
+            )
+            .child(
+                div()
+                    .id("diff-modal-path")
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(MONO)
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(cx.theme().foreground)
+                    .tooltip({
+                        let path = file.path.clone();
+                        move |w, cx| Tooltip::new(path.clone()).build(w, cx)
+                    })
+                    .child(file.path.clone()),
+            )
+            .when_some(stats, |r, (add, del)| {
+                r.child(
+                    row()
+                        .flex_shrink_0()
+                        .gap_1()
+                        .text_xs()
+                        .font_family(MONO)
+                        .when(add > 0, |d| {
+                            d.child(div().text_color(surfaces.positive).child(format!("+{add}")))
+                        })
+                        .when(del > 0, |d| {
+                            d.child(div().text_color(surfaces.negative).child(format!("−{del}")))
+                        }),
+                )
+            })
+            .when_some(position.filter(|_| total > 0), |r, idx| {
+                r.child(
+                    row()
+                        .flex_shrink_0()
+                        .gap_0p5()
+                        .p(px(2.))
+                        .rounded(px(8.))
+                        .bg(surfaces.inset)
+                        .border_1()
+                        .border_color(surfaces.line)
+                        .child(
+                            Button::new("diff-modal-prev")
+                                .ghost()
+                                .xsmall()
+                                .size(px(22.))
+                                .rounded(px(6.))
+                                .icon(IconName::ChevronLeft)
+                                .tooltip("上一个文件")
+                                .accessibility_label("上一个文件")
+                                .disabled(prev_file.is_none() || busy)
+                                .when_some(prev_file, |b, prev| {
+                                    b.on_click(cx.listener(move |s, _, w, cx| {
+                                        s.click(Click::SelectFile(prev.clone()), w, cx);
+                                    }))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .px_1()
+                                .text_xs()
+                                .font_family(MONO)
+                                .text_color(surfaces.sub)
+                                .child(format!("{} / {total}", idx + 1)),
+                        )
+                        .child(
+                            Button::new("diff-modal-next")
+                                .ghost()
+                                .xsmall()
+                                .size(px(22.))
+                                .rounded(px(6.))
+                                .icon(IconName::ChevronRight)
+                                .tooltip("下一个文件")
+                                .accessibility_label("下一个文件")
+                                .disabled(next_file.is_none() || busy)
+                                .when_some(next_file, |b, next| {
+                                    b.on_click(cx.listener(move |s, _, w, cx| {
+                                        s.click(Click::SelectFile(next.clone()), w, cx);
+                                    }))
+                                }),
+                        ),
+                )
+            })
+            .when_some(v.library.workspace(), |r, workspace| {
+                let wid = workspace.id.clone();
+                let target = file.clone();
+                let is_staged = file.area == Area::Staged;
+                r.child(div().w(px(1.)).h(px(18.)).bg(surfaces.line))
+                    .when(!is_staged, |d| {
+                        let wid_discard = wid.clone();
+                        let target_discard = target.clone();
+                        d.child(
+                            Button::new("diff-modal-discard")
+                                .ghost()
+                                .small()
+                                .h(px(28.))
+                                .px_2()
+                                .rounded(px(7.))
+                                .tooltip("丢弃此文件的未暂存改动")
+                                .accessibility_label("丢弃文件改动")
+                                .disabled(busy)
+                                .child(
+                                    row()
+                                        .gap_1()
+                                        .text_xs()
+                                        .text_color(surfaces.negative)
+                                        .child(Icon::new(Asset::Undo2).with_size(px(13.)))
+                                        .child("丢弃"),
+                                )
+                                .on_click(cx.listener(move |s, _, w, cx| {
+                                    s.click(
+                                        Click::Form(Form::DiscardFiles(
+                                            wid_discard.clone(),
+                                            vec![target_discard.clone()],
+                                        )),
+                                        w,
+                                        cx,
+                                    );
+                                })),
+                        )
+                    })
+                    .child({
+                        let pill_bg = if is_staged {
+                            surfaces.over
+                        } else {
+                            surfaces.positive.opacity(0.12)
+                        };
+                        let pill_border = if is_staged {
+                            surfaces.line
+                        } else {
+                            surfaces.positive.opacity(0.28)
+                        };
+                        let pill_fg = if is_staged {
+                            surfaces.soft
+                        } else {
+                            surfaces.positive_badge_fg
+                        };
+                        let icon = if is_staged { Asset::Minus } else { Asset::Plus };
+                        let label = if is_staged {
+                            "取消暂存"
+                        } else {
+                            "暂存文件"
+                        };
+                        Button::new("diff-modal-stage")
+                            .ghost()
+                            .xsmall()
+                            .h(px(24.))
+                            .px_2()
+                            .rounded(px(6.))
+                            .bg(pill_bg)
+                            .border_1()
+                            .border_color(pill_border)
+                            .disabled(busy)
+                            .accessibility_label(label)
+                            .tooltip(label)
+                            .child(
+                                row()
+                                    .gap_1()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pill_fg)
+                                    .child(Icon::new(icon).with_size(px(11.)))
+                                    .child(label),
+                            )
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                s.click(
+                                    Click::Run(Command::Stage(wid.clone(), target.clone())),
+                                    w,
+                                    cx,
+                                );
+                            }))
+                    })
+            })
+            .child(
+                Button::new("diff-modal-close")
+                    .ghost()
+                    .small()
+                    .size(px(28.))
+                    .rounded(px(7.))
+                    .icon(Asset::X)
+                    .tooltip("关闭预览（Esc）")
+                    .accessibility_label("关闭放大预览")
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.set_diff_modal_open(false, cx);
+                    })),
+            )
     }
 }
 

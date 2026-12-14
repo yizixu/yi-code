@@ -24,10 +24,11 @@ pub enum Command {
     EditWorkspace(String, String, Checkout),
     DeleteWorkspace(String),
     NewSession(usize, usize, Agent),
-    SaveBot(String, Bot),
-    DeleteBot(String, uuid::Uuid),
-    RunBot(String, uuid::Uuid, String, bool),
+    SaveGlobalBot(Bot),
+    DeleteGlobalBot(uuid::Uuid),
+    RunGlobalBot(String, uuid::Uuid, String, bool),
     CreateSession(String, String, String, Agent, bool),
+    ForkSession(String, String, String, Agent, Option<uuid::Uuid>),
     CommitCliDraft(String),
     File(git::Change),
     Stage(String, git::Change),
@@ -38,13 +39,16 @@ pub enum Command {
     Discard(String, git::Change),
     DiscardBatch(String, Vec<git::Change>),
     CheckoutBranch(String, String, bool),
+    GitFetch(String),
     GitPull(String),
     GitPush(String),
     Review(String),
     Commit(git::Review, String),
     Archive(String, bool),
+    ArchiveSessions(Vec<String>, bool),
     RenameSession(String, String),
     Delete(String),
+    DeleteSessions(Vec<String>),
     SaveAcp(String, SavedSession, uuid::Uuid),
     SavePermissionMode(
         String,
@@ -55,6 +59,7 @@ pub enum Command {
     ),
     CommitDraft(String, Option<String>),
     ConfigureSession(String, Agent),
+    AssignSessionBot(String, Option<uuid::Uuid>),
 }
 #[derive(Clone, Default)]
 pub struct View {
@@ -63,6 +68,7 @@ pub struct View {
     pub workspace_error: Option<String>,
     pub is_git: bool,
     pub branch: String,
+    pub sync: git::SyncStatus,
     pub branches: Vec<String>,
     pub commits: Vec<git::CommitSummary>,
     pub files: Vec<git::Change>,
@@ -71,6 +77,7 @@ pub struct View {
     pub review: Option<git::Review>,
     pub head: String,
     pub notice: String,
+    pub notice_seq: u64,
     pub patch: std::sync::Arc<str>,
     pub git_error: String,
 }
@@ -104,6 +111,7 @@ impl Backend {
                 | Command::Discard(..)
                 | Command::DiscardBatch(..)
                 | Command::CheckoutBranch(..)
+                | Command::GitFetch(_)
                 | Command::GitPull(_)
                 | Command::GitPush(_)
                 | Command::Commit(..)
@@ -145,6 +153,7 @@ impl Backend {
             self.view.review = None;
             self.view.git_error.clear();
             self.view.branch.clear();
+            self.view.sync = git::SyncStatus::default();
             self.view.branches.clear();
             self.view.commits.clear();
             self.view.head.clear();
@@ -163,6 +172,7 @@ impl Backend {
             Command::Add(path) => {
                 self.store.add(&path)?;
                 self.local();
+                self.set_notice("项目已添加");
             }
             Command::SelectWorkspace(p, w) => {
                 self.store.select_workspace(p, w)?;
@@ -179,23 +189,30 @@ impl Backend {
             Command::NewWorkspace(project, name, checkout) => {
                 self.store.create_workspace(project, name, checkout)?;
                 self.local();
+                self.set_notice("工作区已创建");
             }
             Command::EditWorkspace(id, name, checkout) => {
                 self.store.edit_workspace(&id, name, checkout)?;
-                self.view.notice = "工作区已更新".into();
+                self.set_notice("工作区已更新");
             }
             Command::DeleteWorkspace(id) => {
                 self.store.delete_workspace(&id)?;
                 self.local();
-                self.view.notice = "工作区已删除".into();
+                self.set_notice("工作区已删除");
             }
             Command::NewSession(project, workspace, agent) => {
                 self.store.new_session(project, workspace, agent)?
             }
-            Command::SaveBot(workspace, bot) => self.store.save_bot(&workspace, bot)?,
-            Command::DeleteBot(workspace, bot) => self.store.delete_bot(&workspace, bot)?,
-            Command::RunBot(workspace, bot, slug, activate) => {
-                self.store.run_bot(&workspace, bot, slug, activate)?;
+            Command::SaveGlobalBot(bot) => {
+                self.store.save_global_bot(bot)?;
+                self.set_notice("Bot 已保存");
+            }
+            Command::DeleteGlobalBot(bot) => {
+                self.store.delete_global_bot(bot)?;
+                self.set_notice("Bot 已删除");
+            }
+            Command::RunGlobalBot(workspace, bot, slug, activate) => {
+                self.store.run_global_bot(&workspace, bot, slug, activate)?;
                 if activate {
                     self.local();
                 }
@@ -207,13 +224,18 @@ impl Backend {
                     self.local();
                 }
             }
+            Command::ForkSession(workspace, slug, name, agent, bot_id) => {
+                self.store
+                    .create_session_with_bot(&workspace, slug, name, agent, true, bot_id)?;
+                self.local();
+            }
             Command::CommitCliDraft(slug) => self.store.commit_draft(&slug, None)?,
             Command::File(file) => self.view.file = Some(file),
             Command::Stage(slug, file) => {
                 self.view.notice.clear();
                 let dir = self.checked_git_dir(&slug)?;
                 git::toggle_stage(&dir, &file)?;
-                self.view.notice = format!(
+                self.set_notice(format!(
                     "{} · {}",
                     if file.area == git::Area::Staged {
                         "已取消暂存"
@@ -221,7 +243,7 @@ impl Backend {
                         "已暂存"
                     },
                     file.path
-                );
+                ));
                 self.view.file = Some(file);
             }
             Command::StageBatch(slug, paths) => {
@@ -229,61 +251,67 @@ impl Backend {
                 let dir = self.checked_git_dir(&slug)?;
                 let count = paths.len();
                 git::stage_files(&dir, &paths)?;
-                self.view.notice = format!("已批量暂存 {count} 个文件");
+                self.set_notice(format!("已批量暂存 {count} 个文件"));
             }
             Command::UnstageBatch(slug, paths) => {
                 self.view.notice.clear();
                 let dir = self.checked_git_dir(&slug)?;
                 let count = paths.len();
                 git::unstage_files(&dir, &paths)?;
-                self.view.notice = format!("已批量取消暂存 {count} 个文件");
+                self.set_notice(format!("已批量取消暂存 {count} 个文件"));
             }
             Command::StageAll(slug) => {
                 self.view.notice.clear();
                 let dir = self.checked_git_dir(&slug)?;
                 git::stage_all(&dir)?;
-                self.view.notice = "已暂存全部变更".into();
+                self.set_notice("已暂存全部变更");
             }
             Command::UnstageAll(slug) => {
                 self.view.notice.clear();
                 let dir = self.checked_git_dir(&slug)?;
                 git::unstage_all(&dir)?;
-                self.view.notice = "已取消全部暂存".into();
+                self.set_notice("已取消全部暂存");
             }
             Command::Discard(slug, file) => {
                 self.view.notice.clear();
                 let dir = self.checked_git_dir(&slug)?;
                 git::discard(&dir, &file)?;
-                self.view.notice = format!("已丢弃改动 · {}", file.path);
+                self.set_notice(format!("已丢弃改动 · {}", file.path));
             }
             Command::DiscardBatch(slug, files) => {
                 self.view.notice.clear();
                 let dir = self.checked_git_dir(&slug)?;
                 let count = files.len();
                 git::discard_files(&dir, &files)?;
-                self.view.notice = format!("已批量丢弃 {count} 个文件的改动");
+                self.set_notice(format!("已批量丢弃 {count} 个文件的改动"));
             }
             Command::CheckoutBranch(slug, branch, create) => {
                 self.view.notice.clear();
                 let dir = self.checked_git_dir(&slug)?;
                 git::checkout_branch(&dir, &branch, create)?;
-                self.view.notice = if create {
+                self.set_notice(if create {
                     format!("已创建并切换到分支 · {}", branch.trim())
                 } else {
                     format!("已切换到分支 · {}", branch.trim())
-                };
+                });
+            }
+            Command::GitFetch(slug) => {
+                self.view.notice.clear();
+                let dir = self.checked_git_dir(&slug)?;
+                let summary = git::fetch(&dir)?;
+                self.set_notice(format!("获取远端完成 · {summary}"));
             }
             Command::GitPull(slug) => {
                 self.view.notice.clear();
                 let dir = self.checked_git_dir(&slug)?;
                 let summary = git::pull(&dir)?;
-                self.view.notice = format!("拉取成功 · {summary}");
+                self.set_notice(format!("拉取成功 · {summary}"));
             }
             Command::GitPush(slug) => {
                 self.view.notice.clear();
                 let dir = self.checked_git_dir(&slug)?;
                 let summary = git::push(&dir)?;
-                self.view.notice = format!("推送成功 · {summary}");
+                self.set_notice(format!("推送成功 · {summary}"));
             }
             Command::Review(slug) => {
                 self.view.notice.clear();
@@ -301,26 +329,43 @@ impl Backend {
                     self.checked_git_dir(id)? == review.dir,
                     "当前工作区已变化，请重新核对"
                 );
-                self.view.notice = format!("已提交 · {}", git::commit(&review, &message)?);
+                self.set_notice(format!("已提交 · {}", git::commit(&review, &message)?));
             }
             Command::Archive(slug, archived) => {
                 self.store.archive(&slug, archived)?;
                 self.local();
-                self.view.notice = if archived {
+                self.set_notice(if archived {
                     "会话已归档"
                 } else {
                     "已重新打开会话"
+                });
+            }
+            Command::ArchiveSessions(slugs, archived) => {
+                let count = self.store.archive_sessions(&slugs, archived)?;
+                self.local();
+                if count > 0 {
+                    self.set_notice(if archived {
+                        format!("已归档 {count} 个会话")
+                    } else {
+                        format!("已恢复 {count} 个会话")
+                    });
                 }
-                .into();
             }
             Command::RenameSession(slug, name) => {
                 self.store.rename_session(&slug, name)?;
-                self.view.notice = "会话已重命名".into();
+                self.set_notice("会话已重命名");
             }
             Command::Delete(slug) => {
                 self.store.delete_session(&slug)?;
                 self.local();
-                self.view.notice = "会话已删除".into();
+                self.set_notice("会话已删除");
+            }
+            Command::DeleteSessions(slugs) => {
+                let count = self.store.delete_sessions(&slugs)?;
+                self.local();
+                if count > 0 {
+                    self.set_notice(format!("已删除 {count} 个会话"));
+                }
             }
             Command::SaveAcp(slug, session, _) => self.store.save_acp(&slug, session)?,
             Command::SavePermissionMode(slug, agent, session, mode, _) => {
@@ -329,6 +374,9 @@ impl Backend {
             }
             Command::CommitDraft(slug, name) => self.store.commit_draft(&slug, name)?,
             Command::ConfigureSession(slug, agent) => self.store.configure_session(&slug, agent)?,
+            Command::AssignSessionBot(slug, bot_id) => {
+                self.store.assign_session_bot(&slug, bot_id)?
+            }
         }
         Ok(())
     }
@@ -341,6 +389,10 @@ impl Backend {
         check_worktree_membership(project, workspace)?;
         git::check_worktree(dir)?;
         Ok(dir.to_owned())
+    }
+    fn set_notice(&mut self, message: impl Into<String>) {
+        self.view.notice = message.into();
+        self.view.notice_seq = self.view.notice_seq.wrapping_add(1);
     }
     fn local(&mut self) {
         self.view.review = None;
@@ -362,6 +414,7 @@ impl Backend {
         let v = &mut self.view;
         v.git_error.clear();
         v.branch.clear();
+        v.sync = git::SyncStatus::default();
         v.branches.clear();
         v.commits.clear();
         v.head.clear();
@@ -375,6 +428,7 @@ impl Backend {
         };
         let result = (|| -> Result<()> {
             v.branch = git::branch(dir)?;
+            v.sync = git::sync_status(dir);
             v.branches = git::branches(dir).unwrap_or_default();
             v.commits = git::recent_commits(dir, 12).unwrap_or_default();
             v.head = git::head_summary(dir)?;

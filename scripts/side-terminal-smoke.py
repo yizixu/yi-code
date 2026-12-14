@@ -46,14 +46,14 @@ def narrow_sidebar():
 
 
 def main():
-    folder = ui.RUN / "普通 目录"
-    folder.mkdir()
-    ui.init_repo(ui.REPO)
-    scratch = ui.DATA / "library" / "scratch"
     handles = []
     try:
+        folder = ui.RUN / "普通 目录"
+        folder.mkdir()
+        ui.init_repo(ui.REPO)
+        scratch = ui.DATA / "library" / "scratch"
         ui.proc, ui.window = ui.open_app()
-        ui.click("展开侧边栏")
+        ui.click("展开右侧栏")
         ui.control("打开终端面板").wait("visible")
         assert not ui.control("打开审查面板").exists(timeout=.1)
         assert not ui.grid().exists(timeout=.1)
@@ -67,11 +67,11 @@ def main():
         assert (scratch / "focus.txt").read_text(encoding="utf-16").strip() == "42"
         ui.add_project(folder)
         ui.create_workspace(folder, "普通工作区")
-        ui.click("展开侧边栏")
+        ui.click("展开右侧栏")
         ui.click("打开终端面板")
         pid = shell(folder)
-        ui.click("收起侧边栏")
-        ui.click("展开侧边栏")
+        ui.click("收起右侧栏")
+        ui.click("展开右侧栏")
         assert_shell(folder, pid)
         ui.click("关闭终端标签")
         ui.control("打开终端面板").wait("visible")
@@ -81,7 +81,7 @@ def main():
 
         ui.add_project(ui.REPO)
         ui.create_workspace(ui.REPO, "项目目录")
-        ui.click("展开侧边栏")
+        ui.click("展开右侧栏")
         ui.click("打开审查面板")
         assert not ui.grid().exists(timeout=.1)
         ui.click("添加面板")
@@ -89,10 +89,35 @@ def main():
         repo_pid = shell(ui.REPO)
         assert len({scratch_pid, pid, repo_pid}) == 3
         ui.terminal_text("Set-Content -Encoding utf8 '终端验证.txt' '中文内容'")
-        terminal_output("PS ")
+        ui.terminal_text("Set-Content -Encoding utf8 '第二个文件.txt' '另一处修改'")
+        ui.wait(lambda: all((ui.REPO / path).is_file()
+                            for path in ("终端验证.txt", "第二个文件.txt")))
         ui.control("审查", "TabItem").select()
         ui.click("未跟踪 · 终端验证.txt")
-        ui.control("终端验证.txt 的变更内容", "Document").wait("exists")
+        ui.wait_for_patch("终端验证.txt", "中文内容")
+        ui.click("未跟踪 · 第二个文件.txt")
+        ui.wait_for_patch("第二个文件.txt", "另一处修改")
+        ui.click("放大预览")
+        ui.wait_for_patch("第二个文件.txt", "另一处修改", modal=True)
+        ui.click("下一个文件")
+        ui.wait_for_patch("终端验证.txt", "中文内容", modal=True)
+        ui.click("关闭放大预览")
+        ui.wait_for_patch("终端验证.txt", "中文内容")
+        ui.click("丢弃 · 第二个文件.txt")
+        ui.click("确认丢弃")
+        ui.control("确认丢弃").wait_not("exists")
+        assert not (ui.REPO / "第二个文件.txt").exists()
+        ui.click("暂存 · 终端验证.txt")
+        ui.enter("审查提交说明", "test: 草稿")
+        ui.click("核对并提交")
+        ui.enter("提交说明", "test: 已修改")
+        (ui.REPO / "终端验证.txt").write_text("再次暂存", encoding="utf-8")
+        ui.run(ui.GIT, "-C", ui.REPO, "add", "终端验证.txt")
+        ui.click("确认提交")
+        ui.click("重新核对")
+        assert ui.control("提交说明", "Edit").get_value() == "test: 已修改"
+        ui.click("取消")
+        assert ui.control("审查提交说明", "Edit").get_value() == "test: 已修改"
         ui.control("终端", "TabItem").select()
         assert_shell(ui.REPO, repo_pid)
         narrow_sidebar()
@@ -114,8 +139,8 @@ def main():
         ui.terminal_text("$p = Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile','-Command','Start-Sleep 120' -PassThru; Set-Content child-pid.txt $p.Id")
         child_path = ui.REPO / "child-pid.txt"
         child_pid = ui.wait(lambda: child_path.is_file() and int(child_path.read_text().strip() or 0))
-        handles = [win32api.OpenProcess(win32con.SYNCHRONIZE, False, process)
-                   for process in (scratch_pid, pid, repo_pid, child_pid)]
+        for process in (scratch_pid, pid, repo_pid, child_pid):
+            handles.append(win32api.OpenProcess(win32con.SYNCHRONIZE, False, process))
         ui.close_app()
         for handle in handles:
             assert win32event.WaitForSingleObject(handle, 5000) == win32con.WAIT_OBJECT_0
@@ -135,7 +160,7 @@ def main():
         state["selected"] = state["projects"].index(repo)
         ui.STATE.write_text(json.dumps(state), encoding="utf-8")
         ui.proc, ui.window = ui.open_app()
-        ui.click("展开侧边栏")
+        ui.click("展开右侧栏")
         ui.click("打开终端面板")
         tree_pid = shell(tree)
         assert tree_pid not in (scratch_pid, pid, repo_pid)
@@ -149,21 +174,33 @@ def main():
         ui.control("工作区 · 项目目录").wait_not("exists")
         assert_shell(tree, tree_pid)
         ui.click("项目 · " + ui.REPO.name)
+        ui.click("添加面板")
+        ui.click("打开审查面板")
+        ui.enter("审查提交说明", "独立工作树草稿")
         ui.click("工作区 · 项目目录")
-        ui.click("展开侧边栏")
+        ui.click("展开右侧栏")
+        ui.click("打开审查面板")
+        assert ui.control("审查提交说明", "Edit").get_value() == ""
+        ui.enter("审查提交说明", "项目目录草稿")
+        ui.click("添加面板")
         ui.click("打开终端面板")
         assert shell(ui.REPO) != tree_pid
         ui.click("工作区 · 独立工作区")
+        assert ui.control("审查提交说明", "Edit").get_value() == "独立工作树草稿"
+        ui.control("终端", "TabItem").select()
         assert_shell(tree, tree_pid)
         ui.terminal_text("exit")
-        ui.click("重新打开终端")
+        ui.click("重新打开")
         assert shell(tree) != tree_pid
         print("通过：项目展开收起、会话切换、键盘输入、中文路径、审查切换、终端缩放、同工作树共享、重新启动和退出时清理进程树。")
     finally:
-        if ui.proc and ui.proc.poll() is None:
-            ui.close_app()
-        for handle in handles:
-            handle.Close()
+        try:
+            if ui.proc and ui.proc.poll() is None:
+                ui.close_app()
+        finally:
+            for handle in handles:
+                handle.Close()
+            ui.clean_run()
 
 
 if __name__ == "__main__":

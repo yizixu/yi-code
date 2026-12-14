@@ -55,6 +55,7 @@ impl ResetCredit {
 pub enum Identity {
     Email(String),
     ApiKey,
+    Label(String),
 }
 
 impl Identity {
@@ -62,6 +63,7 @@ impl Identity {
         match self {
             Self::Email(email) => email,
             Self::ApiKey => "API Key",
+            Self::Label(text) => text,
         }
     }
 }
@@ -301,17 +303,37 @@ pub fn status(agent: Agent) -> Status {
             }
             status
         }
+        Agent::OpenCodeChat => probe_opencode(),
+        Agent::CodeBuddyChat => probe_codebuddy(),
     }
 }
 
 pub fn perform(agent: Agent, action: Action) -> Result<()> {
     match (agent, action) {
-        (Agent::CodexChat, Action::Install) => npm_codex("install", &command::npm_global_prefix()?),
+        (Agent::CodexChat, Action::Install) => {
+            npm_package("install", &command::npm_global_prefix()?, "@openai/codex")
+        }
         (Agent::CodexChat, Action::Uninstall) => {
-            npm_codex("uninstall", &command::codex_npm_prefix()?)
+            npm_package("uninstall", &command::codex_npm_prefix()?, "@openai/codex")
         }
         (Agent::AntigravityChat, Action::Install) => antigravity::install(),
         (Agent::AntigravityChat, Action::Uninstall) => antigravity::uninstall(),
+        (Agent::OpenCodeChat, Action::Install) => {
+            npm_package("install", &command::npm_global_prefix()?, "opencode-ai")
+        }
+        (Agent::OpenCodeChat, Action::Uninstall) => {
+            npm_package("uninstall", &command::opencode_npm_prefix()?, "opencode-ai")
+        }
+        (Agent::CodeBuddyChat, Action::Install) => npm_package(
+            "install",
+            &command::npm_global_prefix()?,
+            "@tencent-ai/codebuddy-code",
+        ),
+        (Agent::CodeBuddyChat, Action::Uninstall) => npm_package(
+            "uninstall",
+            &command::codebuddy_npm_prefix()?,
+            "@tencent-ai/codebuddy-code",
+        ),
         (Agent::CodexChat, Action::Login | Action::Logout) => {
             authenticate(&mut command::codex_command()?, action)
         }
@@ -319,19 +341,382 @@ pub fn perform(agent: Agent, action: Action) -> Result<()> {
             let installed = antigravity::installed()?;
             authenticate(&mut command::command(&installed.path), action)
         }
+        (Agent::OpenCodeChat, Action::Login) => {
+            let mut cmd = command::opencode_command()?;
+            cmd.args(["auth", "login"]);
+            authenticate_in_console(agent, cmd, action)
+        }
+        (Agent::OpenCodeChat, Action::Logout) => {
+            let mut cmd = command::opencode_command()?;
+            cmd.args(["auth", "logout"]);
+            authenticate_in_console(agent, cmd, action)
+        }
+        (Agent::CodeBuddyChat, Action::Login | Action::Logout) => {
+            let cmd = command::codebuddy_command()?;
+            authenticate_in_console(agent, cmd, action)
+        }
     }
 }
 
-fn npm_codex(verb: &str, prefix: &std::path::Path) -> Result<()> {
+fn npm_package(verb: &str, prefix: &std::path::Path, package: &str) -> Result<()> {
     command::run(
         command::npm_command()?
             .args([verb, "--global", "--prefix"])
             .arg(prefix)
-            .arg("@openai/codex"),
+            .arg(package),
         None,
         &[0],
     )?;
     Ok(())
+}
+
+fn probe_cli_version(mut cmd: Command) -> Option<String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
+    cmd.arg("--version");
+    let mut async_cmd = tokio::process::Command::from(cmd);
+    async_cmd.stdin(Stdio::null()).kill_on_drop(true);
+    let output = runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(8), async_cmd.output())
+            .await
+            .ok()?
+            .ok()
+    })?;
+    if !output.status.success() {
+        return None;
+    }
+    extract_version_label(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn extract_version_label(raw: &str) -> Option<String> {
+    for token in raw.split_whitespace() {
+        let cleaned =
+            token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-');
+        let bare = cleaned.strip_prefix('v').unwrap_or(cleaned);
+        if bare.chars().next().is_some_and(|c| c.is_ascii_digit()) && bare.contains('.') {
+            return Some(format!("v{bare}"));
+        }
+    }
+    None
+}
+
+fn count_opencode_auth_providers(auth_json: &Value) -> usize {
+    auth_json
+        .as_object()
+        .map(|obj| {
+            obj.values()
+                .filter(|v| !v.is_null() && v.as_object().is_none_or(|m| !m.is_empty()))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+fn probe_opencode() -> Status {
+    let installation = if command::executable("opencode.exe").is_ok() {
+        Installation::External
+    } else if command::opencode_command().is_ok() {
+        Installation::Managed
+    } else {
+        return Status::new(Installation::Missing);
+    };
+    let mut status = Status::new(installation);
+    if let Ok(cmd) = command::opencode_command() {
+        status.plan = probe_cli_version(cmd);
+    }
+    let home = std::env::var_os("USERPROFILE").map(std::path::PathBuf::from);
+    let appdata = std::env::var_os("APPDATA").map(std::path::PathBuf::from);
+    let auth_candidates = [
+        home.as_ref()
+            .map(|h| h.join(".local/share/opencode/auth.json")),
+        appdata.as_ref().map(|a| a.join("opencode/auth.json")),
+    ];
+    let configured_count = auth_candidates
+        .into_iter()
+        .flatten()
+        .find_map(|path| command::read_json::<Value>(&path).ok())
+        .map(|json| count_opencode_auth_providers(&json))
+        .unwrap_or(0);
+    if configured_count > 0 {
+        status.signed_in = Some(true);
+        status.identity = Some(Identity::Label(format!(
+            "已配置 {configured_count} 个模型认证"
+        )));
+    } else if [
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "OPENROUTER_API_KEY",
+    ]
+    .iter()
+    .any(|key| std::env::var(key).is_ok_and(|val| !val.trim().is_empty()))
+    {
+        status.signed_in = Some(true);
+        status.identity = Some(Identity::ApiKey);
+    } else {
+        status.signed_in = Some(false);
+    }
+    status
+}
+
+fn codebuddy_auth_id() -> String {
+    if let Ok(prefix) = command::codebuddy_npm_prefix() {
+        let product = command::codebuddy_npm_package_dir(&prefix).join("product.json");
+        if let Ok(json) = command::read_json::<Value>(&product)
+            && let Some(id) = json
+                .pointer("/authentication/id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            return id.to_owned();
+        }
+    }
+    "Tencent-Cloud.coding-copilot".to_owned()
+}
+
+fn codebuddy_logout_marker(auth_path: &std::path::Path) -> std::path::PathBuf {
+    let mut name = auth_path.as_os_str().to_os_string();
+    name.push(".logged-out");
+    std::path::PathBuf::from(name)
+}
+
+fn is_codebuddy_token_expired(auth: &Value, now_ms: i64) -> bool {
+    if let Some(exp) = auth.get("refreshExpiresAt").and_then(Value::as_i64)
+        && exp > 0
+        && now_ms >= exp
+    {
+        return true;
+    }
+    let has_refresh_token = auth
+        .get("refreshToken")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if !has_refresh_token
+        && let Some(exp) = auth.get("expiresAt").and_then(Value::as_i64)
+        && exp > 0
+        && now_ms >= exp
+    {
+        return true;
+    }
+    false
+}
+
+fn parse_codebuddy_auth_info(json: &Value, now_ms: i64) -> Option<String> {
+    let auth = json.get("auth")?;
+    let token = auth
+        .get("accessToken")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let _ = token;
+    if is_codebuddy_token_expired(auth, now_ms) {
+        return None;
+    }
+    let non_empty = |ptr: &str| {
+        json.pointer(ptr)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let name = non_empty("/account/displayName")
+        .or_else(|| non_empty("/account/nickname"))
+        .or_else(|| non_empty("/account/enterpriseUserName"))
+        .or_else(|| non_empty("/account/uid"));
+    let enterprise = non_empty("/account/enterpriseName");
+    match (name, enterprise) {
+        (Some(name), Some(ent)) if !name.eq_ignore_ascii_case(ent) => {
+            Some(format!("{name} · {ent}"))
+        }
+        (Some(name), _) => Some(name.to_owned()),
+        (None, Some(ent)) => Some(ent.to_owned()),
+        (None, None) => Some("已登录".to_owned()),
+    }
+}
+
+fn read_codebuddy_auth_file(path: &std::path::Path) -> Option<String> {
+    if !path.is_file() || codebuddy_logout_marker(path).exists() {
+        return None;
+    }
+    let json = command::read_json::<Value>(path).ok()?;
+    parse_codebuddy_auth_info(&json, Utc::now().timestamp_millis())
+}
+
+fn probe_codebuddy() -> Status {
+    let installation = if command::executable("codebuddy.exe").is_ok() {
+        Installation::External
+    } else if command::codebuddy_command().is_ok() {
+        Installation::Managed
+    } else {
+        return Status::new(Installation::Missing);
+    };
+    let mut status = Status::new(installation);
+    if let Ok(cmd) = command::codebuddy_command() {
+        status.plan = probe_cli_version(cmd);
+    }
+    if ["CODEBUDDY_API_KEY", "CODEBUDDY_AUTH_TOKEN"]
+        .iter()
+        .any(|key| std::env::var(key).is_ok_and(|val| !val.trim().is_empty()))
+    {
+        status.signed_in = Some(true);
+        status.identity = Some(Identity::ApiKey);
+        return status;
+    }
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from) {
+        let auth_file = local_app_data
+            .join("CodeBuddyExtension/Data/Public/auth")
+            .join(format!("{}.info", codebuddy_auth_id()));
+        if let Some(label) = read_codebuddy_auth_file(&auth_file) {
+            status.signed_in = Some(true);
+            status.identity = Some(Identity::Label(label));
+            return status;
+        }
+    }
+    let home = std::env::var_os("USERPROFILE").map(std::path::PathBuf::from);
+    let has_legacy_auth = home.as_ref().is_some_and(|h| {
+        let dir = h.join(".codebuddy");
+        [
+            "auth.json",
+            "credentials.json",
+            "session.json",
+            "token.json",
+        ]
+        .iter()
+        .any(|name| {
+            std::fs::metadata(dir.join(name))
+                .map(|m| m.len() > 2)
+                .unwrap_or(false)
+        })
+    });
+    if has_legacy_auth {
+        status.signed_in = Some(true);
+        status.identity = Some(Identity::Label("已配置本地凭据".into()));
+    } else {
+        status.signed_in = Some(false);
+    }
+    status
+}
+
+fn fast_auth_snapshot(
+    agent: Agent,
+    codebuddy_id: Option<&str>,
+) -> (Option<bool>, Option<std::time::SystemTime>) {
+    match agent {
+        Agent::CodeBuddyChat => {
+            if ["CODEBUDDY_API_KEY", "CODEBUDDY_AUTH_TOKEN"]
+                .iter()
+                .any(|key| std::env::var(key).is_ok_and(|val| !val.trim().is_empty()))
+            {
+                return (Some(true), None);
+            }
+            if let Some(local_app_data) =
+                std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from)
+            {
+                let id = codebuddy_id.unwrap_or("Tencent-Cloud.coding-copilot");
+                let auth_file = local_app_data
+                    .join("CodeBuddyExtension/Data/Public/auth")
+                    .join(format!("{id}.info"));
+                let mtime = std::fs::metadata(&auth_file)
+                    .and_then(|m| m.modified())
+                    .ok();
+                let logout_mtime = std::fs::metadata(codebuddy_logout_marker(&auth_file))
+                    .and_then(|m| m.modified())
+                    .ok();
+                if read_codebuddy_auth_file(&auth_file).is_some() {
+                    return (Some(true), mtime);
+                }
+                return (Some(false), logout_mtime.or(mtime));
+            }
+            (Some(false), None)
+        }
+        Agent::OpenCodeChat => {
+            let home = std::env::var_os("USERPROFILE").map(std::path::PathBuf::from);
+            let appdata = std::env::var_os("APPDATA").map(std::path::PathBuf::from);
+            let candidates = [
+                home.as_ref()
+                    .map(|h| h.join(".local/share/opencode/auth.json")),
+                appdata.as_ref().map(|a| a.join("opencode/auth.json")),
+            ];
+            for path in candidates.into_iter().flatten() {
+                if let Ok(json) = command::read_json::<Value>(&path) {
+                    let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+                    let signed = count_opencode_auth_providers(&json) > 0;
+                    return (Some(signed), mtime);
+                }
+            }
+            (Some(false), None)
+        }
+        _ => (None, None),
+    }
+}
+
+fn authenticate_in_console(agent: Agent, cmd: Command, action: Action) -> Result<()> {
+    let (title, banner) = match (agent, action) {
+        (Agent::CodeBuddyChat, Action::Login) => (
+            "CodeBuddy 登录",
+            "提示：请在 CodeBuddy 终端中输入 /login 完成登录，认证成功后将自动关闭此窗口。",
+        ),
+        (Agent::CodeBuddyChat, Action::Logout) => (
+            "CodeBuddy 退出登录",
+            "提示：请在 CodeBuddy 终端中输入 /logout 退出登录，完成后将自动关闭此窗口。",
+        ),
+        (Agent::OpenCodeChat, Action::Login) => (
+            "OpenCode 登录配置",
+            "提示：请在终端中完成模型认证配置，完成后将自动刷新状态。",
+        ),
+        (Agent::OpenCodeChat, Action::Logout) => (
+            "OpenCode 退出登录",
+            "提示：请在终端中移除认证配置，完成后将自动刷新状态。",
+        ),
+        _ => ("供应商认证", "请在终端中完成操作后关闭此窗口。"),
+    };
+    let cb_id = (agent == Agent::CodeBuddyChat).then(codebuddy_auth_id);
+    let (initial_signed_in, initial_mtime) = fast_auth_snapshot(agent, cb_id.as_deref());
+    let outcome = command::run_interactive_console(cmd, title, banner, || {
+        let (signed_in, mtime) = fast_auth_snapshot(agent, cb_id.as_deref());
+        match action {
+            Action::Login => {
+                signed_in == Some(true)
+                    && (initial_signed_in != Some(true) || mtime != initial_mtime)
+            }
+            Action::Logout => {
+                signed_in == Some(false)
+                    && (initial_signed_in != Some(false) || mtime != initial_mtime)
+            }
+            Action::Install | Action::Uninstall => false,
+        }
+    })
+    .context("无法打开终端窗口完成供应商认证")?;
+    if matches!(outcome, command::InteractiveConsoleOutcome::Completed) {
+        return Ok(());
+    }
+    let command::InteractiveConsoleOutcome::Exited(exit_status) = outcome else {
+        unreachable!();
+    };
+    let signed_in = status(agent).signed_in;
+    match action {
+        Action::Login => {
+            if signed_in == Some(true) {
+                return Ok(());
+            }
+            if exit_status.success() {
+                anyhow::bail!("尚未检测到登录凭据，请确认已在终端完成认证");
+            }
+        }
+        Action::Logout => {
+            if signed_in == Some(false) || exit_status.success() {
+                return Ok(());
+            }
+        }
+        Action::Install | Action::Uninstall => {}
+    }
+    anyhow::bail!(
+        "供应商未完成{}（{}）",
+        action.label(),
+        exit_status.code().unwrap_or(-1)
+    );
 }
 
 fn account_command(command: &mut Command) -> &mut Command {
@@ -444,5 +829,94 @@ mod tests {
         assert_eq!(windows[1].remaining, 75.);
         assert!(windows[1].resets_at.is_none());
         assert_eq!(status.groups[1].windows.len(), 1);
+    }
+
+    #[test]
+    fn extracts_cli_version_and_counts_opencode_auth_providers() {
+        assert_eq!(
+            extract_version_label("opencode 1.19.6\n").as_deref(),
+            Some("v1.19.6")
+        );
+        assert_eq!(
+            extract_version_label("codebuddy v2.191.1 (Tencent)").as_deref(),
+            Some("v2.191.1")
+        );
+        assert_eq!(extract_version_label("unknown output"), None);
+
+        let auth = json!({
+            "anthropic": {"type": "api", "key": "sk-ant-xxx"},
+            "openai": {"type": "oauth", "token": "tok"},
+            "empty": {},
+            "removed": null
+        });
+        assert_eq!(count_opencode_auth_providers(&auth), 2);
+        assert!(Agent::AntigravityChat.supports_quota());
+        assert!(Agent::CodexChat.supports_quota());
+        assert!(!Agent::OpenCodeChat.supports_quota());
+        assert!(!Agent::CodeBuddyChat.supports_quota());
+    }
+
+    #[test]
+    fn parses_codebuddy_auth_info_and_respects_logout_marker() {
+        let now_ms = 1_800_000_000_000_i64;
+        let with_ent = json!({
+            "auth": {
+                "accessToken": "tok-123",
+                "refreshToken": "ref-123",
+                "expiresAt": now_ms - 10_000,
+                "refreshExpiresAt": now_ms + 86_400_000
+            },
+            "account": {"displayName": "Alice", "enterpriseName": "Acme"}
+        });
+        assert_eq!(
+            parse_codebuddy_auth_info(&with_ent, now_ms).as_deref(),
+            Some("Alice · Acme")
+        );
+
+        let expired_refresh = json!({
+            "auth": {
+                "accessToken": "tok-123",
+                "refreshToken": "ref-123",
+                "expiresAt": now_ms - 100_000,
+                "refreshExpiresAt": now_ms - 1_000
+            },
+            "account": {"displayName": "Alice"}
+        });
+        assert_eq!(parse_codebuddy_auth_info(&expired_refresh, now_ms), None);
+
+        let expired_no_refresh = json!({
+            "auth": {
+                "accessToken": "tok-123",
+                "expiresAt": now_ms - 1_000
+            },
+            "account": {"displayName": "Alice"}
+        });
+        assert_eq!(parse_codebuddy_auth_info(&expired_no_refresh, now_ms), None);
+
+        let nick_only = json!({
+            "auth": {"accessToken": "tok-123"},
+            "account": {"nickname": "Bob"}
+        });
+        assert_eq!(
+            parse_codebuddy_auth_info(&nick_only, now_ms).as_deref(),
+            Some("Bob")
+        );
+
+        let empty_token = json!({
+            "auth": {"accessToken": "   "},
+            "account": {"nickname": "Bob"}
+        });
+        assert_eq!(parse_codebuddy_auth_info(&empty_token, now_ms), None);
+
+        let temp_dir = std::env::temp_dir().join(format!("yi-cb-auth-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let auth_file = temp_dir.join("Tencent-Cloud.coding-copilot.info");
+        std::fs::write(&auth_file, serde_json::to_vec(&nick_only).unwrap()).unwrap();
+        assert_eq!(read_codebuddy_auth_file(&auth_file).as_deref(), Some("Bob"));
+
+        std::fs::write(codebuddy_logout_marker(&auth_file), b"logout").unwrap();
+        assert_eq!(read_codebuddy_auth_file(&auth_file), None);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

@@ -1,10 +1,20 @@
 use super::acp_chat::SessionStatus;
 use super::*;
-use crate::store::{Conversation, WorkArea};
+use crate::{
+    memory::MemoryScope,
+    store::{Bot, Conversation, WorkArea},
+};
 use gpui::{
     assets::IconName as Asset,
-    base::{Tab as BaseTab, Tabs as BaseTabs},
-    component::{popover::Popover, scroll::ScrollableMask, spinner::Spinner},
+    base::{
+        Tab as BaseTab, Tabs as BaseTabs,
+        motion::{Easing, Transition, transition},
+    },
+    component::{
+        popover::{Popover, PopoverState},
+        scroll::ScrollableMask,
+        spinner::Spinner,
+    },
 };
 
 const SIDEBAR_INSET: Pixels = px(12.);
@@ -13,22 +23,41 @@ const WORKSPACE_ROW_HEIGHT: Pixels = px(36.);
 const CONVERSATION_ROW_HEIGHT: Pixels = px(36.);
 const SESSION_ICON_SIZE: Pixels = px(15.);
 
-fn menu_section(title: &'static str) -> PopupMenuItem {
-    PopupMenuItem::element(move |_, cx| {
-        row()
-            .flex_auto()
-            .gap_2()
-            .pt_1()
-            .block_mouse_except_scroll()
-            .child(
-                heading(title)
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .flex_shrink_0(),
-            )
-            .child(div().flex_1().h(px(1.)).bg(cx.theme().border))
-    })
-    .disabled(true)
+fn sidebar_reveal_progress(id: ElementId, open: bool, window: &mut Window, cx: &mut App) -> f32 {
+    transition(
+        (id, "sidebar-reveal"),
+        if open { 1. } else { 0. },
+        Transition::new(Duration::from_millis(210)).easing(Easing::EaseInOut),
+        window,
+        cx,
+    )
+}
+
+fn sidebar_reveal_panel(
+    id: ElementId,
+    progress: f32,
+    content: impl IntoElement + Styled,
+    window: &mut Window,
+    cx: &mut App,
+) -> Div {
+    let measured = window.use_keyed_state((id, "sidebar-reveal-height"), cx, |_, _| px(0.));
+    let cap = (progress < 1.).then(|| *measured.read(cx) * progress);
+    col()
+        .min_w_0()
+        .when_some(cap, |d, cap| d.max_h(cap).overflow_hidden())
+        .on_children_prepainted(move |bounds, window, cx| {
+            let height = bounds.first().map_or(px(0.), |b| b.size.height);
+            if height != *measured.read(cx) {
+                let measured = measured.clone();
+                window.on_next_frame(move |_, cx| {
+                    measured.update(cx, |value, cx| {
+                        *value = height;
+                        cx.notify();
+                    });
+                });
+            }
+        })
+        .child(content.opacity(0.6 + 0.4 * progress).flex_shrink_0())
 }
 
 fn format_short_time(time: chrono::DateTime<chrono::Local>) -> String {
@@ -159,7 +188,7 @@ fn matches_query(haystack: &str, query: &str) -> bool {
 }
 
 impl Workspace {
-    pub(super) fn sidebar(&self, width: f32, cx: &Context<Self>) -> Div {
+    pub(super) fn sidebar(&self, width: f32, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let library = &self.view.library;
         let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
         let raw_query = self.sidebar_search.read(cx).value().trim().to_lowercase();
@@ -181,7 +210,7 @@ impl Workspace {
                         });
                 continue;
             }
-            if let Some(el) = self.sidebar_project(index, &raw_query, &surfaces, cx) {
+            if let Some(el) = self.sidebar_project(index, &raw_query, &surfaces, window, cx) {
                 matched_projects += 1;
                 projects = projects.child(el);
             }
@@ -244,6 +273,7 @@ impl Workspace {
                 }
             });
 
+        let bots = self.sidebar_bots(&raw_query, &surfaces, window, cx);
         let has_conversations = conversations.is_some();
         col()
             .w(px(width))
@@ -262,6 +292,10 @@ impl Workspace {
                     col()
                         .id("sidebar-scroll")
                         .min_w_0()
+                        .when_some(bots, |d, section| {
+                            d.child(section)
+                                .child(div().h(px(1.)).mx_2().my_3().bg(surfaces.line))
+                        })
                         .children(conversations)
                         .when(has_conversations, |d| {
                             d.child(div().h(px(1.)).mx_2().my_3().bg(surfaces.line))
@@ -276,6 +310,7 @@ impl Workspace {
                                         .h(px(30.))
                                         .justify_between()
                                         .pl_2()
+                                        .pr(px(7.))
                                         .child(
                                             div()
                                                 .text_xs()
@@ -292,8 +327,8 @@ impl Workspace {
                                                 cx,
                                             )
                                             .small()
-                                            .size(px(28.))
-                                            .rounded(px(8.)),
+                                            .size(px(24.))
+                                            .rounded(px(7.)),
                                         ),
                                 )
                                 .child(projects)
@@ -486,9 +521,11 @@ impl Workspace {
             .shadow(shadow)
             .trigger_style(StyleRefinement::default().flex_1().min_w_0())
             .trigger(shortcuts_trigger)
-            .content(move |_, _, cx| {
+            .content(move |_, window, cx| {
                 if let Some(workspace) = weak_shortcuts.upgrade() {
-                    workspace.read(cx).shortcuts_popover_panel(cx)
+                    let max_body_h =
+                        (f32::from(window.viewport_size().height) - 160.).clamp(160., 400.);
+                    workspace.read(cx).shortcuts_popover_panel(max_body_h, cx)
                 } else {
                     div()
                 }
@@ -510,7 +547,7 @@ impl Workspace {
             )
     }
 
-    fn shortcuts_popover_panel(&self, cx: &App) -> Div {
+    fn shortcuts_popover_panel(&self, max_body_h: f32, cx: &App) -> Div {
         let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
         let send_key = self.settings.general.send_key;
         let send_combos: &[&[&str]] = match send_key {
@@ -562,9 +599,12 @@ impl Workspace {
                 .hover(|style| style.bg(surfaces.over.opacity(0.65)))
                 .child(
                     div()
+                        .id(SharedString::from(format!("shortcut-label-{label}")))
+                        .min_w_0()
                         .text_xs()
                         .text_color(cx.theme().foreground)
                         .truncate()
+                        .tooltip(move |w, cx| Tooltip::new(label).build(w, cx))
                         .child(label),
                 )
                 .child(keys_row)
@@ -694,7 +734,7 @@ impl Workspace {
                         .child(section(Asset::Compass, "工作区与导航", nav_rows))
                         .child(section(Asset::PanelRight, "右侧面板与终端", panel_rows)),
                 )
-                .max_h(px(400.)),
+                .max_h(px(max_body_h)),
             )
     }
 
@@ -729,7 +769,8 @@ impl Workspace {
         index: usize,
         query: &str,
         surfaces: &Surfaces,
-        cx: &Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Option<Div> {
         let project = &self.view.library.projects[index];
         let name = project.name();
@@ -753,13 +794,26 @@ impl Workspace {
         }
         let expanded = !query.is_empty() || self.expanded_projects.contains(&index);
         let show_workspaces = expanded && !matching_workspaces.is_empty();
+        let reveal_id: ElementId = SharedString::from(format!(
+            "project-workspaces-reveal-{}",
+            project.dir.display()
+        ))
+        .into();
+        let reveal_progress =
+            sidebar_reveal_progress(reveal_id.clone(), show_workspaces, window, cx);
+        let chevron_progress = sidebar_reveal_progress(
+            SharedString::from(format!("project-chevron-{}", project.dir.display())).into(),
+            expanded,
+            window,
+            cx,
+        );
         let header_button = ButtonCustomVariant::new(cx);
         let header = self.sidebar_row_feedback(
             row()
                 .id(("project-header", index))
                 .group(SharedString::from(format!("project-row-{index}")))
                 .rounded(ITEM_RADIUS)
-                .pr_1(),
+                .pr(px(7.)),
             SidebarRow::Project(index),
             cx,
         );
@@ -798,13 +852,10 @@ impl Workspace {
                                 if expanded { "收起 " } else { "展开 " }
                             ))
                             .child(
-                                Icon::new(if expanded {
-                                    IconName::ChevronDown
-                                } else {
-                                    IconName::ChevronRight
-                                })
-                                .with_size(px(13.))
-                                .text_color(surfaces.sub),
+                                Icon::new(IconName::ChevronRight)
+                                    .rotate(percentage(chevron_progress * 0.25))
+                                    .with_size(px(13.))
+                                    .text_color(surfaces.sub),
                             ),
                         )
                         .child(
@@ -817,14 +868,15 @@ impl Workspace {
                             )
                             .custom(header_button)
                             .small()
-                            .size(px(26.))
+                            .size(px(24.))
                             .rounded(px(7.)),
                         ),
                 )
-                .when(show_workspaces, |group| {
-                    let count = matching_workspaces.len();
-                    group.child(
-                        col()
+                .when(
+                    !matching_workspaces.is_empty() && (show_workspaces || reveal_progress > 0.),
+                    |group| {
+                        let count = matching_workspaces.len();
+                        let workspaces_col = col()
                             .id(("project-workspaces", index))
                             .role(Role::Group)
                             .aria_label(format!("项目工作区 · {name}"))
@@ -837,10 +889,745 @@ impl Workspace {
                                     let is_last = slot + 1 == count;
                                     self.sidebar_workspace(index, workspace, is_last, surfaces, cx)
                                 },
-                            )),
-                    )
-                }),
+                            ));
+                        group.child(sidebar_reveal_panel(
+                            reveal_id,
+                            reveal_progress,
+                            workspaces_col,
+                            window,
+                            cx,
+                        ))
+                    },
+                ),
         )
+    }
+
+    pub(super) fn bot_topics(
+        &self,
+        bot_id: Uuid,
+    ) -> Vec<(&Conversation, SessionStatus, Option<&str>)> {
+        struct Entry<'a> {
+            project_idx: usize,
+            session_idx: usize,
+            activity: Option<chrono::DateTime<chrono::Local>>,
+            session: &'a Conversation,
+            status: SessionStatus,
+            workspace: Option<&'a str>,
+        }
+        let mut collected = Vec::new();
+        for (project_idx, project) in self.view.library.projects.iter().enumerate() {
+            for workspace in &project.workspaces {
+                let ws_label = (!project.scratch).then_some(workspace.name.as_str());
+                for (session_idx, session) in workspace.sessions.iter().enumerate() {
+                    if !session.archived && session.bot_id == Some(bot_id) {
+                        let status = self.chats.session_status(session);
+                        let activity = self
+                            .chats
+                            .unread_at(&session.slug)
+                            .or_else(|| self.chats.last_activity_at(&session.slug));
+                        collected.push(Entry {
+                            project_idx,
+                            session_idx,
+                            activity,
+                            session,
+                            status,
+                            workspace: ws_label,
+                        });
+                    }
+                }
+            }
+        }
+        collected.sort_by(|a, b| {
+            b.activity
+                .cmp(&a.activity)
+                .then_with(|| b.session_idx.cmp(&a.session_idx))
+                .then_with(|| b.project_idx.cmp(&a.project_idx))
+        });
+        collected
+            .into_iter()
+            .map(|item| (item.session, item.status, item.workspace))
+            .collect()
+    }
+
+    fn sidebar_bots(
+        &self,
+        query: &str,
+        surfaces: &Surfaces,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let bots = &self.view.library.global_bots;
+        let searching = !query.trim().is_empty();
+        let active_slug = self.view.library.session().map(|s| s.slug.as_str());
+        let busy = self.is_processing();
+        let can_open_chat =
+            self.view.library.scratch_workspace().is_some() || self.view.work_dir.is_some();
+
+        let mut cards = Vec::new();
+        for bot in bots {
+            let topics = self.bot_topics(bot.id);
+            let bot_matches = matches_query(&bot.name, query) || matches_query(&bot.prompt, query);
+            let topic_matches = topics.iter().any(|(s, _, _)| matches_query(&s.name, query));
+            if searching && !bot_matches && !topic_matches {
+                continue;
+            }
+            cards.push(self.sidebar_bot_card(
+                bot,
+                &topics,
+                active_slug,
+                searching && topic_matches,
+                busy,
+                can_open_chat,
+                surfaces,
+                window,
+                cx,
+            ));
+        }
+
+        if searching && cards.is_empty() {
+            return None;
+        }
+
+        let theme = cx.theme();
+
+        let count_badge = (!bots.is_empty()).then(|| {
+            div()
+                .px_1p5()
+                .py(px(1.))
+                .rounded_full()
+                .bg(theme.primary.opacity(0.12))
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.primary)
+                .child(bots.len().to_string())
+        });
+
+        let header = row()
+            .flex_shrink_0()
+            .h(px(30.))
+            .pl_2()
+            .pr(px(7.))
+            .gap_1p5()
+            .items_center()
+            .child(
+                Icon::new(Asset::Bot)
+                    .with_size(px(13.))
+                    .text_color(theme.ring),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(surfaces.sub)
+                    .child("Bot"),
+            )
+            .children(count_badge)
+            .child(div().flex_1())
+            .child(
+                row()
+                    .items_center()
+                    .gap_0p5()
+                    .flex_shrink_0()
+                    .child(
+                        self.toolbar_button(
+                            "sidebar-bots-hub",
+                            "Bot 与记忆管理",
+                            Asset::Brain,
+                            Click::Form(Form::Bots),
+                            cx,
+                        )
+                        .small()
+                        .size(px(24.))
+                        .rounded(px(7.)),
+                    )
+                    .child(
+                        self.toolbar_button(
+                            "sidebar-new-bot",
+                            "新建 Bot",
+                            Asset::Plus,
+                            Click::Form(Form::BotEditor(None)),
+                            cx,
+                        )
+                        .small()
+                        .size(px(24.))
+                        .rounded(px(7.)),
+                    ),
+            );
+
+        let body = if cards.is_empty() {
+            col().child(
+                row()
+                    .id("sidebar-empty-bot-cta")
+                    .w_full()
+                    .px_2p5()
+                    .py_2()
+                    .gap_2()
+                    .items_center()
+                    .rounded(px(12.))
+                    .bg(surfaces.card.opacity(0.65))
+                    .border_1()
+                    .border_color(surfaces.line)
+                    .cursor_pointer()
+                    .hover(|s| {
+                        s.border_color(theme.ring.opacity(0.55))
+                            .bg(surfaces.over.opacity(0.6))
+                    })
+                    .on_click(cx.listener(|s, _, w, cx| {
+                        s.click(Click::Form(Form::BotEditor(None)), w, cx);
+                    }))
+                    .child(
+                        row()
+                            .size(px(28.))
+                            .rounded(px(8.))
+                            .flex_shrink_0()
+                            .justify_center()
+                            .bg(theme.primary.opacity(0.11))
+                            .child(
+                                Icon::new(Asset::Bot)
+                                    .with_size(px(14.))
+                                    .text_color(theme.primary),
+                            ),
+                    )
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(1.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.foreground)
+                                    .truncate()
+                                    .child("创建专属 Bot"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(surfaces.sub)
+                                    .truncate()
+                                    .child("独立人设 + 专属记忆"),
+                            ),
+                    )
+                    .child(
+                        Icon::new(Asset::Plus)
+                            .with_size(px(13.))
+                            .text_color(surfaces.sub),
+                    ),
+            )
+        } else {
+            col().gap_1p5().children(cards)
+        };
+
+        Some(col().min_w_0().gap_1().child(header).child(body))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sidebar_bot_card(
+        &self,
+        bot: &Bot,
+        topics: &[(&Conversation, SessionStatus, Option<&str>)],
+        active_slug: Option<&str>,
+        force_expand: bool,
+        busy: bool,
+        can_open_chat: bool,
+        surfaces: &Surfaces,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let theme = cx.theme();
+        let is_active = active_slug
+            .is_some_and(|slug| topics.iter().any(|(session, _, _)| session.slug == slug));
+        let can_chat = can_open_chat && self.settings.can_use_provider(bot.agent);
+
+        let highlight_status = topics
+            .iter()
+            .map(|(_, status, _)| *status)
+            .find(|s| {
+                matches!(
+                    s,
+                    SessionStatus::Approval | SessionStatus::Question | SessionStatus::Failed
+                )
+            })
+            .or_else(|| {
+                topics
+                    .iter()
+                    .map(|(_, status, _)| *status)
+                    .find(|s| matches!(s, SessionStatus::Running | SessionStatus::Queued))
+            })
+            .or_else(|| {
+                topics
+                    .iter()
+                    .map(|(_, status, _)| *status)
+                    .find(|s| *s == SessionStatus::Unread)
+            });
+
+        let badge_dot_color = match highlight_status {
+            Some(SessionStatus::Failed) => Some(theme.danger),
+            Some(SessionStatus::Approval | SessionStatus::Question) => Some(theme.warning),
+            Some(SessionStatus::Running | SessionStatus::Queued) => Some(theme.primary),
+            Some(SessionStatus::Unread) => Some(theme.ring),
+            _ => None,
+        };
+
+        let (subtitle_text, subtitle_color) = match highlight_status {
+            Some(SessionStatus::Approval) => ("待审批".to_owned(), theme.warning),
+            Some(SessionStatus::Question) => ("等待回答".to_owned(), theme.warning),
+            Some(SessionStatus::Failed) => ("回复异常".to_owned(), theme.danger),
+            Some(SessionStatus::Running) => ("思考中…".to_owned(), theme.primary),
+            Some(SessionStatus::Queued) => ("排队中".to_owned(), theme.primary),
+            Some(SessionStatus::Unread) => ("有新回复".to_owned(), theme.ring),
+            _ => (bot.agent.name().to_owned(), surfaces.sub),
+        };
+
+        let card_bg = if is_active {
+            surfaces.tint
+        } else {
+            surfaces.card
+        };
+        let card_border = if is_active {
+            surfaces.accent_edge
+        } else {
+            surfaces.line
+        };
+
+        let persona_preview = bot
+            .prompt
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .map(|line| {
+                if line.chars().count() > 64 {
+                    format!("{}…", line.chars().take(64).collect::<String>())
+                } else {
+                    line.to_owned()
+                }
+            })
+            .unwrap_or_default();
+        let card_tip = if persona_preview.is_empty() {
+            format!("{}（{}）\n点击进入对话", bot.name, bot.agent.name())
+        } else {
+            format!(
+                "{}（{}）\n{}\n点击进入对话",
+                bot.name,
+                bot.agent.name(),
+                persona_preview
+            )
+        };
+
+        let bot_id = bot.id;
+        let bot_name = bot.name.clone();
+        let weak = cx.entity().downgrade();
+
+        let avatar = div()
+            .relative()
+            .size(px(30.))
+            .flex_shrink_0()
+            .rounded(px(9.))
+            .bg(if is_active {
+                theme.primary.opacity(0.16)
+            } else {
+                theme.primary.opacity(0.09)
+            })
+            .border_1()
+            .border_color(if is_active {
+                theme.primary.opacity(0.32)
+            } else {
+                theme.primary.opacity(0.18)
+            })
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                Icon::new(Asset::Bot)
+                    .with_size(px(15.))
+                    .text_color(theme.primary),
+            )
+            .when_some(badge_dot_color, |d, color| {
+                d.child(
+                    div()
+                        .absolute()
+                        .bottom(px(-2.))
+                        .right(px(-2.))
+                        .size(px(9.))
+                        .rounded_full()
+                        .bg(color)
+                        .border(px(1.5))
+                        .border_color(card_bg),
+                )
+            });
+
+        let main_click = row()
+            .id(SharedString::from(format!("sidebar-bot-{}", bot.id)))
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .gap_2()
+            .px_1()
+            .py_0p5()
+            .rounded(px(8.))
+            .cursor_pointer()
+            .hover(|s| s.bg(surfaces.over.opacity(0.65)))
+            .tooltip(move |w, cx| Tooltip::new(card_tip.clone()).build(w, cx))
+            .on_click(cx.listener(move |s, _, w, cx| {
+                s.click(Click::OpenBot(bot_id), w, cx);
+            }))
+            .child(avatar)
+            .child(
+                col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(1.))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(if is_active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(theme.foreground)
+                            .truncate()
+                            .child(bot.name.clone()),
+                    )
+                    .child(
+                        row()
+                            .min_w_0()
+                            .items_center()
+                            .gap_1()
+                            .child(agent_icon(bot.agent, cx).with_size(px(11.)).flex_shrink_0())
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(subtitle_color)
+                                    .truncate()
+                                    .child(subtitle_text),
+                            ),
+                    ),
+            );
+
+        let project_workspaces: Vec<(String, String, String)> = self
+            .view
+            .library
+            .projects
+            .iter()
+            .filter(|project| !project.scratch)
+            .flat_map(|project| {
+                let project_name = project.name();
+                project
+                    .workspaces
+                    .iter()
+                    .filter(|ws| ws.directory(project).is_dir())
+                    .map(move |ws| (ws.id.clone(), project_name.clone(), ws.name.clone()))
+            })
+            .collect();
+
+        let topic_button_base =
+            Button::new(SharedString::from(format!("sidebar-bot-topic-{}", bot.id)))
+                .ghost()
+                .xsmall()
+                .size(px(24.))
+                .rounded(px(7.))
+                .icon(Asset::Plus)
+                .disabled(busy || self.tx.is_none() || !can_chat)
+                .tooltip(if can_chat {
+                    format!("与「{}」新建话题", bot.name)
+                } else if !can_open_chat {
+                    "当前无可用工作区目录".into()
+                } else {
+                    format!("{} 当前不可用", bot.agent.name())
+                })
+                .accessibility_label(format!("与 {} 新建话题", bot.name));
+
+        let new_topic_button: AnyElement = if project_workspaces.is_empty() {
+            topic_button_base
+                .on_click(cx.listener(move |s, _, w, cx| {
+                    s.click(Click::NewBotTopic(bot_id), w, cx);
+                }))
+                .into_any_element()
+        } else {
+            let topic_weak = weak.clone();
+            topic_button_base
+                .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
+                    menu = menu.scrollable(true).max_h(px(320.));
+                    let global_weak = topic_weak.clone();
+                    menu = menu
+                        .item(PopupMenuItem::new("全局话题").icon(Asset::Globe).on_click(
+                            move |_, w, cx| {
+                                _ = global_weak.update(cx, |s, cx| {
+                                    s.click(Click::NewBotTopic(bot_id), w, cx);
+                                });
+                            },
+                        ))
+                        .separator();
+                    for (ws_id, proj_name, ws_name) in &project_workspaces {
+                        let w_weak = topic_weak.clone();
+                        let ws_id = ws_id.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(format!("{proj_name} / {ws_name}"))
+                                .icon(Asset::Folder)
+                                .on_click(move |_, w, cx| {
+                                    _ = w_weak.update(cx, |s, cx| {
+                                        s.click(
+                                            Click::StartBotInWorkspace(bot_id, ws_id.clone()),
+                                            w,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        );
+                    }
+                    menu
+                })
+                .into_any_element()
+        };
+
+        let menu_button = Button::new(SharedString::from(format!("sidebar-bot-menu-{}", bot.id)))
+            .ghost()
+            .xsmall()
+            .size(px(24.))
+            .rounded(px(7.))
+            .icon(Asset::Ellipsis)
+            .disabled(busy)
+            .tooltip(format!("管理 {}", bot_name))
+            .accessibility_label(format!("更多操作 · {}", bot_name))
+            .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, _| {
+                let mem_weak = weak.clone();
+                let edit_weak = weak.clone();
+                let hub_weak = weak.clone();
+                let del_weak = weak.clone();
+                menu.item(PopupMenuItem::new("专属记忆").icon(Asset::Brain).on_click(
+                    move |_, w, cx| {
+                        _ = mem_weak.update(cx, |s, cx| {
+                            s.click(
+                                Click::Form(Form::Memory {
+                                    scope: MemoryScope::Bot(bot_id),
+                                    return_to: None,
+                                }),
+                                w,
+                                cx,
+                            );
+                        });
+                    },
+                ))
+                .item(
+                    PopupMenuItem::new("人设与配置")
+                        .icon(Asset::Pencil)
+                        .on_click(move |_, w, cx| {
+                            _ = edit_weak.update(cx, |s, cx| {
+                                s.click(Click::Form(Form::BotEditor(Some(bot_id))), w, cx);
+                            });
+                        }),
+                )
+                .separator()
+                .item(
+                    PopupMenuItem::new("Bot 与记忆管理")
+                        .icon(Asset::Bot)
+                        .on_click(move |_, w, cx| {
+                            _ = hub_weak.update(cx, |s, cx| {
+                                s.click(Click::Form(Form::Bots), w, cx);
+                            });
+                        }),
+                )
+                .item(PopupMenuItem::new("删除 Bot").icon(Asset::Trash).on_click(
+                    move |_, w, cx| {
+                        _ = del_weak.update(cx, |s, cx| {
+                            s.click(Click::Form(Form::DeleteBot(bot_id)), w, cx);
+                        });
+                    },
+                ))
+            });
+
+        let show_topic_drawer = topics.len() > 1 || (force_expand && !topics.is_empty());
+        let expanded = force_expand || self.expanded_bots.contains(&bot.id);
+
+        let latest_time = topics.first().and_then(|(session, _, _)| {
+            self.chats
+                .unread_at(&session.slug)
+                .or_else(|| self.chats.last_activity_at(&session.slug))
+                .map(format_short_time)
+        });
+
+        let mut card = col()
+            .w_full()
+            .min_w_0()
+            .rounded(px(12.))
+            .border_1()
+            .border_color(card_border)
+            .bg(card_bg)
+            .overflow_hidden()
+            .child(
+                row()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .px_1p5()
+                    .py_1p5()
+                    .gap_1()
+                    .child(main_click)
+                    .child(
+                        row()
+                            .items_center()
+                            .gap_0p5()
+                            .flex_shrink_0()
+                            .child(new_topic_button)
+                            .child(menu_button),
+                    ),
+            );
+
+        if show_topic_drawer {
+            let topics_reveal_id: ElementId =
+                SharedString::from(format!("bot-topics-reveal-{}", bot.id)).into();
+            let topics_progress =
+                sidebar_reveal_progress(topics_reveal_id.clone(), expanded, window, cx);
+            let hover_fg = cx.theme().foreground;
+            let active_fg = cx.theme().primary;
+            let toggle = row()
+                .id(SharedString::from(format!("sidebar-bot-topics-{}", bot.id)))
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .gap_1p5()
+                .px_2p5()
+                .py_1()
+                .border_t_1()
+                .border_color(surfaces.line.opacity(0.65))
+                .cursor_pointer()
+                .text_xs()
+                .text_color(surfaces.sub)
+                .hover(move |s| s.bg(surfaces.over.opacity(0.5)).text_color(hover_fg))
+                .on_click(cx.listener(move |s, _, w, cx| {
+                    s.click(Click::ToggleBotTopics(bot_id), w, cx);
+                }))
+                .child(
+                    Icon::new(Asset::ChevronRight)
+                        .rotate(percentage(topics_progress * 0.25))
+                        .with_size(px(11.))
+                        .flex_shrink_0(),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(format!("{} 个话题", topics.len())),
+                )
+                .when_some(latest_time.filter(|_| !expanded), |d, time| {
+                    d.child(div().flex_shrink_0().text_xs().child(time))
+                });
+            card = card.child(toggle);
+
+            if expanded || topics_progress > 0. {
+                let topic_rows = topics.iter().map(|(session, status, ws_label)| {
+                    let selected = active_slug == Some(session.slug.as_str());
+                    let slug = session.slug.clone();
+                    let topic_label = strip_bot_run_prefix(&session.name, &bot.name);
+                    let topic_time = self
+                        .chats
+                        .unread_at(&session.slug)
+                        .or_else(|| self.chats.last_activity_at(&session.slug))
+                        .map(format_short_time);
+                    let topic_tip = match ws_label {
+                        Some(ws) => format!("{} · {} · {}", session.name, ws, status.label()),
+                        None => format!("{} · {}", session.name, status.label()),
+                    };
+                    let icon: AnyElement = if shows_session_status_icon(*status) {
+                        status_icon(*status, px(13.), cx)
+                    } else {
+                        Icon::new(Asset::MessageSquare)
+                            .with_size(px(12.))
+                            .text_color(if selected { active_fg } else { surfaces.sub })
+                            .into_any_element()
+                    };
+                    div()
+                        .relative()
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener({
+                                let slug = slug.clone();
+                                move |s, event, w, cx| {
+                                    s.show_session_menu(&slug, false, event, w, cx)
+                                }
+                            }),
+                        )
+                        .child(
+                            row()
+                                .id(SharedString::from(format!("bot-topic-row-{slug}")))
+                                .w_full()
+                                .min_w_0()
+                                .h(px(28.))
+                                .px_2()
+                                .gap_1p5()
+                                .items_center()
+                                .rounded(px(7.))
+                                .cursor_pointer()
+                                .when(selected, |r| {
+                                    r.bg(surfaces.over.opacity(0.9))
+                                        .font_weight(FontWeight::MEDIUM)
+                                })
+                                .hover(|s| s.bg(surfaces.over.opacity(0.65)))
+                                .tooltip(move |w, cx| Tooltip::new(topic_tip.clone()).build(w, cx))
+                                .on_click(cx.listener(move |s, _, w, cx| {
+                                    s.click(
+                                        Click::Run(Command::SelectSession(slug.clone())),
+                                        w,
+                                        cx,
+                                    );
+                                }))
+                                .child(
+                                    row()
+                                        .size(px(14.))
+                                        .flex_shrink_0()
+                                        .justify_center()
+                                        .child(icon),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(if selected { hover_fg } else { surfaces.soft })
+                                        .truncate()
+                                        .child(topic_label),
+                                )
+                                .when_some(*ws_label, |d, ws| {
+                                    d.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .max_w(relative(0.45))
+                                            .truncate()
+                                            .px_1p5()
+                                            .rounded(px(4.))
+                                            .bg(surfaces.inset)
+                                            .text_xs()
+                                            .text_color(surfaces.sub)
+                                            .child(ws.to_owned()),
+                                    )
+                                })
+                                .when_some(topic_time.filter(|_| ws_label.is_none()), |d, time| {
+                                    d.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .text_color(surfaces.sub)
+                                            .child(time),
+                                    )
+                                }),
+                        )
+                });
+                card = card.child(sidebar_reveal_panel(
+                    topics_reveal_id,
+                    topics_progress,
+                    col().px_1p5().pb_1p5().gap_0p5().children(topic_rows),
+                    window,
+                    cx,
+                ));
+            }
+        }
+
+        card
     }
 
     fn sidebar_conversations(
@@ -857,7 +1644,13 @@ impl Workspace {
             .sessions
             .iter()
             .rev()
-            .filter(|session| !session.archived && matches_query(&session.name, query))
+            .filter(|session| {
+                !session.archived
+                    && session
+                        .bot_id
+                        .is_none_or(|id| self.view.library.global_bot(id).is_none())
+                    && matches_query(&session.name, query)
+            })
             .collect();
         let rows = sessions.into_iter().map(|session| {
             let selected = active.is_some_and(|active| active.slug == session.slug);
@@ -953,6 +1746,7 @@ impl Workspace {
                     .flex_shrink_0()
                     .h(px(30.))
                     .pl_2()
+                    .pr(px(7.))
                     .gap_1()
                     .child(
                         div()
@@ -971,8 +1765,8 @@ impl Workspace {
                             cx,
                         )
                         .small()
-                        .size(px(28.))
-                        .rounded(px(8.)),
+                        .size(px(24.))
+                        .rounded(px(7.)),
                     ),
             )
             .child(
@@ -1026,10 +1820,6 @@ impl Workspace {
         } else {
             Asset::Layers
         };
-        let last_name = workspace
-            .session()
-            .map(|session| session.name.as_str())
-            .unwrap_or("工作区");
         let groups = [
             WorkspaceStatusGroup::Pending,
             WorkspaceStatusGroup::Running,
@@ -1064,9 +1854,8 @@ impl Workspace {
             .disabled(self.is_processing())
             .accessibility_label(format!("工作区 · {}", workspace.name))
             .tooltip(format!(
-                "{} · 回到 {}\n{}",
+                "{}\n{}",
                 workspace.name,
-                last_name,
                 dunce::simplified(workspace.directory(project)).display(),
             ))
             .child(
@@ -1290,7 +2079,7 @@ impl Workspace {
                 self.sidebar_row_feedback(
                     row()
                         .id(("workspace-header", project_index * 1000 + index))
-                        .pr_1()
+                        .pr_1p5()
                         .gap(if dense { px(2.) } else { px(4.) })
                         .rounded(ITEM_RADIUS)
                         .border_1()
@@ -1346,28 +2135,41 @@ impl Workspace {
                     let _ = weak.update(cx, |s, cx| s.click(action.clone(), window, cx));
                 })
         };
-        self.show_menu_at(event.position, window, cx, |menu| {
-            menu.item(item(
+        let project_memory_key = self
+            .view
+            .library
+            .projects
+            .get(project_index)
+            .filter(|project| !project.scratch)
+            .map(crate::store::Project::memory_key);
+        self.show_menu_at(event.position, window, cx, |mut menu| {
+            menu = menu.item(item(
                 "新建会话",
                 Asset::Plus,
                 Click::NewSession(project_index, workspace_index),
-            ))
-            .item(item(
-                "工作区 Bot",
-                Asset::Bot,
-                Click::Form(Form::Bots(id.clone())),
-            ))
-            .separator()
-            .item(item(
-                "编辑工作区",
-                Asset::Pencil,
-                Click::Form(Form::EditWorkspace(id.clone())),
-            ))
-            .item(item(
-                "删除工作区",
-                Asset::Trash,
-                Click::Form(Form::DeleteWorkspace(id)),
-            ))
+            ));
+            if let Some(key) = project_memory_key.clone() {
+                menu = menu.item(item(
+                    "项目记忆",
+                    Asset::Brain,
+                    Click::Form(Form::Memory {
+                        scope: crate::memory::MemoryScope::Project(key),
+                        return_to: None,
+                    }),
+                ));
+            }
+            menu.item(item("Bot 与记忆", Asset::Bot, Click::Form(Form::Bots)))
+                .separator()
+                .item(item(
+                    "编辑工作区",
+                    Asset::Pencil,
+                    Click::Form(Form::EditWorkspace(id.clone())),
+                ))
+                .item(item(
+                    "删除工作区",
+                    Asset::Trash,
+                    Click::Form(Form::DeleteWorkspace(id)),
+                ))
         });
     }
 
@@ -1439,14 +2241,18 @@ impl Workspace {
             .border_b_1()
             .border_color(surfaces.line)
             .when_some(active, |d, session| {
+                let name = session.name.clone();
+                let tip = name.clone();
                 d.child(
                     row()
+                        .id("standalone-session-title")
                         .gap_2()
                         .min_w_0()
                         .text_sm()
                         .text_color(surfaces.tab_active_fg)
+                        .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
                         .child(agent_icon(session.agent, cx).with_size(px(15.)))
-                        .child(div().truncate().child(session.name.clone())),
+                        .child(div().min_w_0().truncate().child(name)),
                 )
             })
             .child(div().flex_1())
@@ -1472,82 +2278,61 @@ impl Workspace {
             .selected
             .expect("选中的工作区有索引");
         let active = workspace.session();
-        let session_items: Vec<_> = workspace
-            .sessions
-            .iter()
-            .filter(|session| !session.archived)
-            .map(|session| {
-                (
-                    session.slug.clone(),
-                    self.chats.task_label(session),
-                    session.closed,
-                )
-            })
-            .collect();
-        let archives = workspace.sessions.len() - session_items.len();
         let has_sessions = !workspace.sessions.is_empty();
         let workspace_id = workspace.id.clone();
-        let selected_slug = active.map(|session| session.slug.clone());
         let pending = self.is_processing();
-        let weak = cx.weak_entity();
-        let session_list = Button::new("session-list")
+        let popover_bg = cx.theme().popover;
+        let line = surfaces.line;
+        let shadow = Surfaces::pane_shadow(cx);
+        let weak_open = cx.weak_entity();
+        let weak_content = cx.weak_entity();
+        let ws_id_open = workspace_id.clone();
+        let ws_id_content = workspace_id.clone();
+        let session_list_trigger = Button::new("session-list")
             .ghost()
             .small()
             .size(px(30.))
             .flex_shrink_0()
             .rounded(px(8.))
             .icon(Asset::ListCollapse)
-            .accessibility_label("会话列表")
-            .tooltip("会话列表")
-            .disabled(pending)
-            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
-                let item = |(slug, label, _): &(String, String, bool)| {
-                    let checked = selected_slug.as_ref() == Some(slug);
-                    let slug = slug.clone();
-                    let weak = weak.clone();
-                    PopupMenuItem::new(label.clone())
-                        .checked(checked)
-                        .on_click(move |_, w, cx| {
-                            _ = weak.update(cx, |s, cx| {
-                                s.click(Click::Run(Command::SelectSession(slug.clone())), w, cx);
-                            });
-                        })
-                };
-                menu = menu.scrollable(true).max_h(px(320.));
-                for entry in session_items.iter().filter(|(_, _, closed)| !closed) {
-                    menu = menu.item(item(entry));
+            .accessibility_label("会话管理")
+            .tooltip("会话管理")
+            .disabled(pending);
+        let session_list = Popover::new("session-list-popover")
+            .anchor(Anchor::TopRight)
+            .offset(px(6.))
+            .p_0()
+            .w(px(368.))
+            .bg(popover_bg)
+            .rounded(px(14.))
+            .border_1()
+            .border_color(line)
+            .shadow(shadow)
+            .on_open_change(move |open, _, cx| {
+                if *open {
+                    let ws_id = ws_id_open.clone();
+                    let _ = weak_open.update(cx, |s, cx| {
+                        s.ensure_session_list_tab(&ws_id);
+                        cx.notify();
+                    });
                 }
-                let mut closed = session_items
-                    .iter()
-                    .filter(|(_, _, closed)| *closed)
-                    .peekable();
-                if closed.peek().is_some() {
-                    menu = menu.item(menu_section("已关闭的标签"));
-                    for entry in closed {
-                        menu = menu.item(item(entry));
-                    }
+            })
+            .trigger(session_list_trigger)
+            .content(move |_, window, cx| {
+                let popover = cx.weak_entity();
+                if let Some(workspace) = weak_content.upgrade() {
+                    let max_body_h =
+                        (f32::from(window.viewport_size().height) - 180.).clamp(160., 380.);
+                    workspace.read(cx).session_list_popover_panel(
+                        &ws_id_content,
+                        weak_content.clone(),
+                        popover,
+                        max_body_h,
+                        cx,
+                    )
+                } else {
+                    div()
                 }
-                if archives > 0 {
-                    if !session_items.is_empty() {
-                        menu = menu.separator();
-                    }
-                    let weak = weak.clone();
-                    let id = workspace_id.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(format!("已归档 ({archives})"))
-                            .icon(Asset::Inbox)
-                            .on_click(move |_, window, cx| {
-                                let _ = weak.update(cx, |workspace, cx| {
-                                    workspace.click(
-                                        Click::Form(Form::Archives(id.clone())),
-                                        window,
-                                        cx,
-                                    );
-                                });
-                            }),
-                    );
-                }
-                menu
             });
 
         let next_unread = self.next_unread_button(center_width, &surfaces, cx);
@@ -1589,8 +2374,20 @@ impl Workspace {
                 let selected = active.is_some_and(|s| s.slug == slug);
                 let status = self.chats.session_status(session);
                 let show_status = shows_session_status_icon(status);
+                let is_bot_session = session
+                    .bot_id
+                    .is_some_and(|id| self.view.library.global_bot(id).is_some());
                 let icon: AnyElement = if show_status {
                     status_icon(status, px(14.), cx)
+                } else if is_bot_session {
+                    Icon::new(Asset::Bot)
+                        .with_size(px(14.))
+                        .text_color(if selected {
+                            cx.theme().primary
+                        } else {
+                            cx.theme().primary.opacity(0.75)
+                        })
+                        .into_any_element()
                 } else {
                     let mut ag = agent_icon(session.agent, cx).with_size(px(14.));
                     if selected {
@@ -1758,6 +2555,573 @@ impl Workspace {
             .when(has_sessions, |r| r.child(session_list))
     }
 
+    fn ensure_session_list_tab(&mut self, workspace_id: &str) {
+        let Some(workspace) = self.view.library.workspace_by_id(workspace_id) else {
+            return;
+        };
+        let open_count = workspace
+            .sessions
+            .iter()
+            .filter(|s| !s.archived && !s.closed)
+            .count();
+        let closed_count = workspace
+            .sessions
+            .iter()
+            .filter(|s| !s.archived && s.closed)
+            .count();
+        let archived_count = workspace.sessions.iter().filter(|s| s.archived).count();
+        let current_empty = match self.session_list_tab {
+            SessionListTab::Open => open_count == 0,
+            SessionListTab::Closed => closed_count == 0,
+            SessionListTab::Archived => archived_count == 0,
+        };
+        if current_empty {
+            self.session_list_tab = if open_count > 0 {
+                SessionListTab::Open
+            } else if closed_count > 0 {
+                SessionListTab::Closed
+            } else if archived_count > 0 {
+                SessionListTab::Archived
+            } else {
+                SessionListTab::Open
+            };
+        }
+    }
+
+    fn confirm_delete_sessions(
+        &mut self,
+        slugs: Vec<String>,
+        title: String,
+        detail: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if slugs.is_empty() || self.is_processing() || self.tx.is_none() {
+            return;
+        }
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &title,
+            Some(&detail),
+            &["取消", "确认删除"],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if answer.await == Ok(1) {
+                let _ = this.update(cx, |s, cx| {
+                    if slugs.len() == 1 {
+                        s.run(Command::Delete(slugs[0].clone()), cx);
+                    } else {
+                        s.run(Command::DeleteSessions(slugs), cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn session_list_popover_panel(
+        &self,
+        workspace_id: &str,
+        weak: WeakEntity<Self>,
+        popover: WeakEntity<PopoverState>,
+        max_body_h: f32,
+        cx: &App,
+    ) -> Div {
+        let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
+        let theme = cx.theme();
+        let Some(workspace) = self.view.library.workspace_by_id(workspace_id) else {
+            return col().w_full().py_6().items_center().child(
+                div()
+                    .text_xs()
+                    .text_color(surfaces.sub)
+                    .child("工作区不可用"),
+            );
+        };
+        let active_slug = workspace.session().map(|s| s.slug.as_str());
+        let pending = self.is_processing() || self.tx.is_none();
+
+        let open_sessions: Vec<_> = workspace
+            .sessions
+            .iter()
+            .filter(|s| !s.archived && !s.closed)
+            .collect();
+        let closed_sessions: Vec<_> = workspace
+            .sessions
+            .iter()
+            .filter(|s| !s.archived && s.closed)
+            .rev()
+            .collect();
+        let archived_sessions: Vec<_> = workspace
+            .sessions
+            .iter()
+            .filter(|s| s.archived)
+            .rev()
+            .collect();
+
+        let open_count = open_sessions.len();
+        let closed_count = closed_sessions.len();
+        let archived_count = archived_sessions.len();
+        let tab = self.session_list_tab;
+
+        let closed_slugs: Vec<String> = closed_sessions
+            .iter()
+            .map(|session| session.slug.clone())
+            .collect();
+
+        let weak_archive_all = weak.clone();
+        let weak_clear_closed = weak.clone();
+        let archive_all_slugs = closed_slugs.clone();
+        let clear_closed_slugs = closed_slugs;
+
+        let header = row()
+            .w_full()
+            .px_3()
+            .py_2p5()
+            .justify_between()
+            .gap_2()
+            .child(
+                row()
+                    .gap_1p5()
+                    .min_w_0()
+                    .child(
+                        Icon::new(Asset::ListCollapse)
+                            .with_size(px(14.))
+                            .text_color(theme.ring)
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.foreground)
+                            .child("会话管理"),
+                    ),
+            )
+            .when(tab == SessionListTab::Closed && closed_count > 0, |r| {
+                r.child(
+                    row()
+                        .gap_1()
+                        .flex_shrink_0()
+                        .child(
+                            Button::new("session-list-archive-all-closed")
+                                .ghost()
+                                .xsmall()
+                                .rounded(px(7.))
+                                .label("全部归档")
+                                .accessibility_label("归档全部已关闭会话")
+                                .tooltip("将全部已关闭会话归档")
+                                .disabled(pending)
+                                .on_click(move |_, w, cx| {
+                                    let slugs = archive_all_slugs.clone();
+                                    let _ = weak_archive_all.update(cx, |s, cx| {
+                                        s.click(
+                                            Click::Run(Command::ArchiveSessions(slugs, true)),
+                                            w,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new("session-list-clear-closed")
+                                .ghost()
+                                .xsmall()
+                                .rounded(px(7.))
+                                .label("清空")
+                                .accessibility_label("删除全部已关闭会话")
+                                .tooltip("永久删除全部已关闭会话")
+                                .disabled(pending)
+                                .on_click(move |_, w, cx| {
+                                    let slugs = clear_closed_slugs.clone();
+                                    let count = slugs.len();
+                                    let _ = weak_clear_closed.update(cx, |s, cx| {
+                                        s.confirm_delete_sessions(
+                                            slugs,
+                                            format!("清空 {count} 个已关闭的会话？"),
+                                            "将永久删除这些已关闭会话及其对话记录，此操作无法撤销。工作区代码目录会保留。"
+                                                .into(),
+                                            w,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        ),
+                )
+            });
+
+        let tab_button = |id: &'static str, label: String, target: SessionListTab| {
+            let active = tab == target;
+            let weak_tab = weak.clone();
+            Button::new(id)
+                .ghost()
+                .xsmall()
+                .h(px(24.))
+                .px_2()
+                .rounded(px(7.))
+                .border_1()
+                .border_color(if active {
+                    surfaces.accent_edge
+                } else {
+                    transparent_black()
+                })
+                .when(active, |b| b.bg(surfaces.tint))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(if active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if active {
+                            theme.foreground
+                        } else {
+                            surfaces.sub
+                        })
+                        .child(label),
+                )
+                .on_click(move |_, _, cx| {
+                    let _ = weak_tab.update(cx, |s, cx| {
+                        if s.session_list_tab != target {
+                            s.session_list_tab = target;
+                            cx.notify();
+                        }
+                    });
+                })
+        };
+
+        let visible: Vec<&Conversation> = match tab {
+            SessionListTab::Open => open_sessions,
+            SessionListTab::Closed => closed_sessions,
+            SessionListTab::Archived => archived_sessions,
+        };
+
+        let action_btn = |id: SharedString, icon: Asset, tip: &'static str, danger: bool| {
+            let icon_color = if danger { surfaces.sub } else { surfaces.soft };
+            let mut btn = Button::new(id)
+                .ghost()
+                .xsmall()
+                .size(px(22.))
+                .p_0()
+                .rounded(px(6.))
+                .flex_shrink_0()
+                .disabled(pending)
+                .icon(Icon::new(icon).with_size(px(12.)).text_color(icon_color))
+                .accessibility_label(tip)
+                .tooltip(tip);
+            if danger {
+                btn = btn.hover(|s| s.bg(theme.danger.opacity(0.14)));
+            }
+            btn
+        };
+
+        let body = if visible.is_empty() {
+            let (empty_icon, empty_text) = match tab {
+                SessionListTab::Open => (Asset::MessageSquare, "暂无打开的会话"),
+                SessionListTab::Closed => (Asset::ListCollapse, "暂无已关闭的会话"),
+                SessionListTab::Archived => (Asset::Archive, "暂无已归档的会话"),
+            };
+            col()
+                .w_full()
+                .py_8()
+                .px_4()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .child(
+                    Icon::new(empty_icon)
+                        .with_size(px(20.))
+                        .text_color(surfaces.mut_fg),
+                )
+                .child(div().text_xs().text_color(surfaces.sub).child(empty_text))
+        } else {
+            col()
+                .w_full()
+                .p_2()
+                .gap_1()
+                .children(visible.into_iter().map(|session| {
+                    let slug = session.slug.clone();
+                    let name = session.name.clone();
+                    let is_active =
+                        tab == SessionListTab::Open && active_slug == Some(slug.as_str());
+                    let status = self.chats.session_status(session);
+                    let show_status =
+                        tab != SessionListTab::Archived && shows_session_status_icon(status);
+                    let is_bot = session
+                        .bot_id
+                        .is_some_and(|id| self.view.library.global_bot(id).is_some());
+                    let icon: AnyElement = if show_status {
+                        status_icon(status, px(14.), cx)
+                    } else if is_bot {
+                        Icon::new(Asset::Bot)
+                            .with_size(px(14.))
+                            .text_color(if is_active {
+                                theme.primary
+                            } else {
+                                theme.primary.opacity(0.75)
+                            })
+                            .into_any_element()
+                    } else {
+                        let mut ag = agent_icon(session.agent, cx).with_size(px(14.));
+                        if tab == SessionListTab::Archived {
+                            ag = ag.opacity(0.65);
+                        }
+                        ag.into_any_element()
+                    };
+                    let time_text = self
+                        .chats
+                        .unread_at(&slug)
+                        .or_else(|| self.chats.last_activity_at(&slug))
+                        .map(format_short_time);
+                    let row_tip = if tab != SessionListTab::Open {
+                        format!("{} · {}（点击重新打开）", name, session.agent.name())
+                    } else {
+                        format!("{} · {} · {}", name, session.agent.name(), status.label())
+                    };
+                    let row_bg = if is_active {
+                        surfaces.tint
+                    } else {
+                        transparent_black()
+                    };
+                    let row_border = if is_active {
+                        surfaces.accent_edge
+                    } else {
+                        transparent_black()
+                    };
+                    let hover_bg = if is_active {
+                        surfaces.tint.blend(surfaces.over.opacity(0.35))
+                    } else {
+                        surfaces.over.opacity(0.65)
+                    };
+
+                    let weak_open = weak.clone();
+                    let pop_open = popover.clone();
+                    let open_slug = slug.clone();
+                    let main = row()
+                        .id(SharedString::from(format!("session-list-row-{slug}")))
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap_2()
+                        .py_0p5()
+                        .cursor_pointer()
+                        .tooltip(move |w, cx| Tooltip::new(row_tip.clone()).build(w, cx))
+                        .on_click(move |_, w, cx| {
+                            let _ = pop_open.update(cx, |state, cx| state.dismiss(w, cx));
+                            let _ = weak_open.update(cx, |s, cx| {
+                                let cmd = if tab == SessionListTab::Archived {
+                                    Command::Archive(open_slug.clone(), false)
+                                } else {
+                                    Command::SelectSession(open_slug.clone())
+                                };
+                                s.click(Click::Run(cmd), w, cx);
+                            });
+                        })
+                        .child(
+                            row()
+                                .size(px(16.))
+                                .flex_shrink_0()
+                                .justify_center()
+                                .child(icon),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .font_weight(if is_active {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if is_active {
+                                    theme.foreground
+                                } else if tab == SessionListTab::Archived {
+                                    surfaces.sub
+                                } else {
+                                    surfaces.soft
+                                })
+                                .truncate()
+                                .child(name.clone()),
+                        )
+                        .when_some(time_text, |r, time| {
+                            r.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(10.))
+                                    .text_color(surfaces.mut_fg)
+                                    .child(time),
+                            )
+                        });
+
+                    let mut actions = row().gap_0p5().flex_shrink_0();
+                    if tab != SessionListTab::Archived {
+                        let weak_rename = weak.clone();
+                        let pop_rename = popover.clone();
+                        let rename_slug = slug.clone();
+                        let rename_name = name.clone();
+                        actions = actions.child(
+                            action_btn(
+                                SharedString::from(format!("sl-rename-{slug}")),
+                                Asset::Pencil,
+                                "重命名",
+                                false,
+                            )
+                            .on_click(move |_, w, cx| {
+                                cx.stop_propagation();
+                                let _ = pop_rename.update(cx, |state, cx| state.dismiss(w, cx));
+                                let _ = weak_rename.update(cx, |s, cx| {
+                                    s.click(
+                                        Click::Form(Form::RenameSession(
+                                            rename_slug.clone(),
+                                            rename_name.clone(),
+                                        )),
+                                        w,
+                                        cx,
+                                    );
+                                });
+                            }),
+                        );
+
+                        let weak_arch = weak.clone();
+                        let arch_slug = slug.clone();
+                        actions = actions.child(
+                            action_btn(
+                                SharedString::from(format!("sl-archive-{slug}")),
+                                Asset::Archive,
+                                "归档",
+                                false,
+                            )
+                            .on_click(move |_, w, cx| {
+                                cx.stop_propagation();
+                                let _ = weak_arch.update(cx, |s, cx| {
+                                    s.click(
+                                        Click::Run(Command::Archive(arch_slug.clone(), true)),
+                                        w,
+                                        cx,
+                                    );
+                                });
+                            }),
+                        );
+                    }
+                    if tab == SessionListTab::Open {
+                        let weak_close = weak.clone();
+                        let close_slug = slug.clone();
+                        actions = actions.child(
+                            action_btn(
+                                SharedString::from(format!("sl-close-{slug}")),
+                                Asset::Close,
+                                "关闭标签",
+                                false,
+                            )
+                            .on_click(move |_, w, cx| {
+                                cx.stop_propagation();
+                                let _ = weak_close.update(cx, |s, cx| {
+                                    s.click(Click::CloseSession(close_slug.clone()), w, cx);
+                                });
+                            }),
+                        );
+                    }
+                    if tab == SessionListTab::Archived {
+                        let weak_restore = weak.clone();
+                        let pop_restore = popover.clone();
+                        let restore_slug = slug.clone();
+                        actions = actions.child(
+                            action_btn(
+                                SharedString::from(format!("sl-restore-{slug}")),
+                                Asset::RotateCcw,
+                                "重新打开",
+                                false,
+                            )
+                            .on_click(move |_, w, cx| {
+                                cx.stop_propagation();
+                                let _ = pop_restore.update(cx, |state, cx| state.dismiss(w, cx));
+                                let _ = weak_restore.update(cx, |s, cx| {
+                                    s.click(
+                                        Click::Run(Command::Archive(restore_slug.clone(), false)),
+                                        w,
+                                        cx,
+                                    );
+                                });
+                            }),
+                        );
+                    }
+
+                    let weak_del = weak.clone();
+                    let del_slug = slug.clone();
+                    let del_name = name;
+                    actions = actions.child(
+                        action_btn(
+                            SharedString::from(format!("sl-delete-{slug}")),
+                            Asset::Trash,
+                            "删除",
+                            true,
+                        )
+                        .on_click(move |_, w, cx| {
+                            cx.stop_propagation();
+                            let _ = weak_del.update(cx, |s, cx| {
+                                s.confirm_delete_sessions(
+                                    vec![del_slug.clone()],
+                                    format!("删除会话「{del_name}」？"),
+                                    "将永久删除该会话及其对话记录，此操作无法撤销。工作区代码目录会保留。"
+                                        .into(),
+                                    w,
+                                    cx,
+                                );
+                            });
+                        }),
+                    );
+
+                    row()
+                        .w_full()
+                        .items_center()
+                        .gap_1p5()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(9.))
+                        .bg(row_bg)
+                        .border_1()
+                        .border_color(row_border)
+                        .hover(move |s| s.bg(hover_bg))
+                        .child(main)
+                        .child(actions)
+                }))
+        };
+
+        col()
+            .w_full()
+            .child(header)
+            .child(
+                row()
+                    .w_full()
+                    .px_3()
+                    .pb_2()
+                    .gap_1()
+                    .child(tab_button(
+                        "session-list-tab-open",
+                        format!("已打开 ({open_count})"),
+                        SessionListTab::Open,
+                    ))
+                    .child(tab_button(
+                        "session-list-tab-closed",
+                        format!("已关闭 ({closed_count})"),
+                        SessionListTab::Closed,
+                    ))
+                    .child(tab_button(
+                        "session-list-tab-archived",
+                        format!("已归档 ({archived_count})"),
+                        SessionListTab::Archived,
+                    )),
+            )
+            .child(div().h(px(1.)).bg(surfaces.line))
+            .child(
+                scroll_edges::VerticalScroll::new(body.id("session-list-popover-scroll"))
+                    .max_h(px(max_body_h))
+                    .scrollbar(),
+            )
+    }
+
     fn show_session_menu(
         &mut self,
         slug: &str,
@@ -1815,29 +3179,28 @@ impl Workspace {
                 })
         };
         let slug_owned = slug.to_owned();
-        let is_active = self
-            .view
-            .library
-            .session()
-            .is_some_and(|active| active.slug == slug);
+        let slug_details = slug.to_owned();
+        let weak_details = weak.clone();
         self.show_menu_at(event.position, window, cx, move |menu| {
             menu.item(item(
                 "重命名会话",
                 Asset::Pencil,
                 Click::Form(Form::RenameSession(slug_owned.clone(), name.clone())),
             ))
-            .when(is_active, |menu| {
-                menu.item(item(
-                    "搜索对话消息 (Ctrl+F)",
-                    Asset::Search,
-                    Click::Chat(ChatAction::ToggleSearch),
-                ))
-            })
             .item(item(
                 "导出 Markdown",
                 Asset::Download,
                 Click::Chat(ChatAction::ExportMarkdown(slug_owned.clone())),
             ))
+            .item(
+                PopupMenuItem::new("复制会话详情")
+                    .icon(Asset::Copy)
+                    .on_click(move |_, _, cx| {
+                        let _ = weak_details.update(cx, |workspace, cx| {
+                            workspace.copy_session_details(&slug_details, cx);
+                        });
+                    }),
+            )
             .when_some(session_id, |menu, id| {
                 menu.item(
                     PopupMenuItem::new("复制会话 ID")
@@ -1855,13 +3218,13 @@ impl Workspace {
                     let has_idle = !idle_slugs.is_empty();
                     menu.separator()
                         .item(item(
-                            "关闭当前",
+                            "关闭标签页",
                             Asset::X,
                             Click::CloseSession(slug_owned.clone()),
                         ))
                         .item(
                             item(
-                                "关闭其他",
+                                "关闭其他标签页",
                                 Asset::CopyX,
                                 Click::CloseSessions(other_slugs, Some(slug_owned.clone())),
                             )
@@ -1869,7 +3232,7 @@ impl Workspace {
                         )
                         .item(
                             item(
-                                "关闭全部",
+                                "关闭全部标签页",
                                 Asset::SquareX,
                                 Click::CloseSessions(all_slugs, None),
                             )
@@ -1877,7 +3240,7 @@ impl Workspace {
                         )
                         .item(
                             item(
-                                "关闭空闲",
+                                "关闭空闲标签页",
                                 Asset::BrushCleaning,
                                 Click::CloseSessions(idle_slugs, None),
                             )
@@ -1899,13 +3262,12 @@ impl Workspace {
         })
     }
 
-    pub(super) fn archived_sessions(&self, workspace_id: Option<&str>, cx: &Context<Self>) -> Div {
+    pub(super) fn archived_sessions(&self, cx: &Context<Self>) -> Div {
         let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
         let archived: Vec<(&crate::store::Project, &WorkArea, &Conversation)> = self
             .view
             .library
             .workspaces()
-            .filter(|(_, ws)| workspace_id.is_none_or(|id| ws.id == id))
             .flat_map(|(project, ws)| {
                 ws.sessions
                     .iter()
@@ -1936,9 +3298,7 @@ impl Workspace {
                 d.child(hint("当前没有已归档的会话。", cx))
             })
             .children(archived.into_iter().map(|(project, ws, session)| {
-                let scope_label = if workspace_id.is_some() {
-                    session.name.clone()
-                } else if project.scratch {
+                let scope_label = if project.scratch {
                     format!("对话 · {}", session.name)
                 } else {
                     format!("{} / {} · {}", project.name(), ws.name, session.name)
@@ -2079,7 +3439,7 @@ impl Workspace {
                     None => menu.separator().label("正在读取已有工作树…"),
                     Some(Err(error)) => menu.separator().label(error.clone()),
                     Some(Ok(worktrees)) if !worktrees.is_empty() => {
-                        menu = menu.item(menu_section("已有工作树"));
+                        menu = menu.separator();
                         for tree in worktrees {
                             let name = tree
                                 .dir
@@ -2128,7 +3488,14 @@ impl Workspace {
             .border_1()
             .border_color(cx.theme().border)
             .child(heading(title))
-            .child(hint(project.name(), cx).truncate())
+            .child({
+                let name = project.name();
+                let tip = name.clone();
+                hint(name, cx)
+                    .id("workspace-form-project-name")
+                    .truncate()
+                    .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+            })
             .child(
                 col().gap_1p5().child(hint("名称", cx)).child(
                     Input::new(&self.workspace_name)
@@ -2184,11 +3551,24 @@ impl Workspace {
     }
 }
 
+fn strip_bot_run_prefix(session_name: &str, bot_name: &str) -> String {
+    let trimmed = session_name
+        .strip_prefix(bot_name)
+        .and_then(|rest| {
+            rest.trim_start()
+                .strip_prefix('·')
+                .or_else(|| rest.trim_start().strip_prefix('-'))
+        })
+        .map(str::trim)
+        .filter(|rest| !rest.is_empty());
+    trimmed.unwrap_or(session_name).to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         SessionStatus, WorkspaceStatusGroup, compute_tab_max_width, is_idle_session_status,
-        next_unread_label_max_width, shows_session_status_icon, status_group,
+        next_unread_label_max_width, shows_session_status_icon, status_group, strip_bot_run_prefix,
     };
 
     #[test]
@@ -2244,5 +3624,19 @@ mod tests {
         assert!(!is_idle_session_status(SessionStatus::Question));
         assert!(!is_idle_session_status(SessionStatus::Failed));
         assert!(!is_idle_session_status(SessionStatus::Unread));
+    }
+
+    #[test]
+    fn strips_redundant_bot_name_prefix_from_nested_run_labels() {
+        assert_eq!(
+            strip_bot_run_prefix("秘书 · 12-14 09:57", "秘书"),
+            "12-14 09:57"
+        );
+        assert_eq!(
+            strip_bot_run_prefix("代码审查 - PR #42", "代码审查"),
+            "PR #42"
+        );
+        assert_eq!(strip_bot_run_prefix("秘书", "秘书"), "秘书");
+        assert_eq!(strip_bot_run_prefix("自定义标题", "秘书"), "自定义标题");
     }
 }

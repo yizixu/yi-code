@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     acp,
-    attachment::Attachments,
+    attachment::{Attachments, ImageAttachment},
     question::{Answer, Question},
     store::{
         Conversation, Library, MessageQueues, PermissionMode, QueuedMessage, ReplyTiming,
@@ -30,11 +30,13 @@ pub(in crate::ui) mod cli;
 mod composer;
 mod details;
 mod links;
+mod plan;
 mod questions;
 mod queue;
 mod replies;
 mod transcript;
 use attachments::{AttachmentSource, DraftAttachment};
+pub(super) use attachments::{ImagePreview, ImagePreviewItem};
 use composer::{LocalCommand, PopupAction, PopupItem, PopupState, WorkspaceEntry};
 use replies::{MessageReplies, ReplyOutcome};
 use transcript::{Entry, MessageDetails, ReplyKeys, RoleInChat, SteerStatus, Tool, Transcript};
@@ -59,20 +61,33 @@ pub(super) enum ChatAction {
     ToggleActivity(Uuid, usize, bool),
     ToggleThought(Uuid, usize),
     ToggleTool(Uuid, ToolCallId),
-    ToggleSearch,
     SearchStep(isize),
     CloseSearch,
     ExportMarkdown(String),
     Regenerate(String, Uuid, usize),
     ForkFrom(String, Uuid, usize),
     ClearForkSeed(String),
+    ToggleForkHistory(String),
+    OpenForkOrigin(String),
+    TogglePlan(String),
+    SelectPlan(String, usize),
+    DismissPlan(String),
 }
 
-#[derive(Clone, Debug)]
-struct ForkSeed {
-    origin_name: String,
-    message_count: usize,
-    context_prompt: String,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ForkTurn {
+    pub(super) speaker: String,
+    pub(super) body: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ForkSeed {
+    pub(super) origin_name: String,
+    pub(super) origin_slug: Option<String>,
+    pub(super) message_count: usize,
+    pub(super) omitted_count: usize,
+    pub(super) context_prompt: String,
+    pub(super) turns: Vec<ForkTurn>,
 }
 
 #[derive(Clone, Copy)]
@@ -256,6 +271,23 @@ struct ActiveTurn {
     messages: Vec<Uuid>,
 }
 
+#[derive(Clone, Debug)]
+enum DefaultConfigStep {
+    Model(String),
+    ThoughtLevel(settings::DefaultThoughtLevel),
+    FullAccess,
+}
+
+impl DefaultConfigStep {
+    fn category(&self) -> SessionConfigOptionCategory {
+        match self {
+            Self::Model(_) => SessionConfigOptionCategory::Model,
+            Self::ThoughtLevel(_) => SessionConfigOptionCategory::ThoughtLevel,
+            Self::FullAccess => SessionConfigOptionCategory::Mode,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Chat {
     generation: Uuid,
@@ -267,6 +299,9 @@ struct Chat {
     speeds: Option<Arc<SelectConfig>>,
     modes: Option<Arc<SelectConfig>>,
     requested_mode: Option<PermissionMode>,
+    pending_defaults: VecDeque<DefaultConfigStep>,
+    applying_default: bool,
+    defaults_enqueued: bool,
     phase: Phase,
     entries: Vec<Entry>,
     activity_expanded: HashMap<usize, bool>,
@@ -275,6 +310,7 @@ struct Chat {
     tools: HashMap<ToolCallId, Tool>,
     permissions: Vec<Permission>,
     questions: VecDeque<questions::QuestionCard>,
+    plan: plan::PlanState,
     queue_error: Option<String>,
     reply_timings: Option<ReplyTimings>,
     reply_keys: ReplyKeys,
@@ -282,6 +318,8 @@ struct Chat {
     draft: String,
     draft_attachments: Vec<DraftAttachment>,
     pending_fork: Option<ForkSeed>,
+    pub(super) fork_context: Option<ForkSeed>,
+    pub(super) fork_expanded: bool,
     attachment_import: Option<Uuid>,
     attachment_error: Option<String>,
     available_commands: Vec<AvailableCommand>,
@@ -323,6 +361,123 @@ impl Chat {
         }
     }
 
+    fn enqueue_defaults(
+        &mut self,
+        agent: Agent,
+        defaults: &settings::ChatDefaults,
+        has_saved_mode: bool,
+    ) {
+        if self.defaults_enqueued {
+            return;
+        }
+        self.defaults_enqueued = true;
+        if let Some(model) = defaults.default_model(agent) {
+            self.pending_defaults
+                .push_back(DefaultConfigStep::Model(model.to_owned()));
+        }
+        if defaults.default_thought_level != settings::DefaultThoughtLevel::Auto {
+            self.pending_defaults
+                .push_back(DefaultConfigStep::ThoughtLevel(
+                    defaults.default_thought_level,
+                ));
+        }
+        if defaults.default_full_access && !has_saved_mode {
+            self.pending_defaults
+                .push_back(DefaultConfigStep::FullAccess);
+        }
+    }
+
+    fn drive_defaults(&mut self) -> bool {
+        if self.phase != Phase::Idle {
+            return false;
+        }
+        while let Some(step) = self.pending_defaults.front() {
+            let category = step.category();
+            if self.has_explicit_config(&category) {
+                self.pending_defaults.pop_front();
+                continue;
+            }
+            if category == SessionConfigOptionCategory::ThoughtLevel
+                && self.has_explicit_config(&SessionConfigOptionCategory::Model)
+            {
+                // The available thought levels can change after the model switch.
+                return false;
+            }
+            let step = self
+                .pending_defaults
+                .pop_front()
+                .expect("default step checked");
+            match step {
+                DefaultConfigStep::Model(target) => {
+                    let selected = self.models.as_ref().and_then(|models| {
+                        let choice = models.choices.iter().find(|choice| {
+                            choice.value.0.eq_ignore_ascii_case(&target)
+                                || choice.name.eq_ignore_ascii_case(&target)
+                        })?;
+                        (models.current != choice.value)
+                            .then(|| (models.id.clone(), choice.value.clone()))
+                    });
+                    if let Some((id, value)) = selected
+                        && self.send(acp::Input::SetConfig(
+                            id,
+                            value,
+                            SessionConfigOptionCategory::Model,
+                        ))
+                    {
+                        self.phase = Phase::SwitchingModel;
+                        self.applying_default = true;
+                        return true;
+                    }
+                }
+                DefaultConfigStep::ThoughtLevel(level) => {
+                    let selected = self.thoughts.as_ref().and_then(|thoughts| {
+                        let value = level.match_choice(&thoughts.choices)?;
+                        (thoughts.current != value).then(|| (thoughts.id.clone(), value))
+                    });
+                    if let Some((id, value)) = selected
+                        && self.send(acp::Input::SetConfig(
+                            id,
+                            value,
+                            SessionConfigOptionCategory::ThoughtLevel,
+                        ))
+                    {
+                        self.phase = Phase::SwitchingModel;
+                        self.applying_default = true;
+                        return true;
+                    }
+                }
+                DefaultConfigStep::FullAccess => {
+                    let selected = self.modes.as_ref().and_then(|modes| {
+                        let value = settings::match_full_access_choice(&modes.choices)?;
+                        (modes.current != value).then(|| (modes.id.clone(), value))
+                    });
+                    if let Some((id, value)) = selected
+                        && self.send(acp::Input::SetConfig(
+                            id.clone(),
+                            value.clone(),
+                            SessionConfigOptionCategory::Mode,
+                        ))
+                    {
+                        self.requested_mode = Some(PermissionMode { id, value });
+                        self.phase = Phase::SwitchingMode;
+                        self.applying_default = true;
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn has_explicit_config(&self, category: &SessionConfigOptionCategory) -> bool {
+        self.cli_job.as_ref().is_some_and(|job| {
+            job.pending.iter().any(|pair| {
+                cli::resolve_config_slot(self, &pair.key)
+                    .is_ok_and(|slot| &slot.category == category)
+            })
+        })
+    }
+
     fn follow_reply(&mut self) {
         self.reading = ReadingState::Following;
         self.transcript.list.set_follow_mode(FollowMode::Tail);
@@ -336,6 +491,7 @@ impl Chat {
         &mut self,
         text: String,
         images: Vec<Arc<RenderImage>>,
+        image_attachments: Vec<ImageAttachment>,
         steer: Option<SteerStatus>,
     ) {
         let now = chrono::Local::now();
@@ -349,8 +505,44 @@ impl Chat {
                 elapsed: None,
                 steer,
                 images,
+                image_attachments,
             }),
         ));
+        self.record_user_images();
+    }
+
+    fn set_fork_context_preserving_origin(&mut self, mut fork: ForkSeed) {
+        if fork.origin_slug.is_none() {
+            fork.origin_slug = self
+                .fork_context
+                .as_ref()
+                .and_then(|prev| prev.origin_slug.clone())
+                .or_else(|| {
+                    self.pending_fork
+                        .as_ref()
+                        .and_then(|prev| prev.origin_slug.clone())
+                });
+        }
+        self.fork_context = Some(fork);
+    }
+
+    fn extract_fork_context_from_history(&mut self, library: &Library, slug: &str) {
+        for entry in &mut self.entries {
+            if let Entry::Message(RoleInChat::User, _, text, _) = entry {
+                if let Some((mut fork, clean_prompt)) = parse_fork_context_message(text) {
+                    if fork.origin_slug.is_none() {
+                        fork.origin_slug = self
+                            .fork_context
+                            .as_ref()
+                            .and_then(|prev| prev.origin_slug.clone())
+                            .or_else(|| resolve_fork_origin_slug(library, slug, &fork.origin_name));
+                    }
+                    self.fork_context = Some(fork);
+                    *text = clean_prompt;
+                }
+                break;
+            }
+        }
     }
 
     fn start_prompt(
@@ -360,8 +552,19 @@ impl Chat {
         previews: Vec<Arc<RenderImage>>,
         message_id: Option<Uuid>,
     ) -> bool {
-        let display = attachments.prompt_text(&text).into_owned();
-        self.start_prompt_with_display(text, display, attachments, previews, message_id)
+        let (fork_parsed, display_source) = match parse_fork_context_message(&text) {
+            Some((fork, clean)) => (Some(fork), clean),
+            None => (None, text.clone()),
+        };
+        let display = attachments.prompt_text(&display_source).into_owned();
+        if self.start_prompt_with_display(text, display, attachments, previews, message_id) {
+            if let Some(fork) = fork_parsed {
+                self.set_fork_context_preserving_origin(fork);
+            }
+            true
+        } else {
+            false
+        }
     }
 
     fn start_prompt_with_display(
@@ -372,12 +575,13 @@ impl Chat {
         previews: Vec<Arc<RenderImage>>,
         message_id: Option<Uuid>,
     ) -> bool {
+        let saved_images = attachments.images.clone();
         if !self.send(acp::Input::Prompt(wire_text, attachments)) {
             return false;
         }
         self.phase = Phase::Prompting;
         self.error = None;
-        self.add_user_message(display, previews, None);
+        self.add_user_message(display, previews, saved_images, None);
         if let Some(id) = message_id {
             self.message_replies.start(id, None);
         }
@@ -435,7 +639,12 @@ impl Chat {
                     self.message_replies.start(message.id, Some(entry));
                 }
                 let text = message.attachments.prompt_text(&message.text).into_owned();
-                self.add_user_message(text, previews, Some(SteerStatus::Pending));
+                self.add_user_message(
+                    text,
+                    previews,
+                    message.attachments.images.clone(),
+                    Some(SteerStatus::Pending),
+                );
                 self.error = None;
                 self.follow_reply();
             }
@@ -482,7 +691,19 @@ impl Chat {
             match self.entries[turn.first_entry..].iter().rfind(|entry| {
                 !matches!(entry, Entry::Message(RoleInChat::Agent, _, text, _) if text.trim().is_empty())
             }) {
-                Some(Entry::Tools { .. }) => "正在处理工具调用…",
+                Some(Entry::Tools { ids })
+                    if ids.iter().any(|id| {
+                        self.tools.get(id).is_some_and(|tool| {
+                            tool.interrupted.is_none()
+                                && matches!(
+                                    tool.status,
+                                    ToolCallStatus::Pending | ToolCallStatus::InProgress
+                                )
+                        })
+                    }) =>
+                {
+                    "正在处理工具调用…"
+                }
                 Some(Entry::Message(RoleInChat::Agent, ..)) => "正在回复…",
                 _ => "思考中",
             }
@@ -565,6 +786,9 @@ impl Chat {
         self.speeds = None;
         self.modes = None;
         self.requested_mode = None;
+        self.pending_defaults.clear();
+        self.applying_default = false;
+        self.defaults_enqueued = false;
         self.permissions.clear();
         self.questions.clear();
         if let Some(job) = self.cli_job.take() {
@@ -601,12 +825,55 @@ impl Chat {
             });
             return;
         }
+        if let SessionUpdate::Plan(plan) = update {
+            self.plan.apply_plan(plan);
+            return;
+        }
+        if let SessionUpdate::PlanUpdate(plan_update) = update {
+            self.plan.apply_plan_update(plan_update);
+            return;
+        }
+        if let SessionUpdate::PlanRemoved(removed) = update {
+            self.plan.apply_plan_removed(removed);
+            return;
+        }
         match update {
-            SessionUpdate::UserMessageChunk(chunk) => self.message(
-                RoleInChat::User,
-                chunk.message_id.map(|id| id.0.to_string()),
-                yi_code::cli::user_text(&content(chunk.content)).to_owned(),
-            ),
+            SessionUpdate::UserMessageChunk(chunk) => {
+                let id = chunk.message_id.map(|id| id.0.to_string());
+                match chunk.content {
+                    ContentBlock::Image(image) => {
+                        if let Some((attachment, render)) =
+                            attachments::read_message_image(image.mime_type, image.data)
+                        {
+                            self.user_image(id, attachment, render);
+                        } else {
+                            self.message(RoleInChat::User, id, "［非文本内容］".into());
+                        }
+                    }
+                    ContentBlock::ResourceLink(link) => {
+                        let is_image_link = link
+                            .mime_type
+                            .as_deref()
+                            .is_some_and(|mime| mime.starts_with("image/"))
+                            || image::ImageFormat::from_path(&link.uri).is_ok();
+                        if is_image_link
+                            && let Ok(url) = url::Url::parse(&link.uri)
+                            && let Ok(path) = url.to_file_path()
+                            && let Some((attachment, render)) =
+                                attachments::load_message_image(&path)
+                        {
+                            self.user_image(id, attachment, render);
+                        } else {
+                            self.message(
+                                RoleInChat::User,
+                                id,
+                                content(ContentBlock::ResourceLink(link)),
+                            );
+                        }
+                    }
+                    other => self.message(RoleInChat::User, id, content(other)),
+                }
+            }
             SessionUpdate::AgentMessageChunk(chunk) => {
                 let text = content(chunk.content);
                 if self.reading == ReadingState::History
@@ -636,6 +903,7 @@ impl Chat {
 pub(super) struct Chats {
     pub input: Entity<TextareaState>,
     tasks: HashMap<String, Chat>,
+    failed_cli_creations: VecDeque<cli::FailedCliCreation>,
     queues: Result<MessageQueues, String>,
     reply_timing_dir: Option<PathBuf>,
     attachment_dir: PathBuf,
@@ -685,6 +953,31 @@ impl Chats {
         }
     }
 
+    pub(super) fn clear_auth_errors(&mut self, library: &Library, agent: Agent) {
+        for task in library.sessions().filter(|task| task.agent == agent) {
+            if let Some(chat) = self.tasks.get_mut(&task.slug)
+                && chat.error.as_deref().is_some_and(is_auth_error)
+            {
+                chat.error = None;
+            }
+        }
+    }
+
+    pub(super) fn report_provider_login_error(
+        &mut self,
+        library: &Library,
+        agent: Agent,
+        message: String,
+    ) {
+        if let Some(task) = library.session()
+            && task.agent == agent
+            && let Some(chat) = self.tasks.get_mut(&task.slug)
+            && chat.error.as_deref().is_some_and(is_auth_error)
+        {
+            chat.error = Some(message);
+        }
+    }
+
     pub(super) fn session_id(&self, task: &Conversation) -> Option<String> {
         self.tasks
             .get(&task.slug)
@@ -694,6 +987,15 @@ impl Chats {
     }
 
     pub(super) fn queue_first_prompt(&mut self, slug: &str, text: String) -> anyhow::Result<Uuid> {
+        self.queue_first_prompt_with_attachments(slug, text, Attachments::default())
+    }
+
+    fn queue_first_prompt_with_attachments(
+        &mut self,
+        slug: &str,
+        text: String,
+        attachments: Attachments,
+    ) -> anyhow::Result<Uuid> {
         let queues = self
             .queues
             .as_mut()
@@ -704,7 +1006,7 @@ impl Chats {
             VecDeque::from([QueuedMessage {
                 id,
                 text,
-                attachments: Attachments::default(),
+                attachments,
             }]),
         )?;
         Ok(id)
@@ -771,6 +1073,7 @@ impl Chats {
         Self {
             input,
             tasks: HashMap::new(),
+            failed_cli_creations: VecDeque::new(),
             queues,
             reply_timing_dir,
             attachment_dir,
@@ -950,9 +1253,10 @@ impl Chats {
             } else {
                 chat.phase = Phase::Idle;
                 chat.restore_mode(mode);
+                chat.drive_defaults();
                 self.drive_cli_job(slug);
                 if let Some(chat) = self.tasks.get_mut(slug) {
-                    if chat.send_on_connect(&mut self.queues, slug) {
+                    if chat.phase == Phase::Idle && chat.send_on_connect(&mut self.queues, slug) {
                         chat.transcript.sync(&chat.entries, true);
                     }
                     return chat.phase == Phase::Idle && chat.entries.is_empty();
@@ -978,6 +1282,12 @@ impl Chats {
         if let Some(message) = failed {
             self.fail_cli_job(slug, &message);
         } else {
+            if let Some(chat) = self.tasks.get_mut(slug) {
+                chat.drive_defaults();
+                if chat.phase == Phase::Idle && chat.send_on_connect(&mut self.queues, slug) {
+                    chat.transcript.sync(&chat.entries, true);
+                }
+            }
             self.drive_cli_job(slug);
         }
     }
@@ -1243,13 +1553,71 @@ impl Workspace {
         };
         let mut task = task.clone();
         let slug = slug.to_owned();
+        let memory_section = {
+            let store = crate::memory::MemoryStore::new(&self.ui_state_dir);
+            let global_doc = store.load(&crate::memory::MemoryScope::Global).ok();
+            let project_doc = if !project.scratch {
+                let key = project.memory_key();
+                store
+                    .load(&crate::memory::MemoryScope::Project(key.clone()))
+                    .ok()
+                    .map(|doc| (key, project.name(), doc))
+            } else {
+                None
+            };
+            let bot_doc = task.bot_id.and_then(|bot_id| {
+                let bot = self.view.library.global_bot(bot_id)?;
+                let doc = store.load(&crate::memory::MemoryScope::Bot(bot_id)).ok()?;
+                Some((bot_id, bot.name.clone(), doc))
+            });
+            global_doc.map(|global| {
+                let proj_ctx = project_doc.as_ref().map(|(key, name, doc)| {
+                    crate::memory::ProjectPromptContext {
+                        key: key.as_str(),
+                        name: name.as_str(),
+                        doc,
+                    }
+                });
+                let bot_ctx =
+                    bot_doc
+                        .as_ref()
+                        .map(|(id, name, doc)| crate::memory::BotPromptContext {
+                            id: *id,
+                            name: name.as_str(),
+                            doc,
+                        });
+                crate::memory::build_memory_prompt_section(&global, proj_ctx, bot_ctx)
+            })
+        };
+        let persona_section = task.bot_id.and_then(|bot_id| {
+            let bot = self.view.library.global_bot(bot_id)?;
+            let prompt = bot.prompt.trim();
+            if prompt.is_empty() {
+                None
+            } else {
+                Some(format!(
+                    "[Bot 角色设定]\n当前身份：{}\n请始终遵循以下角色设定与工作准则响应用户：\n{}",
+                    bot.name, prompt
+                ))
+            }
+        });
         let host = self
             .cli_dir
             .as_ref()
-            .and_then(|dir| yi_code::cli::HostContext::new(dir, &workspace.id, &slug));
+            .and_then(|dir| yi_code::cli::HostContext::new(dir, &workspace.id, &slug))
+            .map(|host| match &persona_section {
+                Some(section) => host.with_persona_section(section.clone()),
+                None => host,
+            })
+            .map(|host| match &memory_section {
+                Some(section) => host.with_memory_section(section.clone()),
+                None => host,
+            });
         let injected_prompt = host.as_ref().map(|host| match task.agent {
             Agent::CodexChat => host.instructions(),
-            Agent::AntigravityChat => host.prompt_prefix(),
+            Agent::AntigravityChat | Agent::OpenCodeChat | Agent::CodeBuddyChat => {
+                host.prompt_prefix()
+            }
         });
         let chat = self.chats.tasks.entry(slug.clone()).or_default();
         if chat.phase != Phase::Offline {
@@ -1280,6 +1648,10 @@ impl Workspace {
         chat.reply_timings = None;
         chat.timing_error = None;
         chat.tools.clear();
+        chat.plan.clear();
+        chat.pending_defaults.clear();
+        chat.applying_default = false;
+        chat.defaults_enqueued = false;
         chat.reading = ReadingState::Following;
         chat.transcript = Transcript::default();
         let generation = Uuid::new_v4();
@@ -1330,15 +1702,13 @@ impl Workspace {
                 && !matches!(
                     action,
                     ChatAction::ScrollToBottom(_)
-                        | ChatAction::ToggleSearch
                         | ChatAction::SearchStep(_)
                         | ChatAction::CloseSearch
+                        | ChatAction::TogglePlan(_)
+                        | ChatAction::SelectPlan(_, _)
+                        | ChatAction::DismissPlan(_)
                 ))
         {
-            return;
-        }
-        if matches!(action, ChatAction::ToggleSearch) {
-            self.open_chat_search(w, cx);
             return;
         }
         if matches!(action, ChatAction::CloseSearch) {
@@ -1354,6 +1724,45 @@ impl Workspace {
             if let Some(chat) = self.chats.tasks.get_mut(&target) {
                 chat.pending_fork = None;
                 cx.notify();
+            }
+            return;
+        }
+        if let ChatAction::ToggleForkHistory(target) = action {
+            if let Some(chat) = self.chats.tasks.get_mut(&target) {
+                chat.fork_expanded = !chat.fork_expanded;
+                cx.notify();
+            }
+            return;
+        }
+        if let ChatAction::TogglePlan(target) = action {
+            if let Some(chat) = self.chats.tasks.get_mut(&target) {
+                chat.plan.toggle();
+                cx.notify();
+            }
+            return;
+        }
+        if let ChatAction::SelectPlan(target, index) = action {
+            if let Some(chat) = self.chats.tasks.get_mut(&target) {
+                chat.plan.select(index);
+                cx.notify();
+            }
+            return;
+        }
+        if let ChatAction::DismissPlan(target) = action {
+            if let Some(chat) = self.chats.tasks.get_mut(&target) {
+                chat.plan.dismiss();
+                cx.notify();
+            }
+            return;
+        }
+        if let ChatAction::OpenForkOrigin(origin_slug) = action {
+            if self
+                .view
+                .library
+                .sessions()
+                .any(|session| session.slug == origin_slug)
+            {
+                self.run(Command::SelectSession(origin_slug), cx);
             }
             return;
         }
@@ -1459,11 +1868,14 @@ impl Workspace {
                 let fork_seed = chat.pending_fork.take();
                 let display = attachments.prompt_text(&text).into_owned();
                 let wire_text = if let Some(fork) = &fork_seed {
-                    format!("{}\n\n---\n\n{text}", fork.context_prompt)
+                    format!("{}{FORK_PROMPT_DELIMITER}{text}", fork.context_prompt)
                 } else {
                     text.clone()
                 };
                 if chat.start_prompt_with_display(wire_text, display, attachments, previews, None) {
+                    if let Some(fork) = fork_seed {
+                        chat.set_fork_context_preserving_origin(fork);
+                    }
                     attachments::keep(std::mem::take(&mut chat.draft_attachments));
                     chat.attachment_error = None;
                     chat.follow_reply();
@@ -1500,9 +1912,21 @@ impl Workspace {
                             derive_title(&text)
                         };
                         (title != current_name).then_some(title)
+                    } else if let Some(bot_prefix) = current_name.strip_suffix(" · 新话题") {
+                        let topic = if text.trim().is_empty() && has_attachments {
+                            attachment_title
+                                .map_or_else(|| "图片消息".into(), |name| derive_title(&name))
+                        } else {
+                            derive_title(&text)
+                        };
+                        let title = format!("{bot_prefix} · {topic}");
+                        (title != current_name).then_some(title)
                     } else {
                         None
                     };
+                    if is_draft && task.bot_id.is_none() {
+                        self.agent = task.agent;
+                    }
                     if (is_draft || next_title.is_some())
                         && let Some(tx) = &self.tx
                     {
@@ -1712,9 +2136,11 @@ impl Workspace {
                 if chat.phase != Phase::Connecting || chat.entries.is_empty() {
                     return;
                 }
+                chat.extract_fork_context_from_history(&self.view.library, slug);
                 chat.phase = Phase::LoadingConfig;
             }
             acp::Event::Ready(session, restore, config) => {
+                chat.extract_fork_context_from_history(&self.view.library, slug);
                 if let Some(config) = config {
                     chat.apply_config(config);
                     config_updated = true;
@@ -1725,7 +2151,7 @@ impl Workspace {
                 if restore == acp::Restore::Load
                     && let Some(task) = task
                 {
-                    if task.agent == Agent::AntigravityChat {
+                    if task.agent != Agent::CodexChat {
                         chat.mark_acp_history_replies();
                         chat.reply_keys = ReplyKeys::antigravity();
                     }
@@ -1736,11 +2162,22 @@ impl Workspace {
                         }
                     }
                 }
+                let is_brand_new =
+                    task.and_then(|task| task.acp.as_ref()).is_none() && chat.entries.is_empty();
+                let saved_mode = task.and_then(|task| task.permission_mode.as_ref());
+                if is_brand_new && let Some(agent) = agent {
+                    chat.enqueue_defaults(
+                        agent,
+                        &self.settings.chat_defaults,
+                        saved_mode.is_some(),
+                    );
+                }
                 if restore == acp::Restore::Unavailable
                     || task.and_then(|task| task.acp.as_ref()) == Some(&session)
                 {
                     chat.phase = Phase::Idle;
-                    chat.restore_mode(task.and_then(|task| task.permission_mode.as_ref()));
+                    chat.restore_mode(saved_mode);
+                    chat.drive_defaults();
                 } else {
                     chat.phase = Phase::Saving;
                     if self.tx.as_ref().is_none_or(|tx| {
@@ -1763,7 +2200,7 @@ impl Workspace {
                         ended_at: completed_at.map(|time| time.with_timezone(&chrono::Local)),
                         elapsed,
                         steer: None,
-                        images: Vec::new(),
+                        ..MessageDetails::default()
                     });
                 }
                 return;
@@ -1800,6 +2237,8 @@ impl Workspace {
             }
             acp::Event::ConfigSet(result) => {
                 let restoring = chat.phase == Phase::RestoringMode;
+                let was_default = chat.applying_default;
+                chat.applying_default = false;
                 chat.phase = Phase::Idle;
                 let requested = chat.requested_mode.take();
                 match result {
@@ -1810,10 +2249,12 @@ impl Workspace {
                             if !chat.modes.as_ref().is_some_and(|active| {
                                 active.id == mode.id && active.current == mode.value
                             }) {
-                                let message =
-                                    "运行时未确认所选权限模式，请检查当前模式。".to_owned();
-                                chat.error = Some(message.clone());
-                                cli_error = Some(message);
+                                if !was_default {
+                                    let message =
+                                        "运行时未确认所选权限模式，请检查当前模式。".to_owned();
+                                    chat.error = Some(message.clone());
+                                    cli_error = Some(message);
+                                }
                             } else if !restoring {
                                 let task = self
                                     .view
@@ -1832,22 +2273,29 @@ impl Workspace {
                                         .is_ok()
                                 {
                                     chat.phase = Phase::SwitchingMode;
-                                } else {
+                                } else if !was_default {
                                     let message = "权限模式已切换，但无法保存。".to_owned();
                                     chat.error = Some(message.clone());
                                     cli_error = Some(message);
                                 }
                             }
                         }
+                        if chat.phase == Phase::Idle {
+                            chat.drive_defaults();
+                        }
                     }
                     Err(error) => {
-                        let message = if restoring {
-                            format!("无法恢复上次的权限模式。{error}")
+                        if was_default {
+                            chat.drive_defaults();
                         } else {
-                            error
-                        };
-                        chat.error = Some(message.clone());
-                        cli_error = Some(message);
+                            let message = if restoring {
+                                format!("无法恢复上次的权限模式。{error}")
+                            } else {
+                                error
+                            };
+                            chat.error = Some(message.clone());
+                            cli_error = Some(message);
+                        }
                     }
                 }
             }
@@ -1873,12 +2321,15 @@ impl Workspace {
             }
             acp::Event::QuestionClosed(token) => chat.questions.retain(|card| card.token != token),
             acp::Event::End(reason) if chat.active_turn.is_some() => {
-                let advance_queue = chat.phase != Phase::Cancelling
-                    && !matches!(reason, StopReason::Cancelled | StopReason::Refusal);
-                if !selected && advance_queue && reason == StopReason::EndTurn {
+                let advance_queue =
+                    chat.phase != Phase::Cancelling && reason == StopReason::EndTurn;
+                if !advance_queue {
+                    chat.send_on_connect = false;
+                }
+                if !selected && advance_queue {
                     chat.unread_completed_at = Some(chrono::Local::now());
                 }
-                if background && advance_queue && reason == StopReason::EndTurn {
+                if background && advance_queue {
                     alert_kind = Some(crate::notify::AlertKind::Completed);
                 }
                 chat.permissions.clear();
@@ -1915,6 +2366,7 @@ impl Workspace {
             }
             acp::Event::End(_) => {}
             acp::Event::PromptError(error) => {
+                chat.send_on_connect = false;
                 chat.finish_turn(ReplyOutcome::Failed(error.clone()));
                 chat.interrupt_tools("请求失败，结果待核对");
                 chat.permissions.clear();
@@ -1927,8 +2379,21 @@ impl Workspace {
             }
         }
         let cached_snapshot = config_updated.then(|| cli::chat_config_json(chat));
+        let discovered_models = config_updated
+            .then(|| chat.models.as_ref().map(|models| models.choices.clone()))
+            .flatten();
+        let ready_to_send = chat.phase == Phase::Idle;
         if let (Some(agent), Some(snapshot)) = (agent, cached_snapshot) {
             self.chats.cache_provider_config(agent, snapshot);
+        }
+        if let (Some(agent), Some(choices)) = (agent, discovered_models) {
+            self.cache_discovered_models(agent, &choices, cx);
+        }
+        if ready_to_send
+            && let Some(chat) = self.chats.tasks.get_mut(slug)
+            && chat.send_on_connect(&mut self.chats.queues, slug)
+        {
+            chat.transcript.sync(&chat.entries, true);
         }
         if let Some(error) = disconnected {
             self.chats.fail_cli_job(slug, &error);
@@ -2258,11 +2723,19 @@ impl Workspace {
                             )
                             .child(
                                 div()
+                                    .id("fork-context-banner-text")
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
                                     .text_xs()
                                     .text_color(cx.theme().foreground)
+                                    .tooltip({
+                                        let tip = format!(
+                                            "已从「{}」分叉 · 首条消息将自动附带前 {} 条历史上下文",
+                                            fork.origin_name, fork.message_count
+                                        );
+                                        move |w, cx| Tooltip::new(tip.clone()).build(w, cx)
+                                    })
                                     .child(format!(
                                         "已从「{}」分叉 · 首条消息将自动附带前 {} 条历史上下文",
                                         fork.origin_name, fork.message_count
@@ -2298,7 +2771,8 @@ impl Workspace {
                             .role(Role::Group)
                             .aria_label("待发附件")
                             .flex_wrap()
-                            .gap_1p5()
+                            .items_end()
+                            .gap_2()
                             .children(
                                 chat.draft_attachments
                                     .iter()
@@ -2369,61 +2843,6 @@ impl Workspace {
                             .min_w_0()
                             .flex_wrap()
                             .gap_1()
-                            .when_some(
-                                chat.and_then(|chat| chat.pending_fork.as_ref()),
-                                |d, fork| {
-                                    let clear_slug = task.slug.clone();
-                                    d.child(
-                        row()
-                            .id("fork-context-banner")
-                            .w_full()
-                            .px_2p5()
-                            .py_1p5()
-                            .gap_2()
-                            .rounded(px(9.))
-                            .bg(surfaces.tint)
-                            .border_1()
-                            .border_color(surfaces.accent_edge)
-                            .child(
-                                Icon::new(gpui::assets::IconName::GitBranch)
-                                    .with_size(px(13.))
-                                    .text_color(cx.theme().ring)
-                                    .flex_shrink_0(),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(cx.theme().foreground)
-                                    .child(format!(
-                                        "已从「{}」分叉 · 首条消息将自动附带前 {} 条历史上下文",
-                                        fork.origin_name, fork.message_count
-                                    )),
-                            )
-                            .child(
-                                Button::new("clear-fork-seed")
-                                    .ghost()
-                                    .xsmall()
-                                    .size(px(20.))
-                                    .rounded(px(5.))
-                                    .icon(IconName::Close)
-                                    .tooltip("移除分叉上下文（作为全新会话发送）")
-                                    .accessibility_label("移除分叉上下文")
-                                    .on_click(cx.listener(move |s, _, w, cx| {
-                                        s.click(
-                                            Click::Chat(ChatAction::ClearForkSeed(
-                                                clear_slug.clone(),
-                                            )),
-                                            w,
-                                            cx,
-                                        );
-                                    })),
-                            ),
-                    )
-                                },
-                            )
                             .when_some(chat.filter(|_| *phase != Phase::Offline), |d, chat| {
                                 let action =
                                     ChatAction::AddAttachments(task.slug.clone(), chat.generation);
@@ -2479,7 +2898,18 @@ impl Workspace {
             .with_epsilon(0.001);
         let viewport_h = f32::from(window.viewport_size().height);
         let bottom_lift = (viewport_h - 360.0).max(0.0) * 0.50;
-        let hero_h = 136.0_f32;
+        let active_bot_present = task
+            .bot_id
+            .and_then(|id| self.view.library.global_bot(id))
+            .is_some();
+        let hero_h = 108.0_f32
+            + if active_bot_present { 26.0 } else { 0.0 }
+            + if can_configure { 46.0 } else { 0.0 }
+            + if can_configure && !self.view.library.global_bots.is_empty() {
+                46.0
+            } else {
+                0.0
+            };
         let show_hero = landing || exiting_landing;
         col()
             .key_context("YiChat")
@@ -2499,11 +2929,82 @@ impl Workspace {
                 cx,
             ))
             .when_some(chat.and_then(|chat| chat.error.as_ref()), |d, error| {
-                d.child(
-                    chat_column()
-                        .py_2()
-                        .child(error_message("acp-error", error, cx)),
-                )
+                if is_auth_error(error) {
+                    let agent = task.agent;
+                    let (logging_in, busy) = self.settings.provider_login_state(agent);
+                    let wait_hint = if agent.supports_quota() {
+                        "正在等待登录完成，请在打开的浏览器中完成认证…"
+                    } else if agent == Agent::CodeBuddyChat {
+                        "请在弹出的终端中输入 /login 完成认证，登录成功后将自动关闭终端并刷新状态…"
+                    } else {
+                        "正在等待登录完成，请在弹出的终端中完成认证，完成后将自动刷新状态…"
+                    };
+                    let banner = row()
+                        .w_full()
+                        .rounded(px(14.))
+                        .border_1()
+                        .border_color(cx.theme().danger.opacity(0.28))
+                        .bg(cx.theme().danger.opacity(0.06))
+                        .px_3p5()
+                        .py_2p5()
+                        .gap_3()
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(220.))
+                                .gap_1()
+                                .child(error_message("acp-error", error, cx))
+                                .when(logging_in, |c| c.child(hint(wait_hint, cx).text_xs())),
+                        )
+                        .child(
+                            row()
+                                .gap_2()
+                                .flex_shrink_0()
+                                .child(
+                                    Button::new("chat-auth-login")
+                                        .small()
+                                        .primary()
+                                        .rounded(px(8.))
+                                        .loading(logging_in)
+                                        .disabled(busy)
+                                        .label(if logging_in {
+                                            "登录中…"
+                                        } else {
+                                            "立即登录"
+                                        })
+                                        .accessibility_label(format!("立即登录 {}", agent.name()))
+                                        .on_click(cx.listener(move |s, _, w, cx| {
+                                            s.request_provider_action(
+                                                agent,
+                                                crate::providers::Action::Login,
+                                                w,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    Button::new("chat-auth-settings")
+                                        .small()
+                                        .ghost()
+                                        .rounded(px(8.))
+                                        .label("供应商设置")
+                                        .accessibility_label("打开供应商设置")
+                                        .on_click(cx.listener(|s, _, w, cx| {
+                                            s.open_providers_settings(w, cx);
+                                        })),
+                                ),
+                        );
+                    d.child(chat_column().py_2().child(banner))
+                } else {
+                    d.child(
+                        chat_column()
+                            .py_2()
+                            .child(error_message("acp-error", error, cx)),
+                    )
+                }
             })
             .when_some(
                 chat.and_then(|chat| chat.queue_error.as_ref()),
@@ -2526,7 +3027,15 @@ impl Workspace {
                 },
             )
             .when(show_hero, |d| {
-                let agent_capsule = segment_group(cx).children(
+                let active_bot = task
+                    .bot_id
+                    .and_then(|id| self.view.library.global_bot(id));
+                let in_project = self
+                    .view
+                    .library
+                    .session_workspace(&task.slug)
+                    .is_some_and(|(project, _, _)| !project.scratch);
+                let agent_capsule = segment_group(cx).flex_wrap().justify_center().children(
                     Agent::ALL
                         .into_iter()
                         .enumerate()
@@ -2544,38 +3053,116 @@ impl Workspace {
                             )
                         }),
                 );
+                let bot_capsule =
+                    (can_configure && !self.view.library.global_bots.is_empty()).then(|| {
+                        let pills = self
+                            .view
+                            .library
+                            .global_bots
+                            .iter()
+                            .enumerate()
+                            .map(|(i, bot)| {
+                                let selected = task.bot_id == Some(bot.id);
+                                let next = (!selected).then_some(bot.id);
+                                let tip = if selected {
+                                    format!("取消使用 Bot「{}」", bot.name)
+                                } else if in_project {
+                                    format!(
+                                        "在当前项目中以 Bot「{}」身份对话（{} · 携带项目记忆与专属记忆）",
+                                        bot.name,
+                                        bot.agent.name()
+                                    )
+                                } else {
+                                    format!(
+                                        "以 Bot「{}」身份对话（{}）",
+                                        bot.name,
+                                        bot.agent.name()
+                                    )
+                                };
+                                self.segment_pill(
+                                    ("chat-hero-bot", i),
+                                    bot.name.clone(),
+                                    Icon::new(gpui::assets::IconName::Bot),
+                                    selected,
+                                    !self.settings.can_use_provider(bot.agent),
+                                    Some(tip),
+                                    Click::AssignSessionBot(task.slug.clone(), next),
+                                    cx,
+                                )
+                            });
+                        row()
+                            .gap_2()
+                            .flex_wrap()
+                            .justify_center()
+                            .items_center()
+                            .child(hint("以 Bot 身份", cx).text_xs())
+                            .child(segment_group(cx).flex_wrap().justify_center().children(pills))
+                    });
+                let hero_icon = if active_bot.is_some() {
+                    div()
+                        .size(px(38.))
+                        .rounded_xl()
+                        .bg(cx.theme().primary.opacity(0.12))
+                        .border_1()
+                        .border_color(cx.theme().primary.opacity(0.28))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            Icon::new(gpui::assets::IconName::Bot)
+                                .with_size(px(19.))
+                                .text_color(cx.theme().primary),
+                        )
+                } else {
+                    div()
+                        .size(px(38.))
+                        .rounded_xl()
+                        .bg(Surfaces::new(cx).card)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(agent_icon(task.agent, cx).with_size(px(19.)))
+                };
+                let hero_title = match active_bot {
+                    Some(bot) => format!("与 {} 对话", bot.name),
+                    None => "有什么可以帮你？".to_owned(),
+                };
+                let hero_subtitle = active_bot.map(|_| {
+                    if in_project {
+                        "已启用角色设定、专属记忆与当前项目记忆"
+                    } else {
+                        "已启用角色设定与专属记忆"
+                    }
+                });
                 let hero = chat_column()
                     .pb_3p5()
                     .items_center()
                     .justify_end()
                     .gap_2()
-                    .child(
-                        div()
-                            .size(px(38.))
-                            .rounded_xl()
-                            .bg(Surfaces::new(cx).card)
-                            .border_1()
-                            .border_color(cx.theme().border)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(agent_icon(task.agent, cx).with_size(px(19.))),
-                    )
+                    .child(hero_icon)
                     .child(
                         div()
                             .text_size(rems(1.3125))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(cx.theme().foreground)
-                            .child("有什么可以帮你？"),
+                            .child(hero_title),
                     )
-                    .child(
-                        row()
-                            .mt_1()
-                            .gap_2p5()
-                            .flex_wrap()
-                            .justify_center()
-                            .child(agent_capsule),
-                    );
+                    .when_some(hero_subtitle, |col, sub| {
+                        col.child(hint(sub, cx).text_xs().text_center())
+                    })
+                    .when(can_configure, |col| {
+                        col.child(
+                            row()
+                                .mt_1()
+                                .gap_2p5()
+                                .flex_wrap()
+                                .justify_center()
+                                .child(agent_capsule),
+                        )
+                    })
+                    .children(bot_capsule);
                 d.child(
                     div()
                         .w_full()
@@ -2593,6 +3180,8 @@ impl Workspace {
                                 let fade = ((t - 0.25) / 0.75).clamp(0.0, 1.0);
                                 if t <= 0.002 {
                                     el.h(px(0.)).opacity(0.)
+                                } else if t >= 0.995 {
+                                    el.opacity(1.)
                                 } else {
                                     el.h(px(hero_h * t)).opacity(fade)
                                 }
@@ -2605,6 +3194,10 @@ impl Workspace {
                     .pb_3()
                     .gap_2()
                     .min_h_0()
+                    .when_some(
+                        chat.and_then(|chat| self.plan_card(chat, task, cx)),
+                        |d, card| d.child(card),
+                    )
                     .when_some(
                         chat.filter(|chat| !chat.permissions.is_empty()),
                         |d, chat| {
@@ -3242,9 +3835,31 @@ fn derive_title(prompt: &str) -> String {
     }
 }
 
+fn is_auth_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    error.contains("需要登录")
+        || error.contains("登录已过期")
+        || error.contains("尚未登录")
+        || error.contains("尚未完成模型认证")
+        || error.contains("尚未检测到登录凭据")
+        || error.contains("登录失败")
+        || error.contains("未登录")
+        || error.contains("未认证")
+        || lower.contains("401")
+        || lower.contains("unauthorized")
+        || lower.contains("auth_required")
+}
+
 fn content(block: ContentBlock) -> String {
     match block {
         ContentBlock::Text(text) => text.text,
+        ContentBlock::ResourceLink(link) => {
+            if !link.name.is_empty() {
+                link.name
+            } else {
+                link.uri
+            }
+        }
         _ => "［非文本内容］".into(),
     }
 }
@@ -3457,7 +4072,7 @@ impl Workspace {
                     .collect()
             })
             .unwrap_or_default();
-        let bots = workspace.map_or(&[][..], |ws| ws.bots.as_slice());
+        let bots = self.view.library.global_bots.as_slice();
         let files = if self.chats.file_index_dir == self.view.work_dir {
             self.chats.file_index.as_slice()
         } else {
@@ -3489,6 +4104,7 @@ impl Workspace {
         let workspace_id = workspace.id.clone();
         let origin_name = task.name.clone();
         let agent = task.agent;
+        let bot_id = task.bot_id;
         let Some(chat) = self
             .chats
             .tasks
@@ -3497,8 +4113,13 @@ impl Workspace {
         else {
             return;
         };
-        let Some((user_index, prompt_text)) = find_turn_prompt(&chat.entries, index) else {
+        let Some((user_index, prompt_text, details)) = find_turn_prompt(&chat.entries, index)
+        else {
             return;
+        };
+        let attachments = Attachments {
+            images: details.map_or_else(Vec::new, |details| details.image_attachments.clone()),
+            files: Vec::new(),
         };
         let has_queue = self
             .chats
@@ -3516,14 +4137,9 @@ impl Workspace {
                 "请针对我上一条请求重新生成一次回复（尝试更清晰或不同的实现方案）：\n\n{prompt_text}"
             );
             let display = format!("↻ 重新生成\n\n{prompt_text}");
+            let previews = details.map_or_else(Vec::new, |details| details.images.clone());
             if let Some(chat) = self.chats.tasks.get_mut(slug)
-                && chat.start_prompt_with_display(
-                    wire_text,
-                    display,
-                    Attachments::default(),
-                    Vec::new(),
-                    None,
-                )
+                && chat.start_prompt_with_display(wire_text, display, attachments, previews, None)
             {
                 chat.follow_reply();
                 cx.notify();
@@ -3538,22 +4154,37 @@ impl Workspace {
             cx.notify();
             return;
         }
-        let prior = build_fork_context(&origin_name, &chat.entries[..user_index]);
-        let wire_prompt = match prior {
-            Some((_, ctx)) => format!(
-                "{ctx}\n\n---\n\n请基于以上上下文，针对以下请求重新生成回复（提供新的实现思路或更优方案）：\n\n{prompt_text}"
+        let prior = build_fork_context(
+            &origin_name,
+            Some(slug.to_owned()),
+            &chat.entries[..user_index],
+        );
+        let wire_prompt = match &prior {
+            Some(fork) => format!(
+                "{}{FORK_PROMPT_DELIMITER}请基于以上上下文，针对以下请求重新生成回复（提供新的实现思路或更优方案）：\n\n{prompt_text}",
+                fork.context_prompt
             ),
-            None => prompt_text,
+            None => prompt_text.to_owned(),
         };
         let new_slug = format!("fork-{}", Uuid::new_v4().simple());
         let title = build_fork_title(&origin_name, "重生成");
-        if let Err(error) = self.chats.queue_first_prompt(&new_slug, wire_prompt) {
+        if let Err(error) =
+            self.chats
+                .queue_first_prompt_with_attachments(&new_slug, wire_prompt, attachments)
+        {
             self.error = Some(format!("无法创建重生成会话 · {error:#}"));
             cx.notify();
             return;
         }
+        if let Some(fork) = prior {
+            self.chats
+                .tasks
+                .entry(new_slug.clone())
+                .or_default()
+                .fork_context = Some(fork);
+        }
         self.run(
-            Command::CreateSession(workspace_id, new_slug.clone(), title, agent, true),
+            Command::ForkSession(workspace_id, new_slug.clone(), title, agent, bot_id),
             cx,
         );
         if self.pending_command.is_none() {
@@ -3574,6 +4205,7 @@ impl Workspace {
         let workspace_id = workspace.id.clone();
         let origin_name = task.name.clone();
         let agent = task.agent;
+        let bot_id = task.bot_id;
         if !self.settings.can_use_provider(agent) {
             self.error = Some(format!(
                 "{} 当前不可用，请在供应商设置中检查。",
@@ -3598,13 +4230,7 @@ impl Workspace {
             Entry::Message(RoleInChat::Agent, ..) => (&chat.entries[..=index], String::new()),
             _ => return,
         };
-        let fork_seed = build_fork_context(&origin_name, context_slice).map(
-            |(message_count, context_prompt)| ForkSeed {
-                origin_name: origin_name.clone(),
-                message_count,
-                context_prompt,
-            },
-        );
+        let fork_seed = build_fork_context(&origin_name, Some(slug.to_owned()), context_slice);
         let new_slug = format!("fork-{}", Uuid::new_v4().simple());
         let title = build_fork_title(&origin_name, "分叉");
         {
@@ -3618,7 +4244,7 @@ impl Workspace {
             }
         }
         self.run(
-            Command::CreateSession(workspace_id, new_slug, title, agent, true),
+            Command::ForkSession(workspace_id, new_slug, title, agent, bot_id),
             cx,
         );
     }
@@ -3754,9 +4380,17 @@ impl Workspace {
                             items.into_iter().enumerate().map(|(index, item)| {
                                 let active = index == selected;
                                 let click_item = item.clone();
+                                let item_tip = if item.detail.trim().is_empty() {
+                                    item.label.clone()
+                                } else {
+                                    format!("{} · {}", item.label, item.detail)
+                                };
                                 row()
                                     .id(("composer-trigger-item", index))
                                     .role(Role::Button)
+                                    .tooltip(move |w, cx| {
+                                        Tooltip::new(item_tip.clone()).build(w, cx)
+                                    })
                                     .h(px(32.))
                                     .px_2()
                                     .gap_2()
@@ -3832,21 +4466,46 @@ impl Workspace {
 
 const MAX_FORK_CONTEXT_CHARS: usize = 16_000;
 const MAX_FORK_MESSAGE_CHARS: usize = 3_000;
+const FORK_CONTEXT_HEADER: &str = "[会话分叉上下文]\n";
+const FORK_PROMPT_DELIMITER: &str = "\n\n[分叉后的新消息]\n";
 
-fn find_turn_prompt(entries: &[Entry], index: usize) -> Option<(usize, String)> {
-    let end = index.min(entries.len().saturating_sub(1));
-    if entries.is_empty() {
-        return None;
+fn resolve_fork_origin_slug(
+    library: &Library,
+    current_slug: &str,
+    origin_name: &str,
+) -> Option<String> {
+    if let Some((_, workspace, _)) = library.session_workspace(current_slug)
+        && let Some(found) = workspace
+            .sessions
+            .iter()
+            .find(|s| s.slug != current_slug && s.name == origin_name)
+    {
+        return Some(found.slug.clone());
     }
-    for i in (0..=end).rev() {
-        if let Entry::Message(RoleInChat::User, _, text, _) = &entries[i] {
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
-                return Some((i, trimmed.to_owned()));
-            }
-        }
-    }
-    None
+    library
+        .sessions()
+        .find(|s| s.slug != current_slug && s.name == origin_name)
+        .map(|s| s.slug.clone())
+}
+
+fn find_turn_prompt(
+    entries: &[Entry],
+    index: usize,
+) -> Option<(usize, &str, Option<&MessageDetails>)> {
+    entries
+        .get(..=index)?
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(i, entry)| {
+            let Entry::Message(RoleInChat::User, _, text, details) = entry else {
+                return None;
+            };
+            Some((i, text.trim(), details.as_ref()))
+        })
+        .filter(|(_, text, details)| {
+            !text.is_empty() || details.is_some_and(|details| !details.image_attachments.is_empty())
+        })
 }
 
 fn is_latest_agent_message(entries: &[Entry], index: usize) -> bool {
@@ -3864,8 +4523,12 @@ fn is_latest_agent_message(entries: &[Entry], index: usize) -> bool {
     })
 }
 
-fn build_fork_context(origin_name: &str, entries: &[Entry]) -> Option<(usize, String)> {
-    let mut turns: Vec<(&'static str, String)> = Vec::new();
+fn build_fork_context(
+    origin_name: &str,
+    origin_slug: Option<String>,
+    entries: &[Entry],
+) -> Option<ForkSeed> {
+    let mut turns: Vec<ForkTurn> = Vec::new();
     for entry in entries {
         if let Entry::Message(role, _, text, _) = entry
             && matches!(role, RoleInChat::User | RoleInChat::Agent)
@@ -3880,7 +4543,10 @@ fn build_fork_context(origin_name: &str, entries: &[Entry]) -> Option<(usize, St
                 "助手"
             };
             let snippet = truncate_chars(trimmed, MAX_FORK_MESSAGE_CHARS);
-            turns.push((speaker, snippet));
+            turns.push(ForkTurn {
+                speaker: speaker.to_owned(),
+                body: snippet,
+            });
         }
     }
     if turns.is_empty() {
@@ -3888,28 +4554,115 @@ fn build_fork_context(origin_name: &str, entries: &[Entry]) -> Option<(usize, St
     }
     let total = turns.len();
     // Keep the most recent turns within MAX_FORK_CONTEXT_CHARS.
-    let mut kept = Vec::new();
+    let mut kept_turns = Vec::new();
+    let mut kept_blocks = Vec::new();
     let mut used = 0usize;
-    for (speaker, body) in turns.into_iter().rev() {
-        let block = format!("[{speaker}]\n{body}");
+    for turn in turns.into_iter().rev() {
+        let block = format!("[{}]\n{}", turn.speaker, turn.body);
         let len = block.chars().count() + 2;
-        if !kept.is_empty() && used + len > MAX_FORK_CONTEXT_CHARS {
+        if !kept_blocks.is_empty() && used + len > MAX_FORK_CONTEXT_CHARS {
             break;
         }
         used += len;
-        kept.push(block);
+        kept_blocks.push(block);
+        kept_turns.push(turn);
     }
-    kept.reverse();
-    let omitted = total.saturating_sub(kept.len());
+    kept_blocks.reverse();
+    kept_turns.reverse();
+    let omitted = total.saturating_sub(kept_turns.len());
     let mut out = format!(
-        "[会话分叉上下文]\n以下为从原会话「{origin_name}」分叉前的历史对话（共 {total} 条消息"
+        "{FORK_CONTEXT_HEADER}以下为从原会话「{origin_name}」分叉前的历史对话（共 {total} 条消息"
     );
     if omitted > 0 {
         out.push_str(&format!("，已省略最早 {omitted} 条"));
     }
     out.push_str("），请基于此上下文继续或探索新的实现方案：\n\n");
-    out.push_str(&kept.join("\n\n"));
-    Some((total, out))
+    out.push_str(&kept_blocks.join("\n\n"));
+    Some(ForkSeed {
+        origin_name: origin_name.to_owned(),
+        origin_slug,
+        message_count: total,
+        omitted_count: omitted,
+        context_prompt: out,
+        turns: kept_turns,
+    })
+}
+
+fn parse_fork_context_message(raw: &str) -> Option<(ForkSeed, String)> {
+    let stripped = raw.strip_prefix(FORK_CONTEXT_HEADER)?;
+    let (body, user_prompt) = stripped
+        .split_once(FORK_PROMPT_DELIMITER)
+        .or_else(|| stripped.rsplit_once("\n\n---\n\n"))?;
+    let context_prompt = format!("{FORK_CONTEXT_HEADER}{body}");
+    let intro = body.lines().next().unwrap_or_default();
+    let origin_name = intro
+        .split_once("原会话「")
+        .and_then(|(_, rest)| rest.split_once('」'))
+        .map(|(name, _)| name.to_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "原会话".to_owned());
+    let parsed_total = intro
+        .split_once("共 ")
+        .and_then(|(_, rest)| rest.split_once(" 条消息"))
+        .and_then(|(n, _)| n.trim().parse::<usize>().ok());
+    let omitted_count = intro
+        .split_once("已省略最早 ")
+        .and_then(|(_, rest)| rest.split_once(" 条"))
+        .and_then(|(n, _)| n.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    let turns_text = body.split_once("\n\n").map_or("", |(_, rest)| rest);
+    let turns = parse_fork_turns(turns_text);
+    let message_count = parsed_total
+        .unwrap_or(turns.len() + omitted_count)
+        .max(turns.len());
+    Some((
+        ForkSeed {
+            origin_name,
+            origin_slug: None,
+            message_count,
+            omitted_count,
+            context_prompt,
+            turns,
+        },
+        user_prompt.trim_start_matches('\n').to_owned(),
+    ))
+}
+
+fn parse_fork_turns(text: &str) -> Vec<ForkTurn> {
+    let mut turns = Vec::new();
+    let mut current_speaker: Option<&str> = None;
+    let mut current_lines: Vec<&str> = Vec::new();
+    let flush = |speaker: Option<&str>, lines: &mut Vec<&str>, out: &mut Vec<ForkTurn>| {
+        if let Some(speaker) = speaker {
+            let body = lines.join("\n").trim().to_owned();
+            if !body.is_empty() {
+                out.push(ForkTurn {
+                    speaker: speaker.to_owned(),
+                    body,
+                });
+            }
+        }
+        lines.clear();
+    };
+    for line in text.lines() {
+        match line.trim() {
+            "[用户]" => {
+                flush(current_speaker, &mut current_lines, &mut turns);
+                current_speaker = Some("用户");
+            }
+            "[助手]" => {
+                flush(current_speaker, &mut current_lines, &mut turns);
+                current_speaker = Some("助手");
+            }
+            _ => {
+                if current_speaker.is_some() {
+                    current_lines.push(line);
+                }
+            }
+        }
+    }
+    flush(current_speaker, &mut current_lines, &mut turns);
+    turns
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
@@ -4039,22 +4792,45 @@ mod unread_tests {
         ];
 
         assert_eq!(
-            find_turn_prompt(&entries, 1),
-            Some((0, "实现缓存层".into()))
+            find_turn_prompt(&entries, 1).map(|(i, text, _)| (i, text)),
+            Some((0, "实现缓存层"))
         );
         assert_eq!(
-            find_turn_prompt(&entries, 3),
-            Some((2, "改成带 TTL 的".into()))
+            find_turn_prompt(&entries, 3).map(|(i, text, _)| (i, text)),
+            Some((2, "改成带 TTL 的"))
         );
         assert!(!is_latest_agent_message(&entries, 1));
         assert!(is_latest_agent_message(&entries, 3));
 
-        let (count, ctx) = build_fork_context("架构讨论", &entries[..=1]).unwrap();
-        assert_eq!(count, 2);
-        assert!(ctx.contains("架构讨论"));
-        assert!(ctx.contains("实现缓存层"));
-        assert!(ctx.contains("可以用 LRU 缓存。"));
-        assert!(!ctx.contains("TTL"));
+        let fork = build_fork_context("架构讨论", Some("s-origin".into()), &entries[..=1]).unwrap();
+        assert_eq!(fork.message_count, 2);
+        assert_eq!(fork.turns.len(), 2);
+        assert!(fork.context_prompt.contains("架构讨论"));
+        assert!(fork.context_prompt.contains("实现缓存层"));
+        assert!(fork.context_prompt.contains("可以用 LRU 缓存。"));
+        assert!(!fork.context_prompt.contains("TTL"));
+
+        // Round-trip both new delimiter and legacy `---` delimiter for restored history.
+        let wire_new = format!(
+            "{}{}换个无锁方案",
+            fork.context_prompt,
+            super::FORK_PROMPT_DELIMITER
+        );
+        let (parsed_new, clean_new) = super::parse_fork_context_message(&wire_new).unwrap();
+        assert_eq!(parsed_new.origin_name, "架构讨论");
+        assert_eq!(parsed_new.message_count, 2);
+        assert_eq!(parsed_new.turns.len(), 2);
+        assert_eq!(parsed_new.turns[0].speaker, "用户");
+        assert_eq!(parsed_new.turns[0].body, "实现缓存层");
+        assert_eq!(parsed_new.turns[1].speaker, "助手");
+        assert_eq!(clean_new, "换个无锁方案");
+
+        let wire_legacy = format!("{}\n\n---\n\n你好", fork.context_prompt);
+        let (parsed_legacy, clean_legacy) =
+            super::parse_fork_context_message(&wire_legacy).unwrap();
+        assert_eq!(parsed_legacy.origin_name, "架构讨论");
+        assert_eq!(parsed_legacy.turns.len(), 2);
+        assert_eq!(clean_legacy, "你好");
 
         assert_eq!(build_fork_title("架构讨论", "分叉"), "架构讨论 · 分叉");
         assert_eq!(
@@ -4067,6 +4843,204 @@ mod unread_tests {
                 .count()
                 <= 80
         );
+    }
+
+    #[test]
+    fn new_cli_job_keeps_defaults_for_categories_without_explicit_values() {
+        use super::*;
+        use yi_code::cli::ConfigPair;
+
+        let mut defaults = settings::ChatDefaults {
+            default_thought_level: settings::DefaultThoughtLevel::High,
+            default_full_access: true,
+            ..Default::default()
+        };
+        defaults.set_default_model(Agent::AntigravityChat, Some("deep".into()));
+        let (reply, _result) = tokio::sync::oneshot::channel();
+        let mut chat = Chat {
+            phase: Phase::Idle,
+            models: Some(Arc::new(SelectConfig {
+                id: SessionConfigId::new("test-provider"),
+                category: SessionConfigOptionCategory::Model,
+                current: SessionConfigValueId::new("fast"),
+                choices: vec![
+                    SessionConfigSelectOption::new("fast", "快速"),
+                    SessionConfigSelectOption::new("deep", "深度"),
+                ],
+            })),
+            cli_job: Some(cli::CliConfigJob {
+                workspace_id: "workspace".into(),
+                sender: None,
+                pending: VecDeque::from([ConfigPair {
+                    key: "TEST-PROVIDER".into(),
+                    value: "fast".into(),
+                }]),
+                reply,
+                first_message_id: None,
+                from_new: true,
+            }),
+            ..Chat::default()
+        };
+        chat.enqueue_defaults(Agent::AntigravityChat, &defaults, false);
+        assert!(!chat.drive_defaults());
+        assert!(matches!(
+            chat.pending_defaults.make_contiguous(),
+            [
+                DefaultConfigStep::ThoughtLevel(settings::DefaultThoughtLevel::High),
+                DefaultConfigStep::FullAccess
+            ]
+        ));
+    }
+
+    #[gpui::test]
+    fn historical_regeneration_queues_images_in_a_fork_of_the_original_bot(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::*;
+
+        cx.update(|cx| {
+            gpui::init(cx);
+            crate::ui::init(cx);
+        });
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Store::open(root.path().join("library")).unwrap();
+        let workspace_id = store.library.scratch_workspace().unwrap().id.clone();
+        let bot_id = Uuid::new_v4();
+        let agent = Agent::AntigravityChat;
+        store
+            .save_global_bot(crate::store::Bot {
+                id: bot_id,
+                name: "图片助手".into(),
+                agent,
+                prompt: "描述图片".into(),
+            })
+            .unwrap();
+        let slug = "bot-origin";
+        store
+            .run_global_bot(&workspace_id, bot_id, slug.into(), true)
+            .unwrap();
+
+        let unavailable_dir = root.path().join("no-backend");
+        std::fs::write(&unavailable_dir, []).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (workspace, cx) = cx.add_window_view(|w, cx| {
+            let mut workspace = Workspace::new(unavailable_dir, w, cx);
+            workspace.tx = Some(tx);
+            workspace.view.library = store.library.clone();
+            workspace.chats.queues = Ok(store.open_message_queues().unwrap());
+            workspace
+        });
+
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                let mut png = std::io::Cursor::new(Vec::new());
+                image::DynamicImage::new_rgb8(4, 3)
+                    .write_to(&mut png, image::ImageFormat::Png)
+                    .unwrap();
+                let uploaded = ImageAttachment {
+                    name: "shot.png".into(),
+                    mime_type: "image/png".into(),
+                    data: composer::encode_base64(&png.into_inner()),
+                    width: 4,
+                    height: 3,
+                };
+                let chat = ws.chats.tasks.entry(slug.into()).or_default();
+                chat.phase = Phase::Idle;
+                chat.message(RoleInChat::User, None, "之前的文字请求".into());
+                chat.message(RoleInChat::Agent, None, "第一轮回复".into());
+                chat.add_user_message(String::new(), Vec::new(), vec![uploaded.clone()], None);
+                chat.message(RoleInChat::Agent, None, "第二轮回复".into());
+                chat.add_user_message("最后的请求".into(), Vec::new(), Vec::new(), None);
+                chat.message(RoleInChat::Agent, None, "第三轮回复".into());
+                let generation = chat.generation;
+                ws.regenerate_from_message(slug, generation, 3, cx);
+
+                let Command::ForkSession(id, fork_slug, _, fork_agent, fork_bot) =
+                    rx.try_recv().unwrap()
+                else {
+                    panic!("应发送分叉会话命令");
+                };
+                assert_eq!(id, workspace_id);
+                assert_eq!(fork_agent, agent);
+                assert_eq!(fork_bot, Some(bot_id));
+                let queue = ws.chats.queues.as_ref().unwrap().get(&fork_slug).unwrap();
+                assert_eq!(queue[0].attachments.images, [uploaded]);
+                assert!(queue[0].text.contains("第一轮回复"));
+                assert!(!queue[0].text.contains("第二轮回复"));
+
+                ws.pending_command = None;
+                ws.fork_from_message(slug, generation, 3, cx);
+                assert!(matches!(
+                    rx.try_recv().unwrap(),
+                    Command::ForkSession(id, _, _, fork_agent, Some(fork_bot))
+                        if id == workspace_id && fork_agent == agent && fork_bot == bot_id
+                ));
+            })
+        });
+    }
+
+    #[gpui::test]
+    fn failed_or_cancelled_turn_leaves_the_next_message_queued(cx: &mut gpui::TestAppContext) {
+        use super::*;
+
+        cx.update(|cx| {
+            gpui::init(cx);
+            crate::ui::init(cx);
+        });
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Store::open(root.path().join("library")).unwrap();
+        store.new_session(0, 0, Agent::AntigravityChat).unwrap();
+        let slug = store.library.session().unwrap().slug.clone();
+        let unavailable_dir = root.path().join("no-backend");
+        std::fs::write(&unavailable_dir, []).unwrap();
+        let (workspace, cx) = cx.add_window_view(|w, cx| {
+            let mut workspace = Workspace::new(unavailable_dir, w, cx);
+            workspace.view.library = store.library.clone();
+            workspace.chats.queues = Ok(store.open_message_queues().unwrap());
+            workspace
+        });
+
+        cx.update(|w, cx| {
+            workspace.update(cx, |ws, cx| {
+                let message_id = ws
+                    .chats
+                    .queue_first_prompt(&slug, "第二条消息".into())
+                    .unwrap();
+                for (phase, event) in [
+                    (Phase::Prompting, acp::Event::End(StopReason::MaxTokens)),
+                    (
+                        Phase::Prompting,
+                        acp::Event::End(StopReason::MaxTurnRequests),
+                    ),
+                    (Phase::Prompting, acp::Event::End(StopReason::Refusal)),
+                    (Phase::Cancelling, acp::Event::End(StopReason::Cancelled)),
+                    (Phase::Cancelling, acp::Event::End(StopReason::EndTurn)),
+                    (Phase::Prompting, acp::Event::PromptError("模拟错误".into())),
+                ] {
+                    let chat = ws.chats.tasks.entry(slug.clone()).or_default();
+                    chat.entries = vec![Entry::Message(
+                        RoleInChat::User,
+                        None,
+                        "第一条消息".into(),
+                        None,
+                    )];
+                    chat.phase = phase;
+                    chat.active_turn = Some(ActiveTurn {
+                        first_entry: 1,
+                        started_at: Instant::now(),
+                        messages: Vec::new(),
+                    });
+                    chat.send_on_connect = true;
+                    let generation = chat.generation;
+                    ws.chat_event(&slug, generation, event, w, cx);
+
+                    assert!(ws.chats.tasks[&slug].phase == Phase::Idle);
+                    let queue = ws.chats.queues.as_ref().unwrap().get(&slug).unwrap();
+                    assert_eq!(queue.len(), 1);
+                    assert_eq!(queue[0].id, message_id);
+                }
+            });
+        });
     }
 
     #[gpui::test]

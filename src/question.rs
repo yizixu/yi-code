@@ -28,12 +28,25 @@ pub struct QuestionField {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct OtherOption {
+    /// Separate schema property id to submit the custom text under (e.g. ACP `q0_other`).
+    /// When `None`, the custom text is submitted under the choice field's own id as `AnswerValue::Note`.
+    pub field_id: Option<String>,
+    pub label: String,
+    pub description: Option<String>,
+    pub secret: bool,
+    pub default: String,
+    pub min: Option<u32>,
+    pub max: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum FieldKind {
     Choice {
         options: Vec<ChoiceOption>,
         multiple: bool,
-        /// Offer a free-text "other" answer, and mask it when the value is true.
-        other: Option<bool>,
+        /// Offer a free-text "other" answer option.
+        other: Option<OtherOption>,
         default: Vec<String>,
         min: Option<u64>,
         max: Option<u64>,
@@ -85,6 +98,126 @@ pub enum Answer {
 
 fn non_empty(value: Option<String>) -> Option<String> {
     value.filter(|value| !value.trim().is_empty())
+}
+
+fn is_other_label(label: &str) -> bool {
+    let trimmed = label.trim();
+    trimmed.eq_ignore_ascii_case("other") || trimmed == "其他"
+}
+
+fn is_companion_other_id(choice_id: &str, candidate_id: &str) -> bool {
+    let Some(suffix) = candidate_id.strip_prefix(choice_id) else {
+        return false;
+    };
+    suffix.eq_ignore_ascii_case("_other")
+        || suffix.eq_ignore_ascii_case("-other")
+        || suffix.eq_ignore_ascii_case(".other")
+        || suffix == "Other"
+}
+
+fn choice_accepts_companion_other(field: &QuestionField) -> bool {
+    matches!(
+        &field.kind,
+        FieldKind::Choice {
+            options,
+            other: None,
+            ..
+        } if !options
+            .iter()
+            .any(|option| is_other_label(&option.value) || is_other_label(&option.label))
+    )
+}
+
+fn is_optional_text_field(field: &QuestionField) -> bool {
+    !field.required && matches!(field.kind, FieldKind::Text { .. })
+}
+
+fn merge_companion_other_fields(fields: &mut Vec<QuestionField>) {
+    let len = fields.len();
+    if len < 2 {
+        return;
+    }
+    let mut paired_for_choice: Vec<Option<usize>> = vec![None; len];
+    let mut consumed = vec![false; len];
+
+    // Pass 1: pair optional text fields whose id matches `<choice_id>{_|-|.}other` or `<choice_id>Other`.
+    for other_idx in 0..len {
+        if !is_optional_text_field(&fields[other_idx]) {
+            continue;
+        }
+        let target = (0..len).find(|&choice_idx| {
+            choice_idx != other_idx
+                && paired_for_choice[choice_idx].is_none()
+                && choice_accepts_companion_other(&fields[choice_idx])
+                && is_companion_other_id(&fields[choice_idx].id, &fields[other_idx].id)
+        });
+        if let Some(choice_idx) = target {
+            paired_for_choice[choice_idx] = Some(other_idx);
+            consumed[other_idx] = true;
+        }
+    }
+
+    // Pass 2: pair an immediately following optional text field literally titled "Other" / "其他".
+    for choice_idx in 0..len.saturating_sub(1) {
+        let other_idx = choice_idx + 1;
+        if consumed[choice_idx]
+            || consumed[other_idx]
+            || paired_for_choice[choice_idx].is_some()
+            || !choice_accepts_companion_other(&fields[choice_idx])
+            || !is_optional_text_field(&fields[other_idx])
+            || !is_other_label(&fields[other_idx].label)
+        {
+            continue;
+        }
+        paired_for_choice[choice_idx] = Some(other_idx);
+        consumed[other_idx] = true;
+    }
+
+    if !consumed.iter().any(|&flag| flag) {
+        return;
+    }
+
+    let mut slots: Vec<Option<QuestionField>> = fields.drain(..).map(Some).collect();
+    for choice_idx in 0..len {
+        let Some(other_idx) = paired_for_choice[choice_idx] else {
+            continue;
+        };
+        let Some(other_field) = slots[other_idx].take() else {
+            continue;
+        };
+        let FieldKind::Text {
+            secret,
+            default,
+            min,
+            max,
+            ..
+        } = other_field.kind
+        else {
+            slots[other_idx] = Some(other_field);
+            continue;
+        };
+        if let Some(QuestionField {
+            kind: FieldKind::Choice { other, .. },
+            ..
+        }) = slots[choice_idx].as_mut()
+        {
+            let label = if is_other_label(&other_field.label) {
+                "其他".to_owned()
+            } else {
+                other_field.label
+            };
+            *other = Some(OtherOption {
+                field_id: Some(other_field.id),
+                label,
+                description: other_field.description,
+                secret,
+                default,
+                min,
+                max,
+            });
+        }
+    }
+    fields.extend(slots.into_iter().flatten());
 }
 
 impl Question {
@@ -221,6 +354,7 @@ impl Question {
                 required: is_required,
             });
         }
+        merge_companion_other_fields(&mut fields);
         let message = non_empty(Some(message))
             .or_else(|| non_empty(schema.description.clone()))
             .or_else(|| non_empty(schema.title.clone()))
@@ -276,7 +410,15 @@ impl Question {
                     FieldKind::Choice {
                         options,
                         multiple: false,
-                        other: flag("isOther").then(|| flag("isSecret")),
+                        other: flag("isOther").then(|| OtherOption {
+                            field_id: None,
+                            label: "其他".to_owned(),
+                            description: None,
+                            secret: flag("isSecret"),
+                            default: String::new(),
+                            min: None,
+                            max: None,
+                        }),
                         default: Vec::new(),
                         min: None,
                         max: None,
@@ -419,7 +561,18 @@ mod tests {
         else {
             panic!("choice expected");
         };
-        assert_eq!(*other, Some(false));
+        assert_eq!(
+            *other,
+            Some(OtherOption {
+                field_id: None,
+                label: "其他".into(),
+                description: None,
+                secret: false,
+                default: String::new(),
+                min: None,
+                max: None,
+            })
+        );
         assert!(!*multiple);
         assert_eq!(options[0].description.as_deref(), Some("推荐"));
         assert_eq!(options[1].description, None);
@@ -496,5 +649,103 @@ mod tests {
         );
         assert_eq!(codex_mcp_response(&Answer::Decline)["action"], "decline");
         assert!(Question::from_codex_mcp(&json!({"mode": "url", "url": "x"})).is_none());
+    }
+
+    #[test]
+    fn merges_companion_other_text_fields_into_choice_options() {
+        let schema: ElicitationSchema = serde_json::from_value(json!({
+            "type": "object",
+            "properties": {
+                "q0": {
+                    "type": "string",
+                    "title": "布局样式",
+                    "enum": ["方案 A", "方案 B"]
+                },
+                "q0_other": {
+                    "type": "string",
+                    "title": "Other"
+                },
+                "q1": {
+                    "type": "array",
+                    "title": "时间格式",
+                    "items": { "type": "string", "enum": ["01:06", "1分06秒"] }
+                },
+                "q1_other": {
+                    "type": "string",
+                    "title": "Other",
+                    "description": "输入自定义格式"
+                },
+                "note": {
+                    "type": "string",
+                    "title": "备注"
+                }
+            }
+        }))
+        .unwrap();
+
+        let q = Question::from_schema(String::new(), "The agent has 2 questions.".into(), &schema)
+            .unwrap();
+        assert_eq!(q.fields.len(), 3);
+        let q0 = q.fields.iter().find(|f| f.id == "q0").unwrap();
+        assert!(matches!(
+            &q0.kind,
+            FieldKind::Choice {
+                multiple: false,
+                other: Some(OtherOption {
+                    field_id: Some(other_id),
+                    label,
+                    ..
+                }),
+                ..
+            } if other_id == "q0_other" && label == "其他"
+        ));
+        let q1 = q.fields.iter().find(|f| f.id == "q1").unwrap();
+        assert!(matches!(
+            &q1.kind,
+            FieldKind::Choice {
+                multiple: true,
+                other: Some(OtherOption {
+                    field_id: Some(other_id),
+                    description: Some(desc),
+                    ..
+                }),
+                ..
+            } if other_id == "q1_other" && desc == "输入自定义格式"
+        ));
+        let note = q.fields.iter().find(|f| f.id == "note").unwrap();
+        assert!(matches!(note.kind, FieldKind::Text { .. }));
+    }
+
+    #[test]
+    fn pairs_non_adjacent_other_fields_by_id_and_adjacent_by_title() {
+        let schema: ElicitationSchema = serde_json::from_value(json!({
+            "type": "object",
+            "properties": {
+                "q1": { "type": "string", "title": "问题 1", "enum": ["A", "B"] },
+                "q10": { "type": "string", "title": "问题 10", "enum": ["X", "Y"] },
+                "q10_other": { "type": "string", "title": "Other" },
+                "q1_other": { "type": "string", "title": "Other" },
+                "style": { "type": "string", "title": "风格", "enum": ["紧凑", "宽松"] },
+                "style_custom": { "type": "string", "title": "Other" }
+            }
+        }))
+        .unwrap();
+
+        let q = Question::from_schema(String::new(), String::new(), &schema).unwrap();
+        assert_eq!(q.fields.len(), 3);
+        let other_id_of = |id: &str| {
+            q.fields
+                .iter()
+                .find(|f| f.id == id)
+                .and_then(|f| match &f.kind {
+                    FieldKind::Choice {
+                        other: Some(other), ..
+                    } => other.field_id.as_deref(),
+                    _ => None,
+                })
+        };
+        assert_eq!(other_id_of("q1"), Some("q1_other"));
+        assert_eq!(other_id_of("q10"), Some("q10_other"));
+        assert_eq!(other_id_of("style"), Some("style_custom"));
     }
 }

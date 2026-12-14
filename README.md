@@ -1,6 +1,6 @@
 # yi-code
 
-Windows x64 本地开发工作台，使用 Rust 2024 和 GPUI/gpui-kit。每个项目可创建多个工作区，会话在所属工作区的目录中运行。Git 工作区可绑定独立工作树。Codex 和 Antigravity 聊天使用本机子进程，侧栏通过 Windows ConPTY 运行 PowerShell。
+Windows x64 本地开发工作台，使用 Rust 2024 和 GPUI/gpui-kit。每个项目可创建多个工作区，会话在所属工作区的目录中运行。Git 工作区可绑定独立工作树。Codex、Antigravity、OpenCode 和 CodeBuddy 通过本机子进程运行，侧栏通过 Windows ConPTY 运行 PowerShell。
 
 ## 启动
 
@@ -11,6 +11,8 @@ Windows x64 本地开发工作台，使用 Rust 2024 和 GPUI/gpui-kit。每个�
 ```
 
 运行环境需要支持 ConPTY 的 Windows 10 1809 或更新版本。侧栏终端使用系统自带的 Windows PowerShell。Git 项目需要在 PATH 中提供 `git.exe`。Codex 支持 PATH 中的 `codex.exe`，以及 Windows npm 安装的 `codex.cmd`、官方 JS 入口和 `node.exe`。实测 Codex CLI 0.174.0。登录、信任目录和审批沿用 Codex 自身设置。
+
+在 **设置 → 供应商** 查看安装状态、启用供应商并登录。Codex、OpenCode 和 CodeBuddy 的一键安装需要 npm，对应的包名为 `@openai/codex`、`opencode-ai` 和 `@tencent-ai/codebuddy-code`。OpenCode 使用 `opencode acp`，通过 `opencode auth login` 配置模型源。CodeBuddy 使用 `codebuddy --acp`，在官方交互窗口中完成登录。Antigravity 的安装和认证步骤见下文。
 
 ## 命令行控制
 
@@ -23,6 +25,8 @@ Windows x64 本地开发工作台，使用 Rust 2024 和 GPUI/gpui-kit。每个�
 $sent = (.\yi.exe session send $sessionId --file .\交接说明.md --json | ConvertFrom-Json).result
 .\yi.exe session wait $sent.session_id $sent.message_id --timeout 120 --json
 .\yi.exe session read $sessionId --limit 10 --json
+.\yi.exe bot list --json
+$botId = (.\yi.exe bot save --name '摘要' --agent codex --text '整理项目进度' --json | ConvertFrom-Json).result.bot_id
 .\yi.exe bot run $workspaceId $botId --json
 ```
 
@@ -30,13 +34,15 @@ $sent = (.\yi.exe session send $sessionId --file .\交接说明.md --json | Conv
 
 `session wait` 等待指定消息所在的一轮回复，默认最多等待 300 秒。`--timeout 0` 只查询一次。完成时返回 `state: "completed"` 和按顺序排列的 `replies`，回复总长超过 25,000 个字符时标记 `truncated`。失败或取消分别返回 `failed` 或 `cancelled`，也会附上本轮已生成的回复。消息进入审批或回答环节时立即返回 `awaiting_approval` 或 `awaiting_answer`，处理后可用同一 ID 继续等待。到达等待时限时会返回最近的状态和 `timed_out: true`，目标会话照常执行。显式插话的回执含 `steered: true`，返回的是共享轮次的回复。已提交消息的回执保存在当前应用进程中，待发队列里的 ID 会随队列保留。
 
-Codex 和 Antigravity 由工作台启动时默认收到 CLI 使用说明。PowerShell 中通过 `& $env:YI_CODE_CLI --help` 查看命令，通过 `& $env:YI_CODE_CLI whoami --json` 查看当前会话及工作区 ID。从会话发出的交接消息会附上来源会话。待审批操作仍由用户确认。普通终端可执行管理供应商、删除记录和确认 Git 提交等管理操作。
+`session new --text` 返回首条消息的 `message_id` 和 `state`，可直接用于 `session wait`。`--wait` 等待会话连接与配置完成。`--agent` 可选 `codex`、`antigravity`、`opencode` 或 `codebuddy`。`catalog` 返回工作区、供应商和全局 Bot 总数 `global_bot_count`。`bot list`、`bot show`、`bot save`、`bot delete` 操作全局配置，`bot run` 的第一个参数指定运行工作区。
+
+在托管会话的 PowerShell 中通过 `& $env:YI_CODE_CLI --help` 查看命令，通过 `& $env:YI_CODE_CLI whoami --json` 查看当前会话及工作区 ID。从会话发出的交接消息会附上来源会话。待审批操作由用户确认。普通终端可管理供应商、设置新会话默认权限、删除记录和确认 Git 提交。
 
 Antigravity 聊天使用 Google 官方 Windows CLI。按官方下载页安装到默认位置 `%LOCALAPPDATA%\agy\bin\agy.exe`。yi-code 通过 Windows 的 LocalAppData 已知文件夹定位文件，验证 Authenticode 信任链和 Google LLC 发布者。签名校验失败时，界面显示错误及安装地址。登录、条款、模型可用性、权限规则和配额均由官方运行时处理。[Google 官方下载](https://antigravity.google/download) · [Antigravity 附加服务条款第 6 条](https://antigravity.google/terms/) · [官方 FAQ](https://antigravity.google/docs/faq/)
 
 ## Antigravity 原生聊天
 
-1. 添加本地项目目录，点击项目行右侧的 **＋** 创建工作区。进入工作区后，点击聊天区顶部标签栏的 **＋** 新建会话，再选择 **Antigravity** 或 **Codex**。
+1. 添加本地项目目录，点击项目行右侧的 **＋** 创建工作区。进入工作区后，点击聊天区顶部标签栏的 **＋** 新建会话，选择 **Antigravity**。
 2. 打开会话后，yi-code 自动连接。应用在工作区目录中启动已验证的 `agy.exe acp`，通过 stdio 协商 ACP v1。需要认证时，由你在本机终端交互运行官方 `agy` 完成登录，再回到原会话重试。官方也支持手动执行 `agy acp --login`。[Google CLI ACP](https://antigravity.google/docs/cli/acp/) · [认证与模型可用范围](https://antigravity.google/docs/ide/extensions/acp/)
 3. 连接后，输入框左下角显示当前模型。点击模型名可查看官方运行时为该会话提供的选项，选中后等切换完成即可发送。恢复原会话时以运行时重新报告的模型为准。点击输入框右下角的 **↵** 或按 **Enter** 发送消息，**Shift+Enter** 换行。向上翻阅记录时，收到新回复会显示“有新消息”，点击记录下方的 **↓** 可回到底部并继续跟随回复。**取消本轮** 可中断生成。切到其他会话时原会话继续，标签显示生成中或待审批。[模型选择器实景](evidence/workspace-ui/acp/model-menu.png)
 4. 出现 **请求审批** 时，先核对操作、运行时提供的文件位置或命令，再选择原始选项。按钮说明该选择是单次还是持续生效。运行时已有权限规则可能直接允许或拒绝操作。打开 **Git 变更** 可核对同一工作树的实际差异并暂存、提交。yi-code 的 ACP 客户端未声明客户端文件读写或终端执行能力。
@@ -44,9 +50,9 @@ Antigravity 聊天使用 Google 官方 Windows CLI。按官方下载页安装到
 
 聊天记录会随回复流式排版，支持 Markdown 标题、列表、表格和代码块。点击代码块右上角可复制整段代码。连续工具调用归在同一组，点击组名可收起，点击具体调用可查看运行时提供的参数、输出、文件位置和逐行差异。鼠标悬浮在每轮最后一段回复时，可查看整轮用时和完成时间。支持历史回放的会话会将计时保存在本地，重开后可继续查看。
 
-生成期间，Codex 和 Antigravity 的新消息默认加入当前会话的队列。当前轮结束后按队列顺序发送，切换会话也会继续。点待发消息右侧的 **···** 可插入当前轮、移到队首、取回编辑或移出队列。待发消息按会话保存在数据目录的 `queued-messages.json` 中。重开应用、停止本轮、发送失败或断线时，队列会暂停，连接可用后可点 **继续发送**。输入框里的草稿保存在当前窗口中。可在 **设置 → 通用** 选择 **Enter** 或 **Ctrl+Enter** 发送、设定思考和工具组的默认展开状态，以及启用 **Esc** 停止当前回复。
+生成期间，新消息默认加入当前会话的队列。当前轮成功结束后按队列顺序发送，切换会话也会继续。点待发消息右侧的 **···** 可插入当前轮、移到队首、取回编辑或移出队列。待发消息按会话保存在 `queued-messages.json` 中。重开应用、停止本轮、达到请求或 token 上限、发送失败或断线时，队列会暂停，连接可用后可点 **继续发送**。已保存会话的输入草稿按会话写入 `ui_state.json`。可在 **设置 → 通用** 选择 **Enter** 或 **Ctrl+Enter** 发送、设定思考和工具组的默认展开状态，以及启用 **Esc** 停止当前回复。
 
-yi-code 只在支持恢复时将会话 ID 和规范化工作树路径随会话保存。聊天正文、输入草稿和审批答复仅存在于窗口内存中。官方运行时管理自己的历史与登录状态。本机官方 CLI 1.5.27 在发布版窗口返回了 8 个模型选项，确认从 Gemini 4 Neon 切换到 Gemini 4 Carbon，重开并恢复后报告 Gemini 4 Neon。流式回复、审批和模型切换失败等自动桌面用例使用本地模拟进程。[Windows ACP 验收与截图](evidence/antigravity-acp/verification.md)
+yi-code 在支持恢复时将会话 ID 和规范化工作树路径随会话保存。官方运行时管理自己的历史与登录状态。运行时发送计划更新时，聊天区会显示任务步骤或 Markdown 计划文档。任务卡片可以收起或隐藏，下一次计划更新时会重新显示。[Windows ACP 验收与截图](evidence/antigravity-acp/verification.md)
 
 ## 使用与验收
 
@@ -57,11 +63,19 @@ yi-code 只在支持恢复时将会话 ID 和规范化工作树路径随会话�
 1. 选择 **添加项目** 并指定本地文件夹，然后为项目创建工作区。普通目录的工作区用于会话分组。Git 项目的工作区可使用项目目录、绑定已有工作树，或从当前 HEAD 创建新工作树，进入工作区后可使用审查面板。
 2. 首次展开右侧栏会显示 **打开面板**。选择 **终端**（T）即可进入普通 PowerShell；Git 项目还可选择 **审查**（D）。面板打开后，点击标签旁的 **＋** 继续添加，点击标签切换，点击 **×** 关闭。关闭最后一个标签后回到面板列表。
 3. 在终端运行 `Get-Location` 可以查看当前目录。初始目录为当前工作区目录。可以在 Git 项目的终端中修改文件，再切到 **审查** 查看差异。
-4. 同一工作树的会话共用右侧栏。切换会话时会保留标签、选中的审查文件、侧栏宽度和展开状态。切到其他工作树再返回，会恢复该工作树在当前窗口的布局。切换或关闭终端标签时 PowerShell 会继续运行，再次选择 **终端** 可接回原进程。输入 `exit` 后，点击 **重新打开终端** 可启动新的 PowerShell。
+4. 同一工作树的会话共用右侧栏。切换会话时会保留标签、选中的审查文件、侧栏宽度和展开状态。切到其他工作树再返回，会恢复该工作树在当前窗口的布局和提交说明草稿。切换或关闭终端标签时 PowerShell 会继续运行，再次选择 **终端** 可接回原进程。输入 `exit` 后，点击 **重新打开** 可启动新的 PowerShell。
 5. 在工作区的 **审查** 面板 中选择未暂存或未跟踪文件，点击 **暂存文件**。同一文件可以同时出现在 **已暂存** 和 **未暂存** 两组，分别查看将要提交的版本和后续编辑。在已暂存组点击 **取消暂存** 会保留磁盘上的内容。
 6. 点击 **核对并提交**，检查当前分支、暂存树和文件清单，填写提交说明后点击 **确认提交**。提交失败时说明保留在表单中。根据 Git 提示处理后，点击 **重新核对**。成功后可在面板查看提交哈希、标题及剩余改动。
 7. 右键会话标签或侧栏中的对话，可以归档、删除会话或复制已有的会话 ID。项目会话从 **会话列表 → 已归档** 恢复，独立对话从侧栏的 **已归档对话** 恢复。重启后，工作台会恢复当前工作区及其上次选中的已保存会话。删除会话会移除工作台中的会话记录并结束对应的聊天进程。工作树、Git 分支、提交和文件保存在原处，官方聊天历史由运行时管理。
-8. 点击项目工作区标签栏右侧的 **Bot → 新建 Bot**，保存名称、智能体和任务指令。点击 **运行** 会在当前工作区新建会话，连接后发送指令。可以在会话里审批或继续追问。Bot 配置随工作区保存，编辑或删除配置后，已创建的会话仍然可打开。关闭应用前尚未发出的指令可以在会话恢复后点击 **继续发送**。
+8. 通过 **Bot 与记忆 → 新建 Bot** 保存名称、智能体和角色指令。Bot 配置全局共享。点击 **对话** 进入最近的话题，首次使用时会新建话题。使用 `bot run` 可在指定工作区新建会话并发送任务。分叉会话继承关联的 Bot。编辑或删除配置后，已创建的会话仍然可打开。
+
+## 记忆和更新
+
+记忆面板支持新增、修改、移动、删除和从历史恢复条目。每份记忆上限为 200 行。`yi memory targets --json` 列出可选目标，`yi memory list --target global --json` 查看全局记忆。当前项目用 `project`，指定项目用 `project:KEY`，当前 Bot 用 `self`，指定 Bot 用其 UUID。项目下的工作区共享项目记忆。
+
+在设置的 **软件更新** 中选择渠道。稳定渠道检查 GitHub Releases 正式版，测试渠道包含预发布版，本地渠道检查指定目录中的更新清单、`yi-code*.zip` 或配套的 `yi-code.exe` 和 `yi.exe`。工作台会自动检查更新，也可以点击 **检查更新**。确认 **立即更新并重启** 后安装配套程序。
+
+## 快捷键与数据目录
 
 | 快捷键 | 操作 |
 | --- | --- |
@@ -71,7 +85,7 @@ yi-code 只在支持恢复时将会话 ID 和规范化工作树路径随会话�
 | Enter / Esc | 终端内交给当前程序；表单中确认或取消 |
 | F5 | 刷新工作区和 Git 状态 |
 
-新版项目、工作区、会话和待发消息存放在可执行文件同目录的 `data\library`。新建的工作树位于 `data\library\worktrees`，其 Git 分支及工作树元数据属于用户选中的仓库。旧版本写入的状态文件保留在原位置。`YI_CODE_DATA_DIR` 可指定独立数据目录。应用对状态文件加锁并原子替换。
+项目、工作区和会话存放在可执行文件同目录的 `data\library`。新建的工作树位于 `data\library\worktrees`，其 Git 分支及工作树元数据属于用户选中的仓库。`YI_CODE_DATA_DIR` 可指定独立数据目录。应用对状态文件加锁并原子替换。
 
 ## 终端与 Git 的边界
 
@@ -91,9 +105,8 @@ Git 使用选中工作区的目录，区分已暂存、工作区和未跟踪变�
 cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
-cargo build --release --locked
-Copy-Item -LiteralPath .\target\release\yi-code.exe -Destination .\yi-code.exe -Force
-Copy-Item -LiteralPath .\target\release\yi.exe -Destination .\yi.exe -Force
+cargo build --release --locked --bins
+$env:YI_CODE_TEST_EXE = (Resolve-Path .\target\release\yi-code.exe).Path
 python .\scripts\desktop-smoke.py
 ```
 

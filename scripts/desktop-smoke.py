@@ -4,8 +4,9 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-import uuid
+import tempfile
 import time
+import uuid
 
 from pywinauto import Application
 from pywinauto.uia_defines import NoPatternInterfaceError
@@ -17,14 +18,18 @@ import win32gui
 ROOT = Path(__file__).resolve().parents[1]
 EXE = Path(os.environ.get("YI_CODE_TEST_EXE", ROOT / "yi-code.exe")).resolve()
 LOCAL = ROOT / ".local"
-LOCAL.mkdir(exist_ok=True)
-RUN = LOCAL / ("accept-" + uuid.uuid4().hex[:12])
+TEMP = Path(tempfile.gettempdir()).resolve()
+RUN = TEMP / ("yi-code-smoke-" + uuid.uuid4().hex)
 RUN.mkdir()
 DATA = RUN / "开发 空间"
 REPO = RUN / "示例 仓库"
 STATE = DATA / "library" / "workspace.json"
 ENV = dict(os.environ)
-ENV["YI_CODE_DATA_DIR"] = str(DATA)
+ENV.update(
+    YI_CODE_DATA_DIR=str(DATA),
+    GIT_CONFIG_GLOBAL=str(RUN / "gitconfig"),
+    GIT_CONFIG_NOSYSTEM="1",
+)
 GIT = shutil.which("git.exe")
 
 
@@ -77,18 +82,49 @@ def enter(name, value):
 
 def open_app():
     process = subprocess.Popen([EXE], env=ENV, cwd=ROOT)
-    app = Application(backend="uia").connect(process=process.pid, timeout=10)
-    window = app.window(title="yi-code · 本地开发工作台")
-    window.wait("exists enabled", timeout=12)
-    window = app.window(handle=window.handle)
-    control_ready = window.child_window(title="刷新（F5）", control_type="Button")
-    control_ready.wait("exists enabled", timeout=12)
-    return process, window
+    try:
+        app = Application(backend="uia").connect(process=process.pid, timeout=10)
+        window = app.window(title="yi-code · 本地开发工作台")
+        window.wait("exists enabled", timeout=12)
+        window = app.window(handle=window.handle)
+        control_ready = window.child_window(title="刷新（F5）", control_type="Button")
+        control_ready.wait("exists enabled", timeout=12)
+        return process, window
+    except Exception:
+        if process.poll() is None:
+            process.terminate()
+            process.wait(timeout=8)
+        raise
 
 
 def close_app():
     win32gui.PostMessage(window.handle, win32con.WM_CLOSE, 0, 0)
-    assert proc.wait(timeout=8) == 0
+    try:
+        assert proc.wait(timeout=8) == 0
+    except subprocess.TimeoutExpired:
+        proc.terminate()
+        proc.wait(timeout=8)
+        raise
+
+
+def clean_run():
+    assert RUN.resolve().parent == TEMP
+
+    def clear_readonly(func, name, exc_info):
+        _, error, _ = exc_info
+        if not isinstance(error, PermissionError):
+            raise error
+        Path(name).chmod(0o700)
+        func(name)
+
+    for attempt in range(6):
+        try:
+            shutil.rmtree(RUN, onerror=clear_readonly)
+            return
+        except PermissionError:
+            if attempt == 5:
+                raise
+            time.sleep(1)
 
 
 def add_project(path):
@@ -148,6 +184,15 @@ def names():
     return text
 
 
+def wait_for_patch(path, line, *, modal=False):
+    patch = window.child_window(
+        auto_id="diff-modal-patch" if modal else "patch",
+        title=f"{path} 的变更内容",
+        control_type="Document",
+    )
+    wait(lambda: patch.exists(timeout=.1) and line in patch.iface_value.CurrentValue)
+
+
 def init_repo(path):
     path.mkdir()
     run(GIT, "-C", path, "init", "-b", "main")
@@ -162,5 +207,7 @@ proc = window = None
 
 if __name__ == "__main__":
     import importlib
+    import sys
 
+    sys.modules["desktop-smoke"] = sys.modules[__name__]
     importlib.import_module("side-terminal-smoke").main()

@@ -3,6 +3,12 @@ use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use serde_json::{Value, json};
 use yi_code::cli::ConfigPair;
 
+pub(in crate::ui) struct FailedCliCreation {
+    slug: String,
+    reply: tokio::sync::oneshot::Sender<Result<Value>>,
+    error: anyhow::Error,
+}
+
 pub(in crate::ui) struct CliConfigJob {
     pub(in crate::ui) workspace_id: String,
     pub(in crate::ui) sender: Option<String>,
@@ -70,7 +76,7 @@ fn format_choices(choices: &[&SessionConfigSelectOption]) -> String {
         .join(", ")
 }
 
-fn resolve_config_slot<'a>(chat: &'a Chat, key: &str) -> Result<&'a Arc<SelectConfig>> {
+pub(super) fn resolve_config_slot<'a>(chat: &'a Chat, key: &str) -> Result<&'a Arc<SelectConfig>> {
     let trimmed = key.trim();
     let slots = [&chat.models, &chat.thoughts, &chat.speeds, &chat.modes];
     if let Some(slot) = slots
@@ -255,15 +261,29 @@ impl Chats {
             if let Some(chat) = self.tasks.get_mut(slug) {
                 chat.send_on_connect = false;
             }
-            if let Some(message_id) = job.first_message_id
-                && let Ok(queues) = &mut self.queues
-                && let Some(mut queue) = queues.get(slug).cloned()
-            {
-                queue.retain(|item| item.id != message_id);
-                let _ = queues.replace(slug, queue);
-            }
+            // The creation rollback retries queue writes and reports any error to the CLI.
+            let _ = self.remove_cli_first_message(slug, job.first_message_id);
         }
         let _ = job.reply.send(Err(anyhow!("{error}")));
+    }
+
+    fn remove_cli_first_message(
+        &mut self,
+        slug: &str,
+        first_message_id: Option<Uuid>,
+    ) -> Result<()> {
+        let Some(message_id) = first_message_id else {
+            return Ok(());
+        };
+        let queues = self.queues.as_mut().map_err(|error| anyhow!("{error}"))?;
+        if let Some(mut queue) = queues.get(slug).cloned() {
+            let before = queue.len();
+            queue.retain(|item| item.id != message_id);
+            if queue.len() != before {
+                queues.replace(slug, queue)?;
+            }
+        }
+        Ok(())
     }
 
     pub(in crate::ui) fn drive_cli_job(&mut self, slug: &str) {
@@ -272,6 +292,11 @@ impl Chats {
                 return;
             };
             if chat.phase != Phase::Idle || chat.cli_job.is_none() {
+                return;
+            }
+            if chat.cli_job.as_ref().is_some_and(|job| job.from_new)
+                && (chat.drive_defaults() || chat.cli_job.is_none())
+            {
                 return;
             }
             let next = chat
@@ -552,6 +577,72 @@ impl Chats {
 }
 
 impl Workspace {
+    pub(in crate::ui) fn rollback_cli_creation(
+        &mut self,
+        slug: String,
+        first_message_id: Option<Uuid>,
+        reply: tokio::sync::oneshot::Sender<Result<Value>>,
+        error: anyhow::Error,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(chat) = self.chats.tasks.get_mut(&slug) {
+            chat.send_on_connect = false;
+        }
+        if let Err(cleanup) = self.chats.remove_cli_first_message(&slug, first_message_id) {
+            let _ = reply.send(Err(
+                error.context(format!("清理首条待发消息失败：{cleanup:#}"))
+            ));
+            return;
+        }
+        self.chats
+            .failed_cli_creations
+            .push_back(FailedCliCreation { slug, reply, error });
+        self.finish_failed_cli_creation(cx);
+    }
+
+    pub(in crate::ui) fn finish_failed_cli_creation(&mut self, cx: &mut Context<Self>) {
+        while self.pending_command.is_none() {
+            let Some(FailedCliCreation { slug, reply, error }) =
+                self.chats.failed_cli_creations.pop_front()
+            else {
+                return;
+            };
+            let can_delete = self
+                .view
+                .library
+                .session_workspace(&slug)
+                .is_some_and(|(_, _, session)| !session.archived && !session.closed)
+                && self
+                    .chats
+                    .queues
+                    .as_ref()
+                    .is_ok_and(|queues| queues.get(&slug).is_none())
+                && self.chats.tasks.get(&slug).is_none_or(|chat| {
+                    matches!(chat.phase, Phase::Idle | Phase::Offline)
+                        && chat.cli_job.is_none()
+                        && chat.entries.is_empty()
+                        && chat.draft.is_empty()
+                        && chat.draft_attachments.is_empty()
+                        && chat.attachment_import.is_none()
+                })
+                && self.ui_state.drafts.get(&slug).is_none_or(String::is_empty)
+                && !(task(&self.view).is_some_and(|task| task.slug == slug)
+                    && !self.chats.input.read(cx).value().is_empty());
+            if !can_delete {
+                let _ = reply.send(Err(error));
+                continue;
+            }
+            self.run(Command::Delete(slug), cx);
+            if self.pending_command.is_some() {
+                self.pending_cli = Some(super::super::cli_commands::Pending::failed_creation(
+                    reply, error,
+                ));
+            } else {
+                let _ = reply.send(Err(error.context("清理新会话失败，后台工作线程已关闭")));
+            }
+        }
+    }
+
     pub(in crate::ui) fn request_cli_approval(
         &mut self,
         id: &str,

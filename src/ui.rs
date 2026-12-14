@@ -33,7 +33,9 @@ mod cli_commands;
 mod file_preview;
 mod file_tree;
 mod math;
+mod memory_panel;
 mod navigation;
+mod notices;
 mod review;
 mod scroll_edges;
 mod settings;
@@ -43,6 +45,7 @@ mod terminal_pane;
 use acp_chat::{ChatAction, Chats};
 use appearance::{Accent, Appearance, DEFAULT_FONT, Surfaces, ThemeChoice};
 use bots::BotEditor;
+use memory_panel::{MemoryAction, MemoryPanelState};
 use settings::{SendKey, Settings};
 use side_panels::{SIDE_PANEL_INSET, SidePanels, SideTab};
 pub(crate) use state_store::initial_window_bounds;
@@ -68,6 +71,14 @@ pub(super) enum WorkspaceStatusGroup {
     Pending,
     Running,
     Unread,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum SessionListTab {
+    #[default]
+    Open,
+    Closed,
+    Archived,
 }
 
 gpui::actions!(
@@ -129,15 +140,18 @@ enum Form {
     WorkArea(usize),
     EditWorkspace(String),
     DeleteWorkspace(String),
-    Archives(String),
     AllArchives,
     RenameSession(String, String),
     Delete(String, String),
     NewBranch(String),
     DiscardFiles(String, Vec<crate::git::Change>),
-    Bots(String),
-    BotEditor(String, Option<Uuid>),
-    DeleteBot(String, Uuid),
+    Bots,
+    BotEditor(Option<Uuid>),
+    DeleteBot(Uuid),
+    Memory {
+        scope: crate::memory::MemoryScope,
+        return_to: Option<Box<Form>>,
+    },
     Commit,
 }
 #[derive(Clone)]
@@ -151,12 +165,20 @@ enum Click {
     CloseSession(String),
     CloseSessions(Vec<String>, Option<String>),
     ConfigureSession(String, Agent),
-    RunBot(String, Uuid),
+    AssignSessionBot(String, Option<Uuid>),
+    OpenBot(Uuid),
+    NewBotTopic(Uuid),
+    StartBotInWorkspace(Uuid, String),
+    ToggleBotTopics(Uuid),
+    Memory(MemoryAction),
     SelectFile(crate::git::Change),
     ToggleLeftSidebar,
     ToggleSidebar,
     ToggleTheme,
     ToggleDiffModal,
+    OpenImagePreview(acp_chat::ImagePreview),
+    StepImagePreview(isize),
+    CloseImagePreview,
     ClearSearch,
     SideTab(SideTab),
     ChoosePanel,
@@ -169,6 +191,7 @@ enum Click {
 enum PendingCommand {
     Selection,
     Operation,
+    GitRefresh,
 }
 
 struct WorkspaceMenu {
@@ -226,9 +249,12 @@ pub struct Workspace {
     terminal: Pane,
     terminals: std::collections::HashMap<PathBuf, terminal_pane::TerminalGroup>,
     error: Option<String>,
+    notices: notices::NoticeCenter,
+    last_notice_seq: u64,
     focus: FocusHandle,
     chats: Chats,
     bot_editor: BotEditor,
+    memory_panel: MemoryPanelState,
     last_editor: Option<crate::editors::EditorKind>,
     ui_state_dir: PathBuf,
     ui_state: UiState,
@@ -247,11 +273,15 @@ pub struct Workspace {
     draft_slug: Option<String>,
     right_anim_seq: u64,
     diff_modal_open: bool,
+    image_preview: Option<acp_chat::ImagePreview>,
+    review_fetch_last: std::collections::HashMap<PathBuf, std::time::Instant>,
+    review_fetching: Option<PathBuf>,
     panels: SidePanels,
     inactive_panels: std::collections::HashMap<PathBuf, SidePanels>,
     picker_focus: FocusHandle,
     session_tab_scroll: ScrollHandle,
     session_tab_reveal: SessionTabReveal,
+    session_list_tab: SessionListTab,
     left_sidebar_open: bool,
     left_sidebar_scroll: ScrollHandle,
     conversation_scroll: ScrollHandle,
@@ -261,6 +291,7 @@ pub struct Workspace {
     form: Option<Form>,
     agent: Agent,
     expanded_projects: HashSet<usize>,
+    expanded_bots: HashSet<Uuid>,
     expanded_workspace_groups: std::collections::HashMap<String, WorkspaceStatusGroup>,
     pressed_sidebar_row: Option<SidebarRow>,
     diff_preview: Option<Entity<gpui::component::diff::DiffState>>,
@@ -280,7 +311,7 @@ impl Workspace {
             .new(|cx| InputState::new(window, cx).placeholder("例如：fix: 修复任务名称为空的问题"));
         let review_message = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .auto_grow(2, 4)
+                .auto_grow(1, 3)
                 .placeholder("填写提交说明…")
         });
         let sidebar_search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索"));
@@ -349,9 +380,12 @@ impl Workspace {
             terminal,
             terminals: Default::default(),
             error: None,
+            notices: notices::NoticeCenter::default(),
+            last_notice_seq: 0,
             focus,
             chats,
             bot_editor: BotEditor::new(window, cx),
+            memory_panel: MemoryPanelState::new(window, cx),
             last_editor,
             ui_state_dir: dir.clone(),
             ui_state,
@@ -370,11 +404,15 @@ impl Workspace {
             draft_slug: None,
             right_anim_seq: 0,
             diff_modal_open: false,
+            image_preview: None,
+            review_fetch_last: Default::default(),
+            review_fetching: None,
             panels: SidePanels::default(),
             inactive_panels: Default::default(),
             picker_focus: cx.focus_handle(),
             session_tab_scroll: ScrollHandle::new(),
             session_tab_reveal: SessionTabReveal::default(),
+            session_list_tab: SessionListTab::Open,
             left_sidebar_open: true,
             left_sidebar_scroll: ScrollHandle::new(),
             conversation_scroll: ScrollHandle::new(),
@@ -384,6 +422,7 @@ impl Workspace {
             form: None,
             agent: Agent::AntigravityChat,
             expanded_projects: HashSet::new(),
+            expanded_bots: HashSet::new(),
             expanded_workspace_groups: std::collections::HashMap::new(),
             pressed_sidebar_row: None,
             diff_preview: None,
@@ -471,6 +510,11 @@ impl Workspace {
                             return;
                         }
                         if matches!(cmd, Command::RefreshGit) {
+                            let cleared_pending =
+                                matches!(s.pending_command, Some(PendingCommand::GitRefresh));
+                            if cleared_pending {
+                                s.pending_command = None;
+                            }
                             s.diff_cache.clear();
                             if let Some(file) = &view.file {
                                 s.diff_cache.insert(file.clone(), view.patch.clone());
@@ -478,6 +522,9 @@ impl Workspace {
                             s.diff_loading = false;
                             let changed = s.view.is_git != view.is_git
                                 || s.view.branch != view.branch
+                                || s.view.sync != view.sync
+                                || s.view.branches != view.branches
+                                || s.view.commits != view.commits
                                 || s.view.head != view.head
                                 || s.view.files != view.files
                                 || s.view.file_stats != view.file_stats
@@ -487,19 +534,29 @@ impl Workspace {
                             if changed {
                                 s.view.is_git = view.is_git;
                                 s.view.branch = view.branch;
+                                s.view.sync = view.sync;
+                                s.view.branches = view.branches;
+                                s.view.commits = view.commits;
                                 s.view.head = view.head;
                                 s.view.files = view.files;
                                 s.view.file_stats = view.file_stats;
                                 s.set_patch(view.file, view.patch, cx);
                                 s.view.git_error = view.git_error;
+                            }
+                            if changed || cleared_pending {
+                                s.finish_failed_cli_creation(cx);
                                 cx.notify();
                             }
                             return;
                         }
                         s.pending_command = None;
                         s.error = error.clone();
-                        if let Command::RunBot(_, _, slug, _)
+                        if let Some(err) = &error {
+                            s.push_notice(notices::NoticeLevel::Error, err.clone(), cx);
+                        }
+                        if let Command::RunGlobalBot(_, _, slug, _)
                         | Command::CreateSession(_, slug, ..)
+                        | Command::ForkSession(_, slug, ..)
                         | Command::CommitCliDraft(slug) = &cmd
                         {
                             if error.is_none() {
@@ -511,58 +568,59 @@ impl Workspace {
                         if error.is_none() {
                             match &cmd {
                                 Command::Review(slug) => {
-                                    s.form = Some(Form::Commit);
-                                    let review_draft =
-                                        s.review_message.read(cx).value().trim().to_owned();
-                                    if !review_draft.is_empty() {
-                                        s.message
-                                            .update(cx, |i, cx| i.set_value(review_draft, w, cx));
-                                        s.draft_slug = Some(slug.clone());
-                                    } else if s.draft_slug.as_ref() != Some(slug) {
-                                        s.message.update(cx, |i, cx| i.set_value("", w, cx));
-                                        s.draft_slug = Some(slug.clone());
+                                    if s.form != Some(Form::Commit) || s.draft_slug.as_ref() != Some(slug) {
+                                        let draft = s.review_message.read(cx).value().to_string();
+                                        s.message.update(cx, |i, cx| i.set_value(draft, w, cx));
                                     }
+                                    s.form = Some(Form::Commit);
+                                    s.draft_slug = Some(slug.clone());
                                     if !s.settings.open {
                                         s.message.focus_handle(cx).focus(w, cx);
                                     }
                                 }
                                 Command::Commit(..) => {
-                                    s.form = None;
+                                    s.close_form(w, cx);
                                     s.draft_slug = None;
                                     s.review_message.update(cx, |i, cx| i.set_value("", w, cx));
-                                    if !s.settings.open {
-                                        s.focus.focus(w, cx);
-                                    }
                                 }
-                                Command::Archive(..) | Command::Delete(_) => {
-                                    s.form = None;
+                                Command::Archive(..) | Command::Delete(_) if s.pending_cli.is_none() => {
+                                    s.close_form(w, cx);
                                     s.draft_slug = None;
-                                    if !s.settings.open {
-                                        s.focus.focus(w, cx);
-                                    }
                                 }
                                 Command::NewWorkspace(..)
                                 | Command::EditWorkspace(..)
                                 | Command::DeleteWorkspace(..)
                                 | Command::NewSession(..)
-                                | Command::RunBot(_, _, _, true)
+                                | Command::RunGlobalBot(_, _, _, true)
                                 | Command::CreateSession(_, _, _, _, true)
+                                | Command::ForkSession(..)
                                 | Command::Add(..) => {
-                                    s.form = None;
+                                    s.close_form(w, cx);
                                     s.worktree_lookup = None;
-                                    if !s.settings.open {
-                                        s.focus.focus(w, cx);
-                                    }
+                                }
+                                Command::RenameSession(id, _) if matches!(&s.form, Some(Form::RenameSession(slug, _)) if id == slug) => {
+                                    s.close_form(w, cx);
+                                }
+                                Command::CheckoutBranch(id, _, true) if matches!(&s.form, Some(Form::NewBranch(wid)) if id == wid) => {
+                                    s.close_form(w, cx);
+                                }
+                                Command::Discard(id, _) | Command::DiscardBatch(id, _) if matches!(&s.form, Some(Form::DiscardFiles(wid, _)) if id == wid) => {
+                                    s.close_form(w, cx);
                                 }
                                 Command::SelectWorkspace(..) | Command::SelectSession(..) => {
                                     s.form = None
                                 }
-                                Command::SaveBot(workspace, _)
-                                | Command::DeleteBot(workspace, _)
-                                    if s.pending_cli.is_none() =>
-                                {
-                                    s.form = Some(Form::Bots(workspace.clone()));
+                                Command::SaveGlobalBot(_) if s.pending_cli.is_none() => {
+                                    s.form = Some(Form::Bots);
                                     s.focus.focus(w, cx);
+                                }
+                                Command::DeleteGlobalBot(id) => {
+                                    crate::memory::MemoryStore::new(&s.ui_state_dir)
+                                        .delete_scope_files(&crate::memory::MemoryScope::Bot(*id));
+                                    if s.pending_cli.is_none() {
+                                        s.form = Some(Form::Bots);
+                                        s.focus.focus(w, cx);
+                                    }
                                 }
                                 _ => {}
                             }
@@ -579,6 +637,7 @@ impl Workspace {
                                     != view.library.workspace().map(|w| &w.id));
                         if directory_changed {
                             if let Some(dir) = &s.view.work_dir {
+                                s.panels.review_draft = s.review_message.read(cx).value().to_string();
                                 s.inactive_panels
                                     .insert(dir.clone(), std::mem::take(&mut s.panels));
                             }
@@ -587,6 +646,11 @@ impl Workspace {
                                 .as_ref()
                                 .and_then(|dir| s.inactive_panels.remove(dir))
                                 .unwrap_or_default();
+                            let draft = std::mem::take(&mut s.panels.review_draft);
+                            s.review_message.update(cx, |input, cx| input.set_value(draft, w, cx));
+                            s.draft_slug = None;
+                            s.review_selected.clear();
+                            s.review_last_checked = None;
                             s.right_anim_seq = s.right_anim_seq.wrapping_add(1);
                             if s.sidebar_resize
                                 .is_some_and(|drag| drag.side == SidebarSide::Right)
@@ -617,16 +681,27 @@ impl Workspace {
                                 s.session_tab_scroll.scroll_to_item(index);
                             }
                         }
-                        if let Command::Archive(slug, true)
-                        | Command::Delete(slug)
-                        | Command::ConfigureSession(slug, ..) = &cmd
-                            && error.is_none()
-                        {
-                            s.chats.archive(slug);
-                        }
                         if error.is_none() {
-                            let deleted_sessions = match &cmd {
+                            match &cmd {
+                                Command::Archive(slug, true)
+                                | Command::Delete(slug)
+                                | Command::ConfigureSession(slug, ..)
+                                | Command::AssignSessionBot(slug, ..) => {
+                                    s.chats.archive(slug);
+                                }
+                                Command::ArchiveSessions(slugs, true)
+                                | Command::DeleteSessions(slugs) => {
+                                    for slug in slugs {
+                                        s.chats.archive(slug);
+                                    }
+                                }
+                                _ => {}
+                            }
+                            let deleted_sessions: Vec<&str> = match &cmd {
                                 Command::Delete(slug) => vec![slug.as_str()],
+                                Command::DeleteSessions(slugs) => {
+                                    slugs.iter().map(String::as_str).collect()
+                                }
                                 Command::DeleteWorkspace(id) => s
                                     .view
                                     .library
@@ -677,6 +752,9 @@ impl Workspace {
                         let mut expanded_changed = false;
                         if !s.projects_hydrated {
                             s.projects_hydrated = true;
+                            if error.is_none() && let Err(err) = crate::updater::acknowledge_update_startup() {
+                                s.push_notice(notices::NoticeLevel::Error, format!("{err:#}"), cx);
+                            }
                             if !s.ui_state.expanded_projects.is_empty() {
                                 for (idx, project) in view.library.projects.iter().enumerate() {
                                     if !project.scratch
@@ -698,8 +776,9 @@ impl Workspace {
                                     cmd,
                                     Command::Add(..)
                                         | Command::NewWorkspace(..)
-                                        | Command::RunBot(_, _, _, true)
+                                        | Command::RunGlobalBot(_, _, _, true)
                                         | Command::CreateSession(_, _, _, _, true)
+                                        | Command::ForkSession(..)
                                         | Command::SelectWorkspace(..)
                                         | Command::Archive(_, false)
                                 ))
@@ -708,7 +787,16 @@ impl Workspace {
                             expanded_changed = true;
                         }
                         let work_dir_changed = s.view.work_dir != view.work_dir;
+                        let notice_to_push = (view.notice_seq != s.last_notice_seq)
+                            .then(|| {
+                                s.last_notice_seq = view.notice_seq;
+                                view.notice.clone()
+                            })
+                            .filter(|msg| !msg.trim().is_empty());
                         s.view = view;
+                        if let Some(notice) = notice_to_push {
+                            s.push_notice(notices::NoticeLevel::Success, notice, cx);
+                        }
                         if expanded_changed {
                             s.sync_expanded_projects_state();
                         }
@@ -739,8 +827,9 @@ impl Workspace {
                                 .is_some_and(cli_commands::Pending::defers_open);
                         if error.is_none()
                             && !defer_open
-                            && let Command::RunBot(_, _, slug, _)
-                            | Command::CreateSession(_, slug, ..) = &cmd
+                            && let Command::RunGlobalBot(_, _, slug, _)
+                            | Command::CreateSession(_, slug, ..)
+                            | Command::ForkSession(_, slug, ..) = &cmd
                         {
                             s.open_chat(slug, w, cx);
                         }
@@ -757,6 +846,7 @@ impl Workspace {
                                         | Command::SelectWorkspace(..)
                                         | Command::SelectSession(..)
                                         | Command::ConfigureSession(..)
+                                        | Command::AssignSessionBot(..)
                                 ))
                             && let Some(task) = acp_chat::task(&s.view)
                             && s.view.work_dir.is_some()
@@ -765,7 +855,10 @@ impl Workspace {
                             s.chat_action(ChatAction::Open(slug), w, cx);
                             if matches!(
                                 cmd,
-                                Command::NewSession(..) | Command::ConfigureSession(..)
+                                Command::NewSession(..)
+                                    | Command::ConfigureSession(..)
+                                    | Command::AssignSessionBot(..)
+                                    | Command::RunGlobalBot(_, _, _, true)
                             ) && !s.settings.open
                                 && s.form.is_none()
                             {
@@ -774,6 +867,9 @@ impl Workspace {
                         }
                         if refresh_git {
                             s.run_silent(Command::RefreshGit);
+                            if s.panels.open && s.active_side_tab() == Some(SideTab::Review) {
+                                s.maybe_auto_fetch_git(false, cx);
+                            }
                         }
                         if s.panels.open
                             && s.active_side_tab() == Some(SideTab::Terminal)
@@ -784,6 +880,7 @@ impl Workspace {
                         if let Some(pending) = s.pending_cli.take() {
                             s.finish_cli(pending, &cmd, error, w, cx);
                         }
+                        s.finish_failed_cli_creation(cx);
                         cx.notify();
                     })
                     .is_err()
@@ -795,6 +892,7 @@ impl Workspace {
         .detach();
         this.start_cli(dir, window, cx);
         this.run(Command::Refresh, cx);
+        this.start_auto_update_check(cx);
         this
     }
     fn run_silent(&self, cmd: Command) {
@@ -811,7 +909,9 @@ impl Workspace {
         }
         if let Some(tx) = &self.tx {
             let refreshing = matches!(cmd, Command::Refresh);
-            let pending = if matches!(
+            let pending = if matches!(cmd, Command::RefreshGit) {
+                PendingCommand::GitRefresh
+            } else if matches!(
                 cmd,
                 Command::SelectWorkspace(..)
                     | Command::SelectSession(..)
@@ -838,7 +938,10 @@ impl Workspace {
         cx.notify();
     }
     fn is_processing(&self) -> bool {
-        matches!(self.pending_command, Some(PendingCommand::Operation))
+        matches!(
+            self.pending_command,
+            Some(PendingCommand::Operation | PendingCommand::GitRefresh)
+        )
     }
 
     fn show_menu_at(
@@ -865,6 +968,13 @@ impl Workspace {
         cx.notify();
     }
 
+    fn close_form(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.form = None;
+        if !self.settings.open {
+            self.focus.focus(w, cx);
+        }
+    }
+
     fn click(&mut self, cmd: Click, w: &mut Window, cx: &mut Context<Self>) {
         match cmd {
             Click::Chat(action) => self.chat_action(action, w, cx),
@@ -889,9 +999,14 @@ impl Workspace {
                         }
                         return;
                     }
-                    Some(Form::BotEditor(workspace, bot)) => {
-                        let workspace = workspace.clone();
-                        self.begin_bot_editor(&workspace, *bot, w, cx);
+                    Some(Form::BotEditor(bot)) => {
+                        self.begin_bot_editor(*bot, w, cx);
+                        return;
+                    }
+                    Some(Form::Memory { .. }) => {
+                        self.memory_panel.reset(w, cx);
+                        self.memory_panel.add_input.focus_handle(cx).focus(w, cx);
+                        cx.notify();
                         return;
                     }
                     Some(Form::RenameSession(_, current)) => {
@@ -917,10 +1032,9 @@ impl Workspace {
                         Form::Delete(..)
                             | Form::DeleteWorkspace(_)
                             | Form::DiscardFiles(..)
-                            | Form::Archives(_)
                             | Form::AllArchives
-                            | Form::Bots(_)
-                            | Form::DeleteBot(..)
+                            | Form::Bots
+                            | Form::DeleteBot(_)
                     )
                 ) {
                     self.focus.focus(w, cx);
@@ -935,9 +1049,20 @@ impl Workspace {
                     return;
                 }
                 self.form = match self.form.take() {
-                    Some(Form::BotEditor(workspace, _) | Form::DeleteBot(workspace, _)) => {
+                    Some(Form::Commit) => {
+                        let draft = self.message.read(cx).value().to_string();
+                        self.review_message
+                            .update(cx, |input, cx| input.set_value(draft, w, cx));
+                        self.draft_slug = None;
+                        None
+                    }
+                    Some(Form::BotEditor(_) | Form::DeleteBot(_)) => {
                         self.error = None;
-                        Some(Form::Bots(workspace))
+                        Some(Form::Bots)
+                    }
+                    Some(Form::Memory { return_to, .. }) => {
+                        self.error = None;
+                        return_to.map(|form| *form)
                     }
                     _ => None,
                 };
@@ -1025,10 +1150,8 @@ impl Workspace {
                     cx,
                 ),
                 Some(Form::DeleteWorkspace(id)) => self.run(Command::DeleteWorkspace(id), cx),
-                Some(Form::BotEditor(workspace, id)) => self.save_bot(workspace, id, cx),
-                Some(Form::DeleteBot(workspace, id)) => {
-                    self.run(Command::DeleteBot(workspace, id), cx);
-                }
+                Some(Form::BotEditor(id)) => self.save_bot(id, cx),
+                Some(Form::DeleteBot(id)) => self.run(Command::DeleteGlobalBot(id), cx),
                 Some(Form::Project) => {
                     let path = self.path.read(cx).value();
                     if path.trim().is_empty() {
@@ -1037,7 +1160,7 @@ impl Workspace {
                         self.run(Command::Add(PathBuf::from(path.trim())), cx);
                     }
                 }
-                None | Some(Form::Archives(_) | Form::AllArchives | Form::Bots(_)) => {}
+                None | Some(Form::AllArchives | Form::Bots | Form::Memory { .. }) => {}
             },
             Click::NewSession(project, workspace) => {
                 if self.pending_command.is_some() || self.tx.is_none() {
@@ -1088,10 +1211,39 @@ impl Workspace {
                 {
                     return;
                 }
-                self.agent = agent;
                 self.run(Command::ConfigureSession(slug, agent), cx);
             }
-            Click::RunBot(workspace, id) => self.run_bot(workspace, id, cx),
+            Click::AssignSessionBot(slug, bot_id) => {
+                if self.pending_command.is_some() || self.tx.is_none() {
+                    return;
+                }
+                if let Some(id) = bot_id {
+                    let Some(bot) = self.view.library.global_bot(id) else {
+                        return;
+                    };
+                    if !self.settings.can_use_provider(bot.agent) {
+                        return;
+                    }
+                }
+                if !self
+                    .view
+                    .library
+                    .session()
+                    .is_some_and(|t| t.slug == slug && t.draft && t.bot_id != bot_id)
+                {
+                    return;
+                }
+                self.run(Command::AssignSessionBot(slug, bot_id), cx);
+            }
+            Click::OpenBot(id) => self.open_or_start_bot_chat(id, w, cx),
+            Click::NewBotTopic(id) => self.start_bot_chat(id, cx),
+            Click::StartBotInWorkspace(id, ws) => self.start_bot_chat_in_workspace(id, ws, cx),
+            Click::ToggleBotTopics(id) => {
+                if !self.expanded_bots.remove(&id) {
+                    self.expanded_bots.insert(id);
+                }
+            }
+            Click::Memory(action) => self.handle_memory_action(action, w, cx),
             Click::SelectFile(file) => {
                 if self.pending_command.is_some()
                     || (self.view.file.as_ref() == Some(&file) && !self.diff_loading)
@@ -1138,6 +1290,26 @@ impl Workspace {
             Click::ToggleDiffModal => {
                 let next = self.view.file.is_some() && !self.diff_modal_open;
                 self.set_diff_modal_open(next, cx);
+            }
+            Click::OpenImagePreview(preview) => {
+                if !preview.items.is_empty() {
+                    self.image_preview = Some(preview);
+                    cx.notify();
+                }
+            }
+            Click::StepImagePreview(delta) => {
+                if let Some(preview) = &mut self.image_preview
+                    && preview.items.len() > 1
+                {
+                    let len = preview.items.len() as isize;
+                    preview.index = (preview.index as isize + delta).rem_euclid(len) as usize;
+                    cx.notify();
+                }
+            }
+            Click::CloseImagePreview => {
+                if self.image_preview.take().is_some() {
+                    cx.notify();
+                }
             }
             Click::ClearSearch => {
                 self.sidebar_search
@@ -1228,18 +1400,20 @@ impl Workspace {
                         cx.background_executor()
                             .timer(std::time::Duration::from_millis(260))
                             .await;
-                        let _ = this.update(cx, |s, _| {
+                        let _ = this.update(cx, |s, cx| {
                             if s.right_anim_seq == seq
                                 && s.panels.open
                                 && s.active_side_tab() == Some(SideTab::Review)
                             {
                                 s.run_silent(Command::RefreshGit);
+                                s.maybe_auto_fetch_git(false, cx);
                             }
                         });
                     })
                     .detach();
                 } else {
                     self.run_silent(Command::RefreshGit);
+                    self.maybe_auto_fetch_git(false, cx);
                 }
             }
             Some(SideTab::Terminal) => {
@@ -1255,6 +1429,46 @@ impl Workspace {
                 }
             }
         }
+    }
+
+    pub(super) fn maybe_auto_fetch_git(&mut self, force: bool, cx: &mut Context<Self>) {
+        const AUTO_FETCH_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30);
+        let Some(dir) = self.view.work_dir.clone().filter(|_| self.view.is_git) else {
+            return;
+        };
+        if self.review_fetching.as_ref() == Some(&dir) {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if !force
+            && self
+                .review_fetch_last
+                .get(&dir)
+                .is_some_and(|last| now.duration_since(*last) < AUTO_FETCH_COOLDOWN)
+        {
+            return;
+        }
+        self.review_fetch_last.insert(dir.clone(), now);
+        self.review_fetching = Some(dir.clone());
+        cx.notify();
+        let bg_dir = dir.clone();
+        let bg = cx.background_executor().spawn(async move {
+            let _ = crate::git::fetch(&bg_dir);
+            crate::git::sync_status(&bg_dir)
+        });
+        cx.spawn(async move |this, cx| {
+            let sync = bg.await;
+            let _ = this.update(cx, |s, cx| {
+                if s.review_fetching.as_ref() == Some(&dir) {
+                    s.review_fetching = None;
+                }
+                if s.view.work_dir.as_ref() == Some(&dir) && s.view.is_git {
+                    s.view.sync = sync;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
     fn sidebar_button(
         &self,
@@ -1338,17 +1552,17 @@ impl Workspace {
         {
             return self.workspace_form(project, Some(workspace), cx);
         }
-        if let Some(Form::Archives(workspace)) = &self.form {
-            return self.archived_sessions(Some(workspace), cx);
-        }
         if self.form == Some(Form::AllArchives) {
-            return self.archived_sessions(None, cx);
+            return self.archived_sessions(cx);
         }
-        if let Some(Form::Bots(workspace)) = &self.form {
-            return self.bot_list(workspace, cx);
+        if self.form == Some(Form::Bots) {
+            return self.bot_list(cx);
         }
-        if let Some(Form::BotEditor(_, bot)) = &self.form {
-            return self.bot_form(bot.is_some(), cx);
+        if let Some(Form::BotEditor(bot)) = &self.form {
+            return self.bot_form(*bot, cx);
+        }
+        if let Some(Form::Memory { scope, .. }) = &self.form {
+            return self.memory_panel(scope, cx);
         }
         let deletion = match &self.form {
             Some(Form::Delete(_, name)) => Some((
@@ -1358,17 +1572,20 @@ impl Workspace {
             )),
             Some(Form::DeleteWorkspace(id)) => self.view.library.workspace_index(id).map(|(p, w)| {
                 let workspace = &self.view.library.projects[p].workspaces[w];
-                let detail = match (workspace.sessions.is_empty(), workspace.bots.is_empty()) {
-                    (true, true) => "项目文件、Git 工作树和分支会保留。",
-                    (true, false) => "此工作区的 Bot 将一并删除。项目文件、Git 工作树和分支会保留。",
-                    (false, true) => "此工作区的会话和待发消息将一并删除，运行中的会话会结束。项目文件、Git 工作树和分支会保留。",
-                    (false, false) => "此工作区的 Bot、会话和待发消息将一并删除，运行中的会话会结束。项目文件、Git 工作树和分支会保留。",
+                let detail = if workspace.sessions.is_empty() {
+                    "项目文件、Git 工作树、项目记忆与全局 Bot 均会保留。"
+                } else {
+                    "此工作区的会话和待发消息将一并删除，运行中的会话会结束。项目文件、Git 工作树、项目记忆与全局 Bot 均会保留。"
                 };
                 (format!("删除工作区「{}」？", workspace.name), detail, "确认删除")
             }),
-            Some(Form::DeleteBot(workspace, id)) => self.view.library.project_workspace(workspace)
-                .and_then(|workspace| workspace.bot(*id))
-                .map(|bot| (format!("删除 Bot「{}」？", bot.name), "删除任务配置。已运行的会话仍可查看。", "确认删除")),
+            Some(Form::DeleteBot(id)) => self.view.library.global_bot(*id).map(|bot| {
+                (
+                    format!("删除 Bot「{}」？", bot.name),
+                    "删除 Bot 配置并清理其专属对话记忆。全局记忆、项目记忆与已运行的会话均会保留。",
+                    "确认删除",
+                )
+            }),
             Some(Form::DiscardFiles(_, files)) if files.len() == 1 => {
                 let file = &files[0];
                 Some((
@@ -1548,9 +1765,13 @@ impl Workspace {
                 .when_some(review, |d, r| {
                     d.child(hint(
                         format!(
-                            "{} · 基于 {} · 暂存树 {} · 已暂存 {} 个文件",
+                            "{} · {} · 暂存树 {} · 已暂存 {} 个文件",
                             r.branch.trim_start_matches("refs/heads/"),
-                            &r.head[..8],
+                            if r.head.bytes().all(|b| b == b'0') {
+                                "首次提交".to_owned()
+                            } else {
+                                format!("基于 {}", &r.head[..8])
+                            },
                             &r.tree[..8],
                             r.files.len()
                         ),
@@ -1706,6 +1927,8 @@ fn row() -> Div {
 }
 const ANTIGRAVITY_ICON_SVG: &[u8] = include_bytes!("../assets/icons/antigravity.svg");
 const CODEX_ICON_SVG: &[u8] = include_bytes!("../assets/icons/codex.svg");
+const OPENCODE_ICON_SVG: &[u8] = include_bytes!("../assets/icons/opencode.svg");
+const CODEBUDDY_ICON_SVG: &[u8] = include_bytes!("../assets/icons/codebuddy.svg");
 const VSCODE_ICON_SVG: &[u8] = include_bytes!("../assets/icons/vscode.svg");
 const ZED_ICON_SVG: &[u8] = include_bytes!("../assets/icons/zed.svg");
 const CURSOR_ICON_SVG: &[u8] = include_bytes!("../assets/icons/cursor.svg");
@@ -1717,6 +1940,8 @@ fn agent_icon(agent: Agent, cx: &App) -> Icon {
     let svg = match agent {
         Agent::CodexChat => CODEX_ICON_SVG,
         Agent::AntigravityChat => ANTIGRAVITY_ICON_SVG,
+        Agent::OpenCodeChat => OPENCODE_ICON_SVG,
+        Agent::CodeBuddyChat => CODEBUDDY_ICON_SVG,
     };
     Icon::empty().data(svg).text_color(cx.theme().ring)
 }
@@ -2166,39 +2391,57 @@ impl Workspace {
                 for editor in crate::editors::EDITORS {
                     let Some(exe) = editor.locate() else { continue };
                     let kind = editor.kind;
-                    let label = format!("在 {} 中打开", editor.name);
+                    let editor_name = editor.name;
+                    let label = format!("在 {editor_name} 中打开");
                     let dir = work_dir.clone();
                     let weak = weak.clone();
+                    let aria_label = label.clone();
+                    let tip_label = label.clone();
                     menu = menu.item(
-                        PopupMenuItem::new(label.clone())
-                            .icon(editor_icon(kind).with_size(px(15.)))
-                            .on_click(move |_, window, cx| {
-                                let _ = weak.update(cx, |workspace, cx| {
-                                    workspace.last_editor = Some(kind);
-                                    workspace.ui_state.last_editor = Some(kind);
-                                    workspace.save_ui_state_now();
-                                    cx.notify();
-                                });
-                                let (exe, dir) = (exe.clone(), dir.clone());
-                                let task = cx
-                                    .background_executor()
-                                    .spawn(async move { crate::editors::open(&exe, &dir) });
-                                let label = label.clone();
-                                window
-                                    .spawn(cx, async move |cx| {
-                                        if let Err(err) = task.await {
-                                            let _ = cx.update(|window, cx| {
-                                                window.push_notification(
-                                                    notification::Notification::error(format!(
-                                                        "{label}失败（{err:#}）"
-                                                    )),
-                                                    cx,
-                                                );
-                                            });
-                                        }
-                                    })
-                                    .detach();
-                            }),
+                        PopupMenuItem::element(move |_, _| {
+                            let tip_label = tip_label.clone();
+                            row()
+                                .id(SharedString::from(format!(
+                                    "open-in-editor-item-{editor_name}"
+                                )))
+                                .role(Role::Label)
+                                .aria_label(aria_label.clone())
+                                .aria_value(aria_label.clone())
+                                .items_center()
+                                .gap_1p5()
+                                .whitespace_nowrap()
+                                .tooltip(move |w, cx| Tooltip::new(tip_label.clone()).build(w, cx))
+                                .child("在")
+                                .child(editor_icon(kind).with_size(px(15.)))
+                                .child("中打开")
+                        })
+                        .on_click(move |_, window, cx| {
+                            let _ = weak.update(cx, |workspace, cx| {
+                                workspace.last_editor = Some(kind);
+                                workspace.ui_state.last_editor = Some(kind);
+                                workspace.save_ui_state_now();
+                                cx.notify();
+                            });
+                            let (exe, dir) = (exe.clone(), dir.clone());
+                            let task = cx
+                                .background_executor()
+                                .spawn(async move { crate::editors::open(&exe, &dir) });
+                            let label = label.clone();
+                            window
+                                .spawn(cx, async move |cx| {
+                                    if let Err(err) = task.await {
+                                        let _ = cx.update(|window, cx| {
+                                            window.push_notification(
+                                                notification::Notification::error(format!(
+                                                    "{label}失败（{err:#}）"
+                                                )),
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                })
+                                .detach();
+                        }),
                     );
                 }
                 if menu.is_empty() {
@@ -2206,90 +2449,6 @@ impl Workspace {
                 } else {
                     menu
                 }
-            })
-    }
-
-    fn top_bot_pill(
-        &self,
-        workspace: &crate::store::WorkArea,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
-        let workspace_id = workspace.id.clone();
-        let bots: Vec<(Uuid, String, Agent)> = workspace
-            .bots
-            .iter()
-            .map(|bot| (bot.id, bot.name.clone(), bot.agent))
-            .collect();
-        let weak = cx.weak_entity();
-        Button::new("workspace-bots")
-            .ghost()
-            .h(px(32.))
-            .px(px(11.))
-            .rounded(px(10.))
-            .bg(surfaces.top_pill)
-            .border_1()
-            .border_color(surfaces.line)
-            .disabled(self.is_processing() || self.tx.is_none())
-            .tooltip("工作区 Bot")
-            .accessibility_label("工作区 Bot")
-            .child(
-                row()
-                    .gap(px(7.))
-                    .text_sm()
-                    .text_color(surfaces.soft)
-                    .child(Icon::new(gpui::assets::IconName::Bot).with_size(px(15.)))
-                    .child("Bot")
-                    .child(
-                        Icon::new(IconName::ChevronDown)
-                            .with_size(px(12.))
-                            .text_color(surfaces.sub),
-                    ),
-            )
-            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, cx| {
-                for (id, name, agent) in &bots {
-                    let weak = weak.clone();
-                    let wid = workspace_id.clone();
-                    let id = *id;
-                    menu = menu.item(
-                        PopupMenuItem::new(name.clone())
-                            .icon(agent_icon(*agent, cx))
-                            .on_click(move |_, window, cx| {
-                                let _ = weak.update(cx, |s, cx| {
-                                    s.click(Click::RunBot(wid.clone(), id), window, cx)
-                                });
-                            }),
-                    );
-                }
-                if !bots.is_empty() {
-                    menu = menu.separator();
-                }
-                let weak_manage = weak.clone();
-                let wid_manage = workspace_id.clone();
-                let weak_new = weak.clone();
-                let wid_new = workspace_id.clone();
-                menu.item(
-                    PopupMenuItem::new("新建 Bot")
-                        .icon(gpui::assets::IconName::Plus)
-                        .on_click(move |_, window, cx| {
-                            let _ = weak_new.update(cx, |s, cx| {
-                                s.click(
-                                    Click::Form(Form::BotEditor(wid_new.clone(), None)),
-                                    window,
-                                    cx,
-                                )
-                            });
-                        }),
-                )
-                .item(
-                    PopupMenuItem::new("管理工作区 Bot…")
-                        .icon(gpui::assets::IconName::Bot)
-                        .on_click(move |_, window, cx| {
-                            let _ = weak_manage.update(cx, |s, cx| {
-                                s.click(Click::Form(Form::Bots(wid_manage.clone())), window, cx)
-                            });
-                        }),
-                )
             })
     }
 
@@ -2371,9 +2530,7 @@ impl Workspace {
         let location = v.work_dir.as_deref().map_or(String::new(), |dir| {
             dunce::simplified(dir).display().to_string()
         });
-        let branch_label = if self.is_processing() {
-            "处理中…"
-        } else if !v.branch.is_empty() {
+        let branch_label = if !v.branch.is_empty() {
             &v.branch
         } else {
             "本地"
@@ -2391,7 +2548,8 @@ impl Workspace {
                     .flex_shrink_0()
                     .min_w(px(brand_width))
                     .justify_between()
-                    .pr(px(SIDEBAR_HANDLE))
+                    .pl(px(8.))
+                    .pr(px(SIDEBAR_HANDLE + 8.))
                     .gap_2p5()
                     .child(
                         row().flex_shrink_0().gap_2p5().child(brand_logo(cx)).child(
@@ -2422,15 +2580,20 @@ impl Workspace {
                                 .with_size(px(16.))
                                 .text_color(surfaces.soft),
                         )
-                        .child(
+                        .child({
+                            let name = p.name();
+                            let tip = name.clone();
                             div()
+                                .id("titlebar-project-name")
+                                .occlude()
                                 .text_sm()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(surfaces.soft)
                                 .max_w(px(160.))
                                 .truncate()
-                                .child(p.name()),
-                        )
+                                .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                                .child(name)
+                        })
                         .child(
                             Icon::new(IconName::ChevronRight)
                                 .with_size(px(13.))
@@ -2448,13 +2611,17 @@ impl Workspace {
                         .with_size(px(16.))
                         .text_color(surfaces.soft),
                     )
-                    .child(
+                    .child({
+                        let tip = title.clone();
                         heading(title)
+                            .id("titlebar-workspace-title")
+                            .occlude()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .max_w(px(200.))
-                            .truncate(),
-                    )
+                            .truncate()
+                            .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                    })
                     .when(v.is_git && project_workspace.is_some(), |d| {
                         d.child(
                             row()
@@ -2490,12 +2657,11 @@ impl Workspace {
                     .pl_2()
                     .pr_1p5()
                     .gap_1p5()
-                    .when_some(project_workspace, |d, ws| {
-                        d.child(self.top_bot_pill(ws, cx))
-                    })
+                    .children(self.titlebar_update_button(&surfaces, cx))
                     .child(self.open_in_editor(cx))
                     .child(div().w(px(1.)).h(px(18.)).mx_0p5().bg(surfaces.line))
                     .child(self.theme_toggle_button(cx))
+                    .child(self.titlebar_notices_button(&surfaces, cx))
                     .child({
                         let changes = v.files.chunk_by(|a, b| a.path == b.path).count();
                         div()
@@ -2718,8 +2884,6 @@ impl Workspace {
                     .rounded_full()
                     .bg(if dragging {
                         active
-                    } else if side == SidebarSide::Left {
-                        cx.theme().muted_foreground.opacity(0.21)
                     } else {
                         transparent_black()
                     })
@@ -2916,7 +3080,10 @@ impl Render for Workspace {
                 }
             }))
             .on_action(cx.listener(|s, _: &CancelForm, w, cx| {
-                if s.diff_modal_open {
+                if s.image_preview.take().is_some() {
+                    s.focus.focus(w, cx);
+                    cx.notify();
+                } else if s.diff_modal_open {
                     s.set_diff_modal_open(false, cx);
                     s.focus.focus(w, cx);
                 } else if s.chats.has_open_popup() {
@@ -2990,7 +3157,7 @@ impl Render for Workspace {
                                         .w(px(left_full_extent))
                                         .h_full()
                                         .items_stretch()
-                                        .child(self.sidebar(left_width, cx))
+                                        .child(self.sidebar(left_width, window, cx))
                                         .child(self.resize_handle(
                                             SidebarSide::Left,
                                             left_width,
@@ -3024,6 +3191,7 @@ impl Render for Workspace {
                                     })
                                     .child(
                                         col()
+                                            .relative()
                                             .flex_1()
                                             .min_h_0()
                                             .when_some(
@@ -3040,14 +3208,6 @@ impl Render for Workspace {
                                                         e,
                                                         cx,
                                                     )))
-                                                },
-                                            )
-                                            .when(
-                                                self.form.is_none() && !v.notice.is_empty(),
-                                                |d| {
-                                                    d.child(
-                                                        hint(v.notice.clone(), cx).px_4().py_1(),
-                                                    )
                                                 },
                                             )
                                             .when(self.form.is_some(), |d| {
@@ -3082,7 +3242,8 @@ impl Render for Workspace {
                                                     self.empty_workspace(cx)
                                                 };
                                                 d.child(main)
-                                            }),
+                                            })
+                                            .children(self.notification_toast(&surfaces, cx)),
                                     ),
                             )
                             .when(right_progress > 0., |d| {
@@ -3113,7 +3274,12 @@ impl Render for Workspace {
                                                         .shadow(Surfaces::pane_shadow(cx))
                                                         .overflow_hidden()
                                                         .bg(surfaces.sidebar)
-                                                        .child(self.right_sidebar(cx)),
+                                                        .child(self.right_sidebar(
+                                                            f32::from(
+                                                                window.viewport_size().height,
+                                                            ),
+                                                            cx,
+                                                        )),
                                                 ),
                                         ),
                                 )
@@ -3123,7 +3289,11 @@ impl Render for Workspace {
                         d.when_some(self.review_diff_modal(&surfaces, cx), |d, modal| {
                             d.child(modal)
                         })
-                    }),
+                    })
+                    .when_some(
+                        self.image_preview_modal(&surfaces, window, cx),
+                        |d, modal| d.child(modal),
+                    ),
             )
             .into_any_element()
     }

@@ -1,5 +1,5 @@
 use super::*;
-use crate::question::{AnswerValue, FieldKind, QuestionField};
+use crate::question::{AnswerValue, FieldKind, OtherOption, QuestionField};
 use gpui::{
     base::{Tab as BaseTab, Tabs as BaseTabs},
     component::{checkbox::Checkbox, radio::Radio},
@@ -45,18 +45,27 @@ impl QuestionCard {
                             .filter(|(_, option)| default.contains(&option.value))
                             .map(|(index, _)| index)
                             .collect();
-                        other.map(|secret| (String::new(), secret))
+                        if let Some(other) = other {
+                            if state.selected.is_empty() && !other.default.is_empty() {
+                                state.selected.push(options.len());
+                            }
+                            Some((other.default.clone(), other.secret, Some("输入自定义答案…")))
+                        } else {
+                            None
+                        }
                     }
                     FieldKind::Text {
                         secret, default, ..
-                    } => Some((default.clone(), *secret)),
+                    } => Some((default.clone(), *secret, None)),
                     FieldKind::Integer { default, .. } => Some((
                         default.map(|value| value.to_string()).unwrap_or_default(),
                         false,
+                        None,
                     )),
                     FieldKind::Number { default, .. } => Some((
                         default.map(|value| value.to_string()).unwrap_or_default(),
                         false,
+                        None,
                     )),
                     FieldKind::Toggle { default } => {
                         state.selected = default
@@ -66,8 +75,22 @@ impl QuestionCard {
                         None
                     }
                 };
-                state.input = input.map(|(default, secret)| {
-                    cx.new(|cx| InputState::new(w, cx).default_value(default).masked(secret))
+                state.input = input.map(|(default, secret, placeholder)| {
+                    let entity = cx.new(|cx| {
+                        let mut input =
+                            InputState::new(w, cx).default_value(default).masked(secret);
+                        if let Some(placeholder) = placeholder {
+                            input = input.placeholder(placeholder);
+                        }
+                        input
+                    });
+                    cx.subscribe_in(&entity, w, |_, _, event: &InputEvent, _, cx| {
+                        if matches!(event, InputEvent::Change) {
+                            cx.notify();
+                        }
+                    })
+                    .detach();
+                    entity
                 });
                 state
             })
@@ -116,6 +139,7 @@ impl QuestionCard {
             state.selected.push(option);
         }
         if matches!(&field.kind, FieldKind::Choice { options, other: Some(_), .. } if option == options.len())
+            && state.selected.contains(&option)
             && let Some(input) = &state.input
         {
             input.focus_handle(cx).focus(w, cx);
@@ -134,11 +158,10 @@ impl QuestionCard {
             .enumerate()
         {
             state.error = match state.answer(field, cx) {
-                Ok(Some(value)) => {
-                    content.push((field.id.clone(), value));
+                Ok(values) => {
+                    content.extend(values);
                     None
                 }
-                Ok(None) => None,
                 Err(error) => {
                     first_error.get_or_insert(index);
                     Some(error)
@@ -178,7 +201,19 @@ impl FieldState {
                 .value()
         };
         match &field.kind {
-            FieldKind::Choice { multiple: true, .. } => !self.selected.is_empty(),
+            FieldKind::Choice {
+                options,
+                multiple: true,
+                other,
+                ..
+            } => {
+                let other_index = options.len();
+                let has_standard = self.selected.iter().any(|&index| index < other_index);
+                let has_other = other.is_some()
+                    && self.selected.contains(&other_index)
+                    && !input().trim().is_empty();
+                has_standard || has_other
+            }
             FieldKind::Choice { options, other, .. } => match self.selected.first().copied() {
                 Some(index) if index == options.len() && other.is_some() => {
                     !input().trim().is_empty()
@@ -198,7 +233,11 @@ impl FieldState {
     fn is_ready(&self, field: &QuestionField, cx: &App) -> bool {
         self.answer(field, cx).is_ok()
     }
-    fn answer(&self, field: &QuestionField, cx: &App) -> Result<Option<AnswerValue>, String> {
+    fn answer(
+        &self,
+        field: &QuestionField,
+        cx: &App,
+    ) -> Result<Vec<(String, AnswerValue)>, String> {
         let input = || {
             self.input
                 .as_ref()
@@ -206,17 +245,49 @@ impl FieldState {
                 .read(cx)
                 .value()
         };
-        let answer = match &field.kind {
+        let build_other_answer = |other: &OtherOption| -> Result<(String, AnswerValue), String> {
+            let value = input();
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                return Err("请输入其他答案".into());
+            }
+            let count = trimmed.chars().count() as u64;
+            check_range(
+                count,
+                other.min.map(u64::from),
+                other.max.map(u64::from),
+                "字符数",
+            )?;
+            Ok(match &other.field_id {
+                Some(field_id) => (field_id.clone(), AnswerValue::Text(trimmed.to_owned())),
+                None => (field.id.clone(), AnswerValue::Note(trimmed.to_owned())),
+            })
+        };
+        let entries = match &field.kind {
             FieldKind::Choice {
                 options,
                 multiple: true,
+                other,
                 min,
                 max,
                 ..
             } => {
-                let count = self.selected.len() as u64;
+                let other_index = options.len();
+                let other_selected = other.is_some() && self.selected.contains(&other_index);
+                let selected_values: Vec<String> = options
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| self.selected.contains(index))
+                    .map(|(_, option)| option.value.clone())
+                    .collect();
+                let other_entry = if let (true, Some(other)) = (other_selected, other) {
+                    Some(build_other_answer(other)?)
+                } else {
+                    None
+                };
+                let count = (selected_values.len() + usize::from(other_entry.is_some())) as u64;
                 if count == 0 && !field.required {
-                    return Ok(None);
+                    return Ok(Vec::new());
                 }
                 if let Some(min) = min.filter(|&min| count < min) {
                     return Err(format!("请至少选择 {min} 项"));
@@ -224,57 +295,61 @@ impl FieldState {
                 if let Some(max) = max.filter(|&max| count > max) {
                     return Err(format!("最多可选择 {max} 项"));
                 }
-                Some(AnswerValue::Many(
-                    options
-                        .iter()
-                        .enumerate()
-                        .filter(|(index, _)| self.selected.contains(index))
-                        .map(|(_, option)| option.value.clone())
-                        .collect(),
-                ))
+                let mut entries = Vec::new();
+                if !selected_values.is_empty() {
+                    entries.push((field.id.clone(), AnswerValue::Many(selected_values)));
+                }
+                if let Some(entry) = other_entry {
+                    entries.push(entry);
+                }
+                entries
             }
             FieldKind::Choice { options, other, .. } => match self.selected.first().copied() {
-                Some(index) if index == options.len() && other.is_some() => {
-                    let value = input();
-                    if value.trim().is_empty() {
-                        return Err("请输入其他答案".into());
+                Some(index) if index == options.len() => {
+                    if let Some(other) = other {
+                        vec![build_other_answer(other)?]
+                    } else {
+                        Vec::new()
                     }
-                    Some(AnswerValue::Note(value.trim().into()))
                 }
-                Some(index) => Some(AnswerValue::Text(options[index].value.clone())),
-                None => None,
+                Some(index) => vec![(
+                    field.id.clone(),
+                    AnswerValue::Text(options[index].value.clone()),
+                )],
+                None => Vec::new(),
             },
             FieldKind::Text { min, max, note, .. } => {
                 let value = input();
                 if value.is_empty() || (*note && value.trim().is_empty()) {
-                    None
+                    Vec::new()
                 } else {
                     let count = value.chars().count() as u64;
                     check_range(count, min.map(u64::from), max.map(u64::from), "字符数")?;
-                    Some(if *note {
+                    let answer = if *note {
                         AnswerValue::Note(value.trim().into())
                     } else {
                         AnswerValue::Text(value.to_string())
-                    })
+                    };
+                    vec![(field.id.clone(), answer)]
                 }
             }
             FieldKind::Integer { min, max, .. } => {
                 let value = input();
                 if value.trim().is_empty() {
-                    None
+                    Vec::new()
                 } else {
                     let integer = value
                         .trim()
                         .parse::<i64>()
                         .map_err(|_| "请输入有效的整数")?;
                     check_range(integer, *min, *max, "数值")?;
-                    Some(AnswerValue::Integer(integer))
+                    vec![(field.id.clone(), AnswerValue::Integer(integer))]
                 }
             }
             FieldKind::Number { min, max, .. } => {
                 let value = input();
                 if value.trim().is_empty() {
-                    None
+                    Vec::new()
                 } else {
                     let number = value
                         .trim()
@@ -283,15 +358,17 @@ impl FieldState {
                         .filter(|n| n.is_finite())
                         .ok_or("请输入有效的数字")?;
                     check_range(number, *min, *max, "数值")?;
-                    Some(AnswerValue::Number(number))
+                    vec![(field.id.clone(), AnswerValue::Number(number))]
                 }
             }
             FieldKind::Toggle { .. } => self
                 .selected
                 .first()
-                .map(|value| AnswerValue::Bool(*value == 0)),
+                .map(|value| (field.id.clone(), AnswerValue::Bool(*value == 0)))
+                .into_iter()
+                .collect(),
         };
-        if answer.is_none() && field.required {
+        if entries.is_empty() && field.required {
             return Err(
                 if self.input.is_some() && !matches!(field.kind, FieldKind::Choice { .. }) {
                     "请输入答案"
@@ -301,7 +378,7 @@ impl FieldState {
                 .into(),
             );
         }
-        Ok(answer)
+        Ok(entries)
     }
 }
 
@@ -680,13 +757,15 @@ impl Workspace {
                     .gap_2()
                     .items_center()
                     .flex_shrink_0()
-                    .child(
+                    .child({
+                        let tip = title.clone();
                         label("question-title", title)
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .font_weight(FontWeight::SEMIBOLD),
-                    )
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                    })
                     .when(chat.questions.len() > 1, |d| {
                         d.child(hint(format!("{} 组待回答", chat.questions.len()), cx))
                     }),
@@ -811,11 +890,18 @@ impl Workspace {
                         *multiple,
                     )
                 }))
-                .when(other.is_some(), |d| {
-                    d.child(choice(options.len(), "其他".into(), None, false))
-                        .when(state.selected.contains(&options.len()), |d| {
-                            d.child(input(format!("其他答案 · {}", field.label)))
-                        })
+                .when_some(other.as_ref(), |d, other| {
+                    let other_index = options.len();
+                    let description = other.description.as_deref().or(Some("自定义输入"));
+                    d.child(choice(
+                        other_index,
+                        other.label.clone(),
+                        description,
+                        *multiple,
+                    ))
+                    .when(state.selected.contains(&other_index), |d| {
+                        d.child(input(format!("{} · {}", other.label, field.label)))
+                    })
                 }),
             FieldKind::Toggle { .. } => row()
                 .gap_2()

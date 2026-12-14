@@ -270,10 +270,13 @@ impl FileTree {
         let entry = match item {
             FileRow::Entry(entry) => entry,
             FileRow::Status(message) => {
+                let tip = message.clone();
                 return container.child(
                     row()
+                        .id(("file-tree-status", i))
                         .h_full()
                         .pl(indent + px(19.))
+                        .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
                         .child(hint(message.clone(), cx).truncate()),
                 );
             }

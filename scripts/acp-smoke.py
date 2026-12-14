@@ -4,7 +4,7 @@ import ctypes
 import hashlib
 import importlib
 import json
-import shutil
+import os
 import time
 from pathlib import Path
 
@@ -16,7 +16,7 @@ import win32ui
 from PIL import Image, ImageChops
 
 ui = importlib.import_module("desktop-smoke")
-ui.EXE = ui.ROOT / "target/release/yi-code-acp-smoke.exe"
+ui.EXE = Path(os.environ.get("YI_CODE_TEST_EXE", ui.ROOT / "target/release/yi-code-acp-smoke.exe")).resolve()
 DEST = ui.LOCAL / (ui.RUN.name + "-acp-evidence")
 fixture = ui.RUN / "fixture"
 report = {"checks": {}, "fixture": True}
@@ -527,11 +527,7 @@ def check_approval_queue_layout():
 def main():
     DEST.mkdir(parents=True, exist_ok=True)
     fixture.mkdir()
-    ui.ENV.update(
-        YI_CODE_ACP_FIXTURE=str(fixture),
-        GIT_CONFIG_GLOBAL=str(ui.RUN / "gitconfig"),
-        GIT_CONFIG_NOSYSTEM="1",
-    )
+    ui.ENV["YI_CODE_ACP_FIXTURE"] = str(fixture)
     report["exe"] = str(ui.EXE)
     report["sha256"] = hashlib.sha256(ui.EXE.read_bytes()).hexdigest()
     report["isolated_root"] = str(ui.RUN)
@@ -677,10 +673,10 @@ def main():
             ),
         }
         assert checks["approval_isolation"]["wrong_session_cancelled"]
-        ui.click("展开侧边栏")
+        ui.click("展开右侧栏")
         ui.click("打开审查面板")
         ui.click("未跟踪 · 允许写入.txt")
-        visible("+APPROVAL-ACP-GIT")
+        ui.wait_for_patch("允许写入.txt", "+APPROVAL-ACP-GIT")
         same_window_bounds("聊天消息", "Edit")
         capture("git-diff")
         handle = ui.window.handle
@@ -883,26 +879,15 @@ def main():
             report["last_ui"] = ui.names()
         raise
     finally:
-        if ui.proc and ui.proc.poll() is None:
-            ui.close_app()
-        assert ui.RUN.resolve().parent == ui.LOCAL.resolve()
-        def clear_readonly(func, name, error):
-            if not isinstance(error, PermissionError):
-                raise error
-            Path(name).chmod(0o700)
-            func(name)
-        for attempt in range(6):
-            try:
-                shutil.rmtree(ui.RUN, onexc=clear_readonly)
-                break
-            except PermissionError:
-                if attempt == 5:
-                    raise
-                time.sleep(1)
-        report["cleaned"] = not ui.RUN.exists()
-        (DEST / "acp-smoke.json").write_text(
-            json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+        try:
+            if ui.proc and ui.proc.poll() is None:
+                ui.close_app()
+        finally:
+            ui.clean_run()
+            report["cleaned"] = not ui.RUN.exists()
+            (DEST / "acp-smoke.json").write_text(
+                json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
 
 
 if __name__ == "__main__":

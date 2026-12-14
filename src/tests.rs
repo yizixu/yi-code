@@ -23,13 +23,14 @@ fn git_cmd(path: &Path, args: &[&str]) -> Result<()> {
 }
 
 #[test]
-fn bot_config_and_runs_persist_independently_in_their_workspace() -> Result<()> {
+fn bot_config_and_runs_persist_globally_across_workspaces() -> Result<()> {
     let root = tempfile::tempdir()?;
     let data = root.path().join("data");
     let project = root.path().join("project");
     fs::create_dir(&project)?;
     let id = Uuid::new_v4();
     let workspace_id;
+    let other;
     {
         let mut store = Store::open(data.clone())?;
         store.add(&project)?;
@@ -37,27 +38,24 @@ fn bot_config_and_runs_persist_independently_in_their_workspace() -> Result<()> 
         store.create_workspace(p, "审查".into(), Checkout::Project)?;
         workspace_id = store.library.workspace().unwrap().id.clone();
         store.create_workspace(p, "其他工作区".into(), Checkout::Project)?;
-        let other = store.library.workspace().unwrap().id.clone();
+        other = store.library.workspace().unwrap().id.clone();
         let mut bot = Bot {
             id,
             name: " 检查改动 ".into(),
             agent: Agent::CodexChat,
             prompt: " 列出需要补测的地方。 ".into(),
         };
-        store.save_bot(&workspace_id, bot.clone())?;
-        assert!(
-            store
-                .run_bot(&other, id, "wrong-workspace".into(), true)
-                .is_err()
-        );
+        store.save_global_bot(bot.clone())?;
+        // Global Bot can run directly in any workspace
+        store.run_global_bot(&other, id, "other-workspace-run".into(), true)?;
         store.new_session(p, 0, Agent::AntigravityChat)?;
-        store.run_bot(&workspace_id, id, "first-run".into(), true)?;
+        store.run_global_bot(&workspace_id, id, "first-run".into(), true)?;
         bot.prompt = "按严重程度列出回归风险。".into();
-        store.save_bot(&workspace_id, bot)?;
-        store.run_bot(&workspace_id, id, "second-run".into(), true)?;
+        store.save_global_bot(bot)?;
+        store.run_global_bot(&workspace_id, id, "second-run".into(), true)?;
         assert!(
             store
-                .run_bot(&workspace_id, id, "first-run".into(), true)
+                .run_global_bot(&workspace_id, id, "first-run".into(), true)
                 .is_err()
         );
         let workspace = store.library.workspace().unwrap();
@@ -65,10 +63,10 @@ fn bot_config_and_runs_persist_independently_in_their_workspace() -> Result<()> 
         assert_eq!(workspace.session().unwrap().slug, "second-run");
     }
     let mut store = Store::open(data)?;
-    let workspace = store.library.workspace().unwrap();
-    let bot = workspace.bot(id).unwrap();
+    let bot = store.library.global_bot(id).unwrap();
     assert_eq!(bot.name, "检查改动");
     assert_eq!(bot.prompt, "按严重程度列出回归风险。");
+    let workspace = store.library.workspace().unwrap();
     assert_eq!(workspace.sessions.len(), 2);
     assert!(
         workspace
@@ -76,10 +74,79 @@ fn bot_config_and_runs_persist_independently_in_their_workspace() -> Result<()> 
             .iter()
             .all(|session| session.agent == Agent::CodexChat)
     );
-    store.delete_bot(&workspace_id, id)?;
+    store.delete_global_bot(id)?;
+    assert!(store.library.global_bots.is_empty());
     let workspace = store.library.workspace().unwrap();
-    assert!(workspace.bots.is_empty());
     assert_eq!(workspace.sessions.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn global_bot_persists_and_attaches_bot_id_to_runs() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let data = temp.path().join("data");
+    let id = uuid::Uuid::new_v4();
+    {
+        let mut store = Store::open(data.clone())?;
+        store.save_global_bot(Bot {
+            id,
+            name: "秘书".into(),
+            agent: Agent::CodexChat,
+            prompt: "整理今天的待办事项与周报。".into(),
+        })?;
+        assert!(
+            store
+                .save_global_bot(Bot {
+                    id: uuid::Uuid::new_v4(),
+                    name: "秘书".into(),
+                    agent: Agent::AntigravityChat,
+                    prompt: "重名检查".into(),
+                })
+                .is_err()
+        );
+        let scratch_id = store.library.scratch_workspace().unwrap().id.clone();
+        store.run_global_bot(&scratch_id, id, "global-run-1".into(), true)?;
+        let session = store.library.session().unwrap();
+        assert_eq!(session.slug, "global-run-1");
+        assert_eq!(session.bot_id, Some(id));
+        let found = store.library.global_bot(id).unwrap();
+        assert_eq!(found.name, "秘书");
+        store.create_session_with_bot(
+            &scratch_id,
+            "fork".into(),
+            "分叉".into(),
+            session.agent,
+            true,
+            session.bot_id,
+        )?;
+        assert_eq!(store.library.session().unwrap().bot_id, Some(id));
+
+        // Assigning/unassigning a global Bot on a draft session before first message
+        let project = temp.path().join("repo");
+        std::fs::create_dir_all(&project)?;
+        store.add(&project)?;
+        let p = store.library.selected.unwrap();
+        store.create_workspace(p, "主目录".into(), Checkout::Project)?;
+        store.new_session(p, 0, Agent::AntigravityChat)?;
+        let draft_slug = store.library.session().unwrap().slug.clone();
+        store.assign_session_bot(&draft_slug, Some(id))?;
+        let assigned = store.library.session().unwrap();
+        assert_eq!(assigned.bot_id, Some(id));
+        assert_eq!(assigned.agent, Agent::CodexChat);
+        assert_eq!(assigned.name, "秘书 · 新话题");
+
+        store.assign_session_bot(&draft_slug, None)?;
+        let cleared = store.library.session().unwrap();
+        assert_eq!(cleared.bot_id, None);
+        assert_eq!(cleared.name, "新会话");
+
+        store.select_session("global-run-1")?;
+    }
+    let mut store = Store::open(data)?;
+    assert_eq!(store.library.global_bots.len(), 1);
+    assert_eq!(store.library.session().unwrap().bot_id, Some(id));
+    store.delete_global_bot(id)?;
+    assert!(store.library.global_bots.is_empty());
     Ok(())
 }
 
@@ -463,6 +530,16 @@ fn drafts_are_kept_in_tabs_until_exit_and_never_persisted() -> Result<()> {
         assert_eq!(store.library.workspace().unwrap().sessions.len(), 2);
         store.new_session(0, 0, Agent::AntigravityChat)?;
         assert_eq!(store.library.session().unwrap().slug, draft);
+
+        // Closing a draft discards it completely so reopening '+' starts with fresh default config.
+        store.close_session(&draft)?;
+        assert_eq!(store.library.workspace().unwrap().sessions.len(), 1);
+        store.new_session(0, 0, Agent::AntigravityChat)?;
+        let fresh = store.library.session().unwrap();
+        assert_ne!(fresh.slug, draft);
+        assert_eq!(fresh.agent, Agent::AntigravityChat);
+        assert_eq!(fresh.bot_id, None);
+        assert_eq!(fresh.name, "新会话");
     }
     let reopened = Store::open(root)?;
     assert_eq!(reopened.library.workspace().unwrap().sessions.len(), 1);
@@ -840,5 +917,111 @@ fn renames_sessions_and_persists_name() -> Result<()> {
     drop(store);
     let reloaded = Store::open(data)?;
     assert_eq!(reloaded.library.session().unwrap().name, "重构讨论");
+    Ok(())
+}
+
+#[test]
+fn git_sync_status_tracks_ahead_behind_and_fetch() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let remote = temp.path().join("remote.git");
+    let local = temp.path().join("local");
+    let peer = temp.path().join("peer");
+    fs::create_dir(&remote)?;
+    fs::create_dir(&local)?;
+    git_cmd(&remote, &["init", "--bare", "-b", "main"])?;
+    git_cmd(&local, &["init", "-b", "main"])?;
+    git_cmd(&local, &["config", "user.name", "Test"])?;
+    git_cmd(&local, &["config", "user.email", "test@example.invalid"])?;
+    fs::write(local.join("a.txt"), "v1\n")?;
+    git_cmd(&local, &["add", "."])?;
+    git_cmd(&local, &["commit", "-m", "initial"])?;
+
+    // No upstream yet.
+    assert_eq!(git::sync_status(&local), git::SyncStatus::default());
+
+    let remote_str = remote.to_str().unwrap();
+    git_cmd(&local, &["remote", "add", "origin", remote_str])?;
+    git_cmd(&local, &["push", "-u", "origin", "main"])?;
+    let synced = git::sync_status(&local);
+    assert_eq!(synced.upstream.as_deref(), Some("origin/main"));
+    assert_eq!((synced.ahead, synced.behind), (0, 0));
+
+    // Create 2 local commits -> ahead = 2, behind = 0.
+    fs::write(local.join("a.txt"), "v2\n")?;
+    git_cmd(&local, &["commit", "-am", "local 1"])?;
+    fs::write(local.join("a.txt"), "v3\n")?;
+    git_cmd(&local, &["commit", "-am", "local 2"])?;
+    let ahead_status = git::sync_status(&local);
+    assert_eq!((ahead_status.ahead, ahead_status.behind), (2, 0));
+
+    // Push -> ahead = 0, behind = 0.
+    git::push(&local)?;
+    let after_push = git::sync_status(&local);
+    assert_eq!((after_push.ahead, after_push.behind), (0, 0));
+
+    // Push 1 commit from a peer clone -> fetch updates behind = 1, pull resets to 0.
+    git_cmd(temp.path(), &["clone", remote_str, peer.to_str().unwrap()])?;
+    git_cmd(&peer, &["config", "user.name", "Peer"])?;
+    git_cmd(&peer, &["config", "user.email", "peer@example.invalid"])?;
+    fs::write(peer.join("b.txt"), "from peer\n")?;
+    git_cmd(&peer, &["add", "."])?;
+    git_cmd(&peer, &["commit", "-m", "peer commit"])?;
+    git_cmd(&peer, &["push"])?;
+
+    git::fetch(&local)?;
+    let behind_status = git::sync_status(&local);
+    assert_eq!((behind_status.ahead, behind_status.behind), (0, 1));
+
+    git::pull(&local)?;
+    let final_status = git::sync_status(&local);
+    assert_eq!((final_status.ahead, final_status.behind), (0, 0));
+
+    // A new local branch without an upstream still counts commits not pushed to any remote.
+    git::checkout_branch(&local, "feature/untracked-upstream", true)?;
+    fs::write(local.join("c.txt"), "feature\n")?;
+    git_cmd(&local, &["add", "."])?;
+    git_cmd(&local, &["commit", "-m", "feature commit"])?;
+    let branch_status = git::sync_status(&local);
+    assert_eq!(branch_status.upstream, None);
+    assert_eq!((branch_status.ahead, branch_status.behind), (1, 0));
+    Ok(())
+}
+
+#[test]
+fn batch_archive_and_delete_sessions_preserve_open_selection() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let data = temp.path().join("data");
+    let project = temp.path().join("proj");
+    fs::create_dir(&project)?;
+    let mut store = Store::open(data)?;
+    store.add(&project)?;
+    let p = store.library.selected.unwrap();
+    store.create_workspace(p, "默认".into(), Checkout::Project)?;
+
+    let s1 = new_named_session(&mut store, p, 0, "会话一")?;
+    let s2 = new_named_session(&mut store, p, 0, "会话二")?;
+    let s3 = new_named_session(&mut store, p, 0, "会话三")?;
+    store.close_session(&s1)?;
+    store.close_session(&s2)?;
+    assert_eq!(
+        store.library.session().map(|s| s.slug.as_str()),
+        Some(s3.as_str())
+    );
+
+    let archived = store.archive_sessions(&[s1.clone(), s2.clone()], true)?;
+    assert_eq!(archived, 2);
+    assert_eq!(
+        store.library.session().map(|s| s.slug.as_str()),
+        Some(s3.as_str())
+    );
+    let ws = store.library.workspace().unwrap();
+    assert_eq!(ws.sessions.iter().filter(|s| s.archived).count(), 2);
+
+    let deleted = store.delete_sessions(&[s1, s2])?;
+    assert_eq!(deleted, 2);
+    let ws = store.library.workspace().unwrap();
+    assert_eq!(ws.sessions.len(), 1);
+    assert_eq!(ws.sessions[0].slug, s3);
+    assert_eq!(ws.session().map(|s| s.slug.as_str()), Some(s3.as_str()));
     Ok(())
 }

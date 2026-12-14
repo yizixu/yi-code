@@ -42,6 +42,7 @@ pub(super) struct SidePanels {
     pub(super) open: bool,
     pub(super) file_scroll: ScrollHandle,
     pub(super) files: Option<Entity<FileTree>>,
+    pub(super) review_draft: String,
     pub(super) choosing: bool,
 }
 
@@ -92,7 +93,7 @@ impl Workspace {
             .or_else(|| panels.visible(self.view.is_git).next())
     }
 
-    pub(super) fn right_sidebar(&self, cx: &Context<Self>) -> Div {
+    pub(super) fn right_sidebar(&self, viewport_h: f32, cx: &Context<Self>) -> Div {
         let active = self.active_side_tab();
         col()
             .size_full()
@@ -115,7 +116,7 @@ impl Workspace {
             .map(|panel| match active {
                 None => panel.child(self.panel_picker(cx)),
                 Some(SideTab::Terminal) => panel.child(self.side_terminal(cx)),
-                Some(SideTab::Review) => panel.child(self.diff(cx)),
+                Some(SideTab::Review) => panel.child(self.diff(viewport_h, cx)),
                 Some(SideTab::Files) => panel.children(self.panels.files.clone()),
             })
     }

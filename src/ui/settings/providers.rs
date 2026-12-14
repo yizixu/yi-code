@@ -224,8 +224,14 @@ fn provider_usage(agent: Agent, info: &Status, disabled: bool, cx: &Context<Work
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 pub(super) struct ProviderPreferences {
+    #[serde(default = "default_true")]
     codex: bool,
+    #[serde(default = "default_true")]
     antigravity: bool,
+    #[serde(default = "default_true")]
+    opencode: bool,
+    #[serde(default = "default_true")]
+    codebuddy: bool,
 }
 
 impl Default for ProviderPreferences {
@@ -233,6 +239,8 @@ impl Default for ProviderPreferences {
         Self {
             codex: true,
             antigravity: true,
+            opencode: true,
+            codebuddy: true,
         }
     }
 }
@@ -251,6 +259,8 @@ impl Settings {
         match agent {
             Agent::CodexChat => self.providers.codex,
             Agent::AntigravityChat => self.providers.antigravity,
+            Agent::OpenCodeChat => self.providers.opencode,
+            Agent::CodeBuddyChat => self.providers.codebuddy,
         }
     }
 
@@ -264,6 +274,13 @@ impl Settings {
                 .status
                 .as_ref()
                 .is_none_or(|status| status.installation != Installation::Missing)
+    }
+
+    pub(in crate::ui) fn provider_login_state(&self, agent: Agent) -> (bool, bool) {
+        let card = &self.provider_cards[agent as usize];
+        let logging_in = card.action == Some(Action::Login);
+        let busy = card.checking || card.action.is_some();
+        (logging_in, busy)
     }
 }
 
@@ -369,8 +386,16 @@ impl Workspace {
                 let card = &mut s.settings.provider_cards[agent as usize];
                 card.status = Some(status);
                 card.checked_at = Some(std::time::Instant::now());
+                let notice = match &result {
+                    Ok(msg) => (notices::NoticeLevel::Success, format!("Codex · {msg}")),
+                    Err(err) => (
+                        notices::NoticeLevel::Error,
+                        format!("Codex 额度重置失败 · {err}"),
+                    ),
+                };
                 card.feedback = Some(result);
                 card.checking = false;
+                s.push_notice(notice.0, notice.1, cx);
                 cx.notify();
             });
         })
@@ -385,7 +410,7 @@ impl Workspace {
 
     pub(in crate::ui) fn ensure_quota_fresh(&mut self, cx: &mut Context<Self>) {
         for agent in Agent::ALL {
-            if !self.settings.provider_enabled(agent) {
+            if !agent.supports_quota() || !self.settings.provider_enabled(agent) {
                 continue;
             }
             let card = &self.settings.provider_cards[agent as usize];
@@ -402,7 +427,7 @@ impl Workspace {
     pub(in crate::ui) fn refresh_enabled_providers(&mut self, cx: &mut Context<Self>) {
         let mut refreshed = false;
         for agent in Agent::ALL {
-            if self.settings.provider_enabled(agent) {
+            if agent.supports_quota() && self.settings.provider_enabled(agent) {
                 self.run_provider_action(agent, None, cx);
                 refreshed = true;
             }
@@ -415,7 +440,7 @@ impl Workspace {
     pub(in crate::ui) fn quota_lowest_remaining(&self) -> Option<f32> {
         Agent::ALL
             .into_iter()
-            .filter(|&agent| self.settings.provider_enabled(agent))
+            .filter(|&agent| agent.supports_quota() && self.settings.provider_enabled(agent))
             .filter_map(|agent| self.settings.provider_cards[agent as usize].status.as_ref())
             .flat_map(|status| status.groups.iter())
             .flat_map(|group| group.windows.iter())
@@ -432,12 +457,14 @@ impl Workspace {
         let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
         let enabled: Vec<Agent> = Agent::ALL
             .into_iter()
-            .filter(|&agent| self.settings.provider_enabled(agent))
+            .filter(|&agent| agent.supports_quota() && self.settings.provider_enabled(agent))
             .collect();
         let checking = enabled
             .iter()
             .any(|&agent| self.settings.provider_cards[agent as usize].checking);
         let weak_refresh = weak.clone();
+        let weak_reset = weak.clone();
+        let popover_reset = popover.clone();
         let weak_manage = weak;
 
         let body = if enabled.is_empty() {
@@ -489,8 +516,13 @@ impl Workspace {
                                     .when_some(
                                         status.and_then(|info| info.plan.as_ref()),
                                         |r, plan| {
+                                            let tip = plan.clone();
                                             r.child(
                                                 div()
+                                                    .id(SharedString::from(format!(
+                                                        "quota-plan-{}",
+                                                        agent.name()
+                                                    )))
                                                     .px_1p5()
                                                     .py(px(1.))
                                                     .rounded(px(5.))
@@ -498,18 +530,29 @@ impl Workspace {
                                                     .text_xs()
                                                     .text_color(surfaces.sub)
                                                     .truncate()
+                                                    .tooltip(move |w, cx| {
+                                                        Tooltip::new(tip.clone()).build(w, cx)
+                                                    })
                                                     .child(plan.clone()),
                                             )
                                         },
                                     ),
                             )
                             .when_some(subtitle, |r, text| {
+                                let tip = text.clone();
                                 r.child(
                                     div()
+                                        .id(SharedString::from(format!(
+                                            "quota-sub-{}",
+                                            agent.name()
+                                        )))
                                         .max_w(px(130.))
                                         .truncate()
                                         .text_xs()
                                         .text_color(surfaces.mut_fg)
+                                        .tooltip(move |w, cx| {
+                                            Tooltip::new(tip.clone()).build(w, cx)
+                                        })
                                         .child(text),
                                 )
                             }),
@@ -593,18 +636,26 @@ impl Workspace {
                                                                                 .with_timezone(
                                                                                     &chrono::Local,
                                                                                 );
+                                                                            let formatted = local
+                                                                                .format("%m/%d %H:%M")
+                                                                                .to_string();
+                                                                            let tip = format!(
+                                                                                "将于 {formatted} 自动重置"
+                                                                            );
                                                                             r.child(
                                                                                 div()
+                                                                                    .id(SharedString::from(format!(
+                                                                                        "quota-reset-at-{}-{gi}-{wi}",
+                                                                                        agent.name()
+                                                                                    )))
                                                                                     .text_color(
                                                                                         surfaces
                                                                                             .mut_fg,
                                                                                     )
-                                                                                    .child(format!(
-                                                                                        "{} 重置",
-                                                                                        local.format(
-                                                                                            "%m/%d %H:%M"
-                                                                                        )
-                                                                                    )),
+                                                                                    .tooltip(move |w, cx| {
+                                                                                        Tooltip::new(tip.clone()).build(w, cx)
+                                                                                    })
+                                                                                    .child(formatted),
                                                                             )
                                                                         },
                                                                     )
@@ -637,13 +688,52 @@ impl Workspace {
                                 .when(
                                     agent == Agent::CodexChat && info.reset_credits > 0,
                                     |section| {
-                                        section.child(hint(
-                                            format!(
-                                                "可用重置次数 {}（点击「管理」可重置）",
-                                                info.reset_credits
-                                            ),
-                                            cx,
-                                        ))
+                                        let card_busy = card.checking || card.action.is_some();
+                                        let weak_reset = weak_reset.clone();
+                                        let popover_reset = popover_reset.clone();
+                                        section.child(
+                                            row()
+                                                .justify_between()
+                                                .items_center()
+                                                .gap_2()
+                                                .pt_0p5()
+                                                .child(hint(
+                                                    format!("可用重置次数 {}", info.reset_credits),
+                                                    cx,
+                                                ))
+                                                .when_some(info.resets.first(), |r, credit| {
+                                                    let credit = credit.clone();
+                                                    let tip = credit_dates(&credit);
+                                                    r.child(
+                                                        Button::new("popover-reset-codex-limits")
+                                                            .xsmall()
+                                                            .outline()
+                                                            .rounded(px(7.))
+                                                            .label("重置")
+                                                            .accessibility_label("重置 Codex 额度")
+                                                            .tooltip(tip)
+                                                            .disabled(card_busy || !credit.valid())
+                                                            .on_click(move |_, window, cx| {
+                                                                let _ = popover_reset.update(
+                                                                    cx,
+                                                                    |state, cx| {
+                                                                        state.dismiss(window, cx);
+                                                                    },
+                                                                );
+                                                                let _ = weak_reset.update(
+                                                                    cx,
+                                                                    |s, cx| {
+                                                                        s.confirm_reset(
+                                                                            credit.clone(),
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                );
+                                                            }),
+                                                    )
+                                                }),
+                                        )
                                     },
                                 )
                         }
@@ -724,6 +814,8 @@ impl Workspace {
         match agent {
             Agent::CodexChat => self.settings.providers.codex = enabled,
             Agent::AntigravityChat => self.settings.providers.antigravity = enabled,
+            Agent::OpenCodeChat => self.settings.providers.opencode = enabled,
+            Agent::CodeBuddyChat => self.settings.providers.codebuddy = enabled,
         }
         let result = self
             .settings
@@ -737,7 +829,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn request_provider_action(
+    pub(in crate::ui) fn request_provider_action(
         &mut self,
         agent: Agent,
         action: Action,
@@ -809,8 +901,12 @@ impl Workspace {
                             let confirmed = match action {
                                 Action::Install => status.installation != Installation::Missing,
                                 Action::Uninstall => status.installation == Installation::Missing,
-                                Action::Login => status.signed_in == Some(true),
-                                Action::Logout => status.signed_in == Some(false),
+                                Action::Login => {
+                                    !agent.supports_quota() || status.signed_in == Some(true)
+                                }
+                                Action::Logout => {
+                                    !agent.supports_quota() || status.signed_in == Some(false)
+                                }
                             };
                             anyhow::ensure!(confirmed, "CLI 返回后未能确认状态已更新");
                             Ok(
@@ -821,8 +917,50 @@ impl Workspace {
                         .map_err(|error| format!("{}失败 · {error:#}", action.label()))
                         .transpose();
                 }
+                let login_succeeded = action == Some(Action::Login)
+                    && status.signed_in == Some(true)
+                    && card.feedback.as_ref().is_none_or(Result::is_ok);
+                let login_failure = if action == Some(Action::Login) && !s.settings.open {
+                    card.feedback
+                        .as_ref()
+                        .and_then(|res| res.as_ref().err().cloned())
+                } else {
+                    None
+                };
                 card.status = Some(status);
                 card.checked_at = Some(std::time::Instant::now());
+                if login_succeeded {
+                    s.chats.clear_auth_errors(&s.view.library, agent);
+                } else if let Some(error) = login_failure {
+                    s.chats
+                        .report_provider_login_error(&s.view.library, agent, error);
+                }
+                if let Some(action) = action {
+                    match s.settings.provider_cards[agent as usize].feedback.clone() {
+                        Some(Err(err)) => {
+                            s.push_notice(
+                                notices::NoticeLevel::Error,
+                                format!("{} · {err}", agent.name()),
+                                cx,
+                            );
+                        }
+                        Some(Ok(msg)) => {
+                            s.push_notice(
+                                notices::NoticeLevel::Success,
+                                format!("{} · {msg}", agent.name()),
+                                cx,
+                            );
+                        }
+                        None if login_succeeded => {
+                            s.push_notice(
+                                notices::NoticeLevel::Success,
+                                format!("{} · {}完成", agent.name(), action.label()),
+                                cx,
+                            );
+                        }
+                        None => {}
+                    }
+                }
                 cx.notify();
             });
         })
@@ -907,13 +1045,23 @@ impl Workspace {
         let installation = status.map(|info| info.installation);
         let signed_in = status.and_then(|info| info.signed_in);
         let identity = match installation {
-            None => "正在读取账号和额度…",
+            None => {
+                if agent.supports_quota() {
+                    "正在读取账号和额度…"
+                } else {
+                    "正在检测本地 CLI 状态…"
+                }
+            }
             Some(Installation::Missing) => "尚未安装 CLI",
             Some(_) => match signed_in {
                 Some(true) => status
                     .and_then(|info| info.identity.as_ref().map(providers::Identity::label))
                     .unwrap_or("已登录"),
-                Some(false) => "已安装 · 尚未登录",
+                Some(false) => match agent {
+                    Agent::OpenCodeChat => "已安装 · 点击登录配置模型（opencode auth login）",
+                    Agent::CodeBuddyChat => "已安装 · 点击登录并在终端输入 /login",
+                    _ => "已安装 · 尚未登录",
+                },
                 None => "已安装 · 无法确认登录状态",
             },
         }
@@ -1030,17 +1178,52 @@ impl Workspace {
                         },
                     ),
             )
-            .when(status.is_none() && card.checking, |card| {
+            .when(agent.supports_quota() && status.is_none() && card.checking, |card| {
                 card.child(usage_placeholder(agent, cx))
             })
             .when_some(
-                status.filter(|info| info.signed_in == Some(true)),
+                status.filter(|info| agent.supports_quota() && info.signed_in == Some(true)),
                 |card, info| card.child(provider_usage(agent, info, disabled, cx)),
+            )
+            .when_some(
+                (status.is_some() && !agent.supports_quota() && signed_in != Some(true)).then(|| {
+                    let missing = installation == Some(Installation::Missing);
+                    match (agent, missing) {
+                        (Agent::OpenCodeChat, true) => {
+                            "通过标准 ACP（opencode acp）接入多模型，可点击「安装」一键全局安装 opencode-ai。"
+                        }
+                        (Agent::OpenCodeChat, false) => {
+                            "点击「登录」或在终端运行 opencode auth login 配置模型源后即可使用。"
+                        }
+                        (Agent::CodeBuddyChat, true) => {
+                            "通过标准 ACP（codebuddy --acp）接入腾讯 CodeBuddy，可点击「安装」全局安装 @tencent-ai/codebuddy-code。"
+                        }
+                        (Agent::CodeBuddyChat, false) => {
+                            "点击「登录」并在终端输入 /login 完成认证后即可使用。"
+                        }
+                        _ => "",
+                    }
+                })
+                .filter(|note| !note.is_empty()),
+                |card, note| {
+                    card.child(
+                        div()
+                            .border_t_1()
+                            .border_color(surfaces.line)
+                            .pt_2p5()
+                            .child(hint(note, cx)),
+                    )
+                },
             )
             .when_some(card.action, |d, action| {
                 d.child(hint(
                     if action == Action::Login {
-                        "请在供应商打开的浏览器中完成登录。".into()
+                        if agent.supports_quota() {
+                            "请在供应商打开的浏览器中完成登录。".into()
+                        } else {
+                            "请在弹出的终端窗口中完成登录配置，认证成功后将自动关闭终端并刷新状态。"
+                                .into()
+                        }
                     } else {
                         format!("正在{}…", action.label())
                     },
@@ -1053,6 +1236,8 @@ impl Workspace {
                     match agent {
                         Agent::CodexChat => "codex-provider-error",
                         Agent::AntigravityChat => "antigravity-provider-error",
+                        Agent::OpenCodeChat => "opencode-provider-error",
+                        Agent::CodeBuddyChat => "codebuddy-provider-error",
                     },
                     error,
                     cx,

@@ -3,7 +3,12 @@ use crate::acp::{ContextUsage, TokenBreakdown};
 use gpui::{
     ClipboardItem,
     assets::IconName as Asset,
-    component::{popover::Popover, progress::Progress},
+    component::{
+        clipboard::Clipboard,
+        popover::Popover,
+        progress::Progress,
+        text::{TextView, TextViewStyle},
+    },
 };
 use std::{
     collections::HashSet,
@@ -33,6 +38,7 @@ pub(super) enum DetailsSection {
     GitChanges,
     Commands,
     HostPrompt,
+    ForkContext,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -464,14 +470,17 @@ fn kv_row(
                 .min_w_0()
                 .justify_end()
                 .gap_1()
-                .child(
+                .child({
+                    let tip = value.clone();
                     div()
+                        .id(SharedString::from(format!("details-kv-{id}")))
                         .min_w_0()
                         .truncate()
                         .text_color(surfaces.soft)
                         .when(mono, |d| d.font_family(cx.theme().mono_font_family.clone()))
-                        .child(value),
-                )
+                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                        .child(value)
+                })
                 .when_some(copy_value, |d, copy| {
                     d.child(copy_icon_button(
                         SharedString::from(format!("details-copy-{id}")),
@@ -499,15 +508,18 @@ fn metric_chip(label: &'static str, value: String, surfaces: &Surfaces, cx: &App
                 .text_color(surfaces.mut_fg)
                 .child(label),
         )
-        .child(
+        .child({
+            let tip = format!("{label}：{value}");
             div()
+                .id(SharedString::from(format!("details-metric-{label}")))
                 .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
                 .font_family(cx.theme().mono_font_family.clone())
                 .text_color(cx.theme().foreground)
                 .truncate()
-                .child(value),
-        )
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                .child(value)
+        })
 }
 
 fn token_breakdown_grid(
@@ -648,13 +660,15 @@ impl Workspace {
                     });
                 }
             })
-            .content(move |_, _, cx| {
+            .content(move |_, window, cx| {
                 let Some(workspace) = weak_content.upgrade() else {
                     return div().into_any_element();
                 };
+                let max_body_h =
+                    (f32::from(window.viewport_size().height) - 216.).clamp(160., 520.);
                 workspace
                     .read(cx)
-                    .render_session_details(&slug, weak_content.clone(), cx)
+                    .render_session_details(&slug, weak_content.clone(), max_body_h, cx)
                     .into_any_element()
             })
     }
@@ -706,18 +720,71 @@ impl Workspace {
         {
             return Some((prompt.clone(), true));
         }
-        let workspace_id = self
-            .view
-            .library
-            .session_workspace(slug)
-            .map(|(_, workspace, _)| workspace.id.as_str())?;
-        let host = self
+        let (project, workspace, task) = self.view.library.session_workspace(slug)?;
+        let workspace_id = workspace.id.as_str();
+        let persona_section = task.bot_id.and_then(|bot_id| {
+            let bot = self.view.library.global_bot(bot_id)?;
+            let prompt = bot.prompt.trim();
+            if prompt.is_empty() {
+                None
+            } else {
+                Some(format!(
+                    "[Bot 角色设定]\n当前身份：{}\n请始终遵循以下角色设定与工作准则响应用户：\n{}",
+                    bot.name, prompt
+                ))
+            }
+        });
+        let memory_section = {
+            let store = crate::memory::MemoryStore::new(&self.ui_state_dir);
+            let global_doc = store.load(&crate::memory::MemoryScope::Global).ok();
+            let project_doc = if !project.scratch {
+                let key = project.memory_key();
+                store
+                    .load(&crate::memory::MemoryScope::Project(key.clone()))
+                    .ok()
+                    .map(|doc| (key, project.name(), doc))
+            } else {
+                None
+            };
+            let bot_doc = task.bot_id.and_then(|bot_id| {
+                let bot = self.view.library.global_bot(bot_id)?;
+                let doc = store.load(&crate::memory::MemoryScope::Bot(bot_id)).ok()?;
+                Some((bot_id, bot.name.clone(), doc))
+            });
+            global_doc.map(|global| {
+                let proj_ctx = project_doc.as_ref().map(|(key, name, doc)| {
+                    crate::memory::ProjectPromptContext {
+                        key: key.as_str(),
+                        name: name.as_str(),
+                        doc,
+                    }
+                });
+                let bot_ctx =
+                    bot_doc
+                        .as_ref()
+                        .map(|(id, name, doc)| crate::memory::BotPromptContext {
+                            id: *id,
+                            name: name.as_str(),
+                            doc,
+                        });
+                crate::memory::build_memory_prompt_section(&global, proj_ctx, bot_ctx)
+            })
+        };
+        let mut host = self
             .cli_dir
             .as_ref()
             .and_then(|dir| yi_code::cli::HostContext::new(dir, workspace_id, slug))?;
+        if let Some(section) = persona_section {
+            host = host.with_persona_section(section);
+        }
+        if let Some(section) = memory_section {
+            host = host.with_memory_section(section);
+        }
         let text = match agent {
             Agent::CodexChat => host.instructions(),
-            Agent::AntigravityChat => host.prompt_prefix(),
+            Agent::AntigravityChat | Agent::OpenCodeChat | Agent::CodeBuddyChat => {
+                host.prompt_prefix()
+            }
         };
         Some((text, false))
     }
@@ -913,7 +980,32 @@ impl Workspace {
             .detach();
     }
 
-    fn render_session_details(&self, slug: &str, weak: WeakEntity<Self>, cx: &App) -> Div {
+    pub(in crate::ui) fn copy_session_details(&mut self, slug: &str, cx: &mut Context<Self>) {
+        let Some((task, scope, work_dir)) = self.resolve_session_context(slug) else {
+            return;
+        };
+        let chat = self.chats.tasks.get(&task.slug);
+        let stats = TranscriptStats::from_chat(chat);
+        let injected = self.preview_injected_prompt(&task.slug, task.agent);
+        let summary_md = self.build_session_summary_markdown(
+            task,
+            scope.as_deref(),
+            work_dir.as_deref(),
+            chat,
+            &stats,
+            injected.as_ref().map(|(text, _)| text.as_str()),
+        );
+        cx.write_to_clipboard(ClipboardItem::new_string(summary_md));
+        self.push_notice(notices::NoticeLevel::Success, "已复制会话详情", cx);
+    }
+
+    fn render_session_details(
+        &self,
+        slug: &str,
+        weak: WeakEntity<Self>,
+        max_body_h: f32,
+        cx: &App,
+    ) -> Div {
         let surfaces = Surfaces::new(cx);
         let Some((task, scope, work_dir)) = self.resolve_session_context(slug) else {
             return col().p_4().child(hint("当前会话不可用或已归档。", cx));
@@ -929,14 +1021,6 @@ impl Workspace {
         let stats = TranscriptStats::from_chat(chat);
         let injected = self.preview_injected_prompt(&task.slug, task.agent);
         let active_tab = self.chats.details_tab;
-        let summary_md = self.build_session_summary_markdown(
-            task,
-            scope.as_deref(),
-            work_dir.as_deref(),
-            chat,
-            &stats,
-            injected.as_ref().map(|(text, _)| text.as_str()),
-        );
 
         let header = col()
             .px_3p5()
@@ -965,61 +1049,37 @@ impl Workspace {
                                     .text_color(cx.theme().foreground)
                                     .child("会话详情"),
                             )
-                            .child(
+                            .child({
+                                let name = task.name.clone();
                                 div()
+                                    .id(SharedString::from(format!(
+                                        "details-header-name-{}",
+                                        task.slug
+                                    )))
                                     .min_w_0()
                                     .truncate()
                                     .text_xs()
                                     .text_color(surfaces.mut_fg)
-                                    .child(task.name.clone()),
-                            ),
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(name.clone()).build(window, cx)
+                                    })
+                                    .child(task.name.clone())
+                            }),
                     )
                     .child(
                         row()
                             .flex_shrink_0()
-                            .gap_1p5()
-                            .child(
-                                row()
-                                    .px_2()
-                                    .py_0p5()
-                                    .gap_1()
-                                    .rounded_full()
-                                    .bg(surfaces.over)
-                                    .border_1()
-                                    .border_color(surfaces.line)
-                                    .text_size(px(11.))
-                                    .text_color(surfaces.soft)
-                                    .child(navigation::status_icon(status, px(12.), cx))
-                                    .child(status.label()),
-                            )
-                            .child({
-                                let export_slug = task.slug.clone();
-                                let weak = weak.clone();
-                                Button::new(SharedString::from(format!(
-                                    "details-export-md-{}",
-                                    task.slug
-                                )))
-                                .ghost()
-                                .xsmall()
-                                .size(px(22.))
-                                .flex_shrink_0()
-                                .rounded(px(6.))
-                                .icon(Asset::Download)
-                                .accessibility_label("导出对话为 Markdown")
-                                .tooltip("导出对话为 Markdown")
-                                .on_click(
-                                    move |_, window, cx| {
-                                        let _ = weak.update(cx, |workspace, cx| {
-                                            workspace.export_chat_to_file(&export_slug, window, cx);
-                                        });
-                                    },
-                                )
-                            })
-                            .child(copy_icon_button(
-                                SharedString::from(format!("details-copy-all-{}", task.slug)),
-                                summary_md,
-                                "复制完整会话详情 (Markdown)",
-                            )),
+                            .px_2()
+                            .py_0p5()
+                            .gap_1()
+                            .rounded_full()
+                            .bg(surfaces.over)
+                            .border_1()
+                            .border_color(surfaces.line)
+                            .text_size(px(11.))
+                            .text_color(surfaces.soft)
+                            .child(navigation::status_icon(status, px(12.), cx))
+                            .child(status.label()),
                     ),
             )
             .child(
@@ -1130,7 +1190,7 @@ impl Workspace {
                     .gap_3(),
             )
             .scrollbar()
-            .max_h(px(520.)),
+            .max_h(px(max_body_h)),
         )
     }
 
@@ -1421,6 +1481,20 @@ impl Workspace {
                     cx,
                 ))
             })
+            .when_some(
+                chat.and_then(|c| c.fork_context.as_ref().or(c.pending_fork.as_ref())),
+                |d, fork| {
+                    d.child(kv_row(
+                        "fork-origin",
+                        "分叉来源",
+                        format!("{}（继承 {} 条历史）", fork.origin_name, fork.message_count),
+                        false,
+                        None,
+                        surfaces,
+                        cx,
+                    ))
+                },
+            )
             .when(self.view.is_git && !self.view.branch.is_empty(), |d| {
                 d.child(kv_row(
                     "branch",
@@ -1726,13 +1800,18 @@ impl Workspace {
                         .justify_between()
                         .gap_2()
                         .text_xs()
-                        .child(
+                        .child({
+                            let tip = label.clone();
                             div()
+                                .id(SharedString::from(format!("details-draft-att-{label}")))
                                 .min_w_0()
                                 .truncate()
                                 .text_color(surfaces.soft)
-                                .child(label),
-                        )
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(tip.clone()).build(window, cx)
+                                })
+                                .child(label)
+                        })
                         .child(
                             div()
                                 .flex_shrink_0()
@@ -1840,8 +1919,8 @@ impl Workspace {
 
         // 1. System / Host injected prompt
         let injection_mode = match task.agent {
-            Agent::CodexChat => "developerInstructions",
-            Agent::AntigravityChat => "首条消息前缀",
+            Agent::CodexChat => "系统指令",
+            Agent::AntigravityChat | Agent::OpenCodeChat | Agent::CodeBuddyChat => "首条前缀",
         };
         let host_expanded = self
             .chats
@@ -1867,10 +1946,13 @@ impl Workspace {
                 .child(
                     row()
                         .w_full()
+                        .min_w_0()
                         .justify_between()
                         .gap_2()
                         .child(
                             row()
+                                .min_w_0()
+                                .flex_shrink_0()
                                 .gap_1p5()
                                 .child(
                                     div()
@@ -1887,12 +1969,26 @@ impl Workspace {
                         )
                         .child(
                             row()
+                                .min_w_0()
                                 .gap_1()
-                                .child(
-                                    div().text_size(px(11.)).text_color(surfaces.mut_fg).child(
-                                        format!("{status_note} · {chars} 字 · ~{est_tok} tok"),
-                                    ),
-                                )
+                                .child({
+                                    let summary =
+                                        format!("{status_note} · {chars} 字 · ~{est_tok} tok");
+                                    let tip = summary.clone();
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "details-host-stats-{}",
+                                            task.slug
+                                        )))
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(11.))
+                                        .text_color(surfaces.mut_fg)
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(tip.clone()).build(window, cx)
+                                        })
+                                        .child(summary)
+                                })
                                 .child(copy_icon_button(
                                     SharedString::from(format!("details-copy-host-{}", task.slug)),
                                     text,
@@ -1908,11 +2004,14 @@ impl Workspace {
                         .bg(surfaces.inset)
                         .border_1()
                         .border_color(surfaces.line)
-                        .text_size(px(11.5))
-                        .line_height(rems(1.45))
-                        .font_family(cx.theme().mono_font_family.clone())
-                        .text_color(surfaces.soft)
-                        .child(display_text),
+                        .child(render_prompt_markdown(
+                            SharedString::from(format!(
+                                "details-host-prompt-md-{}-{host_expanded}",
+                                task.slug
+                            )),
+                            display_text,
+                            surfaces,
+                        )),
                 )
                 .when(can_expand, |d| {
                     d.child(section_expand_button(
@@ -1939,6 +2038,118 @@ impl Workspace {
                 );
         }
         container = container.child(system_card);
+
+        // 1b. Fork inherited context (if this session was forked)
+        if let Some((fork, already_injected)) = chat.and_then(|c| {
+            c.fork_context
+                .as_ref()
+                .map(|f| (f, true))
+                .or_else(|| c.pending_fork.as_ref().map(|f| (f, false)))
+        }) {
+            let fork_expanded = self
+                .chats
+                .details_expanded
+                .contains(&DetailsSection::ForkContext);
+            let chars = fork.context_prompt.chars().count();
+            let est_tok = estimate_tokens_from_text(&fork.context_prompt);
+            let status_note = if already_injected {
+                "已注入"
+            } else {
+                "待注入"
+            };
+            let (collapsed_preview, can_expand) = preview_lines(
+                &fork.context_prompt,
+                PREVIEW_HOST_PROMPT_LINES,
+                PREVIEW_HOST_PROMPT_CHARS,
+            );
+            let display_text = if fork_expanded || !can_expand {
+                truncate_preview(&fork.context_prompt, MAX_PROMPT_PREVIEW_CHARS).0
+            } else {
+                collapsed_preview
+            };
+            let fork_card = details_card(surfaces)
+                .child(
+                    row()
+                        .w_full()
+                        .min_w_0()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            row()
+                                .min_w_0()
+                                .flex_shrink_0()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(surfaces.sub)
+                                        .child("分叉继承上下文"),
+                                )
+                                .child(status_pill(
+                                    format!("{} 条历史", fork.message_count),
+                                    cx.theme().ring,
+                                    surfaces,
+                                )),
+                        )
+                        .child(
+                            row()
+                                .min_w_0()
+                                .gap_1()
+                                .child({
+                                    let summary =
+                                        format!("{status_note} · {chars} 字 · ~{est_tok} tok");
+                                    let tip = summary.clone();
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "details-fork-stats-{}",
+                                            task.slug
+                                        )))
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(11.))
+                                        .text_color(surfaces.mut_fg)
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(tip.clone()).build(window, cx)
+                                        })
+                                        .child(summary)
+                                })
+                                .child(copy_icon_button(
+                                    SharedString::from(format!("details-copy-fork-{}", task.slug)),
+                                    fork.context_prompt.clone(),
+                                    "复制分叉上下文",
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .p_2p5()
+                        .rounded(px(8.))
+                        .bg(surfaces.inset)
+                        .border_1()
+                        .border_color(surfaces.line)
+                        .child(render_prompt_markdown(
+                            SharedString::from(format!(
+                                "details-fork-prompt-md-{}-{fork_expanded}",
+                                task.slug
+                            )),
+                            display_text,
+                            surfaces,
+                        )),
+                )
+                .when(can_expand, |d| {
+                    d.child(section_expand_button(
+                        SharedString::from(format!("details-toggle-fork-{}", task.slug)),
+                        fork_expanded,
+                        "展开完整分叉上下文".to_owned(),
+                        DetailsSection::ForkContext,
+                        weak.clone(),
+                        surfaces,
+                    ))
+                });
+            container = container.child(fork_card);
+        }
 
         // 2. User prompts history
         let mut history_card = details_card(surfaces).child(section_title(
@@ -2030,14 +2241,14 @@ impl Workspace {
                                         )),
                                 ),
                         )
-                        .child(
-                            div()
-                                .w_full()
-                                .text_xs()
-                                .line_height(rems(1.45))
-                                .text_color(surfaces.soft)
-                                .child(preview),
-                        ),
+                        .child(render_prompt_markdown(
+                            SharedString::from(format!(
+                                "details-user-prompt-md-{}-{}",
+                                task.slug, record.index
+                            )),
+                            preview,
+                            surfaces,
+                        )),
                 );
             }
         }
@@ -2082,7 +2293,14 @@ impl Workspace {
                                     "复制排队消息",
                                 )),
                         )
-                        .child(div().text_xs().text_color(surfaces.soft).child(preview)),
+                        .child(render_prompt_markdown(
+                            SharedString::from(format!(
+                                "details-queue-prompt-md-{}-{idx}",
+                                task.slug
+                            )),
+                            preview,
+                            surfaces,
+                        )),
                 );
             }
             container = container.child(queue_card);
@@ -2114,15 +2332,57 @@ impl Workspace {
                             .bg(surfaces.inset)
                             .border_1()
                             .border_color(surfaces.line)
-                            .text_xs()
-                            .text_color(surfaces.soft)
-                            .child(preview),
+                            .child(render_prompt_markdown(
+                                SharedString::from(format!(
+                                    "details-draft-prompt-md-{}",
+                                    task.slug
+                                )),
+                                preview,
+                                surfaces,
+                            )),
                     ),
             );
         }
 
         container
     }
+}
+
+fn render_prompt_markdown(id: impl Into<ElementId>, text: String, surfaces: &Surfaces) -> Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .text_xs()
+        .line_height(rems(1.5))
+        .text_color(surfaces.soft)
+        .child(
+            TextView::markdown(id, text)
+                .markdown_extensions(crate::ui::math::extensions())
+                .style(
+                    TextViewStyle::default()
+                        .paragraph_gap(rems(0.45))
+                        .code_block(
+                            StyleRefinement::default()
+                                .pl_2p5()
+                                .pr_8()
+                                .py_2()
+                                .rounded(px(8.))
+                                .bg(surfaces.over)
+                                .border_1()
+                                .border_color(surfaces.line)
+                                .text_xs()
+                                .line_height(rems(1.45)),
+                        )
+                        .table(StyleRefinement::default().bg(surfaces.over)),
+                )
+                .scrollable(false)
+                .selectable(true)
+                .code_block_actions(|block, _, _| {
+                    Clipboard::new("copy-prompt-code")
+                        .value(block.code())
+                        .small()
+                }),
+        )
 }
 
 fn section_expand_button(
@@ -2312,10 +2572,8 @@ mod tests {
             Some("a1".into()),
             "这是回复内容".into(),
             Some(MessageDetails {
-                ended_at: None,
                 elapsed: Some(Duration::from_secs(12)),
-                steer: None,
-                images: Vec::new(),
+                ..MessageDetails::default()
             }),
         ));
         let mut tool = Tool::default();

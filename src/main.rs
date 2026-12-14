@@ -10,6 +10,7 @@ mod commit_message;
 mod editors;
 mod file_preview;
 mod git;
+mod memory;
 mod notify;
 mod providers;
 mod question;
@@ -19,6 +20,7 @@ mod terminal;
 #[cfg(test)]
 mod tests;
 mod ui;
+mod updater;
 mod workspace;
 
 use gpui::component::TitleBar;

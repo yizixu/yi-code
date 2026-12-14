@@ -21,13 +21,21 @@ pub(super) struct CliSessionSetup {
 
 pub(super) struct Pending {
     reply: Reply,
-    value: Value,
+    result: Result<Value>,
     setup: Option<Box<CliSessionSetup>>,
 }
 
 impl Pending {
     pub(super) fn defers_open(&self) -> bool {
         self.setup.is_some()
+    }
+
+    pub(super) fn failed_creation(reply: Reply, error: anyhow::Error) -> Self {
+        Self {
+            reply,
+            result: Err(error),
+            setup: None,
+        }
     }
 }
 
@@ -86,7 +94,7 @@ impl Workspace {
             }
             Ok(Outcome::Backend(command, value, setup)) => {
                 let launch_id = match &command {
-                    Command::RunBot(_, _, id, _)
+                    Command::RunGlobalBot(_, _, id, _)
                     | Command::CreateSession(_, id, ..)
                     | Command::CommitCliDraft(id) => Some(id.clone()),
                     _ => None,
@@ -95,7 +103,7 @@ impl Workspace {
                 if self.pending_command.is_some() {
                     self.pending_cli = Some(Pending {
                         reply,
-                        value,
+                        result: Ok(value),
                         setup,
                     });
                 } else {
@@ -134,20 +142,38 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(error) = error {
-            let _ = pending.reply.send(Err(anyhow::Error::msg(error)));
-            return;
-        }
+        let result = match (pending.result, error) {
+            (Err(creation), Some(cleanup)) => {
+                Err(creation.context(format!("清理新会话失败：{cleanup}")))
+            }
+            (Ok(_), Some(error)) => Err(anyhow::Error::msg(error)),
+            (result, None) => result,
+        };
+        let value = match result {
+            Ok(value) => value,
+            Err(error) => {
+                let _ = pending.reply.send(Err(error));
+                return;
+            }
+        };
         if let Some(setup) = pending.setup {
-            let slug = setup.slug.clone();
+            let CliSessionSetup {
+                slug,
+                workspace_id,
+                sender,
+                configs,
+                first_message_id,
+            } = *setup;
+            let cli_reply = pending.reply;
+            let (reply, result) = tokio::sync::oneshot::channel();
             self.chats.start_cli_config_job(
                 &slug,
                 acp_chat::cli::CliConfigJob {
-                    workspace_id: setup.workspace_id,
-                    sender: setup.sender,
-                    pending: VecDeque::from(setup.configs),
-                    reply: pending.reply,
-                    first_message_id: setup.first_message_id,
+                    workspace_id,
+                    sender,
+                    pending: VecDeque::from(configs),
+                    reply,
+                    first_message_id,
                     from_new: true,
                 },
             );
@@ -157,21 +183,33 @@ impl Workspace {
             } else {
                 self.chats.drive_cli_job(&slug);
             }
+            cx.spawn(async move |this, cx| {
+                match result
+                    .await
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("会话已关闭")))
+                {
+                    Ok(value) => {
+                        let _ = cli_reply.send(Ok(value));
+                    }
+                    Err(error) => {
+                        let _ = this.update(cx, |s, cx| {
+                            s.rollback_cli_creation(slug, first_message_id, cli_reply, error, cx);
+                        });
+                    }
+                }
+            })
+            .detach();
             return;
         }
         let value = match command {
-            Command::Add(_) => self
-                .view
-                .library
-                .project()
-                .map_or(pending.value, project_value),
+            Command::Add(_) => self.view.library.project().map_or(value, project_value),
             Command::NewWorkspace(..) => self
                 .view
                 .library
                 .project()
                 .zip(self.view.library.workspace())
-                .map_or(pending.value, |(p, w)| workspace_value(p, w)),
-            _ => pending.value,
+                .map_or(value, |(p, w)| workspace_value(p, w)),
+            _ => value,
         };
         let _ = pending.reply.send(Ok(value));
     }
@@ -221,6 +259,7 @@ impl Workspace {
             Request::Whoami => Outcome::Now(cli::identity()),
             Request::Session { action } => return self.handle_cli_session(action, sender, w, cx),
             Request::Bot { action } => return self.handle_cli_bot(action, sender),
+            Request::Memory { action } => return self.handle_cli_memory(action, sender, cx),
             Request::Git { action } => return self.handle_cli_git(action, sender, cx),
             Request::File { action } => return self.handle_cli_file(action, sender, w, cx),
             Request::Editor { action } => return self.handle_cli_editor(action, sender, cx),
@@ -235,7 +274,9 @@ impl Workspace {
                     Request::Terminal { action } => {
                         Outcome::Now(self.cli_terminal(action, sender, cx)?)
                     }
-                    Request::Settings { action } => Outcome::Now(self.cli_settings(action, w, cx)?),
+                    Request::Settings { action } => {
+                        Outcome::Now(self.cli_settings(action, sender, w, cx)?)
+                    }
                     Request::Provider { action } => {
                         Outcome::Now(self.cli_provider(action, sender, w, cx)?)
                     }
@@ -415,7 +456,11 @@ impl Workspace {
                 } else {
                     None
                 };
-                let value = json!({"session_id": slug, "workspace_id": workspace});
+                let mut value = json!({"session_id": slug, "workspace_id": workspace});
+                if let Some(message_id) = first_message_id {
+                    value["message_id"] = json!(message_id);
+                    value["state"] = json!("queued");
+                }
                 let setup = (!pairs.is_empty() || wait).then(|| {
                     Box::new(CliSessionSetup {
                         slug: slug.clone(),
@@ -566,15 +611,11 @@ impl Workspace {
     fn handle_cli_bot(&mut self, action: cli::Bot, sender: Option<&str>) -> Result<Outcome> {
         use cli::Bot as B;
         Ok(match action {
-            B::List { workspace } => Outcome::Now(json!(self.cli_workspace(&workspace)?.1.bots)),
-            B::Show { workspace, id } => Outcome::Now(json!(
-                self.cli_workspace(&workspace)?
-                    .1
-                    .bot(id)
-                    .context("找不到指定 Bot")?
+            B::List => Outcome::Now(json!(self.view.library.global_bots)),
+            B::Show { id } => Outcome::Now(json!(
+                self.view.library.global_bot(id).context("找不到指定 Bot")?
             )),
             B::Save {
-                workspace,
                 id,
                 name,
                 agent,
@@ -582,10 +623,6 @@ impl Workspace {
                 ..
             } => {
                 self.cli_available()?;
-                self.view
-                    .library
-                    .project_workspace(&workspace)
-                    .context("找不到项目工作区")?;
                 let id = id.unwrap_or_else(Uuid::new_v4);
                 let bot = Bot {
                     id,
@@ -594,20 +631,16 @@ impl Workspace {
                     prompt: text.context("任务内容为空")?,
                 };
                 Outcome::Backend(
-                    Command::SaveBot(workspace, bot),
-                    json!({"bot_id": id}),
+                    Command::SaveGlobalBot(bot),
+                    json!({"bot_id": id, "scope": "global"}),
                     None,
                 )
             }
-            B::Delete {
-                workspace,
-                id,
-                confirm,
-            } => {
+            B::Delete { id, confirm } => {
                 self.cli_available()?;
                 require_terminal_user(sender, "删除 Bot")?;
                 ensure!(confirm, "请使用 --confirm 确认删除 Bot");
-                backend(Command::DeleteBot(workspace, id))
+                backend(Command::DeleteGlobalBot(id))
             }
             B::Run {
                 workspace,
@@ -615,21 +648,242 @@ impl Workspace {
                 activate,
             } => {
                 self.cli_available()?;
-                let bot = self
-                    .cli_workspace(&workspace)?
-                    .1
-                    .bot(id)
-                    .context("找不到指定 Bot")?;
+                let bot = self.view.library.global_bot(id).context("找不到指定 Bot")?;
                 ensure!(
                     self.settings.can_use_provider(bot.agent),
                     "供应商当前不可用"
                 );
+                self.cli_workspace(&workspace)?;
                 let slug = format!("bot-{}", Uuid::new_v4().simple());
                 self.chats.queue_first_prompt(&slug, bot.prompt.clone())?;
-                let value = json!({"session_id": slug, "workspace_id": workspace});
-                Outcome::Backend(Command::RunBot(workspace, id, slug, activate), value, None)
+                let value =
+                    json!({"session_id": slug, "workspace_id": workspace, "scope": "global"});
+                Outcome::Backend(
+                    Command::RunGlobalBot(workspace, id, slug, activate),
+                    value,
+                    None,
+                )
             }
         })
+    }
+
+    fn resolve_cli_memory_scope(
+        &self,
+        target: &str,
+        sender: Option<&str>,
+    ) -> Result<crate::memory::MemoryScope> {
+        let trimmed = target.trim();
+        if trimmed.eq_ignore_ascii_case("global") {
+            return Ok(crate::memory::MemoryScope::Global);
+        }
+        if trimmed.eq_ignore_ascii_case("self") {
+            let slug = sender.context("当前调用未关联会话，无法使用 --target self")?;
+            let (_, _, session) = self
+                .view
+                .library
+                .session_workspace(slug)
+                .context("找不到当前会话")?;
+            let bot_id = session.bot_id.context(
+                "当前会话不是 Bot 会话，请指定 --target global、project 或具体 Bot UUID",
+            )?;
+            ensure!(
+                self.view.library.global_bot(bot_id).is_some(),
+                "当前会话关联的 Bot 已移除"
+            );
+            return Ok(crate::memory::MemoryScope::Bot(bot_id));
+        }
+        if trimmed.eq_ignore_ascii_case("project") {
+            let project = sender
+                .and_then(|slug| self.view.library.session_workspace(slug))
+                .map(|(project, _, _)| project)
+                .or_else(|| self.view.library.project())
+                .filter(|project| !project.scratch)
+                .context("当前不在具体项目中，请改用 --target global 或 --target project:<KEY>")?;
+            return Ok(crate::memory::MemoryScope::Project(project.memory_key()));
+        }
+        if let Some(key) = trimmed.strip_prefix("project:") {
+            let key = key.trim();
+            ensure!(
+                self.view.library.project_by_memory_key(key).is_some(),
+                "找不到指定项目（请先用 memory targets 查询可用 project:<KEY>）"
+            );
+            return Ok(crate::memory::MemoryScope::Project(key.to_owned()));
+        }
+        let id = Uuid::parse_str(trimmed).context(
+            "target 必须是 global、self、project、project:<KEY> 或有效的 Bot UUID（可用 memory targets 查询）",
+        )?;
+        ensure!(
+            self.view.library.global_bot(id).is_some(),
+            "找不到指定 Bot（请先用 memory targets 查询可用 ID）"
+        );
+        Ok(crate::memory::MemoryScope::Bot(id))
+    }
+
+    fn memory_actor(&self, sender: Option<&str>) -> (crate::memory::HistorySource, String) {
+        let Some(slug) = sender else {
+            return (crate::memory::HistorySource::Manual, "CLI".into());
+        };
+        if let Some((_, _, session)) = self.view.library.session_workspace(slug) {
+            if let Some(bot_id) = session.bot_id
+                && let Some(bot) = self.view.library.global_bot(bot_id)
+            {
+                return (crate::memory::HistorySource::Agent, bot.name.clone());
+            }
+            return (crate::memory::HistorySource::Agent, session.name.clone());
+        }
+        (crate::memory::HistorySource::Agent, "智能体".into())
+    }
+
+    fn handle_cli_memory(
+        &mut self,
+        action: cli::Memory,
+        sender: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> Result<Outcome> {
+        use crate::memory::{MemoryScope, MemoryStore};
+        use cli::Memory as M;
+        let store = MemoryStore::new(&self.ui_state_dir);
+        let value = match action {
+            M::Targets => {
+                let global_doc = store.load(&MemoryScope::Global)?;
+                let sender_ctx = sender.and_then(|slug| self.view.library.session_workspace(slug));
+                let self_info = sender_ctx
+                    .and_then(|(_, _, session)| session.bot_id)
+                    .and_then(|bot_id| {
+                        let bot = self.view.library.global_bot(bot_id)?;
+                        let doc = store.load(&MemoryScope::Bot(bot_id)).ok()?;
+                        Some(json!({
+                            "target": "self",
+                            "bot_id": bot_id,
+                            "name": bot.name,
+                            "count": doc.entries.len(),
+                            "lines": doc.line_count,
+                            "max_lines": doc.max_lines,
+                        }))
+                    });
+                let current_project = sender_ctx
+                    .map(|(project, _, _)| project)
+                    .or_else(|| self.view.library.project())
+                    .filter(|project| !project.scratch)
+                    .map(|project| {
+                        let key = project.memory_key();
+                        let doc = store.load(&MemoryScope::Project(key.clone())).ok();
+                        json!({
+                            "target": "project",
+                            "project_target": format!("project:{key}"),
+                            "name": project.name(),
+                            "dir": project.dir,
+                            "count": doc.as_ref().map_or(0, |d| d.entries.len()),
+                            "lines": doc.as_ref().map_or(0, |d| d.line_count),
+                            "max_lines": crate::memory::MAX_MEMORY_LINES,
+                        })
+                    });
+                let bots: Vec<Value> = self
+                    .view
+                    .library
+                    .global_bots
+                    .iter()
+                    .map(|bot| {
+                        let doc = store.load(&MemoryScope::Bot(bot.id)).ok();
+                        json!({
+                            "target": bot.id,
+                            "name": bot.name,
+                            "agent": bot.agent.name(),
+                            "count": doc.as_ref().map_or(0, |d| d.entries.len()),
+                            "lines": doc.as_ref().map_or(0, |d| d.line_count),
+                            "max_lines": crate::memory::MAX_MEMORY_LINES,
+                        })
+                    })
+                    .collect();
+                let projects: Vec<Value> = self
+                    .view
+                    .library
+                    .projects
+                    .iter()
+                    .filter(|project| !project.scratch)
+                    .map(|project| {
+                        let key = project.memory_key();
+                        let doc = store.load(&MemoryScope::Project(key.clone())).ok();
+                        json!({
+                            "target": format!("project:{key}"),
+                            "name": project.name(),
+                            "dir": project.dir,
+                            "count": doc.as_ref().map_or(0, |d| d.entries.len()),
+                            "lines": doc.as_ref().map_or(0, |d| d.line_count),
+                            "max_lines": crate::memory::MAX_MEMORY_LINES,
+                        })
+                    })
+                    .collect();
+                json!({
+                    "global": {
+                        "target": "global",
+                        "label": "全局记忆",
+                        "count": global_doc.entries.len(),
+                        "lines": global_doc.line_count,
+                        "max_lines": global_doc.max_lines,
+                    },
+                    "self": self_info,
+                    "current_project": current_project,
+                    "bots": bots,
+                    "projects": projects,
+                })
+            }
+            M::List { target } => {
+                let scope = self.resolve_cli_memory_scope(&target, sender)?;
+                let doc = store.load(&scope)?;
+                json!({
+                    "target": target,
+                    "file": doc.file_path,
+                    "lines": doc.line_count,
+                    "max_lines": doc.max_lines,
+                    "entries": doc.entries,
+                })
+            }
+            M::Add { target, text } => {
+                let scope = self.resolve_cli_memory_scope(&target, sender)?;
+                let (source, actor) = self.memory_actor(sender);
+                let entry = store.add(&scope, &text, source, &actor)?;
+                let doc = store.load(&scope)?;
+                cx.notify();
+                json!({
+                    "target": target,
+                    "entry": entry,
+                    "lines": doc.line_count,
+                    "max_lines": doc.max_lines,
+                })
+            }
+            M::Update {
+                target,
+                index,
+                text,
+            } => {
+                let scope = self.resolve_cli_memory_scope(&target, sender)?;
+                let (source, actor) = self.memory_actor(sender);
+                let entry = store.update(&scope, index, &text, source, &actor)?;
+                let doc = store.load(&scope)?;
+                cx.notify();
+                json!({
+                    "target": target,
+                    "entry": entry,
+                    "lines": doc.line_count,
+                    "max_lines": doc.max_lines,
+                })
+            }
+            M::Delete { target, index } => {
+                let scope = self.resolve_cli_memory_scope(&target, sender)?;
+                let (source, actor) = self.memory_actor(sender);
+                let removed = store.delete(&scope, index, source, &actor)?;
+                let doc = store.load(&scope)?;
+                cx.notify();
+                json!({
+                    "target": target,
+                    "removed": removed,
+                    "lines": doc.line_count,
+                    "max_lines": doc.max_lines,
+                })
+            }
+        };
+        Ok(Outcome::Now(value))
     }
     fn can_probe_codex_models(&self) -> bool {
         self.settings.can_probe_provider(Agent::CodexChat)
@@ -644,6 +898,8 @@ impl Workspace {
         let cli_name = match agent {
             Agent::CodexChat => "codex",
             Agent::AntigravityChat => "antigravity",
+            Agent::OpenCodeChat => "opencode",
+            Agent::CodeBuddyChat => "codebuddy",
         };
         let mut entry = json!({
             "agent": cli_name,
@@ -661,6 +917,7 @@ impl Workspace {
 
     fn handle_cli_catalog(&self, refresh: bool, cx: &mut Context<Self>) -> Outcome {
         let library = &self.view.library;
+        let global_bot_count = library.global_bots.len();
         let current = json!({
             "workspace_id": library.workspace().map(|w| &w.id),
             "session_id": library.session().map(|s| &s.slug),
@@ -674,22 +931,26 @@ impl Workspace {
         } else {
             self.chats.cached_provider_config(library, Agent::CodexChat)
         };
-        let agy_cached = self
-            .chats
-            .cached_provider_config(library, Agent::AntigravityChat);
+        let other_entries: Vec<Value> = Agent::ALL
+            .into_iter()
+            .filter(|&a| a != Agent::CodexChat)
+            .map(|a| {
+                let cached = self.chats.cached_provider_config(library, a);
+                self.provider_model_entry(a, cached, None)
+            })
+            .collect();
         let should_probe_codex = codex_cached.is_none() && self.can_probe_codex_models();
         if !should_probe_codex {
-            let providers = vec![
-                self.provider_model_entry(Agent::CodexChat, codex_cached, None),
-                self.provider_model_entry(Agent::AntigravityChat, agy_cached, None),
-            ];
+            let mut providers = Vec::with_capacity(Agent::ALL.len());
+            providers.push(self.provider_model_entry(Agent::CodexChat, codex_cached, None));
+            providers.extend(other_entries);
             return Outcome::Now(json!({
                 "current": current,
+                "global_bot_count": global_bot_count,
                 "workspaces": workspaces,
                 "providers": providers,
             }));
         }
-        let agy_entry = self.provider_model_entry(Agent::AntigravityChat, agy_cached, None);
         let codex_enabled = self.settings.provider_enabled(Agent::CodexChat);
         let codex_available = self.settings.can_use_provider(Agent::CodexChat);
         let probe = cx
@@ -719,10 +980,14 @@ impl Workspace {
             if let Some(error) = probe_error {
                 codex_entry["probe_error"] = json!(error);
             }
+            let mut providers = Vec::with_capacity(other_entries.len() + 1);
+            providers.push(codex_entry);
+            providers.extend(other_entries);
             Ok(json!({
                 "current": current,
+                "global_bot_count": global_bot_count,
                 "workspaces": workspaces,
-                "providers": [codex_entry, agy_entry],
+                "providers": providers,
             }))
         }))
     }
@@ -735,7 +1000,7 @@ impl Workspace {
     ) -> Outcome {
         let agents: Vec<Agent> = match agent {
             Some(provider) => vec![Agent::from(provider)],
-            None => vec![Agent::CodexChat, Agent::AntigravityChat],
+            None => Agent::ALL.to_vec(),
         };
         let library = &self.view.library;
         let single = agent.is_some();
@@ -745,16 +1010,14 @@ impl Workspace {
         } else {
             self.chats.cached_provider_config(library, Agent::CodexChat)
         };
-        let agy_cached = self
-            .chats
-            .cached_provider_config(library, Agent::AntigravityChat);
         if !(codex_requested && codex_cached.is_none() && self.can_probe_codex_models()) {
             let entries: Vec<Value> = agents
                 .into_iter()
                 .map(|a| {
-                    let cached = match a {
-                        Agent::CodexChat => codex_cached.clone(),
-                        Agent::AntigravityChat => agy_cached.clone(),
+                    let cached = if a == Agent::CodexChat {
+                        codex_cached.clone()
+                    } else {
+                        self.chats.cached_provider_config(library, a)
                     };
                     self.provider_model_entry(a, cached, None)
                 })
@@ -765,7 +1028,14 @@ impl Workspace {
                 json!(entries)
             });
         }
-        let agy_entry = self.provider_model_entry(Agent::AntigravityChat, agy_cached, None);
+        let other_entries: Vec<Value> = agents
+            .into_iter()
+            .filter(|&a| a != Agent::CodexChat)
+            .map(|a| {
+                let cached = self.chats.cached_provider_config(library, a);
+                self.provider_model_entry(a, cached, None)
+            })
+            .collect();
         let codex_enabled = self.settings.provider_enabled(Agent::CodexChat);
         let codex_available = self.settings.can_use_provider(Agent::CodexChat);
         let probe = cx
@@ -798,7 +1068,10 @@ impl Workspace {
             if single {
                 Ok(codex_entry)
             } else {
-                Ok(json!([codex_entry, agy_entry]))
+                let mut all = Vec::with_capacity(other_entries.len() + 1);
+                all.push(codex_entry);
+                all.extend(other_entries);
+                Ok(json!(all))
             }
         }))
     }
@@ -821,7 +1094,7 @@ fn project_value(project: &Project) -> Value {
 fn workspace_value(project: &Project, workspace: &WorkArea) -> Value {
     json!({"id": workspace.id, "name": workspace.name, "project": dunce::simplified(&project.dir),
         "directory": dunce::simplified(workspace.directory(project)), "worktree": workspace.worktree.as_deref().map(dunce::simplified),
-        "scratch": project.scratch, "bots": workspace.bots.len(), "sessions": workspace.sessions.len()})
+        "scratch": project.scratch, "sessions": workspace.sessions.len()})
 }
 
 impl From<cli::ProviderName> for Agent {
@@ -829,6 +1102,8 @@ impl From<cli::ProviderName> for Agent {
         match value {
             cli::ProviderName::Antigravity => Self::AntigravityChat,
             cli::ProviderName::Codex => Self::CodexChat,
+            cli::ProviderName::Opencode => Self::OpenCodeChat,
+            cli::ProviderName::Codebuddy => Self::CodeBuddyChat,
         }
     }
 }

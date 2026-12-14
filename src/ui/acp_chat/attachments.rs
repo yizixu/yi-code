@@ -27,6 +27,19 @@ pub(super) struct DraftAttachment {
     pub(super) kind: DraftKind,
 }
 
+#[derive(Clone)]
+pub(in crate::ui) struct ImagePreviewItem {
+    pub(in crate::ui) image: Arc<RenderImage>,
+    pub(in crate::ui) title: String,
+    pub(in crate::ui) dimensions: Option<(u32, u32)>,
+}
+
+#[derive(Clone)]
+pub(in crate::ui) struct ImagePreview {
+    pub(in crate::ui) items: Vec<ImagePreviewItem>,
+    pub(in crate::ui) index: usize,
+}
+
 pub(super) enum DraftKind {
     Image(ImageAttachment, Arc<RenderImage>),
     File(FileAttachment, Option<TempDir>),
@@ -270,14 +283,77 @@ fn prepare_file(path: &Path, directory: &Path) -> Result<DraftKind> {
 
 pub(super) fn render_image(attachment: &ImageAttachment) -> Option<Arc<RenderImage>> {
     let bytes = decode_base64(&attachment.data)?;
-    let format = ImageFormat::from_mime_type(&attachment.mime_type)?;
-    let image = decode(Cursor::new(bytes), format).ok()?;
+    let image = decode_message_image(&bytes, &attachment.mime_type)?;
     Some(preview(&image))
+}
+
+pub(super) fn read_message_image(
+    mime_type: String,
+    data: String,
+) -> Option<(ImageAttachment, Arc<RenderImage>)> {
+    let bytes = decode_base64(&data)?;
+    let image = decode_message_image(&bytes, &mime_type)?;
+    Some((
+        ImageAttachment {
+            name: "历史图片".into(),
+            mime_type,
+            data,
+            width: image.width(),
+            height: image.height(),
+        },
+        preview(&image),
+    ))
+}
+
+pub(super) fn load_message_image(path: &Path) -> Option<(ImageAttachment, Arc<RenderImage>)> {
+    let mut bytes = Vec::new();
+    File::open(path)
+        .ok()?
+        .take(MAX_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return None;
+    }
+    let format = image::guess_format(&bytes)
+        .ok()
+        .or_else(|| ImageFormat::from_path(path).ok())?;
+    let image = decode(Cursor::new(&bytes), format).ok()?;
+    Some((
+        ImageAttachment {
+            name: path.file_name()?.to_string_lossy().into_owned(),
+            mime_type: format.to_mime_type().into(),
+            data: encode_base64(&bytes),
+            width: image.width(),
+            height: image.height(),
+        },
+        preview(&image),
+    ))
+}
+
+fn decode_message_image(bytes: &[u8], mime_type: &str) -> Option<DynamicImage> {
+    let format =
+        ImageFormat::from_mime_type(mime_type).or_else(|| image::guess_format(bytes).ok())?;
+    decode(Cursor::new(bytes), format).ok()
+}
+
+pub(super) fn decode_attachment_image_bytes(
+    attachment: &ImageAttachment,
+) -> Option<(&'static str, Vec<u8>)> {
+    let bytes = decode_base64(&attachment.data)?;
+    let ext = match ImageFormat::from_mime_type(&attachment.mime_type) {
+        Some(ImageFormat::Jpeg) => "jpg",
+        Some(ImageFormat::WebP) => "webp",
+        Some(ImageFormat::Gif) => "gif",
+        Some(ImageFormat::Bmp) => "bmp",
+        _ => "png",
+    };
+    Some((ext, bytes))
 }
 
 fn prepare_image(name: String, image: DynamicImage) -> Result<DraftKind> {
     let image = if image.width() > MAX_IMAGE_EDGE || image.height() > MAX_IMAGE_EDGE {
-        image.resize(MAX_IMAGE_EDGE, MAX_IMAGE_EDGE, FilterType::Triangle)
+        image.resize(MAX_IMAGE_EDGE, MAX_IMAGE_EDGE, FilterType::CatmullRom)
     } else {
         image
     };
@@ -298,7 +374,13 @@ fn prepare_image(name: String, image: DynamicImage) -> Result<DraftKind> {
 }
 
 fn preview(image: &DynamicImage) -> Arc<RenderImage> {
-    let mut bgra = image.thumbnail(256, 256).into_rgba8();
+    let mut bgra = if image.width() > MAX_IMAGE_EDGE || image.height() > MAX_IMAGE_EDGE {
+        image
+            .resize(MAX_IMAGE_EDGE, MAX_IMAGE_EDGE, FilterType::CatmullRom)
+            .into_rgba8()
+    } else {
+        image.to_rgba8()
+    };
     for pixel in bgra.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
@@ -459,73 +541,420 @@ impl Workspace {
         let id = draft.id;
         let slug = slug.to_owned();
         let theme = cx.theme();
+        let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
         let name = match &draft.kind {
             DraftKind::Image(image, _) => &image.name,
             DraftKind::File(file, _) => &file.name,
         };
-        let remove = Button::new(SharedString::from(format!("remove-attachment-{id}")))
-            .ghost()
-            .icon(Icon::new(gpui::assets::IconName::X).with_size(px(11.)))
-            .size(px(20.))
-            .rounded_md()
-            .accessibility_label(format!("移除附件 · {name}"))
-            .tooltip("移除附件")
-            .on_click(cx.listener(move |s, _, _, cx| {
-                if let Some(chat) = s.chats.tasks.get_mut(&slug) {
-                    chat.draft_attachments
-                        .retain(|attachment| attachment.id != id);
-                    chat.attachment_error = None;
-                    cx.notify();
-                }
-            }));
-        let tile = div()
-            .id(SharedString::from(format!("draft-attachment-{id}")))
-            .role(Role::Group)
-            .aria_label(name.clone())
-            .rounded_md()
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.secondary)
-            .flex_shrink_0();
+        let remove_label = format!("移除附件 · {name}");
         match &draft.kind {
             DraftKind::Image(image, preview) => {
-                let tip = format!("{name}（{}×{}）", image.width, image.height);
-                tile.relative()
-                    .size(px(58.))
-                    .overflow_hidden()
+                let tip = format!("{name}（{}×{}）· 点击查看大图", image.width, image.height);
+                let remove_slug = slug.clone();
+                let preview_slug = slug.clone();
+                let preview_id = id;
+                div()
+                    .id(SharedString::from(format!("draft-attachment-{id}")))
+                    .role(Role::Group)
+                    .aria_label(name.clone())
+                    .relative()
+                    .pt(px(6.))
+                    .pr(px(6.))
+                    .flex_shrink_0()
                     .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
                     .child(
-                        img(preview.clone())
-                            .size_full()
-                            .object_fit(ObjectFit::Contain),
+                        div()
+                            .id(SharedString::from(format!("draft-image-frame-{id}")))
+                            .size(px(62.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(12.))
+                            .border_1()
+                            .border_color(surfaces.accent_edge)
+                            .bg(surfaces.card)
+                            .shadow_xs()
+                            .cursor_pointer()
+                            .hover(|s| s.border_color(theme.ring))
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                let Some(chat) = s.chats.tasks.get(&preview_slug) else {
+                                    return;
+                                };
+                                let mut items = Vec::new();
+                                let mut active_index = 0usize;
+                                for item in &chat.draft_attachments {
+                                    if let DraftKind::Image(img_meta, render) = &item.kind {
+                                        if item.id == preview_id {
+                                            active_index = items.len();
+                                        }
+                                        items.push(ImagePreviewItem {
+                                            image: render.clone(),
+                                            title: img_meta.name.clone(),
+                                            dimensions: Some((img_meta.width, img_meta.height)),
+                                        });
+                                    }
+                                }
+                                if !items.is_empty() {
+                                    s.click(
+                                        Click::OpenImagePreview(ImagePreview {
+                                            items,
+                                            index: active_index,
+                                        }),
+                                        w,
+                                        cx,
+                                    );
+                                }
+                            }))
+                            .child(
+                                img(preview.clone())
+                                    .w(px(56.))
+                                    .h(px(56.))
+                                    .rounded(px(9.))
+                                    .object_fit(ObjectFit::Cover),
+                            ),
                     )
                     .child(
                         div()
+                            .id(SharedString::from(format!("remove-attachment-{id}")))
+                            .role(Role::Button)
+                            .aria_label(remove_label)
                             .absolute()
-                            .top(px(2.))
-                            .right(px(2.))
-                            .rounded_md()
-                            .bg(theme.background)
-                            .child(remove),
+                            .top_0()
+                            .right_0()
+                            .size(px(18.))
+                            .rounded_full()
+                            .bg(surfaces.card)
+                            .border_1()
+                            .border_color(surfaces.accent_edge)
+                            .shadow_xs()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .text_color(theme.muted_foreground)
+                            .hover(|s| {
+                                s.bg(theme.danger)
+                                    .border_color(theme.danger)
+                                    .text_color(theme.danger_foreground)
+                            })
+                            .tooltip(|w, cx| Tooltip::new("移除附件").build(w, cx))
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                cx.stop_propagation();
+                                if let Some(chat) = s.chats.tasks.get_mut(&remove_slug) {
+                                    chat.draft_attachments
+                                        .retain(|attachment| attachment.id != id);
+                                    chat.attachment_error = None;
+                                    cx.notify();
+                                }
+                            }))
+                            .child(Icon::new(gpui::assets::IconName::X).with_size(px(10.))),
                     )
                     .into_any_element()
             }
             DraftKind::File(..) => {
                 let tip = name.clone();
-                tile.flex()
+                let remove_slug = slug.clone();
+                div()
+                    .id(SharedString::from(format!("draft-attachment-{id}")))
+                    .role(Role::Group)
+                    .aria_label(name.clone())
+                    .flex()
                     .items_center()
-                    .h(px(32.))
-                    .max_w(px(216.))
-                    .pl_2()
-                    .pr_1()
-                    .gap_1p5()
+                    .flex_shrink_0()
+                    .h(px(36.))
+                    .max_w(px(228.))
+                    .pl_1p5()
+                    .pr_1p5()
+                    .gap_2()
+                    .rounded(px(11.))
+                    .border_1()
+                    .border_color(surfaces.accent_edge)
+                    .bg(surfaces.card)
                     .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
-                    .child(Icon::new(IconName::FileText).small().flex_shrink_0())
-                    .child(div().min_w_0().truncate().text_sm().child(name.clone()))
-                    .child(remove.flex_shrink_0())
+                    .child(
+                        row()
+                            .size(px(24.))
+                            .rounded(px(7.))
+                            .flex_shrink_0()
+                            .justify_center()
+                            .bg(theme.primary.opacity(0.12))
+                            .child(
+                                Icon::new(IconName::FileText)
+                                    .with_size(px(13.))
+                                    .text_color(theme.primary),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.foreground)
+                            .child(name.clone()),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("remove-attachment-{id}")))
+                            .role(Role::Button)
+                            .aria_label(remove_label)
+                            .size(px(20.))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .text_color(theme.muted_foreground)
+                            .hover(|s| s.bg(surfaces.over).text_color(theme.foreground))
+                            .tooltip(|w, cx| Tooltip::new("移除附件").build(w, cx))
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                cx.stop_propagation();
+                                if let Some(chat) = s.chats.tasks.get_mut(&remove_slug) {
+                                    chat.draft_attachments
+                                        .retain(|attachment| attachment.id != id);
+                                    chat.attachment_error = None;
+                                    cx.notify();
+                                }
+                            }))
+                            .child(Icon::new(gpui::assets::IconName::X).with_size(px(11.))),
+                    )
                     .into_any_element()
             }
         }
+    }
+
+    pub(in crate::ui) fn image_preview_modal(
+        &self,
+        surfaces: &Surfaces,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let preview = self.image_preview.as_ref()?;
+        let total = preview.items.len();
+        let current = preview.items.get(preview.index)?;
+        let theme = cx.theme();
+        let dark = theme.is_dark();
+        let backdrop = Hsla::from(rgba(if dark { 0x050712c2 } else { 0x10182b66 }));
+
+        let viewport = window.viewport_size();
+        let vp_w = f32::from(viewport.width);
+        let vp_h = f32::from(viewport.height);
+        let modal_w = (vp_w * 0.86).clamp(360.0, 1120.0);
+        let modal_h = (vp_h * 0.84).clamp(300.0, 820.0);
+        let header_h = 48.0_f32;
+        let stage_w = (modal_w - 2.0).max(200.0);
+        let stage_h = (modal_h - header_h - 2.0).max(160.0);
+        let avail_w = (stage_w - 32.0).max(120.0);
+        let avail_h = (stage_h - 32.0).max(120.0);
+
+        let intrinsic = current.image.size(0);
+        let (img_w, img_h) = current.dimensions.unwrap_or((
+            u32::from(intrinsic.width).max(1),
+            u32::from(intrinsic.height).max(1),
+        ));
+        let scale_factor = window.scale_factor().max(1.0);
+        let logical_w = (img_w.max(1)) as f32 / scale_factor;
+        let logical_h = (img_h.max(1)) as f32 / scale_factor;
+        let fit_scale = (avail_w / logical_w).min(avail_h / logical_h).min(1.0);
+        let draw_w = (logical_w * fit_scale).max(1.0);
+        let draw_h = (logical_h * fit_scale).max(1.0);
+        let title_tip = current.title.clone();
+
+        Some(
+            div()
+                .id("image-preview-backdrop")
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_5()
+                .bg(backdrop)
+                .occlude()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|s, _, w, cx| {
+                        s.click(Click::CloseImagePreview, w, cx);
+                    }),
+                )
+                .child(
+                    col()
+                        .id("image-preview-card")
+                        .role(Role::Dialog)
+                        .aria_label(format!("大图预览 · {}", current.title))
+                        .w(px(modal_w))
+                        .h(px(modal_h))
+                        .rounded(px(18.))
+                        .bg(surfaces.card)
+                        .border_1()
+                        .border_color(surfaces.accent_edge)
+                        .shadow(Surfaces::pane_shadow(cx))
+                        .overflow_hidden()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            row()
+                                .h(px(header_h))
+                                .px_4()
+                                .gap_2()
+                                .items_center()
+                                .justify_between()
+                                .border_b_1()
+                                .border_color(surfaces.line)
+                                .flex_shrink_0()
+                                .child(
+                                    row()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .id("image-preview-title")
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.foreground)
+                                                .tooltip(move |w, cx| {
+                                                    Tooltip::new(title_tip.clone()).build(w, cx)
+                                                })
+                                                .child(current.title.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px_2()
+                                                .py(px(1.5))
+                                                .rounded_full()
+                                                .bg(surfaces.over)
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(format!("{img_w} × {img_h}")),
+                                        ),
+                                )
+                                .child(
+                                    row()
+                                        .flex_shrink_0()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .when(total > 1, |d| {
+                                            d.child(
+                                                row()
+                                                    .p(px(2.))
+                                                    .gap_0p5()
+                                                    .items_center()
+                                                    .rounded_full()
+                                                    .bg(surfaces.over)
+                                                    .border_1()
+                                                    .border_color(surfaces.line)
+                                                    .child(
+                                                        Button::new("image-preview-prev")
+                                                            .ghost()
+                                                            .icon(IconName::ChevronLeft)
+                                                            .size(px(24.))
+                                                            .rounded_full()
+                                                            .accessibility_label("上一张")
+                                                            .tooltip("上一张")
+                                                            .on_click(cx.listener(
+                                                                |s, _, w, cx| {
+                                                                    s.click(
+                                                                        Click::StepImagePreview(-1),
+                                                                        w,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .px_1p5()
+                                                            .text_xs()
+                                                            .text_color(theme.muted_foreground)
+                                                            .child(format!(
+                                                                "{} / {total}",
+                                                                preview.index + 1
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        Button::new("image-preview-next")
+                                                            .ghost()
+                                                            .icon(IconName::ChevronRight)
+                                                            .size(px(24.))
+                                                            .rounded_full()
+                                                            .accessibility_label("下一张")
+                                                            .tooltip("下一张")
+                                                            .on_click(cx.listener(
+                                                                |s, _, w, cx| {
+                                                                    s.click(
+                                                                        Click::StepImagePreview(1),
+                                                                        w,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    ),
+                                            )
+                                        })
+                                        .child(
+                                            Button::new("image-preview-close")
+                                                .ghost()
+                                                .icon(gpui::assets::IconName::X)
+                                                .size(px(28.))
+                                                .rounded(px(8.))
+                                                .accessibility_label("关闭预览")
+                                                .tooltip("关闭预览（Esc）")
+                                                .on_click(cx.listener(|s, _, w, cx| {
+                                                    s.click(Click::CloseImagePreview, w, cx);
+                                                })),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w(px(stage_w))
+                                .h(px(stage_h))
+                                .rounded_b(px(17.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(surfaces.inset)
+                                .child(
+                                    img(current.image.clone())
+                                        .w(px(draw_w))
+                                        .h(px(draw_h))
+                                        .rounded(px(10.))
+                                        .object_fit(ObjectFit::Contain)
+                                        .with_animation(
+                                            ("image-preview-img-fade", preview.index),
+                                            Animation::new(Duration::from_millis(130)),
+                                            |el, t| {
+                                                let ease = 1. - (1. - t).powi(3);
+                                                el.opacity(0.35 + 0.65 * ease)
+                                            },
+                                        ),
+                                ),
+                        )
+                        .with_animation(
+                            "image-preview-card-enter",
+                            Animation::new(Duration::from_millis(190)),
+                            |el, t| {
+                                let ease = 1. - (1. - t).powi(3);
+                                el.mt(px(10. * (1. - ease))).opacity(ease)
+                            },
+                        ),
+                )
+                .with_animation(
+                    "image-preview-backdrop-enter",
+                    Animation::new(Duration::from_millis(150)),
+                    move |el, t| {
+                        let ease = 1. - (1. - t).powi(3);
+                        el.bg(backdrop.opacity(backdrop.a * ease))
+                    },
+                )
+                .into_any_element(),
+        )
     }
 }
 
@@ -566,6 +995,27 @@ mod tests {
         let decoded = image::load_from_memory(&decode_base64(&image.data).unwrap()).unwrap();
         assert_eq!(*decoded.to_rgba8().get_pixel(0, 0), Rgba([255, 0, 0, 255]));
         assert!(render_image(image).is_some());
+    }
+
+    #[test]
+    fn preview_keeps_full_resolution_up_to_max_edge() {
+        let mut png = Cursor::new(Vec::new());
+        DynamicImage::new_rgb8(640, 400)
+            .write_to(&mut png, ImageFormat::Png)
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (drafts, error) = prepare(
+            vec![AttachmentSource::EncodedImage(
+                png.into_inner(),
+                ImageFormat::Png,
+            )],
+            dir.path(),
+            0,
+        );
+        assert!(error.is_none(), "{error:?}");
+        let (_, previews) = payload(&drafts);
+        let size = previews[0].size(0);
+        assert_eq!((u32::from(size.width), u32::from(size.height)), (640, 400));
     }
 
     #[test]

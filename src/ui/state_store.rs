@@ -100,6 +100,12 @@ fn titlebar_visible(window: Bounds<Pixels>, display: Bounds<Pixels>) -> bool {
         && window.origin.y < d_bottom - px(40.)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct CachedModelChoice {
+    pub value: String,
+    pub name: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct UiState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -110,6 +116,8 @@ pub(crate) struct UiState {
     pub expanded_projects: BTreeSet<PathBuf>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub drafts: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub known_models: BTreeMap<String, Vec<CachedModelChoice>>,
 }
 
 impl UiState {
@@ -145,6 +153,21 @@ impl UiState {
             self.drafts.insert(slug.to_owned(), text.to_owned());
             true
         }
+    }
+
+    pub(crate) fn set_known_models(
+        &mut self,
+        provider_key: &str,
+        choices: Vec<CachedModelChoice>,
+    ) -> bool {
+        if choices.is_empty() {
+            return false;
+        }
+        if self.known_models.get(provider_key) == Some(&choices) {
+            return false;
+        }
+        self.known_models.insert(provider_key.to_owned(), choices);
+        true
     }
 }
 

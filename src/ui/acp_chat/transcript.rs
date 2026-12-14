@@ -47,6 +47,12 @@ impl Default for Transcript {
     }
 }
 
+const MESSAGE_FOOTER_HEIGHT: Pixels = px(28.);
+
+fn tail_is_agent_message(entries: &[Entry]) -> bool {
+    matches!(entries.last(), Some(Entry::Message(RoleInChat::Agent, ..)))
+}
+
 impl Transcript {
     pub(super) fn sync(&mut self, entries: &[Entry], running: bool) {
         let old_rows = self.row_starts.len();
@@ -60,7 +66,11 @@ impl Transcript {
         }
         self.indexed_entries = entries.len();
         let previous = self.list.item_count();
-        let count = self.row_starts.len() + usize::from(running);
+        // When the trailing entry is already an Agent message, the live thinking/replying
+        // indicator renders inline inside that message's fixed-height footer slot so finishing
+        // a turn causes zero row-count or vertical-height shift.
+        let trailing_thinking = running && !tail_is_agent_message(entries);
+        let count = self.row_starts.len() + usize::from(trailing_thinking);
         if count != previous || self.row_starts.len() != old_rows {
             self.list.splice(old_rows..previous, count - old_rows);
         }
@@ -114,6 +124,7 @@ pub(super) struct MessageDetails {
     pub(super) elapsed: Option<Duration>,
     pub(super) steer: Option<SteerStatus>,
     pub(super) images: Vec<Arc<RenderImage>>,
+    pub(super) image_attachments: Vec<ImageAttachment>,
 }
 
 impl From<ReplyTiming> for MessageDetails {
@@ -123,7 +134,7 @@ impl From<ReplyTiming> for MessageDetails {
                 .map(|time| time.with_timezone(&chrono::Local)),
             elapsed: Some(timing.elapsed),
             steer: None,
-            images: Vec::new(),
+            ..Self::default()
         }
     }
 }
@@ -220,7 +231,23 @@ impl Tool {
 impl Chat {
     pub(super) fn restore_reply_timings(&mut self, timings: ReplyTimings) {
         let mut latest = self.last_activity_at;
+        let mut user_occurrences: HashMap<[u8; 32], usize> = HashMap::new();
         for entry in &mut self.entries {
+            if let Entry::Message(RoleInChat::User, _, text, details) = entry {
+                let key = user_image_key(text, &mut user_occurrences);
+                if details.as_ref().is_none_or(|d| d.images.is_empty()) {
+                    let (image_attachments, images): (Vec<_>, Vec<_>) = timings
+                        .user_image_paths(&key)
+                        .iter()
+                        .filter_map(|path| attachments::load_message_image(path))
+                        .unzip();
+                    if !images.is_empty() {
+                        let details = details.get_or_insert_with(MessageDetails::default);
+                        details.images = images;
+                        details.image_attachments = image_attachments;
+                    }
+                }
+            }
             if let Some(key) = self.reply_keys.key(entry)
                 && let Entry::Message(RoleInChat::Agent, _, _, Some(details)) = entry
                 && let Some(timing) = timings.get(&key)
@@ -236,6 +263,63 @@ impl Chat {
         }
         self.last_activity_at = latest;
         self.reply_timings = Some(timings);
+    }
+
+    pub(super) fn record_user_images(&mut self) {
+        let (Some(timings), Some(Entry::Message(RoleInChat::User, _, text, Some(details)))) =
+            (self.reply_timings.as_mut(), self.entries.last())
+        else {
+            return;
+        };
+        if details.image_attachments.is_empty() {
+            return;
+        }
+        let target = text.trim();
+        let occurrence = self
+            .entries
+            .iter()
+            .filter(|entry| {
+                matches!(entry, Entry::Message(RoleInChat::User, _, text, _) if text.trim() == target)
+            })
+            .count()
+            .max(1);
+        let key = format!("{:x}:{occurrence}", Sha256::digest(target.as_bytes()));
+        let decoded: Vec<(&str, Vec<u8>)> = details
+            .image_attachments
+            .iter()
+            .filter_map(attachments::decode_attachment_image_bytes)
+            .collect();
+        if !decoded.is_empty()
+            && let Err(error) = timings.record_user_images(key, &decoded)
+        {
+            self.timing_error = Some(format!("{error:#}"));
+        }
+    }
+
+    pub(super) fn user_image(
+        &mut self,
+        id: Option<String>,
+        attachment: ImageAttachment,
+        image: Arc<RenderImage>,
+    ) {
+        if let Some(Entry::Message(RoleInChat::User, key, _, details)) = self.entries.last_mut()
+            && *key == id
+        {
+            let details = details.get_or_insert_with(MessageDetails::default);
+            details.images.push(image);
+            details.image_attachments.push(attachment);
+            return;
+        }
+        self.entries.push(Entry::Message(
+            RoleInChat::User,
+            id,
+            String::new(),
+            Some(MessageDetails {
+                images: vec![image],
+                image_attachments: vec![attachment],
+                ..MessageDetails::default()
+            }),
+        ));
     }
 
     pub(super) fn mark_acp_history_replies(&mut self) {
@@ -286,7 +370,18 @@ impl Chat {
             return;
         }
         // Explicit message IDs can span intervening tool notifications in one turn.
-        let previous = if id.is_some() && role != RoleInChat::User {
+        let prev_is_image_only_user = matches!(
+            self.entries.last(),
+            Some(Entry::Message(RoleInChat::User, None, body, Some(details)))
+                if body.is_empty() && !details.images.is_empty()
+        );
+        let starts_new_prefixed_user = role == RoleInChat::User
+            && id.is_none()
+            && !prev_is_image_only_user
+            && (text.starts_with("[yi-code CLI]\n") || text.starts_with("[yi-code CLI]\r\n"));
+        let previous = if starts_new_prefixed_user {
+            None
+        } else if id.is_some() && role != RoleInChat::User {
             self.entries
                 .iter_mut()
                 .rev()
@@ -300,7 +395,14 @@ impl Chat {
             && id == *key
         {
             body.push_str(&text);
+            if role == RoleInChat::User {
+                strip_user_cli_prefix(body);
+            }
         } else {
+            let mut text = text;
+            if role == RoleInChat::User {
+                strip_user_cli_prefix(&mut text);
+            }
             self.entries.push(Entry::Message(role, id, text, None));
         }
     }
@@ -359,7 +461,13 @@ impl Workspace {
     ) -> Stateful<Div> {
         let starts = &chat.transcript.row_starts;
         let search_match = self.chats.search_match_state(row_index);
-        let content = chat_column().when(row_index > 0, |d| d.pt_2());
+        let content = chat_column()
+            .when(row_index > 0, |d| d.pt_2())
+            .when(row_index == 0, |d| {
+                d.when_some(chat.fork_context.as_ref(), |d, fork| {
+                    d.child(self.fork_history_card(slug, fork, chat.fork_expanded, cx))
+                })
+            });
         let content = if let Some(&first) = starts.get(row_index) {
             if let Entry::Message(role, _, text, timing) = &chat.entries[first] {
                 content.child(self.chat_message(
@@ -389,19 +497,7 @@ impl Workspace {
             }
         } else {
             content.when_some(chat.active_turn.as_ref(), |d, turn| {
-                d.child(
-                    row()
-                        .id("chat-thinking")
-                        .py_2()
-                        .gap_2()
-                        .child(loading_bars(cx.theme().ring, 0.5))
-                        .child(
-                            label("chat-thinking-label", chat.turn_status(turn))
-                                .text_sm()
-                                .text_color(cx.theme().muted_foreground),
-                        )
-                        .child(hint(elapsed_label(turn.started_at.elapsed()), cx)),
-                )
+                d.child(render_thinking_footer(chat, turn, cx))
             })
         };
         div()
@@ -413,6 +509,284 @@ impl Workspace {
                     .border_color(cx.theme().ring.opacity(0.45))
                     .bg(cx.theme().ring.opacity(0.04))
             }))
+    }
+
+    fn fork_history_card(
+        &self,
+        slug: &str,
+        fork: &ForkSeed,
+        expanded: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
+        let toggle_slug = slug.to_owned();
+        let origin_jump = fork.origin_slug.as_ref().filter(|origin| {
+            self.view
+                .library
+                .sessions()
+                .any(|session| session.slug == **origin)
+        });
+        col()
+            .w_full()
+            .min_w_0()
+            .pb_3()
+            .gap_2p5()
+            .child(
+                col()
+                    .id("fork-history-card")
+                    .w_full()
+                    .min_w_0()
+                    .rounded(px(12.))
+                    .bg(surfaces.over.opacity(0.42))
+                    .border_1()
+                    .border_color(surfaces.accent_edge)
+                    .p_2()
+                    .gap_2()
+                    .child(
+                        row()
+                            .w_full()
+                            .min_w_0()
+                            .justify_between()
+                            .gap_2()
+                            .px_1()
+                            .child(
+                                row()
+                                    .id("fork-history-toggle-head")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1p5()
+                                    .cursor_pointer()
+                                    .tooltip({
+                                        let tip = format!(
+                                            "分叉自「{}」· 继承 {} 条历史",
+                                            fork.origin_name, fork.message_count
+                                        );
+                                        move |window, cx| Tooltip::new(tip.clone()).build(window, cx)
+                                    })
+                                    .on_click(cx.listener({
+                                        let slug = toggle_slug.clone();
+                                        move |s, _, w, cx| {
+                                            s.click(
+                                                Click::Chat(ChatAction::ToggleForkHistory(
+                                                    slug.clone(),
+                                                )),
+                                                w,
+                                                cx,
+                                            );
+                                        }
+                                    }))
+                                    .child(
+                                        Icon::new(gpui::assets::IconName::GitBranch)
+                                            .with_size(px(14.))
+                                            .text_color(cx.theme().ring)
+                                            .flex_shrink_0(),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(cx.theme().foreground)
+                                            .child(format!("分叉自「{}」", fork.origin_name)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px_1p5()
+                                            .py(px(1.))
+                                            .rounded_full()
+                                            .bg(surfaces.tint)
+                                            .border_1()
+                                            .border_color(surfaces.accent_edge)
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(cx.theme().ring)
+                                            .child(format!("继承 {} 条历史", fork.message_count)),
+                                    ),
+                            )
+                            .child(
+                                row()
+                                    .flex_shrink_0()
+                                    .gap_1()
+                                    .when_some(origin_jump.cloned(), |r, origin_slug| {
+                                        r.child(
+                                            Button::new("fork-open-origin")
+                                                .ghost()
+                                                .xsmall()
+                                                .h(px(22.))
+                                                .px_1p5()
+                                                .rounded(px(6.))
+                                                .tooltip("跳转到原会话")
+                                                .accessibility_label("跳转到原会话")
+                                                .child(
+                                                    row()
+                                                        .gap_0p5()
+                                                        .text_size(px(11.))
+                                                        .text_color(surfaces.soft)
+                                                        .child("原会话")
+                                                        .child(
+                                                            Icon::new(
+                                                                gpui::assets::IconName::ArrowUpRight,
+                                                            )
+                                                            .with_size(px(11.)),
+                                                        ),
+                                                )
+                                                .on_click(cx.listener(move |s, _, w, cx| {
+                                                    s.click(
+                                                        Click::Chat(ChatAction::OpenForkOrigin(
+                                                            origin_slug.clone(),
+                                                        )),
+                                                        w,
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new("fork-toggle-history")
+                                            .ghost()
+                                            .xsmall()
+                                            .h(px(22.))
+                                            .px_1p5()
+                                            .rounded(px(6.))
+                                            .tooltip(if expanded {
+                                                "收起继承的历史对话"
+                                            } else {
+                                                "展开查看继承的历史对话"
+                                            })
+                                            .accessibility_label(if expanded {
+                                                "收起分叉历史"
+                                            } else {
+                                                "展开分叉历史"
+                                            })
+                                            .child(
+                                                row()
+                                                    .gap_0p5()
+                                                    .text_size(px(11.))
+                                                    .text_color(cx.theme().ring)
+                                                    .child(if expanded {
+                                                        "收起"
+                                                    } else {
+                                                        "查看历史"
+                                                    })
+                                                    .child(
+                                                        Icon::new(if expanded {
+                                                            IconName::ChevronUp
+                                                        } else {
+                                                            IconName::ChevronDown
+                                                        })
+                                                        .with_size(px(12.)),
+                                                    ),
+                                            )
+                                            .on_click(cx.listener(move |s, _, w, cx| {
+                                                s.click(
+                                                    Click::Chat(ChatAction::ToggleForkHistory(
+                                                        toggle_slug.clone(),
+                                                    )),
+                                                    w,
+                                                    cx,
+                                                );
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .when(expanded, |card| {
+                        let turns_list = col()
+                            .w_full()
+                            .min_w_0()
+                            .gap_1p5()
+                            .when(fork.omitted_count > 0, |c| {
+                                c.child(
+                                    div()
+                                        .px_2()
+                                        .text_size(px(11.))
+                                        .text_color(surfaces.mut_fg)
+                                        .child(format!(
+                                            "已省略最早 {} 条较早历史（超出上下文预览上限）",
+                                            fork.omitted_count
+                                        )),
+                                )
+                            })
+                            .children(fork.turns.iter().enumerate().map(|(idx, turn)| {
+                                let is_user = turn.speaker == "用户";
+                                col()
+                                    .w_full()
+                                    .min_w_0()
+                                    .p_2()
+                                    .gap_1()
+                                    .rounded(px(8.))
+                                    .bg(surfaces.inset)
+                                    .border_1()
+                                    .border_color(surfaces.line)
+                                    .child(
+                                        row().gap_1p5().child(
+                                            div()
+                                                .px_1p5()
+                                                .py(px(1.))
+                                                .rounded_full()
+                                                .bg(if is_user {
+                                                    surfaces.tint
+                                                } else {
+                                                    surfaces.over
+                                                })
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(if is_user {
+                                                    cx.theme().ring
+                                                } else {
+                                                    surfaces.sub
+                                                })
+                                                .child(turn.speaker.clone()),
+                                        ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .line_height(rems(1.45))
+                                            .text_color(surfaces.soft)
+                                            .child(
+                                                TextView::markdown(
+                                                    SharedString::from(format!(
+                                                        "fork-turn-md-{slug}-{idx}"
+                                                    )),
+                                                    turn.body.clone(),
+                                                )
+                                                .markdown_extensions(crate::ui::math::extensions())
+                                                .style(
+                                                    TextViewStyle::default()
+                                                        .paragraph_gap(rems(0.4))
+                                                        .table(
+                                                            StyleRefinement::default()
+                                                                .bg(surfaces.over),
+                                                        ),
+                                                )
+                                                .scrollable(false)
+                                                .selectable(true),
+                                            ),
+                                    )
+                            }));
+                        card.child(div().h(px(1.)).mx_1().bg(surfaces.line))
+                            .child(turns_list)
+                    }),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap_2()
+                    .px_1()
+                    .child(div().flex_1().h(px(1.)).bg(surfaces.line))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(11.))
+                            .text_color(surfaces.mut_fg)
+                            .child("以下为分叉后的新对话"),
+                    )
+                    .child(div().flex_1().h(px(1.)).bg(surfaces.line)),
+            )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -455,24 +829,96 @@ impl Workspace {
         } else {
             base.w_full()
         };
+        let bot_sender_name = (!is_user && is_turn_first_agent_message(&chat.entries, index))
+            .then(|| {
+                self.view
+                    .library
+                    .session_workspace(slug)
+                    .and_then(|(_, _, task)| task.bot_id)
+                    .and_then(|id| self.view.library.global_bot(id))
+                    .map(|bot| bot.name.clone())
+            })
+            .flatten();
         let message = message
+            .when_some(bot_sender_name, |d, bot_name| {
+                let theme = cx.theme();
+                d.child(
+                    row()
+                        .items_center()
+                        .gap_1p5()
+                        .pb_0p5()
+                        .child(
+                            row()
+                                .size(px(18.))
+                                .flex_shrink_0()
+                                .justify_center()
+                                .rounded(px(6.))
+                                .bg(theme.primary.opacity(0.14))
+                                .child(
+                                    Icon::new(gpui::assets::IconName::Bot)
+                                        .with_size(px(11.))
+                                        .text_color(theme.primary),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.foreground.opacity(0.85))
+                                .child(bot_name),
+                        ),
+                )
+            })
             .when(!images.is_empty(), |d| {
                 d.child(
                     row()
                         .flex_wrap()
                         .gap_1p5()
                         .children(images.iter().enumerate().map(|(img_idx, preview)| {
+                            let all_images = images.to_vec();
                             div()
                                 .id(("user-msg-image", index * 16 + img_idx))
-                                .size(px(88.))
-                                .rounded_md()
-                                .overflow_hidden()
+                                .size(px(94.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(13.))
                                 .border_1()
-                                .border_color(cx.theme().border)
-                                .bg(cx.theme().secondary)
+                                .border_color(surfaces.accent_edge)
+                                .bg(surfaces.card)
+                                .cursor_pointer()
+                                .hover(|s| s.border_color(cx.theme().ring))
+                                .tooltip(|w, cx| Tooltip::new("点击查看大图").build(w, cx))
+                                .on_click(cx.listener(move |s, _, w, cx| {
+                                    let items = all_images
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(i, render)| {
+                                            let sz = render.size(0);
+                                            ImagePreviewItem {
+                                                image: render.clone(),
+                                                title: format!("图片 {}", i + 1),
+                                                dimensions: Some((
+                                                    u32::from(sz.width),
+                                                    u32::from(sz.height),
+                                                )),
+                                            }
+                                        })
+                                        .collect();
+                                    s.click(
+                                        Click::OpenImagePreview(ImagePreview {
+                                            items,
+                                            index: img_idx,
+                                        }),
+                                        w,
+                                        cx,
+                                    );
+                                }))
                                 .child(
                                     img(preview.clone())
-                                        .size_full()
+                                        .w(px(88.))
+                                        .h(px(88.))
+                                        .rounded(px(10.))
                                         .object_fit(gpui::ObjectFit::Cover),
                                 )
                         })),
@@ -532,66 +978,116 @@ impl Workspace {
                         ),
                 )
             });
+        let is_streaming_tail = streaming && index + 1 == chat.entries.len();
+        let show_footer = is_user || is_turn_last_agent_message(&chat.entries, index);
         col()
             .min_w_0()
             .gap_0p5()
             .when(is_user, |d| d.self_end().max_w(relative(0.88)))
             .group(key.clone())
             .child(message)
-            .when(is_user || !streaming, |d| {
-                let footer_focus = window.use_keyed_state(
-                    (ElementId::from(key.clone()), "footer-focus"),
-                    cx,
-                    |_, cx| cx.focus_handle().tab_stop(false),
-                );
-                let busy = self.is_processing();
-                let regen_slug = slug.to_owned();
-                let fork_slug = slug.to_owned();
-                let generation = chat.generation;
-                let can_regenerate = !is_user && find_turn_prompt(&chat.entries, index).is_some();
-                let is_latest_reply = !is_user && is_latest_agent_message(&chat.entries, index);
-                d.child(
-                    row()
-                        .id(("message-footer", index))
-                        .role(Role::Group)
-                        .aria_label("消息操作")
-                        .track_focus(footer_focus.read(cx))
-                        .opacity(0.)
-                        .group_hover(key, |style| style.opacity(1.))
-                        .hover(|style| style.opacity(1.))
-                        .when(window.last_input_was_keyboard(), |d| {
-                            d.in_focus(|style| style.opacity(1.))
-                        })
-                        .gap_1p5()
-                        .map(|row| if is_user { row.self_end() } else { row })
-                        .child(
-                            Clipboard::new(("copy-message", index))
-                                .value(text)
-                                .tooltip("复制消息")
-                                .accessibility_label("复制消息"),
-                        )
-                        .when(can_regenerate, |r| {
-                            r.child(
-                                Button::new(("regenerate-message", index))
+            .map(|d| {
+                if is_streaming_tail {
+                    if let Some(turn) = chat.active_turn.as_ref() {
+                        d.child(render_thinking_footer(chat, turn, cx))
+                    } else {
+                        d.child(div().h(MESSAGE_FOOTER_HEIGHT))
+                    }
+                } else if !show_footer || (!is_user && streaming) {
+                    d
+                } else {
+                    let footer_focus = window.use_keyed_state(
+                        (ElementId::from(key.clone()), "footer-focus"),
+                        cx,
+                        |_, cx| cx.focus_handle().tab_stop(false),
+                    );
+                    let busy = self.is_processing();
+                    let regen_slug = slug.to_owned();
+                    let fork_slug = slug.to_owned();
+                    let generation = chat.generation;
+                    let can_regenerate =
+                        !is_user && find_turn_prompt(&chat.entries, index).is_some();
+                    let is_latest_reply = !is_user && is_latest_agent_message(&chat.entries, index);
+                    let keep_visible = is_latest_reply && chat.active_turn.is_none();
+                    let copy_text = if is_user {
+                        text
+                    } else {
+                        SharedString::from(turn_agent_text(&chat.entries, index))
+                    };
+                    d.child(
+                        row()
+                            .id(("message-footer", index))
+                            .role(Role::Group)
+                            .aria_label("消息操作")
+                            .h(MESSAGE_FOOTER_HEIGHT)
+                            .items_center()
+                            .track_focus(footer_focus.read(cx))
+                            .opacity(if keep_visible { 0.78 } else { 0. })
+                            .group_hover(key, |style| style.opacity(1.))
+                            .hover(|style| style.opacity(1.))
+                            .when(window.last_input_was_keyboard(), |d| {
+                                d.in_focus(|style| style.opacity(1.))
+                            })
+                            .gap_1p5()
+                            .map(|row| if is_user { row.self_end() } else { row })
+                            .child(
+                                Clipboard::new(("copy-message", index))
+                                    .value(copy_text)
+                                    .tooltip("复制消息")
+                                    .accessibility_label("复制消息"),
+                            )
+                            .when(can_regenerate, |r| {
+                                r.child(
+                                    Button::new(("regenerate-message", index))
+                                        .ghost()
+                                        .xsmall()
+                                        .size(px(22.))
+                                        .rounded(px(6.))
+                                        .icon(
+                                            Icon::new(gpui::assets::IconName::RotateCcw)
+                                                .with_size(px(13.)),
+                                        )
+                                        .disabled(busy)
+                                        .tooltip(if is_latest_reply {
+                                            "重新生成回复"
+                                        } else {
+                                            "从此条消息分叉并重新生成"
+                                        })
+                                        .accessibility_label("重新生成回复")
+                                        .on_click(cx.listener(move |s, _, w, cx| {
+                                            s.click(
+                                                Click::Chat(ChatAction::Regenerate(
+                                                    regen_slug.clone(),
+                                                    generation,
+                                                    index,
+                                                )),
+                                                w,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new(("fork-message", index))
                                     .ghost()
                                     .xsmall()
                                     .size(px(22.))
                                     .rounded(px(6.))
                                     .icon(
-                                        Icon::new(gpui::assets::IconName::RotateCcw)
+                                        Icon::new(gpui::assets::IconName::GitBranch)
                                             .with_size(px(13.)),
                                     )
                                     .disabled(busy)
-                                    .tooltip(if is_latest_reply {
-                                        "重新生成回复"
+                                    .tooltip(if is_user {
+                                        "从此条提问分叉出新会话（可修改提问后对比方案）"
                                     } else {
-                                        "从此条消息分叉并重新生成"
+                                        "从这里分叉出新会话（携带此前上下文对比方案）"
                                     })
-                                    .accessibility_label("重新生成回复")
+                                    .accessibility_label("从这里分叉出新会话")
                                     .on_click(cx.listener(move |s, _, w, cx| {
                                         s.click(
-                                            Click::Chat(ChatAction::Regenerate(
-                                                regen_slug.clone(),
+                                            Click::Chat(ChatAction::ForkFrom(
+                                                fork_slug.clone(),
                                                 generation,
                                                 index,
                                             )),
@@ -600,64 +1096,36 @@ impl Workspace {
                                         );
                                     })),
                             )
-                        })
-                        .child(
-                            Button::new(("fork-message", index))
-                                .ghost()
-                                .xsmall()
-                                .size(px(22.))
-                                .rounded(px(6.))
-                                .icon(
-                                    Icon::new(gpui::assets::IconName::GitBranch).with_size(px(13.)),
-                                )
-                                .disabled(busy)
-                                .tooltip(if is_user {
-                                    "从此条提问分叉出新会话（可修改提问后对比方案）"
-                                } else {
-                                    "从这里分叉出新会话（携带此前上下文对比方案）"
-                                })
-                                .accessibility_label("从这里分叉出新会话")
-                                .on_click(cx.listener(move |s, _, w, cx| {
-                                    s.click(
-                                        Click::Chat(ChatAction::ForkFrom(
-                                            fork_slug.clone(),
-                                            generation,
-                                            index,
-                                        )),
-                                        w,
-                                        cx,
-                                    );
-                                })),
-                        )
-                        .when(
-                            timing.is_some_and(|t| t.elapsed.is_some() || t.ended_at.is_some()),
-                            |d| {
-                                d.child(div().w(px(1.)).h(px(12.)).mx_0p5().bg(surfaces.line))
-                                    .child(
-                                        Icon::new(gpui::assets::IconName::Clock)
-                                            .with_size(px(13.))
-                                            .text_color(surfaces.sub),
-                                    )
-                            },
-                        )
-                        .when_some(timing.and_then(|t| t.elapsed), |d, elapsed| {
-                            d.child(hint(elapsed_label(elapsed), cx))
-                        })
-                        .when_some(
-                            timing.and_then(|timing| match timing.steer {
-                                Some(SteerStatus::Pending) => Some("插话待确认".into()),
-                                Some(SteerStatus::Unconfirmed) => Some("插话未确认".into()),
-                                None => timing.ended_at.map(|ended_at| {
-                                    format!(
-                                        "{} {}",
-                                        if is_user { "发送于" } else { "完成于" },
-                                        ended_at.format("%H:%M:%S")
-                                    )
+                            .when(
+                                timing.is_some_and(|t| t.elapsed.is_some() || t.ended_at.is_some()),
+                                |d| {
+                                    d.child(div().w(px(1.)).h(px(12.)).mx_0p5().bg(surfaces.line))
+                                        .child(
+                                            Icon::new(gpui::assets::IconName::Clock)
+                                                .with_size(px(13.))
+                                                .text_color(surfaces.sub),
+                                        )
+                                },
+                            )
+                            .when_some(timing.and_then(|t| t.elapsed), |d, elapsed| {
+                                d.child(hint(elapsed_label(elapsed), cx))
+                            })
+                            .when_some(
+                                timing.and_then(|timing| match timing.steer {
+                                    Some(SteerStatus::Pending) => Some("插话待确认".into()),
+                                    Some(SteerStatus::Unconfirmed) => Some("插话未确认".into()),
+                                    None => timing.ended_at.map(|ended_at| {
+                                        format!(
+                                            "{} {}",
+                                            if is_user { "发送于" } else { "完成于" },
+                                            ended_at.format("%H:%M:%S")
+                                        )
+                                    }),
                                 }),
-                            }),
-                            |d, label| d.child(hint(label, cx)),
-                        ),
-                )
+                                |d, label| d.child(hint(label, cx)),
+                            ),
+                    )
+                }
             })
     }
 
@@ -698,8 +1166,10 @@ impl Workspace {
                 }
             }
         }
+        let is_live_tail =
+            chat.active_turn.is_some() && first + entries.len() == chat.entries.len();
         let title = match (thoughts, tools) {
-            (0, tools) if active_tools == 0 && failed == 0 && interrupted == 0 => {
+            (0, tools) if !is_live_tail && active_tools == 0 && failed == 0 && interrupted == 0 => {
                 format!("已完成 {tools} 项操作")
             }
             (0, tools) => format!("调用 {tools} 个工具"),
@@ -707,16 +1177,16 @@ impl Workspace {
             (thoughts, tools) => format!("思考 {thoughts} 次 · 调用 {tools} 个工具"),
         };
         let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
-        let status_badge: AnyElement = if failed > 0 {
-            Icon::new(gpui::assets::IconName::CircleAlert)
-                .with_size(px(15.))
-                .text_color(surfaces.negative)
-                .into_any_element()
-        } else if active_tools > 0 {
+        let status_badge: AnyElement = if active_tools > 0 || is_live_tail {
             gpui::component::spinner::Spinner::new()
                 .icon(Icon::new(gpui::assets::IconName::LoaderCircle))
                 .with_size(px(15.))
                 .color(cx.theme().ring)
+                .into_any_element()
+        } else if failed > 0 {
+            Icon::new(gpui::assets::IconName::CircleAlert)
+                .with_size(px(15.))
+                .text_color(surfaces.negative)
                 .into_any_element()
         } else {
             Icon::new(gpui::assets::IconName::CircleCheck)
@@ -737,6 +1207,7 @@ impl Workspace {
             .w_auto()
             .mx(-hover_outset)
             .accessibility_label(title.clone())
+            .tooltip(title.clone())
             .child(
                 row()
                     .w_full()
@@ -1023,7 +1494,8 @@ impl Workspace {
             let action = Click::Chat(ChatAction::ToggleTool(chat.generation, id.clone()));
             node = node.child(
                 activity_button(key)
-                    .accessibility_label(accessible)
+                    .accessibility_label(accessible.clone())
+                    .tooltip(accessible)
                     .child(header.child(activity_chevron(progress, cx)))
                     .on_click(cx.listener(move |s, _, w, cx| s.click(action.clone(), w, cx))),
             );
@@ -1037,12 +1509,14 @@ impl Workspace {
                 ));
             }
         } else {
+            let tip = accessible.clone();
             node = node.child(
                 header
                     .id(key)
                     .role(Role::Label)
                     .aria_value(accessible.clone())
-                    .aria_label(accessible),
+                    .aria_label(accessible)
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)),
             );
         }
         node
@@ -1295,6 +1769,22 @@ pub(super) fn elapsed_label(elapsed: Duration) -> String {
     }
 }
 
+fn compact_elapsed_label(elapsed: Duration) -> String {
+    let seconds = elapsed.as_secs();
+    if seconds < 60 {
+        format!("{seconds}秒")
+    } else if seconds < 3600 {
+        format!("{}分{:02}秒", seconds / 60, seconds % 60)
+    } else {
+        format!(
+            "{}小时{:02}分{:02}秒",
+            seconds / 3600,
+            seconds / 60 % 60,
+            seconds % 60
+        )
+    }
+}
+
 fn patch_line(line: &str, cx: &App) -> Div {
     let (fg, bg) = if line.starts_with("+++")
         || line.starts_with("---")
@@ -1415,6 +1905,100 @@ fn tool_details(id: &ToolCallId, tool: &Tool, cx: &App) -> impl IntoElement + us
             .rounded_md()
             .bg(surfaces.card),
         )
+}
+
+fn is_turn_first_agent_message(entries: &[Entry], index: usize) -> bool {
+    if !matches!(
+        entries.get(index),
+        Some(Entry::Message(RoleInChat::Agent, _, text, _)) if !text.trim().is_empty()
+    ) {
+        return false;
+    }
+    for entry in entries[..index].iter().rev() {
+        match entry {
+            Entry::Message(RoleInChat::User, ..) => return true,
+            Entry::Message(RoleInChat::Agent, _, text, _) if !text.trim().is_empty() => {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+fn is_turn_last_agent_message(entries: &[Entry], index: usize) -> bool {
+    if !matches!(
+        entries.get(index),
+        Some(Entry::Message(RoleInChat::Agent, _, text, _)) if !text.trim().is_empty()
+    ) {
+        return false;
+    }
+    for entry in &entries[index + 1..] {
+        match entry {
+            Entry::Message(RoleInChat::User, ..) => return true,
+            Entry::Message(RoleInChat::Agent, _, text, _) if !text.trim().is_empty() => {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+fn turn_agent_text(entries: &[Entry], index: usize) -> String {
+    let start = entries[..index]
+        .iter()
+        .rposition(|entry| matches!(entry, Entry::Message(RoleInChat::User, ..)))
+        .map_or(0, |user_index| user_index + 1);
+    let mut parts = Vec::new();
+    for entry in &entries[start..=index] {
+        if let Entry::Message(RoleInChat::Agent, _, text, _) = entry {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                parts.push(trimmed);
+            }
+        }
+    }
+    parts.join("\n\n")
+}
+
+fn render_thinking_footer(chat: &Chat, turn: &ActiveTurn, cx: &App) -> Stateful<Div> {
+    let surfaces = Surfaces::new(cx);
+    let elapsed = compact_elapsed_label(turn.started_at.elapsed());
+    row()
+        .id("chat-thinking")
+        .h(MESSAGE_FOOTER_HEIGHT)
+        .items_center()
+        .gap_2()
+        .text_sm()
+        .child(loading_bars(cx.theme().ring, 0.5))
+        .child(
+            row()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    label("chat-thinking-label", chat.turn_status(turn)).text_color(surfaces.sub),
+                )
+                .child(div().text_color(surfaces.mut_fg.opacity(0.65)).child("·"))
+                .child(
+                    label("chat-thinking-elapsed", elapsed)
+                        .text_color(surfaces.mut_fg.opacity(0.85)),
+                ),
+        )
+}
+
+fn user_image_key(text: &str, occurrences: &mut HashMap<[u8; 32], usize>) -> String {
+    let digest = Sha256::digest(text.trim().as_bytes());
+    let count = occurrences.entry(digest.into()).or_default();
+    *count += 1;
+    format!("{digest:x}:{count}")
+}
+
+fn strip_user_cli_prefix(body: &mut String) {
+    let stripped = yi_code::cli::user_text(body);
+    if stripped.len() != body.len() {
+        *body = stripped.to_owned();
+    }
 }
 
 #[cfg(test)]
@@ -1593,5 +2177,187 @@ mod tests {
         let t_ranges = super::find_match_ranges(turkish, "test");
         assert_eq!(t_ranges.len(), 1);
         assert_eq!(&turkish[t_ranges[0].clone()], "test");
+    }
+
+    #[test]
+    fn strips_cli_prefix_across_split_user_message_chunks() {
+        use agent_client_protocol::v1::schema::{
+            ContentBlock, ContentChunk, MessageId, ResourceLink, SessionUpdate,
+        };
+
+        let mut chat = Chat::default();
+        let m1 = MessageId::new("m1");
+        chat.update(SessionUpdate::UserMessageChunk(
+            ContentChunk::new(ContentBlock::from(
+                "[yi-code CLI]\n当前会话：workspace_id=w1，session_id=s1\n规则内容\n[",
+            ))
+            .message_id(m1.clone()),
+        ));
+        chat.update(SessionUpdate::UserMessageChunk(
+            ContentChunk::new(ContentBlock::ResourceLink(ResourceLink::new(
+                "/yi-code",
+                "command://yi-code",
+            )))
+            .message_id(m1.clone()),
+        ));
+        chat.update(SessionUpdate::UserMessageChunk(
+            ContentChunk::new(ContentBlock::from(" CLI]\n\n你好啊")).message_id(m1),
+        ));
+
+        let m2 = MessageId::new("m2");
+        chat.update(SessionUpdate::UserMessageChunk(
+            ContentChunk::new(ContentBlock::from("[yi-code CLI]\n规则\n[")).message_id(m2.clone()),
+        ));
+        chat.update(SessionUpdate::UserMessageChunk(
+            ContentChunk::new(ContentBlock::ResourceLink(ResourceLink::new(
+                "/yi-code",
+                "command://yi-code",
+            )))
+            .message_id(m2.clone()),
+        ));
+        chat.update(SessionUpdate::UserMessageChunk(
+            ContentChunk::new(ContentBlock::from(" CLI]\n\n你好")).message_id(m2),
+        ));
+
+        let texts: Vec<&str> = chat
+            .entries
+            .iter()
+            .filter_map(|e| match e {
+                Entry::Message(RoleInChat::User, _, text, _) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, vec!["你好啊", "你好"]);
+    }
+
+    #[test]
+    fn transcript_row_count_stays_stable_when_streaming_reply_completes() {
+        let mut chat = Chat::default();
+        chat.message(RoleInChat::User, None, "你好".into());
+        chat.transcript.sync(&chat.entries, true);
+        // [User, Thinking]
+        assert_eq!(chat.transcript.list.item_count(), 2);
+
+        // Agent starts replying: thinking indicator moves inline into the Agent row's footer,
+        // keeping row count at 2.
+        chat.message(RoleInChat::Agent, None, "你好！".into());
+        chat.transcript.sync(&chat.entries, true);
+        assert_eq!(chat.transcript.list.item_count(), 2);
+
+        // Turn completes: row count remains 2 (zero splice / zero vertical jump).
+        chat.transcript.sync(&chat.entries, false);
+        assert_eq!(chat.transcript.list.item_count(), 2);
+
+        // Multi-step turn with tool call: [User, Agent1, Tool, Thinking] -> [User, Agent1, Tool, Agent2]
+        chat.tool_update(ToolCall::new("t1", "Read file").into());
+        chat.transcript.sync(&chat.entries, true);
+        assert_eq!(chat.transcript.list.item_count(), 4);
+
+        chat.message(RoleInChat::Agent, None, "完成".into());
+        chat.transcript.sync(&chat.entries, true);
+        assert_eq!(chat.transcript.list.item_count(), 4);
+
+        chat.transcript.sync(&chat.entries, false);
+        assert_eq!(chat.transcript.list.item_count(), 4);
+    }
+
+    #[test]
+    fn multi_segment_agent_turn_has_single_footer_and_combined_copy_text() {
+        let entries = vec![
+            Entry::Message(RoleInChat::User, None, "帮我打包".into(), None),
+            Entry::Message(
+                RoleInChat::Agent,
+                Some("m1".into()),
+                "正在编译…".into(),
+                None,
+            ),
+            Entry::Message(
+                RoleInChat::Agent,
+                Some("m2".into()),
+                "编译完成。".into(),
+                None,
+            ),
+            Entry::Message(RoleInChat::User, None, "下一题".into(), None),
+            Entry::Message(RoleInChat::Agent, Some("m3".into()), "好的".into(), None),
+        ];
+
+        assert!(super::is_turn_first_agent_message(&entries, 1));
+        assert!(!super::is_turn_last_agent_message(&entries, 1));
+        assert!(!super::is_turn_first_agent_message(&entries, 2));
+        assert!(super::is_turn_last_agent_message(&entries, 2));
+        assert_eq!(
+            super::turn_agent_text(&entries, 2),
+            "正在编译…\n\n编译完成。"
+        );
+
+        assert!(super::is_turn_first_agent_message(&entries, 4));
+        assert!(super::is_turn_last_agent_message(&entries, 4));
+        assert_eq!(super::turn_agent_text(&entries, 4), "好的");
+    }
+
+    #[test]
+    fn replays_acp_user_image_chunks_and_restores_persisted_user_images() -> anyhow::Result<()> {
+        use agent_client_protocol::v1::schema::{
+            ContentBlock, ContentChunk, ImageContent, SessionUpdate,
+        };
+        use image::{DynamicImage, ImageFormat};
+        use std::io::Cursor;
+
+        let mut png = Cursor::new(Vec::new());
+        DynamicImage::new_rgb8(8, 6).write_to(&mut png, ImageFormat::Png)?;
+        let png_bytes = png.into_inner();
+        let b64 = super::super::composer::encode_base64(&png_bytes);
+
+        // Layer 1: backend replays Image chunk alongside Text chunk on the same user turn.
+        let mut live = Chat::default();
+        live.update(SessionUpdate::UserMessageChunk(ContentChunk::new(
+            ContentBlock::Image(ImageContent::new(b64.clone(), "image/png")),
+        )));
+        live.update(SessionUpdate::UserMessageChunk(ContentChunk::new(
+            ContentBlock::from("[yi-code CLI]\n规则\n[/yi-code CLI]\n\n看看截图"),
+        )));
+        assert_eq!(live.entries.len(), 1);
+        let Entry::Message(RoleInChat::User, _, text, Some(details)) = &live.entries[0] else {
+            panic!("expected user message with image");
+        };
+        assert_eq!(text, "看看截图");
+        assert_eq!(details.images.len(), 1);
+        assert_eq!(details.image_attachments[0].data, b64);
+
+        // Layer 2: backend replays text only -> ReplyTimings restores persisted user image.
+        let dir = tempfile::tempdir()?;
+        let session = SessionId::new("sess-img");
+        let mut saved = Chat {
+            reply_timings: Some(ReplyTimings::load(dir.path(), "task-img", &session)?),
+            ..Chat::default()
+        };
+        saved.add_user_message(
+            "看图说话".into(),
+            Vec::new(),
+            vec![crate::attachment::ImageAttachment {
+                name: "shot.png".into(),
+                mime_type: "image/png".into(),
+                data: b64.clone(),
+                width: 8,
+                height: 6,
+            }],
+            None,
+        );
+
+        let mut reopened = Chat::default();
+        reopened.message(RoleInChat::User, None, "看图说话".into());
+        reopened.restore_reply_timings(ReplyTimings::load(dir.path(), "task-img", &session)?);
+        let Entry::Message(RoleInChat::User, _, _, Some(restored_details)) = &reopened.entries[0]
+        else {
+            panic!("expected restored user image details");
+        };
+        assert_eq!(restored_details.images.len(), 1);
+        assert_eq!(restored_details.image_attachments[0].data, b64);
+        let sz = restored_details.images[0].size(0);
+        assert_eq!((u32::from(sz.width), u32::from(sz.height)), (8, 6));
+
+        ReplyTimings::remove(dir.path(), "task-img")?;
+        assert!(std::fs::read_dir(dir.path())?.next().is_none());
+        Ok(())
     }
 }

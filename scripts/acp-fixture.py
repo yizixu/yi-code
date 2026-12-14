@@ -211,6 +211,34 @@ for line in sys.stdin:
         elif text == "检查配置渲染":
             rich_reply()
             finish()
+        elif text == "任务计划演示":
+            update(
+                "plan",
+                entries=[
+                    {"content": "梳理 ACP v1 与 Codex App-Server 任务计划协议字段", "priority": "medium", "status": "completed"},
+                    {"content": "对接 Codex turn/plan/updated 与 Markdown 计划流式增量", "priority": "medium", "status": "completed"},
+                    {"content": "在对话输入框上方实现统一可折叠任务进度卡片", "priority": "high", "status": "in_progress"},
+                    {"content": "补充多状态自动展开/收起与全链路单测", "priority": "medium", "status": "pending"},
+                    {"content": "编译 Release 版本并验证真实渲染效果", "priority": "low", "status": "pending"},
+                ],
+                _meta={"explanation": "按协议层 -> 状态层 -> 界面层分步推进"},
+            )
+            message("已拆解本次任务为 5 个步骤，当前正在执行第 3 步：**实现统一可折叠任务进度卡片**。")
+            finish()
+        elif text == "任务计划完成":
+            update(
+                "plan",
+                entries=[
+                    {"content": "梳理 ACP v1 与 Codex App-Server 任务计划协议字段", "priority": "medium", "status": "completed"},
+                    {"content": "对接 Codex turn/plan/updated 与 Markdown 计划流式增量", "priority": "medium", "status": "completed"},
+                    {"content": "在对话输入框上方实现统一可折叠任务进度卡片", "priority": "high", "status": "completed"},
+                    {"content": "补充多状态自动展开/收起与全链路单测", "priority": "medium", "status": "completed"},
+                    {"content": "编译 Release 版本并验证真实渲染效果", "priority": "low", "status": "completed"},
+                ],
+                _meta={"explanation": "全部步骤已执行并验证通过"},
+            )
+            message("所有 5 项任务均已完成并通过验证！")
+            finish()
         elif text == "模拟断开":
             sys.exit(0)
         elif text == "取消等待回复":
