@@ -79,6 +79,15 @@ def history(text):
         stream.write(json.dumps(text, ensure_ascii=False) + "\n")
 
 
+def wait_for_gate(name, *, present):
+    path = root / name
+    deadline = time.monotonic() + 300
+    while path.exists() != present:
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"等待验收脚本切换 {name} 超时")
+        time.sleep(0.05)
+
+
 def rich_reply():
     file = str(cwd / "config.toml")
     message("先读取配置，核对当前的超时时间。", "agent_thought_chunk")
@@ -107,7 +116,7 @@ for line in sys.stdin:
         )
         identity = json.loads(identity)["result"]
         assert identity["session_id"] == key
-        record(cli_injected=True, workspace=identity["workspace_id"])
+        record(cli_injected=True, workspace=identity["workspace_id"], instructions=instructions)
         params["prompt"][0]["text"] = text
     record(request=request)
     if method == "initialize":
@@ -165,9 +174,7 @@ for line in sys.stdin:
                 else:
                     message("历史回放 · " + text)
             record(history_replayed=True)
-            deadline = time.monotonic() + 12
-            while (root / "hold-load").exists() and time.monotonic() < deadline:
-                time.sleep(0.05)
+            wait_for_gate("hold-load", present=False)
         frame(id=request_id, result={"configOptions": model_config()})
     elif method == "session/set_config_option":
         assert params["sessionId"] == session and params["configId"] == "test-provider"
@@ -276,17 +283,12 @@ for line in sys.stdin:
             message("原回复正在进行")
             continue
         elif text == "滚动验收":
-            deadline = time.monotonic() + 15
-            while (root / "hold-first-reply").exists() and time.monotonic() < deadline:
-                time.sleep(0.05)
+            wait_for_gate("hold-first-reply", present=False)
             current_model = "deep"
             update("config_option_update", configOptions=model_config())
             for index in range(45):
                 message(f"消息序号 {index:02d}\n\n")
-            deadline = time.monotonic() + 45
-            while (root / "hold-scroll").exists():
-                assert time.monotonic() < deadline
-                time.sleep(0.05)
+            wait_for_gate("hold-scroll", present=False)
             message("滚动验收末段")
             finish()
         elif text in {"允许写入", "拒绝写入", "取消审批", "关窗审批", "断线审批"}:
@@ -305,7 +307,7 @@ for line in sys.stdin:
                     [
                         sys.executable,
                         "-c",
-                        "import sys,time; from pathlib import Path; time.sleep(4); Path(sys.argv[1]).touch()",
+                        "import sys,time; from pathlib import Path; time.sleep(300); Path(sys.argv[1]).touch()",
                         str(marker),
                     ],
                     creationflags=subprocess.CREATE_NO_WINDOW,
@@ -361,10 +363,7 @@ for line in sys.stdin:
                 "队列等待": "continue-queue",
             }.get(text)
             if gate:
-                deadline = time.monotonic() + 20
-                while not (root / gate).exists():
-                    assert time.monotonic() < deadline
-                    time.sleep(0.05)
+                wait_for_gate(gate, present=True)
             message("流式后段 · " + text)
             update(
                 "tool_call_update", toolCallId=f"stream-{prompt}", status="completed"

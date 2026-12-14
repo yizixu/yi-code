@@ -34,7 +34,25 @@ use std::{
 use tokio::{process::Command, sync::oneshot, time::timeout};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use uuid::Uuid;
-use yi_code::cli::{self, HostContext};
+use yi_code::cli::HostContext;
+
+pub struct ChatHost {
+    pub cli: HostContext,
+    pub memory: crate::memory::SessionMemory,
+}
+
+impl ChatHost {
+    pub fn read_memory(&self, events: &async_channel::Sender<Event>) -> Option<String> {
+        match self.memory.prompt_section() {
+            Ok(section) => Some(section),
+            Err(error) => {
+                let _ = events.try_send(Event::PromptError(format!("读取记忆失败：{error:#}")));
+                None
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct SavedSession {
     pub id: SessionId,
@@ -110,6 +128,7 @@ impl ContextUsage {
 
 pub enum Event {
     HistoryLoaded,
+    InjectedPrompt(String),
     Ready(SavedSession, Restore, Option<Vec<SessionConfigOption>>),
     HistoryReply {
         id: String,
@@ -138,7 +157,7 @@ impl Connection {
     pub fn open(
         task: Conversation,
         directory: PathBuf,
-        host: Option<HostContext>,
+        host: Option<ChatHost>,
     ) -> Result<(Self, async_channel::Receiver<Event>)> {
         let (input, commands) = async_channel::unbounded();
         let (events, output) = async_channel::unbounded();
@@ -219,7 +238,7 @@ async fn connect(
     directory: PathBuf,
     commands: async_channel::Receiver<Input>,
     events: &async_channel::Sender<Event>,
-    host: Option<&HostContext>,
+    host: Option<&ChatHost>,
 ) -> Result<()> {
     let (cwd, canonical) = resolve_cwd(&task, &directory)?;
 
@@ -257,7 +276,7 @@ async fn connect(
         }
     };
     if let Some(host) = host {
-        host.configure(&mut command);
+        host.cli.configure(&mut command);
     }
     let job = crate::command::process_job().context("无法创建 ACP 进程作业")?;
     let mut child = Command::from(command)
@@ -293,6 +312,11 @@ async fn connect(
                         && text.text.contains("[yi-code CLI]")
                     {
                         route.saw_cli_prefix = true;
+                        let user_text = yi_code::cli::user_text(&text.text);
+                        if user_text.len() < text.text.len() {
+                            let prefix = &text.text[..text.text.len() - user_text.len()];
+                            let _ = update_events.try_send(Event::InjectedPrompt(prefix.to_owned()));
+                        }
                     }
                     let _ = update_events.try_send(Event::Update(Box::new(event.update)));
                 }
@@ -468,9 +492,7 @@ async fn connect(
             }
             let already_injected = route.lock().unwrap().saw_cli_prefix
                 || (restored && restore == Restore::Resume);
-            let mut cli_prefix = (!already_injected)
-                .then(|| host.map(cli::HostContext::prompt_prefix))
-                .flatten();
+            let mut pending_host = host.filter(|_| !already_injected);
             loop {
                 let input = tokio::select! {
                     biased;
@@ -497,8 +519,14 @@ async fn connect(
                         let _ = events.try_send(Event::ConfigSet(config));
                     }
                     Ok(Input::Prompt(mut text, attachments)) => {
-                        if let Some(prefix) = cli_prefix.take() {
+                        if let Some(host) = pending_host {
+                            let Some(memory) = host.read_memory(events) else {
+                                continue;
+                            };
+                            let prefix = host.cli.prompt_prefix(&memory);
                             text.insert_str(0, &prefix);
+                            let _ = events.try_send(Event::InjectedPrompt(prefix));
+                            pending_host = None;
                         }
                         if let Err(error) = prompt(agent, &wire, &id, text, attachments, &commands, events, &route).await {
                             return Ok(Err(error));

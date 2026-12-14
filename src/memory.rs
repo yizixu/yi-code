@@ -626,19 +626,55 @@ fn replace_memory_file(temp: NamedTempFile, path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub struct BotPromptContext<'a> {
+pub struct SessionMemory {
+    pub store: MemoryStore,
+    pub project: Option<(String, String)>,
+    pub bot: Option<(Uuid, String)>,
+}
+
+impl SessionMemory {
+    pub fn prompt_section(&self) -> Result<String> {
+        let _lock = self.store.lock()?;
+        let global = self.store.read_doc(&MemoryScope::Global)?;
+        let project_doc;
+        let project = if let Some((key, name)) = &self.project {
+            project_doc = self.store.read_doc(&MemoryScope::Project(key.clone()))?;
+            Some(ProjectPromptContext {
+                key,
+                name,
+                doc: &project_doc,
+            })
+        } else {
+            None
+        };
+        let bot_doc;
+        let bot = if let Some((id, name)) = &self.bot {
+            bot_doc = self.store.read_doc(&MemoryScope::Bot(*id))?;
+            Some(BotPromptContext {
+                id: *id,
+                name,
+                doc: &bot_doc,
+            })
+        } else {
+            None
+        };
+        Ok(build_memory_prompt_section(&global, project, bot))
+    }
+}
+
+struct BotPromptContext<'a> {
     pub id: Uuid,
     pub name: &'a str,
     pub doc: &'a MemoryDoc,
 }
 
-pub struct ProjectPromptContext<'a> {
+struct ProjectPromptContext<'a> {
     pub key: &'a str,
     pub name: &'a str,
     pub doc: &'a MemoryDoc,
 }
 
-pub fn build_memory_prompt_section(
+fn build_memory_prompt_section(
     global_doc: &MemoryDoc,
     project: Option<ProjectPromptContext<'_>>,
     bot: Option<BotPromptContext<'_>>,

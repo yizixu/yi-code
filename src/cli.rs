@@ -619,7 +619,6 @@ pub struct HostContext {
     workspace: String,
     session: String,
     persona_section: Option<String>,
-    memory_section: Option<String>,
 }
 
 impl HostContext {
@@ -631,7 +630,6 @@ impl HostContext {
             workspace: workspace.to_owned(),
             session: session.to_owned(),
             persona_section: None,
-            memory_section: None,
         })
     }
 
@@ -639,14 +637,6 @@ impl HostContext {
         let section = section.into();
         if !section.trim().is_empty() {
             self.persona_section = Some(section);
-        }
-        self
-    }
-
-    pub fn with_memory_section(mut self, section: impl Into<String>) -> Self {
-        let section = section.into();
-        if !section.trim().is_empty() {
-            self.memory_section = Some(section);
         }
         self
     }
@@ -659,7 +649,7 @@ impl HostContext {
             .env(SESSION_ID, &self.session);
     }
 
-    pub fn instructions(&self) -> String {
+    pub fn instructions(&self, memory: Option<&str>) -> String {
         let mut parts = Vec::new();
         if let Some(persona) = &self.persona_section
             && !persona.trim().is_empty()
@@ -670,7 +660,7 @@ impl HostContext {
             "当前会话：workspace_id={}，session_id={}\n{INSTRUCTIONS}",
             self.workspace, self.session
         ));
-        if let Some(section) = &self.memory_section
+        if let Some(section) = memory
             && !section.trim().is_empty()
         {
             parts.push(section.trim().to_owned());
@@ -678,8 +668,11 @@ impl HostContext {
         parts.join("\n\n")
     }
 
-    pub fn prompt_prefix(&self) -> String {
-        format!("[yi-code CLI]\n{}\n[/yi-code CLI]\n\n", self.instructions())
+    pub fn prompt_prefix(&self, memory: &str) -> String {
+        format!(
+            "[yi-code CLI]\n{}\n[/yi-code CLI]\n\n",
+            self.instructions(Some(memory))
+        )
     }
 }
 
@@ -1130,10 +1123,10 @@ mod tests {
             workspace: "ws-42".into(),
             session: "chat-99".into(),
             persona_section: None,
-            memory_section: None,
         }
         .with_persona_section("[Bot 角色设定]\n当前身份：秘书\n回答简洁直接。");
-        let prefixed = format!("{}你好世界", host.prompt_prefix());
+        let prefixed = format!("{}你好世界", host.prompt_prefix("当前项目记忆"));
+        assert!(prefixed.contains("当前项目记忆"));
         assert!(prefixed.contains("[Bot 角色设定]"));
         assert!(prefixed.contains("workspace_id=ws-42"));
         assert!(prefixed.contains("session_id=chat-99"));

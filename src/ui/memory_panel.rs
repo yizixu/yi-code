@@ -232,40 +232,8 @@ impl Workspace {
         out
     }
 
-    pub(super) fn memory_panel(&self, scope: &MemoryScope, cx: &Context<Self>) -> Div {
+    fn memory_header(&self, scope: &MemoryScope, cx: &Context<Self>) -> (Div, String) {
         let theme = cx.theme();
-        let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
-        let store = MemoryStore::new(&self.ui_state_dir);
-        let mut doc_error = None;
-        let doc = store.load(scope).unwrap_or_else(|error| {
-            doc_error = Some(format!("无法读取记忆：{error:#}"));
-            crate::memory::MemoryDoc {
-                scope: scope.clone(),
-                file_path: store.file_path(scope),
-                entries: Vec::new(),
-                line_count: 0,
-                max_lines: MAX_MEMORY_LINES,
-                raw_markdown: String::new(),
-            }
-        });
-        let mut history_error = None;
-        let history = store.load_history(scope).unwrap_or_else(|error| {
-            history_error = Some(format!("无法读取记忆历史：{error:#}"));
-            Vec::new()
-        });
-        let entry_count = doc.entries.len();
-        let history_count = history.len();
-        let line_count = doc.line_count;
-        let max_lines = doc.max_lines;
-        let ratio = (line_count as f32 / max_lines.max(1) as f32).clamp(0.0, 1.0);
-        let budget_color = if line_count >= max_lines {
-            theme.danger
-        } else if line_count * 5 >= max_lines * 4 {
-            surfaces.warning
-        } else {
-            theme.primary
-        };
-
         let (breadcrumb_title, subtitle, show_global_switch) = match scope {
             MemoryScope::Global => (
                 "全局记忆".to_owned(),
@@ -387,9 +355,14 @@ impl Workspace {
                         cx.notify();
                     })),
             );
+        (header, subtitle)
+    }
 
+    fn memory_tabs(&self, entry_count: usize, history_count: usize, cx: &Context<Self>) -> Div {
+        let theme = cx.theme();
+        let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
         let tab_entries_active = self.memory_panel.tab == MemoryTab::Entries;
-        let tabs = row()
+        row()
             .w_full()
             .p(px(3.))
             .gap_1()
@@ -400,6 +373,8 @@ impl Workspace {
             .child(
                 row()
                     .id("memory-tab-entries")
+                    .role(Role::Button)
+                    .aria_label("它知道的事")
                     .flex_1()
                     .h(px(30.))
                     .justify_center()
@@ -453,6 +428,8 @@ impl Workspace {
             .child(
                 row()
                     .id("memory-tab-history")
+                    .role(Role::Button)
+                    .aria_label("历史记录")
                     .flex_1()
                     .h(px(30.))
                     .justify_center()
@@ -504,75 +481,94 @@ impl Workspace {
                                 .child(history_count.to_string()),
                         )
                     }),
-            );
+            )
+    }
 
-        let scope_open = scope.clone();
+    fn memory_meta_bar(&self, doc: &crate::memory::MemoryDoc, cx: &Context<Self>) -> Div {
+        let theme = cx.theme();
+        let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
+        let line_count = doc.line_count;
+        let max_lines = doc.max_lines;
+        let ratio = (line_count as f32 / max_lines.max(1) as f32).clamp(0.0, 1.0);
+        let budget_color = if line_count >= max_lines {
+            theme.danger
+        } else if line_count * 5 >= max_lines * 4 {
+            surfaces.warning
+        } else {
+            theme.primary
+        };
+        let scope_open = doc.scope.clone();
         let file_tip = doc.file_path.display().to_string();
-        let meta_bar =
-            row()
-                .w_full()
-                .justify_between()
-                .items_center()
-                .px_0p5()
-                .child(
-                    row()
-                        .gap_1p5()
-                        .items_center()
-                        .child(
-                            div()
-                                .id("memory-md-label")
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.muted_foreground)
-                                .tooltip(move |w, cx| Tooltip::new(file_tip.clone()).build(w, cx))
-                                .child("MEMORY.md"),
-                        )
-                        .child(
-                            Button::new("memory-open-file")
-                                .ghost()
-                                .icon(Asset::ExternalLink)
-                                .size(px(22.))
-                                .rounded(px(6.))
-                                .accessibility_label("打开 MEMORY.md")
-                                .tooltip("在外部编辑器中打开 MEMORY.md")
-                                .on_click(cx.listener(move |s, _, w, cx| {
-                                    s.click(
-                                        Click::Memory(MemoryAction::OpenFile(scope_open.clone())),
-                                        w,
-                                        cx,
-                                    );
-                                })),
-                        ),
-                )
-                .child(
-                    row()
-                        .gap_2()
-                        .items_center()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(if line_count >= max_lines {
-                                    theme.danger
-                                } else {
-                                    theme.muted_foreground
-                                })
-                                .child(format!("{line_count} / {max_lines} 行")),
-                        )
-                        .child(
-                            div()
-                                .w(px(56.))
-                                .h(px(4.))
-                                .rounded_full()
-                                .bg(surfaces.over)
-                                .overflow_hidden()
-                                .child(div().h_full().rounded_full().bg(budget_color).w(relative(
+        row()
+            .w_full()
+            .justify_between()
+            .items_center()
+            .px_0p5()
+            .child(
+                row()
+                    .gap_1p5()
+                    .items_center()
+                    .child(
+                        div()
+                            .id("memory-md-label")
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.muted_foreground)
+                            .tooltip(move |w, cx| Tooltip::new(file_tip.clone()).build(w, cx))
+                            .child("MEMORY.md"),
+                    )
+                    .child(
+                        Button::new("memory-open-file")
+                            .ghost()
+                            .icon(Asset::ExternalLink)
+                            .size(px(22.))
+                            .rounded(px(6.))
+                            .accessibility_label("打开 MEMORY.md")
+                            .tooltip("在外部编辑器中打开 MEMORY.md")
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                s.click(
+                                    Click::Memory(MemoryAction::OpenFile(scope_open.clone())),
+                                    w,
+                                    cx,
+                                );
+                            })),
+                    ),
+            )
+            .child(
+                row()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(if line_count >= max_lines {
+                                theme.danger
+                            } else {
+                                theme.muted_foreground
+                            })
+                            .child(format!("{line_count} / {max_lines} 行")),
+                    )
+                    .child(
+                        div()
+                            .w(px(56.))
+                            .h(px(4.))
+                            .rounded_full()
+                            .bg(surfaces.over)
+                            .overflow_hidden()
+                            .child(
+                                div().h_full().rounded_full().bg(budget_color).w(relative(
                                     if line_count > 0 { ratio.max(0.06) } else { 0.0 },
-                                ))),
-                        ),
-                );
+                                )),
+                            ),
+                    ),
+            )
+    }
 
+    fn memory_quick_add(&self, scope: &MemoryScope, cx: &Context<Self>) -> Div {
+        let theme = cx.theme();
+        let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
         let scope_add = scope.clone();
-        let quick_add = row()
+        row()
             .w_full()
             .gap_2()
             .items_center()
@@ -607,8 +603,38 @@ impl Workspace {
                     .on_click(cx.listener(move |s, _, w, cx| {
                         s.click(Click::Memory(MemoryAction::Add(scope_add.clone())), w, cx);
                     })),
-            );
+            )
+    }
 
+    pub(super) fn memory_panel(&self, scope: &MemoryScope, cx: &Context<Self>) -> Div {
+        let theme = cx.theme();
+        let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
+        let store = MemoryStore::new(&self.ui_state_dir);
+        let mut doc_error = None;
+        let doc = store.load(scope).unwrap_or_else(|error| {
+            doc_error = Some(format!("无法读取记忆：{error:#}"));
+            crate::memory::MemoryDoc {
+                scope: scope.clone(),
+                file_path: store.file_path(scope),
+                entries: Vec::new(),
+                line_count: 0,
+                max_lines: MAX_MEMORY_LINES,
+                raw_markdown: String::new(),
+            }
+        });
+        let mut history_error = None;
+        let history = store.load_history(scope).unwrap_or_else(|error| {
+            history_error = Some(format!("无法读取记忆历史：{error:#}"));
+            Vec::new()
+        });
+        let entry_count = doc.entries.len();
+        let history_count = history.len();
+        let line_count = doc.line_count;
+        let max_lines = doc.max_lines;
+        let (header, subtitle) = self.memory_header(scope, cx);
+        let tabs = self.memory_tabs(entry_count, history_count, cx);
+        let meta_bar = self.memory_meta_bar(&doc, cx);
+        let tab_entries_active = self.memory_panel.tab == MemoryTab::Entries;
         let move_targets = self.move_targets(scope);
 
         let read_error = if tab_entries_active {
@@ -1013,7 +1039,7 @@ impl Workspace {
             )
             .child(tabs)
             .when(tab_entries_active && doc_error.is_none(), |d| {
-                d.child(quick_add)
+                d.child(self.memory_quick_add(scope, cx))
             })
             .child(meta_bar)
             .when(doc_error.is_none() && line_count >= max_lines, |d| {

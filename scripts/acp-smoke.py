@@ -1,4 +1,4 @@
-"""Exercise the release GPUI client with the local ACP peer on an isolated Windows workspace."""
+"""在独立 Windows 桌面验收 GPUI 客户端与本地模拟 ACP。"""
 
 import ctypes
 import hashlib
@@ -6,6 +6,8 @@ import importlib
 import json
 import os
 import time
+import traceback
+from contextlib import suppress
 from pathlib import Path
 
 import win32api
@@ -15,9 +17,14 @@ import win32gui
 import win32ui
 from PIL import Image, ImageChops
 
+if __name__ == "__main__":
+    from smoke_desktop import run_isolated
+
+    run_isolated()
+
 ui = importlib.import_module("desktop-smoke")
 ui.EXE = Path(os.environ.get("YI_CODE_TEST_EXE", ui.ROOT / "target/release/yi-code-acp-smoke.exe")).resolve()
-DEST = ui.LOCAL / (ui.RUN.name + "-acp-evidence")
+DEST = ui.TEMP / (ui.RUN.name + "-acp-evidence")
 fixture = ui.RUN / "fixture"
 report = {"checks": {}, "fixture": True}
 
@@ -60,7 +67,10 @@ def visible(text):
             # A UIA element may disappear while the accessibility tree is being read.
             return None
 
-    return ui.wait(find)
+    try:
+        return ui.wait(find)
+    except AssertionError as error:
+        raise AssertionError(f"等待界面显示 {text!r} 超时") from error
 
 
 def tasks():
@@ -125,12 +135,12 @@ def connected(task):
 
 def send(text):
     ui.enter("聊天消息", text)
-    ui.click("发送消息")
+    mouse_click(ui.control("发送消息"))
 
 
 def enqueue(text):
     ui.enter("聊天消息", text)
-    ui.click("加入队列")
+    mouse_click(ui.control("加入队列"))
 
 
 def check_question_cards(task):
@@ -144,19 +154,18 @@ def check_question_cards(task):
     assert not answers()
 
     ui.control("稳定版", "RadioButton").wrapper_object().iface_selection_item.Select()
+    ui.click("下一题")
     ui.enter("并行任务数", "0")
     ui.click("提交答案")
     visible("数值不能小于 1")
     assert not answers()
 
     ui.enter("并行任务数", "3")
+    ui.click("下一题")
     ui.enter("备注", "仅测试")
-    card = ui.control("智能体提问", "Group").rectangle()
-    point = win32api.MAKELONG(card.mid_point().x, card.top + 112)
-    for _ in range(9):
-        win32gui.SendMessage(ui.window.handle, win32con.WM_MOUSEWHEEL, win32api.MAKELONG(0, -120), point)
-        time.sleep(0.05)
+    ui.click("下一题")
     ui.control("否", "RadioButton").wrapper_object().iface_selection_item.Select()
+    ui.click("下一题")
     for name in ("Windows", "Linux"):
         toggle = ui.control(name, "CheckBox")
         toggle.wrapper_object().iface_toggle.Toggle()
@@ -252,8 +261,10 @@ def check_chat_scroll():
 
 def mouse_click(control, *, right=False):
     control.wait("exists enabled")
+    # 等待布局与无障碍树同步更新，再读取最新坐标。
+    time.sleep(.25)
     center = control.rectangle().mid_point()
-    handle = ui.window.handle
+    handle = ui.hwnd
     pos = win32api.MAKELONG(*win32gui.ScreenToClient(handle, (center.x, center.y)))
     win32gui.SendMessage(handle, win32con.WM_MOUSEMOVE, 0, pos)
     if right:
@@ -262,6 +273,24 @@ def mouse_click(control, *, right=False):
     else:
         win32gui.SendMessage(handle, win32con.WM_LBUTTONDOWN, win32con.MK_LBUTTON, pos)
         win32gui.SendMessage(handle, win32con.WM_LBUTTONUP, 0, pos)
+
+
+def scroll_chat_to(item):
+    log = ui.window.child_window(title="聊天记录")
+    bounds = log.rectangle()
+    handle = ui.window.handle
+    # 走聊天记录的留白，避免滚轮被工具详情自己的滚动区接收。
+    point = win32api.MAKELONG(bounds.left + 8, bounds.mid_point().y)
+    for _ in range(40):
+        if item.exists(timeout=.1):
+            row = item.rectangle()
+            if bounds.top <= row.top < row.bottom <= bounds.bottom:
+                return item
+        win32gui.SendMessage(
+            handle, win32con.WM_MOUSEWHEEL, win32api.MAKELONG(0, 120), point,
+        )
+        time.sleep(.1)
+    raise AssertionError(f"聊天记录中未滚动到 {item.criteria[-1]['title']}")
 
 
 def check_message_footer_hover(log, message, footer, other_footer):
@@ -307,7 +336,7 @@ def check_message_footer_hover(log, message, footer, other_footer):
     assert message.rectangle() == bounds and footer.rectangle() == footer_bounds
 
 
-def check_caption_selection(caption_y):
+def check_caption_selection(caption):
     handle = ui.window.handle
     frame = ui.window.rectangle()
     text = ui.control("流式后段 · 合成流式回复", "Document").rectangle()
@@ -326,7 +355,6 @@ def check_caption_selection(caption_y):
         win32gui.SendMessage(handle, win32con.WM_MOUSEMOVE, win32con.MK_LBUTTON, up)
         win32gui.SendMessage(handle, win32con.WM_LBUTTONUP, 0, up)
 
-    caption = (x, caption_y)
     client = win32api.MAKELONG(*win32gui.ScreenToClient(handle, caption))
     win32gui.SendMessage(handle, win32con.WM_MOUSEMOVE, 0, client)
     assert win32gui.SendMessage(
@@ -345,8 +373,7 @@ def session_action(session, action):
 
 
 def open_archives():
-    mouse_click(ui.control("会话列表"))
-    mouse_click(ui.control("已归档 (1)", "MenuItem"))
+    ui.click("已归档（1）")
 
 
 def select_model(current, choice):
@@ -375,13 +402,13 @@ def check_general_and_steering(task):
 
     ui.enter("聊天消息", "紧凑模式验收")
     field = ui.control("聊天消息", "Edit")
-    field.set_focus()
+    mouse_click(field)
     before = len(calls(task, "session/prompt"))
     ui.grid_key(win32con.VK_RETURN, 0x1C)
     ui.wait(lambda: "\n" in field.get_value())
     assert len(calls(task, "session/prompt")) == before
     field.set_edit_text("紧凑模式验收")
-    ui.window.type_keys("^{ENTER}")
+    ui.modified_enter(win32con.VK_CONTROL)
     ui.wait(lambda: len(calls(task, "session/prompt")) == before + 1)
     assert calls(task, "session/prompt")[-1]["params"]["prompt"][0]["text"] == "紧凑模式验收"
     assert not any("合成进度 · 执行中" in value for value in ui.names())
@@ -393,8 +420,8 @@ def check_general_and_steering(task):
     visible("原回复正在进行")
     before = prompt_texts(task)
     ui.enter("聊天消息", "拒绝这条插话")
-    field.set_focus()
-    ui.window.type_keys("^{ENTER}")
+    mouse_click(field)
+    ui.modified_enter(win32con.VK_CONTROL)
     visible("已排队 · 1 条")
     assert prompt_texts(task) == before
     queued_action(1, "插入当前轮")
@@ -410,7 +437,6 @@ def check_general_and_steering(task):
     ui.grid_key(win32con.VK_ESCAPE, 0x01)
     ui.control("项目目录", "Edit").wait_not("exists")
     assert not calls(task, "session/cancel")
-    field.set_focus()
     ui.grid_key(win32con.VK_ESCAPE, 0x01)
     turn_finished()
     assert calls(task, "session/cancel")
@@ -432,8 +458,7 @@ def check_background_queue(source, target):
     enqueue("取回的消息")
     queued_action(1, "取回编辑")
     ui.wait(lambda: ui.control("聊天消息", "Edit").get_value() == "取回的消息")
-    ui.enter("聊天消息", "移出的消息")
-    ui.click("加入队列")
+    enqueue("移出的消息")
     queued_action(1, "移出队列")
     enqueue("第一条待发")
     enqueue("第二条待发")
@@ -441,14 +466,14 @@ def check_background_queue(source, target):
     queued_action(3, "移到队首")
     capture("message-queue")
     assert prompt_texts(source) == before
-    ui.click(target["name"])
+    select(target["name"])
     ui.control("待发消息", "Group").wait_not("exists")
     target_before = prompt_texts(target)
     (fixture / "continue-queue").touch()
     ui.wait(lambda: len(prompt_texts(source)) >= len(before) + 3)
     assert prompt_texts(source) == before + ["最后加入并提前", "第一条待发", "第二条待发"]
     assert prompt_texts(target) == target_before
-    ui.click(source["name"])
+    select(source["name"])
     visible("流式后段 · 第二条待发")
     turn_finished()
     ui.control("待发消息", "Group").wait_not("exists")
@@ -472,9 +497,11 @@ def same_window_bounds(name, kind="Button"):
 
 
 def same_chat_width(message, panel, kind):
-    body = ui.control(message, "Document").rectangle()
     notice = ui.control(panel, kind).rectangle()
+    body = scroll_chat_to(ui.control(message, "Document")).rectangle()
     assert (notice.left, notice.right) == (body.left, body.right), (body, notice)
+    if ui.control("回到底部").exists(timeout=.2):
+        ui.click("回到底部")
 
 
 def reply_timing(message):
@@ -526,15 +553,15 @@ def check_approval_queue_layout():
 
 def main():
     DEST.mkdir(parents=True, exist_ok=True)
-    fixture.mkdir()
-    ui.ENV["YI_CODE_ACP_FIXTURE"] = str(fixture)
-    report["exe"] = str(ui.EXE)
-    report["sha256"] = hashlib.sha256(ui.EXE.read_bytes()).hexdigest()
-    report["isolated_root"] = str(ui.RUN)
     checks = report["checks"]
-    ui.init_repo(ui.REPO)
-    seed_tasks(["审批与工作树", "resume-并行任务", "none-不可恢复", "auth-登录引导"])
     try:
+        fixture.mkdir()
+        ui.ENV["YI_CODE_ACP_FIXTURE"] = str(fixture)
+        report["exe"] = str(ui.EXE)
+        report["sha256"] = hashlib.sha256(ui.EXE.read_bytes()).hexdigest()
+        report["isolated_root"] = str(ui.RUN)
+        ui.init_repo(ui.REPO)
+        seed_tasks(["审批与工作树", "resume-并行任务", "none-不可恢复", "auth-登录引导"])
         ui.proc, ui.window = ui.open_app()
         first = next(t for t in tasks() if t["name"] == "审批与工作树")
         first_id = connected(first)
@@ -605,12 +632,12 @@ def main():
 
         ui.wait(caption_hit)
         checks["caption_and_toolbar_hover"] = True
-        check_caption_selection(caption[1])
+        check_caption_selection(caption)
         checks["caption_drag_does_not_select_chat"] = True
         send("检查配置渲染")
         turn_finished()
         visible("## 配置摘要")
-        group = "思考 2 次 · 调用 2 个工具"
+        visible("思考 2 次 · 调用 2 个工具")
         read = "读取 config.toml · 已完成"
         edit = "更新超时设置 · 已完成"
         ui.control("复制代码").wait("exists enabled")
@@ -620,7 +647,7 @@ def main():
         ui.click("收起思考")
         ui.control(read).wait("exists enabled")
         capture("markdown")
-        ui.click(edit)
+        mouse_click(scroll_chat_to(ui.control(edit)))
         visible('"timeout": 30')
         visible("-timeout = 10\n+timeout = 30")
         capture("tools")
@@ -656,7 +683,7 @@ def main():
         assert not outcome(first, {"outcome": "selected", "optionId": "fixture-reject"})
         assert outcome(second, {"outcome": "selected", "optionId": "fixture-reject"})
         ui.enter("聊天消息", "仅属于第二个任务的草稿")
-        ui.click("待审批 · " + first["name"])
+        ui.click("待处理 · " + first["name"])
         visible("等待审批")
         assert not any("模拟拒绝完成" in value for value in ui.names())
         ui.click("允许一次")
@@ -692,7 +719,7 @@ def main():
         checks["responsive_git_panel"] = True
         assert ui.run(ui.GIT, "-C", str(ui.REPO), "status", "--porcelain") == ""
         checks["git_diff"] = str(first_file)
-        ui.click(second["name"])
+        select(second["name"])
         assert ui.control("聊天消息", "Edit").get_value() == "仅属于第二个任务的草稿"
         send("取消审批")
         visible("等待审批")
@@ -736,7 +763,7 @@ def main():
         thinking.wait_not("exists")
         ui.control("选择模型 · 模拟深度").wait("exists enabled")
         checks["scroll"] = True
-        ui.click(first["name"])
+        select(first["name"])
         send("关窗审批")
         visible("等待审批")
         enqueue("关窗前排队甲")
@@ -751,16 +778,20 @@ def main():
         n_before = len(calls(first, "session/prompt"))
         first_pid = events(first)[0]["pid"]
         helper = next(e["child"] for e in events(first) if "child" in e)
+        pids = (first_pid, helper)
         handles = [
             win32api.OpenProcess(win32con.SYNCHRONIZE, False, pid)
-            for pid in (first_pid, helper)
+            for pid in pids
         ]
-        ui.close_app()
-        for handle in handles:
-            assert (
-                win32event.WaitForSingleObject(handle, 5000) == win32con.WAIT_OBJECT_0
-            )
-            handle.Close()
+        try:
+            for pid, handle in zip(pids, handles):
+                assert win32event.WaitForSingleObject(handle, 0) == win32event.WAIT_TIMEOUT, pid
+            ui.close_app()
+            for pid, handle in zip(pids, handles):
+                assert win32event.WaitForSingleObject(handle, 5000) == win32con.WAIT_OBJECT_0, pid
+        finally:
+            for handle in handles:
+                handle.Close()
         assert not (Path(first["dir"]) / "关窗审批.txt").exists()
         assert not (fixture / (first["slug"] + ".detached")).exists()
         checks["window_close"] = {
@@ -799,23 +830,16 @@ def main():
         assert latest.rectangle().top >= transcript.rectangle().top
         assert not ui.control("回到底部").exists(timeout=0.2)
         checks["long_history_bottom_on_open"] = True
-        visible("流式后段 · 合成流式回复")
-        assert reply_timing("流式后段 · 合成流式回复") == original_timing
-        checks["reply_timing_survives_restart"] = True
+        scroll_chat_to(ui.control("复制代码")).wait("exists enabled")
         visible("## 配置摘要")
-        ui.control("复制代码").wait("exists enabled")
-        # The restored log starts at the newest turn. Bring the earlier tool into view.
-        bounds = transcript.rectangle()
-        log = bounds.mid_point()
-        for _ in range(40):
-            if bounds.top < ui.control(group).rectangle().mid_point().y < bounds.bottom:
-                break
-            win32gui.SendMessage(ui.window.handle, win32con.WM_MOUSEWHEEL, win32api.MAKELONG(0, 120), win32api.MAKELONG(log.x, log.y))
-            time.sleep(.05)
-        ui.control(read).wait("exists enabled")
-        ui.click(edit)
+        scroll_chat_to(ui.control(read)).wait("exists enabled")
+        mouse_click(scroll_chat_to(ui.control(edit)))
         visible("-timeout = 10\n+timeout = 30")
         checks["transcript_replay"] = True
+        scroll_chat_to(ui.control("流式后段 · 合成流式回复", "Document"))
+        assert reply_timing("流式后段 · 合成流式回复") == original_timing
+        checks["reply_timing_survives_restart"] = True
+        ui.click("回到底部")
         ui.control("选择模型 · 模拟深度").wait("exists enabled")
         checks["model_selection"] = "分组列表、成功与拒绝、任务隔离、恢复当前模型"
         assert not any("错误会话" in v for v in ui.names())
@@ -845,12 +869,13 @@ def main():
         assert len(calls(first, "session/new")) == 1
         checks["missing_restore_capability"] = True
         unsupported = select("none-不可恢复")
-        assert not ui.control("选择模型 · 运行时默认模型").is_enabled()
         ui.control("聊天消息", "Edit").wait("exists enabled")
+        assert not ui.control("选择模型 · 运行时默认模型").is_enabled()
         assert "acp" not in next(t for t in tasks() if t["slug"] == unsupported["slug"])
         checks["nonpersistent_session"] = True
         auth = select("auth-登录引导")
-        visible("交互式运行官方 agy 完成登录")
+        visible("Antigravity 需要登录")
+        ui.control("立即登录 Antigravity").wait("exists enabled")
         assert not calls(auth, "authenticate") and not calls(auth, "session/prompt")
         checks["auth_guidance"] = True
         session_action(auth, "删除会话")
@@ -874,22 +899,38 @@ def main():
         checks["new_workspace_then_session"] = True
         report["result"] = "passed"
     except Exception as error:
+        report["result"] = "failed"
         report["error"] = repr(error)
-        if ui.proc and ui.proc.poll() is None:
-            report["last_ui"] = ui.names()
+        report["traceback"] = traceback.format_exc()
+        if ui.proc:
+            report["app_exit_code"] = ui.proc.poll()
+            if report["app_exit_code"] is None:
+                with suppress(Exception):
+                    report["last_ui"] = ui.names()
         raise
     finally:
         try:
             if ui.proc and ui.proc.poll() is None:
-                ui.close_app()
+                try:
+                    ui.close_app()
+                except Exception as error:
+                    report["result"] = "failed"
+                    report["close_error"] = repr(error)
+                    if "error" not in report:
+                        raise
         finally:
-            ui.clean_run()
-            report["cleaned"] = not ui.RUN.exists()
-            (DEST / "acp-smoke.json").write_text(
-                json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
-            )
+            try:
+                ui.clean_run()
+            finally:
+                report["cleaned"] = not ui.RUN.exists()
+                if not report["cleaned"]:
+                    report["result"] = "failed"
+                (DEST / "acp-smoke.json").write_text(
+                    json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
 
 
 if __name__ == "__main__":
+    print(f"验收报告与截图目录 {DEST}", flush=True)
     main()
     print("ACP 本地模拟桌面验收通过")

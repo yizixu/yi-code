@@ -94,11 +94,13 @@ impl MarkdownPlugin for InlineMath {
         &self,
         node: &MarkdownNode,
         context: &InlineRenderContext,
-        _: &mut Window,
+        window: &mut Window,
         _: &mut App,
     ) -> Option<InlineElement> {
         let formula = node.data::<Formula>()?;
-        let em = context.font_size();
+        let em = context
+            .font_size()
+            .min(window.content_mask().bounds.size.width / formula.width);
         Some(
             InlineElement::new(
                 svg()
@@ -151,4 +153,70 @@ fn render_display_math(node: &MarkdownNode, window: &mut Window, _: &mut App) ->
                 .aspect_ratio(formula.width / formula.height),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extensions;
+    use gpui::{
+        Context, ListAlignment, ListState, Render, TestAppContext, Window,
+        base::text::editor_host::{
+            BlockNode, FlowPosition, RenderContext, collect_leaf_geometry, parse_markdown,
+        },
+        div, list,
+        prelude::*,
+        px,
+    };
+    use std::sync::Arc;
+
+    struct Preview {
+        block: BlockNode,
+        context: RenderContext,
+    }
+
+    impl Render for Preview {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let block = self.block.clone();
+            let context = self.context.clone();
+            div().w(px(240.)).h(px(180.)).overflow_hidden().child(
+                list(
+                    ListState::new(1, ListAlignment::Top, px(0.)),
+                    move |_, window, cx| {
+                        block.render(
+                            0,
+                            FlowPosition::at(&[&block], 0, true),
+                            &context,
+                            window,
+                            cx,
+                        )
+                    },
+                )
+                .size_full(),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn wide_inline_math_fits_the_preview_clip(cx: &mut TestAppContext) {
+        cx.update(gpui::base::init);
+        let extensions = Arc::new(extensions());
+        let equation = format!("起始 ${}z_9$ 结束", "x^2+".repeat(35));
+        let mut blocks = parse_markdown(&equation, extensions.clone()).unwrap();
+        let BlockNode::Paragraph(paragraph) = blocks.remove(0) else {
+            panic!("行内公式应保留在段落中");
+        };
+        let (_, visual) = cx.add_window_view(|_, cx| Preview {
+            block: BlockNode::Paragraph(paragraph.with_leaf_key(1)),
+            context: RenderContext::from_app(cx)
+                .with_markdown_extensions(extensions)
+                .with_body_font_size(px(16.)),
+        });
+        let (_, leaves) = collect_leaf_geometry(Default::default(), || {
+            visual.update(|window, cx| window.draw(cx).clear(cx));
+        });
+        let paragraph = &leaves[&1];
+        assert_eq!(paragraph.len(), "起始 \u{fffc} 结束".len());
+        let width = paragraph.bounds().size.width;
+        assert!(width <= px(240.), "公式超出预览区域：{width}");
+    }
 }

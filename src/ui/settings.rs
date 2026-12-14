@@ -1151,12 +1151,14 @@ impl Workspace {
             .border_color(cx.theme().border)
             .label("发送测试提醒")
             .on_click(cx.listener(|s, _, w, cx| {
-                if s.settings.general.notification_sound {
+                let message = if s.settings.general.notification_sound {
                     crate::notify::play_sound(crate::notify::AlertKind::Completed);
-                }
+                    "已发送应用内提醒，请确认是否听到提示音。"
+                } else {
+                    "已发送应用内提醒，提示音已关闭。"
+                };
                 w.push_notification(
-                    notification::Notification::info("后台通知与提示音工作正常。")
-                        .title("测试提醒"),
+                    notification::Notification::info(message).title("测试提醒"),
                     cx,
                 );
             }));

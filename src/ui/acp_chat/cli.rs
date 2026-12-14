@@ -478,7 +478,7 @@ impl Chats {
             "session_id": id,
             "message_id": message,
             "state": "queued",
-            "session_status": chat.map_or("offline", |chat| live_status_str(chat, &self.queues, id)),
+            "session_status": chat.map_or("queued", |chat| live_status_str(chat, &self.queues, id)),
         }))
     }
 
@@ -777,7 +777,55 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        SelectConfig, SessionConfigId, SessionConfigOptionCategory, SessionConfigSelectOption,
+        SessionConfigValueId, resolve_choice,
+    };
+
+    #[gpui::test]
+    fn restored_message_reports_queued_session_before_connecting(cx: &mut gpui::TestAppContext) {
+        use super::super::*;
+
+        cx.update(|cx| {
+            gpui::init(cx);
+            crate::ui::init(cx);
+        });
+        let root = tempfile::tempdir().unwrap();
+        let mut store = crate::store::Store::open(root.path().join("library")).unwrap();
+        store.new_session(0, 0, Agent::AntigravityChat).unwrap();
+        let session = store.library.session().unwrap();
+        let message_id = Uuid::new_v4();
+        store
+            .open_message_queues()
+            .unwrap()
+            .replace(
+                &session.slug,
+                VecDeque::from([QueuedMessage {
+                    id: message_id,
+                    text: "重启后待发送".into(),
+                    attachments: Attachments::default(),
+                }]),
+            )
+            .unwrap();
+
+        let unavailable_dir = root.path().join("no-backend");
+        std::fs::write(&unavailable_dir, []).unwrap();
+        let (workspace, cx) = cx.add_window_view(|w, cx| {
+            let mut workspace = Workspace::new(unavailable_dir, w, cx);
+            workspace.chats.queues = Ok(store.open_message_queues().unwrap());
+            workspace
+        });
+        workspace.read_with(cx, |workspace, _| {
+            let chats = &workspace.chats;
+            assert!(!chats.tasks.contains_key(&session.slug));
+            let status = chats.cli_reply_status(&session.slug, message_id).unwrap();
+            assert_eq!(status["state"], "queued");
+            assert_eq!(
+                status["session_status"],
+                chats.cli_session(session, "")["status"]
+            );
+        });
+    }
 
     fn sample_model_config() -> SelectConfig {
         SelectConfig {

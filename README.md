@@ -73,6 +73,8 @@ yi-code 在支持恢复时将会话 ID 和规范化工作树路径随会话保�
 
 记忆面板支持新增、修改、移动、删除和从历史恢复条目。每份记忆上限为 200 行。`yi memory targets --json` 列出可选目标，`yi memory list --target global --json` 查看全局记忆。当前项目用 `project`，指定项目用 `project:KEY`，当前 Bot 用 `self`，指定 Bot 用其 UUID。项目下的工作区共享项目记忆。
 
+新会话在发送首条消息时读取全局、当前项目和关联 Bot 的记忆。打开会话后、首次发送前的增删改都会生效。后续消息沿用本轮连接已注入的内容。会话详情可查看注入预览和实际发送的提示词。
+
 在设置的 **软件更新** 中选择渠道。稳定渠道检查 GitHub Releases 正式版，测试渠道包含预发布版，本地渠道检查指定目录中的更新清单、`yi-code*.zip` 或配套的 `yi-code.exe` 和 `yi.exe`。工作台会自动检查更新，也可以点击 **检查更新**。确认 **立即更新并重启** 后安装配套程序。
 
 ## 快捷键与数据目录
@@ -106,14 +108,22 @@ cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
 cargo build --release --locked --bins
-$env:YI_CODE_TEST_EXE = (Resolve-Path .\target\release\yi-code.exe).Path
 python .\scripts\desktop-smoke.py
 ```
 
 本项目用 `rust-lld` 在 Windows MSVC 目标静态链接 Ghostty VT。首次构建需要获取通过 SHA-256 校验的 Ghostty 官方预编译库。发布时将 `yi-code.exe` 和 `yi.exe` 放在同一目录。
 
-验证 CLI 与 ACP 时，先执行 `cargo build --release --locked --features acp-smoke`，将本次构建的 `target\release\yi-code.exe` 复制为同目录的 `yi-code-acp-smoke.exe`，再执行 `python .\scripts\cli-smoke.py`。发布版使用未启用 `acp-smoke` 的构建。
+桌面烟测需要 Python 3.11 或更新版、pywinauto、pywin32 和 Pillow。脚本在独立 Windows 桌面和临时数据目录中运行。`desktop-smoke.py` 默认使用普通 Release，验证本地 PowerShell、Git 审查、工作树侧栏共享和退出时的进程清理。
 
-桌面烟测需要 Python 3.11 或更新版、pywinauto 和 pywin32。`scripts/desktop-smoke.py` 在隔离工作区中验证本地 PowerShell、Git 审查、工作树侧栏共享和退出时的进程清理。
+以下命令用 Debug 构建连接本地模拟 ACP，依次验证 CLI、跨项目记忆与 Bot、完整聊天交互。`acp-smoke.py` 会在系统临时目录保存截图和验收报告。发布时使用普通 Release 构建。
+
+```powershell
+cargo build --locked --features acp-smoke --bins
+python .\scripts\cli-smoke.py --app .\target\debug\yi-code.exe
+python .\scripts\cli-smoke.py --app .\target\debug\yi-code.exe --memory-bot
+$env:YI_CODE_TEST_EXE = (Resolve-Path .\target\debug\yi-code.exe).Path
+python .\scripts\acp-smoke.py
+Remove-Item Env:YI_CODE_TEST_EXE
+```
 
 技术选型和项目导航参考 CodeAny 的 Rust 2024、GPUI、gpui-kit 0.8.1、serde 和 Tokio 工作区配置，以及其桌面项目导航和编辑器。yi-code 直接使用 gpui-kit 的窗口、按钮、输入组件和后台任务，不需要自建服务。实际核对的上游快照为 `ab379c9a`。[官方 Cargo.toml](https://github.com/codeany-ai/codeany/blob/ab379c9a76fbc3113b9ff7e6c6da90adc048d107/Cargo.toml) · [桌面工作区](https://github.com/codeany-ai/codeany/blob/ab379c9a76fbc3113b9ff7e6c6da90adc048d107/assets/screenshots/desktop-light.webp) · [编辑器](https://github.com/codeany-ai/codeany/blob/ab379c9a76fbc3113b9ff7e6c6da90adc048d107/assets/screenshots/editor-light.webp)

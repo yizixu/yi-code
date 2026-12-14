@@ -3,6 +3,7 @@ use crate::acp::{ContextUsage, TokenBreakdown};
 use gpui::{
     ClipboardItem,
     assets::IconName as Asset,
+    base::{Tab as BaseTab, Tabs as BaseTabs},
     component::{
         clipboard::Clipboard,
         popover::Popover,
@@ -377,8 +378,9 @@ fn display_relative_path(raw: &str, work_dir: Option<&Path>) -> (String, bool) {
             .to_string_lossy()
             .replace('\\', "/");
         let base_trimmed = base.trim_end_matches('/');
-        if normalized_str.len() > base_trimmed.len()
-            && normalized_str[..base_trimmed.len()].eq_ignore_ascii_case(base_trimmed)
+        if normalized_str
+            .get(..base_trimmed.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(base_trimmed))
             && normalized_str.as_bytes().get(base_trimmed.len()) == Some(&b'/')
         {
             return (normalized_str[base_trimmed.len() + 1..].to_owned(), true);
@@ -401,15 +403,19 @@ fn section_title(
     count: Option<String>,
     surfaces: &Surfaces,
 ) -> Div {
+    let label = label.into();
     row()
         .justify_between()
         .gap_2()
         .child(
             div()
+                .id(label.clone())
+                .role(Role::Heading)
+                .aria_label(label.clone())
                 .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(surfaces.sub)
-                .child(label.into()),
+                .child(label),
         )
         .when_some(count, |d, badge| {
             d.child(div().text_xs().text_color(surfaces.mut_fg).child(badge))
@@ -720,70 +726,12 @@ impl Workspace {
         {
             return Some((prompt.clone(), true));
         }
-        let (project, workspace, task) = self.view.library.session_workspace(slug)?;
-        let workspace_id = workspace.id.as_str();
-        let persona_section = task.bot_id.and_then(|bot_id| {
-            let bot = self.view.library.global_bot(bot_id)?;
-            let prompt = bot.prompt.trim();
-            if prompt.is_empty() {
-                None
-            } else {
-                Some(format!(
-                    "[Bot 角色设定]\n当前身份：{}\n请始终遵循以下角色设定与工作准则响应用户：\n{}",
-                    bot.name, prompt
-                ))
-            }
-        });
-        let memory_section = {
-            let store = crate::memory::MemoryStore::new(&self.ui_state_dir);
-            let global_doc = store.load(&crate::memory::MemoryScope::Global).ok();
-            let project_doc = if !project.scratch {
-                let key = project.memory_key();
-                store
-                    .load(&crate::memory::MemoryScope::Project(key.clone()))
-                    .ok()
-                    .map(|doc| (key, project.name(), doc))
-            } else {
-                None
-            };
-            let bot_doc = task.bot_id.and_then(|bot_id| {
-                let bot = self.view.library.global_bot(bot_id)?;
-                let doc = store.load(&crate::memory::MemoryScope::Bot(bot_id)).ok()?;
-                Some((bot_id, bot.name.clone(), doc))
-            });
-            global_doc.map(|global| {
-                let proj_ctx = project_doc.as_ref().map(|(key, name, doc)| {
-                    crate::memory::ProjectPromptContext {
-                        key: key.as_str(),
-                        name: name.as_str(),
-                        doc,
-                    }
-                });
-                let bot_ctx =
-                    bot_doc
-                        .as_ref()
-                        .map(|(id, name, doc)| crate::memory::BotPromptContext {
-                            id: *id,
-                            name: name.as_str(),
-                            doc,
-                        });
-                crate::memory::build_memory_prompt_section(&global, proj_ctx, bot_ctx)
-            })
-        };
-        let mut host = self
-            .cli_dir
-            .as_ref()
-            .and_then(|dir| yi_code::cli::HostContext::new(dir, workspace_id, slug))?;
-        if let Some(section) = persona_section {
-            host = host.with_persona_section(section);
-        }
-        if let Some(section) = memory_section {
-            host = host.with_memory_section(section);
-        }
+        let host = self.chat_host(slug)?;
+        let memory = host.memory.prompt_section().ok()?;
         let text = match agent {
-            Agent::CodexChat => host.instructions(),
+            Agent::CodexChat => host.cli.instructions(Some(&memory)),
             Agent::AntigravityChat | Agent::OpenCodeChat | Agent::CodeBuddyChat => {
-                host.prompt_prefix()
+                host.cli.prompt_prefix(&memory)
             }
         };
         Some((text, false))
@@ -1083,7 +1031,9 @@ impl Workspace {
                     ),
             )
             .child(
-                row()
+                BaseTabs::new("session-details-tabs")
+                    .flex()
+                    .items_center()
                     .w_full()
                     .p_0p5()
                     .gap_1()
@@ -1091,7 +1041,7 @@ impl Workspace {
                     .bg(surfaces.inset)
                     .border_1()
                     .border_color(surfaces.line)
-                    .children(DetailsTab::ALL.into_iter().map(|tab| {
+                    .children(DetailsTab::ALL.into_iter().enumerate().map(|(index, tab)| {
                         let selected = active_tab == tab;
                         let weak = weak.clone();
                         let label = match tab {
@@ -1110,11 +1060,10 @@ impl Workspace {
                         };
                         let hover_bg = surfaces.over;
                         let soft_fg = surfaces.soft;
-                        div()
-                            .id(SharedString::from(format!(
-                                "session-details-tab-{}",
-                                tab.label()
-                            )))
+                        BaseTab::new(("session-details-tab", index))
+                            .selected(selected)
+                            .set_position(index + 1, DetailsTab::ALL.len())
+                            .accessibility_label(label.clone())
                             .flex_1()
                             .h(px(26.))
                             .px_2()
@@ -1919,7 +1868,7 @@ impl Workspace {
 
         // 1. System / Host injected prompt
         let injection_mode = match task.agent {
-            Agent::CodexChat => "系统指令",
+            Agent::CodexChat => "系统指令与应用上下文",
             Agent::AntigravityChat | Agent::OpenCodeChat | Agent::CodeBuddyChat => "首条前缀",
         };
         let host_expanded = self
@@ -1930,11 +1879,7 @@ impl Workspace {
         if let Some((text, active)) = injected {
             let chars = text.chars().count();
             let est_tok = estimate_tokens_from_text(&text);
-            let status_note = if active {
-                "已注入"
-            } else {
-                "连接时注入"
-            };
+            let status_note = if active { "已注入" } else { "注入预览" };
             let (collapsed_preview, can_expand) =
                 preview_lines(&text, PREVIEW_HOST_PROMPT_LINES, PREVIEW_HOST_PROMPT_CHARS);
             let display_text = if host_expanded || !can_expand {
@@ -1975,11 +1920,7 @@ impl Workspace {
                                     let summary =
                                         format!("{status_note} · {chars} 字 · ~{est_tok} tok");
                                     let tip = summary.clone();
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "details-host-stats-{}",
-                                            task.slug
-                                        )))
+                                    super::label("details-host-stats", summary)
                                         .min_w_0()
                                         .truncate()
                                         .text_size(px(11.))
@@ -1987,7 +1928,6 @@ impl Workspace {
                                         .tooltip(move |window, cx| {
                                             Tooltip::new(tip.clone()).build(window, cx)
                                         })
-                                        .child(summary)
                                 })
                                 .child(copy_icon_button(
                                     SharedString::from(format!("details-copy-host-{}", task.slug)),
@@ -1998,6 +1938,9 @@ impl Workspace {
                 )
                 .child(
                     div()
+                        .id("details-host-content")
+                        .role(Role::Document)
+                        .aria_label(display_text.clone())
                         .w_full()
                         .p_2p5()
                         .rounded(px(8.))
@@ -2407,6 +2350,8 @@ fn section_expand_button(
     };
     row()
         .id(id)
+        .role(Role::Button)
+        .aria_label(label.clone())
         .w_full()
         .h(px(28.))
         .mt_0p5()
@@ -2463,6 +2408,8 @@ fn clickable_file_row(
         .unwrap_or_else(|| label.clone());
     row()
         .id(id)
+        .role(if can_open { Role::Button } else { Role::Label })
+        .aria_label(label.clone())
         .w_full()
         .min_w_0()
         .px_2()
@@ -2609,6 +2556,10 @@ mod tests {
         assert_eq!(
             display_relative_path("/C:/Users/86572/.cargo/a.rs", Some(work_dir)),
             ("C:/Users/86572/.cargo/a.rs".to_owned(), false)
+        );
+        assert_eq!(
+            display_relative_path("D:/图像.png", Some(Path::new("D:/a"))),
+            ("D:/图像.png".to_owned(), false)
         );
         let resolved =
             resolve_workspace_file("/D:/code/yi-code/src/ui.rs", Some(work_dir)).expect("path");

@@ -340,6 +340,12 @@ impl Chat {
 
     pub(super) fn message(&mut self, role: RoleInChat, id: Option<String>, text: String) {
         if text.is_empty() {
+            if role == RoleInChat::User
+                && self.phase.is_opening()
+                && !matches!(self.entries.last(), Some(Entry::Message(RoleInChat::User, key, ..)) if *key == id)
+            {
+                self.entries.push(Entry::Message(role, id, text, None));
+            }
             return;
         }
         if role == RoleInChat::Thought {
@@ -396,12 +402,12 @@ impl Chat {
         {
             body.push_str(&text);
             if role == RoleInChat::User {
-                strip_user_cli_prefix(body);
+                format_replayed_user_prompt(body);
             }
         } else {
             let mut text = text;
             if role == RoleInChat::User {
-                strip_user_cli_prefix(&mut text);
+                format_replayed_user_prompt(&mut text);
             }
             self.entries.push(Entry::Message(role, id, text, None));
         }
@@ -935,6 +941,29 @@ impl Workspace {
                 );
                 d.child(
                     div()
+                        .when(search_match == Some(true), |d| {
+                            let list = chat.transcript.list.clone();
+                            d.on_children_prepainted(move |_, window, cx| {
+                                let Some(target) = window.take_autoscroll() else {
+                                    return;
+                                };
+                                // The list's same-frame autoscroll registers accessibility nodes
+                                // twice. Scroll after the frame, once the row has been measured.
+                                let list = list.clone();
+                                window.defer(cx, move |window, _| {
+                                    let viewport = list.viewport_bounds();
+                                    let delta = if target.top() < viewport.top() {
+                                        target.top() - viewport.top()
+                                    } else {
+                                        (target.bottom() - viewport.bottom()).max(px(0.))
+                                    };
+                                    if delta != px(0.) {
+                                        list.scroll_by(delta);
+                                        window.refresh();
+                                    }
+                                });
+                            })
+                        })
                         .id(("acp-message", index))
                         .role(Role::Document)
                         .aria_label(text.clone())
@@ -1399,6 +1428,7 @@ impl Workspace {
             .min_w_0()
             .child(
                 activity_row()
+                    .id(("thought-heading", index))
                     .child(activity_icon(gpui::assets::IconName::Brain, cx))
                     .child(hint("思考过程", cx).text_sm()),
             )
@@ -1536,7 +1566,7 @@ impl Workspace {
             window.use_keyed_state(key.clone(), cx, |_, cx| TextViewState::markdown(text, cx));
         state.update(cx, |s, cx| s.set_text(text, cx));
         let applied = window.use_keyed_state((key, "search-highlight-applied"), cx, |_, _| {
-            Option::<AppliedSearchHighlight>::None
+            None::<(AppliedSearchHighlight, Option<u64>)>
         });
         let query = self.chats.search_query(cx);
         let is_active = search_match == Some(true);
@@ -1553,35 +1583,33 @@ impl Workspace {
             background: bg,
             reveal_seq,
         };
-        let needs_update = applied.read(cx).as_ref() != Some(&desired);
-        if needs_update {
-            let prev_reveal = applied.read(cx).as_ref().and_then(|a| a.reveal_seq);
-            applied.update(cx, |slot, _| *slot = Some(desired));
-            state.update(cx, |s, cx| {
-                if let (Some(q), Some(background)) = (query.as_deref(), bg) {
-                    let ranges = find_match_ranges(rendered.as_str(), q);
-                    let first = ranges.first().cloned();
-                    if ranges.is_empty() {
-                        s.clear_range_highlights(cx);
-                    } else {
-                        let _ = s.set_range_highlights(
-                            ranges
-                                .into_iter()
-                                .map(|r| RangeHighlight::new(r, background)),
-                            cx,
-                        );
-                    }
-                    if reveal_seq.is_some()
-                        && reveal_seq != prev_reveal
-                        && let Some(first_range) = first
-                    {
-                        let _ = s.reveal_range(first_range, cx);
-                    }
-                } else {
-                    s.clear_range_highlights(cx);
-                }
-            });
+        let previous = applied.read(cx).as_ref();
+        if previous.is_some_and(|(previous, _)| *previous == desired) {
+            return state;
         }
+        let mut revealed_seq = previous.and_then(|(_, revealed_seq)| *revealed_seq);
+        state.update(cx, |s, cx| {
+            if let (Some(q), Some(background)) = (query.as_deref(), bg) {
+                let ranges = find_match_ranges(rendered.as_str(), q);
+                if let Some(first_range) = ranges.first().cloned() {
+                    let _ = s.set_range_highlights(
+                        ranges
+                            .into_iter()
+                            .map(|r| RangeHighlight::new(r, background)),
+                        cx,
+                    );
+                    if reveal_seq.is_some()
+                        && reveal_seq != revealed_seq
+                        && s.reveal_range(first_range, cx).is_ok()
+                    {
+                        revealed_seq = reveal_seq;
+                    }
+                    return;
+                }
+            }
+            s.clear_range_highlights(cx);
+        });
+        applied.update(cx, |slot, _| *slot = Some((desired, revealed_seq)));
         state
     }
 }
@@ -1851,6 +1879,7 @@ fn tool_details(id: &ToolCallId, tool: &Tool, cx: &App) -> impl IntoElement + us
     let mut body = col().min_w_0().gap_1p5().px_2().py_1();
     let section = |key: (&'static str, usize), title: &str, text: String| {
         col()
+            .id(key)
             .min_w_0()
             .gap_1()
             .child(hint(title.to_owned(), cx).font_weight(FontWeight::SEMIBOLD))
@@ -1870,6 +1899,7 @@ fn tool_details(id: &ToolCallId, tool: &Tool, cx: &App) -> impl IntoElement + us
         body = body.child(match item {
             ToolResult::Text(title, text) => section(("content", i), title, text.clone()),
             ToolResult::Diff(path, patch) => col()
+                .id(("diff", i))
                 .min_w_0()
                 .gap_1()
                 .child(hint(format!("文件差异 · {path}"), cx))
@@ -1994,8 +2024,12 @@ fn user_image_key(text: &str, occurrences: &mut HashMap<[u8; 32], usize>) -> Str
     format!("{digest:x}:{count}")
 }
 
-fn strip_user_cli_prefix(body: &mut String) {
+fn format_replayed_user_prompt(body: &mut String) {
     let stripped = yi_code::cli::user_text(body);
+    if let Some(prompt) = stripped.strip_prefix(REGENERATE_PROMPT_PREFIX) {
+        *body = format!("{REGENERATE_DISPLAY_PREFIX}{prompt}");
+        return;
+    }
     if stripped.len() != body.len() {
         *body = stripped.to_owned();
     }
@@ -2358,6 +2392,67 @@ mod tests {
 
         ReplyTimings::remove(dir.path(), "task-img")?;
         assert!(std::fs::read_dir(dir.path())?.next().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn restores_images_for_empty_and_regenerated_replayed_prompts() -> anyhow::Result<()> {
+        use super::super::{
+            ImageAttachment, Phase, REGENERATE_DISPLAY_PREFIX, REGENERATE_PROMPT_PREFIX, composer,
+        };
+
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(8, 6).write_to(&mut png, image::ImageFormat::Png)?;
+        let attachment = ImageAttachment {
+            name: "shot.png".into(),
+            mime_type: "image/png".into(),
+            data: composer::encode_base64(&png.into_inner()),
+            width: 8,
+            height: 6,
+        };
+        let root = tempfile::tempdir()?;
+        let session = SessionId::new("sess-img");
+        let mut saved = Chat {
+            reply_timings: Some(ReplyTimings::load(root.path(), "task-img", &session)?),
+            ..Chat::default()
+        };
+        let prompts = ["", "看看截图"];
+        for prompt in prompts {
+            saved.add_user_message(prompt.into(), Vec::new(), vec![attachment.clone()], None);
+            saved.add_user_message(
+                format!("{REGENERATE_DISPLAY_PREFIX}{prompt}"),
+                Vec::new(),
+                vec![attachment.clone()],
+                None,
+            );
+        }
+
+        let mut reopened = Chat {
+            phase: Phase::Connecting,
+            ..Chat::default()
+        };
+        for prompt in prompts {
+            reopened.message(RoleInChat::User, None, prompt.into());
+            reopened.message(RoleInChat::Agent, None, "原回复".into());
+            let wire = format!("{REGENERATE_PROMPT_PREFIX}{prompt}");
+            let (first, rest) = wire.split_at("请针对".len());
+            reopened.message(RoleInChat::User, None, first.into());
+            reopened.message(RoleInChat::User, None, rest.into());
+            reopened.message(RoleInChat::Agent, None, "重生成回复".into());
+        }
+        reopened.restore_reply_timings(ReplyTimings::load(root.path(), "task-img", &session)?);
+        assert_eq!(reopened.entries.len(), 8);
+        for (replayed, sent) in reopened.entries.iter().step_by(2).zip(&saved.entries) {
+            let Entry::Message(RoleInChat::User, _, text, Some(details)) = replayed else {
+                panic!("回放的用户消息应恢复图片");
+            };
+            let Entry::Message(RoleInChat::User, _, sent_text, _) = sent else {
+                unreachable!();
+            };
+            assert_eq!(text, sent_text);
+            assert_eq!(details.images.len(), 1);
+            assert_eq!(details.image_attachments[0].data, attachment.data);
+        }
         Ok(())
     }
 }

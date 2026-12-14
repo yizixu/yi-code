@@ -43,7 +43,7 @@ fn escape_xml(input: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
-            '\0' => {}
+            '\0'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' | '\u{fffe}' | '\u{ffff}' => {}
             other => out.push(other),
         }
     }
@@ -102,6 +102,10 @@ mod tests {
         assert_eq!(
             escape_xml(r#"A & <B> "C" 'D'"#),
             "A &amp; &lt;B&gt; &quot;C&quot; &apos;D&apos;"
+        );
+        assert_eq!(
+            escape_xml("测试\u{b}审批\0\u{1f}\u{fffe}\u{ffff}\t\n\r🔔"),
+            "测试审批\t\n\r🔔"
         );
         let xml = toast_xml("yi-code · 需要审批", "会话 <demo> 等待确认");
         assert!(xml.contains("yi-code · 需要审批"));

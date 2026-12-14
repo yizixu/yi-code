@@ -10,6 +10,11 @@ import win32con
 import win32event
 import win32gui
 
+if __name__ == "__main__":
+    from smoke_desktop import run_isolated
+
+    run_isolated()
+
 ui = importlib.import_module("desktop-smoke")
 
 

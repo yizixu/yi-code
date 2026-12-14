@@ -1,4 +1,5 @@
 """用隔离的工作区启动 Windows 桌面验收。"""
+import ctypes
 import json
 import os
 from pathlib import Path
@@ -9,22 +10,26 @@ import time
 import uuid
 
 from pywinauto import Application
-from pywinauto.uia_defines import NoPatternInterfaceError
+from pywinauto.uia_defines import NoPatternInterfaceError, get_elem_interface
 import win32api
 import win32con
 import win32gui
+import win32process
 
+if __name__ == "__main__":
+    from smoke_desktop import run_isolated
+
+    run_isolated()
 
 ROOT = Path(__file__).resolve().parents[1]
-EXE = Path(os.environ.get("YI_CODE_TEST_EXE", ROOT / "yi-code.exe")).resolve()
-LOCAL = ROOT / ".local"
+EXE = Path(os.environ.get("YI_CODE_TEST_EXE", ROOT / "target/release/yi-code.exe")).resolve()
 TEMP = Path(tempfile.gettempdir()).resolve()
 RUN = TEMP / ("yi-code-smoke-" + uuid.uuid4().hex)
 RUN.mkdir()
 DATA = RUN / "开发 空间"
 REPO = RUN / "示例 仓库"
 STATE = DATA / "library" / "workspace.json"
-ENV = dict(os.environ)
+ENV = {name: value for name, value in os.environ.items() if not name.startswith("YI_CODE_")}
 ENV.update(
     YI_CODE_DATA_DIR=str(DATA),
     GIT_CONFIG_GLOBAL=str(RUN / "gitconfig"),
@@ -81,12 +86,24 @@ def enter(name, value):
 
 
 def open_app():
-    process = subprocess.Popen([EXE], env=ENV, cwd=ROOT)
+    global hwnd
+    DATA.mkdir(exist_ok=True)
+    settings = DATA / "settings.json"
+    if not settings.exists():
+        settings.write_text(json.dumps(dict(
+            theme="system", accent="violet", font="Microsoft YaHei UI", size=14,
+            general=dict(desktop_notifications=False, notification_sound=False),
+            providers=dict(codex=False, antigravity="YI_CODE_ACP_FIXTURE" in ENV,
+                           opencode=False, codebuddy=False),
+            updates=dict(channel="local"),
+        )), encoding="utf-8")
+    process = subprocess.Popen([EXE], env=ENV, cwd=RUN)
     try:
         app = Application(backend="uia").connect(process=process.pid, timeout=10)
         window = app.window(title="yi-code · 本地开发工作台")
         window.wait("exists enabled", timeout=12)
-        window = app.window(handle=window.handle)
+        hwnd = window.handle
+        window = app.window(handle=hwnd)
         control_ready = window.child_window(title="刷新（F5）", control_type="Button")
         control_ready.wait("exists enabled", timeout=12)
         return process, window
@@ -98,13 +115,15 @@ def open_app():
 
 
 def close_app():
-    win32gui.PostMessage(window.handle, win32con.WM_CLOSE, 0, 0)
     try:
-        assert proc.wait(timeout=8) == 0
-    except subprocess.TimeoutExpired:
-        proc.terminate()
-        proc.wait(timeout=8)
-        raise
+        if win32gui.IsWindow(hwnd):
+            win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
+        code = proc.wait(timeout=8)
+        assert code == 0, f"工作台退出码 {code}"
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=8)
 
 
 def clean_run():
@@ -150,8 +169,33 @@ def focus_grid():
 
 
 def grid_key(key, scan=0):
-    win32gui.PostMessage(window.handle, win32con.WM_KEYDOWN, key, 1 | scan << 16)
-    win32gui.PostMessage(window.handle, win32con.WM_KEYUP, key, 0xC0000001 | scan << 16)
+    win32gui.PostMessage(hwnd, win32con.WM_KEYDOWN, key, 1 | scan << 16)
+    win32gui.PostMessage(hwnd, win32con.WM_KEYUP, key, 0xC0000001 | scan << 16)
+
+
+def modified_enter(modifier):
+    thread, _ = win32process.GetWindowThreadProcessId(hwnd)
+    current = win32api.GetCurrentThreadId()
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    # GPUI 从窗口线程的输入队列读取修饰键状态。
+    win32process.AttachThreadInput(current, thread, True)
+    try:
+        state = (ctypes.c_ubyte * 256)()
+        if not user32.GetKeyboardState(state):
+            raise ctypes.WinError(ctypes.get_last_error())
+        original = state[modifier]
+        state[modifier] |= 0x80
+        if not user32.SetKeyboardState(state):
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            # GPUI 在消息循环中处理按下事件。
+            grid_key(win32con.VK_RETURN, 0x1C)
+            time.sleep(.15)
+        finally:
+            state[modifier] = original
+            user32.SetKeyboardState(state)
+    finally:
+        win32process.AttachThreadInput(current, thread, False)
 
 
 def terminal_text(text):
@@ -159,7 +203,7 @@ def terminal_text(text):
     # Send UTF-16 commits to the target window, as Windows does after IME input.
     for unit in memoryview(text.encode("utf-16-le")).cast("H"):
         if unit == 10:
-            window.type_keys("+{ENTER}", set_foreground=False)
+            modified_enter(win32con.VK_SHIFT)
         else:
             win32gui.SendMessage(window.handle, win32con.WM_CHAR, unit, 1)
             time.sleep(.003)
@@ -176,11 +220,11 @@ def create_workspace(directory, name):
 
 def names():
     text = []
-    for item in window.descendants():
-        name = item.window_text()
+    for item in window.element_info.descendants():
+        name = item.name
         text.append(name)
-        if name.endswith(" 的变更内容") and item.element_info.control_type == "Document":
-            text.append(item.iface_value.CurrentValue)
+        if name.endswith(" 的变更内容") and item.control_type == "Document":
+            text.append(get_elem_interface(item.element, "Value").CurrentValue)
     return text
 
 
@@ -202,7 +246,7 @@ def init_repo(path):
         "user.email=yi@example.invalid", "commit", "-m", "test: 初始化隔离仓库")
 
 
-proc = window = None
+proc = window = hwnd = None
 
 
 if __name__ == "__main__":

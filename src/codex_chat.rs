@@ -394,7 +394,7 @@ pub(crate) async fn connect(
     directory: PathBuf,
     commands: async_channel::Receiver<Input>,
     events: &async_channel::Sender<Event>,
-    host: Option<&yi_code::cli::HostContext>,
+    host: Option<&acp::ChatHost>,
 ) -> Result<()> {
     let (cwd, canonical) = acp::resolve_cwd(&task, &directory)?;
     let mut command = command::codex_command()?;
@@ -405,7 +405,7 @@ pub(crate) async fn connect(
         "--stdio",
     ]);
     if let Some(host) = host {
-        host.configure(&mut command);
+        host.cli.configure(&mut command);
     }
 
     let job = command::process_job().context("无法创建 Codex 进程作业")?;
@@ -507,7 +507,6 @@ pub(crate) async fn connect(
     rpc.notify("initialized", None).await?;
 
     let cwd_str = cwd.to_string_lossy().into_owned();
-    let resumed = task.acp.is_some();
     let (method, mut params) = if let Some(saved) = &task.acp {
         (
             "thread/resume",
@@ -517,7 +516,7 @@ pub(crate) async fn connect(
         ("thread/start", json!({"cwd": cwd_str}))
     };
     if let Some(host) = host {
-        params["developerInstructions"] = json!(host.instructions());
+        params["developerInstructions"] = json!(host.cli.instructions(None));
     }
     let load_thread = async {
         let response = rpc.request(method, params, Duration::from_secs(30)).await?;
@@ -561,6 +560,19 @@ pub(crate) async fn connect(
         ),
     );
     let (thread_res, thread_id) = thread_res?;
+    let persist_thread = async || {
+        rpc.request(
+            "thread/name/set",
+            json!({"threadId": thread_id, "name": task.name}),
+            Duration::from_secs(10),
+        )
+        .await
+        .context("无法保存 Codex 会话")
+    };
+    let mut pending_draft = task.acp.is_none() && task.draft;
+    if task.acp.is_none() && !task.draft {
+        persist_thread().await?;
+    }
     let catalog = catalog.map(|val| parse_models(&val)).unwrap_or_default();
 
     let thread = &thread_res["thread"];
@@ -634,7 +646,7 @@ pub(crate) async fn connect(
     let mut selected_model: Option<String> = None;
     let mut selected_effort: Option<String> = None;
     let mut selected_tier: Option<Option<String>> = None;
-    let mut name_new_thread = !resumed;
+    let mut pending_host = host;
     while let Ok(input) = commands.recv().await {
         match input {
             Input::Prompt(text, attachments) => {
@@ -648,6 +660,16 @@ pub(crate) async fn connect(
                     "threadId": thread_id,
                     "input": build_codex_user_input(&text, &attachments),
                 });
+                let mut injected_prompt = None;
+                if let Some(host) = pending_host {
+                    let Some(memory) = host.read_memory(events) else {
+                        continue;
+                    };
+                    params["additionalContext"] = json!({
+                        "yi-code-memory": {"kind": "application", "value": memory}
+                    });
+                    injected_prompt = Some(host.cli.instructions(Some(&memory)));
+                }
                 if let Some(model) = &selected_model {
                     params["model"] = json!(model);
                 }
@@ -665,7 +687,11 @@ pub(crate) async fn connect(
                     .await
                 {
                     Ok(resp) => {
-                        name_new_thread = false;
+                        if let Some(prompt) = injected_prompt {
+                            let _ = events.try_send(Event::InjectedPrompt(prompt));
+                            pending_host = None;
+                        }
+                        pending_draft = false;
                         if let Some(turn_id) = resp
                             .get("turn")
                             .and_then(|t| t.get("id"))
@@ -725,22 +751,12 @@ pub(crate) async fn connect(
                         )));
                         continue;
                     };
-                    // Naming a new thread flushes Codex's lazy history before the first prompt.
-                    if name_new_thread {
-                        if let Err(error) = rpc
-                            .request(
-                                "thread/name/set",
-                                json!({"threadId": thread_id, "name": task.name}),
-                                Duration::from_secs(10),
-                            )
-                            .await
-                        {
-                            let _ = events.try_send(Event::ConfigSet(Err(format!(
-                                "无法保存 Codex 会话以恢复权限模式：{error:#}"
-                            ))));
+                    if pending_draft {
+                        if let Err(error) = persist_thread().await {
+                            let _ = events.try_send(Event::ConfigSet(Err(format!("{error:#}"))));
                             continue;
                         }
-                        name_new_thread = false;
+                        pending_draft = false;
                     }
                     match rpc
                         .request(

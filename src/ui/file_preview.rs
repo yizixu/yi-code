@@ -84,11 +84,12 @@ impl FilePreview {
             .flex_1()
             .min_h_0()
             .min_w_0()
+            .px(px(SIDE_PANEL_INSET))
             .child(
                 TextView::new(state)
                     .markdown_extensions(super::math::extensions())
                     .min_w_0()
-                    .px(px(SIDE_PANEL_INSET))
+                    .overflow_hidden()
                     .py_3()
                     .scrollable(true)
                     .selectable(true)

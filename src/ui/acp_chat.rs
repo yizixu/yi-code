@@ -42,6 +42,9 @@ use replies::{MessageReplies, ReplyOutcome};
 use transcript::{Entry, MessageDetails, ReplyKeys, RoleInChat, SteerStatus, Tool, Transcript};
 
 const APPROVAL_MAX_HEIGHT: f32 = 210.;
+const REGENERATE_PROMPT_PREFIX: &str =
+    "请针对我上一条请求重新生成一次回复（尝试更清晰或不同的实现方案）：\n\n";
+const REGENERATE_DISPLAY_PREFIX: &str = "↻ 重新生成\n\n";
 
 #[derive(Clone)]
 pub(super) enum ChatAction {
@@ -1531,6 +1534,29 @@ impl Workspace {
         next.is_some()
     }
 
+    fn chat_host(&self, slug: &str) -> Option<acp::ChatHost> {
+        let (project, workspace, task) = self.view.library.session_workspace(slug)?;
+        let mut cli = yi_code::cli::HostContext::new(self.cli_dir.as_ref()?, &workspace.id, slug)?;
+        let bot = task.bot_id.and_then(|id| self.view.library.global_bot(id));
+        if let Some(bot) = bot {
+            let prompt = bot.prompt.trim();
+            if !prompt.is_empty() {
+                cli = cli.with_persona_section(format!(
+                    "[Bot 角色设定]\n当前身份：{}\n请始终遵循以下角色设定与工作准则响应用户：\n{}",
+                    bot.name, prompt
+                ));
+            }
+        }
+        Some(acp::ChatHost {
+            cli,
+            memory: crate::memory::SessionMemory {
+                store: crate::memory::MemoryStore::new(&self.ui_state_dir),
+                project: (!project.scratch).then(|| (project.memory_key(), project.name())),
+                bot: bot.map(|bot| (bot.id, bot.name.clone())),
+            },
+        })
+    }
+
     pub(super) fn open_chat(&mut self, slug: &str, w: &mut Window, cx: &mut Context<Self>) {
         let Some((project, workspace, task)) = self.view.library.session_workspace(slug) else {
             return;
@@ -1553,72 +1579,7 @@ impl Workspace {
         };
         let mut task = task.clone();
         let slug = slug.to_owned();
-        let memory_section = {
-            let store = crate::memory::MemoryStore::new(&self.ui_state_dir);
-            let global_doc = store.load(&crate::memory::MemoryScope::Global).ok();
-            let project_doc = if !project.scratch {
-                let key = project.memory_key();
-                store
-                    .load(&crate::memory::MemoryScope::Project(key.clone()))
-                    .ok()
-                    .map(|doc| (key, project.name(), doc))
-            } else {
-                None
-            };
-            let bot_doc = task.bot_id.and_then(|bot_id| {
-                let bot = self.view.library.global_bot(bot_id)?;
-                let doc = store.load(&crate::memory::MemoryScope::Bot(bot_id)).ok()?;
-                Some((bot_id, bot.name.clone(), doc))
-            });
-            global_doc.map(|global| {
-                let proj_ctx = project_doc.as_ref().map(|(key, name, doc)| {
-                    crate::memory::ProjectPromptContext {
-                        key: key.as_str(),
-                        name: name.as_str(),
-                        doc,
-                    }
-                });
-                let bot_ctx =
-                    bot_doc
-                        .as_ref()
-                        .map(|(id, name, doc)| crate::memory::BotPromptContext {
-                            id: *id,
-                            name: name.as_str(),
-                            doc,
-                        });
-                crate::memory::build_memory_prompt_section(&global, proj_ctx, bot_ctx)
-            })
-        };
-        let persona_section = task.bot_id.and_then(|bot_id| {
-            let bot = self.view.library.global_bot(bot_id)?;
-            let prompt = bot.prompt.trim();
-            if prompt.is_empty() {
-                None
-            } else {
-                Some(format!(
-                    "[Bot 角色设定]\n当前身份：{}\n请始终遵循以下角色设定与工作准则响应用户：\n{}",
-                    bot.name, prompt
-                ))
-            }
-        });
-        let host = self
-            .cli_dir
-            .as_ref()
-            .and_then(|dir| yi_code::cli::HostContext::new(dir, &workspace.id, &slug))
-            .map(|host| match &persona_section {
-                Some(section) => host.with_persona_section(section.clone()),
-                None => host,
-            })
-            .map(|host| match &memory_section {
-                Some(section) => host.with_memory_section(section.clone()),
-                None => host,
-            });
-        let injected_prompt = host.as_ref().map(|host| match task.agent {
-            Agent::CodexChat => host.instructions(),
-            Agent::AntigravityChat | Agent::OpenCodeChat | Agent::CodeBuddyChat => {
-                host.prompt_prefix()
-            }
-        });
+        let host = self.chat_host(&slug);
         let chat = self.chats.tasks.entry(slug.clone()).or_default();
         if chat.phase != Phase::Offline {
             return;
@@ -1639,7 +1600,7 @@ impl Workspace {
         chat.phase = Phase::Connecting;
         chat.error = None;
         chat.usage = acp::ContextUsage::default();
-        chat.injected_prompt = injected_prompt;
+        chat.injected_prompt = None;
         chat.connected_at = Some(chrono::Local::now());
         chat.entries.clear();
         chat.activity_expanded.clear();
@@ -2132,6 +2093,11 @@ impl Workspace {
         let mut alert_kind: Option<crate::notify::AlertKind> = None;
         let background = !selected || !w.is_window_active();
         match event {
+            acp::Event::InjectedPrompt(prompt) => {
+                chat.injected_prompt = Some(prompt);
+                cx.notify();
+                return;
+            }
             acp::Event::HistoryLoaded => {
                 if chat.phase != Phase::Connecting || chat.entries.is_empty() {
                     return;
@@ -4133,10 +4099,12 @@ impl Workspace {
             && !has_queue
             && self.settings.can_use_provider(agent);
         if can_inline {
-            let wire_text = format!(
-                "请针对我上一条请求重新生成一次回复（尝试更清晰或不同的实现方案）：\n\n{prompt_text}"
-            );
-            let display = format!("↻ 重新生成\n\n{prompt_text}");
+            let prompt_text = prompt_text
+                .strip_prefix(REGENERATE_DISPLAY_PREFIX)
+                .or_else(|| (prompt_text == REGENERATE_DISPLAY_PREFIX.trim_end()).then_some(""))
+                .unwrap_or(prompt_text);
+            let wire_text = format!("{REGENERATE_PROMPT_PREFIX}{prompt_text}");
+            let display = format!("{REGENERATE_DISPLAY_PREFIX}{prompt_text}");
             let previews = details.map_or_else(Vec::new, |details| details.images.clone());
             if let Some(chat) = self.chats.tasks.get_mut(slug)
                 && chat.start_prompt_with_display(wire_text, display, attachments, previews, None)
@@ -5039,6 +5007,74 @@ mod unread_tests {
                     assert_eq!(queue.len(), 1);
                     assert_eq!(queue[0].id, message_id);
                 }
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn chat_search_jumps_into_a_long_reply_and_wraps_between_rows(cx: &mut gpui::TestAppContext) {
+        use super::*;
+
+        cx.update(|cx| {
+            gpui::init(cx);
+            crate::ui::init(cx);
+        });
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Store::open(root.path().join("library")).unwrap();
+        store.new_session(0, 0, Agent::AntigravityChat).unwrap();
+        let slug = store.library.session().unwrap().slug.clone();
+        let unavailable_dir = root.path().join("no-backend");
+        std::fs::write(&unavailable_dir, []).unwrap();
+        let (workspace, cx) = cx.add_window_view(|w, cx| {
+            let mut workspace = Workspace::new(unavailable_dir, w, cx);
+            workspace.error = None;
+            workspace.view.library = store.library.clone();
+            workspace.view.work_dir = store.library.directory().map(std::path::Path::to_path_buf);
+            let chat = workspace.chats.tasks.entry(slug.clone()).or_default();
+            chat.phase = Phase::Idle;
+            chat.message(RoleInChat::User, None, "查找测试".into());
+            chat.message(
+                RoleInChat::Agent,
+                None,
+                format!("{}\n\n**查找测试**", "这是一段填充内容。\n\n".repeat(350)),
+            );
+            chat.transcript.sync(&chat.entries, false);
+            workspace
+        });
+        cx.update(|w, cx| {
+            workspace.read(cx).chats.input.focus_handle(cx).focus(w, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-f");
+        cx.simulate_input("查找测试");
+        cx.run_until_parked();
+        workspace.read_with(cx, |ws, _| {
+            assert_eq!(ws.chats.search_matches, [0, 1]);
+            assert_eq!(ws.chats.search_match_state(0), Some(true));
+            assert_eq!(ws.chats.search_match_state(1), Some(false));
+        });
+
+        cx.update(|w, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.click(Click::Chat(ChatAction::SearchStep(1)), w, cx);
+            });
+        });
+        for _ in 0..4 {
+            cx.run_until_parked();
+            cx.update(|w, cx| w.draw(cx).clear(cx));
+        }
+        workspace.read_with(cx, |ws, _| {
+            assert_eq!(ws.chats.search_match_state(1), Some(true));
+            let top = ws.chats.tasks[&slug].transcript.list.logical_scroll_top();
+            assert_eq!(top.item_ix, 1);
+            assert!(top.offset_in_item > px(1000.), "匹配文字应滚入视口");
+        });
+        cx.update(|w, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.click(Click::Chat(ChatAction::SearchStep(1)), w, cx);
+                assert_eq!(ws.chats.search_match_state(0), Some(true));
+                ws.click(Click::Chat(ChatAction::SearchStep(-1)), w, cx);
+                assert_eq!(ws.chats.search_match_state(1), Some(true));
             });
         });
     }

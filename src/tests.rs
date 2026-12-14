@@ -9,14 +9,17 @@ use std::{fs, path::Path};
 use uuid::Uuid;
 
 fn git_cmd(path: &Path, args: &[&str]) -> Result<()> {
-    let out = std::process::Command::new("git.exe")
+    let out = crate::command::command(&crate::command::executable("git.exe")?)
         .arg("-C")
         .arg(path)
         .args(args)
-        .output()?;
+        .output()
+        .with_context(|| format!("无法运行 git {args:?}"))?;
     ensure!(
         out.status.success(),
-        "{}",
+        "git {args:?} ({})\nstdout: {}\nstderr: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
     Ok(())
