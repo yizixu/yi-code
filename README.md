@@ -115,11 +115,12 @@ python .\scripts\desktop-smoke.py
 
 桌面烟测需要 Python 3.11 或更新版、pywinauto、pywin32 和 Pillow。脚本在独立 Windows 桌面和临时数据目录中运行。`desktop-smoke.py` 默认使用普通 Release，验证本地 PowerShell、Git 审查、工作树侧栏共享和退出时的进程清理。
 
-以下命令用 Debug 构建连接本地模拟 ACP，依次验证 CLI、跨项目记忆与 Bot、完整聊天交互。`acp-smoke.py` 会在系统临时目录保存截图和验收报告。发布时使用普通 Release 构建。
+以下命令用 Debug 构建连接本地模拟 ACP，依次验证 CLI、文件输入与长回复截断、跨项目记忆与 Bot、完整聊天交互。`acp-smoke.py` 会在系统临时目录保存截图和验收报告。发布时使用普通 Release 构建。
 
 ```powershell
 cargo build --locked --features acp-smoke --bins
 python .\scripts\cli-smoke.py --app .\target\debug\yi-code.exe
+python .\scripts\cli-smoke.py --app .\target\debug\yi-code.exe --session-file
 python .\scripts\cli-smoke.py --app .\target\debug\yi-code.exe --memory-bot
 $env:YI_CODE_TEST_EXE = (Resolve-Path .\target\debug\yi-code.exe).Path
 python .\scripts\acp-smoke.py

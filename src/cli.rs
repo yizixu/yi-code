@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    io::Read,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -729,6 +730,29 @@ fn pipe_name(dir: &Path) -> Result<String> {
     Ok(format!(r"\\.\pipe\yi-code-{digest:x}"))
 }
 
+fn read_task_file(path: &Path) -> Result<String> {
+    const MAX_BYTES: u64 = 1024 * 1024;
+    let metadata = path
+        .metadata()
+        .with_context(|| format!("无法访问任务文件：{}", path.display()))?;
+    ensure!(
+        metadata.is_file(),
+        "任务文件必须是普通文件：{}",
+        path.display()
+    );
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(MAX_BYTES + 1).read_to_end(&mut bytes))
+        .with_context(|| format!("无法读取任务文件：{}", path.display()))?;
+    ensure!(bytes.len() as u64 <= MAX_BYTES, "任务文件超过 1 MiB");
+    let mut text = String::from_utf8(bytes)
+        .with_context(|| format!("无法读取 UTF-8 任务文件：{}", path.display()))?;
+    if text.starts_with('\u{feff}') {
+        text.remove(0);
+    }
+    Ok(text)
+}
+
 pub fn call(dir: Option<&Path>, mut command: Command) -> Result<Value> {
     let default = default_data_dir();
     let pipe = pipe_name(dir.unwrap_or(&default))?;
@@ -740,8 +764,7 @@ pub fn call(dir: Option<&Path>, mut command: Command) -> Result<Value> {
             action: Bot::Save { text, file, .. },
         } => {
             if let Some(path) = file.take() {
-                ensure!(path.metadata()?.len() <= 1024 * 1024, "任务文件超过 1 MiB");
-                *text = Some(std::fs::read_to_string(path).context("无法读取 UTF-8 任务文件")?);
+                *text = Some(read_task_file(&path)?);
             }
         }
         Command::Project {
@@ -974,6 +997,36 @@ async fn read_packet<T: DeserializeOwned>(stream: &mut (impl AsyncReadExt + Unpi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_utf8_task_file_with_optional_signature() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("中文 提示.md");
+        let body = "  中文\r\n第二行 🧪\n末尾\u{feff}  \n";
+        for prefix in ["", "\u{feff}"] {
+            std::fs::write(&path, format!("{prefix}{body}")).unwrap();
+            assert_eq!(read_task_file(&path).unwrap(), body);
+        }
+        std::fs::write(&path, "\u{feff}").unwrap();
+        assert_eq!(read_task_file(&path).unwrap(), "");
+    }
+
+    #[test]
+    fn task_file_size_limit_includes_signature_and_uses_bytes() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("任务.md");
+        const MAX_BYTES: usize = 1024 * 1024;
+        let mut bytes = format!("\u{feff}{}a", "中".repeat((MAX_BYTES - 4) / 3)).into_bytes();
+        assert_eq!(bytes.len(), MAX_BYTES);
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(read_task_file(&path).unwrap().len(), MAX_BYTES - 3);
+        bytes.push(b'a');
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            read_task_file(&path).unwrap_err().to_string(),
+            "任务文件超过 1 MiB"
+        );
+    }
 
     #[test]
     fn parses_session_new_with_inline_configs() {

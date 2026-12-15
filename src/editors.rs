@@ -97,9 +97,10 @@ impl Editor {
             .or_else(|| {
                 // VS Code 和同类编辑器通常只把 bin 目录添加到 PATH。
                 let launcher = Path::new(self.exe).with_extension("cmd");
-                let shim = executable(launcher.to_str()?).ok()?;
-                let path = shim.parent()?.parent()?.join(self.exe);
-                path.is_file().then_some(path)
+                env::split_paths(&env::var_os("PATH").unwrap_or_default())
+                    .filter(|bin| bin.is_absolute() && bin.join(&launcher).is_file())
+                    .filter_map(|bin| bin.parent().map(|parent| parent.join(self.exe)))
+                    .find(|path| path.is_file())
             })
             .or_else(|| self.default_install())
     }

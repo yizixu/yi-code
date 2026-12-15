@@ -1,7 +1,7 @@
 use super::*;
 use crate::memory::{
-    HistoryAction, HistorySource, MAX_MEMORY_LINES, MemoryScope, MemoryStore, format_date_cn,
-    format_history_time,
+    HistoryAction, HistorySource, MAX_MEMORY_LINES, MemoryEntry, MemoryScope, MemoryStore,
+    format_date_cn, format_history_time,
 };
 use gpui::{
     assets::IconName as Asset,
@@ -19,12 +19,12 @@ pub(super) enum MemoryTab {
 pub(super) enum MemoryAction {
     SetTab(MemoryTab),
     Add(MemoryScope),
-    StartEdit(usize, String),
-    SaveEdit(MemoryScope, usize),
+    StartEdit(MemoryEntry),
+    SaveEdit(MemoryScope),
     CancelEdit,
-    Delete(MemoryScope, usize),
-    Move(MemoryScope, usize, MemoryScope),
-    Restore(MemoryScope, Uuid),
+    Delete(MemoryScope, MemoryEntry),
+    Move(MemoryScope, MemoryEntry, MemoryScope),
+    Restore(MemoryScope, Uuid, HistoryAction),
     OpenFile(MemoryScope),
     SwitchScope(MemoryScope),
 }
@@ -32,7 +32,7 @@ pub(super) enum MemoryAction {
 pub(super) struct MemoryPanelState {
     pub(super) tab: MemoryTab,
     pub(super) add_input: Entity<InputState>,
-    pub(super) edit_index: Option<usize>,
+    edit_entry: Option<MemoryEntry>,
     pub(super) edit_input: Entity<TextareaState>,
 }
 
@@ -55,14 +55,14 @@ impl MemoryPanelState {
         Self {
             tab: MemoryTab::Entries,
             add_input,
-            edit_index: None,
+            edit_entry: None,
             edit_input,
         }
     }
 
     pub(super) fn reset(&mut self, window: &mut Window, cx: &mut Context<Workspace>) {
         self.tab = MemoryTab::Entries;
-        self.edit_index = None;
+        self.edit_entry = None;
         self.add_input.update(cx, |input, cx| {
             input.set_value("", window, cx);
         });
@@ -80,13 +80,13 @@ impl Workspace {
         match action {
             MemoryAction::SetTab(tab) => {
                 self.memory_panel.tab = tab;
-                self.memory_panel.edit_index = None;
+                self.memory_panel.edit_entry = None;
             }
             MemoryAction::SwitchScope(next_scope) => {
                 if let Some(Form::Memory { scope, .. }) = &mut self.form {
                     *scope = next_scope;
                 }
-                self.memory_panel.edit_index = None;
+                self.memory_panel.edit_entry = None;
             }
             MemoryAction::Add(scope) => {
                 let text = self.memory_panel.add_input.read(cx).value().to_string();
@@ -106,21 +106,24 @@ impl Workspace {
                     }
                 }
             }
-            MemoryAction::StartEdit(index, current) => {
-                self.memory_panel.edit_index = Some(index);
+            MemoryAction::StartEdit(entry) => {
                 self.memory_panel.edit_input.update(cx, |input, cx| {
-                    input.set_value(current, window, cx);
+                    input.set_value(entry.content.clone(), window, cx);
                 });
+                self.memory_panel.edit_entry = Some(entry);
                 self.memory_panel
                     .edit_input
                     .focus_handle(cx)
                     .focus(window, cx);
             }
-            MemoryAction::SaveEdit(scope, index) => {
+            MemoryAction::SaveEdit(scope) => {
+                let Some(entry) = &self.memory_panel.edit_entry else {
+                    return;
+                };
                 let text = self.memory_panel.edit_input.read(cx).value().to_string();
-                match store.update(&scope, index, &text, HistorySource::Manual, "手动") {
+                match store.update(&scope, entry, &text, HistorySource::Manual, "手动") {
                     Ok(_) => {
-                        self.memory_panel.edit_index = None;
+                        self.memory_panel.edit_entry = None;
                         self.error = None;
                         self.push_notice(notices::NoticeLevel::Success, "记忆已更新", cx);
                     }
@@ -130,14 +133,11 @@ impl Workspace {
                 }
             }
             MemoryAction::CancelEdit => {
-                self.memory_panel.edit_index = None;
+                self.memory_panel.edit_entry = None;
             }
-            MemoryAction::Delete(scope, index) => {
-                match store.delete(&scope, index, HistorySource::Manual, "手动") {
+            MemoryAction::Delete(scope, entry) => {
+                match store.delete(&scope, &entry, HistorySource::Manual, "手动") {
                     Ok(_) => {
-                        if self.memory_panel.edit_index == Some(index) {
-                            self.memory_panel.edit_index = None;
-                        }
                         self.error = None;
                         self.push_notice(notices::NoticeLevel::Success, "记忆已删除", cx);
                     }
@@ -146,13 +146,10 @@ impl Workspace {
                     }
                 }
             }
-            MemoryAction::Move(from, index, to) => {
+            MemoryAction::Move(from, entry, to) => {
                 let target_label = self.memory_scope_label(&to);
-                match store.move_entry(&from, index, &to, HistorySource::Manual, "手动") {
+                match store.move_entry(&from, &entry, &to, HistorySource::Manual, "手动") {
                     Ok(_) => {
-                        if self.memory_panel.edit_index == Some(index) {
-                            self.memory_panel.edit_index = None;
-                        }
                         self.error = None;
                         self.push_notice(
                             notices::NoticeLevel::Success,
@@ -165,19 +162,27 @@ impl Workspace {
                     }
                 }
             }
-            MemoryAction::Restore(scope, history_id) => {
+            MemoryAction::Restore(scope, history_id, action) => {
                 match store.restore_from_history(&scope, history_id, "手动") {
                     Ok(_) => {
                         self.memory_panel.tab = MemoryTab::Entries;
                         self.error = None;
                         self.push_notice(
                             notices::NoticeLevel::Success,
-                            "已从历史记录恢复该条记忆",
+                            if action == HistoryAction::Update {
+                                "已撤回这次修改"
+                            } else {
+                                "已从历史记录恢复该条记忆"
+                            },
                             cx,
                         );
                     }
                     Err(error) => {
-                        self.error = Some(format!("恢复记忆失败：{error:#}"));
+                        self.error = Some(if action == HistoryAction::Update {
+                            format!("撤回修改失败：{error:#}")
+                        } else {
+                            format!("恢复记忆失败：{error:#}")
+                        });
                     }
                 }
             }
@@ -636,6 +641,12 @@ impl Workspace {
         let meta_bar = self.memory_meta_bar(&doc, cx);
         let tab_entries_active = self.memory_panel.tab == MemoryTab::Entries;
         let move_targets = self.move_targets(scope);
+        let edit_index = self
+            .memory_panel
+            .edit_entry
+            .as_ref()
+            .and_then(|entry| doc.locate_entry(entry).ok())
+            .map(|position| position + 1);
 
         let read_error = if tab_entries_active {
             doc_error.as_deref()
@@ -665,13 +676,15 @@ impl Workspace {
                     )
             } else {
                 col().w_full().gap_2().children(doc.entries.into_iter().map(|entry| {
-                    let is_editing = self.memory_panel.edit_index == Some(entry.index);
+                    let is_editing = edit_index == Some(entry.index);
                     let entry_index = entry.index;
                     let date_label = format_date_cn(entry.date.as_deref());
                     let scope_save = scope.clone();
                     let scope_del = scope.clone();
                     let scope_move_from = scope.clone();
-                    let content_for_edit = entry.content.clone();
+                    let edit_entry = entry.clone();
+                    let move_entry = entry.clone();
+                    let delete_entry = entry.clone();
                     let targets = move_targets.clone();
                     let weak = cx.weak_entity();
 
@@ -718,10 +731,7 @@ impl Workspace {
                                         .label("保存")
                                         .on_click(cx.listener(move |s, _, w, cx| {
                                             s.click(
-                                                Click::Memory(MemoryAction::SaveEdit(
-                                                    scope_save.clone(),
-                                                    entry_index,
-                                                )),
+                                                Click::Memory(MemoryAction::SaveEdit(scope_save.clone())),
                                                 w,
                                                 cx,
                                             );
@@ -780,10 +790,7 @@ impl Workspace {
                                             .tooltip("编辑")
                                             .on_click(cx.listener(move |s, _, w, cx| {
                                                 s.click(
-                                                    Click::Memory(MemoryAction::StartEdit(
-                                                        entry_index,
-                                                        content_for_edit.clone(),
-                                                    )),
+                                                    Click::Memory(MemoryAction::StartEdit(edit_entry.clone())),
                                                     w,
                                                     cx,
                                                 );
@@ -806,6 +813,7 @@ impl Workspace {
                                                         for (target_scope, label) in &targets {
                                                             let weak = weak.clone();
                                                             let from = scope_move_from.clone();
+                                                            let entry = move_entry.clone();
                                                             let to = target_scope.clone();
                                                             menu = menu.item(
                                                                 PopupMenuItem::new(label.clone())
@@ -826,7 +834,7 @@ impl Workspace {
                                                                                 Click::Memory(
                                                                                     MemoryAction::Move(
                                                                                         from.clone(),
-                                                                                        entry_index,
+                                                                                        entry.clone(),
                                                                                         to.clone(),
                                                                                     ),
                                                                                 ),
@@ -856,7 +864,7 @@ impl Workspace {
                                                 s.click(
                                                     Click::Memory(MemoryAction::Delete(
                                                         scope_del.clone(),
-                                                        entry_index,
+                                                        delete_entry.clone(),
                                                     )),
                                                     w,
                                                     cx,
@@ -900,6 +908,7 @@ impl Workspace {
                     );
                     let scope_restore = scope.clone();
                     let item_id = item.id;
+                    let action = item.action;
                     let source_label = match item.source {
                         HistorySource::Manual => {
                             if item.actor.is_empty() || item.actor == "手动" {
@@ -985,12 +994,17 @@ impl Workspace {
                                                 .px_2()
                                                 .rounded(px(6.))
                                                 .icon(Asset::RotateCcw)
-                                                .label("恢复")
+                                                .label(if action == HistoryAction::Update {
+                                                    "撤回修改"
+                                                } else {
+                                                    "恢复"
+                                                })
                                                 .on_click(cx.listener(move |s, _, w, cx| {
                                                     s.click(
                                                         Click::Memory(MemoryAction::Restore(
                                                             scope_restore.clone(),
                                                             item_id,
+                                                            action,
                                                         )),
                                                         w,
                                                         cx,

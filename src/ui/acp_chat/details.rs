@@ -13,6 +13,7 @@ use gpui::{
 };
 use std::{
     collections::HashSet,
+    io::Write as _,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -155,6 +156,15 @@ impl TranscriptStats {
     }
 }
 
+fn session_history_is_loaded(task: &Conversation, chat: Option<&Chat>) -> bool {
+    task.acp.is_none()
+        || chat.is_some_and(|chat| {
+            !chat.phase.is_opening()
+                && (!chat.entries.is_empty()
+                    || (chat.phase != Phase::Offline && chat.restore != Some(acp::Restore::Resume)))
+        })
+}
+
 fn format_tokens(count: u64) -> String {
     if count >= 1_000_000 {
         format!("{:.2}M", count as f64 / 1_000_000.0)
@@ -237,6 +247,41 @@ fn format_time(time: chrono::DateTime<chrono::Local>) -> String {
         time.format("%H:%M:%S").to_string()
     } else {
         time.format("%m/%d %H:%M").to_string()
+    }
+}
+
+fn markdown_filename(title: &str, slug: &str) -> String {
+    let sanitized: String = title
+        .chars()
+        .map(|ch| {
+            if matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || ch.is_control()
+            {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let name = sanitized.trim_matches(|ch: char| ch == '.' || ch.is_whitespace());
+    if name.is_empty() {
+        return format!("{slug}.md");
+    }
+
+    let stem = name.split_once('.').map_or(name, |(stem, _)| stem);
+    let stem = stem.trim_end().to_ascii_uppercase();
+    let reserved = matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+        .is_some_and(|suffix| {
+            matches!(suffix.as_bytes(), [b'1'..=b'9']) || matches!(suffix, "¹" | "²" | "³")
+        });
+    if reserved {
+        format!("_{name}.md")
+    } else {
+        format!("{name}.md")
     }
 }
 
@@ -738,14 +783,13 @@ impl Workspace {
     }
 
     fn build_session_summary_markdown(
-        &self,
         task: &Conversation,
         scope: Option<&str>,
         work_dir: Option<&Path>,
         chat: Option<&Chat>,
-        stats: &TranscriptStats,
         injected: Option<&str>,
     ) -> String {
+        let stats = session_history_is_loaded(task, chat).then(|| TranscriptStats::from_chat(chat));
         let mut lines = Vec::new();
         lines.push(format!("# 会话详情 · {}", task.name));
         lines.push(format!("- 供应商：{}", task.agent.name()));
@@ -762,9 +806,12 @@ impl Workspace {
         }
         if let Some(dir) = work_dir {
             lines.push(format!("- 工作目录：`{}`", dir.display()));
-        }
-        if self.view.is_git && !self.view.branch.is_empty() {
-            lines.push(format!("- Git 分支：`{}`", self.view.branch));
+            if dir.join(".git").exists()
+                && let Ok(branch) = crate::git::branch(dir)
+                && !branch.is_empty()
+            {
+                lines.push(format!("- Git 分支：`{branch}`"));
+            }
         }
         if let Some((model, detail)) = selected_choice_label(chat.and_then(|c| c.models.as_ref())) {
             let suffix = detail.map_or(String::new(), |d| format!(" ({d})"));
@@ -776,7 +823,9 @@ impl Workspace {
         if let Some((mode, _)) = selected_choice_label(chat.and_then(|c| c.modes.as_ref())) {
             lines.push(format!("- 权限模式：{mode}"));
         }
-        if let Some(usage) = chat.map(|c| &c.usage) {
+        if stats.is_some()
+            && let Some(usage) = chat.map(|c| &c.usage)
+        {
             if let Some((pct, used, size)) = usage_percent(usage) {
                 lines.push(format!("- 上下文窗口：{used} / {size} tokens ({pct:.1}%)"));
             }
@@ -787,32 +836,59 @@ impl Workspace {
                 ));
             }
         }
-        lines.push(format!(
-            "- 对话统计：{} 条提问 · {} 条回复 · {} 次工具调用 · 耗时 {}",
-            stats.user_messages,
-            stats.agent_messages,
-            stats.tool_total,
-            format_elapsed_short(stats.total_elapsed),
-        ));
+        if let Some(stats) = &stats {
+            let label = if chat.is_some_and(|chat| chat.restore == Some(acp::Restore::Resume)) {
+                "对话统计（当前本地记录）"
+            } else {
+                "对话统计"
+            };
+            lines.push(format!(
+                "- {label}：{} 条提问 · {} 条回复 · {} 次工具调用 · 耗时 {}",
+                stats.user_messages,
+                stats.agent_messages,
+                stats.tool_total,
+                format_elapsed_short(stats.total_elapsed),
+            ));
+        } else {
+            lines.push("- 对话统计：会话历史尚未加载".into());
+        }
         if let Some(injected) = injected {
             lines.push(String::new());
             lines.push("## 注入提示词".into());
             lines.push(injected.to_owned());
         }
-        if !stats.prompts.is_empty() {
+        if let Some(stats) = stats
+            && !stats.prompts.is_empty()
+        {
             lines.push(String::new());
             lines.push("## 用户提示词".into());
-            for record in &stats.prompts {
+            for record in stats.prompts {
                 lines.push(format!("### #{}", record.index));
-                lines.push(record.text.clone());
+                lines.push(record.text);
             }
         }
         lines.join("\n")
     }
 
-    pub(super) fn export_chat_markdown(&self, slug: &str) -> Option<(String, String)> {
-        let (task, scope, work_dir) = self.resolve_session_context(slug)?;
+    fn export_chat_markdown(
+        &self,
+        slug: &str,
+    ) -> Result<(String, String, Option<PathBuf>), &'static str> {
+        let (task, scope, work_dir) = self
+            .resolve_session_context(slug)
+            .ok_or("找不到要导出的会话")?;
         let chat = self.chats.tasks.get(&task.slug);
+        if !session_history_is_loaded(task, chat) {
+            if chat.is_some_and(|chat| chat.phase.is_opening()) {
+                return Err("会话历史正在加载，请稍后再导出");
+            }
+            if chat.is_some_and(|chat| {
+                chat.phase != Phase::Offline && chat.restore == Some(acp::Restore::Resume)
+            }) {
+                return Err("供应商仅支持续接，当前没有可导出的本地会话记录");
+            }
+            return Err("会话历史尚未加载，请先打开会话再导出");
+        }
         let mut lines = Vec::new();
         lines.push(format!("# {}", task.name));
         lines.push(String::new());
@@ -821,7 +897,7 @@ impl Workspace {
         if let Some(scope) = scope {
             lines.push(format!("- 工作区：{scope}"));
         }
-        if let Some(dir) = work_dir {
+        if let Some(dir) = &work_dir {
             lines.push(format!("- 工作目录：`{}`", dir.display()));
         }
         lines.push(format!(
@@ -868,64 +944,56 @@ impl Workspace {
                 }
             }
         }
-        let safe_name: String = task
-            .name
-            .chars()
-            .map(|ch| {
-                if matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
-                    || ch.is_control()
-                {
-                    '_'
-                } else {
-                    ch
-                }
-            })
-            .collect();
-        let filename = format!("{}.md", safe_name.trim().trim_matches('.'));
-        let filename = if filename == ".md" {
-            format!("{}.md", task.slug)
-        } else {
-            filename
-        };
-        Some((filename, lines.join("\n")))
+        Ok((
+            markdown_filename(&task.name, &task.slug),
+            lines.join("\n"),
+            work_dir,
+        ))
     }
 
     pub(super) fn export_chat_to_file(
-        &self,
+        &mut self,
         slug: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((filename, content)) = self.export_chat_markdown(slug) else {
-            window.push_notification(notification::Notification::error("找不到要导出的会话"), cx);
-            return;
+        let (filename, content, work_dir) = match self.export_chat_markdown(slug) {
+            Ok(export) => export,
+            Err(error) => {
+                self.push_notice(notices::NoticeLevel::Error, error, cx);
+                return;
+            }
         };
-        let default_dir = self
-            .view
-            .work_dir
-            .clone()
+        let default_dir = work_dir
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| PathBuf::from("."));
-        let rx = cx.prompt_for_new_path(&default_dir, Some(&filename));
-        window
-            .spawn(cx, async move |cx| {
-                let Ok(Ok(Some(path))) = rx.await else {
-                    return;
+        let receive_path = cx.prompt_for_new_path(&default_dir, Some(&filename));
+        cx.spawn_in(window, async move |this, cx| {
+            let result = match receive_path.await {
+                Ok(Ok(Some(path))) => cx
+                    .background_executor()
+                    .spawn(async move {
+                        let directory = path.parent().unwrap_or_else(|| Path::new("."));
+                        let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+                        temporary.write_all(content.as_bytes())?;
+                        temporary.persist(&path).map_err(|error| error.error)?;
+                        Ok(format!("已导出到 {}", path.display()))
+                    })
+                    .await
+                    .map_err(|error: std::io::Error| error.to_string()),
+                Ok(Ok(None)) => return,
+                Ok(Err(error)) => Err(error.to_string()),
+                Err(_) => Err("保存对话框未返回结果".into()),
+            };
+            let _ = this.update_in(cx, |workspace, _, cx| {
+                let (level, message) = match result {
+                    Ok(message) => (notices::NoticeLevel::Success, message),
+                    Err(error) => (notices::NoticeLevel::Error, format!("导出失败（{error}）")),
                 };
-                let write_res = std::fs::write(&path, content);
-                let _ = cx.update(|window, cx| match write_res {
-                    Ok(()) => window.push_notification(
-                        notification::Notification::success(format!("已导出到 {}", path.display()))
-                            .title("导出 Markdown"),
-                        cx,
-                    ),
-                    Err(err) => window.push_notification(
-                        notification::Notification::error(format!("导出失败（{err}）")),
-                        cx,
-                    ),
-                });
-            })
-            .detach();
+                workspace.push_notice(level, message, cx);
+            });
+        })
+        .detach();
     }
 
     pub(in crate::ui) fn copy_session_details(&mut self, slug: &str, cx: &mut Context<Self>) {
@@ -933,14 +1001,12 @@ impl Workspace {
             return;
         };
         let chat = self.chats.tasks.get(&task.slug);
-        let stats = TranscriptStats::from_chat(chat);
         let injected = self.preview_injected_prompt(&task.slug, task.agent);
-        let summary_md = self.build_session_summary_markdown(
+        let summary_md = Self::build_session_summary_markdown(
             task,
             scope.as_deref(),
             work_dir.as_deref(),
             chat,
-            &stats,
             injected.as_ref().map(|(text, _)| text.as_str()),
         );
         cx.write_to_clipboard(ClipboardItem::new_string(summary_md));
@@ -2461,12 +2527,138 @@ fn clickable_file_row(
 #[cfg(test)]
 mod tests {
     use super::{
-        Chat, ContextUsage, Entry, MessageDetails, RoleInChat, Tool, ToolCallId, ToolCallStatus,
-        TranscriptStats, display_relative_path, estimate_tokens_from_text, format_tokens,
-        format_tokens_exact, normalize_tool_path, preview_lines, resolve_workspace_file,
+        Agent, Chat, ContextUsage, Conversation, Entry, MessageDetails, Phase, RoleInChat,
+        TokenBreakdown, Tool, ToolCallId, ToolCallStatus, TranscriptStats, Workspace, acp,
+        display_relative_path, estimate_tokens_from_text, format_tokens, format_tokens_exact,
+        markdown_filename, normalize_tool_path, preview_lines, resolve_workspace_file,
         usage_percent,
     };
     use std::{path::Path, time::Duration};
+
+    #[test]
+    fn creates_valid_markdown_filenames_from_session_titles() {
+        let cases = [
+            (" 中文:复盘/? ", "中文_复盘__.md"),
+            (".. .", "session-123.md"),
+            ("CON.日志", "_CON.日志.md"),
+            ("lpt² .日志", "_lpt² .日志.md"),
+            ("COM10", "COM10.md"),
+        ];
+        for (title, expected) in cases {
+            assert_eq!(markdown_filename(title, "session-123"), expected);
+        }
+    }
+
+    #[test]
+    fn builds_the_markdown_copied_as_session_details() {
+        let root = tempfile::tempdir().unwrap();
+        let worktree = root.path().join("其他工作树");
+        let result = crate::command::command(Path::new("git.exe"))
+            .args([
+                "init",
+                "--initial-branch=summary-target",
+                "--separate-git-dir",
+            ])
+            .arg(root.path().join("metadata"))
+            .arg(&worktree)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", root.path().join("gitconfig"))
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(worktree.join(".git").is_file());
+        let task = Conversation {
+            name: "会话验收".into(),
+            slug: "load-export-p2".into(),
+            agent: Agent::AntigravityChat,
+            acp: Some(acp::SavedSession {
+                id: "mock-session-id".into(),
+                cwd: worktree.clone(),
+            }),
+            archived: false,
+            closed: false,
+            draft: false,
+            permission_mode: None,
+            bot_id: None,
+        };
+        let mut chat = Chat::default();
+        let long_prompt = format!("{}完整提示词末尾", "汉".repeat(4_001));
+        chat.entries.extend([
+            Entry::Message(RoleInChat::User, None, "第一轮 **Markdown**".into(), None),
+            Entry::Message(RoleInChat::User, None, long_prompt.clone(), None),
+            Entry::Message(
+                RoleInChat::Agent,
+                None,
+                "模拟回复正文".into(),
+                Some(MessageDetails {
+                    elapsed: Some(Duration::from_secs(12)),
+                    ..Default::default()
+                }),
+            ),
+        ]);
+        chat.tools
+            .insert(ToolCallId::from("mock-tool"), Tool::default());
+        chat.usage = ContextUsage {
+            context_used: Some(10),
+            context_size: Some(40),
+            total: Some(TokenBreakdown {
+                total: 13,
+                input: 8,
+                cached_input: 2,
+                output: 4,
+                reasoning: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let markdown = Workspace::build_session_summary_markdown(
+            &task,
+            Some("模拟工作区"),
+            Some(&worktree),
+            Some(&chat),
+            Some("模拟注入指令"),
+        );
+        for text in [
+            "# 会话详情 · 会话验收",
+            "- 供应商：Antigravity",
+            "- 本地会话 ID：`load-export-p2`",
+            "- 供应商会话 ID：`mock-session-id`",
+            "- 工作区：模拟工作区",
+            "- Git 分支：`summary-target`",
+            "- 上下文窗口：10 / 40 tokens (25.0%)",
+            "- 累计 Token：总计 13（输入 8 / 缓存 2 / 输出 4 / 思考 1）",
+            "- 对话统计：2 条提问 · 1 条回复 · 1 次工具调用 · 耗时 12s",
+            "## 注入提示词\n模拟注入指令",
+            "## 用户提示词\n### #1\n第一轮 **Markdown**\n### #2\n",
+            &long_prompt,
+        ] {
+            assert!(markdown.contains(text), "缺少会话详情：{text}");
+        }
+        assert!(!markdown.contains("模拟回复正文"));
+
+        let unloaded =
+            Workspace::build_session_summary_markdown(&task, None, Some(&worktree), None, None);
+        assert!(unloaded.contains("- Git 分支：`summary-target`"));
+        assert!(unloaded.contains("- 对话统计：会话历史尚未加载"));
+        assert!(!unloaded.contains("0 条提问"));
+
+        chat.phase = Phase::LoadingConfig;
+        let loading = Workspace::build_session_summary_markdown(
+            &task,
+            None,
+            Some(root.path()),
+            Some(&chat),
+            None,
+        );
+        assert!(loading.contains("- 对话统计：会话历史尚未加载"));
+        assert!(!loading.contains("## 用户提示词"));
+        assert!(!loading.contains("累计 Token"));
+        assert!(!loading.contains("Git 分支"));
+    }
 
     #[test]
     fn formats_token_counts_compactly_and_with_commas() {

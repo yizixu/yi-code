@@ -22,6 +22,7 @@ use windows::{
     core::{HRESULT, HSTRING},
 };
 use windows_sys::Win32::{
+    Foundation::ERROR_WRONG_PASSWORD,
     System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize},
     UI::Shell::{
         SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, SHOpenFolderAndSelectItems,
@@ -303,10 +304,21 @@ fn shell_path(path: &Path) -> Vec<u16> {
 }
 
 fn load_pdf(path: &Path) -> Result<PdfPreview> {
+    const WRONG_PASSWORD: HRESULT = HRESULT::from_win32(ERROR_WRONG_PASSWORD);
+    const UNSUPPORTED_ENCRYPTION: HRESULT = HRESULT(0x8004_8040_u32 as i32);
     let _apartment = WinRtApartment::new()?;
     let path = HSTRING::from(dunce::simplified(path).as_os_str());
     let file = StorageFile::GetFileFromPathAsync(&path)?.join()?;
-    let document = PdfDocument::LoadFromFileAsync(&file)?.join()?;
+    let document = match PdfDocument::LoadFromFileAsync(&file).and_then(|load| load.join()) {
+        Ok(document) => document,
+        Err(error) => match error.code() {
+            WRONG_PASSWORD => bail!("此 PDF 受密码保护，请在支持输入密码的 PDF 阅读器中打开。"),
+            UNSUPPORTED_ENCRYPTION => {
+                bail!("内置预览不支持此 PDF 的加密方式，请使用 PDF 阅读器打开。")
+            }
+            _ => return Err(error.into()),
+        },
+    };
     let count = document.PageCount()?;
     ensure!(count > 0, "PDF 没有页面");
     let image = render_pdf_page(&document, 0)?;

@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -53,6 +53,51 @@ pub struct MemoryDoc {
     pub line_count: usize,
     pub max_lines: usize,
     pub raw_markdown: String,
+}
+
+impl MemoryDoc {
+    pub fn locate_entry(&self, snapshot: &MemoryEntry) -> Result<usize> {
+        let mut matches =
+            self.entries.iter().enumerate().filter(|(_, entry)| {
+                entry.content == snapshot.content && entry.date == snapshot.date
+            });
+        let (position, _) = matches.next().context("该条记忆已变更，请刷新后重试")?;
+        ensure!(matches.next().is_none(), "存在多条相同的记忆，请刷新后重试");
+        Ok(position)
+    }
+}
+
+pub enum MemoryEntryTarget<'a> {
+    Index(usize),
+    Snapshot(&'a MemoryEntry),
+}
+
+impl From<usize> for MemoryEntryTarget<'_> {
+    fn from(index: usize) -> Self {
+        Self::Index(index)
+    }
+}
+
+impl<'a> From<&'a MemoryEntry> for MemoryEntryTarget<'a> {
+    fn from(entry: &'a MemoryEntry) -> Self {
+        Self::Snapshot(entry)
+    }
+}
+
+impl MemoryEntryTarget<'_> {
+    fn position(self, doc: &MemoryDoc) -> Result<usize> {
+        match self {
+            Self::Index(index) => {
+                ensure!(
+                    index >= 1 && index <= doc.entries.len(),
+                    "记忆序号超出范围（共 {} 条）",
+                    doc.entries.len()
+                );
+                Ok(index - 1)
+            }
+            Self::Snapshot(entry) => doc.locate_entry(entry),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -260,10 +305,10 @@ impl MemoryStore {
         Ok(doc.entries[0].clone())
     }
 
-    pub fn update(
+    pub fn update<'a>(
         &self,
         scope: &MemoryScope,
-        index_1based: usize,
+        target: impl Into<MemoryEntryTarget<'a>>,
         content: &str,
         source: HistorySource,
         actor: &str,
@@ -271,17 +316,18 @@ impl MemoryStore {
         let normalized = normalize_memory_content(content)?;
         let _lock = self.lock()?;
         let mut doc = self.read_doc(scope)?;
-        ensure!(
-            index_1based >= 1 && index_1based <= doc.entries.len(),
-            "记忆序号超出范围（共 {} 条）",
-            doc.entries.len()
-        );
-        let slot = &mut doc.entries[index_1based - 1];
-        let before = slot.content.clone();
-        if before == normalized {
-            return Ok(slot.clone());
+        let position = target.into().position(&doc)?;
+        if doc.entries[position].content == normalized {
+            return Ok(doc.entries[position].clone());
         }
-        slot.content = normalized.clone();
+        ensure!(
+            !doc.entries.iter().enumerate().any(|(index, entry)| {
+                index != position && entry.content.eq_ignore_ascii_case(&normalized)
+            }),
+            "已存在相同内容的记忆"
+        );
+        let slot = &mut doc.entries[position];
+        let before = std::mem::replace(&mut slot.content, normalized.clone());
         if slot.date.is_none() {
             slot.date = Some(Local::now().format("%Y-%m-%d").to_string());
         }
@@ -299,21 +345,17 @@ impl MemoryStore {
         Ok(updated)
     }
 
-    pub fn delete(
+    pub fn delete<'a>(
         &self,
         scope: &MemoryScope,
-        index_1based: usize,
+        target: impl Into<MemoryEntryTarget<'a>>,
         source: HistorySource,
         actor: &str,
     ) -> Result<MemoryEntry> {
         let _lock = self.lock()?;
         let mut doc = self.read_doc(scope)?;
-        ensure!(
-            index_1based >= 1 && index_1based <= doc.entries.len(),
-            "记忆序号超出范围（共 {} 条）",
-            doc.entries.len()
-        );
-        let removed = doc.entries.remove(index_1based - 1);
+        let position = target.into().position(&doc)?;
+        let removed = doc.entries.remove(position);
         reindex(&mut doc.entries);
         self.save(
             &doc,
@@ -328,10 +370,10 @@ impl MemoryStore {
         Ok(removed)
     }
 
-    pub fn move_entry(
+    pub fn move_entry<'a>(
         &self,
         from: &MemoryScope,
-        index_1based: usize,
+        target: impl Into<MemoryEntryTarget<'a>>,
         to: &MemoryScope,
         source: HistorySource,
         actor: &str,
@@ -339,12 +381,8 @@ impl MemoryStore {
         ensure!(from != to, "目标记忆与当前位置相同");
         let _lock = self.lock()?;
         let mut src_doc = self.read_doc(from)?;
-        ensure!(
-            index_1based >= 1 && index_1based <= src_doc.entries.len(),
-            "记忆序号超出范围（共 {} 条）",
-            src_doc.entries.len()
-        );
-        let removed = src_doc.entries.remove(index_1based - 1);
+        let position = target.into().position(&src_doc)?;
+        let removed = src_doc.entries.remove(position);
         reindex(&mut src_doc.entries);
 
         let mut dst_doc = self.read_doc(to)?;
@@ -406,22 +444,22 @@ impl MemoryStore {
     ) -> Result<MemoryEntry> {
         let _lock = self.lock()?;
         let history = self.read_history(scope)?;
-        let item = history
-            .into_iter()
-            .find(|item| item.id == history_id)
+        let position = history
+            .iter()
+            .position(|item| item.id == history_id)
             .context("找不到对应的历史记录")?;
+        let item = &history[position];
+        let mut doc = self.read_doc(scope)?;
+        if item.action == HistoryAction::Update {
+            return self.undo_update(&mut doc, item, &history[..position], actor);
+        }
         let text = match item.action {
-            HistoryAction::Delete | HistoryAction::Update | HistoryAction::MoveOut => {
-                item.before.or(item.after)
-            }
-            HistoryAction::Add | HistoryAction::Restore | HistoryAction::MoveIn => {
-                item.after.or(item.before)
-            }
+            HistoryAction::Delete | HistoryAction::MoveOut => item.before.as_deref(),
+            _ => item.after.as_deref(),
         }
         .context("该历史记录没有可恢复的文本内容")?;
 
-        let normalized = normalize_memory_content(&text)?;
-        let mut doc = self.read_doc(scope)?;
+        let normalized = normalize_memory_content(text)?;
         if let Some(existing) = doc
             .entries
             .iter()
@@ -450,6 +488,79 @@ impl MemoryStore {
             ),
         )?;
         Ok(doc.entries[0].clone())
+    }
+
+    fn undo_update(
+        &self,
+        doc: &mut MemoryDoc,
+        item: &MemoryHistoryItem,
+        newer: &[MemoryHistoryItem],
+        actor: &str,
+    ) -> Result<MemoryEntry> {
+        let before = item.before.as_deref().context("修改记录缺少原内容")?;
+        let after = item.after.as_deref().context("修改记录缺少修改后内容")?;
+        let mut previous_versions = vec![before];
+        let mut content = after;
+        // 历史按时间倒序读取，逐条向前追踪这条记忆的内容及尚未撤回的修改。
+        for change in newer.iter().rev() {
+            let from = change.before.as_deref();
+            let to = change.after.as_deref();
+            let touches_entry = from == Some(content) || to == Some(content);
+            let reuses_undone_content =
+                previous_versions.is_empty() && (from == Some(after) || to == Some(after));
+            if !touches_entry && !reuses_undone_content {
+                continue;
+            }
+            match (change.action, from, to) {
+                (HistoryAction::Update, Some(from), Some(to))
+                    if from == content && !previous_versions.is_empty() =>
+                {
+                    previous_versions.push(from);
+                    content = to;
+                }
+                (HistoryAction::Restore, Some(from), Some(to))
+                    if from == content && previous_versions.last() == Some(&to) =>
+                {
+                    previous_versions.pop();
+                    content = to;
+                }
+                _ => bail!("修改后的记忆已发生其他变更，无法撤回这次修改"),
+            }
+        }
+        ensure!(
+            previous_versions.len() <= 1,
+            "该条记忆还有后续修改，请先撤回较新的修改"
+        );
+        let mut matches = doc.entries.iter().filter(|entry| entry.content == content);
+        let current = matches
+            .next()
+            .context("该条记忆已变更或移出，无法撤回这次修改")?;
+        ensure!(
+            matches.next().is_none(),
+            "存在多条相同内容的记忆，无法撤回这次修改"
+        );
+        if previous_versions.is_empty() {
+            return Ok(current.clone());
+        }
+        let position = current.index - 1;
+        ensure!(
+            !doc.entries.iter().any(|entry| {
+                entry.index != current.index && entry.content.eq_ignore_ascii_case(before)
+            }),
+            "原内容已存在，无法撤回这次修改"
+        );
+        doc.entries[position].content = normalize_memory_content(before)?;
+        self.save(
+            doc,
+            MemoryHistoryItem::new(
+                HistoryAction::Restore,
+                HistorySource::Manual,
+                actor,
+                Some(after.to_owned()),
+                Some(doc.entries[position].content.clone()),
+            ),
+        )?;
+        Ok(doc.entries[position].clone())
     }
 
     pub fn delete_scope_files(&self, scope: &MemoryScope) {
@@ -489,7 +600,7 @@ impl MemoryStore {
         let markdown = format_memory_markdown(&doc.entries);
         let lines = markdown.lines().count();
         let reducing = match action {
-            HistoryAction::Update => lines < doc.line_count,
+            HistoryAction::Update | HistoryAction::Restore => lines < doc.line_count,
             HistoryAction::Delete | HistoryAction::MoveOut => lines <= doc.line_count,
             _ => false,
         };
@@ -900,6 +1011,184 @@ pub fn format_memory_markdown(entries: &[MemoryEntry]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_mutations_follow_reindexing_and_reject_missing_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryStore::new(dir.path());
+        let global = MemoryScope::Global;
+        let project = MemoryScope::Project("验收".into());
+        let manual = HistorySource::Manual;
+        let selected = store.add(&global, "选中", manual, "测试").unwrap();
+        let other = store.add(&global, "新增", manual, "测试").unwrap();
+        let updated = store
+            .update(&global, &selected, "保存选中", manual, "测试")
+            .unwrap();
+        assert_eq!(updated.index, 2);
+        let before = store.load_history(&global).unwrap();
+        assert!(
+            store
+                .update(&global, &updated, "新增", manual, "测试")
+                .is_err()
+        );
+        assert_eq!(store.load(&global).unwrap().entries[1], updated);
+        assert!(store.delete(&global, &selected, manual, "测试").is_err());
+        assert!(
+            store
+                .move_entry(&global, &selected, &project, manual, "测试")
+                .is_err()
+        );
+        assert_eq!(store.load_history(&global).unwrap(), before);
+        assert!(store.load_history(&project).unwrap().is_empty());
+
+        store.add(&global, "菜单期间新增", manual, "测试").unwrap();
+        store
+            .move_entry(&global, &updated, &project, manual, "测试")
+            .unwrap();
+        assert_eq!(
+            store.load(&global).unwrap().entries[1].content,
+            other.content
+        );
+        assert_eq!(
+            store.load(&project).unwrap().entries[0].content,
+            updated.content
+        );
+    }
+
+    #[test]
+    fn undo_update_preserves_position_date_and_other_scopes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryStore::new(dir.path());
+        let global = MemoryScope::Global;
+        let bot = MemoryScope::Bot(Uuid::new_v4());
+        let manual = HistorySource::Manual;
+        store.add(&bot, "修改后", manual, "测试").unwrap();
+        let original = store.add(&global, "原内容", manual, "测试").unwrap();
+        store.update(&global, 1, "修改后", manual, "测试").unwrap();
+        let change = store.load_history(&global).unwrap()[0].id;
+        let newer = store.add(&global, "稍后添加", manual, "测试").unwrap();
+        let bot_before = store.load(&bot).unwrap();
+        let bot_history = store.load_history(&bot).unwrap();
+        let restored = store.restore_from_history(&global, change, "测试").unwrap();
+        assert_eq!(
+            restored,
+            MemoryEntry {
+                index: 2,
+                ..original
+            }
+        );
+        assert_eq!(
+            store.load(&global).unwrap().entries,
+            vec![newer, restored.clone()]
+        );
+        let history = store.load_history(&global).unwrap();
+        assert_eq!(history[0].action, HistoryAction::Restore);
+        assert_eq!(history[0].before.as_deref(), Some("修改后"));
+        assert_eq!(history[0].after.as_deref(), Some("原内容"));
+        assert_eq!(
+            store.restore_from_history(&global, change, "测试").unwrap(),
+            restored
+        );
+        assert_eq!(store.load_history(&global).unwrap(), history);
+        assert_eq!(store.load(&bot).unwrap(), bot_before);
+        assert_eq!(store.load_history(&bot).unwrap(), bot_history);
+    }
+
+    #[test]
+    fn undo_updates_in_reverse_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryStore::new(dir.path());
+        let scope = MemoryScope::Global;
+        let manual = HistorySource::Manual;
+        let original = store.add(&scope, "A", manual, "测试").unwrap();
+        store.update(&scope, 1, "B", manual, "测试").unwrap();
+        let first = store.load_history(&scope).unwrap()[0].id;
+        let updated = store.update(&scope, 1, "C", manual, "测试").unwrap();
+        let second = store.load_history(&scope).unwrap()[0].id;
+        let unrelated = store.add(&scope, "其他条目", manual, "测试").unwrap();
+
+        assert!(store.restore_from_history(&scope, first, "测试").is_err());
+        let restored = store.restore_from_history(&scope, second, "测试").unwrap();
+        assert_eq!(restored.content, "B");
+        assert_eq!(restored.index, 2);
+        assert_eq!(restored.date, updated.date);
+        let restored = store.restore_from_history(&scope, first, "测试").unwrap();
+        assert_eq!(
+            restored,
+            MemoryEntry {
+                index: 2,
+                ..original
+            }
+        );
+        assert_eq!(
+            store.load(&scope).unwrap().entries,
+            vec![unrelated, restored.clone()]
+        );
+
+        let history = store.load_history(&scope).unwrap();
+        assert_eq!(
+            history[..2]
+                .iter()
+                .map(|item| (item.action, item.before.as_deref(), item.after.as_deref()))
+                .collect::<Vec<_>>(),
+            vec![
+                (HistoryAction::Restore, Some("B"), Some("A")),
+                (HistoryAction::Restore, Some("C"), Some("B"))
+            ]
+        );
+        assert_eq!(
+            store.restore_from_history(&scope, first, "测试").unwrap(),
+            restored
+        );
+        assert_eq!(store.load_history(&scope).unwrap(), history);
+    }
+
+    #[test]
+    fn undo_update_rejects_deleted_and_recreated_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryStore::new(dir.path());
+        let scope = MemoryScope::Global;
+        let manual = HistorySource::Manual;
+        store.add(&scope, "A", manual, "测试").unwrap();
+        store.update(&scope, 1, "B", manual, "测试").unwrap();
+        let first = store.load_history(&scope).unwrap()[0].id;
+        store.delete(&scope, 1, manual, "测试").unwrap();
+        store.add(&scope, "B", manual, "测试").unwrap();
+        store.update(&scope, 1, "C", manual, "测试").unwrap();
+        let second = store.load_history(&scope).unwrap()[0].id;
+        store.restore_from_history(&scope, second, "测试").unwrap();
+        let doc = store.load(&scope).unwrap();
+        let history = store.load_history(&scope).unwrap();
+        assert!(store.restore_from_history(&scope, first, "测试").is_err());
+        assert_eq!(store.load(&scope).unwrap(), doc);
+        assert_eq!(store.load_history(&scope).unwrap(), history);
+    }
+
+    #[test]
+    fn undo_update_rejects_reused_content_and_conflicting_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryStore::new(dir.path());
+        let scope = MemoryScope::Global;
+        let manual = HistorySource::Manual;
+        store.add(&scope, "原内容", manual, "测试").unwrap();
+        store.update(&scope, 1, "修改后", manual, "测试").unwrap();
+        let change = store.load_history(&scope).unwrap()[0].id;
+        store.add(&scope, "原内容", manual, "测试").unwrap();
+        let before = store.load(&scope).unwrap();
+        let history = store.load_history(&scope).unwrap();
+        assert!(store.restore_from_history(&scope, change, "测试").is_err());
+        assert_eq!(store.load(&scope).unwrap(), before);
+        assert_eq!(store.load_history(&scope).unwrap(), history);
+
+        store.delete(&scope, 1, manual, "测试").unwrap();
+        store.update(&scope, 1, "继续修改", manual, "测试").unwrap();
+        store.add(&scope, "修改后", manual, "测试").unwrap();
+        let before = store.load(&scope).unwrap();
+        let history = store.load_history(&scope).unwrap();
+        assert!(store.restore_from_history(&scope, change, "测试").is_err());
+        assert_eq!(store.load(&scope).unwrap(), before);
+        assert_eq!(store.load_history(&scope).unwrap(), history);
+    }
 
     #[test]
     fn memory_store_crud_dedup_move_and_restore() {

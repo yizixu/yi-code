@@ -289,6 +289,8 @@ impl Workspace {
         Some(
             row()
                 .id(("operation-notice-toast", toast_id))
+                .role(Role::Group)
+                .aria_label(message.clone())
                 .absolute()
                 .top(px(10.))
                 .right(px(14.))
@@ -548,6 +550,8 @@ impl Workspace {
 
                     row()
                         .id(("operation-notice-item", id))
+                        .role(Role::Group)
+                        .aria_label(item.message.clone())
                         .w_full()
                         .items_start()
                         .gap_2()

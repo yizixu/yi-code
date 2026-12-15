@@ -43,6 +43,109 @@ def stop_app(app, handle, log):
     assert code == 0, ("工作台未正常退出", code, log.read_text(encoding="utf-8", errors="replace")[-8000:])
 
 
+def check_session_file(root, fixture, run, yi, history):
+    workspace = next(item["id"] for item in yi("catalog")["workspaces"] if item["scratch"])
+    new = ("session", "new", workspace, "--agent", "antigravity")
+    path = root / "中文 提示.md"
+    text = "  中文首行 🌏\r\n\r\n第二行\n末尾空白  \n"
+
+    def prompts(session):
+        return [event["request"]["params"]["prompt"][0]["text"] for event in history(session)
+                if event.get("request", {}).get("method") == "session/prompt"]
+
+    def read_reply(receipt, timeout="8"):
+        return yi("session", "wait", receipt["session_id"], receipt["message_id"], "--timeout", timeout)
+
+    path.write_bytes(text.encode("utf-8"))
+    created = yi(*new, "--file", path.name, cwd=root)
+    assert created["workspace_id"] == workspace and created["state"] == "queued", created
+    session = created["session_id"]
+    send = ("session", "send", session)
+    reply = read_reply(created)
+    assert reply["state"] == "completed" and reply["replies"][-1] == "流式后段 · " + text, reply
+    assert prompts(session) == [text]
+    path.write_bytes(text.encode("utf-8-sig"))
+    created_with_bom = yi(*new, "--file", str(path), "--wait")
+    assert created_with_bom["config"] and created_with_bom["state"] in ("queued", "submitted"), created_with_bom
+    sent = yi(*send, "--file", str(path))
+    for receipt in (created_with_bom, sent):
+        reply = read_reply(receipt)
+        assert reply["state"] == "completed" and reply["replies"][-1] == "流式后段 · " + text, reply
+    assert prompts(created_with_bom["session_id"]) == [text]
+    assert prompts(session) == [text, text]
+    print("中文相对及绝对路径、UTF-8 签名、原始换行和首条消息回执通过。", flush=True)
+
+    def session_ids():
+        return {item["id"] for item in yi("session", "list", "--workspace", workspace, "--archived")}
+
+    original_sessions = session_ids()
+    for name, contents, error in (
+        ("空文件", b"", "消息内容为空"),
+        ("纯空白", " \t\r\n\u3000".encode("utf-8"), "消息内容为空"),
+        ("仅签名", "".encode("utf-8-sig"), "消息内容为空"),
+        ("签名和空白", " \t\r\n\u3000".encode("utf-8-sig"), "消息内容为空"),
+        ("非 UTF-8", b"\xff\xfe", "无法读取 UTF-8 任务文件"),
+        ("文件超限", b"a" * (1024 * 1024 + 1), "任务文件超过 1 MiB"),
+        ("不存在", None, "无法访问任务文件"),
+        ("目录", None, "任务文件必须是普通文件"),
+    ):
+        invalid = root / name
+        if contents is not None:
+            invalid.write_bytes(contents)
+        elif name == "目录":
+            invalid.mkdir()
+        for command in (new, send):
+            code, failure = run(*command, "--file", invalid.name, cwd=root)
+            assert code != 0 and failure["ok"] is False and error in failure["error"], (name, failure)
+    for command in (new, send):
+        code, failure = run(*command, "--file", path.name, "--text", text, cwd=root)
+        assert code == 2 and "--file" in failure["error"] and "--text" in failure["error"], failure
+    assert session_ids() == original_sessions
+    assert yi("session", "queue", session) == [] and prompts(session) == [text, text]
+    print("空正文、非法 UTF-8、超限、缺失路径、目录和互斥参数均被拒绝，会话和队列无副作用。", flush=True)
+
+    front = "流式前段 · "
+    back = "流式后段 · "
+    limit = 25_000
+    fitting = limit - len(front)
+    sample = ("中文🚀" * 40 + "\n\n") * 250
+    for length, suffix in ((fitting - 1, ""), (fitting, ""), (fitting, "界"), (limit, ""), (limit, "🚀尾")):
+        body = sample[:length - len(back) - 1] + "𠀀" + suffix
+        path.write_bytes(body.encode("utf-8"))
+        reply = read_reply(yi(*send, "--file", str(path)))
+        expected = back + body
+        assert reply["state"] == "completed", reply["state"]
+        assert reply["replies"] == [front, expected[:fitting]], [len(part) for part in reply["replies"]]
+        assert reply["truncated"] is (len(expected) > fitting), (length, suffix)
+        last = yi("session", "read", session, "--limit", "1")[0]
+        assert last["role"] == "assistant" and last["text"] == expected[:limit], (length, suffix, len(last["text"]))
+        assert last["truncated"] is (len(expected) > limit), (length, suffix)
+    print("session wait 累计 25,000 字符和 session read 单条 25,000 字符的多字节边界通过。", flush=True)
+
+    path.write_bytes("队列等待".encode("utf-8"))
+    held = yi(*send, "--file", str(path))
+    wait_for(lambda: prompts(session)[-1] == "队列等待", "模拟端未收到等待消息")
+    path.write_bytes(text.encode("utf-8"))
+    queued = yi(*send, "--file", str(path))
+    for receipt, expected in ((held, "running"), (queued, "queued")):
+        current = read_reply(receipt, "0")
+        assert current["state"] == expected and "timed_out" not in current, current
+        start = time.monotonic()
+        expired = read_reply(receipt, "1")
+        elapsed = time.monotonic() - start
+        assert expired["state"] == expected and expired["timed_out"] and elapsed >= 0.9, (expired, elapsed)
+        assert expired["message_id"] == receipt["message_id"], expired
+    unknown = "00000000-0000-0000-0000-000000000000"
+    code, failure = run("session", "wait", session, unknown, "--timeout", "1")
+    assert code != 0 and "找不到消息" in failure["error"], failure
+    (fixture / "continue-queue").touch()
+    for receipt, expected in ((held, "队列等待"), (queued, text)):
+        reply = read_reply(receipt)
+        assert reply["state"] == "completed" and "timed_out" not in reply, reply
+        assert reply["replies"][-1] == back + expected, reply
+    print("运行中和排队查询、限时等待、无效消息 ID、超时后按原 ID 取回各自回复均通过。", flush=True)
+
+
 def check_memory_bot(root, data, run, yi, history, restart_app):
     def memory(target="global", sender=None):
         return yi("memory", "list", "--target", target, sender=sender)
@@ -230,7 +333,9 @@ def check_memory_bot(root, data, run, yi, history, restart_app):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--app", type=Path, default=APP, help="启用 acp-smoke 的程序")
-    parser.add_argument("--memory-bot", action="store_true", help="只验收记忆与 Bot")
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument("--memory-bot", action="store_true", help="只验收记忆与 Bot")
+    scope.add_argument("--session-file", action="store_true", help="只验收会话文件输入、回复截断和等待")
     options = parser.parse_args()
     exe = options.app.resolve(strict=True)
     cli = exe.with_name("yi.exe").resolve(strict=True)
@@ -243,11 +348,14 @@ def main():
         data.mkdir()
         fixture.mkdir()
         project.mkdir()
-        (data / "settings.json").write_text(json.dumps({
+        settings = {
             "theme": "system", "accent": "violet", "font": "Microsoft YaHei UI", "size": 14,
             "updates": {"channel": "local"},
             "providers": {"codex": False, "antigravity": True, "opencode": False, "codebuddy": False},
-        }), encoding="utf-8")
+        }
+        if options.session_file:
+            settings["general"] = {"desktop_notifications": False, "notification_sound": False}
+        (data / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
         (project / "guide.md").write_text("# 验收\n", encoding="utf-8", newline="\n")
         env = {key: value for key, value in os.environ.items() if not key.startswith("YI_CODE_")}
         env.update(YI_CODE_DATA_DIR=str(data), YI_CODE_ACP_FIXTURE=str(fixture),
@@ -255,7 +363,7 @@ def main():
         def git(*args):
             subprocess.run(["git.exe", "-C", project, *args], env=env, check=True, capture_output=True,
                            creationflags=subprocess.CREATE_NO_WINDOW, timeout=10)
-        if not options.memory_bot:
+        if not (options.memory_bot or options.session_file):
             git("init", "-b", "main")
             git("config", "user.name", "yi-cli smoke")
             git("config", "user.email", "yi-cli@example.invalid")
@@ -263,11 +371,11 @@ def main():
             git("commit", "-m", "test: seed isolated CLI project")
         app = handle = None
 
-        def run(*args, sender=None):
+        def run(*args, sender=None, cwd=None):
             child_env = env.copy()
             if sender:
                 child_env["YI_CODE_SESSION_ID"] = sender
-            process = subprocess.run([cli, "--json", *args], env=child_env, capture_output=True,
+            process = subprocess.run([cli, "--json", *args], cwd=cwd, env=child_env, capture_output=True,
                                      encoding="utf-8", timeout=12, creationflags=subprocess.CREATE_NO_WINDOW)
             return process.returncode, json.loads(process.stdout) if process.stdout else {"error": process.stderr}
 
@@ -305,6 +413,9 @@ def main():
 
         try:
             open_app()
+            if options.session_file:
+                check_session_file(root, fixture, run, yi, history)
+                return
             if options.memory_bot:
                 check_memory_bot(root, data, run, yi, history, restart_app)
                 return
