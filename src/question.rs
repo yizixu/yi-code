@@ -105,6 +105,22 @@ fn is_other_label(label: &str) -> bool {
     trimmed.eq_ignore_ascii_case("other") || trimmed == "其他"
 }
 
+fn clean_other_description(description: Option<String>, question_label: &str) -> Option<String> {
+    let desc = description?;
+    let trimmed = desc.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("optional free-form answer")
+        || lower.starts_with("free-form answer")
+        || trimmed == question_label.trim()
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
 fn is_companion_other_id(choice_id: &str, candidate_id: &str) -> bool {
     let Some(suffix) = candidate_id.strip_prefix(choice_id) else {
         return false;
@@ -197,6 +213,7 @@ fn merge_companion_other_fields(fields: &mut Vec<QuestionField>) {
             continue;
         };
         if let Some(QuestionField {
+            label: question_label,
             kind: FieldKind::Choice { other, .. },
             ..
         }) = slots[choice_idx].as_mut()
@@ -206,10 +223,11 @@ fn merge_companion_other_fields(fields: &mut Vec<QuestionField>) {
             } else {
                 other_field.label
             };
+            let description = clean_other_description(other_field.description, question_label);
             *other = Some(OtherOption {
                 field_id: Some(other_field.id),
                 label,
-                description: other_field.description,
+                description,
                 secret,
                 default,
                 min,
@@ -663,7 +681,8 @@ mod tests {
                 },
                 "q0_other": {
                     "type": "string",
-                    "title": "Other"
+                    "title": "Other",
+                    "description": "Optional free-form answer to: 布局样式"
                 },
                 "q1": {
                     "type": "array",
@@ -694,6 +713,7 @@ mod tests {
                 other: Some(OtherOption {
                     field_id: Some(other_id),
                     label,
+                    description: None,
                     ..
                 }),
                 ..

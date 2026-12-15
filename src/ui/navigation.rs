@@ -990,39 +990,21 @@ impl Workspace {
 
         let theme = cx.theme();
 
-        let count_badge = (!bots.is_empty()).then(|| {
-            div()
-                .px_1p5()
-                .py(px(1.))
-                .rounded_full()
-                .bg(theme.primary.opacity(0.12))
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.primary)
-                .child(bots.len().to_string())
-        });
-
         let header = row()
             .flex_shrink_0()
             .h(px(30.))
             .pl_2()
             .pr(px(7.))
-            .gap_1p5()
+            .gap_1()
             .items_center()
             .child(
-                Icon::new(Asset::Bot)
-                    .with_size(px(13.))
-                    .text_color(theme.ring),
-            )
-            .child(
                 div()
+                    .flex_1()
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(surfaces.sub)
                     .child("Bot"),
             )
-            .children(count_badge)
-            .child(div().flex_1())
             .child(
                 row()
                     .items_center()
