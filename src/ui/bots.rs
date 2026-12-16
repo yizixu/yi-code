@@ -1,15 +1,19 @@
 use super::acp_chat::segment_group;
 use super::*;
-use crate::{
-    memory::{MemoryScope, MemoryStore},
-    store::Bot,
-};
-use gpui::assets::IconName as Asset;
+use crate::store::{Bot, BotDefaults, DefaultThoughtLevel};
+use gpui::component::{checkbox::Checkbox, popover::Popover};
+use yi_code::skills::{self, Skill};
 
 pub(super) struct BotEditor {
     name: Entity<InputState>,
     prompt: Entity<TextareaState>,
     agent: Agent,
+    model: Entity<InputState>,
+    effort: DefaultThoughtLevel,
+    fast: Option<bool>,
+    available_skills: anyhow::Result<Vec<Skill>>,
+    skills: Option<Vec<String>>,
+    tools: Option<Vec<String>>,
 }
 
 impl BotEditor {
@@ -20,10 +24,89 @@ impl BotEditor {
             TextareaState::new(window, cx)
                 .placeholder("例如：你是我的私人工作秘书，擅长整理周报、追踪待办和润色邮件。回答精炼直接，重要事项先给结论。")
         });
+        let model =
+            cx.new(|cx| InputState::new(window, cx).placeholder("留空跟随全局设置，或输入模型 ID"));
+        cx.observe(&model, |_, _, cx| cx.notify()).detach();
         Self {
             name,
             prompt,
             agent: Agent::AntigravityChat,
+            model,
+            effort: DefaultThoughtLevel::Auto,
+            fast: None,
+            available_skills: Ok(Vec::new()),
+            skills: None,
+            tools: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum BotPicker {
+    Skills,
+    Tools,
+}
+
+impl BotPicker {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Skills => "技能",
+            Self::Tools => "工作台工具",
+        }
+    }
+
+    fn selected(self, editor: &BotEditor) -> &Option<Vec<String>> {
+        match self {
+            Self::Skills => &editor.skills,
+            Self::Tools => &editor.tools,
+        }
+    }
+
+    fn selected_mut(self, editor: &mut BotEditor) -> &mut Option<Vec<String>> {
+        match self {
+            Self::Skills => &mut editor.skills,
+            Self::Tools => &mut editor.tools,
+        }
+    }
+
+    fn options(self, editor: &BotEditor) -> Vec<(&str, &str, &str)> {
+        match self {
+            Self::Skills => editor
+                .available_skills
+                .iter()
+                .flatten()
+                .map(|skill| {
+                    let name = skill.name.as_str();
+                    let label = match name {
+                        "yi-code" => "工作台操作",
+                        "yi-orchestration" => "多智能体协作",
+                        "yi-code-review" => "代码审查",
+                        other => other,
+                    };
+                    (name, label, skill.description.as_str())
+                })
+                .collect(),
+            Self::Tools => skills::TOOL_GROUPS
+                .iter()
+                .map(|&(key, label)| (key, label, ""))
+                .collect(),
+        }
+    }
+
+    fn set_checked(self, editor: &mut BotEditor, key: &str, checked: bool) {
+        if self.selected(editor).is_none() {
+            let keys = self
+                .options(editor)
+                .into_iter()
+                .map(|(key, _, _)| key.to_owned())
+                .collect();
+            *self.selected_mut(editor) = Some(keys);
+        }
+        let selected = self.selected_mut(editor).as_mut().unwrap();
+        if !checked {
+            selected.retain(|selected_key| selected_key != key);
+        } else if !selected.iter().any(|selected_key| selected_key == key) {
+            selected.push(key.to_owned());
         }
     }
 }
@@ -51,17 +134,51 @@ impl Workspace {
         self.bot_editor.prompt.update(cx, |input, cx| {
             input.set_value(bot.map_or("", |bot| bot.prompt.as_str()), window, cx);
         });
+        let defaults = bot.map(|b| b.defaults.clone()).unwrap_or_default();
+        self.bot_editor.effort = defaults.effort;
+        self.bot_editor.fast = defaults.fast;
+        self.bot_editor.available_skills = skills::list(&self.ui_state_dir);
+        self.bot_editor.skills = defaults.skills;
+        self.bot_editor.tools = defaults.tools;
+        self.bot_editor.model.update(cx, |input, cx| {
+            input.set_value(defaults.model.unwrap_or_default(), window, cx);
+        });
+        self.load_bot_models(cx);
         self.bot_editor.name.focus_handle(cx).focus(window, cx);
         cx.notify();
     }
 
     pub(super) fn save_bot(&mut self, id: Option<Uuid>, cx: &mut Context<Self>) {
+        let model = self.bot_editor.model.read(cx).value();
+        let fast = match self.bot_speed_support(cx) {
+            Some(true) => self.bot_editor.fast,
+            Some(false) => None,
+            None => id
+                .and_then(|id| self.view.library.global_bot(id))
+                .filter(|bot| {
+                    bot.agent == self.bot_editor.agent
+                        && bot.defaults.model.as_deref().unwrap_or_default() == model.trim()
+                })
+                .and_then(|bot| bot.defaults.fast),
+        };
         let bot = Bot {
             id: id.unwrap_or_else(Uuid::new_v4),
             name: self.bot_editor.name.read(cx).value().to_string(),
             agent: self.bot_editor.agent,
             prompt: self.bot_editor.prompt.read(cx).value().to_string(),
+            defaults: BotDefaults {
+                model: Some(model.to_string()),
+                effort: self.bot_editor.effort,
+                fast,
+                skills: self.bot_editor.skills.clone(),
+                tools: self.bot_editor.tools.clone(),
+            },
         };
+        if let Err(error) = self.validate_bot_change(&bot) {
+            self.error = Some(error.to_string());
+            cx.notify();
+            return;
+        }
         self.run(Command::SaveGlobalBot(bot), cx);
     }
 
@@ -74,6 +191,7 @@ impl Workspace {
         if let Some((latest, _, _)) = self.bot_topics(id).into_iter().next() {
             let slug = latest.slug.clone();
             self.form = None;
+            self.form_backdrop = None;
             self.click(Click::Run(Command::SelectSession(slug)), window, cx);
             return;
         }
@@ -96,8 +214,11 @@ impl Workspace {
                     .map(|w| w.id.clone())
             })
         else {
-            self.error = Some("没有可用的工作区目录来打开 Bot 对话。".into());
-            cx.notify();
+            self.push_notice(
+                notices::NoticeLevel::Error,
+                "没有可用的工作区目录来打开 Bot 对话。",
+                cx,
+            );
             return;
         };
         self.start_bot_chat_in_workspace(id, target_workspace, cx);
@@ -113,324 +234,324 @@ impl Workspace {
             return;
         }
         let Some(bot) = self.view.library.global_bot(id).cloned() else {
-            self.error = Some("Bot 已移除，请重新选择。".into());
-            cx.notify();
+            self.push_notice(
+                notices::NoticeLevel::Error,
+                "Bot 已移除，请重新选择。",
+                cx,
+            );
             return;
         };
         if !self.settings.can_use_provider(bot.agent) {
-            self.error = Some(format!(
-                "{} 当前不可用，请在供应商设置中检查。",
-                bot.agent.name()
-            ));
-            cx.notify();
+            self.push_notice(
+                notices::NoticeLevel::Error,
+                format!("{} 当前不可用，请在供应商设置中检查。", bot.agent.name()),
+                cx,
+            );
             return;
         }
         let slug = format!("bot-{}", Uuid::new_v4().simple());
         self.form = None;
-        self.run(Command::RunGlobalBot(target_workspace, id, slug, true), cx);
+        self.form_backdrop = None;
+        self.run(
+            Command::RunGlobalBot(target_workspace, id, slug, SessionLaunch::Active),
+            cx,
+        );
     }
 
-    pub(super) fn discard_first_prompt(&mut self, slug: &str) {
-        if let Err(error) = self.chats.delete_session_data(&[slug]) {
-            self.error = Some(match self.error.take() {
-                Some(previous) => format!("{previous}\n无法清理 Bot 的待发指令。{error:#}"),
-                None => format!("无法清理 Bot 的待发指令。{error:#}"),
-            });
+    pub(super) fn discard_first_prompt(&mut self, slug: &str, cx: &mut Context<Self>) {
+        let result = self.chats.message_queues().and_then(|queues| {
+            if let Some(first) = queues.get(slug).and_then(|queue| queue.front()) {
+                queues.rollback_dispatch(slug, first.id)?;
+            }
+            Ok(())
+        });
+        if let Err(error) = result {
+            self.push_notice(
+                notices::NoticeLevel::Error,
+                format!("无法清理首条待发消息。{error:#}"),
+                cx,
+            );
         }
     }
 
-    pub(super) fn bot_list(&self, cx: &Context<Self>) -> Div {
-        let theme = cx.theme();
-        let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
-        let memory_store = MemoryStore::new(&self.ui_state_dir);
-        let global_mem_count = memory_store.count(&MemoryScope::Global);
-        let active_project = self.view.library.project().filter(|p| !p.scratch);
-        let active_project_mem = active_project.map(|project| {
-            let key = project.memory_key();
-            let count = memory_store.count(&MemoryScope::Project(key.clone()));
-            (key, project.name(), count)
-        });
-        let busy = self.is_processing();
-        let has_directory = self.view.work_dir.is_some();
-        let bots = &self.view.library.global_bots;
+    fn load_bot_models(&mut self, cx: &mut Context<Self>) {
+        if self.bot_editor.agent == Agent::CodexChat
+            && self
+                .ui_state
+                .known_models
+                .get(settings::provider_config_key(self.bot_editor.agent))
+                .is_none_or(|models| models.iter().all(|m| m.supports_fast.is_none()))
+        {
+            self.probe_codex_models(cx);
+        }
+    }
 
-        col()
-            .gap_3()
-            .p_4()
-            .rounded(px(16.))
-            .bg(surfaces.card)
-            .border_1()
-            .border_color(theme.border)
-            .child(
-                row()
-                    .gap_2()
-                    .items_center()
-                    .child(heading("Bot 与记忆").flex_1())
-                    .child(
-                        self.button(
-                            "new-bot",
-                            "新建 Bot",
-                            Click::Form(Form::BotEditor(None)),
-                            busy,
-                            cx,
-                        )
-                        .small()
-                        .primary()
-                        .icon(Asset::Plus),
-                    )
-                    .child(
-                        self.button("close-bots", "返回会话", Click::Cancel, busy, cx)
-                            .small()
-                            .ghost(),
-                    ),
-            )
-            .child(
-                row()
-                    .w_full()
-                    .gap_2()
-                    .flex_wrap()
-                    .child(
-                        row()
-                            .id("open-global-memory-card")
-                            .flex_1()
-                            .min_w(px(200.))
-                            .px_3()
-                            .py_2()
-                            .gap_2p5()
-                            .items_center()
-                            .rounded(px(12.))
-                            .bg(surfaces.over.opacity(0.45))
-                            .border_1()
-                            .border_color(surfaces.line)
-                            .cursor_pointer()
-                            .hover(|s| s.border_color(theme.ring).bg(surfaces.over.opacity(0.75)))
-                            .on_click(cx.listener(|s, _, w, cx| {
-                                s.click(
-                                    Click::Form(Form::Memory {
-                                        scope: MemoryScope::Global,
-                                        return_to: Some(Box::new(Form::Bots)),
-                                    }),
-                                    w,
-                                    cx,
-                                );
-                            }))
-                            .child(
-                                row()
-                                    .size(px(28.))
-                                    .rounded(px(8.))
-                                    .flex_shrink_0()
-                                    .justify_center()
-                                    .bg(theme.primary.opacity(0.12))
-                                    .child(
-                                        Icon::new(Asset::Globe)
-                                            .with_size(px(14.))
-                                            .text_color(theme.primary),
-                                    ),
-                            )
-                            .child(
-                                col()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap_0p5()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(theme.foreground)
-                                            .child("全局记忆"),
-                                    )
-                                    .child(hint(format!("跨项目共享 · {global_mem_count} 条"), cx)),
-                            )
-                            .child(
-                                Icon::new(Asset::ChevronRight)
-                                    .with_size(px(14.))
-                                    .text_color(theme.muted_foreground),
-                            ),
-                    )
-                    .when_some(active_project_mem, |d, (proj_key, proj_name, proj_count)| {
-                        let tip = format!("打开项目「{proj_name}」的共享记忆（所有工作树共用）");
-                        d.child(
-                            row()
-                                .id("open-project-memory-card")
-                                .flex_1()
-                                .min_w(px(200.))
-                                .px_3()
-                                .py_2()
-                                .gap_2p5()
-                                .items_center()
-                                .rounded(px(12.))
-                                .bg(surfaces.over.opacity(0.45))
-                                .border_1()
-                                .border_color(surfaces.line)
-                                .cursor_pointer()
-                                .hover(|s| {
-                                    s.border_color(theme.ring).bg(surfaces.over.opacity(0.75))
-                                })
-                                .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
-                                .on_click(cx.listener(move |s, _, w, cx| {
-                                    s.click(
-                                        Click::Form(Form::Memory {
-                                            scope: MemoryScope::Project(proj_key.clone()),
-                                            return_to: Some(Box::new(Form::Bots)),
-                                        }),
-                                        w,
-                                        cx,
-                                    );
-                                }))
-                                .child(
-                                    row()
-                                        .size(px(28.))
-                                        .rounded(px(8.))
-                                        .flex_shrink_0()
-                                        .justify_center()
-                                        .bg(theme.primary.opacity(0.12))
-                                        .child(
-                                            Icon::new(Asset::Folder)
-                                                .with_size(px(14.))
-                                                .text_color(theme.primary),
-                                        ),
-                                )
-                                .child(
-                                    col()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .gap_0p5()
-                                        .child({
-                                            let name_tip = format!("项目记忆 · {proj_name}");
-                                            div()
-                                                .id("bot-list-proj-mem-title")
-                                                .text_sm()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(theme.foreground)
-                                                .truncate()
-                                                .tooltip(move |w, cx| {
-                                                    Tooltip::new(name_tip.clone()).build(w, cx)
-                                                })
-                                                .child(format!("项目记忆 · {proj_name}"))
-                                        })
-                                        .child(hint(
-                                            format!("本项目全部工作树共享 · {proj_count} 条"),
-                                            cx,
-                                        )),
-                                )
-                                .child(
-                                    Icon::new(Asset::ChevronRight)
-                                        .with_size(px(14.))
-                                        .text_color(theme.muted_foreground),
-                                ),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .line_height(px(18.))
-                    .text_color(theme.muted_foreground)
-                    .child("所有 Bot 均为全局角色。在「对话」中运行时仅加载全局记忆与该 Bot 记忆；在项目中运行时自动附加当前项目记忆，不会混入其他项目。"),
-            )
-            .when(bots.is_empty(), |d| {
-                d.child(
-                    hint(
-                        "还没有 Bot。新建一个跨工作区可用的全局角色（如「秘书」「代码审查」「发版助手」）。",
-                        cx,
-                    )
-                    .py_3(),
-                )
+    fn bot_speed_support(&self, cx: &App) -> Option<bool> {
+        let agent = self.bot_editor.agent;
+        let models = self
+            .ui_state
+            .known_models
+            .get(settings::provider_config_key(agent))?;
+        let value = self.bot_editor.model.read(cx).value();
+        let selected = value.trim();
+        let model = if selected.is_empty() {
+            self.settings.chat_defaults.default_model(agent)
+        } else {
+            Some(selected)
+        };
+        match model {
+            Some(id) => models
+                .iter()
+                .find(|m| m.value.eq_ignore_ascii_case(id))
+                .or_else(|| models.iter().find(|m| m.name.eq_ignore_ascii_case(id)))
+                .and_then(|m| m.supports_fast),
+            None => {
+                let support = models.first()?.supports_fast;
+                support.filter(|_| models.iter().all(|m| m.supports_fast == support))
+            }
+        }
+    }
+
+    fn bot_model_field(&self, cx: &Context<Self>) -> Div {
+        let model = self.bot_editor.model.clone();
+        let agent = self.bot_editor.agent;
+        let choices = self
+            .ui_state
+            .known_models
+            .get(settings::provider_config_key(agent))
+            .cloned()
+            .unwrap_or_default();
+        let loading = agent == Agent::CodexChat && self.settings.codex_models_probing;
+        let menu = Button::new("bot-choose-model")
+            .h(px(ACTION_HEIGHT))
+            .label(if loading {
+                "读取中…"
+            } else {
+                "选择模型"
             })
-            .children(bots.iter().map(|bot| {
-                let provider_available = self.settings.can_use_provider(bot.agent);
-                let mem_count = memory_store.count(&MemoryScope::Bot(bot.id));
-                let can_run = provider_available
-                    && (has_directory || self.view.library.scratch_workspace().is_some());
-                let chat_tip = if !provider_available {
-                    "供应商当前不可用"
-                } else if !can_run {
-                    "没有可用的工作区目录"
-                } else {
-                    "进入与该 Bot 的对话"
-                };
-                row()
-                    .gap_2()
-                    .min_w_0()
-                    .px_3()
-                    .py_2()
-                    .rounded(px(12.))
-                    .bg(surfaces.over.opacity(0.35))
-                    .border_1()
-                    .border_color(surfaces.line)
-                    .child(agent_icon(bot.agent, cx).small())
-                    .child(
-                        col()
-                            .min_w_0()
-                            .flex_1()
-                            .gap_0p5()
-                            .child({
-                                let tip = bot.name.clone();
-                                div()
-                                    .id(SharedString::from(format!("bot-name-{}", bot.id)))
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .truncate()
-                                    .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
-                                    .child(bot.name.clone())
-                            })
-                            .child(hint(
-                                format!("{} · 专属记忆 {mem_count} 条", bot.agent.name()),
-                                cx,
-                            )),
-                    )
-                    .child(
-                        self.toolbar_button(
-                            SharedString::from(format!("memory-bot-{}", bot.id)),
-                            format!("专属记忆 ({mem_count})"),
-                            Asset::Brain,
-                            Click::Form(Form::Memory {
-                                scope: MemoryScope::Bot(bot.id),
-                                return_to: Some(Box::new(Form::Bots)),
+            .accessibility_label("选择 Bot 模型")
+            .dropdown_caret(true)
+            .disabled(self.is_processing() || loading)
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, cx| {
+                menu = menu.scrollable(true).max_h(px(260.));
+                let current = model.read(cx).value();
+                let input = model.clone();
+                menu = menu.item(
+                    PopupMenuItem::new("跟随全局设置")
+                        .checked(current.is_empty())
+                        .on_click(move |_, w, cx| input.update(cx, |i, cx| i.set_value("", w, cx))),
+                );
+                if choices.is_empty() {
+                    return menu.label("连接此智能体后可选择模型，也可直接输入 ID");
+                }
+                for choice in &choices {
+                    let input = model.clone();
+                    let value = choice.value.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(choice.name.clone())
+                            .checked(current.eq_ignore_ascii_case(&value))
+                            .on_click(move |_, w, cx| {
+                                input.update(cx, |i, cx| i.set_value(value.clone(), w, cx))
                             }),
-                            cx,
-                        )
-                        .label(if mem_count > 0 {
-                            format!("记忆 {mem_count}")
-                        } else {
-                            "记忆".into()
+                    );
+                }
+                menu
+            });
+        col().gap_1p5().child(hint("默认模型", cx)).child(
+            row()
+                .items_center()
+                .gap_2()
+                .child(
+                    div().flex_1().min_w_0().child(
+                        Input::new(&self.bot_editor.model)
+                            .h(px(ACTION_HEIGHT))
+                            .aria_label("Bot 默认模型")
+                            .disabled(self.is_processing()),
+                    ),
+                )
+                .child(menu),
+        )
+    }
+
+    fn bot_preference<T: Copy + Eq + 'static>(
+        &self,
+        label: &'static str,
+        current: T,
+        options: impl IntoIterator<Item = (T, &'static str)>,
+        set: fn(&mut BotEditor, T),
+        cx: &Context<Self>,
+    ) -> Div {
+        let options: Vec<_> = options.into_iter().collect();
+        let selected = options
+            .iter()
+            .find(|(value, _)| *value == current)
+            .unwrap()
+            .1;
+        let weak = cx.weak_entity();
+        let menu = Button::new(label)
+            .w_full()
+            .h(px(32.))
+            .dropdown_caret(true)
+            .label(selected)
+            .accessibility_label(format!("Bot {label} · {selected}"))
+            .disabled(self.is_processing())
+            .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
+                for &(value, title) in &options {
+                    let weak = weak.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(title)
+                            .checked(value == current)
+                            .on_click(move |_, _, cx| {
+                                let _ = weak.update(cx, |s, cx| {
+                                    set(&mut s.bot_editor, value);
+                                    cx.notify();
+                                });
+                            }),
+                    );
+                }
+                menu
+            });
+        col()
+            .flex_1()
+            .min_w_0()
+            .gap_1p5()
+            .child(hint(label, cx))
+            .child(menu)
+    }
+
+    fn bot_preferences(&self, cx: &Context<Self>) -> Div {
+        let levels = DefaultThoughtLevel::ALL.map(|level| {
+            let label = if level == DefaultThoughtLevel::Auto {
+                "跟随全局"
+            } else {
+                level.label()
+            };
+            (level, label)
+        });
+        row()
+            .gap_3()
+            .child(self.bot_preference(
+                "思考程度",
+                self.bot_editor.effort,
+                levels,
+                |b, v| b.effort = v,
+                cx,
+            ))
+            .when(self.bot_speed_support(cx) == Some(true), |row| {
+                row.child(self.bot_preference(
+                    "速度",
+                    self.bot_editor.fast,
+                    [
+                        (None, "智能体默认"),
+                        (Some(false), "标准"),
+                        (Some(true), "快速"),
+                    ],
+                    |b, v| b.fast = v,
+                    cx,
+                ))
+            })
+    }
+
+    fn bot_picker(&self, picker: BotPicker, cx: &Context<Self>) -> Div {
+        let label = picker.label();
+        let summary = match picker.selected(&self.bot_editor) {
+            None => "全部".to_owned(),
+            Some(keys) if keys.is_empty() => "全关".to_owned(),
+            Some(keys) => format!("已选 {} 项", keys.len()),
+        };
+        let busy = self.is_processing();
+        let trigger = Button::new(label)
+            .w_full()
+            .h(px(32.))
+            .dropdown_caret(true)
+            .accessibility_label(format!("选择 Bot {label}，{summary}"))
+            .label(summary)
+            .when(matches!(picker, BotPicker::Tools), |button| {
+                button.tooltip("选择向模型提供的工作台 MCP 工具组")
+            })
+            .disabled(busy);
+        let field = col().flex_1().min_w_0().gap_1p5().child(hint(label, cx));
+        if busy {
+            return field.child(trigger);
+        }
+
+        let weak = cx.weak_entity();
+        field.child(
+            Popover::new(label)
+                .anchor(Anchor::BottomRight)
+                .w(px(280.))
+                .trigger_style(StyleRefinement::default().w_full())
+                .trigger(trigger)
+                .content(move |_, _, cx| {
+                    weak.upgrade().map_or_else(div, |workspace| {
+                        workspace.read(cx).bot_picker_panel(picker, &weak, cx)
+                    })
+                }),
+        )
+    }
+
+    fn bot_picker_panel(&self, picker: BotPicker, weak: &WeakEntity<Self>, cx: &App) -> Div {
+        let label = picker.label();
+        let selected = picker.selected(&self.bot_editor);
+        let options = picker.options(&self.bot_editor);
+        let all = selected.is_none();
+        let off = selected.as_ref().is_some_and(Vec::is_empty);
+        let actions = [("全选", all, None), ("全关", off, Some(Vec::new()))];
+        let panel = col().gap_2().child(row().gap_2().children(actions.map(
+            |(action, active, value)| {
+                let weak = weak.clone();
+                Button::new(action)
+                    .small()
+                    .label(action)
+                    .accessibility_label(format!("{action} Bot {label}"))
+                    .disabled(active)
+                    .on_click(move |_, _, cx| {
+                        let _ = weak.update(cx, |workspace, cx| {
+                            *picker.selected_mut(&mut workspace.bot_editor) = value.clone();
+                            cx.notify();
+                        });
+                    })
+            },
+        )));
+
+        if options.is_empty() {
+            let message = match picker {
+                BotPicker::Skills if self.bot_editor.available_skills.is_err() => "读取技能失败",
+                BotPicker::Skills => "暂无可选技能",
+                BotPicker::Tools => "暂无可选工作台工具",
+            };
+            return panel.child(hint(message, cx));
+        }
+
+        panel.child(
+            scroll_edges::VerticalScroll::new(col().id("choices").gap_1().pr_2().children(
+                options.into_iter().map(|(key, name, description)| {
+                    let weak = weak.clone();
+                    let checked = selected
+                        .as_ref()
+                        .is_none_or(|keys| keys.iter().any(|selected_key| selected_key == key));
+                    let key = SharedString::from(key.to_owned());
+                    Checkbox::new((ElementId::from("choice"), key.clone()))
+                        .w_full()
+                        .flex_shrink_0()
+                        .py_1()
+                        .label(SharedString::from(name.to_owned()))
+                        .accessibility_label(format!("Bot {label} · {name}"))
+                        .checked(checked)
+                        .when(!description.is_empty(), |checkbox| {
+                            checkbox.tooltip(description.to_owned())
                         })
-                        .small(),
-                    )
-                    .child(
-                        self.toolbar_button(
-                            SharedString::from(format!("chat-bot-{}", bot.id)),
-                            format!("与 {} 对话", bot.name),
-                            Asset::MessageSquare,
-                            Click::OpenBot(bot.id),
-                            cx,
-                        )
-                        .label("对话")
-                        .tooltip(chat_tip)
-                        .small()
-                        .disabled(busy || self.tx.is_none() || !can_run),
-                    )
-                    .child(
-                        self.toolbar_button(
-                            SharedString::from(format!("edit-bot-{}", bot.id)),
-                            format!("编辑人设 · {}", bot.name),
-                            Asset::Pencil,
-                            Click::Form(Form::BotEditor(Some(bot.id))),
-                            cx,
-                        )
-                        .small(),
-                    )
-                    .child(
-                        self.toolbar_button(
-                            SharedString::from(format!("delete-bot-{}", bot.id)),
-                            format!("删除 Bot · {}", bot.name),
-                            Asset::Trash,
-                            Click::Form(Form::DeleteBot(bot.id)),
-                            cx,
-                        )
-                        .small(),
-                    )
-            }))
+                        .on_change(move |checked, _, cx| {
+                            let _ = weak.update(cx, |workspace, cx| {
+                                picker.set_checked(&mut workspace.bot_editor, &key, *checked);
+                                cx.notify();
+                            });
+                        })
+                }),
+            ))
+            .max_h(px(200.))
+            .scrollbar(),
+        )
     }
 
     pub(super) fn bot_form(&self, editing: Option<Uuid>, cx: &Context<Self>) -> Div {
@@ -448,8 +569,14 @@ impl Workspace {
                     cx,
                 )
                 .when(!busy && !selected, |d| {
-                    d.on_click(cx.listener(move |workspace, _, _, cx| {
+                    d.on_click(cx.listener(move |workspace, _, w, cx| {
                         workspace.bot_editor.agent = agent;
+                        workspace.bot_editor.fast = None;
+                        workspace
+                            .bot_editor
+                            .model
+                            .update(cx, |i, cx| i.set_value("", w, cx));
+                        workspace.load_bot_models(cx);
                         cx.notify();
                     }))
                 })
@@ -457,41 +584,16 @@ impl Workspace {
         );
 
         col()
-            .gap_4()
-            .p_5()
-            .rounded(px(16.))
-            .bg(Surfaces::new(cx).card)
-            .border_1()
-            .border_color(cx.theme().border)
-            .child(
-                row()
-                    .justify_between()
-                    .items_center()
-                    .child(heading(if editing.is_some() {
-                        "编辑 Bot"
-                    } else {
-                        "新建 Bot"
-                    }))
-                    .when_some(editing, |d, bot_id| {
-                        d.child(
-                            self.button(
-                                "editor-open-memory",
-                                "管理记忆",
-                                Click::Form(Form::Memory {
-                                    scope: MemoryScope::Bot(bot_id),
-                                    return_to: Some(Box::new(Form::BotEditor(Some(bot_id)))),
-                                }),
-                                busy,
-                                cx,
-                            )
-                            .small()
-                            .ghost()
-                            .icon(Asset::Brain),
-                        )
-                    }),
-            )
+            .gap_2()
+            .px_5()
+            .py_4()
+            .child(div().pr_8().child(heading(if editing.is_some() {
+                "编辑 Bot"
+            } else {
+                "新建 Bot"
+            })))
             .child(hint(
-                "全局 Bot 是常驻的 AI 助手角色，拥有独立人设、专属对话记忆与全局记忆，不会混入项目记忆。",
+                "Bot 跨会话共享专属记忆，默认完全访问。项目会话可单独调整。",
                 cx,
             ))
             .child(
@@ -503,24 +605,31 @@ impl Workspace {
                 ),
             )
             .child(col().gap_1p5().child(hint("智能体", cx)).child(agents))
+            .child(self.bot_model_field(cx))
+            .child(self.bot_preferences(cx))
+            .child(
+                row()
+                    .gap_3()
+                    .child(self.bot_picker(BotPicker::Skills, cx))
+                    .child(self.bot_picker(BotPicker::Tools, cx)),
+            )
             .child(
                 col()
                     .gap_1p5()
                     .child(hint("角色设定（System Prompt）", cx))
                     .child(
                         Textarea::new(&self.bot_editor.prompt)
-                            .h(px(136.))
+                            .h(px(100.))
                             .aria_label("Bot 角色设定")
                             .disabled(busy),
-                    )
-                    .child(hint(
-                        "作为系统角色设定在对话底层自动注入，点开 Bot 时不会作为用户消息自动发出。",
-                        cx,
-                    )),
+                    ),
             )
             .child(
                 row()
                     .gap_2()
+                    .pt_3()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
                     .justify_end()
                     .child(
                         self.button("cancel-bot", "取消", Click::Cancel, busy, cx)

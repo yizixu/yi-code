@@ -18,7 +18,7 @@ key = os.environ["YI_CODE_ACP_TEST_SESSION"]
 assert Path(key).name == key
 resume = key.startswith("resume-")
 unsupported = key.startswith("none-") or (root / f"{key}.disable").exists()
-auth = key.startswith("auth-")
+auth = key.startswith("auth-") or (root / "auth-required").exists()
 saved = root / f"{key}.json"
 trace = root / f"{key}.jsonl"
 session = None
@@ -27,12 +27,15 @@ permission = None
 question = None
 cancelled = False
 current_model = "fast"
+preferences = {}
+if (root / "bot-defaults").exists():
+    preferences = {"thought_level": "low", "speed": "default", "mode": "ask"}
 
 
 def model_config():
     if unsupported:
         return []
-    return [{
+    options = [{
         "id": "test-provider", "name": "推理模型", "category": "model", "type": "select",
         "currentValue": current_model,
         "options": [{"group": "local", "name": "本地模拟", "options": [
@@ -41,6 +44,14 @@ def model_config():
             {"value": "denied", "name": "模拟受限"},
         ]}],
     }]
+    for key, values in [("thought_level", ["low", "high"]), ("speed", ["default", "priority"]),
+                        ("mode", ["ask", "full-access"])]:
+        if key in preferences:
+            options.append({
+                "id": key, "name": key, "category": key, "type": "select", "currentValue": preferences[key],
+                "options": [{"value": value, "name": value} for value in values],
+            })
+    return options
 
 
 def record(**entry):
@@ -106,6 +117,13 @@ for line in sys.stdin:
     method = request.get("method")
     params = request.get("params", {})
     request_id = request.get("id")
+    if method in {"session/new", "session/load", "session/resume"} and "YI_CODE_CLI" in os.environ:
+        server, = params["mcpServers"]
+        assert server["name"] == "yi-code" and server["args"] == ["--mcp-worker"]
+        assert Path(server["command"]).is_file()
+        supplied = {entry["name"]: entry["value"] for entry in server["env"]}
+        for name in ("YI_CODE_SESSION_ID", "YI_CODE_WORKSPACE_ID", "YI_CODE_DATA_DIR", "YI_CODE_CLI"):
+            assert supplied[name] == os.environ[name]
     if method == "session/prompt" and params["prompt"][0].get("text", "").startswith("[yi-code CLI]\n"):
         instructions, text = params["prompt"][0]["text"].split("\n[/yi-code CLI]\n\n", 1)
         assert "YI_CODE_CLI" in instructions
@@ -117,6 +135,10 @@ for line in sys.stdin:
         identity = json.loads(identity)["result"]
         assert identity["session_id"] == key
         record(cli_injected=True, workspace=identity["workspace_id"], instructions=instructions)
+        params["prompt"][0]["text"] = text
+    if method == "session/prompt" and params["prompt"][0].get("text", "").startswith("[yi-code 群聊]\n"):
+        context, text = params["prompt"][0]["text"].split("\n[/yi-code 群聊]\n\n", 1)
+        record(group_context=context)
         params["prompt"][0]["text"] = text
     record(request=request)
     if method == "initialize":
@@ -140,7 +162,6 @@ for line in sys.stdin:
         )
     elif method == "session/new":
         assert Path(params["cwd"]).resolve() == cwd
-        assert not params.get("mcpServers")
         if auth:
             frame(
                 id=request_id,
@@ -159,6 +180,7 @@ for line in sys.stdin:
         assert params["sessionId"] == state["id"]
         session = state["id"]
         current_model = state.get("model", "fast")
+        preferences.update(state.get("preferences", {}))
         message("错误会话回放", target="wrong")
         if method == "session/load":
             log = root / f"{key}.history"
@@ -177,13 +199,21 @@ for line in sys.stdin:
             wait_for_gate("hold-load", present=False)
         frame(id=request_id, result={"configOptions": model_config()})
     elif method == "session/set_config_option":
-        assert params["sessionId"] == session and params["configId"] == "test-provider"
-        assert params["value"] in ("fast", "deep", "denied") and prompt is None
+        assert params["sessionId"] == session and prompt is None
+        config_id = params["configId"]
+        if config_id in preferences:
+            choice = next(option for option in model_config() if option["id"] == config_id)
+            assert params["value"] in [item["value"] for item in choice["options"]]
+            preferences[config_id] = params["value"]
+        else:
+            assert config_id == "test-provider" and params["value"] in ("fast", "deep", "denied")
         if params["value"] == "denied":
             frame(id=request_id, error={"code": -32602, "message": "模型不可用"})
             continue
-        current_model = params["value"]
-        saved.write_text(json.dumps({"id": session, "cwd": str(cwd), "model": current_model}), encoding="utf-8")
+        if config_id == "test-provider":
+            current_model = params["value"]
+        saved.write_text(json.dumps({"id": session, "cwd": str(cwd), "model": current_model,
+                                     "preferences": preferences}), encoding="utf-8")
         frame(id=request_id, result={"configOptions": model_config()})
     elif method == "session/prompt":
         assert params["sessionId"] == session
@@ -202,7 +232,7 @@ for line in sys.stdin:
                 finish()
             continue
         prompt = request_id
-        record(prompt_model=current_model)
+        record(prompt_model=current_model, **preferences)
         cancelled = False
         history(text)
         if text == "模拟错误":
@@ -217,6 +247,18 @@ for line in sys.stdin:
             prompt = None
         elif text == "检查配置渲染":
             rich_reply()
+            finish()
+        elif text in ("更新任务步骤", "完成任务步骤"):
+            done = text == "完成任务步骤"
+            steps = [
+                {"title": "构建拖动排序引擎", "status": "done"},
+                {"title": "为侧栏、标签和队列接入拖动排序", "status": "done" if done else "in_progress"},
+                {"title": "验证排序结果", "status": "done" if done else "pending"},
+            ]
+            call_id = f"steps-{prompt}"
+            update("tool_call", toolCallId=call_id, title="Run update_steps", status="in_progress", rawInput={"steps": steps})
+            update("tool_call_update", toolCallId=call_id, status="completed")
+            message("步骤已全部完成" if done else "正在接入拖动排序。")
             finish()
         elif text == "任务计划演示":
             update(
@@ -245,6 +287,20 @@ for line in sys.stdin:
                 _meta={"explanation": "全部步骤已执行并验证通过"},
             )
             message("所有 5 项任务均已完成并通过验证！")
+            finish()
+        elif text == "群内接力验收":
+            message("@乙 ")
+            message("请核对进度")
+            finish()
+        elif text == "请核对进度":
+            message("@甲 已完成核对")
+            finish()
+        elif text == "已完成核对":
+            message("@乙 请再核对一次")
+            finish()
+        elif text == "群内用户点名验收":
+            message("@我 ")
+            message("请确认最终结果")
             finish()
         elif text == "模拟断开":
             sys.exit(0)
@@ -351,6 +407,8 @@ for line in sys.stdin:
             )
         else:
             message("流式前段 · ")
+            if text.startswith("[yi-code 异步协作结果]"):
+                wait_for_gate("hold-notification", present=False)
             update(
                 "tool_call",
                 toolCallId=f"stream-{prompt}",
@@ -369,6 +427,8 @@ for line in sys.stdin:
                 "tool_call_update", toolCallId=f"stream-{prompt}", status="completed"
             )
             finish()
+            if text in ("合成流式回复", "队列等待"):
+                record(finished=text)
     elif method == "session/cancel":
         assert params["sessionId"] == session
         cancelled = True

@@ -1,14 +1,43 @@
 use super::*;
-use gpui::{assets::IconName as Asset, component::popover::Popover};
+use gpui::{
+    assets::IconName as Asset,
+    component::popover::{Popover, PopoverState},
+};
 use std::collections::VecDeque;
 
 const MAX_NOTICES: usize = 50;
 const TOAST_DURATION: Duration = Duration::from_millis(3500);
+const WARNING_TOAST_DURATION: Duration = Duration::from_millis(5500);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum NoticeLevel {
+    Info,
     Success,
+    Warning,
     Error,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum NoticeTarget {
+    Session(String),
+    Updates,
+}
+
+#[derive(Default)]
+pub(super) struct ActiveNoticeWorkspace(pub(super) Option<WeakEntity<Workspace>>);
+
+impl Global for ActiveNoticeWorkspace {}
+
+pub(super) fn push_global_notice(level: NoticeLevel, message: impl Into<String>, cx: &mut App) {
+    let weak = cx
+        .try_global::<ActiveNoticeWorkspace>()
+        .and_then(|holder| holder.0.clone());
+    if let Some(weak) = weak {
+        let message = message.into();
+        let _ = weak.update(cx, |workspace, cx| {
+            workspace.push_notice(level, message, cx);
+        });
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -22,7 +51,9 @@ pub(super) enum NoticeFilter {
 pub(super) struct OperationNotice {
     pub(super) id: u64,
     pub(super) level: NoticeLevel,
+    pub(super) title: Option<String>,
     pub(super) message: String,
+    pub(super) target: Option<NoticeTarget>,
     pub(super) created_at: chrono::DateTime<chrono::Local>,
     pub(super) read: bool,
 }
@@ -36,24 +67,52 @@ pub(super) struct NoticeCenter {
 }
 
 impl NoticeCenter {
+    #[cfg(test)]
     pub(super) fn push(&mut self, level: NoticeLevel, message: impl Into<String>) -> Option<u64> {
+        self.push_with(level, None, message, None)
+    }
+
+    #[cfg(test)]
+    pub(super) fn push_with(
+        &mut self,
+        level: NoticeLevel,
+        title: Option<String>,
+        message: impl Into<String>,
+        target: Option<NoticeTarget>,
+    ) -> Option<u64> {
+        self.push_with_read(level, title, message, target, false)
+    }
+
+    pub(super) fn push_with_read(
+        &mut self,
+        level: NoticeLevel,
+        title: Option<String>,
+        message: impl Into<String>,
+        target: Option<NoticeTarget>,
+        read: bool,
+    ) -> Option<u64> {
         let message = message.into().trim().to_owned();
         if message.is_empty() {
             return None;
         }
+        let title = title.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty());
         self.next_id = self.next_id.wrapping_add(1).max(1);
         let id = self.next_id;
         self.items.push_front(OperationNotice {
             id,
             level,
+            title,
             message,
+            target,
             created_at: chrono::Local::now(),
-            read: false,
+            read,
         });
         while self.items.len() > MAX_NOTICES {
             self.items.pop_back();
         }
-        self.active_toast_id = Some(id);
+        if !read {
+            self.active_toast_id = Some(id);
+        }
         Some(id)
     }
 
@@ -65,6 +124,12 @@ impl NoticeCenter {
         self.items
             .iter()
             .any(|item| !item.read && item.level == NoticeLevel::Error)
+    }
+
+    pub(super) fn has_unread_warning(&self) -> bool {
+        self.items
+            .iter()
+            .any(|item| !item.read && item.level == NoticeLevel::Warning)
     }
 
     pub(super) fn mark_read(&mut self, id: u64) -> bool {
@@ -79,6 +144,44 @@ impl NoticeCenter {
             self.active_toast_id = None;
         }
         true
+    }
+
+    pub(super) fn mark_read_for_session(&mut self, slug: &str) -> bool {
+        self.mark_read_matching(
+            |item| matches!(&item.target, Some(NoticeTarget::Session(target)) if target == slug),
+        )
+    }
+
+    pub(super) fn mark_read_matching(
+        &mut self,
+        mut predicate: impl FnMut(&OperationNotice) -> bool,
+    ) -> bool {
+        let mut changed = false;
+        for item in &mut self.items {
+            if predicate(item) {
+                if !item.read {
+                    item.read = true;
+                    changed = true;
+                }
+                if self.active_toast_id == Some(item.id) {
+                    self.active_toast_id = None;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    pub(super) fn mark_read_for_unavailable_sessions(
+        &mut self,
+        library: &crate::store::Library,
+    ) -> bool {
+        self.mark_read_matching(|item| {
+            matches!(
+                &item.target,
+                Some(NoticeTarget::Session(slug)) if !session_is_navigable(library, slug)
+            )
+        })
     }
 
     pub(super) fn mark_all_read(&mut self) -> bool {
@@ -164,8 +267,56 @@ fn format_notice_time(time: chrono::DateTime<chrono::Local>) -> String {
 
 fn level_visual(level: NoticeLevel, surfaces: &Surfaces, cx: &App) -> (Asset, Hsla) {
     match level {
+        NoticeLevel::Info => (Asset::Info, surfaces.info),
         NoticeLevel::Success => (Asset::CircleCheck, surfaces.positive_badge_fg),
+        NoticeLevel::Warning => (Asset::TriangleAlert, surfaces.warning),
         NoticeLevel::Error => (Asset::CircleAlert, cx.theme().danger),
+    }
+}
+
+pub(super) fn session_is_navigable(library: &crate::store::Library, slug: &str) -> bool {
+    let Some((_, _, session)) = library.session_workspace(slug) else {
+        return false;
+    };
+    if session.archived {
+        return false;
+    }
+    if session.is_group_member() && library.member_group(slug).is_none() {
+        return false;
+    }
+    true
+}
+
+fn target_available(
+    target: Option<&NoticeTarget>,
+    library: &crate::store::Library,
+    overlay_open: bool,
+) -> Option<NoticeTarget> {
+    match target? {
+        NoticeTarget::Session(slug) => {
+            if !session_is_navigable(library, slug) {
+                return None;
+            }
+            if !overlay_open {
+                let already_viewing = if let Some(group) = library.member_group(slug) {
+                    library.active_group() == Some(group.id)
+                } else {
+                    library.session().is_some_and(|session| session.slug == *slug)
+                };
+                if already_viewing {
+                    return None;
+                }
+            }
+            Some(NoticeTarget::Session(slug.clone()))
+        }
+        NoticeTarget::Updates => Some(NoticeTarget::Updates),
+    }
+}
+
+fn target_hint(target: &NoticeTarget) -> (&'static str, &'static str) {
+    match target {
+        NoticeTarget::Session(_) => ("前往会话", "点击跳转到对应会话"),
+        NoticeTarget::Updates => ("查看更新", "点击查看可用更新"),
     }
 }
 
@@ -176,26 +327,125 @@ impl Workspace {
         message: impl Into<String>,
         cx: &mut Context<Self>,
     ) {
-        let Some(id) = self.notices.push(level, message) else {
+        self.push_notice_with(level, None, message, None, cx);
+    }
+
+    pub(super) fn push_notice_titled(
+        &mut self,
+        level: NoticeLevel,
+        title: impl Into<String>,
+        message: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.push_notice_with(level, Some(title.into()), message, None, cx);
+    }
+
+    pub(super) fn push_notice_with(
+        &mut self,
+        level: NoticeLevel,
+        title: Option<String>,
+        message: impl Into<String>,
+        target: Option<NoticeTarget>,
+        cx: &mut Context<Self>,
+    ) {
+        let start_read = matches!(
+            &target,
+            Some(NoticeTarget::Session(slug)) if !session_is_navigable(&self.view.library, slug)
+        );
+        let Some(id) = self
+            .notices
+            .push_with_read(level, title, message, target, start_read)
+        else {
             return;
         };
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(TOAST_DURATION).await;
-            let _ = this.update(cx, |s, cx| {
-                if s.notices.dismiss_toast(Some(id)) {
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        if !start_read {
+            let duration = if level == NoticeLevel::Warning {
+                WARNING_TOAST_DURATION
+            } else {
+                TOAST_DURATION
+            };
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(duration).await;
+                let _ = this.update(cx, |s, cx| {
+                    if s.notices.dismiss_toast(Some(id)) {
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
         cx.notify();
     }
 
-    pub(super) fn titlebar_notices_button(&self, surfaces: &Surfaces, cx: &Context<Self>) -> Div {
+    pub(super) fn mark_inactive_session_notices_read(&mut self) -> bool {
+        self.notices
+            .mark_read_for_unavailable_sessions(&self.view.library)
+    }
+
+    fn active_notice_target(&self, target: Option<&NoticeTarget>) -> Option<NoticeTarget> {
+        let overlay_open = self.settings.open
+            || self.form.is_some()
+            || self.form_backdrop.is_some()
+            || self.diff_modal_open
+            || self.image_preview.is_some();
+        target_available(target, &self.view.library, overlay_open)
+    }
+
+    pub(super) fn mark_visible_session_notices_read(&mut self, window: &Window) -> bool {
+        if self.settings.open || self.form.is_some() || !window.is_window_active() {
+            return false;
+        }
+        if let Some(group_id) = self.view.library.active_group()
+            && let Some((_, group)) = self.view.library.group(group_id)
+        {
+            let slugs: Vec<String> = group.members.iter().map(|m| m.slug.clone()).collect();
+            let mut changed = false;
+            for slug in slugs {
+                changed |= self.notices.mark_read_for_session(&slug);
+            }
+            return changed;
+        }
+        if let Some(task) = acp_chat::task(&self.view) {
+            let slug = task.slug.clone();
+            return self.notices.mark_read_for_session(&slug);
+        }
+        false
+    }
+
+    fn activate_notice(
+        &mut self,
+        id: u64,
+        target: Option<NoticeTarget>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = self.notices.mark_read(id) | self.notices.dismiss_toast(Some(id));
+        match target {
+            Some(NoticeTarget::Session(slug)) => {
+                changed |= self.notices.mark_read_for_session(&slug);
+                self.open_notification_session(slug, window, cx);
+                if changed {
+                    cx.notify();
+                }
+            }
+            Some(NoticeTarget::Updates) => {
+                self.open_about_settings(window, cx);
+            }
+            None => {
+                if changed {
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    pub(super) fn activity_notices_button(&self, surfaces: &Surfaces, cx: &Context<Self>) -> Div {
         let unread = self.notices.unread_count();
         let has_unread = unread > 0;
         let dot_color = if self.notices.has_unread_error() {
             cx.theme().danger
+        } else if self.notices.has_unread_warning() {
+            surfaces.warning
         } else {
             cx.theme().ring
         };
@@ -208,25 +458,34 @@ impl Workspace {
 
         let trigger = Button::new("operation-notices-trigger")
             .ghost()
-            .size(px(32.))
-            .rounded(px(9.))
-            .icon(Asset::Bell)
+            .size(px(34.))
+            .px_0()
+            .rounded(px(10.))
+            .cursor_pointer()
             .accessibility_label(if has_unread {
-                format!("操作通知（{unread} 条未读）")
+                format!("通知中心（{unread} 条未读）")
             } else {
-                "操作通知".into()
+                "通知中心".into()
             })
             .tooltip(if has_unread {
-                format!("操作通知（{unread} 条未读）")
+                format!("通知中心（{unread} 条未读）")
             } else {
-                "操作通知".into()
-            });
+                "通知中心".into()
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(surfaces.soft)
+                    .child(Icon::new(Asset::Bell).with_size(px(17.))),
+            );
 
         let popover = Popover::new("operation-notices-popover")
-            .anchor(Anchor::TopRight)
-            .offset(px(6.))
+            .anchor(Anchor::LeftCenter)
+            .offset(px(10.))
             .p_0()
-            .w(px(356.))
+            .w(px(364.))
             .bg(popover_bg)
             .rounded(px(14.))
             .border_1()
@@ -243,12 +502,16 @@ impl Workspace {
             })
             .trigger(trigger)
             .content(move |_, window, cx| {
+                let popover = cx.weak_entity();
                 if let Some(workspace) = weak_content.upgrade() {
                     let max_body_h =
                         (f32::from(window.viewport_size().height) - 180.).clamp(160., 380.);
-                    workspace
-                        .read(cx)
-                        .notices_popover_panel(weak_content.clone(), max_body_h, cx)
+                    workspace.read(cx).notices_popover_panel(
+                        weak_content.clone(),
+                        popover,
+                        max_body_h,
+                        cx,
+                    )
                 } else {
                     div()
                 }
@@ -262,8 +525,8 @@ impl Workspace {
                 d.child(
                     div()
                         .absolute()
-                        .top(px(4.))
-                        .right(px(4.))
+                        .top(px(5.))
+                        .right(px(5.))
                         .size(px(6.))
                         .rounded_full()
                         .bg(dot_color),
@@ -281,20 +544,32 @@ impl Workspace {
         let (icon, icon_color) = level_visual(item.level, surfaces, cx);
         let border = match item.level {
             NoticeLevel::Error => theme.danger.opacity(0.45),
+            NoticeLevel::Warning => surfaces.warning.opacity(0.50),
+            NoticeLevel::Info => surfaces.info.opacity(0.42),
             NoticeLevel::Success => surfaces.accent_edge,
         };
         let toast_id = item.id;
+        let title = item.title.clone();
         let message = item.message.clone();
-        let tip = item.message.clone();
+        let target = self.active_notice_target(item.target.as_ref());
+        let has_target = target.is_some();
+        let display_text = match &title {
+            Some(title) => format!("{title} · {message}"),
+            None => message.clone(),
+        };
+        let tip = match &target {
+            Some(target) => format!("{display_text}\n{}", target_hint(target).1),
+            None => display_text.clone(),
+        };
         Some(
             row()
                 .id(("operation-notice-toast", toast_id))
                 .role(Role::Group)
-                .aria_label(message.clone())
+                .aria_label(display_text.clone())
                 .absolute()
                 .top(px(10.))
                 .right(px(14.))
-                .max_w(px(300.))
+                .max_w(px(360.))
                 .h(px(34.))
                 .px_2p5()
                 .gap_2()
@@ -304,13 +579,9 @@ impl Workspace {
                 .border_color(border)
                 .shadow(Surfaces::pane_shadow(cx))
                 .cursor_pointer()
-                .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
-                .on_click(cx.listener(move |s, _, _, cx| {
-                    let changed =
-                        s.notices.mark_read(toast_id) | s.notices.dismiss_toast(Some(toast_id));
-                    if changed {
-                        cx.notify();
-                    }
+                .tooltip(move |w, cx| wrapped_tooltip(tip.clone(), w, cx))
+                .on_click(cx.listener(move |s, _, w, cx| {
+                    s.activate_notice(toast_id, target.clone(), w, cx);
                 }))
                 .child(
                     Icon::new(icon)
@@ -326,8 +597,16 @@ impl Workspace {
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.foreground)
                         .truncate()
-                        .child(message),
+                        .child(display_text),
                 )
+                .when(has_target, |r| {
+                    r.child(
+                        Icon::new(Asset::ChevronRight)
+                            .with_size(px(12.))
+                            .text_color(surfaces.sub)
+                            .flex_shrink_0(),
+                    )
+                })
                 .child(
                     Button::new(("dismiss-notice-toast", toast_id))
                         .ghost()
@@ -361,7 +640,13 @@ impl Workspace {
         )
     }
 
-    fn notices_popover_panel(&self, weak: WeakEntity<Self>, max_body_h: f32, cx: &App) -> Div {
+    fn notices_popover_panel(
+        &self,
+        weak: WeakEntity<Self>,
+        popover: WeakEntity<PopoverState>,
+        max_body_h: f32,
+        cx: &App,
+    ) -> Div {
         let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
         let theme = cx.theme();
         let total = self.notices.items.len();
@@ -392,7 +677,7 @@ impl Workspace {
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.foreground)
-                            .child("操作通知"),
+                            .child("通知中心"),
                     )
                     .when(unread > 0, |r| {
                         r.child(
@@ -458,6 +743,7 @@ impl Workspace {
             let weak_tab = weak.clone();
             Button::new(id)
                 .ghost()
+                .cursor_pointer()
                 .xsmall()
                 .h(px(24.))
                 .px_2()
@@ -497,7 +783,7 @@ impl Workspace {
             let (empty_icon, empty_text) = if total > 0 && filter == NoticeFilter::Unread {
                 (Asset::CircleCheck, "暂无未读通知")
             } else {
-                (Asset::Bell, "暂无操作通知")
+                (Asset::Bell, "暂无通知")
             };
             col()
                 .w_full()
@@ -521,23 +807,29 @@ impl Workspace {
                     let (icon, icon_color) = level_visual(item.level, &surfaces, cx);
                     let id = item.id;
                     let is_unread = !item.read;
+                    let target = self.active_notice_target(item.target.as_ref());
+                    let target_meta = target.as_ref().map(target_hint);
+                    let clickable = is_unread || target.is_some();
                     let time_text = format_notice_time(item.created_at);
-                    let weak_read = weak.clone();
+                    let weak_click = weak.clone();
+                    let popover_click = popover.clone();
                     let weak_remove = weak.clone();
                     let card_bg = if is_unread {
-                        if item.level == NoticeLevel::Error {
-                            theme.danger.opacity(0.10)
-                        } else {
-                            surfaces.tint
+                        match item.level {
+                            NoticeLevel::Error => theme.danger.opacity(0.10),
+                            NoticeLevel::Warning => surfaces.warning.opacity(0.12),
+                            NoticeLevel::Info => surfaces.info.opacity(0.10),
+                            NoticeLevel::Success => surfaces.tint,
                         }
                     } else {
                         surfaces.over.opacity(0.35)
                     };
                     let card_border = if is_unread {
-                        if item.level == NoticeLevel::Error {
-                            theme.danger.opacity(0.35)
-                        } else {
-                            surfaces.accent_edge
+                        match item.level {
+                            NoticeLevel::Error => theme.danger.opacity(0.35),
+                            NoticeLevel::Warning => surfaces.warning.opacity(0.38),
+                            NoticeLevel::Info => surfaces.info.opacity(0.32),
+                            NoticeLevel::Success => surfaces.accent_edge,
                         }
                     } else {
                         surfaces.line.opacity(0.65)
@@ -547,11 +839,22 @@ impl Workspace {
                     } else {
                         surfaces.over.opacity(0.55)
                     };
+                    let unread_color = match item.level {
+                        NoticeLevel::Error => theme.danger,
+                        NoticeLevel::Warning => surfaces.warning,
+                        NoticeLevel::Info => surfaces.info,
+                        NoticeLevel::Success => theme.ring,
+                    };
+                    let click_tip = target_meta.map(|(_, tip)| tip).unwrap_or("点击标记已读");
+                    let aria = match &item.title {
+                        Some(title) => format!("{title} · {}", item.message),
+                        None => item.message.clone(),
+                    };
 
                     row()
                         .id(("operation-notice-item", id))
                         .role(Role::Group)
-                        .aria_label(item.message.clone())
+                        .aria_label(aria)
                         .w_full()
                         .items_start()
                         .gap_2()
@@ -562,14 +865,19 @@ impl Workspace {
                         .border_1()
                         .border_color(card_border)
                         .hover(move |s| s.bg(hover_bg))
-                        .when(is_unread, |r| {
+                        .when(clickable, |r| {
+                            let target = target.clone();
                             r.cursor_pointer()
-                                .tooltip(|w, cx| Tooltip::new("点击标记已读").build(w, cx))
-                                .on_click(move |_, _, cx| {
-                                    let _ = weak_read.update(cx, |s, cx| {
-                                        if s.notices.mark_read(id) {
-                                            cx.notify();
-                                        }
+                                .tooltip(move |w, cx| Tooltip::new(click_tip).build(w, cx))
+                                .on_click(move |_, window, cx| {
+                                    if target.is_some() {
+                                        let _ = popover_click.update(cx, |state, cx| {
+                                            state.dismiss(window, cx);
+                                        });
+                                    }
+                                    let target = target.clone();
+                                    let _ = weak_click.update(cx, |s, cx| {
+                                        s.activate_notice(id, target, window, cx);
                                     });
                                 })
                         })
@@ -585,13 +893,28 @@ impl Workspace {
                                 .flex_1()
                                 .min_w_0()
                                 .gap_1()
+                                .when_some(item.title, |c, title| {
+                                    c.child(
+                                        div()
+                                            .w_full()
+                                            .text_xs()
+                                            .line_height(px(16.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if is_unread {
+                                                theme.foreground
+                                            } else {
+                                                surfaces.soft
+                                            })
+                                            .child(title),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .w_full()
                                         .text_xs()
                                         .line_height(px(17.))
                                         .whitespace_normal()
-                                        .font_weight(if is_unread {
+                                        .font_weight(if is_unread && target_meta.is_none() {
                                             FontWeight::MEDIUM
                                         } else {
                                             FontWeight::NORMAL
@@ -607,31 +930,56 @@ impl Workspace {
                                     row()
                                         .gap_2()
                                         .items_center()
+                                        .justify_between()
                                         .child(
-                                            div()
-                                                .text_size(px(10.))
-                                                .font_weight(if is_unread {
-                                                    FontWeight::SEMIBOLD
-                                                } else {
-                                                    FontWeight::NORMAL
-                                                })
-                                                .text_color(if is_unread {
-                                                    if item.level == NoticeLevel::Error {
-                                                        theme.danger
-                                                    } else {
-                                                        theme.ring
-                                                    }
-                                                } else {
-                                                    surfaces.mut_fg
-                                                })
-                                                .child(if is_unread { "未读" } else { "已读" }),
+                                            row()
+                                                .gap_2()
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.))
+                                                        .font_weight(if is_unread {
+                                                            FontWeight::SEMIBOLD
+                                                        } else {
+                                                            FontWeight::NORMAL
+                                                        })
+                                                        .text_color(if is_unread {
+                                                            unread_color
+                                                        } else {
+                                                            surfaces.mut_fg
+                                                        })
+                                                        .child(if is_unread {
+                                                            "未读"
+                                                        } else {
+                                                            "已读"
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.))
+                                                        .text_color(surfaces.mut_fg)
+                                                        .child(time_text),
+                                                ),
                                         )
-                                        .child(
-                                            div()
-                                                .text_size(px(10.))
-                                                .text_color(surfaces.mut_fg)
-                                                .child(time_text),
-                                        ),
+                                        .when_some(target_meta, |r, (action_label, _)| {
+                                            r.child(
+                                                row()
+                                                    .gap_0p5()
+                                                    .items_center()
+                                                    .text_size(px(10.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(if is_unread {
+                                                        icon_color
+                                                    } else {
+                                                        surfaces.sub
+                                                    })
+                                                    .child(action_label)
+                                                    .child(
+                                                        Icon::new(Asset::ChevronRight)
+                                                            .with_size(px(10.)),
+                                                    ),
+                                            )
+                                        }),
                                 ),
                         )
                         .child(
@@ -742,5 +1090,258 @@ mod tests {
         let unread_only = center.visible_items();
         assert_eq!(unread_only.len(), 1);
         assert_eq!(unread_only[0].id, b);
+    }
+
+    #[::core::prelude::v1::test]
+    fn notice_center_marks_all_notices_for_session_read() {
+        let mut center = NoticeCenter::default();
+        let a1 = center
+            .push_with(
+                NoticeLevel::Warning,
+                Some("需要审批".into()),
+                "会话 A 审批 1",
+                Some(NoticeTarget::Session("chat-a".into())),
+            )
+            .unwrap();
+        let other = center
+            .push_with(
+                NoticeLevel::Info,
+                Some("回复已完成".into()),
+                "会话 B 完成",
+                Some(NoticeTarget::Session("chat-b".into())),
+            )
+            .unwrap();
+        let update = center
+            .push_with(
+                NoticeLevel::Info,
+                Some("发现新版本".into()),
+                "v0.2.0",
+                Some(NoticeTarget::Updates),
+            )
+            .unwrap();
+        let a2 = center
+            .push_with(
+                NoticeLevel::Warning,
+                Some("需要审批".into()),
+                "会话 A 审批 2",
+                Some(NoticeTarget::Session("chat-a".into())),
+            )
+            .unwrap();
+
+        assert_eq!(center.unread_count(), 4);
+        assert_eq!(center.active_toast().map(|n| n.id), Some(a2));
+
+        assert!(center.mark_read_for_session("chat-a"));
+        assert!(!center.mark_read_for_session("chat-a"));
+        assert!(center.active_toast().is_none());
+        assert_eq!(center.unread_count(), 2);
+
+        assert!(center.items.iter().find(|n| n.id == a1).unwrap().read);
+        assert!(center.items.iter().find(|n| n.id == a2).unwrap().read);
+        assert!(!center.items.iter().find(|n| n.id == other).unwrap().read);
+        assert!(!center.items.iter().find(|n| n.id == update).unwrap().read);
+    }
+
+    #[::core::prelude::v1::test]
+    fn archived_and_deleted_session_notices_are_read_and_hide_jump_target() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let project_dir = temp.path().join("demo");
+        std::fs::create_dir(&project_dir)?;
+        let mut store = crate::store::Store::open(temp.path().join("data"))?;
+        store.add(&project_dir)?;
+        let p = store.library.selected.unwrap();
+        store.create_workspace(p, "界面".into(), crate::store::Checkout::Project)?;
+        let ws = store.library.workspace().unwrap().id.clone();
+        store.create_session(
+            &ws,
+            "chat-current".into(),
+            "当前会话".into(),
+            crate::agent::Agent::CodexChat,
+            crate::store::SessionLaunch::Active,
+        )?;
+        store.create_session(
+            &ws,
+            "chat-other".into(),
+            "其他会话".into(),
+            crate::agent::Agent::CodexChat,
+            crate::store::SessionLaunch::Background,
+        )?;
+        store.create_session(
+            &ws,
+            "chat-closed".into(),
+            "已关闭标签".into(),
+            crate::agent::Agent::CodexChat,
+            crate::store::SessionLaunch::Background,
+        )?;
+        store.create_session(
+            &ws,
+            "chat-archived".into(),
+            "已归档会话".into(),
+            crate::agent::Agent::CodexChat,
+            crate::store::SessionLaunch::Background,
+        )?;
+        store.close_session("chat-closed")?;
+
+        let mut center = NoticeCenter::default();
+        let n_other = center
+            .push_with(
+                NoticeLevel::Info,
+                Some("回复已完成".into()),
+                "其他会话已完成",
+                Some(NoticeTarget::Session("chat-other".into())),
+            )
+            .unwrap();
+        let n_archived = center
+            .push_with(
+                NoticeLevel::Warning,
+                Some("需要审批".into()),
+                "已归档会话需要审批",
+                Some(NoticeTarget::Session("chat-archived".into())),
+            )
+            .unwrap();
+        let n_missing = center
+            .push_with(
+                NoticeLevel::Info,
+                Some("回复已完成".into()),
+                "已删除会话",
+                Some(NoticeTarget::Session("chat-deleted".into())),
+            )
+            .unwrap();
+        let n_update = center
+            .push_with(
+                NoticeLevel::Info,
+                Some("发现新版本".into()),
+                "v0.2.0",
+                Some(NoticeTarget::Updates),
+            )
+            .unwrap();
+
+        // Archive chat-archived and reconcile notice read states.
+        store.archive("chat-archived", true)?;
+        assert!(center.mark_read_for_unavailable_sessions(&store.library));
+        assert!(!center.mark_read_for_unavailable_sessions(&store.library));
+
+        assert!(!center.items.iter().find(|n| n.id == n_other).unwrap().read);
+        assert!(center.items.iter().find(|n| n.id == n_archived).unwrap().read);
+        assert!(center.items.iter().find(|n| n.id == n_missing).unwrap().read);
+        assert!(!center.items.iter().find(|n| n.id == n_update).unwrap().read);
+        assert_eq!(center.unread_count(), 2);
+
+        // Session navigability checks.
+        assert!(session_is_navigable(&store.library, "chat-current"));
+        assert!(session_is_navigable(&store.library, "chat-other"));
+        assert!(session_is_navigable(&store.library, "chat-closed"));
+        assert!(!session_is_navigable(&store.library, "chat-archived"));
+        assert!(!session_is_navigable(&store.library, "chat-deleted"));
+
+        // Conditional visibility of the jump target ("前往会话").
+        assert_eq!(
+            target_available(
+                Some(&NoticeTarget::Session("chat-archived".into())),
+                &store.library,
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            target_available(
+                Some(&NoticeTarget::Session("chat-archived".into())),
+                &store.library,
+                true,
+            ),
+            None
+        );
+        assert_eq!(
+            target_available(
+                Some(&NoticeTarget::Session("chat-deleted".into())),
+                &store.library,
+                false,
+            ),
+            None
+        );
+        // Currently active session hides "前往会话" when already visible, shows it behind overlays.
+        assert_eq!(
+            target_available(
+                Some(&NoticeTarget::Session("chat-current".into())),
+                &store.library,
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            target_available(
+                Some(&NoticeTarget::Session("chat-current".into())),
+                &store.library,
+                true,
+            ),
+            Some(NoticeTarget::Session("chat-current".into()))
+        );
+        // Other active and closed (non-archived) sessions remain navigable.
+        assert_eq!(
+            target_available(
+                Some(&NoticeTarget::Session("chat-other".into())),
+                &store.library,
+                false,
+            ),
+            Some(NoticeTarget::Session("chat-other".into()))
+        );
+        assert_eq!(
+            target_available(
+                Some(&NoticeTarget::Session("chat-closed".into())),
+                &store.library,
+                false,
+            ),
+            Some(NoticeTarget::Session("chat-closed".into()))
+        );
+        assert_eq!(
+            target_available(Some(&NoticeTarget::Updates), &store.library, false),
+            Some(NoticeTarget::Updates)
+        );
+
+        // Pushing a notice already marked read does not increment unread or trigger a toast.
+        center.dismiss_toast(None);
+        let pre_read = center
+            .push_with_read(
+                NoticeLevel::Info,
+                Some("回复已完成".into()),
+                "归档后事件",
+                Some(NoticeTarget::Session("chat-archived".into())),
+                true,
+            )
+            .unwrap();
+        assert!(center.items.iter().find(|n| n.id == pre_read).unwrap().read);
+        assert!(center.active_toast().is_none());
+        assert_eq!(center.unread_count(), 2);
+
+        // Restoring the archived session selects it (hidden while viewing it directly, shown
+        // behind overlays or after switching away) without making the old notice unread.
+        store.archive("chat-archived", false)?;
+        assert_eq!(
+            target_available(
+                Some(&NoticeTarget::Session("chat-archived".into())),
+                &store.library,
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            target_available(
+                Some(&NoticeTarget::Session("chat-archived".into())),
+                &store.library,
+                true,
+            ),
+            Some(NoticeTarget::Session("chat-archived".into()))
+        );
+        store.select_session("chat-current")?;
+        assert_eq!(
+            target_available(
+                Some(&NoticeTarget::Session("chat-archived".into())),
+                &store.library,
+                false,
+            ),
+            Some(NoticeTarget::Session("chat-archived".into()))
+        );
+        assert!(center.items.iter().find(|n| n.id == n_archived).unwrap().read);
+        Ok(())
     }
 }

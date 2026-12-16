@@ -2,7 +2,10 @@ use crate::{
     acp::SavedSession,
     agent::Agent,
     git,
-    store::{Bot, Checkout, Library, PermissionMode, Store},
+    store::{
+        Bot, Checkout, Conversation, Group, HelperResult, Library, PermissionMode, SessionLaunch,
+        Store,
+    },
 };
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -14,8 +17,15 @@ use std::{
 pub enum Command {
     Refresh,
     RefreshGit,
-    Add(PathBuf),
+    Add(PathBuf, Option<String>),
+    RenameProject(usize, String),
+    ReorderProject(usize, usize),
+    ReorderWorkspace(usize, usize, usize),
+    ReorderSession(String, String, String),
+    ReorderGlobalBot(uuid::Uuid, uuid::Uuid),
+    ReorderGroup(uuid::Uuid, uuid::Uuid),
     SelectWorkspace(usize, usize),
+    SelectGroup(Option<uuid::Uuid>),
     SelectSession(String),
     CloseSession(String),
     CloseSessionAvoid(String, HashSet<String>),
@@ -26,8 +36,12 @@ pub enum Command {
     NewSession(usize, usize, Agent),
     SaveGlobalBot(Bot),
     DeleteGlobalBot(uuid::Uuid),
-    RunGlobalBot(String, uuid::Uuid, String, bool),
-    CreateSession(String, String, String, Agent, bool),
+    SaveProjectScript(usize, crate::store::ProjectScript),
+    DeleteProjectScript(usize, uuid::Uuid),
+    SaveGroup(String, Group, Vec<Conversation>),
+    DeleteGroup(String, uuid::Uuid),
+    RunGlobalBot(String, uuid::Uuid, String, SessionLaunch),
+    CreateSession(String, String, String, Agent, SessionLaunch),
     ForkSession(String, String, String, Agent, Option<uuid::Uuid>),
     CommitCliDraft(String),
     File(git::Change),
@@ -46,6 +60,11 @@ pub enum Command {
     Commit(git::Review, String),
     Archive(String, bool),
     ArchiveSessions(Vec<String>, bool),
+    ArchiveWithResults {
+        slugs: Vec<String>,
+        results: std::sync::Arc<[HelperResult]>,
+        automatic: bool,
+    },
     RenameSession(String, String),
     Delete(String),
     DeleteSessions(Vec<String>),
@@ -169,16 +188,34 @@ impl Backend {
     fn apply(&mut self, cmd: Command) -> Result<()> {
         match cmd {
             Command::Refresh | Command::RefreshGit => {}
-            Command::Add(path) => {
-                self.store.add(&path)?;
+            Command::SaveGroup(workspace, group, additions) => {
+                self.store.save_group(&workspace, group, additions)?;
+            }
+            Command::DeleteGroup(workspace, id) => self.store.delete_group(&workspace, id)?,
+            Command::Add(path, name) => {
+                self.store.add_with_name(&path, name)?;
                 self.local();
                 self.set_notice("项目已添加");
             }
+            Command::RenameProject(project, name) => {
+                self.store.rename_project(project, name)?;
+                self.set_notice("项目已重命名");
+            }
+            Command::ReorderProject(from, to) => self.store.reorder_project(from, to)?,
+            Command::ReorderWorkspace(project, from, to) => {
+                self.store.reorder_workspace(project, from, to)?
+            }
+            Command::ReorderSession(workspace_id, from, to) => {
+                self.store.reorder_session(&workspace_id, &from, &to)?
+            }
+            Command::ReorderGlobalBot(from, to) => self.store.reorder_global_bot(from, to)?,
+            Command::ReorderGroup(from, to) => self.store.reorder_group(from, to)?,
             Command::SelectWorkspace(p, w) => {
                 self.store.select_workspace(p, w)?;
                 self.local();
             }
             Command::SelectSession(slug) => self.store.select_session(&slug)?,
+            Command::SelectGroup(id) => self.store.select_group(id)?,
             Command::CloseSession(slug) => self.store.close_session(&slug)?,
             Command::CloseSessionAvoid(slug, avoid) => {
                 self.store.close_session_avoid(&slug, &avoid)?
@@ -211,22 +248,38 @@ impl Backend {
                 self.store.delete_global_bot(bot)?;
                 self.set_notice("Bot 已删除");
             }
-            Command::RunGlobalBot(workspace, bot, slug, activate) => {
-                self.store.run_global_bot(&workspace, bot, slug, activate)?;
-                if activate {
+            Command::SaveProjectScript(project, script) => {
+                self.store.save_project_script(project, script)?;
+                self.set_notice("脚本已保存");
+            }
+            Command::DeleteProjectScript(project, id) => {
+                self.store.delete_project_script(project, id)?;
+                self.set_notice("脚本已删除");
+            }
+            Command::RunGlobalBot(workspace, bot, slug, launch) => {
+                let active = launch.activates();
+                self.store.run_global_bot(&workspace, bot, slug, launch)?;
+                if active {
                     self.local();
                 }
             }
-            Command::CreateSession(workspace, slug, name, agent, activate) => {
+            Command::CreateSession(workspace, slug, name, agent, launch) => {
+                let active = launch.activates();
                 self.store
-                    .create_session(&workspace, slug, name, agent, activate)?;
-                if activate {
+                    .create_session(&workspace, slug, name, agent, launch)?;
+                if active {
                     self.local();
                 }
             }
             Command::ForkSession(workspace, slug, name, agent, bot_id) => {
-                self.store
-                    .create_session_with_bot(&workspace, slug, name, agent, true, bot_id)?;
+                self.store.create_session_with_bot(
+                    &workspace,
+                    slug,
+                    name,
+                    agent,
+                    SessionLaunch::Active,
+                    bot_id,
+                )?;
                 self.local();
             }
             Command::CommitCliDraft(slug) => self.store.commit_draft(&slug, None)?,
@@ -340,8 +393,19 @@ impl Backend {
                     "已重新打开会话"
                 });
             }
+            Command::ArchiveWithResults {
+                slugs,
+                results,
+                automatic,
+            } => {
+                let count = self.store.archive_sessions(&slugs, true, &results)?;
+                if !automatic {
+                    self.local();
+                    self.set_notice(format!("已归档 {count} 个会话"));
+                }
+            }
             Command::ArchiveSessions(slugs, archived) => {
-                let count = self.store.archive_sessions(&slugs, archived)?;
+                let count = self.store.archive_sessions(&slugs, archived, &[])?;
                 self.local();
                 if count > 0 {
                     self.set_notice(if archived {

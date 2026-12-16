@@ -1,7 +1,7 @@
 use crate::{
     agent::Agent,
     git,
-    store::{Bot, Checkout, Store},
+    store::{Bot, Checkout, SessionLaunch, Store},
     workspace::{Backend, Command},
 };
 use anyhow::{Context, Result, ensure};
@@ -47,23 +47,47 @@ fn bot_config_and_runs_persist_globally_across_workspaces() -> Result<()> {
             name: " 检查改动 ".into(),
             agent: Agent::CodexChat,
             prompt: " 列出需要补测的地方。 ".into(),
+            defaults: Default::default(),
         };
         store.save_global_bot(bot.clone())?;
         // Global Bot can run directly in any workspace
-        store.run_global_bot(&other, id, "other-workspace-run".into(), true)?;
+        store.run_global_bot(
+            &other,
+            id,
+            "other-workspace-run".into(),
+            SessionLaunch::Active,
+        )?;
         store.new_session(p, 0, Agent::AntigravityChat)?;
-        store.run_global_bot(&workspace_id, id, "first-run".into(), true)?;
+        store.run_global_bot(&workspace_id, id, "first-run".into(), SessionLaunch::Active)?;
         bot.prompt = "按严重程度列出回归风险。".into();
         store.save_global_bot(bot)?;
-        store.run_global_bot(&workspace_id, id, "second-run".into(), true)?;
+        store.run_global_bot(
+            &workspace_id,
+            id,
+            "second-run".into(),
+            SessionLaunch::Active,
+        )?;
         assert!(
             store
-                .run_global_bot(&workspace_id, id, "first-run".into(), true)
+                .run_global_bot(&workspace_id, id, "first-run".into(), SessionLaunch::Active)
                 .is_err()
         );
         let workspace = store.library.workspace().unwrap();
         assert_eq!(workspace.sessions.len(), 3);
         assert_eq!(workspace.session().unwrap().slug, "second-run");
+        assert!(workspace.session().unwrap().can_configure());
+        store.configure_session("second-run", Agent::AntigravityChat)?;
+        assert_eq!(store.library.session().unwrap().bot_id, Some(id));
+        assert_eq!(
+            store.library.global_bot(id).unwrap().agent,
+            Agent::CodexChat
+        );
+        store.commit_draft("second-run", None)?;
+        assert!(
+            store
+                .configure_session("second-run", Agent::CodexChat)
+                .is_err()
+        );
     }
     let mut store = Store::open(data)?;
     let bot = store.library.global_bot(id).unwrap();
@@ -71,12 +95,9 @@ fn bot_config_and_runs_persist_globally_across_workspaces() -> Result<()> {
     assert_eq!(bot.prompt, "按严重程度列出回归风险。");
     let workspace = store.library.workspace().unwrap();
     assert_eq!(workspace.sessions.len(), 2);
-    assert!(
-        workspace
-            .sessions
-            .iter()
-            .all(|session| session.agent == Agent::CodexChat)
-    );
+    assert_eq!(workspace.sessions[0].agent, Agent::CodexChat);
+    assert_eq!(workspace.sessions[1].agent, Agent::AntigravityChat);
+    assert!(!workspace.sessions[1].can_configure());
     store.delete_global_bot(id)?;
     assert!(store.library.global_bots.is_empty());
     let workspace = store.library.workspace().unwrap();
@@ -96,6 +117,7 @@ fn global_bot_persists_and_attaches_bot_id_to_runs() -> Result<()> {
             name: "秘书".into(),
             agent: Agent::CodexChat,
             prompt: "整理今天的待办事项与周报。".into(),
+            defaults: Default::default(),
         })?;
         assert!(
             store
@@ -104,11 +126,17 @@ fn global_bot_persists_and_attaches_bot_id_to_runs() -> Result<()> {
                     name: "秘书".into(),
                     agent: Agent::AntigravityChat,
                     prompt: "重名检查".into(),
+                    defaults: Default::default(),
                 })
                 .is_err()
         );
         let scratch_id = store.library.scratch_workspace().unwrap().id.clone();
-        store.run_global_bot(&scratch_id, id, "global-run-1".into(), true)?;
+        store.run_global_bot(
+            &scratch_id,
+            id,
+            "global-run-1".into(),
+            SessionLaunch::Active,
+        )?;
         let session = store.library.session().unwrap();
         assert_eq!(session.slug, "global-run-1");
         assert_eq!(session.bot_id, Some(id));
@@ -119,7 +147,7 @@ fn global_bot_persists_and_attaches_bot_id_to_runs() -> Result<()> {
             "fork".into(),
             "分叉".into(),
             session.agent,
-            true,
+            SessionLaunch::Active,
             session.bot_id,
         )?;
         assert_eq!(store.library.session().unwrap().bot_id, Some(id));
@@ -551,6 +579,93 @@ fn drafts_are_kept_in_tabs_until_exit_and_never_persisted() -> Result<()> {
 }
 
 #[test]
+fn side_chats_keep_their_location_across_selection_archive_and_restart() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().to_owned();
+    let mut store = Store::open(root.clone())?;
+    let main = new_named_session(&mut store, 0, 0, "主对话")?;
+    for (slug, launch) in [
+        ("background", SessionLaunch::Background),
+        ("helper", SessionLaunch::Helper(main.clone())),
+        ("active", SessionLaunch::CliActive),
+    ] {
+        store.create_session(
+            "scratch",
+            slug.into(),
+            slug.into(),
+            Agent::CodexChat,
+            launch,
+        )?;
+        let tabs: Vec<_> = store.library.workspace().unwrap().open_tabs().collect();
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].slug, main);
+    }
+    assert_eq!(store.library.session().unwrap().slug, "active");
+    store.archive("active", true)?;
+    assert_eq!(store.library.session().unwrap().slug, main);
+    store.archive("active", false)?;
+    drop(store);
+    let mut store = Store::open(root)?;
+    assert!(store.library.session().unwrap().side_chat);
+    store.select_session("helper")?;
+    store.close_session("helper")?;
+    assert_eq!(store.library.session().unwrap().slug, main);
+    store.close_session(&main)?;
+    assert!(store.library.session().is_none());
+    assert_eq!(store.library.workspace().unwrap().open_tabs().count(), 0);
+    assert_eq!(store.library.sessions().filter(|s| s.side_chat).count(), 3);
+    Ok(())
+}
+
+#[test]
+fn mixed_archive_rolls_back_partial_results_and_retries() -> Result<()> {
+    use crate::store::HelperResult;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().to_owned();
+    let mut store = Store::open(root.clone())?;
+    let parent = new_named_session(&mut store, 0, 0, "发起会话")?;
+    let mut results = Vec::new();
+    for slug in ["first", "second"] {
+        store.create_session(
+            "scratch",
+            slug.into(),
+            slug.into(),
+            Agent::CodexChat,
+            SessionLaunch::Helper(parent.clone()),
+        )?;
+        results.push(HelperResult {
+            slug: slug.into(),
+            messages: vec![serde_json::json!({"role":"assistant", "text":slug})],
+            replies: Default::default(),
+        });
+    }
+    let targets = ["first".into(), "second".into(), parent.clone()];
+    let blocker = root.join("library/helper-results/second.json");
+    fs::create_dir_all(&blocker)?;
+    assert!(store.archive_sessions(&targets, true, &results).is_err());
+    assert!(!root.join("library/helper-results/first.json").exists());
+    assert!(store.library.sessions().all(|s| !s.archived));
+    fs::remove_dir(blocker)?;
+    drop(store);
+    let mut store = Store::open(root.clone())?;
+    assert!(store.library.sessions().all(|s| !s.archived));
+    assert_eq!(store.archive_sessions(&targets, true, &results)?, 3);
+    drop(store);
+    let store = Store::open(root)?;
+    for slug in ["first", "second"] {
+        let (_, _, task) = store.library.session_workspace(slug).unwrap();
+        assert!(task.archived);
+        assert_eq!(task.helper_for.as_deref(), Some(parent.as_str()));
+        assert_eq!(
+            HelperResult::load(temp.path(), slug)?.messages[0]["text"],
+            slug
+        );
+    }
+    assert!(store.library.session_workspace(&parent).unwrap().2.archived);
+    Ok(())
+}
+
+#[test]
 fn closing_tabs_preserves_sessions_and_restores_the_nearest_open_tab() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path().to_owned();
@@ -575,16 +690,10 @@ fn closing_tabs_preserves_sessions_and_restores_the_nearest_open_tab() -> Result
     let mut store = Store::open(root)?;
     assert!(store.library.session().is_none());
     assert_eq!(store.library.workspace().unwrap().sessions.len(), 3);
-    assert_eq!(
-        store.library.workspace().unwrap().open_sessions().count(),
-        0
-    );
+    assert_eq!(store.library.workspace().unwrap().open_tabs().count(), 0);
     store.select_session(&middle)?;
     assert_eq!(store.library.session().unwrap().acp.as_ref(), Some(&saved));
-    assert_eq!(
-        store.library.workspace().unwrap().open_sessions().count(),
-        1
-    );
+    assert_eq!(store.library.workspace().unwrap().open_tabs().count(), 1);
     Ok(())
 }
 
@@ -1011,7 +1120,7 @@ fn batch_archive_and_delete_sessions_preserve_open_selection() -> Result<()> {
         Some(s3.as_str())
     );
 
-    let archived = store.archive_sessions(&[s1.clone(), s2.clone()], true)?;
+    let archived = store.archive_sessions(&[s1.clone(), s2.clone()], true, &[])?;
     assert_eq!(archived, 2);
     assert_eq!(
         store.library.session().map(|s| s.slug.as_str()),
@@ -1026,5 +1135,167 @@ fn batch_archive_and_delete_sessions_preserve_open_selection() -> Result<()> {
     assert_eq!(ws.sessions.len(), 1);
     assert_eq!(ws.sessions[0].slug, s3);
     assert_eq!(ws.session().map(|s| s.slug.as_str()), Some(s3.as_str()));
+    Ok(())
+}
+
+#[test]
+fn project_custom_name_and_rename_persist() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let data = temp.path().join("data");
+    let project_a = temp.path().join("repo-alpha");
+    let project_b = temp.path().join("repo-beta");
+    fs::create_dir(&project_a)?;
+    fs::create_dir(&project_b)?;
+
+    let mut store = Store::open(data.clone())?;
+    store.add_with_name(&project_a, Some("  核心服务  ".into()))?;
+    let a_idx = store.library.selected.unwrap();
+    assert_eq!(store.library.projects[a_idx].name(), "核心服务");
+
+    // Re-adding without a name keeps the existing custom name.
+    store.add(&project_a)?;
+    assert_eq!(store.library.projects[a_idx].name(), "核心服务");
+
+    // Adding with blank name falls back to the directory name.
+    store.add_with_name(&project_b, Some("   ".into()))?;
+    let b_idx = store.library.selected.unwrap();
+    assert_eq!(store.library.projects[b_idx].name(), "repo-beta");
+
+    // Rename validates input and rejects scratch project.
+    assert!(store.rename_project(a_idx, "   ".into()).is_err());
+    assert!(store.rename_project(a_idx, "a".repeat(81)).is_err());
+    assert!(store.rename_project(0, "非法重命名".into()).is_err());
+
+    store.rename_project(b_idx, "前端控制台".into())?;
+    assert_eq!(store.library.projects[b_idx].name(), "前端控制台");
+
+    drop(store);
+    let reopened = Store::open(data)?;
+    assert_eq!(reopened.library.projects[a_idx].name(), "核心服务");
+    assert_eq!(reopened.library.projects[b_idx].name(), "前端控制台");
+    Ok(())
+}
+
+#[test]
+fn reorder_projects_workspaces_sessions_and_bots_persist() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let data = temp.path().join("data");
+    let p1 = temp.path().join("proj-one");
+    let p2 = temp.path().join("proj-two");
+    let p3 = temp.path().join("proj-three");
+    fs::create_dir(&p1)?;
+    fs::create_dir(&p2)?;
+    fs::create_dir(&p3)?;
+
+    let mut store = Store::open(data.clone())?;
+    store.add(&p1)?;
+    store.add(&p2)?;
+    store.add(&p3)?;
+    // projects[0] is scratch; selected is 3 (proj-three)
+    assert_eq!(store.library.selected, Some(3));
+    assert!(store.reorder_project(0, 1).is_err());
+    assert!(store.reorder_project(1, 0).is_err());
+
+    // Move proj-three (3) to index 1 -> [scratch, proj-three, proj-one, proj-two]
+    store.reorder_project(3, 1)?;
+    assert_eq!(store.library.selected, Some(1));
+    assert_eq!(store.library.projects[1].name(), "proj-three");
+    assert_eq!(store.library.projects[2].name(), "proj-one");
+    assert_eq!(store.library.projects[3].name(), "proj-two");
+
+    // Move proj-three (1) to index 2 -> [scratch, proj-one, proj-three, proj-two]
+    store.reorder_project(1, 2)?;
+    assert_eq!(store.library.selected, Some(2));
+    assert_eq!(store.library.projects[2].name(), "proj-three");
+
+    // Create 3 workspaces in project 2 (proj-three)
+    store.create_workspace(2, "ws-a".into(), Checkout::Project)?;
+    store.create_workspace(2, "ws-b".into(), Checkout::Project)?;
+    store.create_workspace(2, "ws-c".into(), Checkout::Project)?;
+    assert_eq!(store.library.projects[2].selected, Some(2));
+
+    // Move ws-c (2) to 0 -> [ws-c, ws-a, ws-b], selected remaps to 0
+    store.reorder_workspace(2, 2, 0)?;
+    assert_eq!(store.library.projects[2].selected, Some(0));
+    let ws_names: Vec<&str> = store.library.projects[2]
+        .workspaces
+        .iter()
+        .map(|w| w.name.as_str())
+        .collect();
+    assert_eq!(ws_names, vec!["ws-c", "ws-a", "ws-b"]);
+
+    // Create 3 sessions in active workspace ws-c
+    let ws_id = store.library.workspace().unwrap().id.clone();
+    store.create_session(
+        &ws_id,
+        "s1".into(),
+        "会话一".into(),
+        Agent::CodexChat,
+        SessionLaunch::Active,
+    )?;
+    store.create_session(
+        &ws_id,
+        "s2".into(),
+        "会话二".into(),
+        Agent::CodexChat,
+        SessionLaunch::Active,
+    )?;
+    store.create_session(
+        &ws_id,
+        "s3".into(),
+        "会话三".into(),
+        Agent::CodexChat,
+        SessionLaunch::Active,
+    )?;
+    assert_eq!(store.library.session().unwrap().slug, "s3");
+
+    // Move s1 to s3 -> [s2, s3, s1], active remains s3
+    store.reorder_session(&ws_id, "s1", "s3")?;
+    assert_eq!(store.library.session().unwrap().slug, "s3");
+    let tab_slugs: Vec<&str> = store
+        .library
+        .workspace()
+        .unwrap()
+        .open_tabs()
+        .map(|s| s.slug.as_str())
+        .collect();
+    assert_eq!(tab_slugs, vec!["s2", "s3", "s1"]);
+
+    // Bots reorder
+    let b1 = uuid::Uuid::new_v4();
+    let b2 = uuid::Uuid::new_v4();
+    let b3 = uuid::Uuid::new_v4();
+    for (id, name) in [(b1, "一号"), (b2, "二号"), (b3, "三号")] {
+        store.save_global_bot(crate::store::Bot {
+            id,
+            name: name.into(),
+            agent: Agent::CodexChat,
+            prompt: "测试".into(),
+            defaults: Default::default(),
+        })?;
+    }
+    store.reorder_global_bot(b3, b1)?;
+    let bot_ids: Vec<uuid::Uuid> = store.library.global_bots.iter().map(|b| b.id).collect();
+    assert_eq!(bot_ids, vec![b3, b1, b2]);
+
+    // Verify full persistence after reopen
+    drop(store);
+    let reopened = Store::open(data)?;
+    assert_eq!(reopened.library.projects[1].name(), "proj-one");
+    assert_eq!(reopened.library.projects[2].name(), "proj-three");
+    assert_eq!(reopened.library.selected, Some(2));
+    assert_eq!(reopened.library.projects[2].selected, Some(0));
+    assert_eq!(reopened.library.session().unwrap().slug, "s3");
+    let reopened_tabs: Vec<&str> = reopened
+        .library
+        .workspace()
+        .unwrap()
+        .open_tabs()
+        .map(|s| s.slug.as_str())
+        .collect();
+    assert_eq!(reopened_tabs, vec!["s2", "s3", "s1"]);
+    let reopened_bots: Vec<uuid::Uuid> =
+        reopened.library.global_bots.iter().map(|b| b.id).collect();
+    assert_eq!(reopened_bots, vec![b3, b1, b2]);
     Ok(())
 }

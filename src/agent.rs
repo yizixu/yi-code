@@ -7,14 +7,16 @@ pub enum Agent {
     AntigravityChat,
     OpenCodeChat,
     CodeBuddyChat,
+    PiChat,
 }
 
 impl Agent {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::AntigravityChat,
         Self::CodexChat,
         Self::OpenCodeChat,
         Self::CodeBuddyChat,
+        Self::PiChat,
     ];
 
     pub fn name(self) -> &'static str {
@@ -23,6 +25,7 @@ impl Agent {
             Self::AntigravityChat => "Antigravity",
             Self::OpenCodeChat => "OpenCode",
             Self::CodeBuddyChat => "CodeBuddy",
+            Self::PiChat => "Pi",
         }
     }
 

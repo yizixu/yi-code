@@ -273,9 +273,11 @@ impl Workspace {
                         let key = update_notification_key(&info);
                         if s.settings.updates.last_notified_key.as_deref() != Some(key.as_str()) {
                             s.settings.updates.last_notified_key = Some(key);
-                            s.push_notice(
+                            s.push_notice_with(
                                 notices::NoticeLevel::Success,
-                                format!("发现可用更新 · {}", info.detail),
+                                Some("发现可用更新".into()),
+                                info.detail.clone(),
+                                Some(notices::NoticeTarget::Updates),
                                 cx,
                             );
                         }
@@ -499,8 +501,9 @@ impl Workspace {
                 s.settings.updates.installing = false;
                 match result {
                     Ok(()) => {
-                        s.flush_ui_state_on_close(w, cx);
-                        cx.quit();
+                        if s.flush_ui_state_on_close(w, cx) {
+                            cx.quit();
+                        }
                     }
                     Err(error) => {
                         let msg = format!("更新安装失败 · {error:#}");

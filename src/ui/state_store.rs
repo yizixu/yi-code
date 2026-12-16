@@ -1,4 +1,4 @@
-use crate::editors::EditorKind;
+use crate::{editors::EditorKind, shells::TerminalShell};
 use anyhow::{Context, Result};
 use gpui::{Bounds, Pixels, Point, WindowBounds, px, size};
 use serde::{Deserialize, Serialize};
@@ -104,10 +104,48 @@ fn titlebar_visible(window: Bounds<Pixels>, display: Bounds<Pixels>) -> bool {
 pub(crate) struct CachedModelChoice {
     pub value: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_fast: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SavedTerminalTab {
+    pub worker_id: uuid::Uuid,
+    pub title: String,
+    #[serde(default)]
+    pub shell: TerminalShell,
+    #[serde(default)]
+    pub shell_name: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SavedTerminalGroup {
+    pub tabs: Vec<SavedTerminalTab>,
+    #[serde(default)]
+    pub active: usize,
+    #[serde(default)]
+    pub next_index: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum NavSection {
+    #[default]
+    Projects,
+    Conversations,
+    BotsAndGroups,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct CachedProviderQuota {
+    pub status: crate::providers::Status,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct UiState {
+    #[serde(default)]
+    pub active_nav: NavSection,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_bounds: Option<SavedWindowBounds>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -117,7 +155,17 @@ pub(crate) struct UiState {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub drafts: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub group_drafts: BTreeMap<uuid::Uuid, String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub unread_group_mentions: BTreeSet<uuid::Uuid>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub background_sessions: BTreeMap<String, uuid::Uuid>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub background_terminals: BTreeMap<PathBuf, SavedTerminalGroup>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub known_models: BTreeMap<String, Vec<CachedModelChoice>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub provider_quotas: BTreeMap<String, CachedProviderQuota>,
 }
 
 impl UiState {
@@ -169,6 +217,23 @@ impl UiState {
         self.known_models.insert(provider_key.to_owned(), choices);
         true
     }
+
+    pub(crate) fn set_provider_quota(
+        &mut self,
+        agent_name: &str,
+        snapshot: Option<CachedProviderQuota>,
+    ) -> bool {
+        match snapshot {
+            Some(entry) => {
+                if self.provider_quotas.get(agent_name) == Some(&entry) {
+                    return false;
+                }
+                self.provider_quotas.insert(agent_name.to_owned(), entry);
+                true
+            }
+            None => self.provider_quotas.remove(agent_name).is_some(),
+        }
+    }
 }
 
 pub(crate) fn initial_window_bounds(
@@ -182,7 +247,9 @@ pub(crate) fn initial_window_bounds(
 
 #[cfg(test)]
 mod tests {
-    use super::{EditorKind, SavedWindowBounds, UiState};
+    use super::{
+        EditorKind, SavedTerminalGroup, SavedTerminalTab, SavedWindowBounds, TerminalShell, UiState,
+    };
     use gpui::{Bounds, Point, WindowBounds, px, size};
     use std::path::PathBuf;
 
@@ -190,6 +257,7 @@ mod tests {
     fn roundtrips_ui_state_and_prunes_empty_drafts() {
         let temp = tempfile::tempdir().unwrap();
         let mut state = UiState {
+            active_nav: super::NavSection::BotsAndGroups,
             window_bounds: Some(SavedWindowBounds {
                 x: 120.,
                 y: 80.,
@@ -290,5 +358,66 @@ mod tests {
             size(px(160.), px(28.)),
         ));
         assert_eq!(SavedWindowBounds::from_gpui(tiny, Some(prev)), Some(prev));
+    }
+
+    #[test]
+    fn background_terminals_persist_and_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let work_dir = PathBuf::from(r"D:\code\sample");
+        let worker_id = uuid::Uuid::new_v4();
+        let mut state = UiState::default();
+        state.background_terminals.insert(
+            work_dir.clone(),
+            SavedTerminalGroup {
+                tabs: vec![SavedTerminalTab {
+                    worker_id,
+                    title: "PowerShell 7".into(),
+                    shell: TerminalShell::Pwsh,
+                    shell_name: "PowerShell 7".into(),
+                }],
+                active: 0,
+                next_index: 2,
+            },
+        );
+        state.save(dir.path()).unwrap();
+
+        let restored = UiState::load(dir.path());
+        assert_eq!(restored.background_terminals, state.background_terminals);
+    }
+
+    #[test]
+    fn provider_quota_snapshots_persist_and_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = chrono::DateTime::from_timestamp(1_765_000_000, 0).unwrap();
+        let snapshot = super::CachedProviderQuota {
+            status: crate::providers::Status {
+                installation: crate::providers::Installation::Managed,
+                signed_in: Some(true),
+                identity: Some(crate::providers::Identity::Email("dev@example.com".into())),
+                plan: Some("ChatGPT Plus".into()),
+                groups: vec![crate::providers::QuotaGroup {
+                    name: "通用额度".into(),
+                    windows: vec![crate::providers::Quota {
+                        label: "5 小时".into(),
+                        remaining: 72.5,
+                        resets_at: Some(now + chrono::Duration::hours(2)),
+                    }],
+                }],
+                credits: None,
+                reset_credits: 1,
+                resets: Vec::new(),
+            },
+            updated_at: now,
+        };
+
+        let mut state = UiState::default();
+        assert!(state.set_provider_quota("Codex", Some(snapshot.clone())));
+        assert!(!state.set_provider_quota("Codex", Some(snapshot.clone())));
+        state.save(dir.path()).unwrap();
+
+        let mut restored = UiState::load(dir.path());
+        assert_eq!(restored.provider_quotas.get("Codex"), Some(&snapshot));
+        assert!(restored.set_provider_quota("Codex", None));
+        assert!(!restored.set_provider_quota("Codex", None));
     }
 }

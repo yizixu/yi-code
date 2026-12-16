@@ -191,7 +191,7 @@ struct PendingMemoryWrite {
     temp: NamedTempFile,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct MemoryStore {
     root: PathBuf,
 }
@@ -434,6 +434,36 @@ impl MemoryStore {
         writes.push(source_body);
         self.commit(writes)?;
         Ok(moved)
+    }
+
+    pub fn reorder<'a>(
+        &self,
+        scope: &MemoryScope,
+        target: impl Into<MemoryEntryTarget<'a>>,
+        to_index: usize,
+    ) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut doc = self.read_doc(scope)?;
+        let from = target.into().position(&doc)?;
+        ensure!(
+            to_index < doc.entries.len(),
+            "目标位置超出范围（共 {} 条）",
+            doc.entries.len()
+        );
+        if from == to_index {
+            return Ok(());
+        }
+        let entry = doc.entries.remove(from);
+        doc.entries.insert(to_index, entry);
+        reindex(&mut doc.entries);
+        let markdown = format_memory_markdown(&doc.entries);
+        let contents = read_memory_file(&doc.file_path)?;
+        ensure!(
+            contents.as_deref().unwrap_or_default() == doc.raw_markdown,
+            "MEMORY.md 已被外部修改，请刷新后重试"
+        );
+        let body = self.stage_write(&doc.scope, MemoryFile::Markdown, contents, &markdown)?;
+        self.commit(vec![body])
     }
 
     pub fn restore_from_history(
@@ -737,6 +767,7 @@ fn replace_memory_file(temp: NamedTempFile, path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct SessionMemory {
     pub store: MemoryStore,
     pub project: Option<(String, String)>,
@@ -849,42 +880,13 @@ fn build_memory_prompt_section(
         }
     }
 
-    out.push_str("\n记忆管理与自主归属规则（由你自行判断记忆应归属谁）：\n");
-    if let Some(bot) = &bot {
-        out.push_str(&format!(
-            "- 当前会话由全局 Bot「{}」运行，你拥有本 Bot 对话记忆（`--target self`）与全局记忆（`--target global`）",
-            bot.name
-        ));
-        if let Some(project) = &project {
-            out.push_str(&format!(
-                "，并已按需附加当前项目「{}」的项目记忆（`--target project`），不混入其他项目。\n",
-                project.name
-            ));
-        } else {
-            out.push_str("（当前处于全局「对话」中，不自动注入任何项目记忆）。\n");
-        }
-        out.push_str("- 跨项目通用偏好、本机环境、通用规则与避坑教训 → 写入 `--target global`。\n");
-        out.push_str(
-            "- 仅与当前 Bot 岗位职责或对话延续相关的偏好与进度 → 写入 `--target self`。\n",
-        );
-        if project.is_some() {
-            out.push_str(
-                "- 当前代码库的架构规范、构建约束、业务决策与踩坑教训 → 写入 `--target project`。\n",
-            );
-        } else {
-            out.push_str("- 若对话涉及某个特定项目或需要把信息分配给其他 Bot/项目，先执行 `memory targets --json` 查目标 ID，再用 `--target project:<KEY>` 或 `--target <BOT_ID>` 读写。\n");
-        }
-    } else {
-        out.push_str("- 跨项目通用的用户偏好、本机环境与通用教训 → 写入 `--target global`。\n");
-        if let Some(project) = &project {
-            out.push_str(&format!(
-                "- 当前项目「{}」的代码库规范、架构决策与项目避坑教训 → 写入 `--target project`。\n",
-                project.name
-            ));
-        }
-        out.push_str("- 若某条信息明显属于某个 Bot 或其他项目的专属职责，先执行 `memory targets --json` 查目标 ID，再用 `--target <BOT_ID>` 或 `--target project:<KEY>` 写入。\n");
+    out.push_str("\n按归属维护长期记忆，每份上限 200 行。跨项目偏好与环境用 global。");
+    if project.is_some() {
+        out.push_str("当前项目规范和决策用 project。");
     }
-    out.push_str("- 命令示例：`& $env:YI_CODE_CLI memory add --target <global|self|project|project:KEY|BOT_ID> --text \"...\" --json`；可用 `memory list`、`memory update`、`memory delete`、`memory targets` 维护（单份记忆上限 200 行，过时条目应及时更新或精简）。");
+    if bot.is_some() {
+        out.push_str("当前 Bot 的职责和专属偏好用 self。");
+    }
     out
 }
 
@@ -1575,7 +1577,7 @@ mod tests {
         assert!(scratch_section.contains("偏好简洁中文回复"));
         assert!(scratch_section.contains("周报采用纯文本编号格式"));
         assert!(!scratch_section.contains("yi-code 构建必须携带 --locked"));
-        assert!(scratch_section.contains("不自动注入任何项目记忆"));
+        assert!(!scratch_section.contains("target=project"));
 
         // Inside a project: includes Global + Current Project + Bot memory
         let project_section = build_memory_prompt_section(
@@ -1594,6 +1596,44 @@ mod tests {
         assert!(project_section.contains("偏好简洁中文回复"));
         assert!(project_section.contains("周报采用纯文本编号格式"));
         assert!(project_section.contains("yi-code 构建必须携带 --locked"));
-        assert!(project_section.contains("--target project"));
+        assert!(project_section.contains("target=project"));
+    }
+
+    #[test]
+    fn reorders_entries_and_allows_reorder_at_line_limit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = MemoryStore::new(dir.path());
+        let scope = MemoryScope::Global;
+        let manual = HistorySource::Manual;
+
+        store.add(&scope, "第一条", manual, "测试").unwrap();
+        store.add(&scope, "第二条", manual, "测试").unwrap();
+        store.add(&scope, "第三条", manual, "测试").unwrap();
+        // add prepends: [第三条, 第二条, 第一条]
+        let doc = store.load(&scope).unwrap();
+        assert_eq!(
+            doc.entries.iter().map(|e| e.content.as_str()).collect::<Vec<_>>(),
+            vec!["第三条", "第二条", "第一条"]
+        );
+
+        // Move index 0 (第三条) to index 2 -> [第二条, 第一条, 第三条]
+        store.reorder(&scope, &doc.entries[0], 2).unwrap();
+        let after = store.load(&scope).unwrap();
+        assert_eq!(
+            after.entries.iter().map(|e| e.content.as_str()).collect::<Vec<_>>(),
+            vec!["第二条", "第一条", "第三条"]
+        );
+        assert_eq!(
+            after.entries.iter().map(|e| e.index).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+
+        // Move index 2 (第三条) back to index 0 -> [第三条, 第二条, 第一条]
+        store.reorder(&scope, &after.entries[2], 0).unwrap();
+        let back = store.load(&scope).unwrap();
+        assert_eq!(
+            back.entries.iter().map(|e| e.content.as_str()).collect::<Vec<_>>(),
+            vec!["第三条", "第二条", "第一条"]
+        );
     }
 }

@@ -4,7 +4,7 @@ use crate::{
     store::{Bot, Conversation},
 };
 use agent_client_protocol::v1::schema::AvailableCommand;
-use gpui::{assets::IconName, base::input::Position};
+use gpui::assets::IconName;
 use std::{
     collections::VecDeque,
     ops::Range,
@@ -24,7 +24,7 @@ pub(super) enum TriggerKind {
 impl TriggerKind {
     pub(super) fn title(self) -> &'static str {
         match self {
-            Self::Mention => "@ 引用文件与目录",
+            Self::Mention => "@ 搜索工作台",
             Self::Context => "# 引用上下文（变更 / 会话 / Bot）",
             Self::Slash => "/ 命令与技能",
         }
@@ -57,6 +57,8 @@ pub(super) enum LocalCommand {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum PopupAction {
     Insert(String),
+    Reference(String),
+    GroupMention(String),
     Local(LocalCommand),
 }
 
@@ -74,6 +76,7 @@ pub(super) struct PopupState {
     pub(super) trigger: Option<Trigger>,
     pub(super) selected: usize,
     pub(super) dismissed: Option<(String, usize)>,
+    pub(super) references: Option<super::references::Catalog>,
 }
 
 impl PopupState {
@@ -84,11 +87,11 @@ impl PopupState {
     pub(super) fn close(&mut self) {
         self.trigger = None;
         self.selected = 0;
+        self.references = None;
     }
 
     pub(super) fn dismiss(&mut self, text: &str, cursor: usize) {
-        self.trigger = None;
-        self.selected = 0;
+        self.close();
         self.dismissed = Some((text.to_owned(), cursor));
     }
 
@@ -102,6 +105,9 @@ impl PopupState {
         }
         let next = detect_trigger(text, cursor);
         if self.trigger != next {
+            if next.as_ref().is_none_or(|t| t.kind != TriggerKind::Mention) {
+                self.close();
+            }
             self.selected = 0;
             self.trigger = next;
         }
@@ -121,15 +127,21 @@ pub(super) fn detect_trigger(text: &str, cursor: usize) -> Option<Trigger> {
     });
     let token_start = line_start + token_rel;
     let token = &before[token_start..];
+    if let Some((head, query)) = token.rsplit_once('@')
+        && !head
+            .ends_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | '@'))
+        && !query.contains('「')
+    {
+        return Some(Trigger {
+            kind: TriggerKind::Mention,
+            range: token_start + head.len()..cursor,
+            query: query.to_owned(),
+        });
+    }
     let mut chars = token.chars();
     let first = chars.next()?;
     let query = chars.as_str();
     match first {
-        '@' => Some(Trigger {
-            kind: TriggerKind::Mention,
-            range: token_start..cursor,
-            query: query.to_owned(),
-        }),
         '#' => Some(Trigger {
             kind: TriggerKind::Context,
             range: token_start..cursor,
@@ -142,36 +154,6 @@ pub(super) fn detect_trigger(text: &str, cursor: usize) -> Option<Trigger> {
         }),
         _ => None,
     }
-}
-
-pub(super) fn append_mention_trigger(current: &str) -> (String, bool) {
-    if matches!(
-        detect_trigger(current, current.len()),
-        Some(trigger) if trigger.kind == TriggerKind::Mention && trigger.query.is_empty()
-    ) {
-        return (current.to_owned(), false);
-    }
-    let next = if current.is_empty() || current.ends_with(char::is_whitespace) {
-        format!("{current}@")
-    } else {
-        format!("{current} @")
-    };
-    (next, true)
-}
-
-pub(super) fn byte_offset_to_position(text: &str, offset: usize) -> Position {
-    let offset = offset.min(text.len());
-    let mut line = 0u32;
-    let mut col_utf16 = 0u32;
-    for ch in text[..offset].chars() {
-        if ch == '\n' {
-            line += 1;
-            col_utf16 = 0;
-        } else {
-            col_utf16 += ch.len_utf16() as u32;
-        }
-    }
-    Position::new(line, col_utf16)
 }
 
 pub(super) fn scan_workspace_files(root: &Path) -> Vec<WorkspaceEntry> {
@@ -246,7 +228,7 @@ fn format_mention_path(path: &str, is_dir: bool) -> String {
     }
 }
 
-fn match_score(query: &str, primary: &str, secondary: &str) -> Option<u32> {
+pub(super) fn match_score(query: &str, primary: &str, secondary: &str) -> Option<u32> {
     if query.is_empty() {
         return Some(100);
     }
@@ -277,104 +259,7 @@ fn match_score(query: &str, primary: &str, secondary: &str) -> Option<u32> {
     chars.peek().is_none().then_some(60)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn build_popup_items(
-    trigger: &Trigger,
-    agent: Agent,
-    is_git: bool,
-    branch: &str,
-    git_files: &[git::Change],
-    workspace_files: &[WorkspaceEntry],
-    available_commands: &[AvailableCommand],
-    sibling_sessions: &[&Conversation],
-    bots: &[Bot],
-) -> Vec<PopupItem> {
-    match trigger.kind {
-        TriggerKind::Mention => {
-            build_mention_items(&trigger.query, is_git, git_files, workspace_files)
-        }
-        TriggerKind::Context => build_context_items(
-            &trigger.query,
-            is_git,
-            branch,
-            git_files,
-            workspace_files,
-            sibling_sessions,
-            bots,
-        ),
-        TriggerKind::Slash => build_slash_items(&trigger.query, agent, is_git, available_commands),
-    }
-}
-
-fn build_mention_items(
-    query: &str,
-    is_git: bool,
-    git_files: &[git::Change],
-    workspace_files: &[WorkspaceEntry],
-) -> Vec<PopupItem> {
-    let mut scored: Vec<(u32, PopupItem)> = Vec::new();
-    if is_git
-        && !git_files.is_empty()
-        && let Some(score) = match_score(query, "git-changes", "git diff 变更文件")
-    {
-        let paths = git_files
-            .iter()
-            .take(8)
-            .map(|f| format_mention_path(&f.path, false))
-            .collect::<String>();
-        scored.push((
-            score,
-            PopupItem {
-                label: "git-changes".into(),
-                detail: format!("引用当前 {} 个 Git 变更文件", git_files.len()),
-                badge: Some("Git"),
-                icon: IconName::GitCompareArrows,
-                action: PopupAction::Insert(paths),
-            },
-        ));
-    }
-    for entry in workspace_files {
-        let Some(score) = match_score(query, &entry.name, &entry.path) else {
-            continue;
-        };
-        let parent = Path::new(&entry.path)
-            .parent()
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_default();
-        let detail = if parent.is_empty() {
-            if entry.is_dir {
-                "目录".into()
-            } else {
-                "根目录".into()
-            }
-        } else {
-            parent
-        };
-        scored.push((
-            score + u32::from(entry.is_dir) + (entry.path.len().min(200) as u32 / 40),
-            PopupItem {
-                label: if entry.is_dir {
-                    format!("{}/", entry.name)
-                } else {
-                    entry.name.clone()
-                },
-                detail,
-                badge: entry.is_dir.then_some("目录"),
-                icon: if entry.is_dir {
-                    IconName::Folder
-                } else {
-                    IconName::File
-                },
-                action: PopupAction::Insert(format_mention_path(&entry.path, entry.is_dir)),
-            },
-        ));
-    }
-    scored.sort_by_key(|(score, _)| *score);
-    scored.truncate(MAX_POPUP_ITEMS);
-    scored.into_iter().map(|(_, item)| item).collect()
-}
-
-fn build_context_items(
+pub(super) fn build_context_items(
     query: &str,
     is_git: bool,
     branch: &str,
@@ -507,7 +392,7 @@ fn build_context_items(
     scored.into_iter().map(|(_, item)| item).collect()
 }
 
-fn build_slash_items(
+pub(super) fn build_slash_items(
     query: &str,
     agent: Agent,
     is_git: bool,
@@ -532,7 +417,13 @@ fn build_slash_items(
             PopupItem {
                 label: format!("/{}", cmd.name),
                 detail: cmd.description.clone(),
-                badge: Some(if is_codex { "Skill" } else { "ACP" }),
+                badge: Some(if is_codex {
+                    "Skill"
+                } else if agent == Agent::PiChat {
+                    "Pi"
+                } else {
+                    "ACP"
+                }),
                 icon: IconName::Sparkles,
                 action: PopupAction::Insert(insert),
             },
@@ -608,7 +499,7 @@ fn build_slash_items(
         ),
         (
             "terminal",
-            "打开右侧 PowerShell 终端面板",
+            "打开右侧终端面板",
             "工作台",
             IconName::Terminal,
             PopupAction::Local(LocalCommand::OpenTerminal),
@@ -771,34 +662,15 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn appends_mention_trigger_and_detects_at_end() {
-        for (input, expected, expected_changed) in [
-            ("", "@", true),
-            ("看看", "看看 @", true),
-            ("看看 ", "看看 @", true),
-            ("第一行\n", "第一行\n@", true),
-            ("@", "@", false),
-            ("看看 @", "看看 @", false),
-        ] {
-            let (next, changed) = append_mention_trigger(input);
-            assert_eq!(next, expected);
-            assert_eq!(changed, expected_changed);
-            let trigger = detect_trigger(&next, next.len()).expect("mention trigger");
-            assert_eq!(trigger.kind, TriggerKind::Mention);
-            assert_eq!(trigger.query, "");
-            assert_eq!(trigger.range, (next.len() - 1)..next.len());
-        }
+    fn mention_after_chinese_text_uses_byte_offsets() {
+        let text = "请看@会话:界面";
+        let trigger = detect_trigger(text, text.len()).unwrap();
+        assert_eq!(trigger.range, "请看".len()..text.len());
+        assert_eq!(trigger.query, "会话:界面");
     }
 
     #[::core::prelude::v1::test]
-    fn converts_utf8_byte_offset_to_utf16_position() {
-        let text = "你好\n@src/cli.rs ";
-        let pos = byte_offset_to_position(text, text.len());
-        assert_eq!(pos, Position::new(1, 12));
-    }
-
-    #[::core::prelude::v1::test]
-    fn builds_mention_context_and_slash_candidates() {
+    fn builds_context_and_slash_candidates() {
         let files = vec![
             WorkspaceEntry {
                 path: "src/cli.rs".into(),
@@ -811,50 +683,19 @@ mod tests {
                 is_dir: false,
             },
         ];
-        let mention = detect_trigger("@cli", 4).unwrap();
-        let mention_items = build_popup_items(
-            &mention,
-            Agent::CodexChat,
-            false,
-            "",
-            &[],
-            &files,
-            &[],
-            &[],
-            &[],
-        );
-        assert_eq!(
-            mention_items[0].action,
-            PopupAction::Insert("@src/cli.rs ".into())
-        );
-
         let slash = detect_trigger("/rev", 4).unwrap();
-        let slash_items = build_popup_items(
-            &slash,
+        let slash_items = build_slash_items(
+            &slash.query,
             Agent::AntigravityChat,
             true,
-            "main",
-            &[],
-            &files,
             &[AvailableCommand::new("review-pr", "Review PR")],
-            &[],
-            &[],
         );
         assert!(slash_items.iter().any(|item| item.label == "/review-pr"));
         assert!(slash_items.iter().any(|item| item.label == "/review"));
 
         let context = detect_trigger("#branch", 7).unwrap();
-        let context_items = build_popup_items(
-            &context,
-            Agent::CodexChat,
-            true,
-            "main",
-            &[],
-            &files,
-            &[],
-            &[],
-            &[],
-        );
+        let context_items =
+            build_context_items(&context.query, true, "main", &[], &files, &[], &[]);
         assert!(context_items.iter().any(|item| item.label.contains("main")));
     }
 }

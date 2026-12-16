@@ -16,7 +16,7 @@ use agent_client_protocol::v1::schema::{
 use anyhow::{Context, Result, anyhow, ensure};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
     process::Stdio,
     sync::{
@@ -389,6 +389,19 @@ async fn probe_async<T>(query: impl AsyncFnOnce(&Rpc) -> Result<T>) -> Result<T>
     probed
 }
 
+fn yi_mcp_config(executable: &str, args: &[String], env: &BTreeMap<String, String>) -> String {
+    // TOML basic strings accept JSON escapes and also require escaping DEL.
+    let command = json!(executable);
+    let args = json!(args);
+    let env = env
+        .iter()
+        .map(|(name, value)| format!("{}={}", json!(name), json!(value)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("mcp_servers.yi-code={{command={command}, args={args}, env={{{env}}}, enabled=true}}")
+        .replace('\u{7f}', "\\u007f")
+}
+
 pub(crate) async fn connect(
     task: Conversation,
     directory: PathBuf,
@@ -406,6 +419,8 @@ pub(crate) async fn connect(
     ]);
     if let Some(host) = host {
         host.cli.configure(&mut command);
+        let (executable, args, env) = host.cli.mcp_command()?;
+        command.args(["-c", &yi_mcp_config(&executable, &args, &env)]);
     }
 
     let job = command::process_job().context("无法创建 Codex 进程作业")?;
@@ -418,7 +433,7 @@ pub(crate) async fn connect(
         .spawn()
         .context("无法启动 Codex app-server")?;
     command::assign_job(&job, child.raw_handle().context("Codex 进程已退出")?)
-        .context("无法将 Codex 进程绑定到窗口生命周期")?;
+        .context("无法将 Codex 进程绑定到会话生命周期")?;
 
     let stdin = child.stdin.take().context("Codex 缺少标准输入")?;
     let stdout = child.stdout.take().context("Codex 缺少标准输出")?;
@@ -527,6 +542,7 @@ pub(crate) async fn connect(
             .filter(|id| !id.is_empty())
             .context("Codex 未返回有效线程标识")?
             .to_owned();
+        state.lock().unwrap().thread_id = thread_id.clone();
         if let Some(saved) = &task.acp {
             ensure!(thread_id == saved.id.0.as_ref(), "Codex 返回了不同的会话");
             if let Some(turns) = thread.get("turns").and_then(Value::as_array)
@@ -996,12 +1012,9 @@ fn default_effort_for(catalog: &[ModelEntry], current: &str) -> Option<String> {
 }
 
 fn tiers_for(catalog: &[ModelEntry], current: &str) -> Vec<(String, String)> {
-    if let Some(entry) = find_model(catalog, current)
-        && !entry.service_tiers.is_empty()
-    {
-        return entry.service_tiers.clone();
-    }
-    vec![("priority".to_owned(), "Fast".to_owned())]
+    find_model(catalog, current)
+        .map(|entry| entry.service_tiers.clone())
+        .unwrap_or_default()
 }
 
 fn default_tier_for(catalog: &[ModelEntry], current: &str) -> Option<String> {
@@ -1029,7 +1042,15 @@ fn build_session_config(
     let mut result = Vec::new();
     let mut model_options: Vec<SessionConfigSelectOption> = catalog
         .iter()
-        .map(|m| SessionConfigSelectOption::new(m.id.clone(), m.display_name.clone()))
+        .map(|m| {
+            let fast = m
+                .service_tiers
+                .iter()
+                .any(|(id, _)| matches!(id.as_str(), "priority" | "fast"));
+            let mut meta = serde_json::Map::new();
+            meta.insert("yi-code/fast".into(), Value::Bool(fast));
+            SessionConfigSelectOption::new(m.id.clone(), m.display_name.clone()).meta(meta)
+        })
         .collect();
     if !current_model.is_empty() && !catalog.iter().any(|m| m.id == current_model) {
         model_options.insert(
@@ -1093,10 +1114,12 @@ fn build_session_config(
         .into_iter()
         .map(|(id, name)| SessionConfigSelectOption::new(id, name))
         .collect();
-    result.push(
-        SessionConfigOption::select("service_tier", "速度模式", active_tier, tier_options)
-            .category(SessionConfigOptionCategory::Speed),
-    );
+    if tier_options.len() > 1 {
+        result.push(
+            SessionConfigOption::select("service_tier", "速度模式", active_tier, tier_options)
+                .category(SessionConfigOptionCategory::Speed),
+        );
+    }
 
     (!result.is_empty()).then_some(result)
 }
@@ -1335,40 +1358,55 @@ fn plan_item_text(item: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn notification_matches_thread(params: &Value, state: &Arc<Mutex<State>>) -> bool {
+    let current = &state.lock().unwrap().thread_id;
+    current.is_empty()
+        || params
+            .get("threadId")
+            .and_then(Value::as_str)
+            .is_none_or(|id| id == current)
+}
+
 fn handle_notification(
     method: &str,
     params: Value,
     state: &Arc<Mutex<State>>,
     events: &async_channel::Sender<Event>,
 ) {
-    match method {
-        "serverRequest/resolved" => {
-            let mut state = state.lock().unwrap();
-            if params["threadId"].as_str() == Some(state.thread_id.as_str()) {
-                state.questions.retain(|token, pending| {
-                    let resolved = pending.rpc_id == params["requestId"];
-                    if resolved {
-                        let _ = events.try_send(Event::QuestionClosed(*token));
-                    }
-                    !resolved
-                });
-            }
+    if method == "serverRequest/resolved" {
+        let mut state = state.lock().unwrap();
+        let request_id = &params["requestId"];
+        if params["threadId"].as_str() == Some(state.thread_id.as_str()) {
+            state.questions.retain(|token, pending| {
+                let resolved = pending.rpc_id == *request_id;
+                if resolved {
+                    let _ = events.try_send(Event::QuestionClosed(*token));
+                }
+                !resolved
+            });
         }
+        state.approvals.retain(|token, pending| {
+            let resolved = pending.rpc_id == *request_id;
+            if resolved {
+                let _ = events.try_send(Event::PermissionClosed(*token));
+            }
+            !resolved
+        });
+        return;
+    }
+
+    if !notification_matches_thread(&params, state) {
+        return;
+    }
+
+    match method {
         "thread/tokenUsage/updated" => {
             if let Some(usage) = parse_codex_token_usage(&params) {
                 let _ = events.try_send(Event::Usage(usage));
             }
         }
         "turn/plan/updated" => {
-            let thread_matches = {
-                let current = &state.lock().unwrap().thread_id;
-                current.is_empty()
-                    || params
-                        .get("threadId")
-                        .and_then(Value::as_str)
-                        .is_none_or(|id| id == current)
-            };
-            if thread_matches && let Some(plan) = parse_codex_plan_update(&params) {
+            if let Some(plan) = parse_codex_plan_update(&params) {
                 let _ = events.try_send(Event::Update(Box::new(SessionUpdate::Plan(plan))));
             }
         }
@@ -1404,8 +1442,16 @@ fn handle_notification(
             }
         }
         "turn/completed" => {
+            let turn = params.get("turn");
+            let completed_id = turn.and_then(|t| t.get("id")).and_then(Value::as_str);
             let stale: Vec<Uuid> = {
                 let mut st = state.lock().unwrap();
+                if matches!(
+                    (st.turn_id.as_deref(), completed_id),
+                    (Some(active), Some(completed)) if active != completed
+                ) {
+                    return;
+                }
                 st.turn_id = None;
                 st.questions.clear();
                 st.approvals.drain().map(|(token, _)| token).collect()
@@ -1413,7 +1459,6 @@ fn handle_notification(
             for token in stale {
                 let _ = events.try_send(Event::PermissionClosed(token));
             }
-            let turn = params.get("turn");
             let status = turn
                 .and_then(|t| t.get("status"))
                 .and_then(Value::as_str)
@@ -1783,7 +1828,9 @@ fn replay_item(item: &Value, events: &async_channel::Sender<Event>) {
             if let Some(call) = tool_call_from_item(item, item_status(item)) {
                 let _ = events.try_send(Event::Update(Box::new(SessionUpdate::ToolCall(call))));
             }
-            if let Some(update) = tool_update_from_completed_item(item) {
+            if kind != "mcpToolCall"
+                && let Some(update) = tool_update_from_completed_item(item)
+            {
                 let _ = events.try_send(Event::Update(Box::new(SessionUpdate::ToolCallUpdate(
                     update,
                 ))));
@@ -1913,8 +1960,18 @@ fn tool_call_from_item(item: &Value, status: ToolCallStatus) -> Option<ToolCall>
             let mut call = ToolCall::new(id, format!("{server} / {tool}"))
                 .kind(ToolKind::Other)
                 .status(status);
+            if server == "yi-code" {
+                call = call.name(tool.to_owned());
+            }
             if let Some(args) = item.get("arguments") {
                 call = call.raw_input(args.clone());
+            }
+            if let Some(output) = item
+                .get("error")
+                .filter(|value| !value.is_null())
+                .or_else(|| item.get("result").filter(|value| !value.is_null()))
+            {
+                call = call.raw_output(output.clone());
             }
             Some(call)
         }
@@ -1980,15 +2037,7 @@ fn tool_update_from_completed_item(item: &Value) -> Option<ToolCallUpdate> {
             }
             Some(ToolCallUpdate::new(ToolCallId::new(id), fields))
         }
-        "mcpToolCall" => {
-            let mut fields = ToolCallUpdateFields::new().status(status);
-            if let Some(error) = item.get("error").filter(|v| !v.is_null()) {
-                fields = fields.raw_output(error.clone());
-            } else if let Some(result) = item.get("result").filter(|v| !v.is_null()) {
-                fields = fields.raw_output(result.clone());
-            }
-            Some(ToolCallUpdate::new(ToolCallId::new(id), fields))
-        }
+        "mcpToolCall" => tool_call_from_item(item, status).map(Into::into),
         "webSearch" => Some(ToolCallUpdate::new(
             ToolCallId::new(id),
             ToolCallUpdateFields::new().status(status),
@@ -2035,6 +2084,88 @@ fn file_change_diffs(item: &Value) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn yi_mcp_override_targets_one_server_and_escapes_windows_paths() {
+        let executable = r"C:\yi tools\yi.exe";
+        let env = BTreeMap::from([
+            ("YI_CODE_CLI".into(), executable.into()),
+            (
+                "YI_CODE_DATA_DIR".into(),
+                "C:\\数据目录\\\"引号\"\n\u{7f}".into(),
+            ),
+            ("YI_CODE_SESSION_ID".into(), "chat-42".into()),
+            ("YI_CODE_WORKSPACE_ID".into(), "workspace-42".into()),
+        ]);
+        assert_eq!(
+            yi_mcp_config(executable, &["mcp".into()], &env),
+            concat!(
+                r#"mcp_servers.yi-code={command="C:\\yi tools\\yi.exe", args=["mcp"], env={"#,
+                r#""YI_CODE_CLI"="C:\\yi tools\\yi.exe", "#,
+                r#""YI_CODE_DATA_DIR"="C:\\数据目录\\\"引号\"\n\u007f", "#,
+                r#""YI_CODE_SESSION_ID"="chat-42", "YI_CODE_WORKSPACE_ID"="workspace-42"}, enabled=true}"#,
+            ),
+        );
+    }
+
+    #[test]
+    fn yi_mcp_live_and_replayed_items_keep_tool_identity_and_details() {
+        let (events, received) = async_channel::unbounded();
+        let state = Arc::new(Mutex::new(State::default()));
+        let mut item = json!({
+            "type": "mcpToolCall", "id": "yi-1", "server": "yi-code", "tool": "yi_session_read",
+            "arguments": { "session": "test" }, "status": "inProgress", "result": null, "error": null,
+        });
+        handle_notification("item/started", json!({ "item": item }), &state, &events);
+        let Event::Update(started) = received.try_recv().unwrap() else {
+            panic!("缺少工具启动事件");
+        };
+        let SessionUpdate::ToolCall(started) = *started else {
+            panic!("启动事件应包含工具调用");
+        };
+        assert_eq!(started.name.as_deref(), Some("yi_session_read"));
+        assert_eq!(started.status, ToolCallStatus::InProgress);
+        assert_eq!(started.raw_input.as_ref(), Some(&item["arguments"]));
+        assert!(started.raw_output.is_none());
+
+        item["status"] = json!("failed");
+        item["error"] = json!({ "message": "测试错误" });
+        handle_notification("item/completed", json!({ "item": item }), &state, &events);
+        let Event::Update(completed) = received.try_recv().unwrap() else {
+            panic!("缺少工具完成事件");
+        };
+        let SessionUpdate::ToolCallUpdate(completed) = *completed else {
+            panic!("完成事件应更新工具调用");
+        };
+        assert_eq!(completed.tool_call_id, started.tool_call_id);
+        assert_eq!(completed.fields.name, started.name);
+        assert_eq!(completed.fields.status, Some(ToolCallStatus::Failed));
+        assert_eq!(completed.fields.raw_output.as_ref(), Some(&item["error"]));
+
+        replay_turn(&json!({ "items": [item] }), &events);
+        let Event::Update(replayed) = received.try_recv().unwrap() else {
+            panic!("缺少工具历史事件");
+        };
+        let SessionUpdate::ToolCall(replayed) = *replayed else {
+            panic!("历史事件应包含完整的工具调用");
+        };
+        assert_eq!(replayed.tool_call_id, started.tool_call_id);
+        assert_eq!(replayed.name, completed.fields.name);
+        assert_eq!(replayed.status, ToolCallStatus::Failed);
+        assert_eq!(replayed.raw_input, started.raw_input);
+        assert_eq!(replayed.raw_output, completed.fields.raw_output);
+        assert!(received.is_empty());
+
+        item["server"] = json!("user-mcp");
+        item["status"] = json!("completed");
+        item["error"] = Value::Null;
+        item["result"] = json!({ "content": [], "structuredContent": { "ok": true } });
+        let other = tool_call_from_item(&item, item_status(&item)).unwrap();
+        assert_eq!(other.title, "user-mcp / yi_session_read");
+        assert!(other.name.is_none());
+        assert_eq!(other.status, ToolCallStatus::Completed);
+        assert_eq!(other.raw_output.as_ref(), Some(&item["result"]));
+    }
 
     #[test]
     fn reset_results_distinguish_noop_and_unavailable_credits() {
@@ -2105,6 +2236,8 @@ mod tests {
 
     #[test]
     fn parses_codex_model_list_and_builds_selector_config() {
+        use agent_client_protocol::v1::schema::{SessionConfigKind, SessionConfigSelectOptions};
+
         let payload = json!({
             "data": [
                 {
@@ -2137,6 +2270,22 @@ mod tests {
             Some(SessionConfigOptionCategory::ThoughtLevel)
         );
         assert_eq!(config[2].category, Some(SessionConfigOptionCategory::Speed));
+        let SessionConfigKind::Select(models) = &config[0].kind else {
+            panic!()
+        };
+        let SessionConfigSelectOptions::Ungrouped(choices) = &models.options else {
+            panic!()
+        };
+        assert_eq!(choices[0].meta.as_ref().unwrap()["yi-code/fast"], true);
+        assert_eq!(choices[1].meta.as_ref().unwrap()["yi-code/fast"], false);
+        let config = build_session_config(&catalog, "o3", None, "default").unwrap();
+        assert!(
+            !config
+                .iter()
+                .any(|option| option.category == Some(SessionConfigOptionCategory::Speed))
+        );
+        assert!(tiers_for(&catalog, "o3").is_empty());
+        assert!(tiers_for(&catalog, "unknown").is_empty());
     }
 
     #[test]
@@ -2159,6 +2308,91 @@ mod tests {
         assert!(matches!(
             rx.try_recv().unwrap(),
             Event::Update(u) if matches!(*u, SessionUpdate::AgentMessageChunk(_))
+        ));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn ignores_subagent_thread_and_mismatched_turn_notifications() {
+        let (tx, rx) = async_channel::unbounded();
+        let state = Arc::new(Mutex::new(State {
+            thread_id: "thread-main".to_owned(),
+            turn_id: Some("turn-main".to_owned()),
+            ..State::default()
+        }));
+
+        // Subagent thread lifecycle & stream events must not leak into or end the main turn.
+        handle_notification(
+            "turn/started",
+            json!({ "threadId": "thread-sub", "turn": { "id": "turn-sub" } }),
+            &state,
+            &tx,
+        );
+        handle_notification(
+            "item/agentMessage/delta",
+            json!({ "threadId": "thread-sub", "turnId": "turn-sub", "itemId": "msg-sub", "delta": "子代理结论" }),
+            &state,
+            &tx,
+        );
+        handle_notification(
+            "item/completed",
+            json!({
+                "threadId": "thread-sub",
+                "turnId": "turn-sub",
+                "item": { "type": "agentMessage", "id": "msg-sub", "text": "子代理结论" }
+            }),
+            &state,
+            &tx,
+        );
+        handle_notification(
+            "thread/tokenUsage/updated",
+            json!({
+                "threadId": "thread-sub",
+                "turnId": "turn-sub",
+                "tokenUsage": { "modelContextWindow": 200000, "last": { "totalTokens": 500 } }
+            }),
+            &state,
+            &tx,
+        );
+        handle_notification(
+            "turn/completed",
+            json!({ "threadId": "thread-sub", "turn": { "id": "turn-sub", "status": "completed" } }),
+            &state,
+            &tx,
+        );
+        // Even if threadId is omitted, a mismatched turn.id must not end the active main turn.
+        handle_notification(
+            "turn/completed",
+            json!({ "turn": { "id": "turn-stale", "status": "completed" } }),
+            &state,
+            &tx,
+        );
+
+        assert_eq!(state.lock().unwrap().turn_id.as_deref(), Some("turn-main"));
+        assert!(rx.try_recv().is_err(), "subagent notifications must not emit events");
+
+        // Main thread final message & completion still work normally.
+        handle_notification(
+            "item/agentMessage/delta",
+            json!({ "threadId": "thread-main", "turnId": "turn-main", "itemId": "msg-main", "delta": "主线程总结" }),
+            &state,
+            &tx,
+        );
+        handle_notification(
+            "turn/completed",
+            json!({ "threadId": "thread-main", "turn": { "id": "turn-main", "status": "completed" } }),
+            &state,
+            &tx,
+        );
+
+        assert_eq!(state.lock().unwrap().turn_id, None);
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Event::Update(u) if matches!(*u, SessionUpdate::AgentMessageChunk(_))
+        ));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Event::End(StopReason::EndTurn)
         ));
         assert!(rx.try_recv().is_err());
     }
@@ -2248,12 +2482,15 @@ mod tests {
             archived: false,
             closed: false,
             draft: false,
+            pending_bot_topic: false,
             name: "codex-smoke".into(),
             slug: "codex-smoke".into(),
             agent: crate::agent::Agent::CodexChat,
             acp: None,
             permission_mode: None,
             bot_id: None,
+            helper_for: None,
+            side_chat: false,
         };
         let (conn, rx) = acp::Connection::open(task, temp.path().to_path_buf(), None)?;
         let mut ready = false;

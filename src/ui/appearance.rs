@@ -215,9 +215,13 @@ impl Appearance {
             (colors.button_info_hover, colors.button_info_active) =
                 filled_feedback(colors.button_info);
             colors.muted = colors.secondary_hover;
+            colors.skeleton = rgba(if dark { 0xd0dbff2a } else { 0x313c632e }).into();
             colors.tab_foreground = colors.muted_foreground;
             colors.tab_active_foreground = colors.foreground;
-            colors.table_head = colors.secondary_hover;
+            colors.table_head =
+                colors
+                    .secondary_hover
+                    .blend(accent.opacity(if dark { 0.11 } else { 0.08 }));
             colors.table_head_foreground = colors.foreground;
             theme.tokens.background = transparent_black().into();
             let editor = &mut Arc::make_mut(&mut theme.highlight_theme).style;
@@ -281,7 +285,6 @@ pub(super) struct Surfaces {
     pub(super) tab_active_border: Hsla,
     pub(super) tab_active_agent: Hsla,
     pub(super) inspect_active_bg: Hsla,
-    pub(super) inspect_active_border: Hsla,
     pub(super) positive: Hsla,
     pub(super) positive_badge_fg: Hsla,
     pub(super) negative: Hsla,
@@ -354,7 +357,6 @@ impl Surfaces {
             tab_active_border: line.opacity(0.54),
             tab_active_agent: accent.blend(sub.opacity(0.32)),
             inspect_active_bg: if dark { on } else { rgba(0xffffffb8).into() },
-            inspect_active_border: if dark { line } else { rgba(0xffffffc8).into() },
             positive: tone(dark, 0x007556, 0x72ddbe),
             positive_badge_fg: tone(dark, 0x005f49, 0x72ddbe),
             negative: tone(dark, 0xb53754, 0xff99ae),
@@ -372,5 +374,105 @@ impl Surfaces {
             spread_radius: px(0.),
             inset: false,
         }]
+    }
+}
+
+pub(super) fn markdown_inline_code_style(cx: &App) -> StyleRefinement {
+    let dark = cx.theme().is_dark();
+    let accent = cx.theme().ring;
+    StyleRefinement::default()
+        .text_color(accent)
+        .bg(accent.opacity(if dark { 0.13 } else { 0.10 }))
+        .border_1()
+        .border_color(accent.opacity(if dark { 0.24 } else { 0.20 }))
+        .rounded(px(5.))
+        .px(px(4.))
+}
+
+pub(super) fn markdown_list_style(cx: &App) -> StyleRefinement {
+    let dark = cx.theme().is_dark();
+    let accent = cx.theme().ring;
+    StyleRefinement::default().text_color(accent.opacity(if dark { 0.82 } else { 0.78 }))
+}
+
+pub(super) fn markdown_blockquote_style(cx: &App) -> StyleRefinement {
+    let dark = cx.theme().is_dark();
+    let accent = cx.theme().ring;
+    StyleRefinement::default()
+        .border_l(px(3.))
+        .border_color(accent.opacity(if dark { 0.72 } else { 0.68 }))
+        .bg(accent.opacity(if dark { 0.075 } else { 0.055 }))
+        .rounded_r(px(8.))
+        .py_1p5()
+        .pr_3()
+}
+
+pub(super) fn markdown_table_head_style(cx: &App) -> StyleRefinement {
+    let dark = cx.theme().is_dark();
+    let accent = cx.theme().ring;
+    StyleRefinement::default()
+        .bg(cx.theme().table_head)
+        .border_color(accent.opacity(if dark { 0.26 } else { 0.22 }))
+}
+
+pub(super) fn markdown_accent(
+    view: gpui::component::text::TextView,
+    cx: &App,
+) -> gpui::component::text::TextView {
+    view.inline_code_style(markdown_inline_code_style(cx))
+        .list_style(markdown_list_style(cx))
+        .blockquote_style(markdown_blockquote_style(cx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Accent, Appearance, ThemeChoice, markdown_blockquote_style, markdown_inline_code_style,
+        markdown_list_style, markdown_table_head_style,
+    };
+    use gpui::{Context, IntoElement, Render, TestAppContext, Window, div};
+
+    #[gpui::test]
+    fn markdown_accent_styles_track_active_accent_in_light_and_dark_themes(
+        cx: &mut TestAppContext,
+    ) {
+        struct Empty;
+        impl Render for Empty {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+
+        cx.update(|cx| gpui::init(cx));
+        let (_, cx) = cx.add_window_view(|_, _| Empty);
+
+        for (theme, accent) in [
+            (ThemeChoice::Dark, Accent::Emerald),
+            (ThemeChoice::Light, Accent::Blue),
+        ] {
+            cx.update(|window, cx| {
+                Appearance {
+                    theme,
+                    accent,
+                    ..Appearance::default()
+                }
+                .apply(window, cx);
+
+                let expected = accent.color(theme == ThemeChoice::Dark);
+                let inline = markdown_inline_code_style(cx);
+                let list = markdown_list_style(cx);
+                let quote = markdown_blockquote_style(cx);
+                let head = markdown_table_head_style(cx);
+
+                assert_eq!(inline.text.color, Some(expected));
+                assert!(inline.background.is_some());
+                assert!(inline.border_color.is_some());
+                assert!(list.text.color.is_some());
+                assert!(quote.border_color.is_some());
+                assert!(quote.background.is_some());
+                assert!(head.background.is_some());
+                assert!(head.border_color.is_some());
+            });
+        }
     }
 }

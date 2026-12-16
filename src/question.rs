@@ -7,10 +7,11 @@
 use agent_client_protocol::v1::schema::{
     ElicitationContentValue, ElicitationPropertySchema, ElicitationSchema, MultiSelectItems,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Question {
     /// Who is asking, e.g. an MCP server name. Empty when it is the agent itself.
     pub source: String,
@@ -18,7 +19,7 @@ pub struct Question {
     pub fields: Vec<QuestionField>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct QuestionField {
     pub id: String,
     pub label: String,
@@ -27,7 +28,7 @@ pub struct QuestionField {
     pub required: bool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OtherOption {
     /// Separate schema property id to submit the custom text under (e.g. ACP `q0_other`).
     /// When `None`, the custom text is submitted under the choice field's own id as `AnswerValue::Note`.
@@ -40,7 +41,7 @@ pub struct OtherOption {
     pub max: Option<u32>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum FieldKind {
     Choice {
         options: Vec<ChoiceOption>,
@@ -73,14 +74,14 @@ pub enum FieldKind {
     },
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ChoiceOption {
     pub value: String,
     pub label: String,
     pub description: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum AnswerValue {
     Text(String),
     Note(String),
@@ -90,6 +91,7 @@ pub enum AnswerValue {
     Many(Vec<String>),
 }
 
+#[derive(Serialize, Deserialize)]
 pub enum Answer {
     Submit(Vec<(String, AnswerValue)>),
     Decline,

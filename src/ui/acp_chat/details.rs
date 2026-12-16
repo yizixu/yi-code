@@ -775,7 +775,10 @@ impl Workspace {
         let memory = host.memory.prompt_section().ok()?;
         let text = match agent {
             Agent::CodexChat => host.cli.instructions(Some(&memory)),
-            Agent::AntigravityChat | Agent::OpenCodeChat | Agent::CodeBuddyChat => {
+            Agent::AntigravityChat
+            | Agent::OpenCodeChat
+            | Agent::CodeBuddyChat
+            | Agent::PiChat => {
                 host.cli.prompt_prefix(&memory)
             }
         };
@@ -936,7 +939,10 @@ impl Workspace {
                     Entry::Tools { ids } => {
                         for id in ids {
                             if let Some(tool) = chat.tools.get(id) {
-                                lines.push(format!("- 工具：`{}`", tool.title));
+                                lines.push(format!(
+                                    "- 工具：`{}`",
+                                    transcript::single_line_title(&tool.title)
+                                ));
                             }
                         }
                         lines.push(String::new());
@@ -1935,7 +1941,10 @@ impl Workspace {
         // 1. System / Host injected prompt
         let injection_mode = match task.agent {
             Agent::CodexChat => "系统指令与应用上下文",
-            Agent::AntigravityChat | Agent::OpenCodeChat | Agent::CodeBuddyChat => "首条前缀",
+            Agent::AntigravityChat
+            | Agent::OpenCodeChat
+            | Agent::CodeBuddyChat
+            | Agent::PiChat => "首条前缀",
         };
         let host_expanded = self
             .chats
@@ -2020,6 +2029,7 @@ impl Workspace {
                             )),
                             display_text,
                             surfaces,
+                            cx,
                         )),
                 )
                 .when(can_expand, |d| {
@@ -2145,6 +2155,7 @@ impl Workspace {
                             )),
                             display_text,
                             surfaces,
+                            cx,
                         )),
                 )
                 .when(can_expand, |d| {
@@ -2257,6 +2268,7 @@ impl Workspace {
                             )),
                             preview,
                             surfaces,
+                            cx,
                         )),
                 );
             }
@@ -2309,6 +2321,7 @@ impl Workspace {
                             )),
                             preview,
                             surfaces,
+                            cx,
                         )),
                 );
             }
@@ -2348,6 +2361,7 @@ impl Workspace {
                                 )),
                                 preview,
                                 surfaces,
+                                cx,
                             )),
                     ),
             );
@@ -2357,7 +2371,12 @@ impl Workspace {
     }
 }
 
-fn render_prompt_markdown(id: impl Into<ElementId>, text: String, surfaces: &Surfaces) -> Div {
+fn render_prompt_markdown(
+    id: impl Into<ElementId>,
+    text: String,
+    surfaces: &Surfaces,
+    cx: &App,
+) -> Div {
     div()
         .w_full()
         .min_w_0()
@@ -2365,32 +2384,36 @@ fn render_prompt_markdown(id: impl Into<ElementId>, text: String, surfaces: &Sur
         .line_height(rems(1.5))
         .text_color(surfaces.soft)
         .child(
-            TextView::markdown(id, text)
-                .markdown_extensions(crate::ui::math::extensions())
-                .style(
-                    TextViewStyle::default()
-                        .paragraph_gap(rems(0.45))
-                        .code_block(
-                            StyleRefinement::default()
-                                .pl_2p5()
-                                .pr_8()
-                                .py_2()
-                                .rounded(px(8.))
-                                .bg(surfaces.over)
-                                .border_1()
-                                .border_color(surfaces.line)
-                                .text_xs()
-                                .line_height(rems(1.45)),
-                        )
-                        .table(StyleRefinement::default().bg(surfaces.over)),
-                )
-                .scrollable(false)
-                .selectable(true)
-                .code_block_actions(|block, _, _| {
-                    Clipboard::new("copy-prompt-code")
-                        .value(block.code())
-                        .small()
-                }),
+            crate::ui::appearance::markdown_accent(
+                TextView::markdown(id, text)
+                    .markdown_extensions(crate::ui::math::extensions())
+                    .style(
+                        TextViewStyle::default()
+                            .paragraph_gap(rems(0.45))
+                            .code_block(
+                                StyleRefinement::default()
+                                    .pl_2p5()
+                                    .pr_8()
+                                    .py_2()
+                                    .rounded(px(8.))
+                                    .bg(surfaces.over)
+                                    .border_1()
+                                    .border_color(surfaces.line)
+                                    .text_xs()
+                                    .line_height(rems(1.45)),
+                            )
+                            .table(StyleRefinement::default().bg(surfaces.over))
+                            .table_head(crate::ui::appearance::markdown_table_head_style(cx)),
+                    )
+                    .scrollable(false)
+                    .selectable(true)
+                    .code_block_actions(|block, _, _| {
+                        Clipboard::new("copy-prompt-code")
+                            .value(block.code())
+                            .small()
+                    }),
+                cx,
+            ),
         )
 }
 
@@ -2582,8 +2605,11 @@ mod tests {
             archived: false,
             closed: false,
             draft: false,
+            pending_bot_topic: false,
             permission_mode: None,
             bot_id: None,
+            helper_for: None,
+            side_chat: false,
         };
         let mut chat = Chat::default();
         let long_prompt = format!("{}完整提示词末尾", "汉".repeat(4_001));

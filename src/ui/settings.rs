@@ -1,4 +1,5 @@
 use super::*;
+use crate::shells::{DetectedShell, TerminalShell};
 use agent_client_protocol::v1::schema::{
     SessionConfigKind, SessionConfigOptionCategory, SessionConfigSelectOption,
     SessionConfigSelectOptions, SessionConfigValueId,
@@ -24,6 +25,7 @@ enum Page {
     Appearance,
     Notifications,
     Providers,
+    Shortcuts,
     About,
 }
 
@@ -63,6 +65,10 @@ pub(super) struct General {
     pub compact_mode: bool,
     #[serde(default)]
     pub escape_stops_agent: bool,
+    #[serde(default)]
+    pub terminal_shell: TerminalShell,
+    #[serde(default = "default_true")]
+    pub keep_terminals_in_background: bool,
     #[serde(default = "default_true")]
     pub desktop_notifications: bool,
     #[serde(default = "default_true")]
@@ -81,6 +87,8 @@ impl Default for General {
             send_key: SendKey::default(),
             compact_mode: false,
             escape_stops_agent: false,
+            terminal_shell: TerminalShell::default(),
+            keep_terminals_in_background: true,
             desktop_notifications: true,
             notification_sound: true,
             notify_on_complete: true,
@@ -105,18 +113,7 @@ impl Default for SidebarWidths {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum DefaultThoughtLevel {
-    #[default]
-    Auto,
-    None,
-    Minimal,
-    Low,
-    Medium,
-    High,
-    XHigh,
-}
+pub(super) use crate::store::DefaultThoughtLevel;
 
 impl DefaultThoughtLevel {
     pub(super) const ALL: [Self; 7] = [
@@ -172,6 +169,7 @@ pub(super) fn provider_config_key(agent: Agent) -> &'static str {
         Agent::CodexChat => "codex",
         Agent::OpenCodeChat => "opencode",
         Agent::CodeBuddyChat => "codebuddy",
+        Agent::PiChat => "pi",
     }
 }
 
@@ -278,7 +276,10 @@ pub(super) struct Settings {
     providers: ProviderPreferences,
     provider_cards: [ProviderCard; Agent::ALL.len()],
     updates: UpdateState,
-    codex_models_probing: bool,
+    pub(super) codex_models_probing: bool,
+    detected_shells: Vec<DetectedShell>,
+    shells_scanned: bool,
+    shells_scanning: bool,
     file: PathBuf,
     error: Option<String>,
     pub(super) focus: FocusHandle,
@@ -339,6 +340,9 @@ impl Settings {
             provider_cards: Default::default(),
             updates,
             codex_models_probing: false,
+            detected_shells: Vec::new(),
+            shells_scanned: false,
+            shells_scanning: false,
             file,
             error,
             focus: cx.focus_handle(),
@@ -373,6 +377,16 @@ impl Settings {
             .save(self.appearance.clone(), self.general)
             .err()
             .map(|error| format!("保存设置失败 · {error:#}"));
+    }
+
+    pub(super) fn resolve_terminal_shell(&self) -> Option<DetectedShell> {
+        let preferred = self.general.terminal_shell;
+        if let Ok(shell) = crate::shells::resolve_from(preferred, &self.detected_shells)
+            && shell.path.is_file()
+        {
+            return Some(shell);
+        }
+        crate::shells::resolve(preferred).ok()
     }
 
     pub(super) fn update(
@@ -428,6 +442,10 @@ impl Workspace {
                 "send_key" => general.send_key = from_value(value)?,
                 "compact_mode" => general.compact_mode = from_value(value)?,
                 "escape_stops_agent" => general.escape_stops_agent = from_value(value)?,
+                "terminal_shell" => general.terminal_shell = from_value(value)?,
+                "keep_terminals_in_background" => {
+                    general.keep_terminals_in_background = from_value(value)?
+                }
                 "desktop_notifications" => general.desktop_notifications = from_value(value)?,
                 "notification_sound" => general.notification_sound = from_value(value)?,
                 "notify_on_complete" => general.notify_on_complete = from_value(value)?,
@@ -450,11 +468,12 @@ impl Workspace {
                         )
                     } else {
                         ensure!(self.view.work_dir.is_some(), "请先选中工作区");
-                        let left = if self.left_sidebar_open {
-                            self.left_sidebar_width(viewport, true) + SIDEBAR_HANDLE
-                        } else {
-                            0.
-                        };
+                        let left = ACTIVITY_BAR_RESERVE
+                            + if self.left_sidebar_open {
+                                self.left_sidebar_width(viewport, true) + SIDEBAR_HANDLE
+                            } else {
+                                0.
+                            };
                         (
                             SidebarSide::Right,
                             RIGHT_SIDEBAR_MIN,
@@ -480,6 +499,8 @@ impl Workspace {
                 "send_key"
                     | "compact_mode"
                     | "escape_stops_agent"
+                    | "terminal_shell"
+                    | "keep_terminals_in_background"
                     | "desktop_notifications"
                     | "notification_sound"
                     | "notify_on_complete"
@@ -517,6 +538,9 @@ impl Workspace {
                 self.settings.general = general;
                 self.settings.error = None;
                 self.chats.set_send_key(general.send_key, w, cx);
+                self.groups.input.update(cx, |input, cx| {
+                    input.set_submit_on_enter(general.send_key == SendKey::Enter, cx)
+                });
             }
             Err(error) => self.settings.error = Some(format!("保存设置失败 · {error:#}")),
         }
@@ -542,24 +566,45 @@ impl Workspace {
         &mut self,
         agent: Agent,
         choices: &[SessionConfigSelectOption],
+        observed_speed: Option<(&SessionConfigValueId, bool)>,
         cx: &mut Context<Self>,
     ) {
+        let provider = provider_config_key(agent);
+        let previous: std::collections::HashMap<_, _> = self
+            .ui_state
+            .known_models
+            .get(provider)
+            .into_iter()
+            .flatten()
+            .filter_map(|m| Some((m.value.as_str(), m.supports_fast?)))
+            .collect();
         let mapped: Vec<state_store::CachedModelChoice> = choices
             .iter()
             .map(|choice| state_store::CachedModelChoice {
                 value: choice.value.0.to_string(),
                 name: choice.name.clone(),
+                supports_fast: if agent == Agent::CodexChat {
+                    choice
+                        .meta
+                        .as_ref()
+                        .and_then(|meta| meta.get("yi-code/fast"))
+                        .and_then(|v| v.as_bool())
+                } else if let Some((_, supported)) =
+                    observed_speed.filter(|(current, _)| **current == choice.value)
+                {
+                    Some(supported)
+                } else {
+                    previous.get(choice.value.0.as_ref()).copied()
+                },
             })
             .collect();
-        if self
-            .ui_state
-            .set_known_models(provider_config_key(agent), mapped)
-        {
+        if self.ui_state.set_known_models(provider, mapped) {
+            self.refresh_references();
             self.schedule_ui_state_save(cx);
         }
     }
 
-    fn probe_codex_models_for_settings(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn probe_codex_models(&mut self, cx: &mut Context<Self>) {
         if self.settings.codex_models_probing || !self.settings.can_probe_provider(Agent::CodexChat)
         {
             return;
@@ -586,8 +631,29 @@ impl Workspace {
                         }
                         _ => Vec::new(),
                     };
-                    s.cache_discovered_models(Agent::CodexChat, &choices, cx);
+                    s.cache_discovered_models(Agent::CodexChat, &choices, None, cx);
                 }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn scan_terminal_shells(&mut self, cx: &mut Context<Self>) {
+        if self.settings.shells_scanning {
+            return;
+        }
+        self.settings.shells_scanning = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let detected = cx
+                .background_executor()
+                .spawn(async move { crate::shells::scan() })
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                s.settings.detected_shells = detected;
+                s.settings.shells_scanned = true;
+                s.settings.shells_scanning = false;
                 cx.notify();
             });
         })
@@ -603,13 +669,17 @@ impl Workspace {
         self.settings.focus.focus(w, cx);
         if self.settings.page == Page::Providers {
             self.refresh_providers(cx);
-        } else if self.settings.page == Page::General
-            && !self
+        } else if self.settings.page == Page::General {
+            if !self.settings.shells_scanned {
+                self.scan_terminal_shells(cx);
+            }
+            if !self
                 .ui_state
                 .known_models
                 .contains_key(provider_config_key(Agent::CodexChat))
-        {
-            self.probe_codex_models_for_settings(cx);
+            {
+                self.probe_codex_models(cx);
+            }
         }
         cx.notify();
     }
@@ -626,13 +696,14 @@ impl Workspace {
         self.open_settings(Some(Page::About), w, cx);
     }
 
-    fn close_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.settings.open = false;
         self.settings
             .previous_focus
             .take()
             .unwrap_or_else(|| self.focus.clone())
             .focus(w, cx);
+        self.mark_visible_session_notices_read(w);
         cx.notify();
     }
 
@@ -691,6 +762,7 @@ impl Workspace {
                                     (Page::Appearance, "外观", IconName::Palette),
                                     (Page::Notifications, "通知", IconName::Bell),
                                     (Page::Providers, "供应商", IconName::Cable),
+                                    (Page::Shortcuts, "快捷键", IconName::Keyboard),
                                     (Page::About, "关于", IconName::Info),
                                 ]
                                 .into_iter()
@@ -703,6 +775,7 @@ impl Workspace {
                                         .px_3()
                                         .h(px(38.))
                                         .rounded(px(10.))
+                                        .cursor_pointer()
                                         .border_1()
                                         .border_color(if active {
                                             surfaces.accent_edge
@@ -742,12 +815,15 @@ impl Workspace {
                                             s.settings.page = page;
                                             if page == Page::Providers {
                                                 s.refresh_providers(cx);
-                                            } else if page == Page::General
-                                                && !s.ui_state.known_models.contains_key(
+                                            } else if page == Page::General {
+                                                if !s.settings.shells_scanned {
+                                                    s.scan_terminal_shells(cx);
+                                                }
+                                                if !s.ui_state.known_models.contains_key(
                                                     provider_config_key(Agent::CodexChat),
-                                                )
-                                            {
-                                                s.probe_codex_models_for_settings(cx);
+                                                ) {
+                                                    s.probe_codex_models(cx);
+                                                }
                                             }
                                             cx.notify();
                                         }))
@@ -756,6 +832,7 @@ impl Workspace {
                     )
                     .child(
                         col()
+                            .relative()
                             .flex_1()
                             .min_w_0()
                             .rounded(PANE_RADIUS)
@@ -774,11 +851,13 @@ impl Workspace {
                                             Page::Appearance => self.appearance_options(cx),
                                             Page::Notifications => self.notification_options(cx),
                                             Page::Providers => self.provider_options(cx),
+                                            Page::Shortcuts => self.shortcuts_options(cx),
                                             Page::About => self.about(cx),
                                         }),
                                 )
                                 .flex_1(),
-                            ),
+                            )
+                            .children(self.notification_toast(&surfaces, cx)),
                     ),
             )
     }
@@ -827,6 +906,130 @@ impl Workspace {
             .on_change(cx.listener(|s, enabled: &bool, w, cx| {
                 let mut general = s.settings.general;
                 general.escape_stops_agent = *enabled;
+                s.update_general(general, w, cx);
+            }));
+        let detected_shells = self.settings.detected_shells.clone();
+        let scanning_shells = self.settings.shells_scanning;
+        let current_shell = general.terminal_shell;
+        let shell_button_label = if scanning_shells && detected_shells.is_empty() {
+            "扫描本机终端中…".to_owned()
+        } else if current_shell == TerminalShell::Auto {
+            match detected_shells.first() {
+                Some(best) => format!("自动 · {}", best.tab_title),
+                None => "自动".to_owned(),
+            }
+        } else {
+            current_shell.label().to_owned()
+        };
+        let shell_subtitle = if scanning_shells && detected_shells.is_empty() {
+            "正在扫描本机已安装的终端程序…".to_owned()
+        } else if current_shell == TerminalShell::Auto {
+            match detected_shells.first() {
+                Some(best) => format!(
+                    "优先 PowerShell 7，当前将使用 {}（{}）；仅作用于新建或重启的终端。",
+                    best.name,
+                    best.path.display()
+                ),
+                None => "优先使用 PowerShell 7，未安装时自动回退；仅作用于新建或重启的终端。"
+                    .to_owned(),
+            }
+        } else if let Some(found) = detected_shells.iter().find(|s| s.kind == current_shell) {
+            format!("{} · 仅作用于新建或重启的终端。", found.path.display())
+        } else if self.settings.shells_scanned {
+            match detected_shells.first() {
+                Some(fallback) => format!(
+                    "本机未检测到 {}，新建终端时将自动回退至 {}。",
+                    current_shell.label(),
+                    fallback.name
+                ),
+                None => format!("本机未检测到 {}。", current_shell.label()),
+            }
+        } else {
+            "仅作用于新建或重启的终端。".to_owned()
+        };
+        let weak_shell = cx.weak_entity();
+        let shell_choices = detected_shells.clone();
+        let shell_tip = shell_button_label.clone();
+        let terminal_shell_dropdown = Button::new("settings-terminal-shell")
+            .min_w(px(176.))
+            .max_w(px(240.))
+            .h(px(32.))
+            .bg(cx.theme().secondary)
+            .border_color(cx.theme().input)
+            .dropdown_caret(true)
+            .tooltip(shell_tip)
+            .accessibility_label(format!("默认终端 · {shell_button_label}"))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_left()
+                    .child(shell_button_label),
+            )
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+                let weak_auto = weak_shell.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(TerminalShell::Auto.label())
+                        .checked(current_shell == TerminalShell::Auto)
+                        .on_click(move |_, w, cx| {
+                            let _ = weak_auto.update(cx, |s, cx| {
+                                let mut general = s.settings.general;
+                                general.terminal_shell = TerminalShell::Auto;
+                                s.update_general(general, w, cx);
+                            });
+                        }),
+                );
+                if shell_choices.is_empty() {
+                    menu = menu.separator().label(if scanning_shells {
+                        "正在扫描本机终端…"
+                    } else {
+                        "未扫描到可用终端，可点击右侧刷新按钮重试"
+                    });
+                } else {
+                    menu = menu.separator();
+                    for choice in &shell_choices {
+                        let weak = weak_shell.clone();
+                        let kind = choice.kind;
+                        menu = menu.item(
+                            PopupMenuItem::new(choice.name)
+                                .checked(current_shell == kind)
+                                .on_click(move |_, w, cx| {
+                                    let _ = weak.update(cx, |s, cx| {
+                                        let mut general = s.settings.general;
+                                        general.terminal_shell = kind;
+                                        s.update_general(general, w, cx);
+                                    });
+                                }),
+                        );
+                    }
+                }
+                menu
+            });
+        let terminal_shell_controls = row()
+            .gap_1p5()
+            .items_center()
+            .child(
+                Button::new("settings-refresh-terminal-shells")
+                    .ghost()
+                    .icon(gpui::assets::IconName::RefreshCw)
+                    .size(px(30.))
+                    .rounded(px(8.))
+                    .tooltip("重新扫描本机终端")
+                    .accessibility_label("重新扫描本机终端")
+                    .disabled(scanning_shells)
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.scan_terminal_shells(cx);
+                    })),
+            )
+            .child(terminal_shell_dropdown);
+        let keep_terminals = Switch::new("settings-keep-terminals-in-background")
+            .accessibility_label("退出时保持终端后台运行")
+            .checked(general.keep_terminals_in_background)
+            .color(cx.theme().ring)
+            .on_change(cx.listener(|s, enabled: &bool, w, cx| {
+                let mut general = s.settings.general;
+                general.keep_terminals_in_background = *enabled;
                 s.update_general(general, w, cx);
             }));
         let defaults = self.settings.chat_defaults.clone();
@@ -978,7 +1181,7 @@ impl Workspace {
                                 .accessibility_label("刷新 Codex 可选模型列表")
                                 .disabled(probing_codex)
                                 .on_click(cx.listener(|s, _, _, cx| {
-                                    s.probe_codex_models_for_settings(cx);
+                                    s.probe_codex_models(cx);
                                 })),
                         )
                     })
@@ -1045,6 +1248,26 @@ impl Workspace {
                             "按 Escape 停止智能体",
                             "未打开对话框或菜单时生效。",
                             escape,
+                            cx,
+                        )
+                        .border_t_1()
+                        .border_color(cx.theme().border),
+                    )
+                    .child(
+                        option_row_with_hint(
+                            "默认终端",
+                            shell_subtitle,
+                            terminal_shell_controls,
+                            cx,
+                        )
+                        .border_t_1()
+                        .border_color(cx.theme().border),
+                    )
+                    .child(
+                        option_row_with_hint(
+                            "退出时保持终端后台运行",
+                            "关闭窗口或更新重启时保留仍在运行的终端进程，下次打开自动重连；手动关闭标签会立即结束进程。",
+                            keep_terminals,
                             cx,
                         )
                         .border_t_1()
@@ -1150,17 +1373,14 @@ impl Workspace {
             .border_1()
             .border_color(cx.theme().border)
             .label("发送测试提醒")
-            .on_click(cx.listener(|s, _, w, cx| {
+            .on_click(cx.listener(|s, _, _, cx| {
                 let message = if s.settings.general.notification_sound {
                     crate::notify::play_sound(crate::notify::AlertKind::Completed);
                     "已发送应用内提醒，请确认是否听到提示音。"
                 } else {
                     "已发送应用内提醒，提示音已关闭。"
                 };
-                w.push_notification(
-                    notification::Notification::info(message).title("测试提醒"),
-                    cx,
-                );
+                s.push_notice_titled(notices::NoticeLevel::Info, "测试提醒", message, cx);
             }));
         col()
             .w_full()
@@ -1249,9 +1469,9 @@ impl Workspace {
         let dark = cx.theme().is_dark();
         let theme_choices = row().gap_1().children(
             [
-                (ThemeChoice::System, "跟随系统", IconName::Monitor),
-                (ThemeChoice::Light, "白天", IconName::Sun),
-                (ThemeChoice::Dark, "黑夜", IconName::Moon),
+                (ThemeChoice::System, "跟随系统", Icon::new(IconName::Monitor)),
+                (ThemeChoice::Light, "白天", sun_icon()),
+                (ThemeChoice::Dark, "黑夜", moon_icon()),
             ]
             .into_iter()
             .map(|(theme, label, icon)| {
@@ -1272,7 +1492,7 @@ impl Workspace {
                         b.bg(surfaces.tint).font_weight(FontWeight::MEDIUM)
                     })
                     .label(label)
-                    .icon(Icon::new(icon).text_color(if active {
+                    .icon(icon.text_color(if active {
                         cx.theme().ring
                     } else {
                         surfaces.sub
@@ -1466,7 +1686,7 @@ fn option_row(label: &'static str, control: impl IntoElement) -> Div {
 
 fn option_row_with_hint(
     label: &'static str,
-    description: &'static str,
+    description: impl Into<SharedString>,
     control: impl IntoElement,
     cx: &App,
 ) -> Div {
@@ -1587,5 +1807,22 @@ mod tests {
             Some("claude-sonnet")
         );
         assert_eq!(restored.default_model(Agent::OpenCodeChat), None);
+    }
+
+    #[test]
+    fn general_terminal_shell_defaults_and_roundtrips() {
+        let legacy: super::General = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.terminal_shell, super::TerminalShell::Auto);
+        assert!(legacy.keep_terminals_in_background);
+
+        let updated = super::General {
+            terminal_shell: super::TerminalShell::Pwsh,
+            keep_terminals_in_background: false,
+            ..legacy
+        };
+        let json = serde_json::to_string(&updated).unwrap();
+        let restored: super::General = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.terminal_shell, super::TerminalShell::Pwsh);
+        assert!(!restored.keep_terminals_in_background);
     }
 }

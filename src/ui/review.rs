@@ -107,11 +107,24 @@ impl Workspace {
         cx.notify();
     }
 
-    fn toggle_review_collapse(&mut self, area: Area, cx: &mut Context<Self>) {
-        if !self.review_collapsed.remove(&area) {
-            self.review_collapsed.insert(area);
+    fn select_review_area(&mut self, area: Area, cx: &mut Context<Self>) {
+        if self.review_area != area {
+            self.review_area = area;
+            self.panels.file_scroll.set_offset(point(px(0.), px(0.)));
+            cx.notify();
         }
-        cx.notify();
+    }
+
+    fn active_review_area(&self) -> Area {
+        if self.view.files.iter().any(|f| f.area == self.review_area) {
+            return self.review_area;
+        }
+        for area in [Area::Working, Area::Staged, Area::Untracked] {
+            if self.view.files.iter().any(|f| f.area == area) {
+                return area;
+            }
+        }
+        self.review_area
     }
 
     fn commit_message_agents(&self) -> Vec<Agent> {
@@ -138,16 +151,18 @@ impl Workspace {
             return;
         };
         if self.view.files.is_empty() {
-            window.push_notification(
-                notification::Notification::info("当前工作区没有可生成提交说明的变更"),
+            self.push_notice(
+                notices::NoticeLevel::Info,
+                "当前工作区没有可生成提交说明的变更",
                 cx,
             );
             return;
         }
         let agents = self.commit_message_agents();
         if agents.is_empty() {
-            window.push_notification(
-                notification::Notification::warning("请先在设置中启用至少一个可用的 AI 供应商"),
+            self.push_notice(
+                notices::NoticeLevel::Warning,
+                "请先在设置中启用至少一个可用的 AI 供应商",
                 cx,
             );
             return;
@@ -175,22 +190,22 @@ impl Workspace {
                             s.message
                                 .update(cx, |input, cx| input.set_value(text, w, cx));
                         }
-                        w.push_notification(
-                            notification::Notification::success(format!(
+                        s.push_notice_titled(
+                            notices::NoticeLevel::Success,
+                            "AI 提交说明",
+                            format!(
                                 "已由 {} 基于{}生成提交说明",
                                 generated.agent.name(),
                                 generated.scope_label
-                            ))
-                            .title("AI 提交说明"),
+                            ),
                             cx,
                         );
                     }
                     Err(err) => {
-                        w.push_notification(
-                            notification::Notification::error(format!(
-                                "生成提交说明失败（{err:#}）"
-                            ))
-                            .title("AI 提交说明"),
+                        s.push_notice_titled(
+                            notices::NoticeLevel::Error,
+                            "AI 提交说明",
+                            format!("生成提交说明失败（{err:#}）"),
                             cx,
                         );
                     }
@@ -685,40 +700,160 @@ impl Workspace {
                 },
             ));
         }
-        let mut files = col().id("git-files").relative().px_3().pb_2().gap_2();
-        for area in [Area::Staged, Area::Working, Area::Untracked] {
-            let group: Vec<(usize, &Change)> = v
-                .files
-                .iter()
-                .enumerate()
-                .filter(|(_, f)| f.area == area)
-                .collect();
-            if !group.is_empty() {
-                files = files.child(self.review_group(area, group, workspace_id, surfaces, cx));
-            }
-        }
+        let active_area = self.active_review_area();
+        let groups: Vec<(Area, Vec<(usize, &Change)>)> = [Area::Staged, Area::Working, Area::Untracked]
+            .into_iter()
+            .filter_map(|area| {
+                let items: Vec<(usize, &Change)> = v
+                    .files
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, f)| f.area == area)
+                    .collect();
+                (!items.is_empty()).then_some((area, items))
+            })
+            .collect();
+        let active_group = groups
+            .iter()
+            .find(|(area, _)| *area == active_area)
+            .or_else(|| groups.first());
         let compact = viewport_h < 680.;
-        let files_max_h = if v.file.is_some() {
-            let chrome_h = if compact { 275. } else { 315. };
-            let middle_h = (viewport_h - chrome_h).max(200.);
-            (middle_h * 0.36).clamp(76., 250.)
+        let list_max_h = v.file.is_some().then(|| {
+            let chrome_h = if compact { 320. } else { 360. };
+            let middle_h = (viewport_h - chrome_h).max(180.);
+            (middle_h * 0.38).clamp(112., 256.)
+        });
+        let card_border = if active_area == Area::Staged {
+            surfaces.positive.opacity(0.32)
         } else {
-            260.
+            surfaces.line
         };
-        panel
-            .children(self.review_batch_bar(workspace_id, surfaces, cx))
+
+        let tabs_bar = row()
+            .flex_shrink_0()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .px_1p5()
+            .py_1()
+            .gap_1()
+            .bg(surfaces.inset)
+            .border_b_1()
+            .border_color(surfaces.line)
             .child(
-                scroll_edges::VerticalScroll::new(files)
-                    .track_scroll(&self.panels.file_scroll)
-                    .max_h(px(files_max_h))
-                    .scrollbar(),
+                row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1()
+                    .children(groups.iter().map(|(area, items)| {
+                        let area = *area;
+                        let count = items.len();
+                        let selected = area == active_area;
+                        let accent = area_accent(area, surfaces);
+                        Button::new(SharedString::from(format!("review-area-tab-{area:?}")))
+                            .ghost()
+                            .xsmall()
+                            .h(px(26.))
+                            .px_1p5()
+                            .rounded(px(7.))
+                            .cursor_pointer()
+                            .border_1()
+                            .border_color(if selected {
+                                if area == Area::Staged {
+                                    surfaces.positive.opacity(0.32)
+                                } else {
+                                    surfaces.accent_edge
+                                }
+                            } else {
+                                transparent_black()
+                            })
+                            .when(selected, |b| {
+                                b.bg(if area == Area::Staged {
+                                    surfaces.positive.opacity(0.11)
+                                } else {
+                                    surfaces.tint
+                                })
+                            })
+                            .child(
+                                row()
+                                    .gap_1()
+                                    .child(
+                                        div().size(px(6.)).rounded_full().flex_shrink_0().bg(accent),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(if selected {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(if selected {
+                                                cx.theme().foreground
+                                            } else {
+                                                surfaces.soft
+                                            })
+                                            .child(area.title()),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_1p5()
+                                            .py(px(0.5))
+                                            .rounded_full()
+                                            .bg(accent.opacity(if selected { 0.18 } else { 0.11 }))
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .font_family(MONO)
+                                            .text_color(accent)
+                                            .child(count.to_string()),
+                                    ),
+                            )
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                s.select_review_area(area, cx);
+                            }))
+                    })),
             )
+            .children(self.review_batch_actions(workspace_id, surfaces, cx));
+
+        let files_card = active_group.map(|(area, items)| {
+            let area = *area;
+            let file_rows = col().id("git-files").relative().p_1().gap(px(2.)).children(
+                items
+                    .iter()
+                    .map(|(i, f)| self.review_file(*i, f, workspace_id, surfaces, cx)),
+            );
+            let mut scroll = scroll_edges::VerticalScroll::new(file_rows)
+                .track_scroll(&self.panels.file_scroll)
+                .scrollbar();
+            scroll = if let Some(max_h) = list_max_h {
+                scroll.max_h(px(max_h))
+            } else {
+                scroll.flex_1()
+            };
+            col()
+                .id(SharedString::from(format!("review-group-{area:?}")))
+                .mx_3()
+                .mb_2()
+                .when(list_max_h.is_some(), |c| c.flex_shrink_0())
+                .when(list_max_h.is_none(), |c| c.flex_1().min_h_0())
+                .rounded(px(11.))
+                .border_1()
+                .border_color(card_border)
+                .bg(surfaces.preview)
+                .overflow_hidden()
+                .child(tabs_bar)
+                .child(self.review_area_toolbar(area, items, workspace_id, surfaces, cx))
+                .child(scroll)
+        });
+
+        panel
+            .children(files_card)
             .when_some(v.file.as_ref(), |d, f| {
                 d.child(self.review_preview(f, compact, surfaces, cx))
             })
     }
 
-    fn review_batch_bar(
+    fn review_batch_actions(
         &self,
         workspace_id: Option<&str>,
         surfaces: &Surfaces,
@@ -744,28 +879,11 @@ impl Workspace {
                 .filter(|f| f.area == Area::Staged)
                 .map(|f| f.path.clone())
                 .collect();
-            let total_checked = checked_items.len();
             let busy = self.is_processing() || self.tx.is_none();
             row()
-                .flex_shrink_0()
-                .mx_3()
-                .mb_1p5()
-                .px_2p5()
-                .py_1p5()
-                .gap_1p5()
                 .flex_wrap()
-                .rounded(px(10.))
-                .bg(surfaces.tint)
-                .border_1()
-                .border_color(surfaces.accent_edge)
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(cx.theme().foreground)
-                        .child(format!("已选 {total_checked} 项")),
-                )
-                .child(div().flex_1())
+                .items_center()
+                .gap_1()
                 .when_some(
                     workspace_id.filter(|_| !unstaged_paths.is_empty()),
                     |r, wid| {
@@ -869,42 +987,7 @@ impl Workspace {
         })
     }
 
-    fn review_group(
-        &self,
-        area: Area,
-        group: Vec<(usize, &Change)>,
-        workspace_id: Option<&str>,
-        surfaces: &Surfaces,
-        cx: &Context<Self>,
-    ) -> Stateful<Div> {
-        let collapsed = self.review_collapsed.contains(&area);
-        let card_border = if area == Area::Staged {
-            surfaces.positive.opacity(0.32)
-        } else {
-            surfaces.line
-        };
-        col()
-            .id(SharedString::from(format!("review-group-{area:?}")))
-            .w_full()
-            .flex_shrink_0()
-            .rounded(px(11.))
-            .border_1()
-            .border_color(card_border)
-            .bg(surfaces.preview)
-            .overflow_hidden()
-            .child(self.review_group_header(area, &group, workspace_id, surfaces, cx))
-            .when(!collapsed, |card| {
-                card.child(
-                    col().flex_shrink_0().p_1().gap(px(2.)).children(
-                        group
-                            .into_iter()
-                            .map(|(i, f)| self.review_file(i, f, workspace_id, surfaces, cx)),
-                    ),
-                )
-            })
-    }
-
-    fn review_group_header(
+    fn review_area_toolbar(
         &self,
         area: Area,
         group: &[(usize, &Change)],
@@ -913,18 +996,11 @@ impl Workspace {
         cx: &Context<Self>,
     ) -> Div {
         let count = group.len();
-        let collapsed = self.review_collapsed.contains(&area);
         let checked_in_group = group
             .iter()
             .filter(|(_, f)| self.review_selected.contains(*f))
             .count();
-        let all_checked = checked_in_group == count;
-        let accent = area_accent(area, surfaces);
-        let header_bg = if area == Area::Staged {
-            surfaces.positive.opacity(0.08)
-        } else {
-            surfaces.inset
-        };
+        let all_checked = checked_in_group == count && count > 0;
         let group_paths: Vec<String> = group.iter().map(|(_, f)| f.path.clone()).collect();
         let bulk_action = workspace_id.map(|wid| {
             if area == Area::Staged {
@@ -944,64 +1020,65 @@ impl Workspace {
             }
         });
         row()
-            .h(px(32.))
+            .h(px(30.))
             .flex_shrink_0()
             .px_2()
             .gap_1p5()
-            .bg(header_bg)
-            .when(collapsed, |r| r.rounded(px(10.)))
-            .when(!collapsed, |r| {
-                r.rounded_t(px(10.))
-                    .border_b_1()
-                    .border_color(surfaces.line)
-            })
+            .justify_between()
+            .border_b_1()
+            .border_color(surfaces.line.opacity(0.65))
             .child(
                 row()
-                    .id(SharedString::from(format!("group-toggle-{area:?}")))
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
                     .gap_1p5()
-                    .cursor_pointer()
-                    .tooltip(move |w, cx| {
-                        Tooltip::new(if collapsed {
-                            "点击展开本组"
-                        } else {
-                            "点击折叠本组"
-                        })
-                        .build(w, cx)
-                    })
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        s.toggle_review_collapse(area, cx);
-                    }))
                     .child(
-                        Icon::new(if collapsed {
-                            IconName::ChevronRight
-                        } else {
-                            IconName::ChevronDown
-                        })
-                        .with_size(px(13.))
-                        .text_color(surfaces.sub),
-                    )
-                    .child(div().size(px(7.)).rounded_full().flex_shrink_0().bg(accent))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(cx.theme().foreground)
-                            .child(area.title()),
-                    )
-                    .child(
-                        div()
+                        Button::new(SharedString::from(format!("group-check-{area:?}")))
+                            .ghost()
+                            .xsmall()
+                            .h(px(22.))
                             .px_1p5()
-                            .py(px(1.))
-                            .rounded_full()
-                            .bg(accent.opacity(0.14))
-                            .text_size(px(11.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .font_family(MONO)
-                            .text_color(accent)
-                            .child(count.to_string()),
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .when(all_checked, |b| b.bg(surfaces.tint))
+                            .tooltip(if all_checked {
+                                "取消全选本组"
+                            } else {
+                                "全选本组（支持 Shift 连选）"
+                            })
+                            .child(
+                                row()
+                                    .gap_1p5()
+                                    .child(check_box(
+                                        if all_checked {
+                                            CheckState::Checked
+                                        } else {
+                                            CheckState::Unchecked
+                                        },
+                                        surfaces,
+                                        cx,
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .font_weight(if all_checked {
+                                                FontWeight::MEDIUM
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(if all_checked {
+                                                cx.theme().ring
+                                            } else {
+                                                surfaces.soft
+                                            })
+                                            .child(if all_checked {
+                                                "取消全选"
+                                            } else {
+                                                "全选"
+                                            }),
+                                    ),
+                            )
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                s.toggle_review_group(area, cx);
+                            })),
                     )
                     .when(checked_in_group > 0, |r| {
                         r.child(
@@ -1016,42 +1093,6 @@ impl Workspace {
                                 .child(format!("已选 {checked_in_group}")),
                         )
                     }),
-            )
-            .child(
-                Button::new(SharedString::from(format!("group-check-{area:?}")))
-                    .ghost()
-                    .xsmall()
-                    .h(px(22.))
-                    .px_1p5()
-                    .rounded(px(6.))
-                    .when(all_checked, |b| b.bg(surfaces.tint))
-                    .tooltip(if all_checked {
-                        "取消全选本组"
-                    } else {
-                        "全选本组（支持 Shift 连选）"
-                    })
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .font_weight(if all_checked {
-                                FontWeight::MEDIUM
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(if all_checked {
-                                cx.theme().ring
-                            } else {
-                                surfaces.sub
-                            })
-                            .child(if all_checked {
-                                "取消全选"
-                            } else {
-                                "全选"
-                            }),
-                    )
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        s.toggle_review_group(area, cx);
-                    })),
             )
             .when_some(bulk_action, |r, (icon, label, tip, cmd)| {
                 let is_staged = area == Area::Staged;
@@ -1119,32 +1160,45 @@ impl Workspace {
             })
             .child(
                 col()
-                    .rounded(px(12.))
-                    .bg(surfaces.inset)
-                    .border_1()
-                    .border_color(surfaces.line)
-                    .px_2p5()
-                    .pt_1p5()
-                    .pb_1p5()
-                    .gap_1()
+                    .gap_1p5()
                     .child(
                         row()
+                            .items_center()
                             .justify_between()
                             .gap_2()
-                            .child(div().text_size(px(11.)).text_color(surfaces.mut_fg).child(
-                                if has_staged {
-                                    "提交说明 · 将基于已暂存变更生成"
-                                } else if !v.files.is_empty() {
-                                    "提交说明 · 将基于工作区变更生成"
-                                } else {
-                                    "提交说明"
-                                },
-                            ))
+                            .child(
+                                row()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(surfaces.soft)
+                                            .child("提交说明"),
+                                    )
+                                    .when(has_staged || !v.files.is_empty(), |r| {
+                                        r.child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(px(11.))
+                                                .text_color(surfaces.mut_fg)
+                                                .child(if has_staged {
+                                                    "· 基于已暂存变更"
+                                                } else {
+                                                    "· 基于工作区变更"
+                                                }),
+                                        )
+                                    }),
+                            )
                             .child(self.ai_commit_button("review-ai-generate", cx)),
                     )
                     .child(
                         Textarea::new(&self.review_message)
-                            .appearance(false)
                             .aria_label("审查提交说明")
                             .disabled(self.is_processing() || self.review_ai_generating),
                     ),
@@ -1261,12 +1315,11 @@ impl Workspace {
                                 .rounded(px(7.))
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(hover_bg))
-                                .on_click(move |_, window, cx| {
+                                .on_click(move |_, _, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(hash.clone()));
-                                    window.push_notification(
-                                        notification::Notification::info(format!(
-                                            "已复制提交哈希 {hash}"
-                                        )),
+                                    notices::push_global_notice(
+                                        notices::NoticeLevel::Success,
+                                        format!("已复制提交哈希 {hash}"),
                                         cx,
                                     );
                                 })

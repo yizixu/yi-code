@@ -10,12 +10,11 @@ pub(in crate::ui) struct FailedCliCreation {
 }
 
 pub(in crate::ui) struct CliConfigJob {
-    pub(in crate::ui) workspace_id: String,
+    pub(in crate::ui) creation: Option<Value>,
     pub(in crate::ui) sender: Option<String>,
     pub(in crate::ui) pending: VecDeque<ConfigPair>,
     pub(in crate::ui) reply: tokio::sync::oneshot::Sender<Result<Value>>,
     pub(in crate::ui) first_message_id: Option<Uuid>,
-    pub(in crate::ui) from_new: bool,
 }
 
 pub(in crate::ui) fn is_permission_key(key: &str) -> bool {
@@ -257,7 +256,7 @@ impl Chats {
         else {
             return;
         };
-        if job.from_new {
+        if job.creation.is_some() {
             if let Some(chat) = self.tasks.get_mut(slug) {
                 chat.send_on_connect = false;
             }
@@ -276,14 +275,7 @@ impl Chats {
             return Ok(());
         };
         let queues = self.queues.as_mut().map_err(|error| anyhow!("{error}"))?;
-        if let Some(mut queue) = queues.get(slug).cloned() {
-            let before = queue.len();
-            queue.retain(|item| item.id != message_id);
-            if queue.len() != before {
-                queues.replace(slug, queue)?;
-            }
-        }
-        Ok(())
+        queues.rollback_dispatch(slug, message_id)
     }
 
     pub(in crate::ui) fn drive_cli_job(&mut self, slug: &str) {
@@ -294,7 +286,10 @@ impl Chats {
             if chat.phase != Phase::Idle || chat.cli_job.is_none() {
                 return;
             }
-            if chat.cli_job.as_ref().is_some_and(|job| job.from_new)
+            if chat
+                .cli_job
+                .as_ref()
+                .is_some_and(|job| job.creation.is_some())
                 && (chat.drive_defaults() || chat.cli_job.is_none())
             {
                 return;
@@ -305,25 +300,20 @@ impl Chats {
                 .and_then(|job| job.pending.pop_front());
             let Some(pair) = next else {
                 let job = chat.cli_job.take().expect("cli_job checked");
-                if job.from_new && chat.send_on_connect(&mut self.queues, slug) {
+                if job.creation.is_some() && chat.send_on_connect(&mut self.queues, slug) {
                     chat.transcript.sync(&chat.entries, true);
                 }
                 let config = chat_config_json(chat);
                 let status = live_status_str(chat, &self.queues, slug);
-                let value = if job.from_new {
-                    let mut body = json!({
-                        "session_id": slug,
-                        "workspace_id": job.workspace_id,
-                        "status": status,
-                        "config": config,
-                    });
+                let value = if let Some(mut body) = job.creation {
+                    body["status"] = json!(status);
+                    body["config"] = config;
                     if let Some(message_id) = job.first_message_id {
                         let queued = self.queues.as_ref().is_ok_and(|queues| {
                             queues
                                 .get(slug)
                                 .is_some_and(|queue| queue.iter().any(|item| item.id == message_id))
                         });
-                        body["message_id"] = json!(message_id);
                         body["state"] = json!(if queued { "queued" } else { "submitted" });
                     }
                     body
@@ -380,10 +370,43 @@ impl Chats {
             }
         }
     }
+}
 
-    pub(in crate::ui) fn cli_session(&self, task: &Conversation, workspace: &str) -> Value {
-        let chat = self.tasks.get(&task.slug);
-        let status = match self.session_status(task) {
+impl Workspace {
+    fn session_has_draft(&self, slug: &str, cx: &App) -> bool {
+        let chat = self.chats.tasks.get(slug);
+        if chat.is_some_and(|chat| {
+            !chat.draft_attachments.is_empty() || chat.attachment_import.is_some()
+        }) {
+            return true;
+        }
+        if !self.cli_host && task(&self.view).is_some_and(|current| current.slug == slug) {
+            return !self.chats.input.read(cx).value().trim().is_empty();
+        }
+        self.ui_state
+            .drafts
+            .get(slug)
+            .is_some_and(|text| !text.trim().is_empty())
+            || chat.is_some_and(|chat| !chat.draft.trim().is_empty())
+    }
+
+    fn session_queue_count(&self, slug: &str) -> usize {
+        self.chats
+            .queues
+            .as_ref()
+            .ok()
+            .and_then(|queues| queues.get(slug))
+            .map_or(0, VecDeque::len)
+    }
+
+    pub(in crate::ui) fn cli_session(
+        &self,
+        task: &Conversation,
+        workspace: &str,
+        cx: &App,
+    ) -> Value {
+        let chat = self.chats.tasks.get(&task.slug);
+        let status = match self.chats.session_status(task) {
             SessionStatus::Approval => "awaiting_approval",
             SessionStatus::Question => "awaiting_answer",
             SessionStatus::Failed => "failed",
@@ -396,16 +419,27 @@ impl Chats {
         };
         json!({
             "id": task.slug, "name": task.name, "workspace_id": workspace,
-            "agent": task.agent.name(), "provider_session_id": self.session_id(task),
+            "helper_for": task.helper_for,
+            "side_chat": task.side_chat,
+            "agent": task.agent.name(), "provider_session_id": self.chats.session_id(task),
+            "queue_count": self.session_queue_count(&task.slug),
+            "pending_approvals": chat.map_or(0, |chat| chat.permissions.len()),
+            "pending_questions": chat.map_or(0, |chat| chat.questions.len()),
+            "has_draft": self.session_has_draft(&task.slug, cx),
             "status": if task.archived { "archived" } else { status },
             "closed": task.closed, "draft": task.draft,
             "error": chat.and_then(|chat| chat.error.as_ref().or(chat.queue_error.as_ref())),
         })
     }
 
-    pub(in crate::ui) fn cli_session_details(&self, task: &Conversation, workspace: &str) -> Value {
-        let mut result = self.cli_session(task, workspace);
-        if let Some(chat) = self.tasks.get(&task.slug) {
+    pub(in crate::ui) fn cli_session_details(
+        &self,
+        task: &Conversation,
+        workspace: &str,
+        cx: &App,
+    ) -> Value {
+        let mut result = self.cli_session(task, workspace, cx);
+        if let Some(chat) = self.chats.tasks.get(&task.slug) {
             result["config"] = chat_config_json(chat);
             result["approvals"] = json!(
                 chat.permissions
@@ -421,12 +455,61 @@ impl Chats {
         result
     }
 
+    pub(in crate::ui) fn session_archive_blocker(
+        &self,
+        slug: &str,
+        cx: &App,
+    ) -> Option<&'static str> {
+        if self.ui_state.background_sessions.contains_key(slug) {
+            return Some("后台会话正在接回");
+        }
+        if let Some(chat) = self.chats.tasks.get(slug) {
+            if !chat.permissions.is_empty() {
+                return Some("有待审批操作");
+            }
+            if !chat.questions.is_empty() {
+                return Some("有待回答的问题");
+            }
+            if chat.active_turn.is_some() || chat.phase.is_running() {
+                return Some("会话运行中");
+            }
+            if chat.cli_job.is_some() || !matches!(chat.phase, Phase::Idle | Phase::Offline) {
+                return Some("会话正在连接或配置");
+            }
+            if chat.message_replies.has_pending() {
+                return Some("有尚未确认的消息");
+            }
+        }
+        if self.chats.queues.is_err() {
+            return Some("无法读取待发队列");
+        }
+        if self
+            .chats
+            .queues
+            .as_ref()
+            .is_ok_and(|queues| queues.has_target(slug))
+        {
+            return Some("有待处理的协作任务");
+        }
+        if self.session_queue_count(slug) > 0 {
+            return Some("有排队消息");
+        }
+        self.session_has_draft(slug, cx)
+            .then_some("有未发送的草稿或附件")
+    }
+}
+
+impl Chats {
     pub(in crate::ui) fn cli_read(&self, id: &str, limit: usize) -> Result<Value> {
         let chat = self
             .tasks
             .get(id)
             .context("会话历史尚未加载，请先执行 session connect")?;
         ensure!(!chat.phase.is_opening(), "会话正在连接或加载历史");
+        Ok(Value::Array(Self::recent_messages(chat, limit)))
+    }
+
+    fn recent_messages(chat: &Chat, limit: usize) -> Vec<Value> {
         let mut messages: Vec<_> = chat
             .entries
             .iter()
@@ -442,7 +525,7 @@ impl Chats {
             .take(limit.clamp(1, 100))
             .collect();
         messages.reverse();
-        Ok(json!(messages))
+        messages
     }
 
     pub(in crate::ui) fn cli_reply_status(&self, id: &str, message: Uuid) -> Result<Value> {
@@ -543,23 +626,24 @@ impl Chats {
     pub(in crate::ui) fn cli_config_batch(
         &mut self,
         id: &str,
-        workspace_id: &str,
         pairs: Vec<ConfigPair>,
         sender: Option<&str>,
     ) -> Result<tokio::sync::oneshot::Receiver<Result<Value>>> {
         let chat = self.tasks.get(id).context("请先连接会话")?;
-        ensure!(chat.phase == Phase::Idle, "会话当前无法修改选项");
+        ensure!(
+            chat.phase == Phase::Idle || chat.phase.is_opening(),
+            "会话当前无法修改选项"
+        );
         ensure!(chat.cli_job.is_none(), "该会话正在应用另一项配置，请稍候");
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.start_cli_config_job(
             id,
             CliConfigJob {
-                workspace_id: workspace_id.to_owned(),
+                creation: None,
                 sender: sender.map(str::to_owned),
                 pending: VecDeque::from(pairs),
                 reply: tx,
                 first_message_id: None,
-                from_new: false,
             },
         );
         self.drive_cli_job(id);
@@ -577,6 +661,119 @@ impl Chats {
 }
 
 impl Workspace {
+    fn helper_result(&self, slug: &str) -> Option<HelperResult> {
+        let chat = self.chats.tasks.get(slug)?;
+        if chat.active_turn.is_some() || !matches!(chat.phase, Phase::Idle | Phase::Offline) {
+            return None;
+        }
+        let (_, _, session) = self.view.library.session_workspace(slug)?;
+        if session.archived || session.helper_for.is_none() {
+            return None;
+        }
+        let replies = chat.message_replies.completed_results(slug)?;
+        let messages = Chats::recent_messages(chat, 100);
+        if replies.is_empty() && messages.is_empty() {
+            return None;
+        }
+        Some(HelperResult {
+            slug: slug.to_owned(),
+            messages,
+            replies,
+        })
+    }
+
+    pub(in crate::ui) fn with_archive_results(&self, command: Command) -> Command {
+        let slugs = match &command {
+            Command::Archive(slug, true) => std::slice::from_ref(slug),
+            Command::ArchiveSessions(slugs, true) => slugs.as_slice(),
+            _ => return command,
+        };
+        let results: Vec<_> = slugs
+            .iter()
+            .filter_map(|slug| self.helper_result(slug))
+            .collect();
+        if results.is_empty() {
+            return command;
+        }
+        Command::ArchiveWithResults {
+            slugs: slugs.to_vec(),
+            results: results.into(),
+            automatic: false,
+        }
+    }
+
+    pub(in crate::ui) fn defer_helper_archive(
+        &mut self,
+        results: &[HelperResult],
+        cx: &mut Context<Self>,
+    ) {
+        let delay = if results.iter().any(|result| {
+            self.chats
+                .tasks
+                .get(&result.slug)
+                .is_some_and(|chat| chat.helper_retry_after.is_some())
+        }) {
+            Duration::from_secs(60)
+        } else {
+            Duration::from_secs(2)
+        };
+        let retry_at = Instant::now() + delay;
+        for result in results {
+            if let Some(chat) = self.chats.tasks.get_mut(&result.slug)
+                && chat.helper_finished
+            {
+                chat.helper_retry_after = Some(retry_at);
+            }
+        }
+        cx.spawn(async move |this, cx| {
+            while let Some(remaining) = retry_at.checked_duration_since(Instant::now()) {
+                cx.background_executor()
+                    .timer(remaining.max(Duration::from_millis(1)))
+                    .await;
+            }
+            let _ = this.update(cx, |s, cx| s.archive_finished_helpers(cx));
+        })
+        .detach();
+    }
+
+    pub(in crate::ui) fn archive_finished_helpers(&mut self, cx: &mut Context<Self>) {
+        if self.pending_command.is_some() || self.pending_cli.is_some() {
+            return;
+        }
+        let mut results = Vec::new();
+        let now = Instant::now();
+        for (slug, chat) in &self.chats.tasks {
+            if !chat.helper_finished
+                || chat.helper_retry_after.is_some_and(|at| at > now)
+                || chat.error.is_some()
+                || chat.queue_error.is_some()
+                || self
+                    .chats
+                    .queues
+                    .as_ref()
+                    .is_ok_and(|queues| queues.awaiting_callbacks(slug))
+                || task(&self.view).is_some_and(|current| current.slug == *slug)
+                || self.session_archive_blocker(slug, cx).is_some()
+            {
+                continue;
+            }
+            if let Some(result) = self.helper_result(slug) {
+                results.push(result);
+            }
+        }
+        if !results.is_empty() {
+            let slugs = results.iter().map(|result| result.slug.clone()).collect();
+            self.run(
+                Command::ArchiveWithResults {
+                    slugs,
+                    results: results.into(),
+                    automatic: true,
+                },
+                cx,
+            );
+        }
+    }
+
     pub(in crate::ui) fn rollback_cli_creation(
         &mut self,
         slug: String,
@@ -709,36 +906,34 @@ impl Workspace {
         &mut self,
         id: &str,
         text: String,
+        mut callback: Option<crate::store::CallbackRequest>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<Value> {
-        let queues = self
-            .chats
-            .queues
-            .as_mut()
-            .map_err(|error| anyhow::anyhow!("{error}"))?;
-        let mut queue = queues.get(id).cloned().unwrap_or_default();
-        let was_empty = queue.is_empty();
-        let message = Uuid::new_v4();
-        queue.push_back(QueuedMessage {
-            id: message,
-            text,
-            attachments: Attachments::default(),
-        });
-        queues.replace(id, queue)?;
+        if let Some(request) = &mut callback {
+            request.resume = self
+                .chats
+                .tasks
+                .get(id)
+                .is_none_or(|chat| !chat.phase.is_running());
+        }
+        let queues = self.chats.message_queues()?;
+        let was_empty = queues.get(id).is_none();
+        let (message, mut body) = queues.dispatch(id, text, callback)?;
         if was_empty {
             self.resume_cli_queue(id, w, cx);
+            if self.chats.session_offline(id) {
+                self.drive_notifications(w, cx);
+            }
         }
         let queued = self.chats.queues.as_ref().is_ok_and(|queues| {
             queues
                 .get(id)
                 .is_some_and(|queue| queue.iter().any(|item| item.id == message))
         });
-        let mut body = json!({
-            "session_id": id,
-            "message_id": message,
-            "state": if queued { "queued" } else { "submitted" },
-        });
+        if !queued {
+            body["state"] = json!("submitted");
+        }
         if let Some(chat) = self.chats.tasks.get(id) {
             body["status"] = json!(live_status_str(chat, &self.chats.queues, id));
             let config = chat_config_json(chat);
@@ -755,11 +950,16 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self
-            .chats
-            .queues
-            .as_ref()
-            .is_ok_and(|queues| queues.get(id).is_some())
+        let Ok(queues) = &self.chats.queues else {
+            return;
+        };
+        if queues.get(id).is_none()
+            || (queues.notification_first(id)
+                && !self
+                    .view
+                    .library
+                    .session_workspace(id)
+                    .is_some_and(|(_, _, session)| session.is_open()))
         {
             return;
         }
@@ -802,6 +1002,7 @@ mod tests {
                 &session.slug,
                 VecDeque::from([QueuedMessage {
                     id: message_id,
+                    notification: false,
                     text: "重启后待发送".into(),
                     attachments: Attachments::default(),
                 }]),
@@ -815,15 +1016,48 @@ mod tests {
             workspace.chats.queues = Ok(store.open_message_queues().unwrap());
             workspace
         });
-        workspace.read_with(cx, |workspace, _| {
+        workspace.read_with(cx, |workspace, cx| {
             let chats = &workspace.chats;
             assert!(!chats.tasks.contains_key(&session.slug));
             let status = chats.cli_reply_status(&session.slug, message_id).unwrap();
             assert_eq!(status["state"], "queued");
+            let summary = workspace.cli_session(session, "", cx);
+            assert_eq!(status["session_status"], summary["status"]);
+            assert_eq!(summary["queue_count"], 1);
+            assert_eq!(summary["pending_approvals"], 0);
+            assert_eq!(summary["pending_questions"], 0);
+            assert_eq!(summary["has_draft"], false);
             assert_eq!(
-                status["session_status"],
-                chats.cli_session(session, "")["status"]
+                workspace.session_archive_blocker(&session.slug, cx),
+                Some("有排队消息")
             );
+        });
+        workspace.update(cx, |workspace, cx| {
+            let slug = &session.slug;
+            let mut archived = session.clone();
+            archived.archived = true;
+            workspace.ui_state.set_draft(slug, "已保存的文字草稿");
+            let details = workspace.cli_session_details(&archived, "scratch", cx);
+            assert_eq!(details["status"], "archived");
+            assert_eq!(details["queue_count"], 1);
+            assert_eq!(details["has_draft"], true);
+            workspace.chats.cli_dequeue(slug, message_id).unwrap();
+            assert!(workspace.session_archive_blocker(slug, cx).is_some());
+            workspace.ui_state.set_draft(slug, "");
+            assert!(workspace.session_archive_blocker(slug, cx).is_none());
+            let chat = workspace.chats.tasks.entry(slug.clone()).or_default();
+            chat.draft_attachments = DraftAttachment::restored(Attachments {
+                files: vec![crate::attachment::FileAttachment {
+                    name: "草稿.txt".into(),
+                    uri: "file:///draft.txt".into(),
+                }],
+                ..Default::default()
+            });
+            assert_eq!(
+                workspace.cli_session(session, "scratch", cx)["has_draft"],
+                true
+            );
+            assert!(workspace.session_archive_blocker(slug, cx).is_some());
         });
     }
 

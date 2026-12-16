@@ -227,6 +227,51 @@ pub fn codebuddy_command() -> Result<Command> {
     bail!("未发现 CodeBuddy CLI")
 }
 
+pub fn pi_npm_package_dir(prefix: &Path) -> PathBuf {
+    prefix.join("node_modules/@mariozechner/pi-coding-agent")
+}
+
+pub fn pi_npm_entry(prefix: &Path) -> PathBuf {
+    pi_npm_package_dir(prefix).join("dist/cli.js")
+}
+
+pub fn pi_npm_package_healthy(prefix: &Path) -> bool {
+    pi_npm_entry(prefix).is_file()
+        && pi_npm_package_dir(prefix).join("package.json").is_file()
+}
+
+pub fn pi_npm_prefix() -> Result<PathBuf> {
+    if let Ok(shim) = executable("pi.cmd")
+        && let Some(prefix) = shim.parent()
+        && pi_npm_package_healthy(prefix)
+    {
+        return Ok(prefix.to_path_buf());
+    }
+    let prefix = npm_global_prefix()?;
+    ensure!(
+        pi_npm_package_healthy(&prefix),
+        "找不到完整的 Pi npm 安装"
+    );
+    Ok(prefix)
+}
+
+pub fn pi_command() -> Result<Command> {
+    if let Ok(exe) = executable("pi.exe") {
+        return Ok(command(&exe));
+    }
+    if let Ok(prefix) = pi_npm_prefix() {
+        let mut cmd = command(&executable("node.exe")?);
+        cmd.arg(pi_npm_entry(&prefix));
+        return Ok(cmd);
+    }
+    if let Ok(shim) = executable("pi.cmd") {
+        let mut cmd = command(&executable("cmd.exe")?);
+        cmd.args(["/d", "/s", "/c"]).arg(shim);
+        return Ok(cmd);
+    }
+    bail!("未发现 Pi CLI")
+}
+
 pub enum InteractiveConsoleOutcome {
     Exited(std::process::ExitStatus),
     Completed,

@@ -1,5 +1,7 @@
 use super::*;
-use crate::file_preview::{self, Content, PdfPreview};
+use crate::file_preview::{
+    self, Content, OfficePreview, PdfPreview, PresentationPreview, SpreadsheetPreview,
+};
 use gpui::component::{
     clipboard::Clipboard,
     input::{Editor, EditorState, Position},
@@ -37,6 +39,14 @@ impl FilePreview {
         };
         preview.refresh(cx);
         preview
+    }
+
+    pub(super) fn reveal_line(&mut self, line: u32, cx: &mut Context<Self>) {
+        self.line = Some(line);
+        if self.is_markdown() {
+            self.show_markdown_source = true;
+        }
+        cx.notify();
     }
 
     fn is_markdown(&self) -> bool {
@@ -86,57 +96,62 @@ impl FilePreview {
             .min_w_0()
             .px(px(SIDE_PANEL_INSET))
             .child(
-                TextView::new(state)
-                    .markdown_extensions(super::math::extensions())
-                    .min_w_0()
-                    .overflow_hidden()
-                    .py_3()
-                    .scrollable(true)
-                    .selectable(true)
-                    .style(
-                        TextViewStyle::default()
-                            .table(StyleRefinement::default().bg(cx.theme().secondary)),
-                    )
-                    .code_block_actions(|block, _, _| {
-                        Clipboard::new("copy-markdown-code")
-                            .value(block.code())
-                            .small()
-                            .tooltip("复制代码")
-                            .accessibility_label("复制代码")
-                    })
-                    .image_source(move |source| {
-                        let url = Url::options()
-                            .base_url(image_base.as_ref())
-                            .parse(source)
-                            .ok();
-                        if let Some(url) = url {
+                super::appearance::markdown_accent(
+                    TextView::new(state)
+                        .markdown_extensions(super::math::extensions())
+                        .min_w_0()
+                        .overflow_hidden()
+                        .py_3()
+                        .scrollable(true)
+                        .selectable(true)
+                        .style(
+                            TextViewStyle::default()
+                                .table(StyleRefinement::default().bg(cx.theme().secondary))
+                                .table_head(super::appearance::markdown_table_head_style(cx)),
+                        )
+                        .code_block_actions(|block, _, _| {
+                            Clipboard::new("copy-markdown-code")
+                                .value(block.code())
+                                .small()
+                                .tooltip("复制代码")
+                                .accessibility_label("复制代码")
+                        })
+                        .image_source(move |source| {
+                            let url = Url::options()
+                                .base_url(image_base.as_ref())
+                                .parse(source)
+                                .ok();
+                            if let Some(url) = url {
+                                match url.scheme() {
+                                    "file" => {
+                                        if let Ok(path) = url.to_file_path() {
+                                            return ImageSource::from(path);
+                                        }
+                                    }
+                                    "http" | "https" => return ImageSource::from(url.to_string()),
+                                    _ => {}
+                                }
+                            }
+                            ImageSource::from(|_: &mut Window, _: &mut App| None)
+                        })
+                        .on_link_click(move |target, _, _, cx| {
+                            let Ok(url) = Url::options().base_url(base_url.as_ref()).parse(target)
+                            else {
+                                return;
+                            };
                             match url.scheme() {
-                                "file" => {
+                                "http" | "https" => cx.open_url(url.as_str()),
+                                "file" if !target.starts_with('#') => {
                                     if let Ok(path) = url.to_file_path() {
-                                        return ImageSource::from(path);
+                                        let _ =
+                                            preview.update(cx, |_, cx| cx.emit(OpenPreview(path)));
                                     }
                                 }
-                                "http" | "https" => return ImageSource::from(url.to_string()),
                                 _ => {}
                             }
-                        }
-                        ImageSource::from(|_: &mut Window, _: &mut App| None)
-                    })
-                    .on_link_click(move |target, _, _, cx| {
-                        let Ok(url) = Url::options().base_url(base_url.as_ref()).parse(target)
-                        else {
-                            return;
-                        };
-                        match url.scheme() {
-                            "http" | "https" => cx.open_url(url.as_str()),
-                            "file" if !target.starts_with('#') => {
-                                if let Ok(path) = url.to_file_path() {
-                                    let _ = preview.update(cx, |_, cx| cx.emit(OpenPreview(path)));
-                                }
-                            }
-                            _ => {}
-                        }
-                    }),
+                        }),
+                    cx,
+                ),
             )
     }
 
@@ -165,23 +180,34 @@ impl FilePreview {
         cx.notify();
     }
 
-    fn pdf_pager(&self, pdf: &PdfPreview, cx: &Context<Self>) -> Div {
-        let page_button = |id, label, icon, index: Option<u32>| {
-            let pdf = pdf.clone();
-            Button::new(id)
-                .ghost()
-                .small()
-                .icon(icon)
-                .tooltip(label)
-                .accessibility_label(label)
-                .disabled(self.loading || index.is_none())
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    if let Some(index) = index {
-                        let pdf = pdf.clone();
-                        view.load(move || pdf.page(index).map(Content::Pdf), cx);
-                    }
-                }))
-        };
+    fn page_controls(
+        &self,
+        id_prefix: &'static str,
+        label: String,
+        prev_label: &'static str,
+        next_label: &'static str,
+        has_prev: bool,
+        has_next: bool,
+        on_prev: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+        on_next: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+        cx: &Context<Self>,
+    ) -> Div {
+        let prev_btn = Button::new(SharedString::from(format!("{id_prefix}-previous")))
+            .ghost()
+            .small()
+            .icon(IconName::ChevronLeft)
+            .tooltip(prev_label)
+            .accessibility_label(prev_label)
+            .disabled(self.loading || !has_prev)
+            .on_click(cx.listener(move |view, _, _, cx| on_prev(view, cx)));
+        let next_btn = Button::new(SharedString::from(format!("{id_prefix}-next")))
+            .ghost()
+            .small()
+            .icon(IconName::ChevronRight)
+            .tooltip(next_label)
+            .accessibility_label(next_label)
+            .disabled(self.loading || !has_next)
+            .on_click(cx.listener(move |view, _, _, cx| on_next(view, cx)));
         row()
             .justify_center()
             .flex_shrink_0()
@@ -189,22 +215,146 @@ impl FilePreview {
             .py_1()
             .border_t_1()
             .border_color(cx.theme().border)
-            .child(page_button(
-                "pdf-previous",
-                "上一页",
-                IconName::ChevronLeft,
-                pdf.index.checked_sub(1),
-            ))
-            .child(hint(
-                format!("第 {} 页，共 {} 页", pdf.index + 1, pdf.count),
-                cx,
-            ))
-            .child(page_button(
-                "pdf-next",
-                "下一页",
-                IconName::ChevronRight,
-                (pdf.index + 1 < pdf.count).then_some(pdf.index + 1),
-            ))
+            .child(prev_btn)
+            .child(hint(label, cx))
+            .child(next_btn)
+    }
+
+    fn pdf_pager(&self, pdf: &PdfPreview, is_word: bool, cx: &Context<Self>) -> Div {
+        let wrap = move |page: PdfPreview| {
+            if is_word {
+                Content::Office(OfficePreview::Word(page))
+            } else {
+                Content::Pdf(page)
+            }
+        };
+        let prev = pdf.index.checked_sub(1);
+        let next = (pdf.index + 1 < pdf.count).then_some(pdf.index + 1);
+        let pdf_prev = pdf.clone();
+        let pdf_next = pdf.clone();
+        self.page_controls(
+            if is_word { "word" } else { "pdf" },
+            format!("第 {} 页，共 {} 页", pdf.index + 1, pdf.count),
+            "上一页",
+            "下一页",
+            prev.is_some(),
+            next.is_some(),
+            move |view, cx| {
+                if let Some(index) = prev {
+                    let pdf = pdf_prev.clone();
+                    view.load(move || pdf.page(index).map(wrap), cx);
+                }
+            },
+            move |view, cx| {
+                if let Some(index) = next {
+                    let pdf = pdf_next.clone();
+                    view.load(move || pdf.page(index).map(wrap), cx);
+                }
+            },
+            cx,
+        )
+    }
+
+    fn presentation_pager(&self, deck: &PresentationPreview, cx: &Context<Self>) -> Div {
+        let prev = deck.index.checked_sub(1);
+        let next = (deck.index + 1 < deck.count).then_some(deck.index + 1);
+        let deck_prev = deck.clone();
+        let deck_next = deck.clone();
+        self.page_controls(
+            "pptx",
+            format!("第 {} 张，共 {} 张", deck.index + 1, deck.count),
+            "上一张",
+            "下一张",
+            prev.is_some(),
+            next.is_some(),
+            move |view, cx| {
+                if let Some(index) = prev {
+                    let deck = deck_prev.clone();
+                    view.load(
+                        move || {
+                            deck.slide(index)
+                                .map(|d| Content::Office(OfficePreview::Presentation(d)))
+                        },
+                        cx,
+                    );
+                }
+            },
+            move |view, cx| {
+                if let Some(index) = next {
+                    let deck = deck_next.clone();
+                    view.load(
+                        move || {
+                            deck.slide(index)
+                                .map(|d| Content::Office(OfficePreview::Presentation(d)))
+                        },
+                        cx,
+                    );
+                }
+            },
+            cx,
+        )
+    }
+
+    fn spreadsheet_tabs(&self, sheet: &SpreadsheetPreview, cx: &Context<Self>) -> Stateful<Div> {
+        let theme = cx.theme();
+        let tabs = sheet.sheets.iter().enumerate().map(|(idx, tab)| {
+            let active = idx == sheet.active;
+            let name = tab.name.clone();
+            let tip = name.clone();
+            let sheet_clone = sheet.clone();
+            Button::new(("xlsx-sheet-tab", idx))
+                .ghost()
+                .xsmall()
+                .h(px(24.))
+                .px_2()
+                .rounded(px(6.))
+                .flex_shrink_0()
+                .disabled(self.loading || active)
+                .when(active, |b| {
+                    b.bg(theme.secondary)
+                        .border_1()
+                        .border_color(theme.border)
+                })
+                .tooltip(tip)
+                .child(
+                    div()
+                        .max_w(px(140.))
+                        .truncate()
+                        .text_xs()
+                        .font_weight(if active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if active {
+                            theme.foreground
+                        } else {
+                            theme.muted_foreground
+                        })
+                        .child(name),
+                )
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    let sheet = sheet_clone.clone();
+                    view.load(
+                        move || {
+                            sheet
+                                .select_sheet(idx)
+                                .map(|s| Content::Office(OfficePreview::Spreadsheet(s)))
+                        },
+                        cx,
+                    );
+                }))
+        });
+        row()
+            .id("xlsx-sheet-tabs")
+            .flex_shrink_0()
+            .overflow_x_scroll()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .border_t_1()
+            .border_color(theme.border)
+            .children(tabs)
     }
 }
 
@@ -244,7 +394,7 @@ impl Render for FilePreview {
                             EditorState::new(window, cx)
                                 .language(preview_language(&self.path))
                                 .default_value(text.clone())
-                                .soft_wrap(true)
+                                .soft_wrap(false)
                         })
                     });
                     if let Some(line) = self.line.take() {
@@ -275,7 +425,26 @@ impl Render for FilePreview {
             Some(Ok(Content::Image(image))) => content.child(preview_image("图片预览", image)),
             Some(Ok(Content::Pdf(pdf))) => content
                 .child(preview_image("PDF 页面", &pdf.image))
-                .child(self.pdf_pager(pdf, cx)),
+                .child(self.pdf_pager(pdf, false, cx)),
+            Some(Ok(Content::Office(OfficePreview::Word(pdf)))) => content
+                .child(preview_image("Word 页面", &pdf.image))
+                .child(self.pdf_pager(pdf, true, cx)),
+            Some(Ok(Content::Office(OfficePreview::Presentation(deck)))) => content
+                .child(preview_image("幻灯片", &deck.image))
+                .child(self.presentation_pager(deck, cx)),
+            Some(Ok(Content::Office(OfficePreview::Spreadsheet(sheet)))) => {
+                let body = match &sheet.image {
+                    Some(image) => content.child(preview_image("工作表", image)),
+                    None => content.child(status("此工作表为空", cx)),
+                };
+                body.when(sheet.truncated, |d| {
+                    d.child(div().px_3().py_1().child(hint(
+                        "表格较大，仅预览前部区域；完整内容请用默认应用打开",
+                        cx,
+                    )))
+                })
+                .child(self.spreadsheet_tabs(sheet, cx))
+            }
         }
     }
 }

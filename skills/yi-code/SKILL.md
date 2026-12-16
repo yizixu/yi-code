@@ -1,0 +1,33 @@
+---
+name: yi-code
+description: 在 yi-code 中查找工作区、模型和会话，操作工作台，管理群聊协作、Bot 或记忆时使用。
+---
+
+# 操作 yi-code 工作台
+
+用 `yi_status` 读取调用者身份 `identity`。`status` 描述前台窗口，用户可能已切到别处。用 `yi_catalog` 查工作区 ID，用 `yi_provider_models` 查供应商实际提供的模型 ID 和参数。
+
+## 会话和 Bot
+
+- 用 `yi_session_list` 的 `parent` 精确查找指定父会话的直接协助，可叠加 `workspace`、`side_chat` 和 `archived`。用 `queue_count`、`pending_approvals`、`pending_questions`、`has_draft` 检查待办。用 `yi_session_read` 读已加载的历史或已保存的协助记录。
+- 用 `yi_session_create` 一次传入智能体、模型和首条任务 `text`。默认使用调用者的工作区。向已有会话追加任务用 `yi_session_send`。
+- 独立会话异步派发时给 `yi_session_create` 或 `yi_session_send` 传 `notify: true`。检查 `notify_registered`，保留 `session_id`、`message_id` 和 `notification_id`，然后可以结束当前轮次，继续接受用户消息。
+- 多任务合并汇报时传相同的 `batch` 名称，自动启用回传。收到全部派发回执后调用一次 `yi_session_batch_close`，例如 `{"batch":"review"}`。核对 `task_count`。工作台会在所有任务完成、失败或取消后自动发起一轮汇总。收批后可复用名称。
+- 收到 `yi.session.result` 时按原消息 ID 核对各项结果，向用户汇报，避免自动回信或重复派发。需要核实详情时用 `yi_session_wait`，将 `session_id` 传给 `id`。需要人工审批或回答时交给用户。
+- 用 `yi_bot_list` 查全局 Bot。`yi_bot_run` 会启动该 Bot 的预设任务。它和 `yi_session_create` 都返回 `helper_for` 和 `side_chat`。后台协助会话在最后一轮成功且队列清空后自动归档，仍可查询结果。
+
+## 群聊和记忆
+
+- 群成员用 `yi_group_list` 查所在群，`yi_group_show` 查成员 slug，`yi_group_read` 查公开发言。当前轮次中用 `yi_group_send` 的 `to` 指定成员。需要用户决策时用 `@我 正文` 提醒。
+- 用 `yi_memory_search` 搜索目标记忆。用 `yi_memory_write` 新增，更新时附带刚查到的 `index`。跨项目偏好用 `global`，当前项目规范用 `project`，当前 Bot 专属信息用 `self`。其他目标用 `memory targets` 查 `project:KEY` 或 Bot UUID。每份记忆上限 200 行。
+
+## 低频命令
+
+PowerShell 中通过 `& $env:YI_CODE_CLI <命令> --json` 调用，先核对 `ok` 再读取 `result`。用 `& $env:YI_CODE_CLI <命令> --help` 查参数。只执行用户授权的操作，审批交给用户。
+
+- `session list --parent <会话ID> --archived` 查询指定会话发起的全部协助。`session archive <ID1> [ID2 ...]` 批量归档后检查 `archived` 和 `skipped` 中的逐项原因。手动归档有结果的协助会话后仍可查回执。
+- 恢复归档会话用 `session restore <ID>`，加载历史用 `session connect <ID>`，调整模型用 `session config <ID> --model <值>`。
+- `session queue` 查看待发消息，`session resume` 继续暂停队列，`panel open side-chat` 打开侧聊。
+- CLI 的 `session new` 和 `session send` 用 `--notify` 登记回传，或用 `--batch review` 汇总多项任务，最后执行 `session batch-close review`。
+- `group wait <群ID> <轮次ID> --timeout 0` 查询群聊进度。群资料、草稿和成员管理交给用户。
+- 工作树、变更、文件和面板操作分别查 `workspace`、`git`、`file`、`panel` 的帮助。

@@ -143,6 +143,33 @@ def enqueue(text):
     mouse_click(ui.control("加入队列"))
 
 
+def check_step_plan():
+    send("更新任务步骤")
+    visible("正在接入拖动排序。")
+    turn_finished()
+    card = ui.control("任务计划", "Group")
+    card.wait("exists")
+    visible("任务进度 · 1 / 3")
+    visible("已完成 · 构建拖动排序引擎")
+    visible("进行中 · 为侧栏、标签和队列接入拖动排序")
+    visible("待处理 · 验证排序结果")
+    assert card.rectangle().bottom <= ui.control("聊天消息", "Edit").rectangle().top
+    win32gui.SendMessage(ui.hwnd, win32con.WM_MOUSEMOVE, 0, win32api.MAKELONG(80, 90))
+    ui.window.child_window(control_type="ToolTip").wait_not("visible")
+    capture("step-plan")
+    mouse_click(ui.control("收起任务计划"))
+    ui.control("展开任务计划").wait("exists")
+    visible("为侧栏、标签和队列接入拖动排序")
+    mouse_click(ui.control("隐藏任务卡片"))
+    card.wait_not("exists")
+    send("完成任务步骤")
+    visible("全部 3 项任务已完成")
+    turn_finished()
+    ui.control("展开任务计划").wait("exists")
+    mouse_click(ui.control("隐藏任务卡片"))
+    card.wait_not("exists")
+
+
 def check_question_cards(task):
     def answers():
         return [entry["answered"] for entry in events(task) if "answered" in entry]
@@ -607,8 +634,8 @@ def main():
         # The toolbar shares a draggable Windows caption. Its buttons must still
         # receive client mouse events for clicks and hover tooltips.
         handle = ui.window.handle
-        refresh = ui.control("刷新（F5）").rectangle().mid_point()
-        client = win32gui.ScreenToClient(handle, (refresh.x, refresh.y))
+        right_toggle = ui.window.child_window(title_re="^(展开|收起)右侧栏$", control_type="Button").rectangle().mid_point()
+        client = win32gui.ScreenToClient(handle, (right_toggle.x, right_toggle.y))
         tooltip = ui.window.child_window(control_type="ToolTip")
 
         def toolbar_hovered():
@@ -617,7 +644,7 @@ def main():
 
         ui.wait(toolbar_hovered)
         assert win32gui.SendMessage(
-            handle, win32con.WM_NCHITTEST, 0, win32api.MAKELONG(refresh.x, refresh.y)
+            handle, win32con.WM_NCHITTEST, 0, win32api.MAKELONG(right_toggle.x, right_toggle.y)
         ) == win32con.HTCLIENT
         capture("toolbar-hover")
         win32gui.SendMessage(handle, win32con.WM_MOUSEMOVE, 0, win32api.MAKELONG(80, client[1]))
@@ -652,6 +679,8 @@ def main():
         visible("-timeout = 10\n+timeout = 30")
         capture("tools")
         checks["markdown_and_tool_tree"] = True
+        check_step_plan()
+        checks["step_plan"] = True
         check_general_and_steering(first)
         checks["general_and_steering"] = True
         check_question_cards(first)
@@ -788,6 +817,18 @@ def main():
                 assert win32event.WaitForSingleObject(handle, 0) == win32event.WAIT_TIMEOUT, pid
             ui.close_app()
             for pid, handle in zip(pids, handles):
+                assert win32event.WaitForSingleObject(handle, 0) == win32event.WAIT_TIMEOUT, pid
+            assert not (Path(first["dir"]) / "关窗审批.txt").exists()
+            ui.proc, ui.window = ui.open_app()
+            visible("等待审批")
+            ui.control("允许一次").wait("exists enabled")
+            assert len(calls(first, "session/prompt")) == n_before and not calls(first, "session/load")
+            assert saved_queue(first) == pending
+            ui.click("取消本轮")
+            turn_finished()
+            visible("队列已暂停 · 2 条")
+            ui.close_app()
+            for pid, handle in zip(pids, handles):
                 assert win32event.WaitForSingleObject(handle, 5000) == win32con.WAIT_OBJECT_0, pid
         finally:
             for handle in handles:
@@ -797,7 +838,8 @@ def main():
         checks["window_close"] = {
             "former_peer_pid": first_pid,
             "former_child_pid": helper,
-            "both_exited": True,
+            "pending_approval_reattached": True,
+            "both_exited_after_cancel_and_close": True,
         }
         history = fixture / (first["slug"] + ".history")
         earlier_turns = "".join(json.dumps(f"长会话测试 {i + 1}") + "\n" for i in range(150))

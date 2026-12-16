@@ -1,20 +1,22 @@
+pub mod worker;
+
 use crate::{
-    command::{assign_job, executable, process_job},
-    terminal::{CELL_H, CELL_W, Emulator, Screen, TerminalTheme},
+    shells::{DetectedShell, TerminalShell},
+    terminal::{Emulator, Screen, TerminalTheme},
 };
 use anyhow::{Context, Result, ensure};
 use ghostty_vt::key::{Action, Encoder, Event, Key, Mods};
-use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::{
-    io::{Read, Write},
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
+    path::PathBuf,
+    sync::{Arc, mpsc as std_mpsc},
+    time::{Duration, Instant},
 };
 use tokio::{
     sync::{mpsc, oneshot, watch},
-    time::{MissedTickBehavior, interval},
+    time::{MissedTickBehavior, interval, timeout},
 };
+use uuid::Uuid;
+use worker::{ClientMsg, Open, ServerMsg};
 
 #[derive(Clone, Default)]
 pub struct Update {
@@ -65,116 +67,303 @@ impl Channel {
     }
 }
 
+enum StopMode {
+    Detach,
+    Terminate,
+}
+
+enum LaunchMode {
+    Spawn {
+        dir: PathBuf,
+        shell: Option<DetectedShell>,
+        preferred: TerminalShell,
+        state_path: PathBuf,
+    },
+    Attach,
+}
+
+enum RunOutcome {
+    Detached,
+    Exited(String),
+}
+
 pub struct Session {
+    pub worker_id: Uuid,
+    pub shell: TerminalShell,
+    pub shell_name: String,
     pub channel: Channel,
     pub size: watch::Sender<(u16, u16)>,
     pub updates: watch::Receiver<Update>,
     pub theme: watch::Sender<TerminalTheme>,
-    _stop: oneshot::Sender<()>,
+    stop: Option<oneshot::Sender<StopMode>>,
+    stopped_ack: Option<std_mpsc::Receiver<()>>,
 }
 
 impl Session {
-    pub fn start(dir: PathBuf, theme: TerminalTheme) -> Self {
+    pub fn start(
+        dir: PathBuf,
+        theme: TerminalTheme,
+        shell: Option<DetectedShell>,
+        preferred: TerminalShell,
+        state_path: PathBuf,
+    ) -> Self {
+        let worker_id = Uuid::new_v4();
+        let shell_kind = shell.as_ref().map_or(preferred, |detected| detected.kind);
+        let shell_name = shell
+            .as_ref()
+            .map_or_else(|| preferred.label(), |detected| detected.name)
+            .to_owned();
+        Self::launch(
+            worker_id,
+            shell_kind,
+            shell_name,
+            theme,
+            LaunchMode::Spawn {
+                dir,
+                shell,
+                preferred,
+                state_path,
+            },
+        )
+    }
+
+    pub fn attach(
+        worker_id: Uuid,
+        theme: TerminalTheme,
+        shell: TerminalShell,
+        shell_name: String,
+    ) -> Self {
+        Self::launch(worker_id, shell, shell_name, theme, LaunchMode::Attach)
+    }
+
+    fn launch(
+        worker_id: Uuid,
+        shell: TerminalShell,
+        shell_name: String,
+        theme: TerminalTheme,
+        mode: LaunchMode,
+    ) -> Self {
         let (input, keys) = mpsc::channel(256);
         let (size, dimensions) = watch::channel((80, 24));
         let (updates, receiver) = watch::channel(Update::default());
         let (theme, appearance) = watch::channel(theme);
         let (stop, stopped) = oneshot::channel();
-        std::thread::spawn(move || {
-            let result = tokio::runtime::Builder::new_current_thread()
-                .enable_time()
-                .build()
-                .context("无法启动终端线程")
-                .and_then(|runtime| {
-                    runtime.block_on(run(&dir, keys, dimensions, appearance, &updates, stopped))
-                });
-            let message = result.unwrap_or_else(|error| format!("{error:#}"));
-            updates.send_modify(|update| update.status = Status::Exited(message));
-        });
+        let (ack_tx, ack_rx) = std_mpsc::channel();
+        std::thread::Builder::new()
+            .name("terminal-client".into())
+            .spawn(move || {
+                let result = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .context("无法启动终端线程")
+                    .and_then(|runtime| {
+                        runtime.block_on(run(
+                            worker_id,
+                            mode,
+                            keys,
+                            dimensions,
+                            appearance,
+                            &updates,
+                            stopped,
+                        ))
+                    });
+                match result {
+                    Ok(RunOutcome::Detached) => {}
+                    Ok(RunOutcome::Exited(message)) => {
+                        updates.send_modify(|update| update.status = Status::Exited(message));
+                    }
+                    Err(error) => {
+                        let message = format!("{error:#}");
+                        updates.send_modify(|update| update.status = Status::Exited(message));
+                    }
+                }
+                let _ = ack_tx.send(());
+            })
+            .expect("无法创建终端客户端线程");
         Self {
+            worker_id,
+            shell,
+            shell_name,
             channel: Channel(input),
             size,
             updates: receiver,
             theme,
-            _stop: stop,
+            stop: Some(stop),
+            stopped_ack: Some(ack_rx),
+        }
+    }
+
+    pub fn detach(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(StopMode::Detach);
+        }
+    }
+
+    pub fn terminate(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(StopMode::Terminate);
+        }
+    }
+
+    pub fn wait_stopped(&mut self, deadline: Instant) {
+        if let Some(ack) = self.stopped_ack.take() {
+            let _ = ack.recv_timeout(deadline.saturating_duration_since(Instant::now()));
         }
     }
 }
 
-fn pty_size((cols, rows): (u16, u16)) -> PtySize {
-    PtySize {
-        cols,
-        rows,
-        pixel_width: cols * CELL_W as u16,
-        pixel_height: rows * CELL_H as u16,
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(StopMode::Terminate);
+        }
     }
 }
 
 async fn run(
-    dir: &Path,
+    worker_id: Uuid,
+    mode: LaunchMode,
     mut keys: mpsc::Receiver<Input>,
     mut dimensions: watch::Receiver<(u16, u16)>,
     mut theme: watch::Receiver<TerminalTheme>,
     updates: &watch::Sender<Update>,
-    mut stopped: oneshot::Receiver<()>,
-) -> Result<String> {
-    let mut command = CommandBuilder::new(executable("powershell.exe")?);
-    command.args(["-NoLogo", "-NoProfile"]);
-    // Keep the normalized key in the UI, but give PowerShell a regular Windows path.
-    command.cwd(dunce::simplified(dir));
+    mut stopped: oneshot::Receiver<StopMode>,
+) -> Result<RunOutcome> {
     let mut size = *dimensions.borrow_and_update();
+    let initial_size = size;
+    let mut pending_stop: Option<StopMode> = None;
+    let pipe = {
+        let connect_fut = async move {
+            match mode {
+                LaunchMode::Spawn {
+                    dir,
+                    shell,
+                    preferred,
+                    state_path,
+                } => {
+                    let detected = match shell {
+                        Some(detected) => detected,
+                        None => crate::shells::resolve(preferred)?,
+                    };
+                    let open = Open {
+                        dir,
+                        shell_path: detected.path,
+                        shell_name: detected.name.to_owned(),
+                        args: detected.args.iter().map(|s| (*s).to_owned()).collect(),
+                        env: detected
+                            .env
+                            .iter()
+                            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                            .collect(),
+                        cols: initial_size.0,
+                        rows: initial_size.1,
+                        state_path,
+                    };
+                    worker::connect_new(worker_id, open).await
+                }
+                LaunchMode::Attach => worker::connect_existing(worker_id).await,
+            }
+        };
+
+        tokio::pin!(connect_fut);
+        loop {
+            tokio::select! {
+                connected = &mut connect_fut => break connected?,
+                stop = &mut stopped, if pending_stop.is_none() => {
+                    let mode = stop.unwrap_or(StopMode::Terminate);
+                    if matches!(mode, StopMode::Terminate) {
+                        return Ok(RunOutcome::Exited("终端已关闭".into()));
+                    }
+                    pending_stop = Some(mode);
+                }
+            }
+        }
+    };
+
+    let (mut pipe_reader, mut pipe_writer) = tokio::io::split(pipe);
+    if matches!(pending_stop, Some(StopMode::Detach)) {
+        let _ = worker::write_client_msg(&mut pipe_writer, &ClientMsg::Detach).await;
+        let _ = timeout(Duration::from_secs(2), async {
+            while let Ok(msg) = worker::read_server_msg(&mut pipe_reader).await {
+                if matches!(msg, ServerMsg::Detached) {
+                    break;
+                }
+            }
+        })
+        .await;
+        return Ok(RunOutcome::Detached);
+    }
+
     let mut emulator = Emulator::new(size.0, size.1, *theme.borrow_and_update())?;
     let mut encoder = Encoder::new()?;
     let mut event = Event::new()?;
-    let job = process_job().context("无法创建终端进程作业")?;
-    let pair = native_pty_system()
-        .openpty(pty_size(size))
-        .context("无法创建 Windows 伪终端")?;
-    let mut reader = pair.master.try_clone_reader()?;
-    let mut writer = pair.master.take_writer()?;
-    let (output, mut frames) = mpsc::channel(32);
-    std::thread::spawn(move || {
-        let mut buffer = [0; 8192];
-        while let Ok(n @ 1..) = reader.read(&mut buffer) {
-            if output.blocking_send(buffer[..n].to_vec()).is_err() {
-                // ConPTY may flush its final frame while the master is closing.
-                let _ = std::io::copy(&mut reader, &mut std::io::sink());
-                break;
-            }
-        }
-    });
-    let mut child = pair
-        .slave
-        .spawn_command(command)
-        .context("无法启动 PowerShell")?;
-    drop(pair.slave);
-    if let Err(error) = child
-        .as_raw_handle()
-        .context("缺少 PowerShell 进程句柄")
-        .and_then(|process| assign_job(&job, process).context("无法管理 PowerShell 进程"))
-    {
-        let _ = child.kill();
-        return Err(error);
-    }
-    let (input, mut writes) = mpsc::channel::<Vec<u8>>(256);
-    std::thread::spawn(move || {
-        while let Some(bytes) = writes.blocking_recv() {
-            if writer.write_all(&bytes).is_err() {
-                break;
-            }
-        }
-    });
     let mut tick = interval(Duration::from_millis(16));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut dirty = true;
-    let result = loop {
+    let mut dirty = false;
+    let mut server_msg = Box::pin(worker::read_server_msg(&mut pipe_reader));
+
+    loop {
         tokio::select! {
-            _ = &mut stopped => break Ok("终端已关闭".into()),
-            frame = frames.recv() => {
-                let Some(bytes) = frame else { break Ok("终端已退出".into()) };
-                let reply = emulator.feed(&bytes);
-                queue_write(&input, reply)?;
-                dirty = true;
+            stop = &mut stopped => {
+                drop(server_msg);
+                match stop.unwrap_or(StopMode::Terminate) {
+                    StopMode::Detach => {
+                        let _ = worker::write_client_msg(&mut pipe_writer, &ClientMsg::Detach).await;
+                        let _ = timeout(Duration::from_secs(2), async {
+                            while let Ok(msg) = worker::read_server_msg(&mut pipe_reader).await {
+                                if matches!(msg, ServerMsg::Detached) {
+                                    break;
+                                }
+                            }
+                        })
+                        .await;
+                        return Ok(RunOutcome::Detached);
+                    }
+                    StopMode::Terminate => {
+                        let _ = timeout(
+                            Duration::from_millis(500),
+                            worker::write_client_msg(&mut pipe_writer, &ClientMsg::Terminate),
+                        )
+                        .await;
+                        return Ok(RunOutcome::Exited("终端已关闭".into()));
+                    }
+                }
+            }
+            msg = &mut server_msg => {
+                drop(server_msg);
+                match msg {
+                    Ok(ServerMsg::History { cols, rows, data }) => {
+                        let remote = (cols.max(2), rows.max(2));
+                        if size != remote {
+                            emulator.resize(remote.0, remote.1)?;
+                            size = remote;
+                        }
+                        if !data.is_empty() {
+                            // 回放历史时不回传 PtyWrite 响应，避免重复触发终端查询输入。
+                            let _ = emulator.feed(&data);
+                        }
+                        dirty = true;
+                    }
+                    Ok(ServerMsg::Output(bytes)) => {
+                        let reply = emulator.feed(&bytes);
+                        if !reply.is_empty() {
+                            worker::write_client_msg(&mut pipe_writer, &ClientMsg::Input(reply)).await?;
+                        }
+                        dirty = true;
+                    }
+                    Ok(ServerMsg::Exited(reason)) => {
+                        if let Ok(screen) = emulator.screen() {
+                            updates.send_replace(Update {
+                                screen: Some(Arc::new(screen)),
+                                status: Status::Exited(reason.clone()),
+                            });
+                        }
+                        return Ok(RunOutcome::Exited(reason));
+                    }
+                    Ok(ServerMsg::Detached) => return Ok(RunOutcome::Detached),
+                    Err(_) => return Ok(RunOutcome::Exited("终端连接已断开".into())),
+                }
+                server_msg = Box::pin(worker::read_server_msg(&mut pipe_reader));
             }
             _ = tick.tick() => {
                 if dirty {
@@ -184,15 +373,20 @@ async fn run(
                     });
                     dirty = false;
                 }
-                if let Some(status) = child.try_wait()? {
-                    break Ok(format!("终端已退出（{}）", status.exit_code()));
-                }
             }
             change = dimensions.changed() => {
                 change?;
                 let next = *dimensions.borrow_and_update();
                 if size != next {
-                    resize(&*pair.master, &mut emulator, next)?;
+                    worker::write_client_msg(
+                        &mut pipe_writer,
+                        &ClientMsg::Resize {
+                            cols: next.0,
+                            rows: next.1,
+                        },
+                    )
+                    .await?;
+                    emulator.resize(next.0, next.1)?;
                     size = next;
                     dirty = true;
                 }
@@ -203,7 +397,9 @@ async fn run(
                 dirty = true;
             }
             key = keys.recv() => {
-                let Some(key) = key else { break Ok("终端已关闭".into()) };
+                let Some(key) = key else {
+                    return Ok(RunOutcome::Exited("终端已关闭".into()));
+                };
                 let bytes = match key {
                     Input::Key { keystroke, repeat } => encode_key(&mut encoder, &mut event, &emulator, keystroke, repeat)?,
                     Input::Text(text) => text.into_bytes(),
@@ -216,29 +412,12 @@ async fn run(
                 };
                 if !bytes.is_empty() {
                     emulator.scroll_to_bottom();
-                    queue_write(&input, bytes)?;
+                    worker::write_client_msg(&mut pipe_writer, &ClientMsg::Input(bytes)).await?;
                     dirty = true;
                 }
             }
         }
-    };
-    // Drain the reader even when output is no longer rendered during shutdown.
-    drop(frames);
-    drop(job);
-    drop(pair.master);
-    result
-}
-
-fn queue_write(input: &mpsc::Sender<Vec<u8>>, bytes: Vec<u8>) -> Result<()> {
-    if !bytes.is_empty() {
-        input.try_send(bytes).context("终端输入队列不可用")?;
     }
-    Ok(())
-}
-
-fn resize(master: &dyn MasterPty, emulator: &mut Emulator, size: (u16, u16)) -> Result<()> {
-    master.resize(pty_size(size)).context("无法调整终端大小")?;
-    emulator.resize(size.0, size.1)
 }
 
 fn encode_key(

@@ -1,7 +1,11 @@
 use super::*;
-use crate::terminal::TerminalTheme;
-use gpui::assets::IconName as Asset;
-use std::{cell::RefCell, ops::Range, rc::Rc};
+use crate::{
+    shells::{DetectedShell, TerminalShell},
+    terminal::TerminalTheme,
+};
+use gpui::{assets::IconName as Asset, component::scroll::ScrollableMask};
+use state_store::{SavedTerminalGroup, SavedTerminalTab};
+use std::{cell::RefCell, collections::BTreeMap, ops::Range, rc::Rc, time::Instant};
 
 pub(super) struct TerminalTab {
     pub(super) id: Uuid,
@@ -17,21 +21,87 @@ pub(super) struct TerminalGroup {
 }
 
 impl TerminalGroup {
-    pub(super) fn spawn_tab(&mut self, dir: PathBuf, theme: TerminalTheme) -> &TerminalTab {
+    pub(super) fn spawn_tab_with_title(
+        &mut self,
+        dir: PathBuf,
+        title: String,
+        theme: TerminalTheme,
+        shell: Option<DetectedShell>,
+        preferred: TerminalShell,
+        state_path: PathBuf,
+    ) -> &TerminalTab {
         self.next_index += 1;
-        let title = if self.next_index == 1 {
-            "PowerShell".to_owned()
-        } else {
-            format!("PowerShell {}", self.next_index)
-        };
         let tab = TerminalTab {
             id: Uuid::new_v4(),
             title,
-            session: Session::start(dir, theme),
+            session: Session::start(dir, theme, shell, preferred, state_path),
         };
         self.tabs.push(tab);
         self.active = self.tabs.len() - 1;
         &self.tabs[self.active]
+    }
+
+    pub(super) fn spawn_tab(
+        &mut self,
+        dir: PathBuf,
+        theme: TerminalTheme,
+        shell: Option<DetectedShell>,
+        preferred: TerminalShell,
+        state_path: PathBuf,
+    ) -> &TerminalTab {
+        self.next_index += 1;
+        let base_title = shell
+            .as_ref()
+            .map_or_else(|| preferred.tab_title(), |detected| detected.tab_title);
+        let title = if self.next_index == 1 {
+            base_title.to_owned()
+        } else {
+            format!("{base_title} {}", self.next_index)
+        };
+        let tab = TerminalTab {
+            id: Uuid::new_v4(),
+            title,
+            session: Session::start(dir, theme, shell, preferred, state_path),
+        };
+        self.tabs.push(tab);
+        self.active = self.tabs.len() - 1;
+        &self.tabs[self.active]
+    }
+
+    pub(super) fn attach_saved_tabs(&mut self, saved: SavedTerminalGroup, theme: TerminalTheme) {
+        if saved.tabs.is_empty() {
+            return;
+        }
+        let had_existing = !self.tabs.is_empty();
+        let mut restored = Vec::with_capacity(saved.tabs.len());
+        for tab in saved.tabs {
+            let shell_name = if tab.shell_name.trim().is_empty() {
+                tab.shell.label().to_owned()
+            } else {
+                tab.shell_name
+            };
+            let title = if tab.title.trim().is_empty() {
+                tab.shell.tab_title().to_owned()
+            } else {
+                tab.title
+            };
+            restored.push(TerminalTab {
+                id: Uuid::new_v4(),
+                title,
+                session: Session::attach(tab.worker_id, theme, tab.shell, shell_name),
+            });
+        }
+        let restored_len = restored.len();
+        self.next_index = self.next_index.max(saved.next_index).max(restored_len);
+        if had_existing {
+            // 用户在异步恢复完成前已手动新开标签时，把恢复的标签放到前面并保持用户当前选中项。
+            let prev = std::mem::replace(&mut self.tabs, restored);
+            self.tabs.extend(prev);
+            self.active += restored_len;
+        } else {
+            self.tabs = restored;
+            self.active = saved.active.min(self.tabs.len().saturating_sub(1));
+        }
     }
 
     pub(super) fn active_tab(&self) -> Option<&TerminalTab> {
@@ -47,11 +117,22 @@ impl TerminalGroup {
         }
     }
 
-    pub(super) fn restart_active(&mut self, dir: PathBuf, theme: TerminalTheme) {
+    pub(super) fn restart_active(
+        &mut self,
+        dir: PathBuf,
+        theme: TerminalTheme,
+        shell: Option<DetectedShell>,
+        preferred: TerminalShell,
+        state_path: PathBuf,
+    ) {
         if let Some(tab) = self.tabs.get_mut(self.active) {
-            tab.session = Session::start(dir, theme);
+            let base_title = shell
+                .as_ref()
+                .map_or_else(|| preferred.tab_title(), |detected| detected.tab_title);
+            tab.title = base_title.to_owned();
+            tab.session = Session::start(dir, theme, shell, preferred, state_path);
         } else {
-            self.spawn_tab(dir, theme);
+            self.spawn_tab(dir, theme, shell, preferred, state_path);
         }
     }
 
@@ -66,6 +147,15 @@ impl TerminalGroup {
             false
         }
     }
+
+    pub(super) fn reorder_slot(&mut self, from: usize, to: usize) -> bool {
+        if !crate::store::move_vec_item(&mut self.tabs, from, to) {
+            return false;
+        }
+        self.active =
+            crate::store::remap_reordered_index(Some(self.active), from, to).unwrap_or(0);
+        true
+    }
 }
 
 fn terminal_theme(cx: &App) -> TerminalTheme {
@@ -78,12 +168,25 @@ fn terminal_theme(cx: &App) -> TerminalTheme {
     }
 }
 
+#[derive(Default, PartialEq, Eq)]
+struct TerminalTabReveal {
+    work_dir: PathBuf,
+    active_id: Option<Uuid>,
+    active_index: usize,
+    tab_count: usize,
+    viewport_px: i32,
+    epoch: u64,
+}
+
 pub(super) struct Pane {
     pub focus: FocusHandle,
     marked: Rc<RefCell<String>>,
     channel: Option<Channel>,
     updates: TerminalUpdate,
     watcher: Option<Task<()>>,
+    tab_scroll: ScrollHandle,
+    tab_reveal: TerminalTabReveal,
+    tab_reveal_epoch: u64,
 }
 
 impl Pane {
@@ -100,7 +203,14 @@ impl Pane {
             channel: None,
             updates: TerminalUpdate::default(),
             watcher: None,
+            tab_scroll: ScrollHandle::new(),
+            tab_reveal: TerminalTabReveal::default(),
+            tab_reveal_epoch: 0,
         }
+    }
+
+    fn bump_tab_reveal(&mut self) {
+        self.tab_reveal_epoch = self.tab_reveal_epoch.wrapping_add(1);
     }
 
     pub(super) fn clear(&mut self) {
@@ -236,6 +346,9 @@ impl Workspace {
         match action {
             T::Open { .. } => {
                 let theme = terminal_theme(cx);
+                let preferred = self.settings.general.terminal_shell;
+                let shell = self.settings.resolve_terminal_shell();
+                let state_path = UiState::path(&self.ui_state_dir);
                 let group = self.terminals.entry(dir.clone()).or_default();
                 let exited = group.active_tab().is_some_and(|tab| {
                     matches!(
@@ -244,9 +357,9 @@ impl Workspace {
                     )
                 });
                 if exited {
-                    group.restart_active(dir.clone(), theme);
+                    group.restart_active(dir.clone(), theme, shell, preferred, state_path);
                 } else if group.tabs.is_empty() {
-                    group.spawn_tab(dir.clone(), theme);
+                    group.spawn_tab(dir.clone(), theme, shell, preferred, state_path);
                 }
                 Ok(json!({"workspace_id": id, "accepted": true}))
             }
@@ -307,6 +420,128 @@ impl Workspace {
         }
     }
 
+    pub(super) fn restore_background_terminals(&mut self, cx: &mut Context<Self>) {
+        if self.ui_state.background_terminals.is_empty() {
+            return;
+        }
+        let saved = std::mem::take(&mut self.ui_state.background_terminals);
+        self.schedule_ui_state_save(cx);
+        cx.spawn(async move |this, cx| {
+            let live = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut live = Vec::new();
+                    for (dir, group) in saved {
+                        let active_worker = group.tabs.get(group.active).map(|tab| tab.worker_id);
+                        let tabs: Vec<SavedTerminalTab> = group
+                            .tabs
+                            .into_iter()
+                            .filter(|tab| crate::stream::worker::is_alive(tab.worker_id))
+                            .collect();
+                        if tabs.is_empty() {
+                            continue;
+                        }
+                        let active = active_worker
+                            .and_then(|id| tabs.iter().position(|tab| tab.worker_id == id))
+                            .unwrap_or(0);
+                        live.push((
+                            dir,
+                            SavedTerminalGroup {
+                                tabs,
+                                active,
+                                next_index: group.next_index,
+                            },
+                        ));
+                    }
+                    live
+                })
+                .await;
+            if live.is_empty() {
+                return;
+            }
+            let _ = this.update(cx, |s, cx| {
+                let theme = terminal_theme(cx);
+                for (dir, group) in live {
+                    s.terminals
+                        .entry(dir.clone())
+                        .or_default()
+                        .attach_saved_tabs(group, theme);
+                    if s.view.work_dir.as_ref() == Some(&dir) {
+                        s.attach_active_terminal(&dir, cx);
+                        s.terminal.bump_tab_reveal();
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn prepare_terminal_shutdown(
+        &mut self,
+    ) -> (bool, BTreeMap<PathBuf, SavedTerminalGroup>) {
+        let keep = self.cli_host || self.settings.general.keep_terminals_in_background;
+        let mut persisted = BTreeMap::new();
+        if keep {
+            for (dir, group) in &self.terminals {
+                let active_id = group.active_tab().map(|tab| tab.id);
+                let mut tabs = Vec::new();
+                let mut active = 0usize;
+                for tab in &group.tabs {
+                    if matches!(
+                        tab.session.updates.borrow().status,
+                        TerminalStatus::Exited(_)
+                    ) {
+                        continue;
+                    }
+                    if Some(tab.id) == active_id {
+                        active = tabs.len();
+                    }
+                    tabs.push(SavedTerminalTab {
+                        worker_id: tab.session.worker_id,
+                        title: tab.title.clone(),
+                        shell: tab.session.shell,
+                        shell_name: tab.session.shell_name.clone(),
+                    });
+                }
+                if !tabs.is_empty() {
+                    persisted.insert(
+                        dir.clone(),
+                        SavedTerminalGroup {
+                            tabs,
+                            active,
+                            next_index: group.next_index,
+                        },
+                    );
+                }
+            }
+        }
+        let previous = std::mem::replace(&mut self.ui_state.background_terminals, persisted);
+        (keep, previous)
+    }
+
+    pub(super) fn finish_terminal_shutdown(&mut self, keep: bool) {
+        let deadline = Instant::now() + Duration::from_secs(if keep { 5 } else { 2 });
+        for group in self.terminals.values_mut() {
+            for tab in &mut group.tabs {
+                let exited = matches!(
+                    tab.session.updates.borrow().status,
+                    TerminalStatus::Exited(_)
+                );
+                if keep && !exited {
+                    tab.session.detach();
+                } else {
+                    tab.session.terminate();
+                }
+            }
+        }
+        for group in self.terminals.values_mut() {
+            for tab in &mut group.tabs {
+                tab.session.wait_stopped(deadline);
+            }
+        }
+    }
+
     pub(super) fn sync_terminal_theme(&self, cx: &App) {
         let theme = terminal_theme(cx);
         for group in self.terminals.values() {
@@ -355,11 +590,74 @@ impl Workspace {
         }));
     }
 
+    pub(super) fn run_script_in_terminal(
+        &mut self,
+        dir: PathBuf,
+        name: String,
+        command: String,
+        activate_panel: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Uuid {
+        let theme = terminal_theme(cx);
+        let preferred = self.settings.general.terminal_shell;
+        let shell = self.settings.resolve_terminal_shell();
+        let state_path = UiState::path(&self.ui_state_dir);
+        let group = self.terminals.entry(dir.clone()).or_default();
+        let tab = group.spawn_tab_with_title(dir.clone(), name, theme, shell, preferred, state_path);
+        let tab_id = tab.id;
+        let channel = tab.session.channel.clone();
+        let mut updates = tab.session.updates.clone();
+
+        if activate_panel && self.view.work_dir.as_ref() == Some(&dir) {
+            self.panels.select(SideTab::Terminal);
+            self.set_right_open(true, w, cx);
+            self.attach_active_terminal(&dir, cx);
+            self.terminal.focus.focus(w, cx);
+            cx.notify();
+        } else if self.view.work_dir.as_ref() == Some(&dir) {
+            self.attach_active_terminal(&dir, cx);
+            cx.notify();
+        }
+
+        let mut normalized = command.replace("\r\n", "\r").replace('\n', "\r");
+        if !normalized.ends_with('\r') {
+            normalized.push('\r');
+        }
+        cx.spawn(async move |_, cx| {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            loop {
+                let status = updates.borrow().status.clone();
+                match status {
+                    TerminalStatus::Running => break,
+                    TerminalStatus::Exited(_) => return,
+                    TerminalStatus::Starting => {
+                        if Instant::now() >= deadline {
+                            return;
+                        }
+                        if updates.changed().await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(120))
+                .await;
+            let _ = channel.send(TerminalInput::Text(normalized));
+        })
+        .detach();
+        tab_id
+    }
+
     pub(super) fn ensure_side_terminal(&mut self, restart: bool, cx: &mut Context<Self>) {
         let Some(dir) = self.view.work_dir.clone() else {
             return;
         };
         let theme = terminal_theme(cx);
+        let preferred = self.settings.general.terminal_shell;
+        let shell = self.settings.resolve_terminal_shell();
+        let state_path = UiState::path(&self.ui_state_dir);
         let group = self.terminals.entry(dir.clone()).or_default();
         if restart
             && group.active_tab().is_some_and(|tab| {
@@ -369,11 +667,12 @@ impl Workspace {
                 )
             })
         {
-            group.restart_active(dir.clone(), theme);
+            group.restart_active(dir.clone(), theme, shell, preferred, state_path);
         } else if group.tabs.is_empty() {
-            group.spawn_tab(dir.clone(), theme);
+            group.spawn_tab(dir.clone(), theme, shell, preferred, state_path);
         }
         self.attach_active_terminal(&dir, cx);
+        self.terminal.bump_tab_reveal();
     }
 
     fn spawn_side_terminal_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -381,11 +680,15 @@ impl Workspace {
             return;
         };
         let theme = terminal_theme(cx);
+        let preferred = self.settings.general.terminal_shell;
+        let shell = self.settings.resolve_terminal_shell();
+        let state_path = UiState::path(&self.ui_state_dir);
         self.terminals
             .entry(dir.clone())
             .or_default()
-            .spawn_tab(dir.clone(), theme);
+            .spawn_tab(dir.clone(), theme, shell, preferred, state_path);
         self.attach_active_terminal(&dir, cx);
+        self.terminal.bump_tab_reveal();
         self.terminal.focus.focus(window, cx);
         cx.notify();
     }
@@ -398,6 +701,7 @@ impl Workspace {
             && group.select(id)
         {
             self.attach_active_terminal(&dir, cx);
+            self.terminal.bump_tab_reveal();
             self.terminal.focus.focus(window, cx);
             cx.notify();
         }
@@ -416,14 +720,32 @@ impl Workspace {
         if empty {
             self.terminals.remove(&dir);
             self.terminal.clear();
+            self.terminal.tab_scroll.set_offset(point(px(0.), px(0.)));
+            self.terminal.tab_reveal = TerminalTabReveal::default();
         } else {
             self.attach_active_terminal(&dir, cx);
+            self.terminal.bump_tab_reveal();
             self.terminal.focus.focus(window, cx);
         }
         cx.notify();
     }
 
-    pub(super) fn side_terminal(&self, cx: &Context<Self>) -> Div {
+    fn reorder_side_terminal_slot(
+        &mut self,
+        dir: &std::path::Path,
+        from: usize,
+        to: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(group) = self.terminals.get_mut(dir)
+            && group.reorder_slot(from, to)
+        {
+            self.terminal.bump_tab_reveal();
+            cx.notify();
+        }
+    }
+
+    pub(super) fn side_terminal(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
         let group = self
             .view
@@ -461,7 +783,16 @@ impl Workspace {
         let Some(active_tab) = group.active_tab() else {
             return col();
         };
+        let work_dir = self.view.work_dir.clone().unwrap();
+        let tab_count = group.tabs.len();
         let active_id = active_tab.id;
+        let active_index = group
+            .tabs
+            .iter()
+            .position(|tab| tab.id == active_id)
+            .unwrap_or(0);
+        let reveal_dir = work_dir.clone();
+        let reveal_epoch = self.terminal.tab_reveal_epoch;
         let session = &active_tab.session;
         let status = &self.terminal.updates.status;
         let exited = matches!(status, TerminalStatus::Exited(_));
@@ -476,6 +807,110 @@ impl Workspace {
         };
         let hover_bg = surfaces.over;
         let soft_fg = surfaces.soft;
+        let term_list_id = drag_sort::SortListId::TerminalTabs(work_dir.clone());
+        let frosted = self.settings.appearance.frosted_glass;
+        let mut term_tab_els = Vec::with_capacity(tab_count);
+        for (tab_index, tab) in group.tabs.iter().enumerate() {
+            let id = tab.id;
+            let selected = id == active_id;
+            let running = matches!(
+                tab.session.updates.borrow().status,
+                TerminalStatus::Running
+            );
+            let title = if selected && exited {
+                format!("{} (已退出)", tab.title)
+            } else {
+                tab.title.clone()
+            };
+            let motion = drag_sort::slot_motion(&term_list_id, tab_index, window, cx);
+            let drag_dir = work_dir.clone();
+            let drag_list = term_list_id.clone();
+            let ghost = drag_sort::GhostSpec {
+                label: SharedString::from(tab.title.clone()),
+                subtitle: None,
+                icon: drag_sort::GhostIcon::StatusDot(running),
+                icon_color: None,
+                size: None,
+                max_height: Some(px(26.)),
+                radius: px(7.),
+                compact: true,
+                frosted,
+            };
+            let tab_el = row()
+                .id(SharedString::from(format!("terminal-tab-{id}")))
+                .h(px(26.))
+                .px_2()
+                .gap_1p5()
+                .flex_shrink_0()
+                .rounded(px(7.))
+                .border_1()
+                .text_xs()
+                .cursor_pointer()
+                .when(selected, |d| {
+                    d.bg(surfaces.tint)
+                        .border_color(surfaces.accent_edge)
+                        .text_color(cx.theme().foreground)
+                        .font_weight(FontWeight::MEDIUM)
+                })
+                .when(!selected, |d| {
+                    d.border_color(transparent_black())
+                        .text_color(surfaces.sub)
+                        .hover(move |s| s.bg(hover_bg).text_color(soft_fg))
+                })
+                .when(tab_count > 1, |d| {
+                    d.on_drag(
+                        drag_sort::DragTerminalTab {
+                            dir: drag_dir,
+                            slot: tab_index,
+                            spec: ghost,
+                        },
+                        move |drag, _, _, cx| {
+                            let mut spec = drag.spec.clone();
+                            spec.size = drag_sort::begin_drag(
+                                drag_list.clone(),
+                                drag_sort::SortAxis::Horizontal,
+                                drag.slot,
+                                cx,
+                            );
+                            drag_sort::DragGhost::spawn(spec, cx)
+                        },
+                    )
+                })
+                .on_click(cx.listener(move |s, _, w, cx| {
+                    s.select_side_terminal_tab(id, w, cx);
+                }))
+                .child(dot(running, cx))
+                .child(div().whitespace_nowrap().child(title))
+                .child(
+                    Button::new(SharedString::from(format!(
+                        "close-terminal-tab-{id}"
+                    )))
+                    .ghost()
+                    .xsmall()
+                    .size(px(16.))
+                    .rounded(px(4.))
+                    .icon(
+                        Icon::new(IconName::Close)
+                            .with_size(px(10.))
+                            .text_color(surfaces.mut_fg),
+                    )
+                    .tooltip("关闭此终端")
+                    .accessibility_label("关闭此终端")
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        cx.stop_propagation();
+                        s.close_side_terminal_tab(id, w, cx);
+                    })),
+                );
+            term_tab_els.push(drag_sort::wrap_animated_tab(tab_el, motion, px(7.), false, cx));
+        }
+
+        let prepaint_term = term_list_id.clone();
+        let move_term = term_list_id.clone();
+        let drop_term = term_list_id;
+        let move_dir = work_dir.clone();
+        let check_dir = work_dir.clone();
+        let drop_dir = work_dir.clone();
+
         col()
             .flex_1()
             .min_h_0()
@@ -486,7 +921,9 @@ impl Workspace {
                 col()
                     .flex_1()
                     .min_h_0()
-                    .rounded_md()
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(surfaces.line)
                     .overflow_hidden()
                     .bg(background.opacity(opacity))
                     .child(
@@ -495,77 +932,117 @@ impl Workspace {
                             .flex_shrink_0()
                             .gap_1()
                             .px_2()
+                            .rounded_t(px(11.))
                             .bg(cx.theme().secondary)
                             .border_b_1()
                             .border_color(cx.theme().border)
+                            .on_children_prepainted(cx.processor(move |s, _, window, cx| {
+                                let viewport_px = f32::from(
+                                    s.terminal.tab_scroll.bounds().size.width,
+                                )
+                                .round() as i32;
+                                let current = TerminalTabReveal {
+                                    work_dir: reveal_dir.clone(),
+                                    active_id: Some(active_id),
+                                    active_index,
+                                    tab_count,
+                                    viewport_px,
+                                    epoch: reveal_epoch,
+                                };
+                                if s.terminal.tab_reveal != current {
+                                    let dir_changed =
+                                        s.terminal.tab_reveal.work_dir != current.work_dir;
+                                    if dir_changed {
+                                        s.terminal
+                                            .tab_scroll
+                                            .set_offset(point(px(0.), px(0.)));
+                                    }
+                                    let mut redraw = dir_changed;
+                                    if let Some(changed) = scroll_edges::reveal_horizontal_tab(
+                                        &s.terminal.tab_scroll,
+                                        active_index,
+                                    ) {
+                                        redraw |= changed;
+                                        s.terminal.tab_reveal = current;
+                                    }
+                                    if redraw {
+                                        let view = cx.entity_id();
+                                        window.on_next_frame(move |_, cx| cx.notify(view));
+                                    }
+                                }
+                            }))
                             .child(
                                 row()
-                                    .id("terminal-tab-strip")
+                                    .relative()
                                     .flex_1()
                                     .min_w_0()
-                                    .gap_1()
-                                    .overflow_x_scroll()
-                                    .children(group.tabs.iter().map(|tab| {
-                                        let id = tab.id;
-                                        let selected = id == active_id;
-                                        let running = matches!(
-                                            tab.session.updates.borrow().status,
-                                            TerminalStatus::Running
-                                        );
-                                        let title = if selected && exited {
-                                            format!("{} (已退出)", tab.title)
-                                        } else {
-                                            tab.title.clone()
-                                        };
-                                        row()
-                                            .id(SharedString::from(format!("terminal-tab-{id}")))
-                                            .h(px(26.))
-                                            .px_2()
-                                            .gap_1p5()
-                                            .flex_shrink_0()
-                                            .rounded(px(7.))
-                                            .border_1()
-                                            .text_xs()
-                                            .cursor_pointer()
-                                            .when(selected, |d| {
-                                                d.bg(surfaces.tint)
-                                                    .border_color(surfaces.accent_edge)
-                                                    .text_color(cx.theme().foreground)
-                                                    .font_weight(FontWeight::MEDIUM)
-                                            })
-                                            .when(!selected, |d| {
-                                                d.border_color(transparent_black())
-                                                    .text_color(surfaces.sub)
-                                                    .hover(move |s| {
-                                                        s.bg(hover_bg).text_color(soft_fg)
+                                    .overflow_hidden()
+                                    .child(
+                                        {
+                                            let term_scroll = self.terminal.tab_scroll.clone();
+                                            row()
+                                                .on_children_prepainted(move |_, _, cx| {
+                                                    drag_sort::record_scroll_layout(
+                                                        prepaint_term.clone(),
+                                                        drag_sort::SortAxis::Horizontal,
+                                                        &term_scroll,
+                                                        tab_count,
+                                                        cx,
+                                                    );
+                                                })
+                                                .id("terminal-tab-strip")
+                                                .flex_1()
+                                                .min_w_0()
+                                                .gap_1()
+                                                .overflow_x_scroll()
+                                                .track_scroll(&self.terminal.tab_scroll)
+                                                .when(tab_count > 1, |r| {
+                                                    r.on_drag_move(cx.listener(
+                                                        move |_,
+                                                              event: &DragMoveEvent<
+                                                                  drag_sort::DragTerminalTab,
+                                                              >,
+                                                              _,
+                                                              cx| {
+                                                            if event.drag(cx).dir == move_dir
+                                                                && drag_sort::update_pointer(
+                                                                    &move_term,
+                                                                    event.event.position,
+                                                                    None,
+                                                                    cx,
+                                                                )
+                                                            {
+                                                                cx.notify();
+                                                            }
+                                                        },
+                                                    ))
+                                                    .can_drop(move |drag, _, _| {
+                                                        drag.downcast_ref::<drag_sort::DragTerminalTab>()
+                                                            .is_some_and(|d| d.dir == check_dir)
                                                     })
-                                            })
-                                            .on_click(cx.listener(move |s, _, w, cx| {
-                                                s.select_side_terminal_tab(id, w, cx);
-                                            }))
-                                            .child(dot(running, cx))
-                                            .child(div().whitespace_nowrap().child(title))
-                                            .child(
-                                                Button::new(SharedString::from(format!(
-                                                    "close-terminal-tab-{id}"
-                                                )))
-                                                .ghost()
-                                                .xsmall()
-                                                .size(px(16.))
-                                                .rounded(px(4.))
-                                                .icon(
-                                                    Icon::new(IconName::Close)
-                                                        .with_size(px(10.))
-                                                        .text_color(surfaces.mut_fg),
-                                                )
-                                                .tooltip("关闭此终端")
-                                                .accessibility_label("关闭此终端")
-                                                .on_click(cx.listener(move |s, _, w, cx| {
-                                                    cx.stop_propagation();
-                                                    s.close_side_terminal_tab(id, w, cx);
-                                                })),
-                                            )
-                                    })),
+                                                    .on_drop(cx.listener(
+                                                        move |s,
+                                                              drag: &drag_sort::DragTerminalTab,
+                                                              _,
+                                                              cx| {
+                                                            if drag.dir != drop_dir {
+                                                                return;
+                                                            }
+                                                            if let Some((from, to)) =
+                                                                drag_sort::take_drop(&drop_term, cx)
+                                                                && from != to
+                                                            {
+                                                                s.reorder_side_terminal_slot(
+                                                                    &drop_dir, from, to, cx,
+                                                                );
+                                                            }
+                                                        },
+                                                    ))
+                                                })
+                                                .children(term_tab_els)
+                                        },
+                                    )
+                                    .child(ScrollableMask::vertical_wheel(&self.terminal.tab_scroll)),
                             )
                             .when(exited, |d| {
                                 d.child(
@@ -612,15 +1089,15 @@ impl Workspace {
             px(f32::from(row_idx) * CELL_H),
         );
         let message = match &pane.updates.status {
-            TerminalStatus::Starting => "正在启动 PowerShell…",
-            TerminalStatus::Running => "PowerShell",
-            TerminalStatus::Exited(message) => message,
+            TerminalStatus::Starting => format!("正在启动 {}…", session.shell_name),
+            TerminalStatus::Running => session.shell_name.to_owned(),
+            TerminalStatus::Exited(message) => message.clone(),
         };
         div()
             .id("side-output")
             .accessibility_id("side-output")
             .role(Role::Log)
-            .aria_label(grid.map_or_else(|| message.to_owned(), |g| g.text.clone()))
+            .aria_label(grid.map_or_else(|| message.clone(), |g| g.text.clone()))
             .track_focus(&pane.focus)
             .key_context("YiTerminal")
             .on_click(cx.listener(|s, _, w, cx| {
@@ -669,12 +1146,13 @@ impl Workspace {
             .min_w_0()
             .relative()
             .overflow_hidden()
+            .rounded_b(px(11.))
             .border_1()
             .border_color(transparent_black())
             .focus(|d| d.border_color(cx.theme().ring))
             .px(px(SIDE_PANEL_INSET))
             .py_2()
-            .child(self.terminal_cells(size_tx, caret, grid, message, cx))
+            .child(self.terminal_cells(size_tx, caret, grid, &message, cx))
     }
 
     fn terminal_cells(

@@ -1,10 +1,34 @@
 use super::*;
+use crate::store::{Completion, TaskState};
 use serde_json::{Value, json};
 
 pub(super) enum ReplyOutcome {
     Completed,
     Cancelled,
     Failed(String),
+}
+
+impl ReplyOutcome {
+    pub(super) fn status(&self) -> (TaskState, Option<&str>) {
+        match self {
+            Self::Completed => (TaskState::Completed, None),
+            Self::Cancelled => (TaskState::Cancelled, None),
+            Self::Failed(error) => (TaskState::Failed, Some(error)),
+        }
+    }
+}
+
+impl From<StopReason> for ReplyOutcome {
+    fn from(reason: StopReason) -> Self {
+        match reason {
+            StopReason::EndTurn => Self::Completed,
+            StopReason::Cancelled => Self::Cancelled,
+            StopReason::Refusal => Self::Failed("运行时拒绝继续".into()),
+            StopReason::MaxTokens => Self::Failed("回复达到长度上限".into()),
+            StopReason::MaxTurnRequests => Self::Failed("本轮达到请求次数上限".into()),
+            _ => Self::Failed("运行时报告了未知结束原因".into()),
+        }
+    }
 }
 
 struct TurnReply {
@@ -26,6 +50,42 @@ pub(super) struct MessageReplies {
 }
 
 impl MessageReplies {
+    pub(super) fn contains(&self, id: Uuid) -> bool {
+        self.messages.contains_key(&id)
+    }
+
+    pub(super) fn completion(&self, id: Uuid) -> Option<Completion> {
+        let message = self.messages.get(&id)?;
+        if message.awaiting_steer {
+            return None;
+        }
+        let result = message.result.as_ref()?;
+        let (state, error) = result.outcome.status();
+        let text = error
+            .or_else(|| result.replies.last().map(String::as_str))
+            .unwrap_or_default();
+        Some(Completion {
+            state,
+            summary: short(text, 1200),
+        })
+    }
+
+    pub(super) fn has_pending(&self) -> bool {
+        self.messages
+            .values()
+            .any(|message| message.awaiting_steer || message.result.is_none())
+    }
+
+    pub(super) fn completed_results(&self, slug: &str) -> Option<HashMap<Uuid, Value>> {
+        if self.has_pending() {
+            return None;
+        }
+        self.messages
+            .keys()
+            .map(|&id| Some((id, self.status(slug, id, None)?)))
+            .collect()
+    }
+
     pub(super) fn start(&mut self, id: Uuid, steer_entry: Option<usize>) {
         if let Some(entry) = steer_entry {
             self.pending_steers.insert(entry, id);
@@ -109,14 +169,11 @@ impl MessageReplies {
         if let Some(result) = &message.result
             && !message.awaiting_steer
         {
-            body["state"] = json!(match &result.outcome {
-                ReplyOutcome::Completed => "completed",
-                ReplyOutcome::Cancelled => "cancelled",
-                ReplyOutcome::Failed(error) => {
-                    body["error"] = json!(error);
-                    "failed"
-                }
-            });
+            let (state, error) = result.outcome.status();
+            body["state"] = json!(state);
+            if let Some(error) = error {
+                body["error"] = json!(error);
+            }
             body["replies"] = json!(result.replies);
             body["truncated"] = json!(result.truncated);
         }

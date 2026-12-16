@@ -1,0 +1,238 @@
+use super::*;
+use acp::worker::{Delivery, Posted, Record};
+
+impl Chats {
+    pub(in crate::ui) fn handoff_busy(&self) -> bool {
+        self.tasks.values().any(|chat| {
+            chat.cli_job.is_some()
+                || chat.phase.is_opening()
+                || matches!(
+                    chat.phase,
+                    Phase::SwitchingMode | Phase::SwitchingModel | Phase::RestoringMode
+                )
+        })
+    }
+
+    pub(in crate::ui) fn has_active_turns(&self) -> bool {
+        self.tasks.values().any(|chat| chat.active_turn.is_some())
+    }
+}
+
+impl Workspace {
+    pub(in crate::ui) fn detach_chats(&mut self) -> anyhow::Result<()> {
+        self.save_callback_results()?;
+        let mut clients = Vec::new();
+        let mut active = self.ui_state.background_sessions.clone();
+        for (slug, chat) in &self.chats.tasks {
+            let park = self.cli_host && chat.phase == Phase::Idle && chat.active_turn.is_none();
+            if (park
+                || chat.active_turn.is_some()
+                || self.ui_state.background_sessions.contains_key(slug))
+                && let Some(client) = &chat.connection
+            {
+                active.insert(slug.clone(), client.id);
+                clients.push((client, park));
+            }
+        }
+        let previous = std::mem::replace(&mut self.ui_state.background_sessions, active);
+        if let Err(error) = self.ui_state.save(&self.ui_state_dir) {
+            self.ui_state.background_sessions = previous;
+            if !clients.is_empty() || !self.ui_state.background_terminals.is_empty() {
+                return Err(error);
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for (client, park) in &clients {
+            client.detach(*park);
+        }
+        for (client, _) in clients {
+            client.wait_detached(deadline);
+        }
+        Ok(())
+    }
+
+    pub(super) fn deliver_chat(
+        &mut self,
+        slug: &str,
+        generation: Uuid,
+        delivery: Delivery,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(chat) = self
+            .chats
+            .tasks
+            .get_mut(slug)
+            .filter(|chat| chat.generation == generation)
+        else {
+            return;
+        };
+        if delivery.previous {
+            match delivery.record {
+                Record::Event(acp::Event::Ready(session, restore, config)) => {
+                    chat.session = Some(session);
+                    chat.restore = Some(restore);
+                    if let Some(config) = config {
+                        chat.apply_config(config);
+                    }
+                }
+                Record::Event(acp::Event::ConfigSet(Ok(config))) => chat.apply_config(config),
+                Record::Event(acp::Event::Update(update)) => chat.update(*update),
+                Record::Event(acp::Event::Usage(usage)) => chat.usage.merge(usage),
+                Record::Event(acp::Event::InjectedPrompt(text)) => {
+                    chat.injected_prompt = Some(text)
+                }
+                Record::Event(event @ acp::Event::HistoryReply { .. }) => {
+                    self.chat_event(slug, generation, event, w, cx);
+                }
+                Record::Event(acp::Event::SteerResult(index, result)) => {
+                    chat.message_replies
+                        .confirm_steer(index, result.as_ref().err().map(String::as_str));
+                    if let Some(Entry::Message(RoleInChat::User, _, _, Some(details))) =
+                        chat.entries.get_mut(index)
+                    {
+                        details.steer = result.is_err().then_some(SteerStatus::Unconfirmed);
+                    }
+                }
+                Record::Posted(post) => chat.restore_post(post, true),
+                Record::Finished(event, timing) => {
+                    chat.notification_turn = false;
+                    if let Some(turn) = chat.active_turn.take() {
+                        let outcome = match event {
+                            acp::Event::End(reason) => ReplyOutcome::from(reason),
+                            acp::Event::PromptError(error) | acp::Event::Disconnected(error) => {
+                                ReplyOutcome::Failed(error)
+                            }
+                            _ => return,
+                        };
+                        chat.message_replies.finish(
+                            turn.messages,
+                            &chat.entries[turn.first_entry..],
+                            outcome,
+                        );
+                    }
+                    if let Some(Entry::Message(RoleInChat::Agent, _, _, details)) =
+                        chat.entries.last_mut()
+                    {
+                        *details = Some(MessageDetails::from(timing));
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        let rejoining = self.ui_state.background_sessions.remove(slug).is_some();
+        if rejoining {
+            chat.extract_fork_context_from_history(&self.view.library, slug);
+            if let Some((_, _, task)) = self.view.library.session_workspace(slug)
+                && task.agent != Agent::CodexChat
+            {
+                chat.mark_acp_history_replies();
+                chat.reply_keys = ReplyKeys::antigravity();
+            }
+            if let (Some(dir), Some(session)) = (&self.chats.reply_timing_dir, &chat.session) {
+                match ReplyTimings::load(dir, slug, &session.id) {
+                    Ok(timings) => chat.restore_reply_timings(timings),
+                    Err(error) => chat.timing_error = Some(format!("{error:#}")),
+                }
+            }
+        }
+        match delivery.record {
+            Record::Finished(event, timing) => {
+                if let Some(turn) = &mut chat.active_turn {
+                    turn.finished = Some(timing);
+                }
+                self.chat_event(slug, generation, event, w, cx);
+                return;
+            }
+            Record::Event(event) => {
+                if rejoining && let acp::Event::Disconnected(error) = &event {
+                    self.background_member_lost(slug, error, w, cx);
+                    self.schedule_ui_state_save(cx);
+                }
+                self.chat_event(slug, generation, event, w, cx);
+                return;
+            }
+            Record::Posted(post) => {
+                let stopped = post.group.is_some_and(|round| {
+                    !self
+                        .view
+                        .library
+                        .member_group(slug)
+                        .is_some_and(|group| self.groups.running(group.id, slug) == Some(round))
+                });
+                chat.restore_post(post, false);
+                if stopped {
+                    chat.group_turn = None;
+                    if chat.send(acp::Input::Cancel) {
+                        chat.phase = Phase::Cancelling;
+                    }
+                }
+            }
+            Record::Cancelling => {
+                chat.phase = Phase::Cancelling;
+                chat.permissions.clear();
+                chat.questions.clear();
+            }
+            Record::Idle => {
+                chat.phase = Phase::Idle;
+                chat.notification_turn = false;
+                if !chat.entries.is_empty() {
+                    chat.unread_completed_at = Some(chrono::Local::now());
+                }
+            }
+            Record::Detached => return,
+        }
+        chat.transcript
+            .sync(&chat.entries, chat.active_turn.is_some());
+        if rejoining {
+            self.schedule_ui_state_save(cx);
+            self.drive_notifications(w, cx);
+        }
+        cx.notify();
+    }
+}
+
+impl Chat {
+    fn restore_post(&mut self, post: Posted, previous: bool) {
+        let images = post
+            .images
+            .iter()
+            .filter_map(attachments::render_image)
+            .collect();
+        self.entries.push(Entry::Message(
+            RoleInChat::User,
+            None,
+            post.display,
+            Some(MessageDetails {
+                ended_at: Some(post.at.with_timezone(&chrono::Local)),
+                images,
+                image_attachments: post.images,
+                steer: post.steer.map(|_| SteerStatus::Pending),
+                ..Default::default()
+            }),
+        ));
+        if post.steer.is_none() {
+            self.notification_turn = post.notification;
+            self.helper_finished = false;
+            self.helper_retry_after = None;
+            if !previous {
+                self.phase = Phase::Prompting;
+                self.group_turn = post.group;
+            }
+            let elapsed = (chrono::Utc::now() - post.at).to_std().unwrap_or_default();
+            self.active_turn = Some(ActiveTurn {
+                first_entry: self.entries.len(),
+                started_at: Instant::now()
+                    .checked_sub(elapsed)
+                    .unwrap_or_else(Instant::now),
+                finished: None,
+                messages: Vec::new(),
+            });
+        }
+        if let (Some(id), Some(turn)) = (post.message, &mut self.active_turn) {
+            self.message_replies.start(id, post.steer);
+            turn.messages.push(id);
+        }
+    }
+}

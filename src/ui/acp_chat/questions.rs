@@ -670,10 +670,7 @@ impl Workspace {
             } else {
                 submit_btn.outline()
             };
-            row()
-                .items_center()
-                .gap_2()
-                .flex_shrink_0()
+            panel_footer()
                 .child(
                     hint(
                         format!(
@@ -713,10 +710,8 @@ impl Workspace {
                 .when(has_next, |d| d.child(next_btn))
                 .child(submit_btn)
         } else {
-            row()
+            panel_footer()
                 .justify_end()
-                .gap_2()
-                .flex_shrink_0()
                 .child(
                     self.button(
                         "skip-question",
@@ -739,31 +734,21 @@ impl Workspace {
                 )
         };
 
-        col()
+        composer_panel(&surfaces)
             .id(SharedString::from(format!("question-{}", card.token)))
             .role(Role::Group)
             .aria_label(title.clone())
             .min_h_0()
             .max_h(px(420.))
             .overflow_hidden()
-            .rounded_md()
-            .border_1()
-            .border_color(theme.border)
-            .bg(surfaces.preview)
-            .p_3()
-            .gap_2p5()
             .child(
-                row()
-                    .gap_2()
-                    .items_center()
-                    .flex_shrink_0()
+                panel_header(gpui::assets::IconName::CircleQuestionMark, theme.ring)
                     .child({
                         let tip = title.clone();
                         label("question-title", title)
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
                             .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
                     })
                     .when(chat.questions.len() > 1, |d| {
@@ -773,6 +758,7 @@ impl Workspace {
             .when(total > 0 && !card.question.message.is_empty(), |d| {
                 d.child(
                     label("question-message", card.question.message.clone())
+                        .px_1p5()
                         .text_sm()
                         .text_color(theme.muted_foreground)
                         .flex_shrink_0(),
@@ -781,7 +767,11 @@ impl Workspace {
             .when_some(tabs_bar, |d, bar| d.child(bar))
             .child(
                 scroll_edges::VerticalScroll::new(
-                    col().id("question-body").pr_1().child(active_field_view),
+                    col()
+                        .id("question-body")
+                        .px_1p5()
+                        .pt_1()
+                        .child(active_field_view),
                 )
                 .track_scroll(&card.scroll)
                 .scrollbar(),

@@ -75,7 +75,7 @@ def click(name, index=None):
             return False  # 帧更新可能替换 UIA 节点，重新获取后再调用。
     wait(invoke)
     time.sleep(.2)
-    control("刷新（F5）").wait("exists enabled", timeout=15)
+    window.child_window(title_re="^(展开|收起)右侧栏$", control_type="Button").wait("exists enabled", timeout=15)
 
 
 def enter(name, value):
@@ -104,7 +104,7 @@ def open_app():
         window.wait("exists enabled", timeout=12)
         hwnd = window.handle
         window = app.window(handle=hwnd)
-        control_ready = window.child_window(title="刷新（F5）", control_type="Button")
+        control_ready = window.child_window(title_re="^(展开|收起)右侧栏$", control_type="Button")
         control_ready.wait("exists enabled", timeout=12)
         return process, window
     except Exception:

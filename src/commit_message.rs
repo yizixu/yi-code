@@ -175,6 +175,18 @@ fn run_codebuddy(dir: &Path, prompt: &str) -> Result<String> {
     Ok(message)
 }
 
+fn run_pi(dir: &Path, prompt: &str) -> Result<String> {
+    let prompt_arg: String = prompt.chars().take(12_000).collect();
+    let mut cmd = command::pi_command()?;
+    cmd.current_dir(dir)
+        .args(["--no-session", "--no-tools", "-p"])
+        .arg(&prompt_arg);
+    let stdout = command::text(command::run(&mut cmd, None, &[0])?);
+    let message = sanitize_commit_message(&stdout);
+    ensure!(!message.is_empty(), "Pi 返回了空的提交说明");
+    Ok(message)
+}
+
 pub fn generate(dir: &Path, agents: &[Agent]) -> Result<GeneratedCommit> {
     ensure!(
         !agents.is_empty(),
@@ -189,6 +201,7 @@ pub fn generate(dir: &Path, agents: &[Agent]) -> Result<GeneratedCommit> {
             Agent::AntigravityChat => run_antigravity(dir, &prompt),
             Agent::OpenCodeChat => run_opencode(dir, &prompt),
             Agent::CodeBuddyChat => run_codebuddy(dir, &prompt),
+            Agent::PiChat => run_pi(dir, &prompt),
         };
         match attempt {
             Ok(message) => {

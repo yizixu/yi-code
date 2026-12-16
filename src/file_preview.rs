@@ -1,3 +1,7 @@
+mod office;
+
+pub use office::{OfficePreview, PresentationPreview, SpreadsheetPreview};
+
 use anyhow::{Context as _, Result, bail, ensure};
 use encoding_rs::{DecoderResult, Encoding, GB18030, UTF_8, UTF_16BE, UTF_16LE};
 use gpui::{ClipboardItem, RenderImage};
@@ -16,7 +20,7 @@ use windows::{
     Graphics::Imaging::BitmapEncoder,
     Storage::{
         StorageFile,
-        Streams::{DataReader, InMemoryRandomAccessStream},
+        Streams::{DataReader, DataWriter, InMemoryRandomAccessStream},
     },
     Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
     core::{HRESULT, HSTRING},
@@ -40,6 +44,7 @@ pub enum Content {
     Text { text: String, truncated: bool },
     Image(Arc<RenderImage>),
     Pdf(PdfPreview),
+    Office(OfficePreview),
     Info { size: u64, extension: String },
 }
 
@@ -64,6 +69,9 @@ pub fn read(path: &Path) -> Result<Content> {
 
     if prefix.starts_with(b"%PDF-") || extension == "pdf" {
         return load_pdf(path).map(Content::Pdf).context("无法读取 PDF");
+    }
+    if office::is_office_extension(&extension) {
+        return office::read(path, &extension, size, &prefix).map(Content::Office);
     }
     if let Some(format) = image_format(&prefix, &extension) {
         if format.reading_enabled() {
@@ -99,7 +107,7 @@ pub fn clipboard_contents(path: &Path) -> Result<ClipboardItem> {
     let mut reader = BufReader::new(file);
     let extension = extension(path);
     let prefix = reader.fill_buf()?;
-    if prefix.starts_with(b"%PDF-") || extension == "pdf" {
+    if prefix.starts_with(b"%PDF-") || extension == "pdf" || office::is_office_extension(&extension) {
         bail!("此文件不支持复制内容");
     }
     if let Some(format) = image_format(prefix, &extension) {
@@ -214,15 +222,21 @@ fn decode_raster(reader: BufReader<File>, format: ImageFormat) -> Result<Dynamic
     Ok(reader.decode()?)
 }
 
-fn svg(data: &[u8]) -> Result<Arc<RenderImage>> {
+pub(super) fn system_fontdb() -> Arc<usvg::fontdb::Database> {
     static FONTS: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
-    let fontdb = FONTS.get_or_init(|| {
-        let mut db = usvg::fontdb::Database::new();
-        db.load_system_fonts();
-        Arc::new(db)
-    });
+    FONTS
+        .get_or_init(|| {
+            let mut db = usvg::fontdb::Database::new();
+            db.load_system_fonts();
+            Arc::new(db)
+        })
+        .clone()
+}
+
+fn svg(data: &[u8]) -> Result<Arc<RenderImage>> {
+    let fontdb = system_fontdb();
     let options = usvg::Options {
-        fontdb: fontdb.clone(),
+        fontdb,
         // 预览 SVG 自身的矢量内容，避免读取文件引用和解码嵌入的位图。
         image_href_resolver: usvg::ImageHrefResolver {
             resolve_data: Box::new(|_, _, _| None),
@@ -247,6 +261,13 @@ fn svg(data: &[u8]) -> Result<Arc<RenderImage>> {
     }
     let buffer = image::RgbaImage::from_raw(width, height, bgra).context("SVG 图像无效")?;
     Ok(Arc::new(RenderImage::new([Frame::new(buffer)])))
+}
+
+pub(super) fn render_png_bytes(bytes: &[u8]) -> Result<Arc<RenderImage>> {
+    Ok(render_image(image::load_from_memory_with_format(
+        bytes,
+        ImageFormat::Png,
+    )?))
 }
 
 fn render_image(image: DynamicImage) -> Arc<RenderImage> {
@@ -342,6 +363,26 @@ impl PdfPreview {
     }
 }
 
+pub(super) fn load_pdf_bytes(bytes: &[u8]) -> Result<PdfPreview> {
+    let _apartment = WinRtApartment::new()?;
+    let stream = InMemoryRandomAccessStream::new()?;
+    let writer = DataWriter::CreateDataWriter(&stream)?;
+    writer.WriteBytes(bytes)?;
+    writer.StoreAsync()?.join()?;
+    let _ = writer.DetachStream()?;
+    stream.Seek(0)?;
+    let document = PdfDocument::LoadFromStreamAsync(&stream)?.join()?;
+    let count = document.PageCount()?;
+    ensure!(count > 0, "PDF 没有页面");
+    let image = render_pdf_page(&document, 0)?;
+    Ok(PdfPreview {
+        document,
+        index: 0,
+        count,
+        image,
+    })
+}
+
 fn render_pdf_page(document: &PdfDocument, index: u32) -> Result<Arc<RenderImage>> {
     let page = document.GetPage(index)?;
     let size = page.Size()?;
@@ -359,10 +400,7 @@ fn render_pdf_page(document: &PdfDocument, index: u32) -> Result<Arc<RenderImage
     ensure!(reader.LoadAsync(len)?.join()? == len, "PDF 页面图像不完整");
     let mut bytes = vec![0; len as usize];
     reader.ReadBytes(&mut bytes)?;
-    Ok(render_image(image::load_from_memory_with_format(
-        &bytes,
-        ImageFormat::Png,
-    )?))
+    render_png_bytes(&bytes)
 }
 
 struct WinRtApartment;

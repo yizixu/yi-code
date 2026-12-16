@@ -9,6 +9,7 @@ use gpui::{
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::{cell::RefCell, rc::Rc};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum RoleInChat {
@@ -29,20 +30,70 @@ pub(super) enum Entry {
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum MarkdownSlot {
+    Message,
+    Thought,
+    ThoughtFade,
+    ForkTurn,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct MarkdownKey {
+    entry_index: usize,
+    slot: MarkdownSlot,
+}
+
+struct CachedMarkdown {
+    row_index: usize,
+    affects_layout: bool,
+    state: Entity<TextViewState>,
+    expected_source: SharedString,
+    last_committed_source: SharedString,
+    applied_search: Option<(AppliedSearchHighlight, Option<u64>)>,
+    _subscription: Subscription,
+}
+
+#[derive(Default)]
+struct MarkdownCache {
+    entries: HashMap<MarkdownKey, CachedMarkdown>,
+    row_keys: HashMap<usize, Vec<MarkdownKey>>,
+}
+
 pub(super) struct Transcript {
     pub(super) list: ListState,
     row_starts: Vec<usize>,
     indexed_entries: usize,
+    markdown: Rc<RefCell<MarkdownCache>>,
 }
 
 impl Default for Transcript {
     fn default() -> Self {
-        let list = ListState::new(0, ListAlignment::Top, px(320.));
+        let markdown = Rc::new(RefCell::new(MarkdownCache::default()));
+        // Measure all rows eagerly and hold measurement readiness until async
+        // Markdown parses (>4 KB) finish committing, so upward scrolling across
+        // long replies never sees a stale empty-body placeholder height.
+        let list = ListState::new(0, ListAlignment::Top, px(320.)).measure_all();
         list.set_follow_mode(FollowMode::Tail);
+        let readiness = Rc::clone(&markdown);
+        list.set_item_measurement_readiness(move |row_index, cx| {
+            let cache = readiness.borrow();
+            let Some(keys) = cache.row_keys.get(&row_index) else {
+                return true;
+            };
+            keys.iter().all(|key| {
+                cache.entries.get(key).is_none_or(|entry| {
+                    !entry.affects_layout
+                        || entry.state.read(cx).rendered_text().source()
+                            == entry.expected_source.as_ref()
+                })
+            })
+        });
         Self {
             list,
             row_starts: Vec::new(),
             indexed_entries: 0,
+            markdown,
         }
     }
 }
@@ -56,6 +107,7 @@ fn tail_is_agent_message(entries: &[Entry]) -> bool {
 impl Transcript {
     pub(super) fn sync(&mut self, entries: &[Entry], running: bool) {
         let old_rows = self.row_starts.len();
+        let previous_indexed = self.indexed_entries;
         for index in self.indexed_entries..entries.len() {
             if index == 0
                 || matches!(entries[index], Entry::Message(..))
@@ -73,6 +125,13 @@ impl Transcript {
         let count = self.row_starts.len() + usize::from(trailing_thinking);
         if count != previous || self.row_starts.len() != old_rows {
             self.list.splice(old_rows..previous, count - old_rows);
+            if count > old_rows {
+                // `ListState::splice` does not re-arm `measure_all`, so re-arm it
+                // for newly added rows without invalidating earlier measured rows.
+                self.list.remeasure_items(old_rows..count);
+            }
+        } else if self.indexed_entries > previous_indexed && old_rows > 0 {
+            self.list.remeasure_items(old_rows - 1..old_rows);
         }
     }
 
@@ -105,9 +164,16 @@ impl Transcript {
                 Entry::Message(_, _, text, _) => text.to_lowercase().contains(&needle),
                 Entry::Thought { text, .. } => text.to_lowercase().contains(&needle),
                 Entry::Tools { ids } => ids.iter().any(|id| {
-                    tools
-                        .get(id)
-                        .is_some_and(|tool| tool.title.to_lowercase().contains(&needle))
+                    tools.get(id).is_some_and(|tool| {
+                        tool.title.to_lowercase().contains(&needle)
+                            || tool
+                                .name
+                                .as_ref()
+                                .is_some_and(|name| name.to_lowercase().contains(&needle))
+                            || tool
+                                .yi_action()
+                                .is_some_and(|action| action.contains(&needle))
+                    })
                 }),
             });
             if hit {
@@ -199,6 +265,7 @@ pub(super) enum SteerStatus {
 pub(super) struct Tool {
     pub title: String,
     pub kind: ToolKind,
+    name: Option<String>,
     pub status: ToolCallStatus,
     pub interrupted: Option<&'static str>,
     pub expanded: bool,
@@ -206,13 +273,29 @@ pub(super) struct Tool {
     locations: Vec<String>,
     content: Vec<ToolResult>,
     output: Option<Value>,
+    pub edit_stats: Option<(usize, usize)>,
 }
 
 impl Tool {
+    fn updates_steps(&self) -> bool {
+        matches!(
+            self.name.as_deref().unwrap_or(&self.title).trim(),
+            "update_steps" | "Run update_steps"
+        )
+    }
+
+    fn yi_action(&self) -> Option<&'static str> {
+        let name = self
+            .name
+            .as_deref()
+            .or_else(|| (self.kind == ToolKind::Other).then_some(self.title.as_str()))?;
+        yi_tool_action(name)
+    }
+
     pub(super) fn paths(&self) -> Vec<String> {
         let mut paths = self.locations.clone();
         for result in &self.content {
-            if let ToolResult::Diff(path, _) = result
+            if let ToolResult::Diff(path, ..) = result
                 && !paths.contains(path)
             {
                 paths.push(path.clone());
@@ -226,13 +309,47 @@ impl Tool {
             || !self.locations.is_empty()
             || !self.content.is_empty()
     }
+    fn recompute_edit_stats(&mut self) {
+        self.edit_stats = compute_tool_edit_stats(self);
+    }
+}
+
+fn yi_tool_action(name: &str) -> Option<&'static str> {
+    let name = name
+        .strip_prefix("mcp__yi-code__")
+        .or_else(|| name.strip_prefix("yi-code_"))
+        .or_else(|| name.strip_prefix("yi-code / "))
+        .unwrap_or(name);
+    Some(match name {
+        "yi_catalog" => "查看工作台目录",
+        "yi_status" => "查看工作台状态",
+        "yi_session_list" => "列出会话",
+        "yi_session_create" => "创建协助会话",
+        "yi_session_send" => "发送会话消息",
+        "yi_session_batch_close" => "结束批次派发",
+        "yi_session_read" => "读取会话消息",
+        "yi_session_wait" => "等待会话回复",
+        "yi_bot_list" => "列出 Bot",
+        "yi_bot_run" => "运行 Bot",
+        "yi_group_list" => "列出群聊",
+        "yi_group_show" => "查看群成员",
+        "yi_group_read" => "读取群聊消息",
+        "yi_group_send" => "发送群聊消息",
+        "yi_memory_search" => "搜索记忆",
+        "yi_memory_write" => "写入记忆",
+        "yi_provider_models" => "查看可用模型",
+        "yi_skill_list" => "列出工作台技能",
+        "yi_skill_read" => "读取工作台技能",
+        _ => return None,
+    })
 }
 
 impl Chat {
     pub(super) fn restore_reply_timings(&mut self, timings: ReplyTimings) {
+        self.turn_timings.clear();
         let mut latest = self.last_activity_at;
         let mut user_occurrences: HashMap<[u8; 32], usize> = HashMap::new();
-        for entry in &mut self.entries {
+        for (index, entry) in self.entries.iter_mut().enumerate() {
             if let Entry::Message(RoleInChat::User, _, text, details) = entry {
                 let key = user_image_key(text, &mut user_occurrences);
                 if details.as_ref().is_none_or(|d| d.images.is_empty()) {
@@ -247,9 +364,18 @@ impl Chat {
                         details.image_attachments = image_attachments;
                     }
                 }
+                if let Some(timing) = timings.get(&format!("turn:{key}")) {
+                    let converted = MessageDetails::from(timing);
+                    if let Some(ended) = converted.ended_at
+                        && latest.is_none_or(|prev| ended > prev)
+                    {
+                        latest = Some(ended);
+                    }
+                    self.turn_timings.insert(index, converted);
+                }
             }
             if let Some(key) = self.reply_keys.key(entry)
-                && let Entry::Message(RoleInChat::Agent, _, _, Some(details)) = entry
+                && let Entry::Message(RoleInChat::Agent, _, _, details) = entry
                 && let Some(timing) = timings.get(&key)
             {
                 let converted = MessageDetails::from(timing);
@@ -258,7 +384,7 @@ impl Chat {
                 {
                     latest = Some(ended);
                 }
-                *details = converted;
+                *details = Some(converted);
             }
         }
         self.last_activity_at = latest;
@@ -428,8 +554,14 @@ impl Chat {
                 Tool::default()
             });
         let f = update.fields;
+        let was_completed_plan = tool.status == ToolCallStatus::Completed && tool.updates_steps();
         if let Some(title) = f.title {
             tool.title = title;
+        }
+        if let Some(name) = f.name {
+            tool.name = Some(name);
+        } else if tool.name.is_none() && tool.updates_steps() {
+            tool.name = Some("update_steps".into());
         }
         if let Some(status) = f.status {
             tool.status = status;
@@ -447,11 +579,18 @@ impl Chat {
                 .filter_map(ToolResult::from_content)
                 .collect();
         }
+        let steps_ready = tool.status == ToolCallStatus::Completed
+            && tool.updates_steps()
+            && (!was_completed_plan || (f.raw_input.is_some() && f.raw_input != tool.input));
         if f.raw_input.is_some() {
             tool.input = f.raw_input;
         }
         if f.raw_output.is_some() {
             tool.output = f.raw_output;
+        }
+        tool.recompute_edit_stats();
+        if steps_ready && let Some(plan) = tool.input.as_ref().and_then(plan::steps_plan) {
+            self.plan.apply_plan(plan);
         }
     }
 }
@@ -471,13 +610,20 @@ impl Workspace {
             .when(row_index > 0, |d| d.pt_2())
             .when(row_index == 0, |d| {
                 d.when_some(chat.fork_context.as_ref(), |d, fork| {
-                    d.child(self.fork_history_card(slug, fork, chat.fork_expanded, cx))
+                    d.child(self.fork_history_card(
+                        slug,
+                        fork,
+                        chat.fork_expanded,
+                        &chat.transcript,
+                        cx,
+                    ))
                 })
             });
         let content = if let Some(&first) = starts.get(row_index) {
             if let Entry::Message(role, _, text, timing) = &chat.entries[first] {
                 content.child(self.chat_message(
                     slug,
+                    row_index,
                     first,
                     *role,
                     text,
@@ -493,6 +639,8 @@ impl Workspace {
                     .copied()
                     .unwrap_or(chat.entries.len());
                 content.child(self.chat_activity(
+                    slug,
+                    row_index,
                     first,
                     &chat.entries[first..end],
                     chat,
@@ -522,15 +670,13 @@ impl Workspace {
         slug: &str,
         fork: &ForkSeed,
         expanded: bool,
+        transcript: &Transcript,
         cx: &mut Context<Self>,
     ) -> Div {
         let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
         let toggle_slug = slug.to_owned();
         let origin_jump = fork.origin_slug.as_ref().filter(|origin| {
-            self.view
-                .library
-                .sessions()
-                .any(|session| session.slug == **origin)
+            notices::session_is_navigable(&self.view.library, origin)
         });
         col()
             .w_full()
@@ -754,23 +900,39 @@ impl Workspace {
                                             .line_height(rems(1.45))
                                             .text_color(surfaces.soft)
                                             .child(
-                                                TextView::markdown(
-                                                    SharedString::from(format!(
-                                                        "fork-turn-md-{slug}-{idx}"
-                                                    )),
-                                                    turn.body.clone(),
-                                                )
-                                                .markdown_extensions(crate::ui::math::extensions())
-                                                .style(
-                                                    TextViewStyle::default()
-                                                        .paragraph_gap(rems(0.4))
-                                                        .table(
-                                                            StyleRefinement::default()
-                                                                .bg(surfaces.over),
+                                                crate::ui::appearance::markdown_accent(
+                                                    TextView::new(
+                                                        &self.markdown_state_with_search(
+                                                            transcript,
+                                                            0,
+                                                            MarkdownKey {
+                                                                entry_index: idx,
+                                                                slot: MarkdownSlot::ForkTurn,
+                                                            },
+                                                            &turn.body,
+                                                            None,
+                                                            false,
+                                                            cx,
                                                         ),
-                                                )
-                                                .scrollable(false)
-                                                .selectable(true),
+                                                    )
+                                                    .markdown_extensions(
+                                                        crate::ui::math::extensions(),
+                                                    )
+                                                    .style(
+                                                        TextViewStyle::default()
+                                                            .paragraph_gap(rems(0.4))
+                                                            .table(
+                                                                StyleRefinement::default()
+                                                                    .bg(surfaces.over),
+                                                            )
+                                                            .table_head(
+                                                                crate::ui::appearance::markdown_table_head_style(cx),
+                                                            ),
+                                                    )
+                                                    .scrollable(false)
+                                                    .selectable(true),
+                                                    cx,
+                                                ),
                                             ),
                                     )
                             }));
@@ -799,6 +961,7 @@ impl Workspace {
     fn chat_message(
         &self,
         slug: &str,
+        row_index: usize,
         index: usize,
         role: RoleInChat,
         text: &str,
@@ -820,20 +983,10 @@ impl Workspace {
             .map(|details| details.images.as_slice())
             .unwrap_or(&[]);
         let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
-        let base = col().min_w_0().py_2().gap_1p5();
         let message = if is_user {
-            base.self_end()
-                .max_w_full()
-                .px_4()
-                .py_2p5()
-                .rounded_t(px(16.))
-                .rounded_bl(px(16.))
-                .rounded_br(px(5.))
-                .border_1()
-                .border_color(surfaces.accent_edge)
-                .bg(surfaces.bubble)
+            user_message_bubble(&surfaces)
         } else {
-            base.w_full()
+            col().min_w_0().py_2().gap_1p5().w_full()
         };
         let bot_sender_name = (!is_user && is_turn_first_agent_message(&chat.entries, index))
             .then(|| {
@@ -931,12 +1084,21 @@ impl Workspace {
                 )
             })
             .when(!text.is_empty() || images.is_empty(), |d| {
+                let display = if is_user && search_match.is_none() {
+                    references::display(&text)
+                } else {
+                    std::borrow::Cow::Borrowed(text.as_ref())
+                };
                 let md_state = self.markdown_state_with_search(
-                    (ElementId::from(key.clone()), "message-md"),
-                    &text,
+                    &chat.transcript,
+                    row_index,
+                    MarkdownKey {
+                        entry_index: index,
+                        slot: MarkdownSlot::Message,
+                    },
+                    &display,
                     search_match,
                     true,
-                    window,
                     cx,
                 );
                 d.child(
@@ -974,45 +1136,60 @@ impl Workspace {
                         })
                         .min_w_0()
                         .child(
-                            TextView::new(&md_state)
-                                .markdown_extensions(crate::ui::math::extensions())
-                                .style(
-                                    TextViewStyle::default()
-                                        .code_block(
-                                            StyleRefinement::default()
-                                                .pl_3()
-                                                .pr_10()
-                                                .py_2p5()
-                                                .rounded(px(12.))
-                                                .bg(surfaces.inset)
-                                                .border_1()
-                                                .border_color(surfaces.line)
-                                                .line_height(rems(1.55)),
-                                        )
-                                        .table(StyleRefinement::default().bg(surfaces.over)),
-                                )
-                                .scrollable(false)
-                                .selectable(true)
-                                .stream_fade(streaming)
-                                .code_block_actions(|block, _, _| {
-                                    Clipboard::new("copy-code")
-                                        .value(block.code())
-                                        .small()
+                            crate::ui::appearance::markdown_accent(
+                                TextView::new(&md_state)
+                                    .markdown_extensions(crate::ui::math::extensions())
+                                    .style(
+                                        TextViewStyle::default()
+                                            .code_block(
+                                                StyleRefinement::default()
+                                                    .pl_3()
+                                                    .pr_10()
+                                                    .py_2p5()
+                                                    .rounded(px(12.))
+                                                    .bg(surfaces.inset)
+                                                    .border_1()
+                                                    .border_color(surfaces.line)
+                                                    .line_height(rems(1.55)),
+                                            )
+                                            .table(StyleRefinement::default().bg(surfaces.over))
+                                            .table_head(
+                                                crate::ui::appearance::markdown_table_head_style(
+                                                    cx,
+                                                ),
+                                            ),
+                                    )
+                                    .scrollable(false)
+                                    .selectable(true)
+                                    .stream_fade(streaming)
+                                    .code_block_actions(|block, _, _| {
+                                        Clipboard::new("copy-code")
+                                            .value(block.code())
+                                            .small()
                                         .tooltip("复制代码")
                                         .accessibility_label("复制代码")
                                 })
                                 .on_link_click(Self::chat_link_handler(cx))
                                 .min_w_0()
                                 .max_w_full(),
+                                cx,
+                            ),
                         ),
                 )
             });
         let is_streaming_tail = streaming && index + 1 == chat.entries.len();
-        let show_footer = is_user || is_turn_last_agent_message(&chat.entries, index);
+        let show_footer = is_user || is_turn_last_row(&chat.entries, index + 1);
+        let footer_timing = if is_user {
+            timing
+        } else {
+            timing
+                .filter(|t| t.elapsed.is_some() || t.ended_at.is_some())
+                .or_else(|| turn_timing(chat, index + 1))
+        };
         col()
             .min_w_0()
             .gap_0p5()
-            .when(is_user, |d| d.self_end().max_w(relative(0.88)))
+            .when(is_user, user_message_column)
             .group(key.clone())
             .child(message)
             .map(|d| {
@@ -1025,141 +1202,168 @@ impl Workspace {
                 } else if !show_footer || (!is_user && streaming) {
                     d
                 } else {
-                    let footer_focus = window.use_keyed_state(
-                        (ElementId::from(key.clone()), "footer-focus"),
-                        cx,
-                        |_, cx| cx.focus_handle().tab_stop(false),
-                    );
-                    let busy = self.is_processing();
-                    let regen_slug = slug.to_owned();
-                    let fork_slug = slug.to_owned();
-                    let generation = chat.generation;
-                    let can_regenerate =
-                        !is_user && find_turn_prompt(&chat.entries, index).is_some();
-                    let is_latest_reply = !is_user && is_latest_agent_message(&chat.entries, index);
-                    let keep_visible = is_latest_reply && chat.active_turn.is_none();
                     let copy_text = if is_user {
                         text
                     } else {
-                        SharedString::from(turn_agent_text(&chat.entries, index))
+                        SharedString::from(turn_agent_text(&chat.entries, index + 1))
                     };
-                    d.child(
-                        row()
-                            .id(("message-footer", index))
-                            .role(Role::Group)
-                            .aria_label("消息操作")
-                            .h(MESSAGE_FOOTER_HEIGHT)
-                            .items_center()
-                            .track_focus(footer_focus.read(cx))
-                            .opacity(if keep_visible { 0.78 } else { 0. })
-                            .group_hover(key, |style| style.opacity(1.))
-                            .hover(|style| style.opacity(1.))
-                            .when(window.last_input_was_keyboard(), |d| {
-                                d.in_focus(|style| style.opacity(1.))
-                            })
-                            .gap_1p5()
-                            .map(|row| if is_user { row.self_end() } else { row })
-                            .child(
-                                Clipboard::new(("copy-message", index))
-                                    .value(copy_text)
-                                    .tooltip("复制消息")
-                                    .accessibility_label("复制消息"),
-                            )
-                            .when(can_regenerate, |r| {
-                                r.child(
-                                    Button::new(("regenerate-message", index))
-                                        .ghost()
-                                        .xsmall()
-                                        .size(px(22.))
-                                        .rounded(px(6.))
-                                        .icon(
-                                            Icon::new(gpui::assets::IconName::RotateCcw)
-                                                .with_size(px(13.)),
-                                        )
-                                        .disabled(busy)
-                                        .tooltip(if is_latest_reply {
-                                            "重新生成回复"
-                                        } else {
-                                            "从此条消息分叉并重新生成"
-                                        })
-                                        .accessibility_label("重新生成回复")
-                                        .on_click(cx.listener(move |s, _, w, cx| {
-                                            s.click(
-                                                Click::Chat(ChatAction::Regenerate(
-                                                    regen_slug.clone(),
-                                                    generation,
-                                                    index,
-                                                )),
-                                                w,
-                                                cx,
-                                            );
-                                        })),
-                                )
-                            })
-                            .child(
-                                Button::new(("fork-message", index))
-                                    .ghost()
-                                    .xsmall()
-                                    .size(px(22.))
-                                    .rounded(px(6.))
-                                    .icon(
-                                        Icon::new(gpui::assets::IconName::GitBranch)
-                                            .with_size(px(13.)),
-                                    )
-                                    .disabled(busy)
-                                    .tooltip(if is_user {
-                                        "从此条提问分叉出新会话（可修改提问后对比方案）"
-                                    } else {
-                                        "从这里分叉出新会话（携带此前上下文对比方案）"
-                                    })
-                                    .accessibility_label("从这里分叉出新会话")
-                                    .on_click(cx.listener(move |s, _, w, cx| {
-                                        s.click(
-                                            Click::Chat(ChatAction::ForkFrom(
-                                                fork_slug.clone(),
-                                                generation,
-                                                index,
-                                            )),
-                                            w,
-                                            cx,
-                                        );
-                                    })),
-                            )
-                            .when(
-                                timing.is_some_and(|t| t.elapsed.is_some() || t.ended_at.is_some()),
-                                |d| {
-                                    d.child(div().w(px(1.)).h(px(12.)).mx_0p5().bg(surfaces.line))
-                                        .child(
-                                            Icon::new(gpui::assets::IconName::Clock)
-                                                .with_size(px(13.))
-                                                .text_color(surfaces.sub),
-                                        )
-                                },
-                            )
-                            .when_some(timing.and_then(|t| t.elapsed), |d, elapsed| {
-                                d.child(hint(elapsed_label(elapsed), cx))
-                            })
-                            .when_some(
-                                timing.and_then(|timing| match timing.steer {
-                                    Some(SteerStatus::Pending) => Some("插话待确认".into()),
-                                    Some(SteerStatus::Unconfirmed) => Some("插话未确认".into()),
-                                    None => timing.ended_at.map(|ended_at| {
-                                        format!(
-                                            "{} {}",
-                                            if is_user { "发送于" } else { "完成于" },
-                                            ended_at.format("%H:%M:%S")
-                                        )
-                                    }),
-                                }),
-                                |d, label| d.child(hint(label, cx)),
-                            ),
-                    )
+                    d.child(self.render_message_footer(
+                        slug,
+                        key,
+                        index,
+                        index + 1,
+                        is_user,
+                        Some(copy_text),
+                        footer_timing,
+                        chat,
+                        &surfaces,
+                        window,
+                        cx,
+                    ))
                 }
             })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn render_message_footer(
+        &self,
+        slug: &str,
+        group_key: SharedString,
+        anchor_index: usize,
+        row_end: usize,
+        is_user: bool,
+        copy_text: Option<SharedString>,
+        timing: Option<&MessageDetails>,
+        chat: &Chat,
+        surfaces: &Surfaces,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let footer_focus = window.use_keyed_state(
+            (ElementId::from(group_key.clone()), "footer-focus"),
+            cx,
+            |_, cx| cx.focus_handle().tab_stop(false),
+        );
+        let busy = self.is_processing();
+        let regen_slug = slug.to_owned();
+        let fork_slug = slug.to_owned();
+        let generation = chat.generation;
+        let can_regenerate = !is_user && find_turn_prompt(&chat.entries, anchor_index).is_some();
+        let is_latest_reply = !is_user && is_latest_turn_tail(&chat.entries, row_end);
+        let keep_visible = is_latest_reply && chat.active_turn.is_none();
+        let copy_text = copy_text.filter(|t| !t.trim().is_empty());
+        row()
+            .id(("message-footer", anchor_index))
+            .role(Role::Group)
+            .aria_label("消息操作")
+            .h(MESSAGE_FOOTER_HEIGHT)
+            .items_center()
+            .track_focus(footer_focus.read(cx))
+            .opacity(if keep_visible { 0.78 } else { 0. })
+            .group_hover(group_key, |style| style.opacity(1.))
+            .hover(|style| style.opacity(1.))
+            .when(window.last_input_was_keyboard(), |d| {
+                d.in_focus(|style| style.opacity(1.))
+            })
+            .gap_1p5()
+            .map(|row| if is_user { row.self_end() } else { row })
+            .when_some(copy_text, |r, value| {
+                r.child(
+                    Clipboard::new(("copy-message", anchor_index))
+                        .value(value)
+                        .tooltip("复制消息")
+                        .accessibility_label("复制消息"),
+                )
+            })
+            .when(can_regenerate, |r| {
+                r.child(
+                    Button::new(("regenerate-message", anchor_index))
+                        .ghost()
+                        .xsmall()
+                        .size(px(22.))
+                        .rounded(px(6.))
+                        .icon(Icon::new(gpui::assets::IconName::RotateCcw).with_size(px(13.)))
+                        .disabled(busy)
+                        .tooltip(if is_latest_reply {
+                            "重新生成回复"
+                        } else {
+                            "从此条消息分叉并重新生成"
+                        })
+                        .accessibility_label("重新生成回复")
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            s.click(
+                                Click::Chat(ChatAction::Regenerate(
+                                    regen_slug.clone(),
+                                    generation,
+                                    anchor_index,
+                                )),
+                                w,
+                                cx,
+                            );
+                        })),
+                )
+            })
+            .child(
+                Button::new(("fork-message", anchor_index))
+                    .ghost()
+                    .xsmall()
+                    .size(px(22.))
+                    .rounded(px(6.))
+                    .icon(Icon::new(gpui::assets::IconName::GitBranch).with_size(px(13.)))
+                    .disabled(busy)
+                    .tooltip(if is_user {
+                        "从此条提问分叉出新会话"
+                    } else {
+                        "从这里分叉出新会话"
+                    })
+                    .accessibility_label("从这里分叉出新会话")
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        s.click(
+                            Click::Chat(ChatAction::ForkFrom(
+                                fork_slug.clone(),
+                                generation,
+                                anchor_index,
+                            )),
+                            w,
+                            cx,
+                        );
+                    })),
+            )
+            .when(
+                timing.is_some_and(|t| t.elapsed.is_some() || t.ended_at.is_some()),
+                |d| {
+                    d.child(div().w(px(1.)).h(px(12.)).mx_0p5().bg(surfaces.line))
+                        .child(
+                            Icon::new(gpui::assets::IconName::Clock)
+                                .with_size(px(13.))
+                                .text_color(surfaces.sub),
+                        )
+                },
+            )
+            .when_some(timing.and_then(|t| t.elapsed), |d, elapsed| {
+                d.child(hint(elapsed_label(elapsed), cx))
+            })
+            .when_some(
+                timing.and_then(|timing| match timing.steer {
+                    Some(SteerStatus::Pending) => Some("插话待确认".into()),
+                    Some(SteerStatus::Unconfirmed) => Some("插话未确认".into()),
+                    None => timing.ended_at.map(|ended_at| {
+                        format!(
+                            "{} {}",
+                            if is_user { "发送于" } else { "完成于" },
+                            ended_at.format("%H:%M:%S")
+                        )
+                    }),
+                }),
+                |d, label| d.child(hint(label, cx)),
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn chat_activity(
         &self,
+        slug: &str,
+        row_index: usize,
         first: usize,
         entries: &[Entry],
         chat: &Chat,
@@ -1266,62 +1470,90 @@ impl Workspace {
                     }),
             )
             .on_click(cx.listener(move |s, _, w, cx| s.click(toggle.clone(), w, cx)));
-        let group = col().id(("activity", first)).min_w_0().child(heading);
-        if !open && progress == 0. {
-            return group;
-        }
-        let mut entries_view = col().min_w_0().pb_1();
-        for (offset, entry) in entries.iter().enumerate() {
-            match entry {
-                Entry::Thought { text, expanded, .. } => {
-                    entries_view = entries_view.child(activity_branch(
-                        self.activity_thought(
-                            first + offset,
-                            text,
-                            *expanded,
-                            chat.generation,
-                            search_match,
-                            window,
-                            cx,
-                        ),
-                        offset + 1 == entries.len(),
-                        cx,
-                    ));
-                }
-                Entry::Tools { ids, .. } => {
-                    for (tool_index, id) in ids.iter().enumerate() {
+        let row_end = first + entries.len();
+        let show_footer = !is_live_tail && is_turn_last_row(&chat.entries, row_end);
+        let group_key = SharedString::from(format!("activity-{}-{first}", chat.generation));
+        let mut group = col()
+            .id(("activity", first))
+            .min_w_0()
+            .group(group_key.clone())
+            .child(heading);
+        if open || progress > 0. {
+            let mut entries_view = col().min_w_0().pb_1();
+            for (offset, entry) in entries.iter().enumerate() {
+                match entry {
+                    Entry::Thought { text, expanded, .. } => {
                         entries_view = entries_view.child(activity_branch(
-                            self.activity_tool(id, chat, search_match, window, cx),
-                            offset + 1 == entries.len() && tool_index + 1 == ids.len(),
+                            self.activity_thought(
+                                row_index,
+                                first + offset,
+                                text,
+                                *expanded,
+                                chat,
+                                search_match,
+                                window,
+                                cx,
+                            ),
+                            offset + 1 == entries.len(),
                             cx,
                         ));
                     }
-                }
-                Entry::Message(..) => {
-                    unreachable!("activity groups only contain thinking and tools")
+                    Entry::Tools { ids, .. } => {
+                        for (tool_index, id) in ids.iter().enumerate() {
+                            entries_view = entries_view.child(activity_branch(
+                                self.activity_tool(id, chat, search_match, window, cx),
+                                offset + 1 == entries.len() && tool_index + 1 == ids.len(),
+                                cx,
+                            ));
+                        }
+                    }
+                    Entry::Message(..) => {
+                        unreachable!("activity groups only contain thinking and tools")
+                    }
                 }
             }
+            group = group.child(activity_panel(
+                reveal_id.into(),
+                progress,
+                entries_view,
+                window,
+                cx,
+            ));
         }
-        group.child(activity_panel(
-            reveal_id.into(),
-            progress,
-            entries_view,
-            window,
-            cx,
-        ))
+        if show_footer {
+            let anchor_index = row_end.saturating_sub(1);
+            let copy_text = SharedString::from(turn_agent_text(&chat.entries, row_end));
+            let footer_timing = turn_timing(chat, row_end);
+            group = group.child(self.render_message_footer(
+                slug,
+                group_key,
+                anchor_index,
+                row_end,
+                false,
+                Some(copy_text),
+                footer_timing,
+                chat,
+                &surfaces,
+                window,
+                cx,
+            ));
+        }
+        group
     }
 
     #[allow(clippy::too_many_arguments)]
     fn activity_thought(
         &self,
+        row_index: usize,
         index: usize,
         text: &str,
         expanded: bool,
-        generation: Uuid,
+        chat: &Chat,
         search_match: Option<bool>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        let generation = chat.generation;
         let text = SharedString::from(text.to_owned());
         let key = ElementId::from(SharedString::from(format!("{generation}-thought-{index}")));
         let measured = window.use_keyed_state((key.clone(), "height"), cx, |_, _| px(0.));
@@ -1345,11 +1577,15 @@ impl Workspace {
         let band_edge =
             |window: &Window, index| window.pixel_snap(fade_start + band_height * index as f32);
         let thought_md = self.markdown_state_with_search(
-            (key.clone(), "thought-md"),
+            &chat.transcript,
+            row_index,
+            MarkdownKey {
+                entry_index: index,
+                slot: MarkdownSlot::Thought,
+            },
             &text,
             search_match,
             false,
-            window,
             cx,
         );
         let thought = col()
@@ -1362,13 +1598,21 @@ impl Workspace {
             .text_color(cx.theme().muted_foreground)
             .child(activity_content(
                 div().child(
-                    TextView::new(&thought_md)
-                        .markdown_extensions(crate::ui::math::extensions())
-                        .scrollable(false)
-                        .selectable(true)
-                        .on_link_click(Self::chat_link_handler(cx))
-                        .min_w_0()
-                        .max_w_full(),
+                    crate::ui::appearance::markdown_accent(
+                        TextView::new(&thought_md)
+                            .markdown_extensions(crate::ui::math::extensions())
+                            .style(
+                                TextViewStyle::default().table_head(
+                                    crate::ui::appearance::markdown_table_head_style(cx),
+                                ),
+                            )
+                            .scrollable(false)
+                            .selectable(true)
+                            .on_link_click(Self::chat_link_handler(cx))
+                            .min_w_0()
+                            .max_w_full(),
+                        cx,
+                    ),
                 ),
                 (progress < 1.).then_some(if fading {
                     band_edge(window, 0)
@@ -1380,11 +1624,15 @@ impl Workspace {
             // Clip progressively fainter slices of the text, leaving the glass surface untouched.
             .when(fading, |d| {
                 let fade_text = self.markdown_state_with_search(
-                    (key, "fade-text"),
+                    &chat.transcript,
+                    row_index,
+                    MarkdownKey {
+                        entry_index: index,
+                        slot: MarkdownSlot::ThoughtFade,
+                    },
                     &text,
                     search_match,
                     false,
-                    window,
                     cx,
                 );
                 d.children(
@@ -1408,15 +1656,23 @@ impl Workspace {
                                             .top(-top)
                                             .opacity(opacity)
                                             .child(
-                                                TextView::new(&fade_text)
-                                                    .markdown_extensions(
-                                                        crate::ui::math::extensions(),
-                                                    )
-                                                    .scrollable(false)
-                                                    .selectable(false)
-                                                    .on_link_click(Self::chat_link_handler(cx))
-                                                    .min_w_0()
-                                                    .max_w_full(),
+                                                crate::ui::appearance::markdown_accent(
+                                                    TextView::new(&fade_text)
+                                                        .markdown_extensions(
+                                                            crate::ui::math::extensions(),
+                                                        )
+                                                        .style(
+                                                            TextViewStyle::default().table_head(
+                                                                crate::ui::appearance::markdown_table_head_style(cx),
+                                                            ),
+                                                        )
+                                                        .scrollable(false)
+                                                        .selectable(false)
+                                                        .on_link_click(Self::chat_link_handler(cx))
+                                                        .min_w_0()
+                                                        .max_w_full(),
+                                                    cx,
+                                                ),
                                             ),
                                     )
                             })
@@ -1472,10 +1728,19 @@ impl Workspace {
     ) -> Div {
         use gpui::assets::IconName;
         let tool = &chat.tools[id];
-        let title = if tool.title.is_empty() {
-            tool_kind(tool.kind)
-        } else {
-            tool.title.clone()
+        let raw_title = match tool.yi_action() {
+            Some(action) => action.to_owned(),
+            None if tool.updates_steps() => "更新任务计划".to_owned(),
+            None if tool.title.is_empty() => tool_kind(tool.kind),
+            None => tool.title.clone(),
+        };
+        let title = {
+            let single = single_line_title(&raw_title);
+            if single.is_empty() {
+                tool_kind(tool.kind)
+            } else {
+                single
+            }
         };
         let status = tool.interrupted.unwrap_or_else(|| tool_status(tool.status));
         let color = match (tool.interrupted, tool.status) {
@@ -1512,22 +1777,68 @@ impl Workspace {
         } else {
             title.clone().into_any_element()
         };
+        let surfaces = Surfaces::new(cx);
         let header = activity_row()
             .child(activity_icon(icon, cx))
             .child(div().flex_1().min_w_0().truncate().child(title_el))
+            .when_some(tool.edit_stats, |r, (added, removed)| {
+                r.child(
+                    row()
+                        .flex_shrink_0()
+                        .gap_1()
+                        .text_xs()
+                        .font_family(MONO)
+                        .when(removed > 0, |d| {
+                            d.child(
+                                div()
+                                    .text_color(surfaces.negative)
+                                    .child(format!("-{removed}")),
+                            )
+                        })
+                        .when(added > 0, |d| {
+                            d.child(
+                                div()
+                                    .text_color(surfaces.positive)
+                                    .child(format!("+{added}")),
+                            )
+                        }),
+                )
+            })
             .child(hint(status, cx).text_color(color).flex_shrink_0());
-        let accessible = format!("{title} · {status}");
+        let accessible = match tool.edit_stats {
+            Some((added, removed)) => {
+                let mut parts = Vec::new();
+                if removed > 0 {
+                    parts.push(format!("-{removed}"));
+                }
+                if added > 0 {
+                    parts.push(format!("+{added}"));
+                }
+                format!("{title} ({}) · {status}", parts.join(" "))
+            }
+            None => format!("{title} · {status}"),
+        };
         let mut node = col().min_w_0();
         if details {
             let reveal_id = SharedString::from(format!("{}-tool-{}", chat.generation, id.0));
             let progress = activity_progress(reveal_id.clone().into(), expanded, window, cx);
             let action = Click::Chat(ChatAction::ToggleTool(chat.generation, id.clone()));
+            let tip = accessible.clone();
+            let tip_key = SharedString::from(format!("tool-tip-{}", id.0));
             node = node.child(
-                activity_button(key)
-                    .accessibility_label(accessible.clone())
-                    .tooltip(accessible)
-                    .child(header.child(activity_chevron(progress, cx)))
-                    .on_click(cx.listener(move |s, _, w, cx| s.click(action.clone(), w, cx))),
+                div()
+                    .id(tip_key)
+                    .w_full()
+                    .min_w_0()
+                    .tooltip(move |window, cx| wrapped_tooltip(tip.clone(), window, cx))
+                    .child(
+                        activity_button(key)
+                            .accessibility_label(accessible)
+                            .child(header.child(activity_chevron(progress, cx)))
+                            .on_click(
+                                cx.listener(move |s, _, w, cx| s.click(action.clone(), w, cx)),
+                            ),
+                    ),
             );
             if expanded || progress > 0. {
                 node = node.child(activity_panel(
@@ -1546,28 +1857,98 @@ impl Workspace {
                     .role(Role::Label)
                     .aria_value(accessible.clone())
                     .aria_label(accessible)
-                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)),
+                    .tooltip(move |window, cx| wrapped_tooltip(tip.clone(), window, cx)),
             );
         }
         node
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn markdown_state_with_search(
         &self,
-        key: impl Into<ElementId>,
+        transcript: &Transcript,
+        row_index: usize,
+        key: MarkdownKey,
         text: &str,
         search_match: Option<bool>,
         reveal_active: bool,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<TextViewState> {
-        let key = key.into();
-        let state =
-            window.use_keyed_state(key.clone(), cx, |_, cx| TextViewState::markdown(text, cx));
+        let existing = transcript
+            .markdown
+            .borrow()
+            .entries
+            .get(&key)
+            .map(|entry| entry.state.clone());
+
+        let state = if let Some(state) = existing {
+            state
+        } else {
+            let state = cx.new(|cx| TextViewState::markdown(text, cx));
+            let initial_committed =
+                SharedString::from(state.read(cx).rendered_text().source().to_owned());
+            let cache = Rc::clone(&transcript.markdown);
+            let list = transcript.list.clone();
+            let subscription = cx.observe(&state, move |_ws, state, cx| {
+                let update = {
+                    let Ok(mut guard) = cache.try_borrow_mut() else {
+                        return;
+                    };
+                    let Some(entry) = guard.entries.get_mut(&key) else {
+                        return;
+                    };
+                    let rendered = state.read(cx).rendered_text();
+                    let source = rendered.source();
+                    if entry.last_committed_source.as_ref() == source {
+                        None
+                    } else {
+                        entry.last_committed_source = SharedString::from(source.to_owned());
+                        Some((entry.row_index, entry.affects_layout))
+                    }
+                };
+                if let Some((row_index, affects_layout)) = update {
+                    if affects_layout && row_index < list.item_count() {
+                        list.remeasure_items(row_index..row_index + 1);
+                    }
+                    cx.notify();
+                }
+            });
+            let mut guard = transcript.markdown.borrow_mut();
+            guard.entries.insert(
+                key,
+                CachedMarkdown {
+                    row_index,
+                    affects_layout: key.slot != MarkdownSlot::ThoughtFade,
+                    state: state.clone(),
+                    expected_source: SharedString::from(text.to_owned()),
+                    last_committed_source: initial_committed,
+                    applied_search: None,
+                    _subscription: subscription,
+                },
+            );
+            let row_keys = guard.row_keys.entry(row_index).or_default();
+            if !row_keys.contains(&key) {
+                row_keys.push(key);
+            }
+            state
+        };
+
         state.update(cx, |s, cx| s.set_text(text, cx));
-        let applied = window.use_keyed_state((key, "search-highlight-applied"), cx, |_, _| {
-            None::<(AppliedSearchHighlight, Option<u64>)>
-        });
+        let rendered = state.read(cx).rendered_text();
+        {
+            let mut guard = transcript.markdown.borrow_mut();
+            if let Some(entry) = guard.entries.get_mut(&key) {
+                entry.row_index = row_index;
+                if entry.expected_source.as_ref() != text {
+                    entry.expected_source = SharedString::from(text.to_owned());
+                }
+                let committed = rendered.source();
+                if entry.last_committed_source.as_ref() != committed {
+                    entry.last_committed_source = SharedString::from(committed.to_owned());
+                }
+            }
+        }
+
         let query = self.chats.search_query(cx);
         let is_active = search_match == Some(true);
         let bg = query.as_ref().map(|_| search_highlight_bg(is_active, cx));
@@ -1576,18 +1957,26 @@ impl Workspace {
         } else {
             None
         };
-        let rendered = state.read(cx).rendered_text();
         let desired = AppliedSearchHighlight {
             rendered: rendered.clone(),
             query: query.clone().unwrap_or_default(),
             background: bg,
             reveal_seq,
         };
-        let previous = applied.read(cx).as_ref();
-        if previous.is_some_and(|(previous, _)| *previous == desired) {
+        let (already_applied, mut revealed_seq) = {
+            let guard = transcript.markdown.borrow();
+            let previous = guard
+                .entries
+                .get(&key)
+                .and_then(|entry| entry.applied_search.as_ref());
+            (
+                previous.is_some_and(|(prev, _)| *prev == desired),
+                previous.and_then(|(_, seq)| *seq),
+            )
+        };
+        if already_applied {
             return state;
         }
-        let mut revealed_seq = previous.and_then(|(_, revealed_seq)| *revealed_seq);
         state.update(cx, |s, cx| {
             if let (Some(q), Some(background)) = (query.as_deref(), bg) {
                 let ranges = find_match_ranges(rendered.as_str(), q);
@@ -1609,7 +1998,9 @@ impl Workspace {
             }
             s.clear_range_highlights(cx);
         });
-        applied.update(cx, |slot, _| *slot = Some((desired, revealed_seq)));
+        if let Some(entry) = transcript.markdown.borrow_mut().entries.get_mut(&key) {
+            entry.applied_search = Some((desired, revealed_seq));
+        }
         state
     }
 }
@@ -1758,14 +2149,39 @@ fn activity_row() -> Div {
     row().w_full().min_w_0().h(px(28.)).gap_2().px_2().text_sm()
 }
 
+pub(super) fn single_line_title(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut after_break = false;
+    for ch in text.chars() {
+        if matches!(ch, '\r' | '\n' | '\t' | '\u{2028}' | '\u{2029}') || ch.is_control() {
+            if !out.is_empty() {
+                after_break = true;
+            }
+        } else if after_break && ch.is_whitespace() {
+            continue;
+        } else {
+            if after_break {
+                if !out.ends_with(' ') {
+                    out.push(' ');
+                }
+                after_break = false;
+            }
+            out.push(ch);
+        }
+    }
+    out.trim_end().to_owned()
+}
+
 fn activity_button(id: impl Into<ElementId>) -> Button {
     Button::new(id)
         .ghost()
+        .focus_ring(false)
         .small()
         .w_full()
         .h(px(28.))
         .px_0()
         .rounded_md()
+        .cursor_pointer()
 }
 
 fn activity_icon(icon: impl Into<Icon>, cx: &App) -> Icon {
@@ -1854,25 +2270,256 @@ fn formatted(value: &Value) -> String {
 
 enum ToolResult {
     Text(&'static str, String),
-    Diff(String, String),
+    Diff(String, String, usize, usize),
 }
 impl ToolResult {
     fn from_content(item: ToolCallContent) -> Option<Self> {
         Some(match item {
             ToolCallContent::Content(block) => Self::Text("输出", content(block.content)),
             ToolCallContent::Diff(diff) => {
-                let patch = similar::TextDiff::configure()
+                let text_diff = similar::TextDiff::configure()
                     .timeout(std::time::Duration::from_millis(100))
-                    .diff_lines(diff.old_text.as_deref().unwrap_or(""), &diff.new_text)
-                    .unified_diff()
-                    .to_string();
-                Self::Diff(diff.path.display().to_string(), patch)
+                    .diff_lines(diff.old_text.as_deref().unwrap_or(""), &diff.new_text);
+                let mut added = 0usize;
+                let mut removed = 0usize;
+                for change in text_diff.iter_all_changes() {
+                    match change.tag() {
+                        similar::ChangeTag::Insert => added += 1,
+                        similar::ChangeTag::Delete => removed += 1,
+                        similar::ChangeTag::Equal => {}
+                    }
+                }
+                let patch = text_diff.unified_diff().to_string();
+                Self::Diff(diff.path.display().to_string(), patch, added, removed)
             }
             ToolCallContent::Terminal(t) => Self::Text("终端", t.terminal_id.0.to_string()),
             ToolCallContent::Session(s) => Self::Text("关联会话", s.session_id.0.to_string()),
             _ => return None,
         })
     }
+}
+
+fn diff_line_counts(old: &str, new: &str) -> (usize, usize) {
+    let diff = similar::TextDiff::configure()
+        .timeout(std::time::Duration::from_millis(50))
+        .diff_lines(old, new);
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    for change in diff.iter_all_changes() {
+        match change.tag() {
+            similar::ChangeTag::Insert => added += 1,
+            similar::ChangeTag::Delete => removed += 1,
+            similar::ChangeTag::Equal => {}
+        }
+    }
+    (added, removed)
+}
+
+fn unified_diff_line_counts(text: &str) -> Option<(usize, usize)> {
+    let has_hunk = text
+        .lines()
+        .any(|line| line.starts_with("@@ ") || line == "@@");
+    let has_header = text
+        .lines()
+        .any(|line| line.starts_with("--- ") || line.starts_with("diff --git "));
+    if !has_hunk && !has_header {
+        return None;
+    }
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    let mut in_hunk = !has_hunk;
+    for line in text.lines() {
+        if line.starts_with("@@ ") || line == "@@" {
+            in_hunk = true;
+            continue;
+        }
+        if line.starts_with("diff --git ")
+            || line.starts_with("--- ")
+            || line.starts_with("+++ ")
+            || line.starts_with("index ")
+        {
+            if has_hunk {
+                in_hunk = false;
+            }
+            continue;
+        }
+        if !in_hunk {
+            continue;
+        }
+        if line.starts_with('+') {
+            added += 1;
+        } else if line.starts_with('-') {
+            removed += 1;
+        }
+    }
+    (added > 0 || removed > 0).then_some((added, removed))
+}
+
+fn parse_summary_line_counts(text: &str) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    let mut found = false;
+    while i < bytes.len() {
+        if bytes[i] == b'(' && i + 4 < bytes.len() && (bytes[i + 1] == b'+' || bytes[i + 1] == b'-')
+        {
+            let first_sign = bytes[i + 1];
+            let mut j = i + 2;
+            let num1_start = j;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > num1_start && j + 2 < bytes.len() && bytes[j] == b'/' {
+                let second_sign = bytes[j + 1];
+                if (first_sign == b'+' && second_sign == b'-')
+                    || (first_sign == b'-' && second_sign == b'+')
+                {
+                    let mut k = j + 2;
+                    let num2_start = k;
+                    while k < bytes.len() && bytes[k].is_ascii_digit() {
+                        k += 1;
+                    }
+                    if k > num2_start
+                        && k < bytes.len()
+                        && (bytes[k] == b')' || bytes[k] == b' ')
+                        && let (Ok(n1), Ok(n2)) = (
+                            text[num1_start..j].parse::<usize>(),
+                            text[num2_start..k].parse::<usize>(),
+                        )
+                    {
+                        if first_sign == b'+' {
+                            added += n1;
+                            removed += n2;
+                        } else {
+                            removed += n1;
+                            added += n2;
+                        }
+                        found = true;
+                        i = k + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    (found && (added > 0 || removed > 0)).then_some((added, removed))
+}
+
+fn edit_pair_from_object(obj: &serde_json::Map<String, Value>) -> Option<(&str, &str)> {
+    const PAIRS: &[(&str, &str)] = &[
+        ("Target", "Replacement"),
+        ("target", "replacement"),
+        ("old_string", "new_string"),
+        ("oldString", "newString"),
+        ("old_text", "new_text"),
+        ("oldText", "newText"),
+        ("TargetContent", "ReplacementContent"),
+    ];
+    for &(old_key, new_key) in PAIRS {
+        if let (Some(old), Some(new)) = (
+            obj.get(old_key).and_then(Value::as_str),
+            obj.get(new_key).and_then(Value::as_str),
+        ) {
+            return Some((old, new));
+        }
+    }
+    None
+}
+
+fn raw_input_edit_stats(input: &Value) -> Option<(usize, usize)> {
+    let obj = input.as_object()?;
+    if let Some(edits) = obj
+        .get("Edits")
+        .or_else(|| obj.get("edits"))
+        .or_else(|| obj.get("ReplacementChunks"))
+        .and_then(Value::as_array)
+    {
+        let mut added = 0usize;
+        let mut removed = 0usize;
+        let mut matched = false;
+        for edit in edits {
+            if let Some(edit_obj) = edit.as_object()
+                && let Some((old, new)) = edit_pair_from_object(edit_obj)
+            {
+                let (a, r) = diff_line_counts(old, new);
+                added += a;
+                removed += r;
+                matched = true;
+            }
+        }
+        if matched {
+            return (added > 0 || removed > 0).then_some((added, removed));
+        }
+    }
+    if let Some((old, new)) = edit_pair_from_object(obj) {
+        let (added, removed) = diff_line_counts(old, new);
+        return (added > 0 || removed > 0).then_some((added, removed));
+    }
+    if let Some(content) = obj
+        .get("Content")
+        .or_else(|| obj.get("content"))
+        .or_else(|| obj.get("CodeContent"))
+        .and_then(Value::as_str)
+    {
+        let added = content.lines().count();
+        return (added > 0).then_some((added, 0));
+    }
+    None
+}
+
+fn compute_tool_edit_stats(tool: &Tool) -> Option<(usize, usize)> {
+    if tool.status == ToolCallStatus::Failed {
+        return None;
+    }
+    let mut has_diff = false;
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    for item in &tool.content {
+        if let ToolResult::Diff(_, _, a, r) = item {
+            has_diff = true;
+            added += *a;
+            removed += *r;
+        }
+    }
+    if has_diff {
+        return (added > 0 || removed > 0).then_some((added, removed));
+    }
+    if tool.kind != ToolKind::Edit {
+        return None;
+    }
+    let mut diff_added = 0usize;
+    let mut diff_removed = 0usize;
+    for item in &tool.content {
+        if let ToolResult::Text(_, text) = item
+            && let Some((a, r)) = unified_diff_line_counts(text)
+        {
+            diff_added += a;
+            diff_removed += r;
+        }
+    }
+    if diff_added > 0 || diff_removed > 0 {
+        return Some((diff_added, diff_removed));
+    }
+    for item in &tool.content {
+        if let ToolResult::Text(_, text) = item
+            && let Some(stats) = parse_summary_line_counts(text)
+        {
+            return Some(stats);
+        }
+    }
+    if let Some(output) = tool.output.as_ref().and_then(Value::as_str)
+        && let Some(stats) = parse_summary_line_counts(output)
+    {
+        return Some(stats);
+    }
+    if tool.status == ToolCallStatus::Completed
+        && let Some(input) = &tool.input
+    {
+        return raw_input_edit_stats(input);
+    }
+    None
 }
 
 fn tool_details(id: &ToolCallId, tool: &Tool, cx: &App) -> impl IntoElement + use<> {
@@ -1898,7 +2545,7 @@ fn tool_details(id: &ToolCallId, tool: &Tool, cx: &App) -> impl IntoElement + us
     for (i, item) in tool.content.iter().enumerate() {
         body = body.child(match item {
             ToolResult::Text(title, text) => section(("content", i), title, text.clone()),
-            ToolResult::Diff(path, patch) => col()
+            ToolResult::Diff(path, patch, ..) => col()
                 .id(("diff", i))
                 .min_w_0()
                 .gap_1()
@@ -1956,32 +2603,79 @@ fn is_turn_first_agent_message(entries: &[Entry], index: usize) -> bool {
     true
 }
 
-fn is_turn_last_agent_message(entries: &[Entry], index: usize) -> bool {
-    if !matches!(
-        entries.get(index),
-        Some(Entry::Message(RoleInChat::Agent, _, text, _)) if !text.trim().is_empty()
-    ) {
+fn is_turn_last_row(entries: &[Entry], row_end: usize) -> bool {
+    if row_end == 0 || row_end > entries.len() {
         return false;
     }
-    for entry in &entries[index + 1..] {
+    for entry in &entries[row_end..] {
         match entry {
             Entry::Message(RoleInChat::User, ..) => return true,
-            Entry::Message(RoleInChat::Agent, _, text, _) if !text.trim().is_empty() => {
-                return false;
-            }
-            _ => {}
+            Entry::Message(RoleInChat::Agent, _, text, _) if text.trim().is_empty() => {}
+            _ => return false,
         }
     }
     true
 }
 
-fn turn_agent_text(entries: &[Entry], index: usize) -> String {
-    let start = entries[..index]
+pub(super) fn is_latest_turn_tail(entries: &[Entry], row_end: usize) -> bool {
+    is_turn_last_row(entries, row_end)
+        && !entries
+            .get(row_end..)
+            .unwrap_or(&[])
+            .iter()
+            .any(|entry| matches!(entry, Entry::Message(RoleInChat::User, ..)))
+}
+
+fn turn_prompt_index(entries: &[Entry], row_end: usize) -> Option<usize> {
+    let end = row_end.min(entries.len());
+    entries[..end]
         .iter()
         .rposition(|entry| matches!(entry, Entry::Message(RoleInChat::User, ..)))
-        .map_or(0, |user_index| user_index + 1);
+}
+
+fn turn_timing(chat: &Chat, row_end: usize) -> Option<&MessageDetails> {
+    let end = row_end.min(chat.entries.len());
+    let prompt_index = turn_prompt_index(&chat.entries, end);
+    let start = prompt_index.map_or(0, |index| index + 1);
+    chat.entries[start..end]
+        .iter()
+        .rev()
+        .find_map(|entry| match entry {
+            Entry::Message(RoleInChat::Agent, _, _, Some(details))
+                if details.elapsed.is_some() || details.ended_at.is_some() =>
+            {
+                Some(details)
+            }
+            _ => None,
+        })
+        .or_else(|| prompt_index.and_then(|index| chat.turn_timings.get(&index)))
+}
+
+pub(super) fn turn_timing_key(entries: &[Entry], prompt_index: usize) -> Option<String> {
+    if !matches!(
+        entries.get(prompt_index),
+        Some(Entry::Message(RoleInChat::User, ..))
+    ) {
+        return None;
+    }
+    let mut occurrences: HashMap<[u8; 32], usize> = HashMap::new();
+    let mut target = None;
+    for (index, entry) in entries[..=prompt_index].iter().enumerate() {
+        if let Entry::Message(RoleInChat::User, _, text, _) = entry {
+            let key = user_image_key(text, &mut occurrences);
+            if index == prompt_index {
+                target = Some(format!("turn:{key}"));
+            }
+        }
+    }
+    target
+}
+
+fn turn_agent_text(entries: &[Entry], row_end: usize) -> String {
+    let end = row_end.min(entries.len());
+    let start = turn_prompt_index(entries, end).map_or(0, |user_index| user_index + 1);
     let mut parts = Vec::new();
-    for entry in &entries[start..=index] {
+    for entry in &entries[start..end] {
         if let Entry::Message(RoleInChat::Agent, _, text, _) = entry {
             let trimmed = text.trim();
             if !trimmed.is_empty() {
@@ -2026,6 +2720,18 @@ fn user_image_key(text: &str, occurrences: &mut HashMap<[u8; 32], usize>) -> Str
 
 fn format_replayed_user_prompt(body: &mut String) {
     let stripped = yi_code::cli::user_text(body);
+    if let Some((header, text)) = stripped
+        .strip_prefix("[yi-code 群聊]\n群名：")
+        .and_then(|s| s.split_once("\n[/yi-code 群聊]\n\n"))
+        && let Some((name, _)) = header.lines().next().and_then(|s| s.rsplit_once(" ("))
+        && let Some(sender) = header
+            .lines()
+            .last()
+            .and_then(|s| s.strip_prefix("本轮发言人："))
+    {
+        *body = format!("[群聊 · {name}] {sender}：{text}");
+        return;
+    }
     if let Some(prompt) = stripped.strip_prefix(REGENERATE_PROMPT_PREFIX) {
         *body = format!("{REGENERATE_DISPLAY_PREFIX}{prompt}");
         return;
@@ -2138,6 +2844,67 @@ mod tests {
         assert!(tool.expanded);
         assert_eq!(tool.input, Some(serde_json::json!({"n": 2})));
         assert!(matches!(&tool.content[..], [ToolResult::Text(_, text)] if text == "读完"));
+    }
+
+    #[test]
+    fn yi_acp_tool_action_survives_title_and_status_updates() {
+        let mut chat = Chat::default();
+        let id = ToolCallId::new("yi-wait");
+        chat.tool_update(
+            ToolCall::new(id.clone(), "Waiting for worker")
+                .name("yi_session_wait".to_owned())
+                .status(ToolCallStatus::Pending)
+                .into(),
+        );
+        assert_eq!(chat.tools[&id].yi_action(), Some("等待会话回复"));
+        assert_eq!(super::tool_status(chat.tools[&id].status), "待处理");
+
+        for (status, label) in [
+            (ToolCallStatus::InProgress, "执行中"),
+            (ToolCallStatus::Completed, "已完成"),
+            (ToolCallStatus::Failed, "失败"),
+        ] {
+            chat.tool_update(ToolCallUpdate::new(
+                id.clone(),
+                ToolCallUpdateFields::new()
+                    .title("Worker reply".to_owned())
+                    .status(status),
+            ));
+            assert_eq!(chat.tools[&id].yi_action(), Some("等待会话回复"));
+            assert_eq!(super::tool_status(chat.tools[&id].status), label);
+        }
+
+        chat.transcript.sync(&chat.entries, false);
+        for query in ["等待会话回复", "yi_session_wait"] {
+            assert_eq!(
+                chat.transcript
+                    .search_rows(&chat.entries, &chat.tools, query),
+                vec![0],
+            );
+        }
+    }
+
+    #[test]
+    fn yi_tool_titles_only_match_known_names() {
+        let mut chat = Chat::default();
+        for (title, action) in [
+            ("yi_memory_write", Some("写入记忆")),
+            ("mcp__yi-code__yi_status", Some("查看工作台状态")),
+            ("yi-code_yi_session_create", Some("创建协助会话")),
+            ("yi_skill_read", Some("读取工作台技能")),
+            ("yi_unknown", None),
+            ("user-mcp / yi_skill_read", None),
+        ] {
+            chat.tool_update(ToolCall::new(title, title).into());
+            assert_eq!(chat.tools[&ToolCallId::new(title)].yi_action(), action);
+        }
+        let id = ToolCallId::new("shell");
+        chat.tool_update(
+            ToolCall::new(id.clone(), "yi_status")
+                .kind(super::ToolKind::Execute)
+                .into(),
+        );
+        assert_eq!(chat.tools[&id].yi_action(), None);
     }
 
     #[test]
@@ -2316,17 +3083,125 @@ mod tests {
         ];
 
         assert!(super::is_turn_first_agent_message(&entries, 1));
-        assert!(!super::is_turn_last_agent_message(&entries, 1));
+        assert!(!super::is_turn_last_row(&entries, 2));
         assert!(!super::is_turn_first_agent_message(&entries, 2));
-        assert!(super::is_turn_last_agent_message(&entries, 2));
+        assert!(super::is_turn_last_row(&entries, 3));
         assert_eq!(
-            super::turn_agent_text(&entries, 2),
+            super::turn_agent_text(&entries, 3),
             "正在编译…\n\n编译完成。"
         );
 
         assert!(super::is_turn_first_agent_message(&entries, 4));
-        assert!(super::is_turn_last_agent_message(&entries, 4));
-        assert_eq!(super::turn_agent_text(&entries, 4), "好的");
+        assert!(super::is_turn_last_row(&entries, 5));
+        assert_eq!(super::turn_agent_text(&entries, 5), "好的");
+    }
+
+    #[test]
+    fn interrupted_turns_preserve_and_restore_timings() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let session = SessionId::new("sess-interrupted");
+        let timing_with_text = ReplyTiming {
+            completed_at_ms: 1_760_000_000_000,
+            elapsed: Duration::from_secs(2730),
+        };
+        let timing_activity_only = ReplyTiming {
+            completed_at_ms: 1_760_000_120_000,
+            elapsed: Duration::from_secs(45),
+        };
+
+        // Turn 1: text message followed by trailing thought (interrupted while thinking).
+        // Turn 2: activity-only turn (interrupted before any agent text).
+        let mut live = Chat {
+            reply_timings: Some(ReplyTimings::load(dir.path(), "task-int", &session)?),
+            ..Chat::default()
+        };
+        live.entries
+            .push(Entry::Message(RoleInChat::User, None, "继续".into(), None));
+        live.active_turn = Some(super::ActiveTurn {
+            first_entry: 1,
+            started_at: std::time::Instant::now(),
+            finished: Some(timing_with_text),
+            messages: Vec::new(),
+        });
+        live.entries.push(Entry::Message(
+            RoleInChat::Agent,
+            Some("msg-1".into()),
+            "18:53，增量编译已完成约四分之一".into(),
+            None,
+        ));
+        live.entries.push(Entry::Thought {
+            id: None,
+            text: "检查进度".into(),
+            expanded: false,
+        });
+        live.finish_turn(super::ReplyOutcome::Cancelled);
+
+        // Turn 1 footer belongs at the trailing thought (row_end = 3), not above it (row_end = 2).
+        assert!(!super::is_turn_last_row(&live.entries, 2));
+        assert!(super::is_turn_last_row(&live.entries, 3));
+        assert_eq!(
+            super::turn_timing(&live, 3).and_then(|d| d.elapsed),
+            Some(Duration::from_secs(2730))
+        );
+
+        live.entries.push(Entry::Message(
+            RoleInChat::User,
+            None,
+            "编译进程还在跑不？".into(),
+            None,
+        ));
+        live.active_turn = Some(super::ActiveTurn {
+            first_entry: 4,
+            started_at: std::time::Instant::now(),
+            finished: Some(timing_activity_only),
+            messages: Vec::new(),
+        });
+        live.entries.push(Entry::Thought {
+            id: None,
+            text: "查看进程".into(),
+            expanded: false,
+        });
+        live.finish_turn(super::ReplyOutcome::Cancelled);
+        assert!(super::is_latest_turn_tail(&live.entries, 5));
+        assert_eq!(
+            super::turn_timing(&live, 5).and_then(|d| d.elapsed),
+            Some(Duration::from_secs(45))
+        );
+
+        // Reopen with None details (no HistoryReply from backend) and verify both restore.
+        let mut reopened = Chat {
+            entries: vec![
+                Entry::Message(RoleInChat::User, None, "继续".into(), None),
+                Entry::Message(
+                    RoleInChat::Agent,
+                    Some("msg-1".into()),
+                    "18:53，增量编译已完成约四分之一".into(),
+                    None,
+                ),
+                Entry::Thought {
+                    id: None,
+                    text: "检查进度".into(),
+                    expanded: false,
+                },
+                Entry::Message(RoleInChat::User, None, "编译进程还在跑不？".into(), None),
+                Entry::Thought {
+                    id: None,
+                    text: "查看进程".into(),
+                    expanded: false,
+                },
+            ],
+            ..Chat::default()
+        };
+        reopened.restore_reply_timings(ReplyTimings::load(dir.path(), "task-int", &session)?);
+        assert_eq!(
+            super::turn_timing(&reopened, 3).and_then(|d| d.elapsed),
+            Some(Duration::from_secs(2730))
+        );
+        assert_eq!(
+            super::turn_timing(&reopened, 5).and_then(|d| d.elapsed),
+            Some(Duration::from_secs(45))
+        );
+        Ok(())
     }
 
     #[test]
@@ -2454,5 +3329,90 @@ mod tests {
             assert_eq!(details.image_attachments[0].data, attachment.data);
         }
         Ok(())
+    }
+
+    #[test]
+    fn tool_edit_stats_support_diff_unified_summary_and_input_fallbacks() {
+        use agent_client_protocol::v1::schema::{
+            Content, Diff, ToolCall, ToolCallContent, ToolKind,
+        };
+        use serde_json::json;
+
+        let mut chat = Chat::default();
+
+        // 1. Standard ACP ToolCallContent::Diff
+        let diff_call = ToolCall::new("t-diff", "File /a.rs")
+            .kind(ToolKind::Edit)
+            .status(ToolCallStatus::Completed)
+            .content(vec![ToolCallContent::Diff(
+                Diff::new("a.rs", "line1\nline2_new\nline3\n").old_text("line1\nline2\n"),
+            )]);
+        chat.tool_update(diff_call.into());
+        assert_eq!(
+            chat.tools[&ToolCallId::new("t-diff")].edit_stats,
+            Some((2, 1))
+        );
+
+        // 2. Codex unified diff inside Content
+        let codex_call = ToolCall::new("t-codex", "修改 b.rs")
+            .kind(ToolKind::Edit)
+            .status(ToolCallStatus::Completed)
+            .content(vec![ToolCallContent::Content(Content::new(
+                "--- b.rs\n+++ b.rs\n@@ -1,2 +1,3 @@\n keep\n-old\n+new1\n+new2\n",
+            ))]);
+        chat.tool_update(codex_call.into());
+        assert_eq!(
+            chat.tools[&ToolCallId::new("t-codex")].edit_stats,
+            Some((2, 1))
+        );
+
+        // 3. Output summary text like Antigravity edit_file
+        let summary_call = ToolCall::new("t-summary", "File /c.rs")
+            .kind(ToolKind::Edit)
+            .status(ToolCallStatus::Completed)
+            .raw_output(json!("Applied 3 edits in c.rs (+93/-1 lines)."));
+        chat.tool_update(summary_call.into());
+        assert_eq!(
+            chat.tools[&ToolCallId::new("t-summary")].edit_stats,
+            Some((93, 1))
+        );
+
+        // 4. Raw input fallback (Edits array)
+        let input_call = ToolCall::new("t-input", "File /d.rs")
+            .kind(ToolKind::Edit)
+            .status(ToolCallStatus::Completed)
+            .raw_input(json!({
+                "Path": "d.rs",
+                "Edits": [
+                    { "Target": "a\nb\n", "Replacement": "a\nc\nd\n" }
+                ]
+            }));
+        chat.tool_update(input_call.into());
+        assert_eq!(
+            chat.tools[&ToolCallId::new("t-input")].edit_stats,
+            Some((2, 1))
+        );
+
+        // 5. Failed edit never displays stats
+        let failed_call = ToolCall::new("t-failed", "File /e.rs")
+            .kind(ToolKind::Edit)
+            .status(ToolCallStatus::Failed)
+            .raw_input(json!({ "Target": "a\n", "Replacement": "b\nc\n" }));
+        chat.tool_update(failed_call.into());
+        assert_eq!(chat.tools[&ToolCallId::new("t-failed")].edit_stats, None);
+    }
+
+    #[test]
+    fn single_line_title_collapses_multiline_commands_for_activity_rows() {
+        let multiline = "python -c '\nimport json, os\n    print(1)\r\n'\n";
+        assert_eq!(
+            super::single_line_title(multiline),
+            "python -c ' import json, os print(1) '"
+        );
+        assert_eq!(super::single_line_title("\n\r\t  "), "");
+        assert_eq!(
+            super::single_line_title("File /D:/code/yi-code/src/ui.rs"),
+            "File /D:/code/yi-code/src/ui.rs"
+        );
     }
 }

@@ -1,21 +1,33 @@
 use super::{file_tree::FileTree, *};
-use gpui::{
-    assets::IconName as Asset,
-    base::{Tab as BaseTab, Tabs as BaseTabs},
-};
+use gpui::assets::IconName as Asset;
 
 pub(super) const SIDE_PANEL_INSET: f32 = 12.;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SideTab {
     Files,
     Review,
     Terminal,
+    SideChat,
 }
 
 impl SideTab {
+    pub(super) const ALL: [Self; 4] = [Self::Files, Self::Review, Self::Terminal, Self::SideChat];
+
     pub(super) fn available(self, is_git: bool) -> bool {
         self != Self::Review || is_git
+    }
+
+    pub(super) fn can_open(self, view: &View) -> bool {
+        self == Self::SideChat || (view.work_dir.is_some() && self.available(view.is_git))
+    }
+
+    pub(super) fn default_for(view: &View) -> Self {
+        if view.work_dir.is_some() {
+            Self::Files
+        } else {
+            Self::SideChat
+        }
     }
 
     fn name(self) -> &'static str {
@@ -23,86 +35,233 @@ impl SideTab {
             Self::Terminal => "终端",
             Self::Review => "审查",
             Self::Files => "文件",
+            Self::SideChat => "侧聊",
         }
     }
 
-    fn icon(self) -> Icon {
+    fn shortcut_hint(self) -> &'static str {
         match self {
-            Self::Terminal => Icon::new(Asset::SquareTerminal),
-            Self::Review => Icon::new(Asset::GitPullRequest),
-            Self::Files => Icon::new(Asset::Files),
+            Self::Files => "Ctrl+1",
+            Self::Review => "Ctrl+2",
+            Self::Terminal => "Ctrl+3",
+            Self::SideChat => "Ctrl+4",
+        }
+    }
+
+    fn icon_asset(self) -> Asset {
+        match self {
+            Self::Terminal => Asset::SquareTerminal,
+            Self::Review => Asset::GitPullRequest,
+            Self::Files => Asset::Files,
+            Self::SideChat => Asset::MessageSquare,
         }
     }
 }
 
 #[derive(Default)]
 pub(super) struct SidePanels {
-    tabs: Vec<SideTab>,
-    selected: usize,
+    active: Option<SideTab>,
     pub(super) open: bool,
     pub(super) file_scroll: ScrollHandle,
     pub(super) files: Option<Entity<FileTree>>,
     pub(super) review_draft: String,
-    pub(super) choosing: bool,
+    pub(super) show_archived_chats: bool,
 }
 
 impl SidePanels {
-    pub(super) fn contains(&self, tab: SideTab) -> bool {
-        self.tabs.contains(&tab)
-    }
-
-    fn visible(&self, is_git: bool) -> impl Iterator<Item = SideTab> {
-        self.tabs
-            .iter()
-            .copied()
-            .filter(move |tab| tab.available(is_git))
-    }
-
     pub(super) fn select(&mut self, tab: SideTab) {
-        self.selected = self.tabs.iter().position(|&t| t == tab).unwrap_or_else(|| {
-            self.tabs.push(tab);
-            self.tabs.len() - 1
-        });
-        self.choosing = false;
+        self.active = Some(tab);
     }
 
     pub(super) fn close(&mut self, tab: SideTab) {
-        if let Some(i) = self.tabs.iter().position(|&t| t == tab) {
-            self.tabs.remove(i);
-            if i < self.selected || self.selected == self.tabs.len() {
-                self.selected = self.selected.saturating_sub(1);
-            }
-            if self.tabs.is_empty() {
-                self.choosing = false;
-            }
+        if self.active == Some(tab) {
+            self.open = false;
         }
     }
 }
 
 impl Workspace {
     pub(super) fn active_side_tab(&self) -> Option<SideTab> {
-        let panels = &self.panels;
-        if panels.choosing {
-            return None;
-        }
-        panels
-            .tabs
-            .get(panels.selected)
-            .copied()
-            .filter(|tab| tab.available(self.view.is_git))
-            .or_else(|| panels.visible(self.view.is_git).next())
+        self.panels
+            .active
+            .filter(|tab| tab.can_open(&self.view))
+            .or_else(|| {
+                let fallback = SideTab::default_for(&self.view);
+                fallback.can_open(&self.view).then_some(fallback)
+            })
     }
 
-    pub(super) fn right_sidebar(&self, viewport_h: f32, cx: &Context<Self>) -> Div {
+    fn side_chat_status_group(&self) -> Option<WorkspaceStatusGroup> {
+        let merge = |best: Option<WorkspaceStatusGroup>, next: Option<WorkspaceStatusGroup>| {
+            match (best, next) {
+                (Some(WorkspaceStatusGroup::Pending), _)
+                | (_, Some(WorkspaceStatusGroup::Pending)) => Some(WorkspaceStatusGroup::Pending),
+                (Some(WorkspaceStatusGroup::Running), _)
+                | (_, Some(WorkspaceStatusGroup::Running)) => Some(WorkspaceStatusGroup::Running),
+                (Some(WorkspaceStatusGroup::Unread), _)
+                | (_, Some(WorkspaceStatusGroup::Unread)) => Some(WorkspaceStatusGroup::Unread),
+                (None, None) => None,
+            }
+        };
+        let mut best = None;
+        for session in self
+            .view
+            .library
+            .sessions()
+            .filter(|s| s.side_chat && !s.archived)
+        {
+            best = merge(best, navigation::status_group(self.chats.session_status(session)));
+            if best == Some(WorkspaceStatusGroup::Pending) {
+                return best;
+            }
+        }
+        best
+    }
+
+    pub(super) fn right_activity_bar(&self, cx: &mut Context<Self>) -> Div {
+        let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
+        let active = self.active_side_tab();
+        let open = self.panels.open;
+        let busy = self.is_processing();
+        let ready = self.tx.is_some();
+        let changes = self.view.files.chunk_by(|a, b| a.path == b.path).count();
+        let side_chat_status = self.side_chat_status_group();
+
+        let buttons = SideTab::ALL.into_iter().map(|tab| {
+            let can_open = tab.can_open(&self.view);
+            let disabled = busy || !ready || !can_open;
+            let is_active = active == Some(tab) && can_open;
+            let open_active = open && is_active;
+
+            let dot_color = if open_active || !can_open {
+                None
+            } else {
+                match tab {
+                    SideTab::Review if changes > 0 => Some(cx.theme().ring),
+                    SideTab::SideChat => side_chat_status.map(|group| match group {
+                        WorkspaceStatusGroup::Pending => surfaces.warning,
+                        WorkspaceStatusGroup::Running => cx.theme().ring,
+                        WorkspaceStatusGroup::Unread => surfaces.positive_badge_fg,
+                    }),
+                    _ => None,
+                }
+            };
+
+            let tip = if !can_open {
+                if tab == SideTab::Review && self.view.work_dir.is_some() {
+                    format!("{} · 当前目录不是 Git 仓库", tab.name())
+                } else {
+                    format!("{} · 仅在项目工作区可用", tab.name())
+                }
+            } else {
+                match tab {
+                    SideTab::Review if changes > 0 => {
+                        format!("{}（{}）· {changes} 处变更", tab.name(), tab.shortcut_hint())
+                    }
+                    SideTab::SideChat => match side_chat_status {
+                        Some(WorkspaceStatusGroup::Pending) => {
+                            format!("{}（{}）· 有待处理审批", tab.name(), tab.shortcut_hint())
+                        }
+                        Some(WorkspaceStatusGroup::Running) => {
+                            format!("{}（{}）· 有正在回复的侧聊", tab.name(), tab.shortcut_hint())
+                        }
+                        Some(WorkspaceStatusGroup::Unread) => {
+                            format!("{}（{}）· 有已完成未读", tab.name(), tab.shortcut_hint())
+                        }
+                        None => format!("{}（{}）", tab.name(), tab.shortcut_hint()),
+                    },
+                    _ => format!("{}（{}）", tab.name(), tab.shortcut_hint()),
+                }
+            };
+
+            let icon_color = if open_active {
+                cx.theme().ring
+            } else if is_active {
+                cx.theme().foreground
+            } else if !can_open {
+                surfaces.sub.opacity(0.45)
+            } else {
+                surfaces.soft
+            };
+
+            div()
+                .relative()
+                .flex()
+                .items_center()
+                .justify_center()
+                .w_full()
+                .child(
+                    Button::new(("right-activity-tab", tab as usize))
+                        .ghost()
+                        .size(px(34.))
+                        .px_0()
+                        .rounded(px(10.))
+                        .disabled(disabled)
+                        .when(!disabled, |b| b.cursor_pointer())
+                        .border_1()
+                        .border_color(if open_active {
+                            surfaces.accent_edge
+                        } else {
+                            transparent_black()
+                        })
+                        .when(open_active, |b| b.bg(surfaces.tint))
+                        .when(is_active && !open_active, |b| {
+                            b.bg(surfaces.over.opacity(0.65))
+                        })
+                        .accessibility_label(tab.name())
+                        .tooltip(tip)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(icon_color)
+                                .child(Icon::new(tab.icon_asset()).with_size(px(17.))),
+                        )
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            if s.panels.open && s.active_side_tab() == Some(tab) {
+                                s.click(Click::ToggleSidebar, w, cx);
+                            } else {
+                                s.click(Click::SideTab(tab), w, cx);
+                            }
+                        })),
+                )
+                .when_some(dot_color, |d, color| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .top(px(5.))
+                            .right(px(5.))
+                            .size(px(6.))
+                            .rounded_full()
+                            .bg(color),
+                    )
+                })
+        });
+
+        col()
+            .w(px(ACTIVITY_BAR_WIDTH))
+            .h_full()
+            .flex_shrink_0()
+            .py_1()
+            .px(px(5.))
+            .items_center()
+            .gap_1p5()
+            .children(buttons)
+    }
+
+    pub(super) fn right_sidebar(
+        &self,
+        _width: f32,
+        viewport_h: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let active = self.active_side_tab();
         col()
             .size_full()
             .min_h_0()
             .min_w_0()
-            .when(
-                self.panels.visible(self.view.is_git).next().is_some(),
-                |d| d.child(self.panel_tabs(cx)),
-            )
             .when(
                 active == Some(SideTab::Review) && !self.view.git_error.is_empty(),
                 |d| {
@@ -114,186 +273,35 @@ impl Workspace {
                 },
             )
             .map(|panel| match active {
-                None => panel.child(self.panel_picker(cx)),
-                Some(SideTab::Terminal) => panel.child(self.side_terminal(cx)),
+                None => panel,
+                Some(SideTab::Terminal) => panel.child(self.side_terminal(window, cx)),
                 Some(SideTab::Review) => panel.child(self.diff(viewport_h, cx)),
                 Some(SideTab::Files) => panel.children(self.panels.files.clone()),
+                Some(SideTab::SideChat) => panel.child(self.side_chat_panel(cx)),
             })
     }
+}
 
-    fn panel_picker(&self, cx: &Context<Self>) -> Div {
-        let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
-        let mut list = col()
-            .flex_1()
-            .min_h_0()
-            .px_3p5()
-            .pt_4()
-            .gap_1p5()
-            .track_focus(&self.picker_focus)
-            .key_context("YiPanelPicker")
-            .child(
-                div()
-                    .px_2()
-                    .pb_2()
-                    .child(hint("打开面板", cx).font_weight(FontWeight::SEMIBOLD)),
-            );
-        for tab in [SideTab::Files, SideTab::Review, SideTab::Terminal] {
-            if !tab.available(self.view.is_git) {
-                continue;
-            }
-            let shortcut = match tab {
-                SideTab::Terminal => "T",
-                SideTab::Review => "D",
-                SideTab::Files => "F",
-            };
-            let label = format!("打开{}面板", tab.name());
-            list = list.child(
-                Button::new(("choose-panel", tab as usize))
-                    .ghost()
-                    .w_full()
-                    .h(px(44.))
-                    .px_3()
-                    .rounded(px(11.))
-                    .bg(surfaces.over)
-                    .border_1()
-                    .border_color(surfaces.line)
-                    .accessibility_label(label)
-                    .disabled(self.is_processing() || self.tx.is_none())
-                    .child(
-                        row()
-                            .w_full()
-                            .gap_3()
-                            .text_color(cx.theme().foreground)
-                            .child(tab.icon().with_size(px(17.)).text_color(cx.theme().ring))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(tab.name()),
-                            )
-                            .child(div().flex_1())
-                            .when(self.panels.contains(tab), |d| {
-                                d.child(
-                                    Icon::new(IconName::Check)
-                                        .small()
-                                        .text_color(cx.theme().ring),
-                                )
-                            })
-                            .child(
-                                row()
-                                    .w(px(24.))
-                                    .h(px(22.))
-                                    .justify_center()
-                                    .rounded(px(6.))
-                                    .bg(surfaces.inset)
-                                    .border_1()
-                                    .border_color(surfaces.line)
-                                    .child(hint(shortcut, cx).font_family(MONO)),
-                            ),
-                    )
-                    .on_click(cx.listener(move |s, _, w, cx| s.click(Click::SideTab(tab), w, cx))),
-            );
-        }
-        list
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    fn panel_tabs(&self, cx: &Context<Self>) -> Div {
-        let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
-        let active = self.active_side_tab();
-        let visible: Vec<SideTab> = self.panels.visible(self.view.is_git).collect();
-        let count = visible.len();
-        let hover_bg = surfaces.over;
-        let hover_fg = cx.theme().foreground;
-        let tab_list = BaseTabs::new("side-panel-tabs")
-            .flex()
-            .flex_row()
-            .items_center()
-            .flex_1()
-            .min_w_0()
-            .gap_1()
-            .children(visible.into_iter().enumerate().map(|(i, tab)| {
-                let is_active = Some(tab) == active;
-                let icon_color = if is_active {
-                    cx.theme().ring
-                } else {
-                    surfaces.sub
-                };
-                BaseTab::new(("side-tab", tab as usize))
-                    .selected(is_active)
-                    .set_position(i + 1, count)
-                    .accessibility_label(tab.name())
-                    .flex_1()
-                    .min_w_0()
-                    .h(px(34.))
-                    .px_1p5()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_center()
-                    .gap_1()
-                    .rounded(px(10.))
-                    .border_1()
-                    .text_size(rems(0.8125))
-                    .cursor_pointer()
-                    .when(is_active, |t| {
-                        t.bg(surfaces.inspect_active_bg)
-                            .border_color(surfaces.inspect_active_border)
-                            .text_color(cx.theme().foreground)
-                            .font_weight(FontWeight::MEDIUM)
-                    })
-                    .when(!is_active, |t| {
-                        t.bg(transparent_black())
-                            .border_color(transparent_black())
-                            .text_color(surfaces.sub)
-                            .hover(move |style| style.bg(hover_bg).text_color(hover_fg))
-                    })
-                    .on_click(cx.listener(move |s, _, w, cx| s.click(Click::SideTab(tab), w, cx)))
-                    .child(tab.icon().with_size(px(14.)).text_color(icon_color))
-                    .child(div().whitespace_nowrap().child(tab.name()))
-                    .child(
-                        Button::new(("close-panel", tab as usize))
-                            .ghost()
-                            .xsmall()
-                            .size(px(16.))
-                            .flex_shrink_0()
-                            .rounded(px(4.))
-                            .icon(
-                                Icon::new(IconName::Close)
-                                    .with_size(px(10.))
-                                    .text_color(surfaces.mut_fg),
-                            )
-                            .accessibility_label(format!("关闭{}标签", tab.name()))
-                            .tooltip(format!("关闭{}标签", tab.name()))
-                            .disabled(self.is_processing() || self.tx.is_none())
-                            .on_click(cx.listener(move |s, _, w, cx| {
-                                s.click(Click::ClosePanel(tab), w, cx);
-                            })),
-                    )
-            }));
+    #[::core::prelude::v1::test]
+    fn side_panels_select_and_close_tracks_active_tab() {
+        let mut panels = SidePanels::default();
+        panels.select(SideTab::Files);
+        panels.open = true;
+        assert_eq!(panels.active, Some(SideTab::Files));
 
-        row()
-            .h(STRIP_HEIGHT)
-            .w_full()
-            .min_w_0()
-            .flex_shrink_0()
-            .px_2p5()
-            .gap_1()
-            .border_b_1()
-            .border_color(surfaces.line)
-            .child(tab_list)
-            .child(
-                self.toolbar_button(
-                    "add-side-panel",
-                    "添加面板",
-                    IconName::Plus,
-                    Click::ChoosePanel,
-                    cx,
-                )
-                .small()
-                .size(px(28.))
-                .flex_shrink_0()
-                .rounded(px(8.))
-                .selected(self.panels.choosing),
-            )
+        panels.select(SideTab::Terminal);
+        assert_eq!(panels.active, Some(SideTab::Terminal));
+
+        // Closing a non-active tab keeps the drawer open.
+        panels.close(SideTab::Files);
+        assert!(panels.open);
+
+        // Closing the active tab collapses the drawer.
+        panels.close(SideTab::Terminal);
+        assert!(!panels.open);
     }
 }

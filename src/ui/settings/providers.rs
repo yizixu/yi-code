@@ -5,7 +5,10 @@ use providers::ResetCredit;
 
 const QUOTA_LABEL_HEIGHT: f32 = 1.4;
 const QUOTA_DATE_HEIGHT: f32 = 1.25;
-const QUOTA_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+const QUOTA_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(180);
+const QUOTA_PREWARM_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+const QUOTA_ACTIVITY_DEBOUNCE: std::time::Duration = std::time::Duration::from_secs(3);
+const QUOTA_ACTIVITY_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(45);
 
 fn format_quota_percent(remaining: f32) -> String {
     if remaining > 0. && remaining < 1. {
@@ -15,14 +18,142 @@ fn format_quota_percent(remaining: f32) -> String {
     }
 }
 
-fn quota_color(remaining: f32, surfaces: &Surfaces, cx: &App) -> Hsla {
-    if remaining <= 10. {
+fn quota_color(remaining: f32, dimmed: bool, surfaces: &Surfaces, cx: &App) -> Hsla {
+    if dimmed {
+        surfaces.mut_fg.opacity(0.55)
+    } else if remaining <= 10. {
         surfaces.negative
     } else if remaining <= 20. {
         surfaces.warning
     } else {
         cx.theme().ring
     }
+}
+
+fn format_relative_updated(
+    updated_at: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> String {
+    let secs = (now - updated_at).num_seconds().max(0);
+    if secs < 60 {
+        "刚刚更新".to_owned()
+    } else if secs < 3600 {
+        format!("{} 分钟前", secs / 60)
+    } else if secs < 86_400 {
+        format!("{} 小时前", secs / 3600)
+    } else {
+        format!("{} 天前", secs / 86_400)
+    }
+}
+
+fn format_stale_age(
+    updated_at: Option<chrono::DateTime<chrono::Utc>>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> String {
+    match updated_at {
+        Some(time) => {
+            let secs = (now - time).num_seconds().max(0);
+            if secs < 60 {
+                "刷新失败，仍显示刚刚的数据".to_owned()
+            } else if secs < 3600 {
+                format!("刷新失败，显示 {} 分钟前数据", secs / 60)
+            } else if secs < 86_400 {
+                format!("刷新失败，显示 {} 小时前数据", secs / 3600)
+            } else {
+                format!("刷新失败，显示 {} 天前数据", secs / 86_400)
+            }
+        }
+        None => "刷新失败，仍显示上次数据".to_owned(),
+    }
+}
+
+fn format_quota_reset(
+    time: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
+    dimmed: bool,
+    checking: bool,
+    with_suffix: bool,
+) -> (String, String) {
+    let local = time.with_timezone(&chrono::Local);
+    let formatted = local.format("%m/%d %H:%M").to_string();
+    if dimmed && time <= now {
+        let label = if checking {
+            "已到期 · 更新中".to_owned()
+        } else {
+            "已到期".to_owned()
+        };
+        let tip = format!("原定 {formatted} 自动重置，等待最新数据");
+        (label, tip)
+    } else {
+        let label = if with_suffix {
+            format!("{formatted} 重置")
+        } else {
+            formatted.clone()
+        };
+        let tip = format!("将于 {formatted} 自动重置");
+        (label, tip)
+    }
+}
+
+fn is_transient_quota_failure(agent: Agent, next: &Status) -> bool {
+    agent.supports_quota()
+        && next.installation != Installation::Missing
+        && next.signed_in != Some(false)
+        && !matches!(next.identity, Some(providers::Identity::ApiKey))
+        && next.groups.is_empty()
+}
+
+#[derive(Debug, PartialEq)]
+enum QuotaCacheUpdate {
+    None,
+    Save(state_store::CachedProviderQuota),
+    Remove,
+}
+
+fn apply_probe_status(
+    card: &mut ProviderCard,
+    agent: Agent,
+    next: Status,
+    action: Option<Action>,
+    now_instant: std::time::Instant,
+    now_utc: chrono::DateTime<chrono::Utc>,
+) -> QuotaCacheUpdate {
+    let had_quota = card.has_quota_data();
+    let transient_failure = action.is_none() && is_transient_quota_failure(agent, &next);
+
+    if transient_failure && had_quota {
+        card.stale = true;
+        card.refresh_failed = true;
+        card.checked_at = None;
+        return QuotaCacheUpdate::None;
+    }
+
+    let persist = if !agent.supports_quota() {
+        QuotaCacheUpdate::None
+    } else if next.signed_in == Some(true) && !next.groups.is_empty() {
+        QuotaCacheUpdate::Save(state_store::CachedProviderQuota {
+            status: next.clone(),
+            updated_at: now_utc,
+        })
+    } else if next.installation == Installation::Missing
+        || next.signed_in == Some(false)
+        || matches!(next.identity, Some(providers::Identity::ApiKey))
+    {
+        QuotaCacheUpdate::Remove
+    } else {
+        QuotaCacheUpdate::None
+    };
+
+    card.status = Some(next);
+    card.stale = transient_failure;
+    card.refresh_failed = transient_failure;
+    if transient_failure {
+        card.checked_at = None;
+    } else {
+        card.checked_at = Some(now_instant);
+        card.updated_at = Some(now_utc);
+    }
+    persist
 }
 
 fn usage_placeholder(agent: Agent, cx: &App) -> Div {
@@ -65,11 +196,9 @@ fn usage_placeholder(agent: Agent, cx: &App) -> Div {
                                         .child(Skeleton::new().h_3().w_8().rounded_md()),
                                 )
                                 .child(Skeleton::new().h(px(6.)).rounded_full())
-                                .child(
-                                    row().h(rems(QUOTA_DATE_HEIGHT)).child(
-                                        Skeleton::new().secondary().w_1_2().h_2().rounded_md(),
-                                    ),
-                                )
+                                .child(row().h(rems(QUOTA_DATE_HEIGHT)).child(
+                                    Skeleton::new().w_1_2().h_2().rounded_md().opacity(0.75),
+                                ))
                         })),
                 )
         }))
@@ -101,11 +230,22 @@ fn quota_meter(
     id: String,
     name: &str,
     quota: &providers::Quota,
+    dimmed: bool,
+    checking: bool,
+    now: chrono::DateTime<chrono::Utc>,
     surfaces: &Surfaces,
     cx: &App,
 ) -> Div {
     let percent = format_quota_percent(quota.remaining);
-    let color = quota_color(quota.remaining, surfaces, cx);
+    let color = quota_color(quota.remaining, dimmed, surfaces, cx);
+    let label_color = if dimmed { surfaces.mut_fg } else { surfaces.sub };
+    let value_color = if dimmed {
+        surfaces.sub
+    } else if quota.remaining <= 20. {
+        color
+    } else {
+        cx.theme().foreground
+    };
     col()
         .flex_grow_1()
         .flex_basis(rems(9.))
@@ -119,12 +259,13 @@ fn quota_meter(
                 .text_sm()
                 .child(
                     div()
-                        .text_color(surfaces.sub)
+                        .text_color(label_color)
                         .child(format!("{}剩余", quota.label)),
                 )
                 .child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(value_color)
                         .child(percent.clone()),
                 ),
         )
@@ -139,23 +280,33 @@ fn quota_meter(
             row()
                 .h(rems(QUOTA_DATE_HEIGHT))
                 .text_xs()
-                .text_color(surfaces.sub)
+                .text_color(if dimmed { surfaces.mut_fg } else { surfaces.sub })
                 .when_some(quota.resets_at, |row, time| {
-                    let local = time.with_timezone(&chrono::Local);
-                    row.child(format!("{} 重置", local.format("%m/%d %H:%M")))
+                    let (label, _) = format_quota_reset(time, now, dimmed, checking, true);
+                    row.child(label)
                 }),
         )
 }
 
-fn provider_usage(agent: Agent, info: &Status, disabled: bool, cx: &Context<Workspace>) -> Div {
+fn provider_usage(
+    agent: Agent,
+    info: &Status,
+    card: &ProviderCard,
+    disabled: bool,
+    cx: &Context<Workspace>,
+) -> Div {
     let surfaces = Surfaces::new(cx);
+    let dimmed = card.is_dimmed();
+    let now = chrono::Utc::now();
     col()
         .border_t_1()
         .border_color(surfaces.line)
         .pt_3()
         .gap_3()
         .when(info.groups.is_empty(), |body| {
-            let message = if matches!(info.identity, Some(providers::Identity::ApiKey)) {
+            let message = if card.checking {
+                "正在刷新额度…"
+            } else if matches!(info.identity, Some(providers::Identity::ApiKey)) {
                 "API Key 用量请在供应商控制台查看"
             } else {
                 "暂时无法获取额度，请稍后刷新"
@@ -171,13 +322,13 @@ fn provider_usage(agent: Agent, info: &Status, disabled: bool, cx: &Context<Work
                         .flex_shrink_0()
                         .text_sm()
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(surfaces.soft)
+                        .text_color(if dimmed { surfaces.mut_fg } else { surfaces.soft })
                         .child(group.name.clone()),
                 )
                 .child(row().flex_1().min_w_0().flex_wrap().gap_5().children(
                     group.windows.iter().enumerate().map(|(position, quota)| {
                         let id = format!("quota-{}-{index}-{position}", agent.name());
-                        quota_meter(id, &group.name, quota, &surfaces, cx)
+                        quota_meter(id, &group.name, quota, dimmed, card.checking, now, &surfaces, cx)
                     }),
                 ))
         }))
@@ -211,7 +362,7 @@ fn provider_usage(agent: Agent, info: &Status, disabled: bool, cx: &Context<Work
                                     .rounded(px(8.))
                                     .label("重置额度")
                                     .accessibility_label("重置 Codex 额度")
-                                    .disabled(disabled || !credit.valid())
+                                    .disabled(disabled || dimmed || !credit.valid())
                                     .on_click(cx.listener(move |s, _, window, cx| {
                                         s.confirm_reset(credit.clone(), window, cx)
                                     })),
@@ -220,6 +371,22 @@ fn provider_usage(agent: Agent, info: &Status, disabled: bool, cx: &Context<Work
                 )
             },
         )
+        .when(!info.groups.is_empty(), |body| {
+            if card.checking {
+                body.child(hint("正在更新额度，当前显示上次快照…", cx))
+            } else if card.refresh_failed {
+                body.child(
+                    div()
+                        .text_xs()
+                        .text_color(surfaces.warning)
+                        .child(format_stale_age(card.updated_at, now)),
+                )
+            } else if let Some(updated_at) = card.updated_at {
+                body.child(hint(format_relative_updated(updated_at, now), cx))
+            } else {
+                body
+            }
+        })
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -232,6 +399,8 @@ pub(super) struct ProviderPreferences {
     opencode: bool,
     #[serde(default = "default_true")]
     codebuddy: bool,
+    #[serde(default = "default_true")]
+    pi: bool,
 }
 
 impl Default for ProviderPreferences {
@@ -241,6 +410,7 @@ impl Default for ProviderPreferences {
             antigravity: true,
             opencode: true,
             codebuddy: true,
+            pi: true,
         }
     }
 }
@@ -249,18 +419,57 @@ impl Default for ProviderPreferences {
 pub(super) struct ProviderCard {
     status: Option<Status>,
     checked_at: Option<std::time::Instant>,
+    updated_at: Option<chrono::DateTime<chrono::Utc>>,
     checking: bool,
+    stale: bool,
+    refresh_failed: bool,
+    activity_refresh_gen: u64,
     action: Option<Action>,
     feedback: Option<Result<String, String>>,
 }
 
+impl ProviderCard {
+    fn is_dimmed(&self) -> bool {
+        self.checking || self.stale || self.refresh_failed
+    }
+
+    fn has_quota_data(&self) -> bool {
+        self.status
+            .as_ref()
+            .is_some_and(|info| info.signed_in == Some(true) && !info.groups.is_empty())
+    }
+}
+
 impl Settings {
+    pub(in crate::ui) fn hydrate_cached_quotas(
+        &mut self,
+        cached: &BTreeMap<String, state_store::CachedProviderQuota>,
+    ) {
+        for agent in Agent::ALL {
+            if !agent.supports_quota() {
+                continue;
+            }
+            if let Some(entry) = cached.get(agent.name())
+                && entry.status.signed_in == Some(true)
+                && !entry.status.groups.is_empty()
+            {
+                let card = &mut self.provider_cards[agent as usize];
+                if card.status.is_none() {
+                    card.status = Some(entry.status.clone());
+                    card.updated_at = Some(entry.updated_at);
+                    card.checked_at = None;
+                    card.stale = true;
+                }
+            }
+        }
+    }
     pub(in crate::ui) fn provider_enabled(&self, agent: Agent) -> bool {
         match agent {
             Agent::CodexChat => self.providers.codex,
             Agent::AntigravityChat => self.providers.antigravity,
             Agent::OpenCodeChat => self.providers.opencode,
             Agent::CodeBuddyChat => self.providers.codebuddy,
+            Agent::PiChat => self.providers.pi,
         }
     }
 
@@ -383,9 +592,14 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             let (status, result) = task.await;
             let _ = this.update(cx, |s, cx| {
-                let card = &mut s.settings.provider_cards[agent as usize];
-                card.status = Some(status);
-                card.checked_at = Some(std::time::Instant::now());
+                let cache_update = apply_probe_status(
+                    &mut s.settings.provider_cards[agent as usize],
+                    agent,
+                    status,
+                    None,
+                    std::time::Instant::now(),
+                    chrono::Utc::now(),
+                );
                 let notice = match &result {
                     Ok(msg) => (notices::NoticeLevel::Success, format!("Codex · {msg}")),
                     Err(err) => (
@@ -393,8 +607,10 @@ impl Workspace {
                         format!("Codex 额度重置失败 · {err}"),
                     ),
                 };
+                let card = &mut s.settings.provider_cards[agent as usize];
                 card.feedback = Some(result);
                 card.checking = false;
+                s.apply_quota_cache_update(agent, cache_update, cx);
                 s.push_notice(notice.0, notice.1, cx);
                 cx.notify();
             });
@@ -402,10 +618,84 @@ impl Workspace {
         .detach();
     }
 
+    fn apply_quota_cache_update(
+        &mut self,
+        agent: Agent,
+        update: QuotaCacheUpdate,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = match update {
+            QuotaCacheUpdate::None => false,
+            QuotaCacheUpdate::Save(snapshot) => {
+                self.ui_state
+                    .set_provider_quota(agent.name(), Some(snapshot))
+            }
+            QuotaCacheUpdate::Remove => self.ui_state.set_provider_quota(agent.name(), None),
+        };
+        if changed {
+            self.schedule_ui_state_save(cx);
+        }
+    }
+
     pub(super) fn refresh_providers(&mut self, cx: &mut Context<Self>) {
         for agent in Agent::ALL {
             self.run_provider_action(agent, None, cx);
         }
+    }
+
+    pub(in crate::ui) fn start_quota_prewarm(&mut self, cx: &mut Context<Self>) {
+        if cfg!(test) || self.cli_host {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(QUOTA_PREWARM_DELAY).await;
+            let _ = this.update(cx, |s, cx| s.ensure_quota_fresh(cx));
+        })
+        .detach();
+    }
+
+    pub(in crate::ui) fn note_quota_activity(&mut self, agent: Agent, cx: &mut Context<Self>) {
+        if cfg!(test)
+            || self.cli_host
+            || !agent.supports_quota()
+            || !self.settings.provider_enabled(agent)
+        {
+            return;
+        }
+        let card = &mut self.settings.provider_cards[agent as usize];
+        if card.checking || card.action.is_some() {
+            return;
+        }
+        if card
+            .checked_at
+            .is_some_and(|checked| checked.elapsed() < QUOTA_ACTIVITY_COOLDOWN)
+        {
+            return;
+        }
+        card.activity_refresh_gen = card.activity_refresh_gen.wrapping_add(1);
+        let expected = card.activity_refresh_gen;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(QUOTA_ACTIVITY_DEBOUNCE)
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                if !s.settings.provider_enabled(agent) {
+                    return;
+                }
+                let card = &s.settings.provider_cards[agent as usize];
+                if card.activity_refresh_gen != expected
+                    || card.checking
+                    || card.action.is_some()
+                    || card
+                        .checked_at
+                        .is_some_and(|checked| checked.elapsed() < QUOTA_ACTIVITY_COOLDOWN)
+                {
+                    return;
+                }
+                s.run_provider_action(agent, None, cx);
+            });
+        })
+        .detach();
     }
 
     pub(in crate::ui) fn ensure_quota_fresh(&mut self, cx: &mut Context<Self>) {
@@ -415,6 +705,7 @@ impl Workspace {
             }
             let card = &self.settings.provider_cards[agent as usize];
             let stale = card.status.is_none()
+                || card.stale
                 || card
                     .checked_at
                     .is_none_or(|checked| checked.elapsed() >= QUOTA_CACHE_TTL);
@@ -455,6 +746,7 @@ impl Workspace {
         cx: &App,
     ) -> Div {
         let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
+        let now = chrono::Utc::now();
         let enabled: Vec<Agent> = Agent::ALL
             .into_iter()
             .filter(|&agent| agent.supports_quota() && self.settings.provider_enabled(agent))
@@ -462,6 +754,15 @@ impl Workspace {
         let checking = enabled
             .iter()
             .any(|&agent| self.settings.provider_cards[agent as usize].checking);
+        let latest_updated = enabled
+            .iter()
+            .filter_map(|&agent| self.settings.provider_cards[agent as usize].updated_at)
+            .max();
+        let header_status = if checking {
+            Some("更新中…".to_owned())
+        } else {
+            latest_updated.map(|time| format_relative_updated(time, now))
+        };
         let weak_refresh = weak.clone();
         let weak_reset = weak.clone();
         let popover_reset = popover.clone();
@@ -469,17 +770,20 @@ impl Workspace {
 
         let body = if enabled.is_empty() {
             col()
-                .py_1()
-                .child(hint("未启用任何供应商，点击右上角「管理」开启。", cx))
+                .py_1p5()
+                .child(hint("未启用任何供应商，点击右上角设置图标开启。", cx))
         } else {
-            col().gap_2p5().children(enabled.into_iter().enumerate().map(|(idx, agent)| {
+            col()
+                .py_0p5()
+                .gap_3p5()
+                .children(enabled.into_iter().enumerate().map(|(idx, agent)| {
                 let card = &self.settings.provider_cards[agent as usize];
                 let status = card.status.as_ref();
+                let dimmed = card.is_dimmed();
                 let installation = status.map(|info| info.installation);
                 let signed_in = status.and_then(|info| info.signed_in);
-                let subtitle = match installation {
-                    None => Some("查询中…".to_owned()),
-                    Some(Installation::Missing) => None,
+                let identity_sub = match installation {
+                    None | Some(Installation::Missing) => None,
                     Some(_) => status
                         .and_then(|info| info.credits.as_ref().map(|c| format!("余额 {c}")))
                         .or_else(|| {
@@ -492,11 +796,28 @@ impl Workspace {
                         })
                         .filter(|text| !text.is_empty()),
                 };
+                let (subtitle, subtitle_tip) = if status.is_none() {
+                    (Some("查询中…".to_owned()), Some("正在查询账号与额度…".to_owned()))
+                } else if card.checking {
+                    let tip = match (&identity_sub, card.updated_at) {
+                        (Some(id), Some(updated)) => {
+                            format!("{id} · 上次更新：{}", format_relative_updated(updated, now))
+                        }
+                        (Some(id), None) => format!("{id} · 正在更新额度"),
+                        (None, Some(updated)) => {
+                            format!("正在更新额度 · 上次更新：{}", format_relative_updated(updated, now))
+                        }
+                        (None, None) => "正在更新额度…".to_owned(),
+                    };
+                    (Some("更新中…".to_owned()), Some(tip))
+                } else {
+                    (identity_sub.clone(), identity_sub)
+                };
 
                 col()
-                    .gap_2()
+                    .gap_3()
                     .when(idx > 0, |section| {
-                        section.pt_2p5().border_t_1().border_color(surfaces.line)
+                        section.pt_3p5().border_t_1().border_color(surfaces.line)
                     })
                     .child(
                         row()
@@ -528,7 +849,11 @@ impl Workspace {
                                                     .rounded(px(5.))
                                                     .bg(surfaces.over)
                                                     .text_xs()
-                                                    .text_color(surfaces.sub)
+                                                    .text_color(if dimmed {
+                                                        surfaces.mut_fg
+                                                    } else {
+                                                        surfaces.sub
+                                                    })
                                                     .truncate()
                                                     .tooltip(move |w, cx| {
                                                         Tooltip::new(tip.clone()).build(w, cx)
@@ -539,7 +864,7 @@ impl Workspace {
                                     ),
                             )
                             .when_some(subtitle, |r, text| {
-                                let tip = text.clone();
+                                let tip = subtitle_tip.unwrap_or_else(|| text.clone());
                                 r.child(
                                     div()
                                         .id(SharedString::from(format!(
@@ -578,7 +903,9 @@ impl Workspace {
                             col().child(hint("尚未登录账号", cx))
                         }
                         Some(info) if info.groups.is_empty() => {
-                            let message = if matches!(info.identity, Some(providers::Identity::ApiKey)) {
+                            let message = if card.checking {
+                                "正在刷新额度…"
+                            } else if matches!(info.identity, Some(providers::Identity::ApiKey)) {
                                 "API Key 用量请在供应商控制台查看"
                             } else {
                                 "暂时无法获取额度，请稍后刷新"
@@ -588,31 +915,46 @@ impl Workspace {
                         Some(info) => {
                             let show_group_name = info.groups.len() > 1;
                             col()
-                                .gap_2()
+                                .gap_3p5()
                                 .children(info.groups.iter().enumerate().map(|(gi, group)| {
                                     col()
-                                        .gap_1p5()
+                                        .gap_2p5()
                                         .when(show_group_name, |g| {
                                             g.child(
                                                 div()
                                                     .text_xs()
                                                     .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(surfaces.soft)
+                                                    .text_color(if dimmed {
+                                                        surfaces.mut_fg
+                                                    } else {
+                                                        surfaces.soft
+                                                    })
                                                     .child(group.name.clone()),
                                             )
                                         })
                                         .children(group.windows.iter().enumerate().map(
                                             |(wi, quota)| {
                                                 let percent = format_quota_percent(quota.remaining);
-                                                let color =
-                                                    quota_color(quota.remaining, &surfaces, cx);
-                                                let value_color = if quota.remaining <= 20. {
+                                                let color = quota_color(
+                                                    quota.remaining,
+                                                    dimmed,
+                                                    &surfaces,
+                                                    cx,
+                                                );
+                                                let label_color = if dimmed {
+                                                    surfaces.mut_fg
+                                                } else {
+                                                    surfaces.sub
+                                                };
+                                                let value_color = if dimmed {
+                                                    surfaces.sub
+                                                } else if quota.remaining <= 20. {
                                                     color
                                                 } else {
                                                     cx.theme().foreground
                                                 };
                                                 col()
-                                                    .gap_1()
+                                                    .gap_1p5()
                                                     .child(
                                                         row()
                                                             .justify_between()
@@ -620,7 +962,7 @@ impl Workspace {
                                                             .text_xs()
                                                             .child(
                                                                 div()
-                                                                    .text_color(surfaces.sub)
+                                                                    .text_color(label_color)
                                                                     .child(format!(
                                                                         "{}剩余",
                                                                         quota.label
@@ -632,16 +974,14 @@ impl Workspace {
                                                                     .when_some(
                                                                         quota.resets_at,
                                                                         |r, time| {
-                                                                            let local = time
-                                                                                .with_timezone(
-                                                                                    &chrono::Local,
+                                                                            let (label, tip) =
+                                                                                format_quota_reset(
+                                                                                    time,
+                                                                                    now,
+                                                                                    dimmed,
+                                                                                    card.checking,
+                                                                                    false,
                                                                                 );
-                                                                            let formatted = local
-                                                                                .format("%m/%d %H:%M")
-                                                                                .to_string();
-                                                                            let tip = format!(
-                                                                                "将于 {formatted} 自动重置"
-                                                                            );
                                                                             r.child(
                                                                                 div()
                                                                                     .id(SharedString::from(format!(
@@ -655,7 +995,7 @@ impl Workspace {
                                                                                     .tooltip(move |w, cx| {
                                                                                         Tooltip::new(tip.clone()).build(w, cx)
                                                                                     })
-                                                                                    .child(formatted),
+                                                                                    .child(label),
                                                                             )
                                                                         },
                                                                     )
@@ -688,7 +1028,8 @@ impl Workspace {
                                 .when(
                                     agent == Agent::CodexChat && info.reset_credits > 0,
                                     |section| {
-                                        let card_busy = card.checking || card.action.is_some();
+                                        let card_busy =
+                                            card.checking || card.action.is_some() || dimmed;
                                         let weak_reset = weak_reset.clone();
                                         let popover_reset = popover_reset.clone();
                                         section.child(
@@ -736,6 +1077,14 @@ impl Workspace {
                                         )
                                     },
                                 )
+                                .when(card.refresh_failed && !card.checking, |section| {
+                                    section.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(surfaces.warning)
+                                            .child(format_stale_age(card.updated_at, now)),
+                                    )
+                                })
                         }
                     })
             }))
@@ -743,8 +1092,8 @@ impl Workspace {
 
         col()
             .w_full()
-            .p_3()
-            .gap_2p5()
+            .p_3p5()
+            .gap_3()
             .child(
                 row()
                     .justify_between()
@@ -762,7 +1111,15 @@ impl Workspace {
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child("额度概览"),
-                            ),
+                            )
+                            .when_some(header_status, |r, text| {
+                                r.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(surfaces.mut_fg)
+                                        .child(text),
+                                )
+                            }),
                     )
                     .child(
                         row()
@@ -770,6 +1127,7 @@ impl Workspace {
                             .child(
                                 Button::new("quota-hover-refresh")
                                     .ghost()
+                                    .small()
                                     .size(px(26.))
                                     .rounded(px(7.))
                                     .icon(IconName::RefreshCw)
@@ -785,9 +1143,10 @@ impl Workspace {
                             .child(
                                 Button::new("quota-hover-manage")
                                     .ghost()
-                                    .xsmall()
+                                    .small()
+                                    .size(px(26.))
                                     .rounded(px(7.))
-                                    .label("管理")
+                                    .icon(IconName::Settings)
                                     .accessibility_label("管理供应商额度")
                                     .tooltip("前往供应商设置")
                                     .on_click(move |_, window, cx| {
@@ -804,7 +1163,7 @@ impl Workspace {
             .child(div().h(px(1.)).bg(surfaces.line))
             .child(
                 scroll_edges::VerticalScroll::new(body.id("quota-hover-scroll"))
-                    .max_h(px(360.))
+                    .max_h(px(440.))
                     .scrollbar(),
             )
     }
@@ -816,6 +1175,7 @@ impl Workspace {
             Agent::AntigravityChat => self.settings.providers.antigravity = enabled,
             Agent::OpenCodeChat => self.settings.providers.opencode = enabled,
             Agent::CodeBuddyChat => self.settings.providers.codebuddy = enabled,
+            Agent::PiChat => self.settings.providers.pi = enabled,
         }
         let result = self
             .settings
@@ -927,8 +1287,15 @@ impl Workspace {
                 } else {
                     None
                 };
-                card.status = Some(status);
-                card.checked_at = Some(std::time::Instant::now());
+                let cache_update = apply_probe_status(
+                    card,
+                    agent,
+                    status,
+                    action,
+                    std::time::Instant::now(),
+                    chrono::Utc::now(),
+                );
+                s.apply_quota_cache_update(agent, cache_update, cx);
                 if login_succeeded {
                     s.chats.clear_auth_errors(&s.view.library, agent);
                 } else if let Some(error) = login_failure {
@@ -1023,7 +1390,13 @@ impl Workspace {
                         });
                     })
                 };
-                let menu = if signed_in != Some(false) {
+                let menu = if matches!(agent, Agent::PiChat | Agent::OpenCodeChat)
+                    && signed_in == Some(true)
+                {
+                    menu.item(item(Action::Login))
+                        .item(item(Action::Logout))
+                        .separator()
+                } else if signed_in != Some(false) {
                     menu.item(item(Action::Logout)).separator()
                 } else {
                     menu
@@ -1060,6 +1433,7 @@ impl Workspace {
                 Some(false) => match agent {
                     Agent::OpenCodeChat => "已安装 · 点击登录配置模型（opencode auth login）",
                     Agent::CodeBuddyChat => "已安装 · 点击登录并在终端输入 /login",
+                    Agent::PiChat => "已安装 · 点击登录并在终端输入 /login（支持 DeepSeek 等模型）",
                     _ => "已安装 · 尚未登录",
                 },
                 None => "已安装 · 无法确认登录状态",
@@ -1178,12 +1552,12 @@ impl Workspace {
                         },
                     ),
             )
-            .when(agent.supports_quota() && status.is_none() && card.checking, |card| {
-                card.child(usage_placeholder(agent, cx))
+            .when(agent.supports_quota() && status.is_none() && card.checking, |d| {
+                d.child(usage_placeholder(agent, cx))
             })
             .when_some(
                 status.filter(|info| agent.supports_quota() && info.signed_in == Some(true)),
-                |card, info| card.child(provider_usage(agent, info, disabled, cx)),
+                |d, info| d.child(provider_usage(agent, info, card, disabled, cx)),
             )
             .when_some(
                 (status.is_some() && !agent.supports_quota() && signed_in != Some(true)).then(|| {
@@ -1200,6 +1574,12 @@ impl Workspace {
                         }
                         (Agent::CodeBuddyChat, false) => {
                             "点击「登录」并在终端输入 /login 完成认证后即可使用。"
+                        }
+                        (Agent::PiChat, true) => {
+                            "通过 Pi RPC（pi --mode rpc）接入 DeepSeek 及多模型，可点击「安装」全局安装 @mariozechner/pi-coding-agent。"
+                        }
+                        (Agent::PiChat, false) => {
+                            "点击「登录」并在终端输入 /login 配置 DeepSeek 等模型源，或设置 DEEPSEEK_API_KEY 环境变量后即可使用。"
                         }
                         _ => "",
                     }
@@ -1238,10 +1618,168 @@ impl Workspace {
                         Agent::AntigravityChat => "antigravity-provider-error",
                         Agent::OpenCodeChat => "opencode-provider-error",
                         Agent::CodeBuddyChat => "codebuddy-provider-error",
+                        Agent::PiChat => "pi-provider-error",
                     },
                     error,
                     cx,
                 )),
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Agent, Installation, ProviderCard, QuotaCacheUpdate, Status, apply_probe_status,
+        format_quota_reset, format_relative_updated, format_stale_age, providers,
+    };
+    use chrono::Duration as ChronoDuration;
+
+    fn sample_quota_status(remaining: f32) -> Status {
+        Status {
+            installation: Installation::Managed,
+            signed_in: Some(true),
+            identity: Some(providers::Identity::Email("user@example.com".into())),
+            plan: Some("ChatGPT Plus".into()),
+            groups: vec![providers::QuotaGroup {
+                name: "通用额度".into(),
+                windows: vec![providers::Quota {
+                    label: "5 小时".into(),
+                    remaining,
+                    resets_at: None,
+                }],
+            }],
+            credits: None,
+            reset_credits: 0,
+            resets: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn transient_failure_preserves_last_good_quota_snapshot() {
+        let mut card = ProviderCard::default();
+        let t0 = std::time::Instant::now();
+        let utc0 = chrono::DateTime::from_timestamp(1_765_000_000, 0).unwrap();
+
+        let update = apply_probe_status(
+            &mut card,
+            Agent::CodexChat,
+            sample_quota_status(80.),
+            None,
+            t0,
+            utc0,
+        );
+        assert!(matches!(update, QuotaCacheUpdate::Save(_)));
+        assert!(!card.is_dimmed());
+        assert_eq!(card.updated_at, Some(utc0));
+
+        // Probe timeout / empty groups must NOT wipe out the valid quota.
+        let timeout_status = Status {
+            installation: Installation::Managed,
+            signed_in: None,
+            identity: None,
+            plan: None,
+            groups: Vec::new(),
+            credits: None,
+            reset_credits: 0,
+            resets: Vec::new(),
+        };
+        let utc1 = utc0 + ChronoDuration::minutes(5);
+        let update = apply_probe_status(
+            &mut card,
+            Agent::CodexChat,
+            timeout_status,
+            None,
+            t0,
+            utc1,
+        );
+        assert_eq!(update, QuotaCacheUpdate::None);
+        assert!(card.is_dimmed());
+        assert!(card.stale);
+        assert!(card.refresh_failed);
+        assert!(card.checked_at.is_none());
+        assert_eq!(card.updated_at, Some(utc0));
+        assert_eq!(
+            card.status.as_ref().unwrap().groups[0].windows[0].remaining,
+            80.
+        );
+
+        // Next successful probe refreshes values and clears dimmed/error flags.
+        let utc2 = utc0 + ChronoDuration::minutes(6);
+        let update = apply_probe_status(
+            &mut card,
+            Agent::CodexChat,
+            sample_quota_status(64.),
+            None,
+            t0,
+            utc2,
+        );
+        assert!(matches!(update, QuotaCacheUpdate::Save(_)));
+        assert!(!card.is_dimmed());
+        assert!(!card.refresh_failed);
+        assert!(card.checked_at.is_some());
+        assert_eq!(card.updated_at, Some(utc2));
+        assert_eq!(
+            card.status.as_ref().unwrap().groups[0].windows[0].remaining,
+            64.
+        );
+    }
+
+    #[test]
+    fn definitive_sign_out_or_uninstall_clears_cached_quota() {
+        let mut card = ProviderCard::default();
+        let t0 = std::time::Instant::now();
+        let utc0 = chrono::DateTime::from_timestamp(1_765_000_000, 0).unwrap();
+
+        let _ = apply_probe_status(
+            &mut card,
+            Agent::AntigravityChat,
+            sample_quota_status(55.),
+            None,
+            t0,
+            utc0,
+        );
+
+        let signed_out = Status {
+            installation: Installation::Managed,
+            signed_in: Some(false),
+            identity: None,
+            plan: None,
+            groups: Vec::new(),
+            credits: None,
+            reset_credits: 0,
+            resets: Vec::new(),
+        };
+        let update = apply_probe_status(
+            &mut card,
+            Agent::AntigravityChat,
+            signed_out,
+            None,
+            t0,
+            utc0 + ChronoDuration::minutes(1),
+        );
+        assert_eq!(update, QuotaCacheUpdate::Remove);
+        assert_eq!(card.status.as_ref().unwrap().signed_in, Some(false));
+        assert!(!card.refresh_failed);
+    }
+
+    #[test]
+    fn formats_relative_times_and_expired_reset_windows() {
+        let now = chrono::DateTime::from_timestamp(1_765_000_000, 0).unwrap();
+        assert_eq!(format_relative_updated(now - ChronoDuration::seconds(30), now), "刚刚更新");
+        assert_eq!(format_relative_updated(now - ChronoDuration::minutes(4), now), "4 分钟前");
+        assert_eq!(format_relative_updated(now - ChronoDuration::hours(2), now), "2 小时前");
+        assert_eq!(
+            format_stale_age(Some(now - ChronoDuration::minutes(7)), now),
+            "刷新失败，显示 7 分钟前数据"
+        );
+
+        let past = now - ChronoDuration::minutes(10);
+        let (label_checking, tip) = format_quota_reset(past, now, true, true, false);
+        assert_eq!(label_checking, "已到期 · 更新中");
+        assert!(tip.contains("等待最新数据"));
+
+        let (label_idle, _) = format_quota_reset(past, now, true, false, false);
+        assert_eq!(label_idle, "已到期");
     }
 }

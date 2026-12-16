@@ -13,12 +13,13 @@ use agent_client_protocol::{
         CancelNotification, ClientCapabilities, ContentBlock, CreateElicitationRequest,
         CreateElicitationResponse, ElicitationAcceptAction, ElicitationAction,
         ElicitationCapabilities, ElicitationFormCapabilities, ElicitationMode, ElicitationScope,
-        ImageContent, Implementation, InitializeRequest, LoadSessionRequest, NewSessionRequest,
-        PermissionOptionId, PlanCapabilities, PromptRequest, RequestPermissionOutcome,
-        RequestPermissionRequest, RequestPermissionResponse, ResumeSessionRequest,
-        SelectedPermissionOutcome, SessionConfigId, SessionConfigOption,
-        SessionConfigOptionCategory, SessionConfigValueId, SessionId, SessionNotification,
-        SessionUpdate, SetSessionConfigOptionRequest, StopReason, TextContent,
+        EnvVariable, ImageContent, Implementation, InitializeRequest, LoadSessionRequest,
+        McpServer, McpServerStdio, NewSessionRequest, PermissionOptionId, PlanCapabilities,
+        PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
+        RequestPermissionResponse, ResumeSessionRequest, SelectedPermissionOutcome,
+        SessionConfigId, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
+        SessionConfigSelectOption, SessionConfigSelectOptions, SessionConfigValueId, SessionId,
+        SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, StopReason, TextContent,
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -36,6 +37,9 @@ use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use uuid::Uuid;
 use yi_code::cli::HostContext;
 
+pub mod worker;
+
+#[derive(Serialize, Deserialize)]
 pub struct ChatHost {
     pub cli: HostContext,
     pub memory: crate::memory::SessionMemory,
@@ -59,13 +63,14 @@ pub struct SavedSession {
     pub cwd: PathBuf,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Restore {
     Unavailable,
     Load,
     Resume,
 }
 
+#[derive(Serialize, Deserialize)]
 pub enum Input {
     Prompt(String, Attachments),
     Steer {
@@ -83,7 +88,7 @@ pub enum Input {
     Answer(Uuid, Answer),
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenBreakdown {
     pub total: u64,
     pub input: u64,
@@ -93,7 +98,7 @@ pub struct TokenBreakdown {
     pub reasoning: u64,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ContextUsage {
     pub context_used: Option<u64>,
     pub context_size: Option<u64>,
@@ -126,6 +131,7 @@ impl ContextUsage {
     }
 }
 
+#[derive(Serialize, Deserialize)]
 pub enum Event {
     HistoryLoaded,
     InjectedPrompt(String),
@@ -162,10 +168,10 @@ impl Connection {
         let (input, commands) = async_channel::unbounded();
         let (events, output) = async_channel::unbounded();
         let (lifetime, closed) = oneshot::channel();
-        let thread_name = if task.agent == crate::agent::Agent::CodexChat {
-            "codex-chat"
-        } else {
-            "antigravity-acp"
+        let thread_name = match task.agent {
+            crate::agent::Agent::CodexChat => "codex-chat",
+            crate::agent::Agent::PiChat => "pi-rpc",
+            _ => "antigravity-acp",
         };
         std::thread::Builder::new()
             .name(thread_name.into())
@@ -180,10 +186,16 @@ impl Connection {
                                 biased;
                                 _ = closed => Ok(()),
                                 result = async {
-                                    if task.agent == crate::agent::Agent::CodexChat {
-                                        crate::codex_chat::connect(task, directory, commands, &events, host.as_ref()).await
-                                    } else {
-                                        connect(task, directory, commands, &events, host.as_ref()).await
+                                    match task.agent {
+                                        crate::agent::Agent::CodexChat => {
+                                            crate::codex_chat::connect(task, directory, commands, &events, host.as_ref()).await
+                                        }
+                                        crate::agent::Agent::PiChat => {
+                                            crate::pi_chat::connect(task, directory, commands, &events, host.as_ref()).await
+                                        }
+                                        _ => {
+                                            connect(task, directory, commands, &events, host.as_ref()).await
+                                        }
                                     }
                                 } => result,
                             }
@@ -207,11 +219,89 @@ impl Connection {
     }
 }
 
+pub(crate) const ANTIGRAVITY_FULL_ACCESS: &str = "full-access";
+
+fn is_antigravity_full_access(value: &str) -> bool {
+    value.eq_ignore_ascii_case(ANTIGRAVITY_FULL_ACCESS)
+}
+
+fn augment_antigravity_config_options(
+    options: &mut [SessionConfigOption],
+    skip_permissions: bool,
+) {
+    for option in options {
+        if option.category != Some(SessionConfigOptionCategory::Mode) {
+            continue;
+        }
+        let SessionConfigKind::Select(select) = &mut option.kind else {
+            continue;
+        };
+        let full_access = SessionConfigSelectOption::new(ANTIGRAVITY_FULL_ACCESS, "Full access")
+            .description("以 --dangerously-skip-permissions 启动，自动跳过所有工具审批");
+        match &mut select.options {
+            SessionConfigSelectOptions::Ungrouped(choices) => {
+                if !choices
+                    .iter()
+                    .any(|c| is_antigravity_full_access(c.value.0.as_ref()))
+                {
+                    choices.push(full_access);
+                }
+            }
+            SessionConfigSelectOptions::Grouped(groups) => {
+                let exists = groups.iter().any(|group| {
+                    group
+                        .options
+                        .iter()
+                        .any(|c| is_antigravity_full_access(c.value.0.as_ref()))
+                });
+                if !exists && let Some(last) = groups.last_mut() {
+                    last.options.push(full_access);
+                }
+            }
+            _ => {}
+        }
+        if skip_permissions {
+            select.current_value = SessionConfigValueId::new(ANTIGRAVITY_FULL_ACCESS);
+        }
+    }
+}
+
+fn preserved_non_mode_configs(
+    options: &[SessionConfigOption],
+) -> Vec<(SessionConfigId, SessionConfigValueId)> {
+    options
+        .iter()
+        .filter(|option| option.category != Some(SessionConfigOptionCategory::Mode))
+        .filter_map(|option| {
+            let SessionConfigKind::Select(select) = &option.kind else {
+                return None;
+            };
+            Some((option.id.clone(), select.current_value.clone()))
+        })
+        .collect()
+}
+
+fn current_select_value<'a>(
+    options: &'a [SessionConfigOption],
+    id: &SessionConfigId,
+) -> Option<&'a SessionConfigValueId> {
+    options.iter().find_map(|option| {
+        if &option.id != id {
+            return None;
+        }
+        let SessionConfigKind::Select(select) = &option.kind else {
+            return None;
+        };
+        Some(&select.current_value)
+    })
+}
+
 #[derive(Default)]
 struct Route {
     id: Option<SessionId>,
     turn: Option<Uuid>,
     saw_cli_prefix: bool,
+    suppress_notifications: bool,
     pending: HashMap<Uuid, PendingPermission>,
     questions: HashMap<Uuid, oneshot::Sender<Answer>>,
 }
@@ -241,308 +331,504 @@ async fn connect(
     host: Option<&ChatHost>,
 ) -> Result<()> {
     let (cwd, canonical) = resolve_cwd(&task, &directory)?;
-
-    #[cfg(feature = "acp-smoke")]
-    let mut command = {
-        // This target is built separately for Windows GUI acceptance.
-        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/acp-fixture.py");
-        let mut command = command::command(&command::executable("python.exe")?);
-        command
-            .arg(script)
-            .env("YI_CODE_ACP_TEST_SESSION", &task.slug);
-        command
-    };
     let agent = task.agent;
-    #[cfg(not(feature = "acp-smoke"))]
-    let (mut command, _official_guard) = match agent {
-        crate::agent::Agent::AntigravityChat => {
-            let official = antigravity::installed()?;
-            let mut command = command::command(&official.path);
-            command.arg("acp");
-            (command, Some(official))
-        }
-        crate::agent::Agent::OpenCodeChat => {
-            let mut command = command::opencode_command()?;
-            command.arg("acp");
-            (command, None)
-        }
-        crate::agent::Agent::CodeBuddyChat => {
-            let mut command = command::codebuddy_command()?;
-            command.arg("--acp");
-            (command, None)
-        }
-        crate::agent::Agent::CodexChat => {
-            anyhow::bail!("Codex 使用 App-Server 协议，不通过 ACP 启动")
-        }
-    };
-    if let Some(host) = host {
-        host.cli.configure(&mut command);
-    }
-    let job = crate::command::process_job().context("无法创建 ACP 进程作业")?;
-    let mut child = Command::from(command)
-        .current_dir(&cwd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .with_context(|| format!("无法启动 {} ACP", task.agent.name()))?;
-    #[cfg(not(feature = "acp-smoke"))]
-    drop(_official_guard);
-    crate::command::assign_job(&job, child.raw_handle().context("ACP 进程已退出")?)
-        .context("无法将 ACP 进程绑定到窗口生命周期")?;
-    let stdin = child.stdin.take().context("ACP 缺少标准输入")?;
-    let stdout = child.stdout.take().context("ACP 缺少标准输出")?;
-    let transport = ByteStreams::new(stdin.compat_write(), stdout.compat());
+    let is_antigravity = agent == crate::agent::Agent::AntigravityChat;
+    let mut skip_permissions = is_antigravity
+        && task
+            .permission_mode
+            .as_ref()
+            .is_some_and(|mode| is_antigravity_full_access(mode.value.0.as_ref()));
+    let mut active_session: Option<SessionId> = task.acp.as_ref().map(|saved| saved.id.clone());
+    let mut restarting = false;
+    let mut target_mode: Option<(SessionConfigId, SessionConfigValueId)> = None;
+    let mut preserve_configs: Vec<(SessionConfigId, SessionConfigValueId)> = Vec::new();
+    let mut carry_pending_host: Option<Option<&ChatHost>> = None;
 
-    let route = Arc::new(Mutex::new(Route::default()));
-    let updates = route.clone();
-    let permissions = route.clone();
-    let questions = route.clone();
-    let update_events = events.clone();
-    let permission_events = events.clone();
-    let question_events = events.clone();
-    let client = sdk::Client.v1()
-        .on_receive_notification(
-            async move |event: SessionNotification, _| {
-                let mut route = updates.lock().unwrap();
-                if route.id.as_ref() == Some(&event.session_id) {
-                    if let SessionUpdate::UserMessageChunk(chunk) = &event.update
-                        && let ContentBlock::Text(text) = &chunk.content
-                        && text.text.contains("[yi-code CLI]")
-                    {
-                        route.saw_cli_prefix = true;
-                        let user_text = yi_code::cli::user_text(&text.text);
-                        if user_text.len() < text.text.len() {
-                            let prefix = &text.text[..text.text.len() - user_text.len()];
-                            let _ = update_events.try_send(Event::InjectedPrompt(prefix.to_owned()));
-                        }
-                    }
-                    let _ = update_events.try_send(Event::Update(Box::new(event.update)));
+    enum SessionExit<'a> {
+        Done,
+        RestartAntigravity {
+            session_id: SessionId,
+            skip_permissions: bool,
+            target_mode: Option<(SessionConfigId, SessionConfigValueId)>,
+            preserve_configs: Vec<(SessionConfigId, SessionConfigValueId)>,
+            pending_host: Option<&'a ChatHost>,
+        },
+    }
+
+    loop {
+        #[cfg(feature = "acp-smoke")]
+        let mut command = {
+            // This target is built separately for Windows GUI acceptance.
+            let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/acp-fixture.py");
+            let mut command = command::command(&command::executable("python.exe")?);
+            command
+                .arg(script)
+                .env("YI_CODE_ACP_TEST_SESSION", &task.slug);
+            if skip_permissions {
+                command.env("YI_CODE_ACP_SKIP_PERMISSIONS", "1");
+            }
+            command
+        };
+        #[cfg(not(feature = "acp-smoke"))]
+        let (mut command, _official_guard) = match agent {
+            crate::agent::Agent::AntigravityChat => {
+                let official = antigravity::installed()?;
+                let mut command = command::command(&official.path);
+                command.arg("acp");
+                if skip_permissions {
+                    command.arg("--dangerously-skip-permissions");
                 }
-                Ok(())
-            },
-            sdk::on_receive_notification!(),
-        )
-        .on_receive_request(
-            async move |request: RequestPermissionRequest, responder, connection| {
-                let token = Uuid::new_v4();
-                let cancellation = responder.cancellation();
-                let (reply, selected) = oneshot::channel();
-                let turn = {
-                    let mut route = permissions.lock().unwrap();
-                    if let Some(turn) = route.turn
-                        && route.id.as_ref() == Some(&request.session_id)
-                        && !request.options.is_empty()
-                    {
-                        route.pending.insert(token, PendingPermission {
-                            choices: request.options.iter().map(|choice| choice.option_id.clone()).collect(),
-                            reply,
-                        });
-                        permission_events.try_send(Event::Permission(token, Box::new(request))).ok().map(|()| turn)
-                    } else {
-                        None
-                    }
-                };
-                let Some(turn) = turn else {
-                    permissions.lock().unwrap().pending.remove(&token);
-                    return responder.respond(RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled));
-                };
-                // Keep the SDK's incoming message loop available during human review.
-                let permissions = permissions.clone();
-                let events = permission_events.clone();
-                connection.spawn(async move {
-                    let selected = tokio::select! {
-                        biased;
-                        _ = cancellation.cancelled() => None,
-                        choice = selected => choice.ok(),
-                    };
-                    let mut route = permissions.lock().unwrap();
-                    route.pending.remove(&token);
-                    let _ = events.try_send(Event::PermissionClosed(token));
-                    let outcome = if route.turn == Some(turn) {
-                        selected.map(|id| RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(id)))
-                    } else {
-                        None
-                    };
-                    responder.respond(RequestPermissionResponse::new(
-                        outcome.unwrap_or(RequestPermissionOutcome::Cancelled),
-                    ))
-                })
-            },
-            sdk::on_receive_request!(),
-        )
-        .on_receive_request(
-            async move |request: CreateElicitationRequest, responder, connection| {
-                let ElicitationMode::Form(form) = request.mode else {
-                    return responder.respond_with_error(sdk::Error::invalid_params());
-                };
-                let ElicitationScope::Session(scope) = form.scope else {
-                    return responder.respond(CreateElicitationResponse::new(ElicitationAction::Cancel));
-                };
-                let Some(question) = Question::from_schema(String::new(), request.message, &form.requested_schema) else {
-                    return responder.respond_with_error(sdk::Error::invalid_params());
-                };
-                let cancellation = responder.cancellation();
-                let token = Uuid::new_v4();
-                let (reply, answer) = oneshot::channel();
-                let turn = {
-                    let mut route = questions.lock().unwrap();
-                    if let Some(turn) = route.turn
-                        && route.id.as_ref() == Some(&scope.session_id)
-                        && question_events.try_send(Event::Question(token, question)).is_ok()
-                    {
-                        route.questions.insert(token, reply);
-                        Some(turn)
-                    } else {
-                        None
-                    }
-                };
-                let Some(turn) = turn else {
-                    return responder.respond(CreateElicitationResponse::new(ElicitationAction::Cancel));
-                };
-                let questions = questions.clone();
-                let events = question_events.clone();
-                connection.spawn(async move {
-                    let answer = tokio::select! {
-                        biased;
-                        _ = cancellation.cancelled() => Answer::Cancel,
-                        answer = answer => answer.unwrap_or(Answer::Cancel),
-                    };
-                    let mut route = questions.lock().unwrap();
-                    route.questions.remove(&token);
-                    let _ = events.try_send(Event::QuestionClosed(token));
-                    let action = match answer {
-                        Answer::Submit(ref values) if route.turn == Some(turn) => {
-                            ElicitationAction::Accept(ElicitationAcceptAction::new().content(question::acp_content(values)))
-                        }
-                        Answer::Decline if route.turn == Some(turn) => ElicitationAction::Decline,
-                        _ => ElicitationAction::Cancel,
-                    };
-                    responder.respond(CreateElicitationResponse::new(action))
-                })
-            },
-            sdk::on_receive_request!(),
-        )
-        .connect_with(transport, async |wire: sdk::v1::ConnectionTo<sdk::Agent>| {
-            let hello = InitializeRequest::new(ProtocolVersion::V1)
-                .client_info(Implementation::new("yi-code", env!("CARGO_PKG_VERSION")))
-                .client_capabilities(
-                    ClientCapabilities::new()
-                        .elicitation(
-                            ElicitationCapabilities::new().form(ElicitationFormCapabilities::new()),
-                        )
-                        .plan(PlanCapabilities::new()),
-                );
-            let init = match timeout(Duration::from_secs(30), wire.send_request(hello).block_task()).await {
-                Ok(Ok(init)) => init,
-                Ok(Err(error)) => return Ok(Err(protocol_error(agent, "初始化", &error))),
-                Err(_) => return Ok(Err(anyhow::anyhow!("等待 ACP 初始化超时"))),
-            };
-            if init.protocol_version != ProtocolVersion::V1 {
-                return Ok(Err(anyhow::anyhow!("ACP 协议版本不受支持")));
+                (command, Some(official))
             }
-            let caps = init.agent_capabilities;
-            let restore = if caps.load_session {
-                Restore::Load
-            } else if caps.session_capabilities.resume.is_some() {
-                Restore::Resume
-            } else {
-                Restore::Unavailable
-            };
-            // Loading a session may stream its history before the runtime acknowledges it.
-            let restored = task.acp.is_some();
-            let (operation, deadline) = if restored {
-                ("恢复会话", Duration::from_secs(120))
-            } else {
-                ("创建会话", Duration::from_secs(30))
-            };
-            let opened = timeout(deadline, async {
-                let (id, config) = if let Some(saved) = task.acp {
-                    route.lock().unwrap().id = Some(saved.id.clone());
-                    let config = match restore {
-                        Restore::Load => {
-                            wire.send_request(LoadSessionRequest::new(saved.id.clone(), &cwd))
-                                .block_task().await.map_err(|error| protocol_error(agent, "加载会话", &error))?.config_options
-                        }
-                        Restore::Resume => {
-                            wire.send_request(ResumeSessionRequest::new(saved.id.clone(), &cwd))
-                                .block_task().await.map_err(|error| protocol_error(agent, "续接会话", &error))?.config_options
-                        }
-                        Restore::Unavailable => anyhow::bail!("当前运行时未声明恢复能力，原会话已保留"),
-                    };
-                    (saved.id, config)
-                } else {
-                    let response = wire.send_request(NewSessionRequest::new(&cwd))
-                        .block_task().await.map_err(|error| protocol_error(agent, "创建会话", &error))?;
-                    (response.session_id, response.config_options)
-                };
-                ensure!(!id.0.is_empty(), "运行时未返回有效会话标识");
-                route.lock().unwrap().id = Some(id.clone());
-                Ok::<_, anyhow::Error>((id, config))
-            }).await;
-            let (id, config) = match opened {
-                Ok(Ok(opened)) => opened,
-                Ok(Err(error)) => return Ok(Err(error)),
-                Err(_) => return Ok(Err(anyhow::anyhow!("等待 ACP {operation}超时"))),
-            };
-            let session = SavedSession { id: id.clone(), cwd: canonical };
-            if events.try_send(Event::Ready(session, restore, config)).is_err() {
-                return Ok(Ok(()));
+            crate::agent::Agent::OpenCodeChat => {
+                let mut command = command::opencode_command()?;
+                command.arg("acp");
+                (command, None)
             }
-            let already_injected = route.lock().unwrap().saw_cli_prefix
-                || (restored && restore == Restore::Resume);
-            let mut pending_host = host.filter(|_| !already_injected);
-            loop {
-                let input = tokio::select! {
-                    biased;
-                    _ = wire.incoming_closed() => return Ok(Err(anyhow::anyhow!("ACP 已断开连接"))),
-                    input = commands.recv() => input,
-                };
-                match input {
-                    Ok(Input::SetConfig(config_id, value, category)) => {
-                        let operation = if category == SessionConfigOptionCategory::Mode {
-                            "切换权限模式"
+            crate::agent::Agent::CodeBuddyChat => {
+                let mut command = command::codebuddy_command()?;
+                command.arg("--acp");
+                (command, None)
+            }
+            crate::agent::Agent::CodexChat => {
+                anyhow::bail!("Codex 使用 App-Server 协议，不通过 ACP 启动")
+            }
+            crate::agent::Agent::PiChat => {
+                anyhow::bail!("Pi 使用 RPC 协议，不通过 ACP 启动")
+            }
+        };
+        if let Some(host) = host {
+            host.cli.configure(&mut command);
+        }
+        let job = crate::command::process_job().context("无法创建 ACP 进程作业")?;
+        let mut child = Command::from(command)
+            .current_dir(&cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .with_context(|| format!("无法启动 {} ACP", task.agent.name()))?;
+        #[cfg(not(feature = "acp-smoke"))]
+        drop(_official_guard);
+        crate::command::assign_job(&job, child.raw_handle().context("ACP 进程已退出")?)
+            .context("无法将 ACP 进程绑定到会话生命周期")?;
+        let stdin = child.stdin.take().context("ACP 缺少标准输入")?;
+        let stdout = child.stdout.take().context("ACP 缺少标准输出")?;
+        let transport = ByteStreams::new(stdin.compat_write(), stdout.compat());
+
+        let route = Arc::new(Mutex::new(Route {
+            suppress_notifications: restarting,
+            ..Route::default()
+        }));
+        let updates = route.clone();
+        let permissions = route.clone();
+        let questions = route.clone();
+        let update_events = events.clone();
+        let permission_events = events.clone();
+        let question_events = events.clone();
+        let load_id = active_session.clone();
+        let restart_target_mode = target_mode.take();
+        let restart_preserve_configs = std::mem::take(&mut preserve_configs);
+        let restart_pending_host = carry_pending_host.take();
+        let client = sdk::Client.v1()
+            .on_receive_notification(
+                async move |mut event: SessionNotification, _| {
+                    let mut route = updates.lock().unwrap();
+                    if route.id.as_ref() == Some(&event.session_id) {
+                        if route.suppress_notifications {
+                            return Ok(());
+                        }
+                        if is_antigravity
+                            && let SessionUpdate::ConfigOptionUpdate(update) = &mut event.update
+                        {
+                            augment_antigravity_config_options(
+                                &mut update.config_options,
+                                skip_permissions,
+                            );
+                        }
+                        if let SessionUpdate::UserMessageChunk(chunk) = &event.update
+                            && let ContentBlock::Text(text) = &chunk.content
+                            && text.text.contains("[yi-code CLI]")
+                        {
+                            route.saw_cli_prefix = true;
+                            let user_text = yi_code::cli::user_text(&text.text);
+                            if user_text.len() < text.text.len() {
+                                let prefix = &text.text[..text.text.len() - user_text.len()];
+                                let _ = update_events.try_send(Event::InjectedPrompt(prefix.to_owned()));
+                            }
+                        }
+                        let _ = update_events.try_send(Event::Update(Box::new(event.update)));
+                    }
+                    Ok(())
+                },
+                sdk::on_receive_notification!(),
+            )
+            .on_receive_request(
+                async move |request: RequestPermissionRequest, responder, connection| {
+                    let token = Uuid::new_v4();
+                    let cancellation = responder.cancellation();
+                    let (reply, selected) = oneshot::channel();
+                    let turn = {
+                        let mut route = permissions.lock().unwrap();
+                        if let Some(turn) = route.turn
+                            && route.id.as_ref() == Some(&request.session_id)
+                            && !request.options.is_empty()
+                        {
+                            route.pending.insert(token, PendingPermission {
+                                choices: request.options.iter().map(|choice| choice.option_id.clone()).collect(),
+                                reply,
+                            });
+                            permission_events.try_send(Event::Permission(token, Box::new(request))).ok().map(|()| turn)
                         } else {
-                            "切换模型"
-                        };
-                        let request = SetSessionConfigOptionRequest::new(id.clone(), config_id, value);
-                        let result = tokio::select! {
-                            _ = wire.incoming_closed() => return Ok(Err(anyhow::anyhow!("{operation}时 ACP 已断开"))),
-                            result = timeout(Duration::from_secs(30), wire.send_request(request).block_task()) => result,
-                        };
-                        let Ok(reply) = result else {
-                            return Ok(Err(anyhow::anyhow!("{operation}超时，请重新连接以核对当前设置")));
-                        };
-                        let config = reply.map(|r| r.config_options)
-                            .map_err(|e| protocol_error(agent, operation, &e).to_string());
-                        let _ = events.try_send(Event::ConfigSet(config));
-                    }
-                    Ok(Input::Prompt(mut text, attachments)) => {
-                        if let Some(host) = pending_host {
-                            let Some(memory) = host.read_memory(events) else {
-                                continue;
-                            };
-                            let prefix = host.cli.prompt_prefix(&memory);
-                            text.insert_str(0, &prefix);
-                            let _ = events.try_send(Event::InjectedPrompt(prefix));
-                            pending_host = None;
+                            None
                         }
-                        if let Err(error) = prompt(agent, &wire, &id, text, attachments, &commands, events, &route).await {
-                            return Ok(Err(error));
+                    };
+                    let Some(turn) = turn else {
+                        permissions.lock().unwrap().pending.remove(&token);
+                        return responder.respond(RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled));
+                    };
+                    // Keep the SDK's incoming message loop available during human review.
+                    let permissions = permissions.clone();
+                    let events = permission_events.clone();
+                    connection.spawn(async move {
+                        let selected = tokio::select! {
+                            biased;
+                            _ = cancellation.cancelled() => None,
+                            choice = selected => choice.ok(),
+                        };
+                        let mut route = permissions.lock().unwrap();
+                        route.pending.remove(&token);
+                        let _ = events.try_send(Event::PermissionClosed(token));
+                        let outcome = if route.turn == Some(turn) {
+                            selected.map(|id| RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(id)))
+                        } else {
+                            None
+                        };
+                        responder.respond(RequestPermissionResponse::new(
+                            outcome.unwrap_or(RequestPermissionOutcome::Cancelled),
+                        ))
+                    })
+                },
+                sdk::on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |request: CreateElicitationRequest, responder, connection| {
+                    let ElicitationMode::Form(form) = request.mode else {
+                        return responder.respond_with_error(sdk::Error::invalid_params());
+                    };
+                    let ElicitationScope::Session(scope) = form.scope else {
+                        return responder.respond(CreateElicitationResponse::new(ElicitationAction::Cancel));
+                    };
+                    let Some(question) = Question::from_schema(String::new(), request.message, &form.requested_schema) else {
+                        return responder.respond_with_error(sdk::Error::invalid_params());
+                    };
+                    let cancellation = responder.cancellation();
+                    let token = Uuid::new_v4();
+                    let (reply, answer) = oneshot::channel();
+                    let turn = {
+                        let mut route = questions.lock().unwrap();
+                        if let Some(turn) = route.turn
+                            && route.id.as_ref() == Some(&scope.session_id)
+                            && question_events.try_send(Event::Question(token, question)).is_ok()
+                        {
+                            route.questions.insert(token, reply);
+                            Some(turn)
+                        } else {
+                            None
                         }
-                    }
-                    Ok(Input::Steer { entry, .. }) => {
-                        let _ = events.try_send(Event::SteerResult(entry, Err("本轮已结束".into())));
-                    }
-                    Err(_) => return Ok(Ok(())),
-                    _ => {}
+                    };
+                    let Some(turn) = turn else {
+                        return responder.respond(CreateElicitationResponse::new(ElicitationAction::Cancel));
+                    };
+                    let questions = questions.clone();
+                    let events = question_events.clone();
+                    connection.spawn(async move {
+                        let answer = tokio::select! {
+                            biased;
+                            _ = cancellation.cancelled() => Answer::Cancel,
+                            answer = answer => answer.unwrap_or(Answer::Cancel),
+                        };
+                        let mut route = questions.lock().unwrap();
+                        route.questions.remove(&token);
+                        let _ = events.try_send(Event::QuestionClosed(token));
+                        let action = match answer {
+                            Answer::Submit(ref values) if route.turn == Some(turn) => {
+                                ElicitationAction::Accept(ElicitationAcceptAction::new().content(question::acp_content(values)))
+                            }
+                            Answer::Decline if route.turn == Some(turn) => ElicitationAction::Decline,
+                            _ => ElicitationAction::Cancel,
+                        };
+                        responder.respond(CreateElicitationResponse::new(action))
+                    })
+                },
+                sdk::on_receive_request!(),
+            )
+            .connect_with(transport, async |wire: sdk::v1::ConnectionTo<sdk::Agent>| {
+                let hello = InitializeRequest::new(ProtocolVersion::V1)
+                    .client_info(Implementation::new("yi-code", env!("CARGO_PKG_VERSION")))
+                    .client_capabilities(
+                        ClientCapabilities::new()
+                            .elicitation(
+                                ElicitationCapabilities::new().form(ElicitationFormCapabilities::new()),
+                            )
+                            .plan(PlanCapabilities::new()),
+                    );
+                let init = match timeout(Duration::from_secs(30), wire.send_request(hello).block_task()).await {
+                    Ok(Ok(init)) => init,
+                    Ok(Err(error)) => return Ok(Err(protocol_error(agent, "初始化", &error))),
+                    Err(_) => return Ok(Err(anyhow::anyhow!("等待 ACP 初始化超时"))),
+                };
+                if init.protocol_version != ProtocolVersion::V1 {
+                    return Ok(Err(anyhow::anyhow!("ACP 协议版本不受支持")));
                 }
+                let caps = init.agent_capabilities;
+                let restore = if caps.load_session {
+                    Restore::Load
+                } else if caps.session_capabilities.resume.is_some() {
+                    Restore::Resume
+                } else {
+                    Restore::Unavailable
+                };
+                // Loading a session may stream its history before the runtime acknowledges it.
+                let restored = load_id.is_some();
+                let (operation, deadline) = if restored {
+                    ("恢复会话", Duration::from_secs(120))
+                } else {
+                    ("创建会话", Duration::from_secs(30))
+                };
+                let opened = timeout(deadline, async {
+                    let mut servers = Vec::new();
+                    if let Some(host) = host {
+                        let (command, args, env) = host.cli.mcp_command()?;
+                        servers.push(McpServer::Stdio(McpServerStdio::new("yi-code", command).args(args).env(
+                            env.into_iter().map(|(key, value)| EnvVariable::new(key, value)).collect(),
+                        )));
+                    }
+                    let (id, config) = if let Some(saved_id) = load_id {
+                        route.lock().unwrap().id = Some(saved_id.clone());
+                        let config = match restore {
+                            Restore::Load => {
+                                wire.send_request(LoadSessionRequest::new(saved_id.clone(), &cwd).mcp_servers(servers))
+                                    .block_task().await.map_err(|error| protocol_error(agent, "加载会话", &error))?.config_options
+                            }
+                            Restore::Resume => {
+                                wire.send_request(ResumeSessionRequest::new(saved_id.clone(), &cwd).mcp_servers(servers))
+                                    .block_task().await.map_err(|error| protocol_error(agent, "续接会话", &error))?.config_options
+                            }
+                            Restore::Unavailable => anyhow::bail!("当前运行时未声明恢复能力，原会话已保留"),
+                        };
+                        (saved_id, config)
+                    } else {
+                        let response = wire.send_request(NewSessionRequest::new(&cwd).mcp_servers(servers))
+                            .block_task().await.map_err(|error| protocol_error(agent, "创建会话", &error))?;
+                        (response.session_id, response.config_options)
+                    };
+                    ensure!(!id.0.is_empty(), "运行时未返回有效会话标识");
+                    let mut guard = route.lock().unwrap();
+                    guard.id = Some(id.clone());
+                    guard.suppress_notifications = false;
+                    Ok::<_, anyhow::Error>((id, config))
+                }).await;
+                let (id, mut config) = match opened {
+                    Ok(Ok(opened)) => opened,
+                    Ok(Err(error)) => return Ok(Err(error)),
+                    Err(_) => return Ok(Err(anyhow::anyhow!("等待 ACP {operation}超时"))),
+                };
+
+                if restarting {
+                    let mut latest = config.unwrap_or_default();
+                    for (cfg_id, cfg_val) in restart_preserve_configs {
+                        if current_select_value(&latest, &cfg_id) != Some(&cfg_val) {
+                            let req = SetSessionConfigOptionRequest::new(id.clone(), cfg_id, cfg_val);
+                            if let Ok(Ok(reply)) =
+                                timeout(Duration::from_secs(15), wire.send_request(req).block_task())
+                                    .await
+                            {
+                                latest = reply.config_options;
+                            }
+                        }
+                    }
+                    if let Some((mode_id, mode_val)) = restart_target_mode
+                        && current_select_value(&latest, &mode_id) != Some(&mode_val)
+                    {
+                        let req = SetSessionConfigOptionRequest::new(id.clone(), mode_id, mode_val);
+                        let reply = match timeout(
+                            Duration::from_secs(30),
+                            wire.send_request(req).block_task(),
+                        )
+                        .await
+                        {
+                            Ok(Ok(reply)) => reply,
+                            Ok(Err(error)) => {
+                                return Ok(Err(protocol_error(agent, "切换权限模式", &error)));
+                            }
+                            Err(_) => {
+                                return Ok(Err(anyhow::anyhow!(
+                                    "切换权限模式超时，请重新连接以核对当前设置"
+                                )));
+                            }
+                        };
+                        latest = reply.config_options;
+                    } else if is_antigravity
+                        && skip_permissions
+                        && let Some((mode_id, fallback)) = latest.iter().find_map(|option| {
+                            if option.category != Some(SessionConfigOptionCategory::Mode) {
+                                return None;
+                            }
+                            let SessionConfigKind::Select(select) = &option.kind else {
+                                return None;
+                            };
+                            if !select.current_value.0.eq_ignore_ascii_case("plan") {
+                                return None;
+                            }
+                            let next = match &select.options {
+                                SessionConfigSelectOptions::Ungrouped(choices) => choices
+                                    .iter()
+                                    .find(|c| c.value.0.eq_ignore_ascii_case("auto"))
+                                    .or_else(|| {
+                                        choices
+                                            .iter()
+                                            .find(|c| c.value.0.eq_ignore_ascii_case("default"))
+                                    })
+                                    .map(|c| c.value.clone()),
+                                _ => None,
+                            }?;
+                            Some((option.id.clone(), next))
+                        })
+                    {
+                        // Ensure switching from Plan -> Full access also exits plan-only execution.
+                        let req = SetSessionConfigOptionRequest::new(id.clone(), mode_id, fallback);
+                        if let Ok(Ok(reply)) =
+                            timeout(Duration::from_secs(15), wire.send_request(req).block_task())
+                                .await
+                        {
+                            latest = reply.config_options;
+                        }
+                    }
+                    if is_antigravity {
+                        augment_antigravity_config_options(&mut latest, skip_permissions);
+                    }
+                    if events.try_send(Event::ConfigSet(Ok(latest.clone()))).is_err() {
+                        return Ok(Ok(SessionExit::Done));
+                    }
+                    config = Some(latest);
+                } else {
+                    if is_antigravity && let Some(opts) = &mut config {
+                        augment_antigravity_config_options(opts, skip_permissions);
+                    }
+                    let session = SavedSession { id: id.clone(), cwd: canonical.clone() };
+                    if events.try_send(Event::Ready(session, restore, config.clone())).is_err() {
+                        return Ok(Ok(SessionExit::Done));
+                    }
+                }
+
+                let mut latest_config = config.unwrap_or_default();
+                let mut pending_host = match restart_pending_host {
+                    Some(carried) => carried,
+                    None => {
+                        let already_injected = route.lock().unwrap().saw_cli_prefix
+                            || (restored && restore == Restore::Resume);
+                        host.filter(|_| !already_injected)
+                    }
+                };
+                loop {
+                    let input = tokio::select! {
+                        biased;
+                        _ = wire.incoming_closed() => return Ok(Err(anyhow::anyhow!("ACP 已断开连接"))),
+                        input = commands.recv() => input,
+                    };
+                    match input {
+                        Ok(Input::SetConfig(config_id, value, category)) => {
+                            if is_antigravity && category == SessionConfigOptionCategory::Mode {
+                                let want_skip = is_antigravity_full_access(value.0.as_ref());
+                                if want_skip != skip_permissions {
+                                    return Ok(Ok(SessionExit::RestartAntigravity {
+                                        session_id: id,
+                                        skip_permissions: want_skip,
+                                        target_mode: (!want_skip).then_some((config_id, value)),
+                                        preserve_configs: preserved_non_mode_configs(&latest_config),
+                                        pending_host,
+                                    }));
+                                }
+                                if want_skip {
+                                    augment_antigravity_config_options(&mut latest_config, true);
+                                    let _ = events.try_send(Event::ConfigSet(Ok(latest_config.clone())));
+                                    continue;
+                                }
+                            }
+                            let operation = if category == SessionConfigOptionCategory::Mode {
+                                "切换权限模式"
+                            } else {
+                                "切换模型"
+                            };
+                            let request = SetSessionConfigOptionRequest::new(id.clone(), config_id, value);
+                            let result = tokio::select! {
+                                _ = wire.incoming_closed() => return Ok(Err(anyhow::anyhow!("{operation}时 ACP 已断开"))),
+                                result = timeout(Duration::from_secs(30), wire.send_request(request).block_task()) => result,
+                            };
+                            let Ok(reply) = result else {
+                                return Ok(Err(anyhow::anyhow!("{operation}超时，请重新连接以核对当前设置")));
+                            };
+                            let config = reply
+                                .map(|mut r| {
+                                    if is_antigravity {
+                                        augment_antigravity_config_options(
+                                            &mut r.config_options,
+                                            skip_permissions,
+                                        );
+                                    }
+                                    latest_config = r.config_options.clone();
+                                    r.config_options
+                                })
+                                .map_err(|e| protocol_error(agent, operation, &e).to_string());
+                            let _ = events.try_send(Event::ConfigSet(config));
+                        }
+                        Ok(Input::Prompt(mut text, attachments)) => {
+                            if let Some(host) = pending_host {
+                                let Some(memory) = host.read_memory(events) else {
+                                    continue;
+                                };
+                                let prefix = host.cli.prompt_prefix(&memory);
+                                text.insert_str(0, &prefix);
+                                let _ = events.try_send(Event::InjectedPrompt(prefix));
+                                pending_host = None;
+                            }
+                            if let Err(error) = prompt(agent, &wire, &id, text, attachments, &commands, events, &route).await {
+                                return Ok(Err(error));
+                            }
+                        }
+                        Ok(Input::Steer { entry, .. }) => {
+                            let _ = events.try_send(Event::SteerResult(entry, Err("本轮已结束".into())));
+                        }
+                        Err(_) => return Ok(Ok(SessionExit::Done)),
+                        _ => {}
+                    }
+                }
+            });
+        let exit = tokio::select! {
+            result = client => result.map_err(|error| protocol_error(agent, "连接", &error))??,
+            _ = child.wait() => anyhow::bail!("ACP 进程已退出，连接已断开"),
+        };
+        match exit {
+            SessionExit::Done => return Ok(()),
+            SessionExit::RestartAntigravity {
+                session_id,
+                skip_permissions: next_skip,
+                target_mode: next_target,
+                preserve_configs: next_preserve,
+                pending_host: next_pending_host,
+            } => {
+                let _ = child.start_kill();
+                let _ = timeout(Duration::from_secs(2), child.wait()).await;
+                active_session = Some(session_id);
+                skip_permissions = next_skip;
+                target_mode = next_target;
+                preserve_configs = next_preserve;
+                carry_pending_host = Some(next_pending_host);
+                restarting = true;
             }
-        });
-    tokio::select! {
-        result = client => result.map_err(|error| protocol_error(agent, "连接", &error))?,
-        _ = child.wait() => anyhow::bail!("ACP 进程已退出，连接已断开"),
+        }
     }
 }
 
@@ -683,9 +969,83 @@ fn protocol_error(
                 "OpenCode 尚未完成模型认证。请点击「立即登录」在终端完成配置后重试。"
             }
             crate::agent::Agent::CodexChat => "Codex 需要登录。请点击「立即登录」完成认证后重试。",
+            crate::agent::Agent::PiChat => {
+                "Pi 尚未完成模型认证。请点击「立即登录」并在终端输入 /login 完成配置后重试。"
+            }
         };
         return anyhow::anyhow!("{message}");
     }
     // Runtime error payloads and stderr may contain authentication details.
     anyhow::anyhow!("{} {operation}失败（错误码 {code}）", agent.name())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn antigravity_config_augments_full_access_option_and_preserves_non_mode_values() {
+        let mut options = vec![
+            SessionConfigOption::select(
+                "model",
+                "Model",
+                "gemini-4-neon",
+                vec![
+                    SessionConfigSelectOption::new("gemini-4-neon", "Gemini 4 Neon"),
+                    SessionConfigSelectOption::new("claude-opus-5-5", "Claude Opus 5.5"),
+                ],
+            )
+            .category(SessionConfigOptionCategory::Model),
+            SessionConfigOption::select(
+                "mode",
+                "Mode",
+                "auto",
+                vec![
+                    SessionConfigSelectOption::new("default", "Default"),
+                    SessionConfigSelectOption::new("auto", "Auto"),
+                    SessionConfigSelectOption::new("plan", "Plan"),
+                ],
+            )
+            .category(SessionConfigOptionCategory::Mode),
+        ];
+
+        augment_antigravity_config_options(&mut options, false);
+        assert_eq!(
+            current_select_value(&options, &SessionConfigId::new("mode"))
+                .map(|v| v.0.as_ref()),
+            Some("auto")
+        );
+        let SessionConfigKind::Select(select) = &options[1].kind else {
+            panic!("mode must be select");
+        };
+        let SessionConfigSelectOptions::Ungrouped(choices) = &select.options else {
+            panic!("mode choices must be ungrouped");
+        };
+        assert_eq!(choices.len(), 4);
+        assert_eq!(choices[3].value.0.as_ref(), ANTIGRAVITY_FULL_ACCESS);
+
+        // Idempotent when called again with skip_permissions = true.
+        augment_antigravity_config_options(&mut options, true);
+        assert_eq!(
+            current_select_value(&options, &SessionConfigId::new("mode"))
+                .map(|v| v.0.as_ref()),
+            Some(ANTIGRAVITY_FULL_ACCESS)
+        );
+        let SessionConfigKind::Select(select) = &options[1].kind else {
+            panic!("mode must be select");
+        };
+        let SessionConfigSelectOptions::Ungrouped(choices) = &select.options else {
+            panic!("mode choices must be ungrouped");
+        };
+        assert_eq!(choices.len(), 4);
+
+        let preserved = preserved_non_mode_configs(&options);
+        assert_eq!(
+            preserved,
+            vec![(
+                SessionConfigId::new("model"),
+                SessionConfigValueId::new("gemini-4-neon")
+            )]
+        );
+    }
 }

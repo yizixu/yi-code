@@ -77,6 +77,14 @@ impl Workspace {
                     file_preview::Content::Text { text, truncated } => json!({"kind": "text", "text": text, "truncated": truncated}),
                     file_preview::Content::Image(_) => json!({"kind": "image", "path": dunce::simplified(&path)}),
                     file_preview::Content::Pdf(pdf) => json!({"kind": "pdf", "path": dunce::simplified(&path), "pages": pdf.count}),
+                    file_preview::Content::Office(office) => match office {
+                        file_preview::OfficePreview::Word(pdf) => json!({"kind": "office", "format": "docx", "path": dunce::simplified(&path), "pages": pdf.count}),
+                        file_preview::OfficePreview::Presentation(deck) => json!({"kind": "office", "format": "pptx", "path": dunce::simplified(&path), "slides": deck.count}),
+                        file_preview::OfficePreview::Spreadsheet(sheet) => {
+                            let sheets: Vec<&str> = sheet.sheets.iter().map(|s| s.name.as_str()).collect();
+                            json!({"kind": "office", "format": "xlsx", "path": dunce::simplified(&path), "sheets": sheets})
+                        }
+                    },
                     file_preview::Content::Info { size, extension } => json!({"kind": "binary", "size": size, "extension": extension}),
                 }),
                 F::Open { .. } => { file_preview::open_default(&path)?; Ok(json!({"opened": true})) }
@@ -185,11 +193,9 @@ impl Workspace {
             cli::PanelName::Files => SideTab::Files,
             cli::PanelName::Review => SideTab::Review,
             cli::PanelName::Terminal => SideTab::Terminal,
+            cli::PanelName::SideChat => SideTab::SideChat,
         };
-        ensure!(
-            self.view.work_dir.is_some() && tab.available(self.view.is_git),
-            "当前工作区没有此面板"
-        );
+        ensure!(tab.can_open(&self.view), "当前工作区没有此面板");
         self.click(
             if open {
                 Click::SideTab(tab)

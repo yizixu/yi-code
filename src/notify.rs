@@ -3,6 +3,7 @@ use crate::command::{command, executable};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AlertKind {
     Completed,
+    Mention,
     Approval,
     Question,
 }
@@ -22,7 +23,7 @@ pub fn play_sound(kind: AlertKind) {
         const MB_OK: u32 = 0x0000_0000;
         const MB_ICONEXCLAMATION: u32 = 0x0000_0030;
         let tone = match kind {
-            AlertKind::Completed => MB_OK,
+            AlertKind::Completed | AlertKind::Mention => MB_OK,
             AlertKind::Approval | AlertKind::Question => MB_ICONEXCLAMATION,
         };
         // SAFETY: Win32 MessageBeep is thread-safe and takes a plain flag value.

@@ -8,7 +8,8 @@ impl Workspace {
         queue: &VecDeque<QueuedMessage>,
         busy: bool,
         provider_available: bool,
-        cx: &Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let disabled = busy || self.pending_command.is_some();
         let status = if chat.phase == Phase::Prompting {
@@ -16,21 +17,147 @@ impl Workspace {
         } else {
             "队列已暂停"
         };
-        col()
+        let generation = chat.generation;
+        let list_id = drag_sort::SortListId::QueuedMessages(generation);
+        let can_reorder = !disabled && queue.len() > 1;
+        let ids: Vec<Uuid> = queue.iter().map(|m| m.id).collect();
+        let frosted = self.settings.appearance.frosted_glass;
+        let mut rows = Vec::with_capacity(queue.len());
+        for (index, message) in queue.iter().enumerate() {
+            let msg_id = message.id;
+            let id = SharedString::from(format!("queued-message-{msg_id}"));
+            let count = message.attachments.images.len() + message.attachments.files.len();
+            let text = message.text.replace(['\n', '\r'], " ");
+            let raw_preview = if count == 0 {
+                text
+            } else {
+                format!("[附件 × {count}] {text}").trim_end().to_owned()
+            };
+            let preview = short(&raw_preview, 120);
+            let motion = drag_sort::slot_motion(&list_id, index, window, cx);
+            let drag_list = list_id.clone();
+            let spec = drag_sort::GhostSpec {
+                label: SharedString::from(preview.clone()),
+                subtitle: None,
+                icon: drag_sort::GhostIcon::Asset(IconName::CornerDownLeft),
+                icon_color: Some(cx.theme().ring),
+                size: None,
+                max_height: Some(px(32.)),
+                radius: px(8.),
+                compact: true,
+                frosted,
+            };
+            let item = row()
+                .id(SharedString::from(format!("queued-row-{msg_id}")))
+                .h(px(32.))
+                .w_full()
+                .flex_shrink_0()
+                .gap_1p5()
+                .pl_1p5()
+                .pr_1()
+                .rounded(px(8.))
+                .hover(|s| s.bg(cx.theme().foreground.opacity(0.05)))
+                .when(can_reorder, |r| {
+                    r.cursor_grab().on_drag(
+                        drag_sort::DragQueuedMessage {
+                            generation,
+                            slot: index,
+                            spec,
+                        },
+                        move |drag, _, _, cx| {
+                            let mut spec = drag.spec.clone();
+                            spec.size = drag_sort::begin_drag(
+                                drag_list.clone(),
+                                drag_sort::SortAxis::Vertical,
+                                drag.slot,
+                                cx,
+                            );
+                            drag_sort::DragGhost::spawn(spec, cx)
+                        },
+                    )
+                })
+                .when(can_reorder, |r| {
+                    r.child(drag_sort::drag_grip(
+                        cx.theme().muted_foreground.opacity(0.4),
+                    ))
+                })
+                .child({
+                    let tip = raw_preview.clone();
+                    label(id, preview)
+                        .aria_label(raw_preview)
+                        .flex_1()
+                        .min_w_0()
+                        .text_sm()
+                        .truncate()
+                        .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                })
+                .child(self.queued_message_menu(
+                    chat,
+                    message,
+                    index,
+                    disabled,
+                    provider_available,
+                    cx,
+                ));
+            rows.push(drag_sort::wrap_animated_slot(item, motion, px(8.), cx));
+        }
+
+        let prepaint_list = list_id.clone();
+        let move_list = list_id.clone();
+        let drop_list = list_id;
+        let queue_col = col()
+            .on_children_prepainted(move |bounds, _, cx| {
+                drag_sort::record_layout(
+                    prepaint_list.clone(),
+                    drag_sort::SortAxis::Vertical,
+                    bounds,
+                    cx,
+                );
+            })
+            .id("queue-list")
+            .when(can_reorder, |c| {
+                c.on_drag_move(cx.listener(
+                    move |_, event: &DragMoveEvent<drag_sort::DragQueuedMessage>, _, cx| {
+                        if event.drag(cx).generation == generation
+                            && drag_sort::update_pointer(&move_list, event.event.position, None, cx)
+                        {
+                            cx.notify();
+                        }
+                    },
+                ))
+                .can_drop(move |drag, _, _| {
+                    drag.downcast_ref::<drag_sort::DragQueuedMessage>()
+                        .is_some_and(|d| d.generation == generation)
+                })
+                .on_drop(cx.listener(
+                    move |s, drag: &drag_sort::DragQueuedMessage, w, cx| {
+                        if drag.generation != generation {
+                            return;
+                        }
+                        if let Some((from, to)) = drag_sort::take_drop(&drop_list, cx)
+                            && from != to
+                            && let (Some(&from_id), Some(&to_id)) = (ids.get(from), ids.get(to))
+                        {
+                            s.click(
+                                Click::Chat(ChatAction::ReorderQueued(generation, from_id, to_id)),
+                                w,
+                                cx,
+                            );
+                        }
+                    },
+                ))
+            })
+            .children(rows);
+
+        composer_panel(&Surfaces::for_mode(frosted, cx))
             .id("queued-messages")
             .role(Role::Group)
             .aria_label("待发消息")
-            .bg(Surfaces::new(cx).card)
-            .border_1()
-            .border_color(cx.theme().border)
-            .rounded_lg()
-            .p_1p5()
             .child(
-                row()
-                    .h(px(26.))
-                    .justify_between()
-                    .pl_1p5()
-                    .child(hint(format!("{status} · {} 条", queue.len()), cx))
+                panel_header(IconName::Clock, cx.theme().ring)
+                    .child(
+                        label("queued-status", format!("{status} · {} 条", queue.len())).flex_1(),
+                    )
                     .when(chat.phase == Phase::Idle, |d| {
                         d.child(
                             self.button(
@@ -45,47 +172,7 @@ impl Workspace {
                         )
                     }),
             )
-            .child(
-                scroll_edges::VerticalScroll::new(col().id("queue-list").children(
-                    queue.iter().enumerate().map(|(index, message)| {
-                        let id = SharedString::from(format!("queued-message-{}", message.id));
-                        let count =
-                            message.attachments.images.len() + message.attachments.files.len();
-                        let text = message.text.replace(['\n', '\r'], " ");
-                        let raw_preview = if count == 0 {
-                            text
-                        } else {
-                            format!("[附件 × {count}] {text}").trim_end().to_owned()
-                        };
-                        let preview = short(&raw_preview, 120);
-                        row()
-                            .h(px(32.))
-                            .flex_shrink_0()
-                            .gap_2()
-                            .pl_1p5()
-                            .pr_1()
-                            .child({
-                                let tip = raw_preview.clone();
-                                label(id, preview)
-                                    .aria_label(raw_preview)
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_sm()
-                                    .truncate()
-                                    .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
-                            })
-                            .child(self.queued_message_menu(
-                                chat,
-                                message,
-                                index,
-                                disabled,
-                                provider_available,
-                                cx,
-                            ))
-                    }),
-                ))
-                .max_h(px(108.)),
-            )
+            .child(scroll_edges::VerticalScroll::new(queue_col).max_h(px(108.)))
     }
 
     fn queued_message_menu(
@@ -109,7 +196,7 @@ impl Workspace {
                 "插入当前轮",
                 IconName::CornerDownLeft,
                 QueuedAction::Steer,
-                provider_available && chat.can_steer(),
+                provider_available && chat.can_steer() && !message.notification,
                 false,
             ),
             (

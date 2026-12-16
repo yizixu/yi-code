@@ -24,6 +24,7 @@ pub(super) enum MemoryAction {
     CancelEdit,
     Delete(MemoryScope, MemoryEntry),
     Move(MemoryScope, MemoryEntry, MemoryScope),
+    Reorder(MemoryScope, MemoryEntry, usize),
     Restore(MemoryScope, Uuid, HistoryAction),
     OpenFile(MemoryScope),
     SwitchScope(MemoryScope),
@@ -83,10 +84,11 @@ impl Workspace {
                 self.memory_panel.edit_entry = None;
             }
             MemoryAction::SwitchScope(next_scope) => {
-                if let Some(Form::Memory { scope, .. }) = &mut self.form {
+                if let Some(Form::Memory { scope }) = &mut self.form {
                     *scope = next_scope;
                 }
                 self.memory_panel.edit_entry = None;
+                self.error = None;
             }
             MemoryAction::Add(scope) => {
                 let text = self.memory_panel.add_input.read(cx).value().to_string();
@@ -159,6 +161,16 @@ impl Workspace {
                     }
                     Err(error) => {
                         self.error = Some(format!("转移记忆失败：{error:#}"));
+                    }
+                }
+            }
+            MemoryAction::Reorder(scope, entry, to_index) => {
+                match store.reorder(&scope, &entry, to_index) {
+                    Ok(()) => {
+                        self.error = None;
+                    }
+                    Err(error) => {
+                        self.error = Some(format!("调整记忆顺序失败：{error:#}"));
                     }
                 }
             }
@@ -237,130 +249,334 @@ impl Workspace {
         out
     }
 
-    fn memory_header(&self, scope: &MemoryScope, cx: &Context<Self>) -> (Div, String) {
-        let theme = cx.theme();
-        let (breadcrumb_title, subtitle, show_global_switch) = match scope {
+    fn memory_header(
+        &self,
+        scope: &MemoryScope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Div, String) {
+        let primary = cx.theme().primary;
+        let foreground = cx.theme().foreground;
+        let (title, subtitle) = match scope {
             MemoryScope::Global => (
                 "全局记忆".to_owned(),
-                "跨项目共享的用户偏好、本机环境与通用教训，所有会话与全局 Bot 均可参考。"
-                    .to_owned(),
-                false,
+                "跨项目共享的用户偏好、本机环境与通用教训，所有会话与 Bot 均可参考。".to_owned(),
             ),
             MemoryScope::Bot(id) => match self.view.library.global_bot(*id) {
                 Some(bot) => (
-                    format!("{} / 对话记忆", bot.name),
-                    "该 Bot 的专属对话记忆。在「对话」中运行时仅加载全局记忆与本记忆；进入具体项目时才按需附加当前项目记忆。"
+                    format!("{} · 专属记忆", bot.name),
+                    "该 Bot 的专属记忆。在「对话」中仅加载全局与本记忆；进入项目时自动附加当前项目记忆。"
                         .to_owned(),
-                    true,
                 ),
                 None => (
                     "Bot 记忆".to_owned(),
                     "管理该 Bot 的长期记忆条目。".to_owned(),
-                    true,
                 ),
             },
             MemoryScope::Project(key) => match self.view.library.project_by_memory_key(key) {
                 Some(project) => (
-                    format!("{} / 项目记忆", project.name()),
+                    format!("{} · 项目记忆", project.name()),
                     format!(
-                        "属于项目「{}」的共享记忆，该项目下所有工作树、普通对话及任意 Bot 进入此项目时自动生效，删除工作树不会丢失。",
+                        "属于项目「{}」的共享记忆，该项目下所有工作树与会话自动生效，删除工作树不会丢失。",
                         project.name()
                     ),
-                    true,
                 ),
                 None => (
                     "项目记忆".to_owned(),
                     "管理该项目的共享记忆条目。".to_owned(),
-                    true,
                 ),
             },
         };
 
         let scope_icon = match scope {
-            MemoryScope::Global => Asset::Globe,
-            MemoryScope::Bot(_) => Asset::Brain,
-            MemoryScope::Project(_) => Asset::Folder,
+            MemoryScope::Global => Icon::new(Asset::Globe)
+                .with_size(px(14.))
+                .text_color(primary),
+            MemoryScope::Bot(id) => match self.view.library.global_bot(*id) {
+                Some(bot) => agent_icon(bot.agent, cx).with_size(px(14.)),
+                None => Icon::new(Asset::Brain)
+                    .with_size(px(14.))
+                    .text_color(primary),
+            },
+            MemoryScope::Project(_) => Icon::new(Asset::Folder)
+                .with_size(px(14.))
+                .text_color(primary),
         };
+
+        let title_label = truncated_label(
+            "memory-panel-title",
+            title,
+            window.rem_size(),
+            FontWeight::SEMIBOLD,
+            window,
+            cx,
+        )
+        .flex_1()
+        .text_base()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(foreground);
 
         let header = row()
             .w_full()
+            .pr_10()
             .gap_2()
             .items_center()
             .child(
-                Button::new("memory-back")
-                    .ghost()
-                    .small()
-                    .icon(Asset::ChevronLeft)
-                    .size(px(28.))
-                    .rounded(px(8.))
-                    .accessibility_label("返回")
-                    .tooltip("返回")
-                    .on_click(cx.listener(|s, _, w, cx| s.click(Click::Cancel, w, cx))),
-            )
-            .child(
                 row()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        row()
-                            .size(px(26.))
-                            .rounded(px(8.))
-                            .flex_shrink_0()
-                            .justify_center()
-                            .bg(theme.primary.opacity(0.12))
-                            .child(
-                                Icon::new(scope_icon)
-                                    .with_size(px(14.))
-                                    .text_color(theme.primary),
-                            ),
-                    )
-                    .child({
-                        let tip = breadcrumb_title.clone();
-                        div()
-                            .id("memory-panel-title")
-                            .flex_1()
-                            .min_w_0()
-                            .text_base()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.foreground)
-                            .truncate()
-                            .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
-                            .child(breadcrumb_title)
-                    }),
+                    .size(px(26.))
+                    .rounded(px(8.))
+                    .flex_shrink_0()
+                    .justify_center()
+                    .bg(primary.opacity(0.12))
+                    .child(scope_icon),
             )
-            .when(show_global_switch, |d| {
-                d.child(
-                    Button::new("memory-switch-global")
-                        .ghost()
-                        .small()
-                        .icon(Asset::Globe)
-                        .label("全局记忆")
-                        .rounded(px(8.))
-                        .on_click(cx.listener(|s, _, w, cx| {
+            .child(title_label);
+        (header, subtitle)
+    }
+
+    fn memory_scope_sidebar(
+        &self,
+        current_scope: &MemoryScope,
+        store: &MemoryStore,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let theme = cx.theme().clone();
+        let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
+        let nav_item = |id: SharedString,
+                        target: MemoryScope,
+                        label: String,
+                        icon: Icon,
+                        count: usize,
+                        window: &mut Window,
+                        cx: &mut Context<Self>| {
+            let active = *current_scope == target;
+            let text_label = truncated_label(
+                SharedString::from(format!("{id}-label")),
+                label.clone(),
+                window.rem_size() * 0.8125,
+                if active {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                },
+                window,
+                cx,
+            )
+            .flex_1()
+            .text_size(rems(0.8125))
+            .text_color(if active {
+                theme.foreground
+            } else {
+                surfaces.soft
+            });
+            let drop_scope = target.clone();
+            let check_scope = target.clone();
+            let over_scope = target.clone();
+            Button::new(id)
+                .ghost()
+                .focus_ring(false)
+                .w_full()
+                .h(px(34.))
+                .px_2p5()
+                .rounded(px(9.))
+                .cursor_pointer()
+                .border_1()
+                .border_color(if active {
+                    surfaces.accent_edge
+                } else {
+                    transparent_black()
+                })
+                .when(active, |b| {
+                    b.bg(surfaces.tint).font_weight(FontWeight::MEDIUM)
+                })
+                .can_drop(move |drag, _, _| {
+                    drag.downcast_ref::<drag_sort::DragMemoryEntry>()
+                        .is_some_and(|d| d.scope != check_scope)
+                })
+                .drag_over::<drag_sort::DragMemoryEntry>(move |style, drag, _, cx| {
+                    if drag.scope != over_scope {
+                        drag_sort::scope_drop_style(style, cx)
+                    } else {
+                        style
+                    }
+                })
+                .on_drop(cx.listener(
+                    move |s, drag: &drag_sort::DragMemoryEntry, w, cx| {
+                        drag_sort::clear_active(cx);
+                        if drag.scope != drop_scope {
                             s.click(
-                                Click::Memory(MemoryAction::SwitchScope(MemoryScope::Global)),
+                                Click::Memory(MemoryAction::Move(
+                                    drag.scope.clone(),
+                                    drag.entry.clone(),
+                                    drop_scope.clone(),
+                                )),
                                 w,
                                 cx,
                             );
-                        })),
+                        }
+                    },
+                ))
+                .accessibility_label(label)
+                .child(
+                    row()
+                        .w_full()
+                        .min_w_0()
+                        .gap_2()
+                        .items_center()
+                        .child(icon.flex_shrink_0())
+                        .child(text_label)
+                        .when(count > 0, |r| {
+                            r.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .text_color(if active {
+                                        theme.ring
+                                    } else {
+                                        theme.muted_foreground
+                                    })
+                                    .child(count.to_string()),
+                            )
+                        }),
                 )
-            })
-            .child(
-                Button::new("memory-close-all")
-                    .ghost()
-                    .small()
-                    .label("返回会话")
-                    .rounded(px(8.))
-                    .on_click(cx.listener(|s, _, w, cx| {
-                        s.form = None;
-                        s.error = None;
-                        s.focus.focus(w, cx);
-                        cx.notify();
-                    })),
+                .on_click(cx.listener(move |s, _, w, cx| {
+                    s.click(
+                        Click::Memory(MemoryAction::SwitchScope(target.clone())),
+                        w,
+                        cx,
+                    );
+                }))
+        };
+
+        let global_count = store.count(&MemoryScope::Global);
+        let global_active = *current_scope == MemoryScope::Global;
+        let global_icon = Icon::new(Asset::Globe)
+            .with_size(px(14.))
+            .text_color(if global_active {
+                theme.ring
+            } else {
+                surfaces.sub
+            });
+
+        let mut list = col().w_full().gap_0p5().px_2p5().pb_3().child(nav_item(
+            "memory-nav-global".into(),
+            MemoryScope::Global,
+            "全局记忆".into(),
+            global_icon,
+            global_count,
+            window,
+            cx,
+        ));
+
+        let bots: Vec<(Uuid, String, Agent)> = self
+            .view
+            .library
+            .global_bots
+            .iter()
+            .map(|b| (b.id, b.name.clone(), b.agent))
+            .collect();
+        if !bots.is_empty() {
+            list = list.child(
+                div()
+                    .px_2p5()
+                    .pt_3()
+                    .pb_1()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(surfaces.sub)
+                    .child("Bot"),
             );
-        (header, subtitle)
+            for (bot_id, bot_name, bot_agent) in bots {
+                let target = MemoryScope::Bot(bot_id);
+                let count = store.count(&target);
+                let icon = agent_icon(bot_agent, cx).with_size(px(14.));
+                list = list.child(nav_item(
+                    SharedString::from(format!("memory-nav-bot-{bot_id}")),
+                    target,
+                    bot_name,
+                    icon,
+                    count,
+                    window,
+                    cx,
+                ));
+            }
+        }
+
+        let projects: Vec<(String, String)> = self
+            .view
+            .library
+            .projects
+            .iter()
+            .filter(|p| !p.scratch)
+            .map(|p| (p.memory_key(), p.name()))
+            .collect();
+        if !projects.is_empty() {
+            list = list.child(
+                div()
+                    .px_2p5()
+                    .pt_3()
+                    .pb_1()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(surfaces.sub)
+                    .child("项目"),
+            );
+            for (key, name) in projects {
+                let target = MemoryScope::Project(key.clone());
+                let active = *current_scope == target;
+                let count = store.count(&target);
+                let icon = Icon::new(Asset::Folder)
+                    .with_size(px(14.))
+                    .text_color(if active { theme.ring } else { surfaces.sub });
+                list = list.child(nav_item(
+                    SharedString::from(format!("memory-nav-project-{key}")),
+                    target,
+                    name,
+                    icon,
+                    count,
+                    window,
+                    cx,
+                ));
+            }
+        }
+
+        col()
+            .w(px(220.))
+            .flex_shrink_0()
+            .h_full()
+            .min_h_0()
+            .rounded_l(px(15.))
+            .bg(surfaces.inset)
+            .border_r_1()
+            .border_color(surfaces.line)
+            .child(
+                row()
+                    .flex_shrink_0()
+                    .px_4()
+                    .pt_4()
+                    .pb_2p5()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        Icon::new(Asset::Brain)
+                            .with_size(px(15.))
+                            .text_color(theme.primary),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.foreground)
+                            .child("记忆中心"),
+                    ),
+            )
+            .child(
+                scroll_edges::VerticalScroll::new(list.id("memory-nav-scroll"))
+                    .flex_1()
+                    .min_h_0()
+                    .scrollbar(),
+            )
     }
 
     fn memory_tabs(&self, entry_count: usize, history_count: usize, cx: &Context<Self>) -> Div {
@@ -611,9 +827,52 @@ impl Workspace {
             )
     }
 
-    pub(super) fn memory_panel(&self, scope: &MemoryScope, cx: &Context<Self>) -> Div {
-        let theme = cx.theme();
-        let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
+    fn memory_entry_editor(
+        &self,
+        scope: MemoryScope,
+        index: usize,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let cancel = Button::new(("memory-cancel-edit", index))
+            .ghost()
+            .small()
+            .label("取消")
+            .on_click(cx.listener(|s, _, w, cx| {
+                s.click(Click::Memory(MemoryAction::CancelEdit), w, cx);
+            }));
+        let save = Button::new(("memory-save-edit", index))
+            .primary()
+            .small()
+            .label("保存")
+            .on_click(cx.listener(move |s, _, w, cx| {
+                s.click(Click::Memory(MemoryAction::SaveEdit(scope.clone())), w, cx);
+            }));
+        col()
+            .id(("memory-edit", index))
+            .w_full()
+            .gap_2()
+            .p_3()
+            .rounded(px(12.))
+            .bg(Surfaces::for_mode(self.settings.appearance.frosted_glass, cx).composer)
+            .border_1()
+            .border_color(cx.theme().ring)
+            .child(
+                Textarea::new(&self.memory_panel.edit_input)
+                    .h(px(84.))
+                    .aria_label("编辑记忆内容"),
+            )
+            .child(row().justify_end().gap_1p5().child(cancel).child(save))
+            .into_any_element()
+    }
+
+    pub(super) fn memory_center_modal(
+        &self,
+        scope: &MemoryScope,
+        modal_h: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let theme = cx.theme().clone();
         let store = MemoryStore::new(&self.ui_state_dir);
         let mut doc_error = None;
         let doc = store.load(scope).unwrap_or_else(|error| {
@@ -636,7 +895,8 @@ impl Workspace {
         let history_count = history.len();
         let line_count = doc.line_count;
         let max_lines = doc.max_lines;
-        let (header, subtitle) = self.memory_header(scope, cx);
+        let (header, subtitle) = self.memory_header(scope, window, cx);
+        let sidebar = self.memory_scope_sidebar(scope, &store, window, cx);
         let tabs = self.memory_tabs(entry_count, history_count, cx);
         let meta_bar = self.memory_meta_bar(&doc, cx);
         let tab_entries_active = self.memory_panel.tab == MemoryTab::Entries;
@@ -675,208 +935,376 @@ impl Workspace {
                             .child("在上方直接输入添加，或在对话中让智能体自主判断并记录。"),
                     )
             } else {
-                col().w_full().gap_2().children(doc.entries.into_iter().map(|entry| {
-                    let is_editing = edit_index == Some(entry.index);
+                let entry_total = doc.entries.len();
+                let can_drag_entries = edit_index.is_none();
+                let can_reorder_entries = can_drag_entries && entry_total > 1;
+                let list_id = drag_sort::SortListId::MemoryEntries(scope.clone());
+                let entry_snapshots: Vec<MemoryEntry> = doc.entries.clone();
+                let mut cards = Vec::with_capacity(entry_total);
+                for (pos, entry) in doc.entries.into_iter().enumerate() {
                     let entry_index = entry.index;
-                    let date_label = format_date_cn(entry.date.as_deref());
-                    let scope_save = scope.clone();
-                    let scope_del = scope.clone();
-                    let scope_move_from = scope.clone();
-                    let edit_entry = entry.clone();
-                    let move_entry = entry.clone();
-                    let delete_entry = entry.clone();
-                    let targets = move_targets.clone();
-                    let weak = cx.weak_entity();
-
-                    if is_editing {
-                        return col()
-                            .id(SharedString::from(format!("memory-edit-{entry_index}")))
-                            .w_full()
-                            .gap_2()
-                            .p_3()
-                            .rounded(px(12.))
-                            .bg(surfaces.composer)
-                            .border_1()
-                            .border_color(theme.ring)
-                            .child(
-                                Textarea::new(&self.memory_panel.edit_input)
-                                    .h(px(84.))
-                                    .aria_label("编辑记忆内容"),
-                            )
-                            .child(
-                                row()
-                                    .justify_end()
-                                    .gap_1p5()
-                                    .child(
-                                        Button::new(SharedString::from(format!(
-                                            "memory-cancel-edit-{entry_index}"
-                                        )))
-                                        .ghost()
-                                        .small()
-                                        .label("取消")
-                                        .on_click(cx.listener(|s, _, w, cx| {
-                                            s.click(
-                                                Click::Memory(MemoryAction::CancelEdit),
-                                                w,
-                                                cx,
-                                            );
-                                        })),
-                                    )
-                                    .child(
-                                        Button::new(SharedString::from(format!(
-                                            "memory-save-edit-{entry_index}"
-                                        )))
-                                        .primary()
-                                        .small()
-                                        .label("保存")
-                                        .on_click(cx.listener(move |s, _, w, cx| {
-                                            s.click(
-                                                Click::Memory(MemoryAction::SaveEdit(scope_save.clone())),
-                                                w,
-                                                cx,
-                                            );
-                                        })),
-                                    ),
-                            )
-                            .into_any_element();
+                    if edit_index == Some(entry_index) {
+                        cards.push(
+                            self.memory_entry_editor(scope.clone(), entry_index, cx)
+                                .into_any_element(),
+                        );
+                        continue;
                     }
-
-                    col()
-                        .id(SharedString::from(format!("memory-entry-{entry_index}")))
-                        .w_full()
-                        .gap_1p5()
-                        .px_3()
-                        .py_2p5()
-                        .rounded(px(12.))
-                        .bg(surfaces.over.opacity(0.45))
-                        .border_1()
-                        .border_color(surfaces.line)
-                        .child(
-                            div()
-                                .w_full()
-                                .text_sm()
-                                .line_height(px(21.))
-                                .text_color(theme.foreground)
-                                .child(entry.content),
-                        )
-                        .child(
-                            row()
-                                .w_full()
-                                .justify_between()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child(if date_label.is_empty() {
-                                            "手动写入".to_owned()
-                                        } else {
-                                            date_label
-                                        }),
-                                )
-                                .child(
-                                    row()
-                                        .gap_0p5()
-                                        .items_center()
-                                        .child(
-                                            Button::new(SharedString::from(format!(
-                                                "memory-edit-btn-{entry_index}"
-                                            )))
-                                            .ghost()
-                                            .icon(Asset::Pencil)
-                                            .size(px(24.))
-                                            .rounded(px(6.))
-                                            .accessibility_label("编辑记忆")
-                                            .tooltip("编辑")
-                                            .on_click(cx.listener(move |s, _, w, cx| {
-                                                s.click(
-                                                    Click::Memory(MemoryAction::StartEdit(edit_entry.clone())),
-                                                    w,
-                                                    cx,
-                                                );
-                                            })),
-                                        )
-                                        .when(!targets.is_empty(), |d| {
-                                            d.child(
-                                                Button::new(SharedString::from(format!(
-                                                    "memory-move-btn-{entry_index}"
-                                                )))
-                                                .ghost()
-                                                .icon(Asset::ArrowUpRight)
-                                                .size(px(24.))
-                                                .rounded(px(6.))
-                                                .accessibility_label("转移记忆归属")
-                                                .tooltip("转移归属到其他记忆库")
-                                                .dropdown_menu_with_anchor(
-                                                    Anchor::TopRight,
-                                                    move |mut menu, _, _| {
-                                                        for (target_scope, label) in &targets {
-                                                            let weak = weak.clone();
-                                                            let from = scope_move_from.clone();
-                                                            let entry = move_entry.clone();
-                                                            let to = target_scope.clone();
-                                                            menu = menu.item(
-                                                                PopupMenuItem::new(label.clone())
-                                                                    .icon(match &to {
-                                                                        MemoryScope::Global => {
-                                                                            Asset::Globe
-                                                                        }
-                                                                        MemoryScope::Bot(_) => {
-                                                                            Asset::Bot
-                                                                        }
-                                                                        MemoryScope::Project(_) => {
-                                                                            Asset::Folder
-                                                                        }
-                                                                    })
-                                                                    .on_click(move |_, w, cx| {
-                                                                        let _ = weak.update(cx, |s, cx| {
-                                                                            s.click(
-                                                                                Click::Memory(
-                                                                                    MemoryAction::Move(
-                                                                                        from.clone(),
-                                                                                        entry.clone(),
-                                                                                        to.clone(),
-                                                                                    ),
-                                                                                ),
-                                                                                w,
-                                                                                cx,
-                                                                            );
-                                                                        });
-                                                                    }),
-                                                            );
-                                                        }
-                                                        menu
-                                                    },
-                                                ),
-                                            )
-                                        })
-                                        .child(
-                                            Button::new(SharedString::from(format!(
-                                                "memory-del-btn-{entry_index}"
-                                            )))
-                                            .ghost()
-                                            .icon(Asset::Trash)
-                                            .size(px(24.))
-                                            .rounded(px(6.))
-                                            .accessibility_label("删除记忆")
-                                            .tooltip("删除")
-                                            .on_click(cx.listener(move |s, _, w, cx| {
-                                                s.click(
-                                                    Click::Memory(MemoryAction::Delete(
-                                                        scope_del.clone(),
-                                                        delete_entry.clone(),
-                                                    )),
-                                                    w,
-                                                    cx,
-                                                );
-                                            })),
-                                        ),
-                                ),
-                        )
-                        .into_any_element()
-                }))
+                    let motion = if can_reorder_entries {
+                        drag_sort::slot_motion(&list_id, pos, window, cx)
+                    } else {
+                        drag_sort::SlotMotion::default()
+                    };
+                    let card = self.memory_entry_card(
+                        scope,
+                        pos,
+                        entry_total,
+                        can_drag_entries,
+                        entry,
+                        &move_targets,
+                        cx,
+                    );
+                    cards.push(
+                        drag_sort::wrap_animated_slot(card, motion, px(12.), cx).into_any_element(),
+                    );
+                }
+                let prepaint_list = list_id.clone();
+                let move_list = list_id.clone();
+                let drop_list = list_id;
+                let move_scope = scope.clone();
+                let check_scope = scope.clone();
+                let drop_scope = scope.clone();
+                col()
+                    .w_full()
+                    .gap_2()
+                    .on_children_prepainted(move |bounds, _, cx| {
+                        drag_sort::record_layout(
+                            prepaint_list.clone(),
+                            drag_sort::SortAxis::Vertical,
+                            bounds,
+                            cx,
+                        );
+                    })
+                    .when(can_reorder_entries, |c| {
+                        c.on_drag_move(cx.listener(
+                            move |_,
+                                  event: &DragMoveEvent<drag_sort::DragMemoryEntry>,
+                                  _,
+                                  cx| {
+                                if event.drag(cx).scope == move_scope
+                                    && drag_sort::update_pointer(
+                                        &move_list,
+                                        event.event.position,
+                                        Some(event.bounds),
+                                        cx,
+                                    )
+                                {
+                                    cx.notify();
+                                }
+                            },
+                        ))
+                        .can_drop(move |drag, _, _| {
+                            drag.downcast_ref::<drag_sort::DragMemoryEntry>()
+                                .is_some_and(|d| d.scope == check_scope)
+                        })
+                        .on_drop(cx.listener(
+                            move |s, drag: &drag_sort::DragMemoryEntry, w, cx| {
+                                if drag.scope != drop_scope {
+                                    return;
+                                }
+                                if let Some((from, to)) = drag_sort::take_drop(&drop_list, cx)
+                                    && from != to
+                                    && let Some(entry) = entry_snapshots.get(from)
+                                {
+                                    s.click(
+                                        Click::Memory(MemoryAction::Reorder(
+                                            drop_scope.clone(),
+                                            entry.clone(),
+                                            to,
+                                        )),
+                                        w,
+                                        cx,
+                                    );
+                                }
+                            },
+                        ))
+                    })
+                    .children(cards)
             }
-        } else if history.is_empty() {
+        } else {
+            self.memory_history(scope, history, cx)
+        };
+
+        let right_pane = col()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .min_h_0()
+            .child(
+                col()
+                    .flex_shrink_0()
+                    .px_5()
+                    .pt_4()
+                    .pb_3()
+                    .gap_3()
+                    .child(header)
+                    .child(
+                        div()
+                            .text_xs()
+                            .line_height(px(18.))
+                            .text_color(theme.muted_foreground)
+                            .child(subtitle),
+                    )
+                    .when_some(self.error.as_ref(), |d, e| {
+                        d.child(error_message("command-error", e, cx))
+                    })
+                    .child(tabs)
+                    .when(tab_entries_active && doc_error.is_none(), |d| {
+                        d.child(self.memory_quick_add(scope, cx))
+                    })
+                    .child(meta_bar)
+                    .when(doc_error.is_none() && line_count >= max_lines, |d| {
+                        d.child(hint(
+                            "已达行数上限。可删除、移出条目，或打开文件精简正文。",
+                            cx,
+                        ))
+                    }),
+            )
+            .child(
+                scroll_edges::VerticalScroll::new(
+                    body.id("memory-center-body-scroll").px_5().pb_5(),
+                )
+                .flex_1()
+                .min_h_0()
+                .scrollbar(),
+            );
+
+        row()
+            .w_full()
+            .h(px(modal_h))
+            .min_h_0()
+            .items_stretch()
+            .child(sidebar)
+            .child(right_pane)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn memory_entry_card(
+        &self,
+        scope: &MemoryScope,
+        position: usize,
+        entry_total: usize,
+        can_drag: bool,
+        entry: MemoryEntry,
+        move_targets: &[(MemoryScope, String)],
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
+        let entry_index = entry.index;
+        let date_label = format_date_cn(entry.date.as_deref());
+        let scope_del = scope.clone();
+        let scope_move_from = scope.clone();
+        let edit_entry = entry.clone();
+        let move_entry = entry.clone();
+        let delete_entry = entry.clone();
+        let drag_entry = entry.clone();
+        let drag_scope = scope.clone();
+        let drag_list = drag_sort::SortListId::MemoryEntries(scope.clone());
+        let drag_label = SharedString::from(short(&entry.content.replace(['\n', '\r'], " "), 60));
+        let can_reorder = can_drag && entry_total > 1;
+        let can_move_scope = can_drag && !move_targets.is_empty();
+        let targets = move_targets.to_vec();
+        let weak = cx.weak_entity();
+        let ghost = drag_sort::GhostSpec {
+            label: drag_label,
+            subtitle: (!date_label.is_empty()).then(|| SharedString::from(date_label.clone())),
+            icon: drag_sort::GhostIcon::Asset(Asset::Brain),
+            icon_color: Some(theme.ring),
+            size: None,
+            max_height: Some(px(64.)),
+            radius: px(12.),
+            compact: false,
+            frosted: self.settings.appearance.frosted_glass,
+        };
+
+        col()
+            .id(SharedString::from(format!("memory-entry-{entry_index}")))
+            .w_full()
+            .gap_1p5()
+            .px_3()
+            .py_2p5()
+            .rounded(px(12.))
+            .bg(surfaces.over.opacity(0.45))
+            .border_1()
+            .border_color(surfaces.line)
+            .when(can_reorder || can_move_scope, |c| {
+                c.on_drag(
+                    drag_sort::DragMemoryEntry {
+                        scope: drag_scope,
+                        entry: drag_entry,
+                        slot: position,
+                        spec: ghost,
+                    },
+                    move |drag, _, _, cx| {
+                        let mut spec = drag.spec.clone();
+                        spec.size = drag_sort::begin_drag(
+                            drag_list.clone(),
+                            drag_sort::SortAxis::Vertical,
+                            drag.slot,
+                            cx,
+                        );
+                        drag_sort::DragGhost::spawn(spec, cx)
+                    },
+                )
+            })
+            .child(
+                div()
+                    .w_full()
+                    .text_sm()
+                    .line_height(px(21.))
+                    .text_color(theme.foreground)
+                    .child(entry.content),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        row()
+                            .gap_1p5()
+                            .items_center()
+                            .when(can_reorder || can_move_scope, |r| {
+                                r.child(
+                                    div()
+                                        .cursor_grab()
+                                        .child(drag_sort::drag_grip(
+                                            theme.muted_foreground.opacity(0.6),
+                                        )),
+                                )
+                            })
+                            .child(div().text_xs().text_color(theme.muted_foreground).child(
+                                if date_label.is_empty() {
+                                    "手动写入".to_owned()
+                                } else {
+                                    date_label
+                                },
+                            )),
+                    )
+                    .child(
+                        row()
+                            .gap_0p5()
+                            .items_center()
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "memory-edit-btn-{entry_index}"
+                                )))
+                                .ghost()
+                                .icon(Asset::Pencil)
+                                .size(px(24.))
+                                .rounded(px(6.))
+                                .accessibility_label("编辑记忆")
+                                .tooltip("编辑")
+                                .on_click(cx.listener(
+                                    move |s, _, w, cx| {
+                                        s.click(
+                                            Click::Memory(MemoryAction::StartEdit(
+                                                edit_entry.clone(),
+                                            )),
+                                            w,
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            )
+                            .when(!targets.is_empty(), |d| {
+                                d.child(
+                                    Button::new(SharedString::from(format!(
+                                        "memory-move-btn-{entry_index}"
+                                    )))
+                                    .ghost()
+                                    .icon(Asset::ArrowUpRight)
+                                    .size(px(24.))
+                                    .rounded(px(6.))
+                                    .accessibility_label("转移记忆归属")
+                                    .tooltip("转移归属到其他记忆库")
+                                    .dropdown_menu_with_anchor(
+                                        Anchor::TopRight,
+                                        move |mut menu, _, _| {
+                                            for (target_scope, label) in &targets {
+                                                let weak = weak.clone();
+                                                let from = scope_move_from.clone();
+                                                let entry = move_entry.clone();
+                                                let to = target_scope.clone();
+                                                menu = menu.item(
+                                                    PopupMenuItem::new(label.clone())
+                                                        .icon(match &to {
+                                                            MemoryScope::Global => Asset::Globe,
+                                                            MemoryScope::Bot(_) => Asset::Bot,
+                                                            MemoryScope::Project(_) => {
+                                                                Asset::Folder
+                                                            }
+                                                        })
+                                                        .on_click(move |_, w, cx| {
+                                                            let _ = weak.update(cx, |s, cx| {
+                                                                s.click(
+                                                                    Click::Memory(
+                                                                        MemoryAction::Move(
+                                                                            from.clone(),
+                                                                            entry.clone(),
+                                                                            to.clone(),
+                                                                        ),
+                                                                    ),
+                                                                    w,
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        }),
+                                                );
+                                            }
+                                            menu
+                                        },
+                                    ),
+                                )
+                            })
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "memory-del-btn-{entry_index}"
+                                )))
+                                .ghost()
+                                .icon(Asset::Trash)
+                                .size(px(24.))
+                                .rounded(px(6.))
+                                .accessibility_label("删除记忆")
+                                .tooltip("删除")
+                                .on_click(cx.listener(
+                                    move |s, _, w, cx| {
+                                        s.click(
+                                            Click::Memory(MemoryAction::Delete(
+                                                scope_del.clone(),
+                                                delete_entry.clone(),
+                                            )),
+                                            w,
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn memory_history(
+        &self,
+        scope: &MemoryScope,
+        history: Vec<crate::memory::MemoryHistoryItem>,
+        cx: &Context<Self>,
+    ) -> Div {
+        let theme = cx.theme();
+        let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
+        if history.is_empty() {
             col()
                 .w_full()
                 .items_center()
@@ -1034,34 +1462,6 @@ impl Workspace {
                             )
                         })
                 }))
-        };
-
-        col()
-            .gap_3()
-            .p_4()
-            .rounded(px(16.))
-            .bg(surfaces.card)
-            .border_1()
-            .border_color(theme.border)
-            .child(header)
-            .child(
-                div()
-                    .text_xs()
-                    .line_height(px(18.))
-                    .text_color(theme.muted_foreground)
-                    .child(subtitle),
-            )
-            .child(tabs)
-            .when(tab_entries_active && doc_error.is_none(), |d| {
-                d.child(self.memory_quick_add(scope, cx))
-            })
-            .child(meta_bar)
-            .when(doc_error.is_none() && line_count >= max_lines, |d| {
-                d.child(hint(
-                    "已达行数上限。可删除、移出条目，或打开文件精简正文。",
-                    cx,
-                ))
-            })
-            .child(body)
+        }
     }
 }

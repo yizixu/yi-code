@@ -1,7 +1,7 @@
 use crate::{
     agent::Agent,
     git::Area,
-    store::{Checkout, Store},
+    store::{Checkout, HelperResult, SessionLaunch, Store},
     workspace::{Backend, Command, View},
 };
 use crate::{
@@ -14,10 +14,10 @@ use crate::{
 use gpui::{
     base::motion::{Spring, spring},
     component::{
-        button::*,
+        button::{Button as KitButton, *},
         input::{Input, InputEvent, InputState, Textarea, TextareaState},
         menu::{DropdownMenu, PopupMenu, PopupMenuItem},
-        tooltip::Tooltip,
+        tooltip::Tooltip as KitTooltip,
         *,
     },
     prelude::*,
@@ -30,15 +30,19 @@ mod acp_chat;
 mod appearance;
 mod bots;
 mod cli_commands;
+mod drag_sort;
 mod file_preview;
 mod file_tree;
+mod group_editor;
 mod math;
 mod memory_panel;
 mod navigation;
 mod notices;
 mod review;
+mod scripts;
 mod scroll_edges;
 mod settings;
+mod side_chat;
 mod side_panels;
 mod state_store;
 mod terminal_pane;
@@ -49,10 +53,13 @@ use memory_panel::{MemoryAction, MemoryPanelState};
 use settings::{SendKey, Settings};
 use side_panels::{SIDE_PANEL_INSET, SidePanels, SideTab};
 pub(crate) use state_store::initial_window_bounds;
-use state_store::{SavedWindowBounds, UiState};
+use state_store::{NavSection, SavedWindowBounds, UiState};
 use terminal_pane::Pane;
 
 const PANEL_GAP: f32 = 10.;
+const ACTIVITY_BAR_WIDTH: f32 = 44.;
+const ACTIVITY_BAR_GAP: f32 = 6.;
+const ACTIVITY_BAR_RESERVE: f32 = ACTIVITY_BAR_WIDTH + ACTIVITY_BAR_GAP;
 const PANE_RADIUS: Pixels = px(18.);
 const STRIP_HEIGHT: Pixels = px(48.);
 const NAV_ROW_INSET: Pixels = px(10.);
@@ -86,7 +93,6 @@ gpui::actions!(
     [
         AddProject,
         NewSession,
-        Refresh,
         Changes,
         FocusInput,
         FocusSearch,
@@ -95,6 +101,7 @@ gpui::actions!(
         FocusTerminal,
         OpenTerminalPanel,
         OpenFilesPanel,
+        OpenSideChat,
         ToggleLeftSidebar,
         OpenSettings,
         CancelForm,
@@ -113,10 +120,10 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-b", ToggleLeftSidebar, Some("YiWorkspace")),
         KeyBinding::new("ctrl-,", OpenSettings, Some("YiWorkspace")),
         KeyBinding::new("ctrl-,", CloseSettings, Some("YiSettings")),
-        KeyBinding::new("f5", Refresh, Some("YiWorkspace")),
         KeyBinding::new("ctrl-1", OpenFilesPanel, Some("YiWorkspace")),
         KeyBinding::new("ctrl-2", Changes, Some("YiWorkspace")),
         KeyBinding::new("ctrl-3", OpenTerminalPanel, Some("YiWorkspace")),
+        KeyBinding::new("ctrl-4", OpenSideChat, Some("YiWorkspace")),
         KeyBinding::new("f6", FocusTerminal, Some("YiWorkspace")),
         KeyBinding::new("ctrl-l", FocusInput, Some("YiWorkspace && !YiTerminal")),
         KeyBinding::new("ctrl-f", FindInChat, Some("YiWorkspace")),
@@ -129,14 +136,12 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("escape", PopupDismiss, Some("YiChatPopup > Input")),
         KeyBinding::new("escape", CancelForm, Some("YiWorkspace")),
         KeyBinding::new("escape", CloseSettings, Some("YiSettings")),
-        KeyBinding::new("t", OpenTerminalPanel, Some("YiPanelPicker")),
-        KeyBinding::new("f", OpenFilesPanel, Some("YiPanelPicker")),
-        KeyBinding::new("d", Changes, Some("YiPanelPicker")),
     ]);
 }
 #[derive(Clone, PartialEq, Eq)]
 enum Form {
     Project,
+    RenameProject(usize, String),
     WorkArea(usize),
     EditWorkspace(String),
     DeleteWorkspace(String),
@@ -145,14 +150,62 @@ enum Form {
     Delete(String, String),
     NewBranch(String),
     DiscardFiles(String, Vec<crate::git::Change>),
-    Bots,
     BotEditor(Option<Uuid>),
     DeleteBot(Uuid),
-    Memory {
-        scope: crate::memory::MemoryScope,
-        return_to: Option<Box<Form>>,
-    },
+    GroupEditor(Option<Uuid>),
+    DeleteGroup(Uuid),
+    ScriptEditor(usize, Option<Uuid>),
+    DeleteScript(usize, Uuid),
+    Memory { scope: crate::memory::MemoryScope },
     Commit,
+}
+impl Form {
+    fn is_modal(&self) -> bool {
+        !matches!(self, Form::AllArchives)
+    }
+
+    fn modal_max_width(&self) -> Pixels {
+        match self {
+            Form::Delete(..)
+            | Form::DeleteWorkspace(_)
+            | Form::DeleteBot(_)
+            | Form::DeleteGroup(_)
+            | Form::DeleteScript(..)
+            | Form::RenameProject(..)
+            | Form::RenameSession(..)
+            | Form::NewBranch(_) => px(440.),
+            Form::DiscardFiles(_, files) if files.len() == 1 => px(440.),
+            Form::DiscardFiles(..) | Form::Project => px(480.),
+            Form::Commit => px(520.),
+            Form::WorkArea(_) | Form::EditWorkspace(_) | Form::ScriptEditor(..) => px(540.),
+            Form::BotEditor(_) | Form::GroupEditor(_) => px(560.),
+            Form::Memory { .. } => px(860.),
+            Form::AllArchives => px(620.),
+        }
+    }
+
+    fn modal_key(&self) -> u64 {
+        match self {
+            Form::Project => 1,
+            Form::WorkArea(_) => 2,
+            Form::EditWorkspace(_) => 3,
+            Form::DeleteWorkspace(_) => 4,
+            Form::RenameSession(..) => 5,
+            Form::Delete(..) => 6,
+            Form::NewBranch(_) => 7,
+            Form::DiscardFiles(..) => 8,
+            Form::BotEditor(_) => 9,
+            Form::DeleteBot(_) => 10,
+            Form::GroupEditor(_) => 11,
+            Form::DeleteGroup(_) => 12,
+            Form::Commit => 13,
+            Form::RenameProject(..) => 14,
+            Form::Memory { .. } => 15,
+            Form::ScriptEditor(..) => 16,
+            Form::DeleteScript(..) => 17,
+            Form::AllArchives => 0,
+        }
+    }
 }
 #[derive(Clone)]
 enum Click {
@@ -181,7 +234,6 @@ enum Click {
     CloseImagePreview,
     ClearSearch,
     SideTab(SideTab),
-    ChoosePanel,
     ClosePanel(SideTab),
     ToggleProject(usize),
     ToggleWorkspaceStatus(String, WorkspaceStatusGroup),
@@ -236,8 +288,10 @@ struct SidebarResize {
 struct SessionTabReveal {
     workspace_id: String,
     active_slug: Option<String>,
+    active_index: Option<usize>,
     open_count: usize,
     viewport_px: i32,
+    epoch: u64,
 }
 
 pub struct Workspace {
@@ -246,6 +300,8 @@ pub struct Workspace {
     pending_command: Option<PendingCommand>,
     pending_cli: Option<cli_commands::Pending>,
     cli_dir: Option<PathBuf>,
+    cli_host: bool,
+    last_cli_call: std::time::Instant,
     terminal: Pane,
     terminals: std::collections::HashMap<PathBuf, terminal_pane::TerminalGroup>,
     error: Option<String>,
@@ -254,6 +310,9 @@ pub struct Workspace {
     focus: FocusHandle,
     chats: Chats,
     bot_editor: BotEditor,
+    group_editor: group_editor::GroupEditor,
+    script_editor: scripts::ScriptEditorState,
+    groups: acp_chat::groups::Groups,
     memory_panel: MemoryPanelState,
     last_editor: Option<crate::editors::EditorKind>,
     ui_state_dir: PathBuf,
@@ -263,6 +322,7 @@ pub struct Workspace {
     context_menu: Option<WorkspaceMenu>,
     settings: Settings,
     path: Entity<InputState>,
+    project_name: Entity<InputState>,
     workspace_name: Entity<InputState>,
     checkout: Checkout,
     worktree_choices: Option<Result<Vec<crate::git::Worktree>, String>>,
@@ -278,9 +338,9 @@ pub struct Workspace {
     review_fetching: Option<PathBuf>,
     panels: SidePanels,
     inactive_panels: std::collections::HashMap<PathBuf, SidePanels>,
-    picker_focus: FocusHandle,
     session_tab_scroll: ScrollHandle,
     session_tab_reveal: SessionTabReveal,
+    session_tab_reveal_epoch: u64,
     session_list_tab: SessionListTab,
     left_sidebar_open: bool,
     left_sidebar_scroll: ScrollHandle,
@@ -289,6 +349,7 @@ pub struct Workspace {
     left_resize_focus: FocusHandle,
     sidebar_resize: Option<SidebarResize>,
     form: Option<Form>,
+    form_backdrop: Option<Form>,
     agent: Agent,
     expanded_projects: HashSet<usize>,
     expanded_bots: HashSet<Uuid>,
@@ -298,7 +359,7 @@ pub struct Workspace {
     diff_cache: std::collections::HashMap<crate::git::Change, Arc<str>>,
     review_selected: HashSet<crate::git::Change>,
     review_last_checked: Option<crate::git::Change>,
-    review_collapsed: HashSet<Area>,
+    review_area: Area,
     review_ai_task: Option<Task<()>>,
     review_ai_generating: bool,
     diff_loading: bool,
@@ -306,12 +367,14 @@ pub struct Workspace {
 impl Workspace {
     pub fn new(dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let path = cx.new(|cx| InputState::new(window, cx).placeholder(r"D:\code\project"));
+        let project_name =
+            cx.new(|cx| InputState::new(window, cx).placeholder("留空则默认使用目录名"));
         let workspace_name = cx.new(|cx| InputState::new(window, cx).placeholder("输入工作区名称"));
         let message = cx
             .new(|cx| InputState::new(window, cx).placeholder("例如：fix: 修复任务名称为空的问题"));
         let review_message = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .auto_grow(1, 3)
+                .auto_grow(2, 4)
                 .placeholder("填写提交说明…")
         });
         let sidebar_search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索"));
@@ -319,7 +382,7 @@ impl Workspace {
             cx.notify();
         })
         .detach();
-        for field in [&path, &workspace_name, &message] {
+        for field in [&path, &project_name, &workspace_name, &message] {
             cx.subscribe_in(field, window, |s, _, e, w, cx| {
                 if matches!(e, InputEvent::PressEnter { .. }) {
                     s.click(Click::Save, w, cx);
@@ -330,8 +393,9 @@ impl Workspace {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         let terminal = Pane::new(window, cx);
-        let settings = Settings::new(&dir, window, cx);
+        let mut settings = Settings::new(&dir, window, cx);
         let ui_state = UiState::load(&dir);
+        settings.hydrate_cached_quotas(&ui_state.provider_quotas);
         let last_editor = ui_state.last_editor;
         let store = Store::open(dir.clone());
         let queues = store
@@ -354,7 +418,16 @@ impl Workspace {
             }
         })
         .detach();
+        cx.observe_window_activation(window, |s, w, cx| {
+            if w.is_window_active() && s.mark_visible_session_notices_read(w) {
+                cx.notify();
+            }
+        })
+        .detach();
         cx.observe_window_bounds(window, |s, w, cx| {
+            if s.cli_host {
+                return;
+            }
             let next = SavedWindowBounds::from_gpui(w.window_bounds(), s.ui_state.window_bounds);
             if next != s.ui_state.window_bounds {
                 s.ui_state.window_bounds = next;
@@ -364,10 +437,9 @@ impl Workspace {
         .detach();
         let weak_close = cx.weak_entity();
         window.on_window_should_close(cx, move |w, cx| {
-            let _ = weak_close.update(cx, |s, cx| {
-                s.flush_ui_state_on_close(w, cx);
-            });
-            true
+            weak_close
+                .update(cx, |s, cx| s.flush_ui_state_on_close(w, cx))
+                .unwrap_or(true)
         });
         cx.observe_global::<Theme>(|s, cx| s.sync_terminal_theme(cx))
             .detach();
@@ -377,6 +449,8 @@ impl Workspace {
             pending_command: None,
             pending_cli: None,
             cli_dir: None,
+            cli_host: yi_code::cli::background::is_host(),
+            last_cli_call: std::time::Instant::now(),
             terminal,
             terminals: Default::default(),
             error: None,
@@ -385,6 +459,16 @@ impl Workspace {
             focus,
             chats,
             bot_editor: BotEditor::new(window, cx),
+            group_editor: group_editor::GroupEditor::new(window, cx),
+            script_editor: scripts::ScriptEditorState::new(window, cx),
+            groups: acp_chat::groups::Groups::new(
+                dir.join("group-chats"),
+                store.as_ref().ok().map(|s| &s.library),
+                &ui_state.background_sessions,
+                settings.general.send_key,
+                window,
+                cx,
+            ),
             memory_panel: MemoryPanelState::new(window, cx),
             last_editor,
             ui_state_dir: dir.clone(),
@@ -394,6 +478,7 @@ impl Workspace {
             context_menu: None,
             settings,
             path,
+            project_name,
             workspace_name,
             checkout: Checkout::Project,
             worktree_choices: None,
@@ -409,9 +494,9 @@ impl Workspace {
             review_fetching: None,
             panels: SidePanels::default(),
             inactive_panels: Default::default(),
-            picker_focus: cx.focus_handle(),
             session_tab_scroll: ScrollHandle::new(),
             session_tab_reveal: SessionTabReveal::default(),
+            session_tab_reveal_epoch: 0,
             session_list_tab: SessionListTab::Open,
             left_sidebar_open: true,
             left_sidebar_scroll: ScrollHandle::new(),
@@ -420,6 +505,7 @@ impl Workspace {
             left_resize_focus: cx.focus_handle().tab_stop(true),
             sidebar_resize: None,
             form: None,
+            form_backdrop: None,
             agent: Agent::AntigravityChat,
             expanded_projects: HashSet::new(),
             expanded_bots: HashSet::new(),
@@ -429,15 +515,16 @@ impl Workspace {
             diff_cache: std::collections::HashMap::new(),
             review_selected: HashSet::new(),
             review_last_checked: None,
-            review_collapsed: HashSet::new(),
+            review_area: Area::Working,
             review_ai_task: None,
             review_ai_generating: false,
             diff_loading: false,
         };
+        cx.set_global(notices::ActiveNoticeWorkspace(Some(cx.weak_entity())));
         let store = match store {
             Ok(s) => s,
             Err(e) => {
-                this.error = Some(format!("{e:#}"));
+                this.push_notice(notices::NoticeLevel::Error, format!("{e:#}"), cx);
                 return this;
             }
         };
@@ -465,6 +552,8 @@ impl Workspace {
                                 .and_then(|task| task.permission_mode.as_ref());
                             let focus_input = s.chats.saved(slug, *generation, error, mode);
                             s.view.library = view.library;
+                            s.drive_member(slug,w,cx);
+                            s.drive_notifications(w, cx);
                             if focus_input
                                 && !s.settings.open
                                 && s.form.is_none()
@@ -481,14 +570,16 @@ impl Workspace {
                                 s.view.library = view.library;
                             }
                             s.chats.permission_mode_saved(slug, *generation, error);
+                            s.drive_member(slug,w,cx);
+                            s.drive_notifications(w, cx);
                             cx.notify();
                             return;
                         }
                         if matches!(cmd, Command::CommitDraft(..)) {
                             if error.is_none() {
                                 s.view.library = view.library;
-                            } else {
-                                s.error = error;
+                            } else if let Some(err) = error {
+                                s.push_notice(notices::NoticeLevel::Error, err, cx);
                             }
                             cx.notify();
                             return;
@@ -545,12 +636,21 @@ impl Workspace {
                             }
                             if changed || cleared_pending {
                                 s.finish_failed_cli_creation(cx);
+                                s.drive_notifications(w, cx);
+                                s.archive_finished_helpers(cx);
                                 cx.notify();
                             }
                             return;
                         }
                         s.pending_command = None;
-                        s.error = error.clone();
+                        if error.is_some() && let Command::ArchiveWithResults { results, .. } = &cmd {
+                            s.defer_helper_archive(results, cx);
+                        }
+                        s.error = if s.form.as_ref().is_some_and(Form::is_modal) {
+                            error.clone()
+                        } else {
+                            None
+                        };
                         if let Some(err) = &error {
                             s.push_notice(notices::NoticeLevel::Error, err.clone(), cx);
                         }
@@ -562,7 +662,7 @@ impl Workspace {
                             if error.is_none() {
                                 s.chats.arm_queue(slug);
                             } else {
-                                s.discard_first_prompt(slug);
+                                s.discard_first_prompt(slug, cx);
                             }
                         }
                         if error.is_none() {
@@ -571,6 +671,11 @@ impl Workspace {
                                     if s.form != Some(Form::Commit) || s.draft_slug.as_ref() != Some(slug) {
                                         let draft = s.review_message.read(cx).value().to_string();
                                         s.message.update(cx, |i, cx| i.set_value(draft, w, cx));
+                                    }
+                                    if let Some(current) = s.form.take()
+                                        && !current.is_modal()
+                                    {
+                                        s.form_backdrop = Some(current);
                                     }
                                     s.form = Some(Form::Commit);
                                     s.draft_slug = Some(slug.clone());
@@ -583,20 +688,25 @@ impl Workspace {
                                     s.draft_slug = None;
                                     s.review_message.update(cx, |i, cx| i.set_value("", w, cx));
                                 }
-                                Command::Archive(..) | Command::Delete(_) if s.pending_cli.is_none() => {
+                                Command::Archive(..) | Command::ArchiveWithResults { automatic: false, .. } | Command::Delete(_) if s.pending_cli.is_none() => {
                                     s.close_form(w, cx);
                                     s.draft_slug = None;
                                 }
-                                Command::NewWorkspace(..)
-                                | Command::EditWorkspace(..)
-                                | Command::DeleteWorkspace(..)
-                                | Command::NewSession(..)
-                                | Command::RunGlobalBot(_, _, _, true)
-                                | Command::CreateSession(_, _, _, _, true)
-                                | Command::ForkSession(..)
-                                | Command::Add(..) => {
+                                Command::EditWorkspace(..) | Command::DeleteWorkspace(..) => {
                                     s.close_form(w, cx);
                                     s.worktree_lookup = None;
+                                }
+                                Command::NewWorkspace(..)
+                                | Command::NewSession(..)
+                                | Command::RunGlobalBot(_, _, _, SessionLaunch::Active | SessionLaunch::CliActive)
+                                | Command::CreateSession(_, _, _, _, SessionLaunch::CliActive)
+                                | Command::ForkSession(..)
+                                | Command::Add(..) => {
+                                    s.clear_forms(w, cx);
+                                    s.worktree_lookup = None;
+                                }
+                                Command::RenameProject(project, _) if matches!(&s.form, Some(Form::RenameProject(idx, _)) if idx == project) => {
+                                    s.close_form(w, cx);
                                 }
                                 Command::RenameSession(id, _) if matches!(&s.form, Some(Form::RenameSession(slug, _)) if id == slug) => {
                                     s.close_form(w, cx);
@@ -607,19 +717,18 @@ impl Workspace {
                                 Command::Discard(id, _) | Command::DiscardBatch(id, _) if matches!(&s.form, Some(Form::DiscardFiles(wid, _)) if id == wid) => {
                                     s.close_form(w, cx);
                                 }
-                                Command::SelectWorkspace(..) | Command::SelectSession(..) => {
-                                    s.form = None
+                                Command::SelectWorkspace(..) | Command::SelectSession(..) | Command::SelectGroup(..) => {
+                                    s.form = None;
+                                    s.form_backdrop = None;
                                 }
                                 Command::SaveGlobalBot(_) if s.pending_cli.is_none() => {
-                                    s.form = Some(Form::Bots);
-                                    s.focus.focus(w, cx);
+                                    s.close_form(w, cx);
                                 }
                                 Command::DeleteGlobalBot(id) => {
                                     crate::memory::MemoryStore::new(&s.ui_state_dir)
                                         .delete_scope_files(&crate::memory::MemoryScope::Bot(*id));
                                     if s.pending_cli.is_none() {
-                                        s.form = Some(Form::Bots);
-                                        s.focus.focus(w, cx);
+                                        s.close_form(w, cx);
                                     }
                                 }
                                 _ => {}
@@ -662,23 +771,32 @@ impl Workspace {
                             s.terminal.clear();
                         }
                         let opened_chat = s.change_chat_selection(&view, w, cx);
-                        if opened_chat
+                        if (opened_chat
+                            || matches!(
+                                cmd,
+                                Command::SelectSession(_) | Command::ReorderSession(..)
+                            ))
                             && let Some(project) = view.library.project()
                             && let Some(workspace) = project.workspace()
-                            && let Some(active) = workspace.session()
+                            && let Some(active) = view.library.session().filter(|session| !session.is_group_member())
                         {
-                            if project.scratch {
+                            if active.side_chat {
+                                s.panels.select(SideTab::SideChat);
+                                s.panels.show_archived_chats = false;
+                                s.set_right_open(true, w, cx);
+                            } else if project.scratch {
                                 s.reveal_conversation = workspace
                                     .sessions
                                     .iter()
                                     .rev()
-                                    .filter(|session| !session.archived)
+                                    .filter(|session| !session.archived && session.is_regular())
                                     .position(|session| session.slug == active.slug);
-                            } else if let Some(index) = workspace
-                                .open_sessions()
-                                .position(|session| session.slug == active.slug)
+                            } else if workspace
+                                .open_tabs()
+                                .any(|session| session.slug == active.slug)
                             {
-                                s.session_tab_scroll.scroll_to_item(index);
+                                s.session_tab_reveal_epoch =
+                                    s.session_tab_reveal_epoch.wrapping_add(1);
                             }
                         }
                         if error.is_none() {
@@ -690,6 +808,7 @@ impl Workspace {
                                     s.chats.archive(slug);
                                 }
                                 Command::ArchiveSessions(slugs, true)
+                                | Command::ArchiveWithResults { slugs, .. }
                                 | Command::DeleteSessions(slugs) => {
                                     for slug in slugs {
                                         s.chats.archive(slug);
@@ -716,10 +835,26 @@ impl Workspace {
                                     .unwrap_or_default(),
                                 _ => Vec::new(),
                             };
+                            let mut cleanup_errors = Vec::new();
                             if !deleted_sessions.is_empty()
                                 && let Err(error) = s.chats.delete_session_data(&deleted_sessions)
                             {
-                                s.error = Some(format!("部分会话数据清理失败：{error:#}"));
+                                cleanup_errors.push(format!("部分会话数据清理失败：{error:#}"));
+                            }
+                            let restored = match &cmd {
+                                Command::Archive(slug, false) => vec![slug.as_str()],
+                                Command::ArchiveSessions(slugs, false) => slugs.iter().map(String::as_str).collect(),
+                                _ => Vec::new(),
+                            };
+                            for slug in deleted_sessions.into_iter().chain(restored) {
+                                if s.view.library.session_workspace(slug).is_some_and(|(_, _, t)| t.helper_for.is_some())
+                                    && let Err(error) = HelperResult::remove(&s.ui_state_dir, slug)
+                                {
+                                    cleanup_errors.push(format!("清理协助结果失败：{error:#}"));
+                                }
+                            }
+                            for err in cleanup_errors {
+                                s.push_notice(notices::NoticeLevel::Error, err, cx);
                             }
                         }
                         if directory_changed
@@ -752,7 +887,7 @@ impl Workspace {
                         let mut expanded_changed = false;
                         if !s.projects_hydrated {
                             s.projects_hydrated = true;
-                            if error.is_none() && let Err(err) = crate::updater::acknowledge_update_startup() {
+                            if !s.cli_host && error.is_none() && let Err(err) = crate::updater::acknowledge_update_startup() {
                                 s.push_notice(notices::NoticeLevel::Error, format!("{err:#}"), cx);
                             }
                             if !s.ui_state.expanded_projects.is_empty() {
@@ -769,6 +904,15 @@ impl Workspace {
                                 s.expanded_projects.insert(project);
                                 expanded_changed = true;
                             }
+                        } else if matches!(cmd, Command::ReorderProject(..)) {
+                            s.expanded_projects.clear();
+                            for (idx, project) in view.library.projects.iter().enumerate() {
+                                if !project.scratch
+                                    && s.ui_state.expanded_projects.contains(&project.dir)
+                                {
+                                    s.expanded_projects.insert(idx);
+                                }
+                            }
                         } else if let Some(project) = view.library.selected
                             && view.library.project().is_some_and(|p| !p.scratch)
                             && (s.view.library.selected != Some(project)
@@ -776,8 +920,8 @@ impl Workspace {
                                     cmd,
                                     Command::Add(..)
                                         | Command::NewWorkspace(..)
-                                        | Command::RunGlobalBot(_, _, _, true)
-                                        | Command::CreateSession(_, _, _, _, true)
+                                        | Command::RunGlobalBot(_, _, _, SessionLaunch::Active | SessionLaunch::CliActive)
+                                        | Command::CreateSession(_, _, _, _, SessionLaunch::CliActive)
                                         | Command::ForkSession(..)
                                         | Command::SelectWorkspace(..)
                                         | Command::Archive(_, false)
@@ -787,13 +931,35 @@ impl Workspace {
                             expanded_changed = true;
                         }
                         let work_dir_changed = s.view.work_dir != view.work_dir;
+                        let workspace_error_to_push = view
+                            .workspace_error
+                            .as_ref()
+                            .filter(|_| {
+                                matches!(cmd, Command::Refresh)
+                                    || view.workspace_error != s.view.workspace_error
+                            })
+                            .cloned();
                         let notice_to_push = (view.notice_seq != s.last_notice_seq)
                             .then(|| {
                                 s.last_notice_seq = view.notice_seq;
                                 view.notice.clone()
                             })
                             .filter(|msg| !msg.trim().is_empty());
-                        s.view = view;
+                        let previous = std::mem::replace(&mut s.view, view);
+                        s.mark_visible_session_notices_read(w);
+                        s.mark_inactive_session_notices_read();
+                        if previous.library.projects.is_empty() && !s.view.library.projects.is_empty() {
+                            for slug in s.ui_state.background_sessions.keys().cloned().collect::<Vec<_>>() {
+                                s.open_chat(&slug, w, cx);
+                            }
+                            s.resume_pending_dispatches(w, cx);
+                        }
+                        if error.is_none() {
+                            s.reconcile_groups(&cmd, &previous.library, w, cx);
+                        }
+                        if let Some(workspace_error) = workspace_error_to_push {
+                            s.push_notice(notices::NoticeLevel::Error, workspace_error, cx);
+                        }
                         if let Some(notice) = notice_to_push {
                             s.push_notice(notices::NoticeLevel::Success, notice, cx);
                         }
@@ -818,7 +984,7 @@ impl Workspace {
                         {
                             s.review_last_checked = None;
                         }
-                        if matches!(cmd, Command::Refresh | Command::SelectWorkspace(..)) {
+                        if matches!(cmd, Command::Refresh | Command::SelectWorkspace(..) | Command::SelectGroup(..)) {
                             s.chats.invalidate_file_index();
                         }
                         let defer_open = error.is_none()
@@ -838,7 +1004,7 @@ impl Workspace {
                         {
                             s.resume_cli_queue(slug, w, cx);
                         }
-                        if !defer_open
+                        if !s.cli_host && !defer_open
                             && (opened_chat
                                 || matches!(
                                     cmd,
@@ -858,20 +1024,20 @@ impl Workspace {
                                 Command::NewSession(..)
                                     | Command::ConfigureSession(..)
                                     | Command::AssignSessionBot(..)
-                                    | Command::RunGlobalBot(_, _, _, true)
+                                    | Command::RunGlobalBot(_, _, _, SessionLaunch::Active | SessionLaunch::CliActive)
                             ) && !s.settings.open
                                 && s.form.is_none()
                             {
                                 s.chats.input.focus_handle(cx).focus(w, cx);
                             }
                         }
-                        if refresh_git {
+                        if !s.cli_host && refresh_git {
                             s.run_silent(Command::RefreshGit);
                             if s.panels.open && s.active_side_tab() == Some(SideTab::Review) {
                                 s.maybe_auto_fetch_git(false, cx);
                             }
                         }
-                        if s.panels.open
+                        if !s.cli_host && s.panels.open
                             && s.active_side_tab() == Some(SideTab::Terminal)
                             && error.is_none()
                         {
@@ -881,6 +1047,8 @@ impl Workspace {
                             s.finish_cli(pending, &cmd, error, w, cx);
                         }
                         s.finish_failed_cli_creation(cx);
+                        s.drive_notifications(w, cx);
+                        s.archive_finished_helpers(cx);
                         cx.notify();
                     })
                     .is_err()
@@ -891,15 +1059,19 @@ impl Workspace {
         })
         .detach();
         this.start_cli(dir, window, cx);
+        this.restore_background_terminals(cx);
         this.run(Command::Refresh, cx);
-        this.start_auto_update_check(cx);
+        if !this.cli_host {
+            this.start_auto_update_check(cx);
+            this.start_quota_prewarm(cx);
+        }
         this
     }
     fn run_silent(&self, cmd: Command) {
         if self.pending_command.is_some() {
             return;
         }
-        if let Some(tx) = &self.tx {
+        if let Some(tx) = self.tx.clone() {
             let _ = tx.send(cmd);
         }
     }
@@ -907,32 +1079,85 @@ impl Workspace {
         if self.pending_command.is_some() {
             return;
         }
-        if let Some(tx) = &self.tx {
+        if let Some(tx) = self.tx.clone() {
+            let cmd = self.with_archive_results(cmd);
             let refreshing = matches!(cmd, Command::Refresh);
             let pending = if matches!(cmd, Command::RefreshGit) {
                 PendingCommand::GitRefresh
             } else if matches!(
                 cmd,
                 Command::SelectWorkspace(..)
+                    | Command::SelectGroup(..)
                     | Command::SelectSession(..)
                     | Command::CloseSession(..)
                     | Command::CloseSessionAvoid(..)
                     | Command::CloseSessionsAvoid(..)
+                    | Command::ReorderProject(..)
+                    | Command::ReorderWorkspace(..)
+                    | Command::ReorderSession(..)
+                    | Command::ReorderGlobalBot(..)
+                    | Command::ReorderGroup(..)
             ) {
                 PendingCommand::Selection
             } else {
                 PendingCommand::Operation
             };
+            let optimistic_reorder = match &cmd {
+                Command::ReorderProject(from, to) => {
+                    let ok = self.view.library.reorder_project(*from, *to).unwrap_or(false);
+                    if ok {
+                        self.expanded_projects = self
+                            .expanded_projects
+                            .iter()
+                            .filter_map(|&idx| {
+                                crate::store::remap_reordered_index(Some(idx), *from, *to)
+                            })
+                            .collect();
+                        self.sync_expanded_projects_state();
+                    }
+                    ok
+                }
+                Command::ReorderWorkspace(project, from, to) => self
+                    .view
+                    .library
+                    .reorder_workspace(*project, *from, *to)
+                    .unwrap_or(false),
+                Command::ReorderSession(ws_id, from_slug, to_slug) => self
+                    .view
+                    .library
+                    .reorder_session(ws_id, from_slug, to_slug)
+                    .unwrap_or(false),
+                Command::ReorderGlobalBot(from_id, to_id) => self
+                    .view
+                    .library
+                    .reorder_global_bot(*from_id, *to_id)
+                    .unwrap_or(false),
+                Command::ReorderGroup(from_id, to_id) => self
+                    .view
+                    .library
+                    .reorder_group(*from_id, *to_id)
+                    .unwrap_or(false),
+                _ => false,
+            };
+            if optimistic_reorder {
+                self.pressed_sidebar_row = None;
+            }
             if tx.send(cmd).is_ok() {
                 if refreshing && let Some(files) = &self.panels.files {
                     files.update(cx, |tree, cx| tree.refresh(cx));
                 }
                 self.pending_command = Some(pending);
-                if matches!(self.pending_command, Some(PendingCommand::Selection)) {
+                if matches!(self.pending_command, Some(PendingCommand::Selection))
+                    && !optimistic_reorder
+                {
                     return;
                 }
             } else {
-                self.error = Some("后台工作线程已关闭，请重新打开应用".into());
+                let msg = "后台工作线程已关闭，请重新打开应用".to_string();
+                if self.form.as_ref().is_some_and(Form::is_modal) {
+                    self.error = Some(msg.clone());
+                }
+                self.push_notice(notices::NoticeLevel::Error, msg, cx);
             }
         }
         cx.notify();
@@ -969,10 +1194,22 @@ impl Workspace {
     }
 
     fn close_form(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        self.form = None;
+        self.form = self.form_backdrop.take();
+        self.error = None;
         if !self.settings.open {
             self.focus.focus(w, cx);
         }
+        self.mark_visible_session_notices_read(w);
+    }
+
+    fn clear_forms(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.form = None;
+        self.form_backdrop = None;
+        self.error = None;
+        if !self.settings.open {
+            self.focus.focus(w, cx);
+        }
+        self.mark_visible_session_notices_read(w);
     }
 
     fn click(&mut self, cmd: Click, w: &mut Window, cx: &mut Context<Self>) {
@@ -981,6 +1218,15 @@ impl Workspace {
             Click::Form(f) => {
                 if self.pending_command.is_some() || self.tx.is_none() {
                     return;
+                }
+                if f.is_modal() {
+                    if let Some(current) = self.form.take()
+                        && !current.is_modal()
+                    {
+                        self.form_backdrop = Some(current);
+                    }
+                } else {
+                    self.form_backdrop = None;
                 }
                 self.form = Some(f);
                 self.error = None;
@@ -993,19 +1239,34 @@ impl Workspace {
                         if let Some((project, workspace)) = self.view.library.workspace_index(id) {
                             self.begin_workspace_form(project, Some(workspace), w, cx);
                         } else {
-                            self.form = None;
-                            self.error = Some("工作区已移除".into());
-                            cx.notify();
+                            self.form = self.form_backdrop.take();
+                            self.push_notice(notices::NoticeLevel::Error, "工作区已移除", cx);
                         }
+                        return;
+                    }
+                    Some(Form::GroupEditor(id)) => {
+                        self.begin_group_editor(*id, w, cx);
                         return;
                     }
                     Some(Form::BotEditor(bot)) => {
                         self.begin_bot_editor(*bot, w, cx);
                         return;
                     }
+                    Some(Form::ScriptEditor(project, script)) => {
+                        self.begin_script_editor(*project, *script, w, cx);
+                        return;
+                    }
                     Some(Form::Memory { .. }) => {
                         self.memory_panel.reset(w, cx);
                         self.memory_panel.add_input.focus_handle(cx).focus(w, cx);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Form::RenameProject(_, current)) => {
+                        let current = current.clone();
+                        self.project_name
+                            .update(cx, |i, cx| i.set_value(current, w, cx));
+                        self.project_name.focus_handle(cx).focus(w, cx);
                         cx.notify();
                         return;
                     }
@@ -1033,8 +1294,9 @@ impl Workspace {
                             | Form::DeleteWorkspace(_)
                             | Form::DiscardFiles(..)
                             | Form::AllArchives
-                            | Form::Bots
                             | Form::DeleteBot(_)
+                            | Form::DeleteGroup(_)
+                            | Form::DeleteScript(..)
                     )
                 ) {
                     self.focus.focus(w, cx);
@@ -1042,6 +1304,7 @@ impl Workspace {
                     return;
                 }
                 self.path.update(cx, |i, cx| i.set_value("", w, cx));
+                self.project_name.update(cx, |i, cx| i.set_value("", w, cx));
                 self.path.focus_handle(cx).focus(w, cx);
             }
             Click::Cancel => {
@@ -1054,20 +1317,22 @@ impl Workspace {
                         self.review_message
                             .update(cx, |input, cx| input.set_value(draft, w, cx));
                         self.draft_slug = None;
+                        self.error = None;
+                        self.form_backdrop.take()
+                    }
+                    Some(form) if form.is_modal() => {
+                        self.error = None;
+                        self.form_backdrop.take()
+                    }
+                    _ => {
+                        self.error = None;
+                        self.form_backdrop = None;
                         None
                     }
-                    Some(Form::BotEditor(_) | Form::DeleteBot(_)) => {
-                        self.error = None;
-                        Some(Form::Bots)
-                    }
-                    Some(Form::Memory { return_to, .. }) => {
-                        self.error = None;
-                        return_to.map(|form| *form)
-                    }
-                    _ => None,
                 };
                 self.worktree_lookup = None;
                 self.focus.focus(w, cx);
+                self.mark_visible_session_notices_read(w);
             }
             Click::Browse => {
                 let paths = cx.prompt_for_paths(PathPromptOptions {
@@ -1080,9 +1345,17 @@ impl Workspace {
                     let result = paths.await;
                     let _ = this.update_in(cx, |s, w, cx| match result {
                         Ok(Ok(Some(paths))) if !paths.is_empty() => {
+                            let selected = &paths[0];
                             s.path.update(cx, |i, cx| {
-                                i.set_value(paths[0].display().to_string(), w, cx)
+                                i.set_value(selected.display().to_string(), w, cx)
                             });
+                            if s.project_name.read(cx).value().trim().is_empty()
+                                && let Some(dir_name) = selected.file_name()
+                            {
+                                let default_name = dir_name.to_string_lossy().into_owned();
+                                s.project_name
+                                    .update(cx, |i, cx| i.set_value(default_name, w, cx));
+                            }
                         }
                         Ok(Err(e)) => {
                             s.error = Some(e.to_string());
@@ -1108,6 +1381,15 @@ impl Workspace {
                     }
                 }
                 Some(Form::Delete(session, _)) => self.run(Command::Delete(session), cx),
+                Some(Form::RenameProject(project, _)) => {
+                    let name = self.project_name.read(cx).value().to_string();
+                    if name.trim().is_empty() {
+                        self.error = Some("请输入项目名称".into());
+                        self.project_name.focus_handle(cx).focus(w, cx);
+                    } else {
+                        self.run(Command::RenameProject(project, name), cx);
+                    }
+                }
                 Some(Form::RenameSession(slug, _)) => {
                     let name = self.workspace_name.read(cx).value().to_string();
                     if name.trim().is_empty() {
@@ -1151,16 +1433,38 @@ impl Workspace {
                 ),
                 Some(Form::DeleteWorkspace(id)) => self.run(Command::DeleteWorkspace(id), cx),
                 Some(Form::BotEditor(id)) => self.save_bot(id, cx),
+                Some(Form::GroupEditor(_)) => self.save_group_editor(cx),
+                Some(Form::DeleteGroup(id)) => {
+                    if let Err(e) = self.validate_group_change(id, None) {
+                        self.error = Some(e.to_string());
+                    } else if let Some((ws, _)) = self.view.library.group(id) {
+                        self.run(Command::DeleteGroup(ws.id.clone(), id), cx);
+                    }
+                }
                 Some(Form::DeleteBot(id)) => self.run(Command::DeleteGlobalBot(id), cx),
+                Some(Form::ScriptEditor(project, script)) => {
+                    self.save_script_editor(project, script, cx)
+                }
+                Some(Form::DeleteScript(project, id)) => {
+                    self.run(Command::DeleteProjectScript(project, id), cx)
+                }
                 Some(Form::Project) => {
                     let path = self.path.read(cx).value();
                     if path.trim().is_empty() {
                         self.error = Some("请选择项目目录".into());
+                        self.path.focus_handle(cx).focus(w, cx);
                     } else {
-                        self.run(Command::Add(PathBuf::from(path.trim())), cx);
+                        let name = self.project_name.read(cx).value().trim().to_owned();
+                        self.run(
+                            Command::Add(
+                                PathBuf::from(path.trim()),
+                                (!name.is_empty()).then_some(name),
+                            ),
+                            cx,
+                        );
                     }
                 }
-                None | Some(Form::AllArchives | Form::Bots | Form::Memory { .. }) => {}
+                None | Some(Form::AllArchives | Form::Memory { .. }) => {}
             },
             Click::NewSession(project, workspace) => {
                 if self.pending_command.is_some() || self.tx.is_none() {
@@ -1170,8 +1474,11 @@ impl Workspace {
                     .chain(Agent::ALL)
                     .find(|agent| self.settings.can_use_provider(*agent))
                 else {
-                    self.error = Some("请在设置中启用可用的供应商。".into());
-                    cx.notify();
+                    self.push_notice(
+                        notices::NoticeLevel::Error,
+                        "请在设置中启用可用的供应商。",
+                        cx,
+                    );
                     return;
                 };
                 self.form = None;
@@ -1207,7 +1514,7 @@ impl Workspace {
                     .view
                     .library
                     .session()
-                    .is_some_and(|t| t.slug == slug && t.agent != agent && t.draft)
+                    .is_some_and(|t| t.slug == slug && t.agent != agent && t.can_configure())
                 {
                     return;
                 }
@@ -1229,7 +1536,7 @@ impl Workspace {
                     .view
                     .library
                     .session()
-                    .is_some_and(|t| t.slug == slug && t.draft && t.bot_id != bot_id)
+                    .is_some_and(|t| t.slug == slug && t.can_configure() && t.bot_id != bot_id)
                 {
                     return;
                 }
@@ -1257,7 +1564,7 @@ impl Workspace {
                     self.set_patch(Some(file.clone()), Arc::default(), cx);
                     self.diff_loading = true;
                 }
-                if let Some(tx) = &self.tx {
+                if let Some(tx) = self.tx.clone() {
                     let _ = tx.send(Command::File(file));
                 }
             }
@@ -1272,6 +1579,9 @@ impl Workspace {
             }
             Click::ToggleSidebar => {
                 let opening = !self.panels.open;
+                if opening && let Some(tab) = self.active_side_tab() {
+                    self.panels.select(tab);
+                }
                 self.set_right_open(opening, w, cx);
                 if opening {
                     self.activate_side_tab(w, cx, true);
@@ -1323,7 +1633,7 @@ impl Workspace {
                 }
             }
             Click::SideTab(tab) => {
-                if !tab.available(self.view.is_git) || self.view.work_dir.is_none() {
+                if !tab.can_open(&self.view) {
                     return;
                 }
                 let opening = !self.panels.open;
@@ -1331,19 +1641,15 @@ impl Workspace {
                 self.set_right_open(true, w, cx);
                 self.activate_side_tab(w, cx, opening);
             }
-            Click::ChoosePanel => {
-                self.panels.choosing = !self.panels.choosing;
-                self.activate_side_tab(w, cx, false);
-            }
             Click::ClosePanel(tab) => {
                 cx.stop_propagation();
-                let active = self.active_side_tab();
+                let was_active = self.panels.open && self.active_side_tab() == Some(tab);
                 self.panels.close(tab);
                 if tab == SideTab::Terminal {
                     self.terminal.clear();
                 }
-                if self.active_side_tab() != active {
-                    self.activate_side_tab(w, cx, false);
+                if was_active && !self.panels.open {
+                    self.set_right_open(false, w, cx);
                 }
             }
             Click::ToggleProject(project) => {
@@ -1380,8 +1686,7 @@ impl Workspace {
         }
         self.panels.open = open;
         self.right_anim_seq = self.right_anim_seq.wrapping_add(1);
-        if !open && (self.terminal.focus.is_focused(w) || self.picker_focus.contains_focused(w, cx))
-        {
+        if !open && self.terminal.focus.is_focused(w) {
             self.focus.focus(w, cx);
         }
     }
@@ -1391,7 +1696,8 @@ impl Workspace {
             return;
         }
         match tab {
-            None => self.picker_focus.focus(w, cx),
+            None => self.focus.focus(w, cx),
+            Some(SideTab::SideChat) => self.focus.focus(w, cx),
             Some(SideTab::Review) => {
                 self.focus.focus(w, cx);
                 if defer_review {
@@ -1423,9 +1729,10 @@ impl Workspace {
             Some(SideTab::Files) => {
                 self.focus.focus(w, cx);
                 if let Some(root) = &self.view.work_dir {
-                    self.panels.files.get_or_insert_with(|| {
+                    let files = self.panels.files.get_or_insert_with(|| {
                         cx.new(|cx| file_tree::FileTree::new(root.clone(), cx))
                     });
+                    files.update(cx, |tree, _| tree.request_tab_reveal());
                 }
             }
         }
@@ -1482,6 +1789,7 @@ impl Workspace {
         let label = label.into();
         Button::new(id)
             .ghost()
+            .focus_ring(false)
             .w_full()
             .px(NAV_ROW_INSET)
             .icon(icon.into())
@@ -1540,37 +1848,155 @@ impl Workspace {
             .accessibility_label(label.clone())
             .tooltip(label)
             .ghost()
+            .focus_ring(false)
             .disabled(self.is_processing() || self.tx.is_none())
             .on_click(cx.listener(move |s, _, w, cx| s.click(action.clone(), w, cx)))
     }
-    fn form_panel(&self, cx: &Context<Self>) -> Div {
-        if let Some(Form::WorkArea(project)) = &self.form {
+    fn form_modal(
+        &self,
+        form: &Form,
+        surfaces: &Surfaces,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let dark = cx.theme().is_dark();
+        let popover = cx.theme().popover;
+        let backdrop = Hsla::from(rgba(if dark { 0x050712c8 } else { 0x10182b72 }));
+        let busy = self.is_processing();
+        let key = form.modal_key();
+        let viewport_height = f32::from(window.viewport_size().height);
+        let max_body_h = if matches!(form, Form::BotEditor(_)) {
+            (viewport_height - 80.).max(240.)
+        } else {
+            (viewport_height * 0.82).clamp(240.0, 760.0)
+        };
+        let is_memory = matches!(form, Form::Memory { .. });
+        let body = if let Form::Memory { scope } = form {
+            let modal_h = (f32::from(window.viewport_size().height) - 110.).clamp(420.0, 640.0);
+            self.memory_center_modal(scope, modal_h, window, cx)
+                .into_any_element()
+        } else {
+            scroll_edges::VerticalScroll::new(
+                div()
+                    .id("form-modal-scroll")
+                    .w_full()
+                    .child(self.form_panel(form, window, cx)),
+            )
+            .max_h(px(max_body_h))
+            .scrollbar()
+            .into_any_element()
+        };
+
+        div()
+            .id("form-modal-backdrop")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_5()
+            .bg(backdrop)
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|s, _, w, cx| {
+                    if !s.is_processing() {
+                        s.click(Click::Cancel, w, cx);
+                    }
+                }),
+            )
+            .child(
+                col()
+                    .id("form-modal-card")
+                    .role(Role::Dialog)
+                    .relative()
+                    .w_full()
+                    .max_w(form.modal_max_width())
+                    .rounded(px(16.))
+                    .bg(popover)
+                    .border_1()
+                    .border_color(surfaces.edge)
+                    .shadow(Surfaces::pane_shadow(cx))
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .when(!is_memory, |card| {
+                        card.when_some(self.error.as_ref(), |d, e| {
+                            d.child(div().px_5().pt_4().pr_12().child(error_message(
+                                "command-error",
+                                e,
+                                cx,
+                            )))
+                        })
+                    })
+                    .child(body)
+                    .child(
+                        div().absolute().top_3().right_3().child(
+                            Button::new("form-modal-close")
+                                .ghost()
+                                .icon(gpui::assets::IconName::X)
+                                .size(px(28.))
+                                .rounded(px(8.))
+                                .accessibility_label("关闭弹窗")
+                                .tooltip("关闭（Esc）")
+                                .disabled(busy)
+                                .on_click(cx.listener(|s, _, w, cx| {
+                                    s.click(Click::Cancel, w, cx);
+                                })),
+                        ),
+                    )
+                    .with_animation(
+                        ("form-modal-card-enter", key),
+                        Animation::new(Duration::from_millis(190)),
+                        |el, t| {
+                            let ease = 1. - (1. - t).powi(3);
+                            el.mt(px(10. * (1. - ease))).opacity(ease)
+                        },
+                    ),
+            )
+            .with_animation(
+                ("form-modal-backdrop-enter", key),
+                Animation::new(Duration::from_millis(150)),
+                move |el, t| {
+                    let ease = 1. - (1. - t).powi(3);
+                    el.bg(backdrop.opacity(backdrop.a * ease))
+                },
+            )
+            .into_any_element()
+    }
+
+    fn form_panel(&self, form: &Form, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        if matches!(form, Form::GroupEditor(_)) {
+            return self.group_editor_panel(window, cx);
+        }
+        if let Form::WorkArea(project) = form {
             return self.workspace_form(*project, None, cx);
         }
-        if let Some(Form::EditWorkspace(id)) = &self.form
+        if let Form::EditWorkspace(id) = form
             && let Some((project, workspace)) = self.view.library.workspace_index(id)
         {
             return self.workspace_form(project, Some(workspace), cx);
         }
-        if self.form == Some(Form::AllArchives) {
+        if matches!(form, Form::AllArchives) {
             return self.archived_sessions(cx);
         }
-        if self.form == Some(Form::Bots) {
-            return self.bot_list(cx);
-        }
-        if let Some(Form::BotEditor(bot)) = &self.form {
+        if let Form::BotEditor(bot) = form {
             return self.bot_form(*bot, cx);
         }
-        if let Some(Form::Memory { scope, .. }) = &self.form {
-            return self.memory_panel(scope, cx);
+        if let Form::ScriptEditor(project, script) = form {
+            return self.script_editor_form(*project, *script, cx);
         }
-        let deletion = match &self.form {
-            Some(Form::Delete(_, name)) => Some((
+        self.command_form(form, cx)
+    }
+
+    fn command_form(&self, form: &Form, cx: &Context<Self>) -> Div {
+        let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
+        let deletion = match form {
+            Form::Delete(_, name) => Some((
                 format!("删除「{name}」？"),
                 "删除会话记录并结束关联的进程。工作树、Git 分支和已写入的文件会保留。",
                 "确认删除",
             )),
-            Some(Form::DeleteWorkspace(id)) => self.view.library.workspace_index(id).map(|(p, w)| {
+            Form::DeleteWorkspace(id) => self.view.library.workspace_index(id).map(|(p, w)| {
                 let workspace = &self.view.library.projects[p].workspaces[w];
                 let detail = if workspace.sessions.is_empty() {
                     "项目文件、Git 工作树、项目记忆与全局 Bot 均会保留。"
@@ -1579,14 +2005,34 @@ impl Workspace {
                 };
                 (format!("删除工作区「{}」？", workspace.name), detail, "确认删除")
             }),
-            Some(Form::DeleteBot(id)) => self.view.library.global_bot(*id).map(|bot| {
+            Form::DeleteGroup(id) => self.view.library.group(*id).map(|(_, group)| {
+                (
+                    format!("删除群聊「{}」？", group.name),
+                    "将删除群聊记录和成员的专属会话，保留全局 Bot 和项目文件。",
+                    "确认删除",
+                )
+            }),
+            Form::DeleteBot(id) => self.view.library.global_bot(*id).map(|bot| {
                 (
                     format!("删除 Bot「{}」？", bot.name),
                     "删除 Bot 配置并清理其专属对话记忆。全局记忆、项目记忆与已运行的会话均会保留。",
                     "确认删除",
                 )
             }),
-            Some(Form::DiscardFiles(_, files)) if files.len() == 1 => {
+            Form::DeleteScript(project, id) => self
+                .view
+                .library
+                .projects
+                .get(*project)
+                .and_then(|p| p.script(*id))
+                .map(|script| {
+                    (
+                        format!("删除脚本「{}」？", script.name),
+                        "仅从当前项目配置中移除该脚本，不会影响已运行的终端或项目文件。",
+                        "确认删除",
+                    )
+                }),
+            Form::DiscardFiles(_, files) if files.len() == 1 => {
                 let file = &files[0];
                 Some((
                     format!("丢弃「{}」的未暂存改动？", file.path),
@@ -1602,29 +2048,34 @@ impl Workspace {
         };
         if let Some((title, detail, confirm_label)) = deletion {
             return col()
-                .gap_3()
-                .p_4()
-                .rounded_lg()
-                .bg(Surfaces::new(cx).card)
-                .child(heading(title))
+                .gap_4()
+                .p_5()
+                .child(div().pr_8().child(heading(title)))
                 .child(hint(detail, cx))
                 .child(
                     row()
+                        .justify_end()
+                        .border_t_1()
+                        .border_color(surfaces.line)
+                        .pt_3()
                         .gap_2()
-                        .child(self.button(
-                            "cancel-delete",
-                            "取消",
-                            Click::Cancel,
-                            self.is_processing(),
-                            cx,
-                        ))
+                        .child(
+                            self.button(
+                                "cancel-delete",
+                                "取消",
+                                Click::Cancel,
+                                self.is_processing(),
+                                cx,
+                            )
+                            .ghost(),
+                        )
                         .child(
                             self.action("confirm-delete", confirm_label, Click::Save, cx)
                                 .danger(),
                         ),
                 );
         }
-        if let Some(Form::DiscardFiles(_, files)) = &self.form
+        if let Form::DiscardFiles(_, files) = form
             && files.len() > 1
         {
             let untracked_count = files.iter().filter(|f| f.area == Area::Untracked).count();
@@ -1641,51 +2092,108 @@ impl Workspace {
                 )
             };
             return col()
-                .gap_3()
-                .p_4()
-                .rounded_lg()
-                .bg(Surfaces::new(cx).card)
-                .border_1()
-                .border_color(cx.theme().border)
-                .child(heading(format!("批量丢弃 {} 个文件的改动？", files.len())))
+                .gap_4()
+                .p_5()
+                .child(
+                    div()
+                        .pr_8()
+                        .child(heading(format!("批量丢弃 {} 个文件的改动？", files.len()))),
+                )
                 .child(hint(detail, cx))
                 .child(
                     scroll_edges::VerticalScroll::new(
                         col()
                             .id("discard-batch-files")
-                            .gap_0p5()
+                            .p_2p5()
+                            .gap_1()
                             .children(files.iter().map(|file| {
                                 hint(format!("{} · {}", file.area.title(), file.path), cx)
                             })),
                     )
                     .scrollbar()
-                    .max_h(px(160.)),
+                    .max_h(px(160.))
+                    .rounded(px(10.))
+                    .bg(surfaces.inset)
+                    .border_1()
+                    .border_color(surfaces.line),
                 )
                 .child(
                     row()
+                        .justify_end()
+                        .border_t_1()
+                        .border_color(surfaces.line)
+                        .pt_3()
                         .gap_2()
-                        .child(self.button(
-                            "cancel-discard-batch",
-                            "取消",
-                            Click::Cancel,
-                            self.is_processing(),
-                            cx,
-                        ))
+                        .child(
+                            self.button(
+                                "cancel-discard-batch",
+                                "取消",
+                                Click::Cancel,
+                                self.is_processing(),
+                                cx,
+                            )
+                            .ghost(),
+                        )
                         .child(
                             self.action("confirm-discard-batch", "确认批量丢弃", Click::Save, cx)
                                 .danger(),
                         ),
                 );
         }
-        if let Some(Form::RenameSession(_, _)) = &self.form {
+        if let Form::RenameProject(project_index, _) = form {
+            let dir_hint = self
+                .view
+                .library
+                .projects
+                .get(*project_index)
+                .map(|p| dunce::simplified(&p.dir).display().to_string());
             return col()
                 .gap_4()
                 .p_5()
-                .rounded_lg()
-                .bg(Surfaces::new(cx).card)
-                .border_1()
-                .border_color(cx.theme().border)
-                .child(heading("重命名会话"))
+                .child(div().pr_8().child(heading("重命名项目")))
+                .when_some(dir_hint, |d, dir| {
+                    d.child(readonly_form_field(
+                        "rename-project-dir",
+                        "项目目录",
+                        dir,
+                        gpui::assets::IconName::Folder,
+                        &surfaces,
+                        cx,
+                    ))
+                })
+                .child(
+                    col().gap_1p5().child(hint("项目名称", cx)).child(
+                        Input::new(&self.project_name)
+                            .h(px(ACTION_HEIGHT))
+                            .aria_label("项目名称")
+                            .disabled(self.is_processing()),
+                    ),
+                )
+                .child(
+                    row()
+                        .justify_end()
+                        .border_t_1()
+                        .border_color(surfaces.line)
+                        .pt_3()
+                        .gap_2()
+                        .child(
+                            self.button(
+                                "cancel-rename-project",
+                                "取消",
+                                Click::Cancel,
+                                self.is_processing(),
+                                cx,
+                            )
+                            .ghost(),
+                        )
+                        .child(self.action("save-rename-project", "保存", Click::Save, cx)),
+                );
+        }
+        if matches!(form, Form::RenameSession(_, _)) {
+            return col()
+                .gap_4()
+                .p_5()
+                .child(div().pr_8().child(heading("重命名会话")))
                 .child(
                     col().gap_1p5().child(hint("会话名称", cx)).child(
                         Input::new(&self.workspace_name)
@@ -1698,28 +2206,27 @@ impl Workspace {
                     row()
                         .justify_end()
                         .border_t_1()
-                        .border_color(cx.theme().border)
+                        .border_color(surfaces.line)
                         .pt_3()
                         .gap_2()
-                        .child(self.action("save-rename-session", "保存", Click::Save, cx))
-                        .child(self.button(
-                            "cancel-rename-session",
-                            "取消",
-                            Click::Cancel,
-                            self.is_processing(),
-                            cx,
-                        )),
+                        .child(
+                            self.button(
+                                "cancel-rename-session",
+                                "取消",
+                                Click::Cancel,
+                                self.is_processing(),
+                                cx,
+                            )
+                            .ghost(),
+                        )
+                        .child(self.action("save-rename-session", "保存", Click::Save, cx)),
                 );
         }
-        if let Some(Form::NewBranch(_)) = &self.form {
+        if matches!(form, Form::NewBranch(_)) {
             return col()
                 .gap_4()
                 .p_5()
-                .rounded_lg()
-                .bg(Surfaces::new(cx).card)
-                .border_1()
-                .border_color(cx.theme().border)
-                .child(heading("新建 Git 分支"))
+                .child(div().pr_8().child(heading("新建 Git 分支")))
                 .child(
                     col()
                         .gap_1p5()
@@ -1738,30 +2245,29 @@ impl Workspace {
                     row()
                         .justify_end()
                         .border_t_1()
-                        .border_color(cx.theme().border)
+                        .border_color(surfaces.line)
                         .pt_3()
                         .gap_2()
-                        .child(self.action("save-new-branch", "创建并切换", Click::Save, cx))
-                        .child(self.button(
-                            "cancel-new-branch",
-                            "取消",
-                            Click::Cancel,
-                            self.is_processing(),
-                            cx,
-                        )),
+                        .child(
+                            self.button(
+                                "cancel-new-branch",
+                                "取消",
+                                Click::Cancel,
+                                self.is_processing(),
+                                cx,
+                            )
+                            .ghost(),
+                        )
+                        .child(self.action("save-new-branch", "创建并切换", Click::Save, cx)),
                 );
         }
-        if self.form == Some(Form::Commit) {
+        if matches!(form, Form::Commit) {
             let review = self.view.review.as_ref();
             return col()
                 .min_h_0()
-                .gap_2()
-                .p_4()
-                .rounded_md()
-                .bg(Surfaces::new(cx).card)
-                .border_1()
-                .border_color(cx.theme().border)
-                .child(heading("核对本地提交"))
+                .gap_3()
+                .p_5()
+                .child(div().pr_8().child(heading("核对本地提交")))
                 .when_some(review, |d, r| {
                     d.child(hint(
                         format!(
@@ -1781,9 +2287,16 @@ impl Workspace {
                         scroll_edges::VerticalScroll::new(
                             col()
                                 .id("review-files")
+                                .p_2p5()
+                                .gap_0p5()
                                 .children(r.files.iter().map(|path| hint(path.clone(), cx))),
                         )
-                        .max_h(px(130.)),
+                        .scrollbar()
+                        .max_h(px(130.))
+                        .rounded(px(10.))
+                        .bg(surfaces.inset)
+                        .border_1()
+                        .border_color(surfaces.line),
                     )
                 })
                 .child(
@@ -1800,7 +2313,21 @@ impl Workspace {
                 )
                 .child(
                     row()
+                        .justify_end()
+                        .border_t_1()
+                        .border_color(surfaces.line)
+                        .pt_3()
                         .gap_2()
+                        .child(
+                            self.button(
+                                "cancel-commit",
+                                "取消",
+                                Click::Cancel,
+                                self.is_processing(),
+                                cx,
+                            )
+                            .ghost(),
+                        )
                         .child(self.action(
                             "confirm-commit",
                             if review.is_some() {
@@ -1810,24 +2337,13 @@ impl Workspace {
                             },
                             Click::Save,
                             cx,
-                        ))
-                        .child(self.button(
-                            "cancel-commit",
-                            "取消",
-                            Click::Cancel,
-                            self.is_processing(),
-                            cx,
                         )),
                 );
         }
         col()
             .gap_4()
             .p_5()
-            .rounded_lg()
-            .bg(Surfaces::new(cx).card)
-            .border_1()
-            .border_color(cx.theme().border)
-            .child(heading("添加本地项目"))
+            .child(div().pr_8().child(heading("添加本地项目")))
             .child(
                 col().gap_1p5().child(hint("项目目录", cx)).child(
                     row()
@@ -1846,23 +2362,34 @@ impl Workspace {
                 ),
             )
             .child(
+                col().gap_1p5().child(hint("项目名称", cx)).child(
+                    Input::new(&self.project_name)
+                        .h(px(ACTION_HEIGHT))
+                        .aria_label("项目名称")
+                        .disabled(self.is_processing()),
+                ),
+            )
+            .child(
                 row()
                     .justify_end()
                     .border_t_1()
-                    .border_color(cx.theme().border)
+                    .border_color(surfaces.line)
                     .pt_3()
                     .gap_2()
                     .child(
+                        self.button(
+                            "cancel-form",
+                            "取消",
+                            Click::Cancel,
+                            self.is_processing(),
+                            cx,
+                        )
+                        .ghost(),
+                    )
+                    .child(
                         self.action("commit-form", "添加项目", Click::Save, cx)
                             .icon(IconName::Plus),
-                    )
-                    .child(self.button(
-                        "cancel-form",
-                        "取消",
-                        Click::Cancel,
-                        self.is_processing(),
-                        cx,
-                    )),
+                    ),
             )
     }
     fn empty_workspace(&self, cx: &Context<Self>) -> Div {
@@ -1929,12 +2456,23 @@ const ANTIGRAVITY_ICON_SVG: &[u8] = include_bytes!("../assets/icons/antigravity.
 const CODEX_ICON_SVG: &[u8] = include_bytes!("../assets/icons/codex.svg");
 const OPENCODE_ICON_SVG: &[u8] = include_bytes!("../assets/icons/opencode.svg");
 const CODEBUDDY_ICON_SVG: &[u8] = include_bytes!("../assets/icons/codebuddy.svg");
+const PI_ICON_SVG: &[u8] = include_bytes!("../assets/icons/pi.svg");
 const VSCODE_ICON_SVG: &[u8] = include_bytes!("../assets/icons/vscode.svg");
 const ZED_ICON_SVG: &[u8] = include_bytes!("../assets/icons/zed.svg");
 const CURSOR_ICON_SVG: &[u8] = include_bytes!("../assets/icons/cursor.svg");
 const WINDSURF_ICON_SVG: &[u8] = include_bytes!("../assets/icons/windsurf.svg");
 const INTELLIJ_ICON_SVG: &[u8] = include_bytes!("../assets/icons/intellij.svg");
 const PYCHARM_ICON_SVG: &[u8] = include_bytes!("../assets/icons/pycharm.svg");
+const SUN_ICON_SVG: &[u8] = include_bytes!("../assets/icons/sun.svg");
+const MOON_ICON_SVG: &[u8] = include_bytes!("../assets/icons/moon.svg");
+
+fn sun_icon() -> Icon {
+    Icon::empty().data(SUN_ICON_SVG)
+}
+
+fn moon_icon() -> Icon {
+    Icon::empty().data(MOON_ICON_SVG)
+}
 
 fn agent_icon(agent: Agent, cx: &App) -> Icon {
     let svg = match agent {
@@ -1942,6 +2480,7 @@ fn agent_icon(agent: Agent, cx: &App) -> Icon {
         Agent::AntigravityChat => ANTIGRAVITY_ICON_SVG,
         Agent::OpenCodeChat => OPENCODE_ICON_SVG,
         Agent::CodeBuddyChat => CODEBUDDY_ICON_SVG,
+        Agent::PiChat => PI_ICON_SVG,
     };
     Icon::empty().data(svg).text_color(cx.theme().ring)
 }
@@ -1990,6 +2529,41 @@ fn brand_logo(cx: &App) -> Div {
             ),
         )
 }
+fn readonly_form_field(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    value: String,
+    icon: gpui::assets::IconName,
+    surfaces: &Surfaces,
+    cx: &App,
+) -> Div {
+    let tip = value.clone();
+    col().gap_1p5().child(hint(label, cx)).child(
+        row()
+            .id(id)
+            .role(Role::Label)
+            .aria_label(format!("{label}：{value}"))
+            .h(px(ACTION_HEIGHT))
+            .px_3()
+            .gap_2()
+            .rounded(cx.theme().radius)
+            .bg(surfaces.inset)
+            .border_1()
+            .border_color(surfaces.line)
+            .text_sm()
+            .text_color(cx.theme().muted_foreground)
+            .cursor_default()
+            .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+            .child(
+                Icon::new(icon)
+                    .with_size(px(14.))
+                    .text_color(cx.theme().muted_foreground)
+                    .flex_shrink_0(),
+            )
+            .child(div().flex_1().min_w_0().truncate().child(value)),
+    )
+}
+
 fn error_message(id: &'static str, message: &str, cx: &App) -> impl IntoElement + use<> {
     div()
         .id(id)
@@ -1999,6 +2573,328 @@ fn error_message(id: &'static str, message: &str, cx: &App) -> impl IntoElement 
         .text_sm()
         .child(short(message, 360))
 }
+const TOOLTIP_MIN_WIDTH: f32 = 220.;
+const TOOLTIP_MAX_WIDTH: f32 = 380.;
+const TOOLTIP_MAX_CHARS: usize = 420;
+
+fn tooltip_max_width(window: &Window) -> Pixels {
+    px((f32::from(window.viewport_size().width) - 48.).clamp(TOOLTIP_MIN_WIDTH, TOOLTIP_MAX_WIDTH))
+}
+
+fn wrapped_tooltip(text: impl Into<SharedString>, window: &mut Window, cx: &mut App) -> AnyView {
+    let raw = text.into();
+    let text: SharedString = if raw.chars().count() > TOOLTIP_MAX_CHARS {
+        format!(
+            "{}…",
+            raw.chars().take(TOOLTIP_MAX_CHARS).collect::<String>()
+        )
+        .into()
+    } else {
+        raw
+    };
+    let max_w = tooltip_max_width(window);
+    KitTooltip::element(move |_, _| {
+        div()
+            .max_w(max_w)
+            .min_w_0()
+            .whitespace_normal()
+            .overflow_hidden()
+            .child(text.clone())
+    })
+    .build(window, cx)
+}
+
+type TooltipBuilder = dyn Fn(&mut Window, &mut App) -> AnyElement;
+
+enum TooltipContent {
+    Text(SharedString),
+    Element(Box<TooltipBuilder>),
+}
+
+/// App-wide Tooltip wrapper so every `Tooltip::new(...)` / `Tooltip::element(...)`
+/// automatically enforces the unified max width and line wrapping.
+struct Tooltip {
+    content: TooltipContent,
+}
+
+impl Tooltip {
+    fn new(text: impl Into<SharedString>) -> Self {
+        Self {
+            content: TooltipContent::Text(text.into()),
+        }
+    }
+
+    #[allow(dead_code)]
+    fn element<E, F>(builder: F) -> Self
+    where
+        E: IntoElement,
+        F: Fn(&mut Window, &mut App) -> E + 'static,
+    {
+        Self {
+            content: TooltipContent::Element(Box::new(move |window, cx| {
+                builder(window, cx).into_any_element()
+            })),
+        }
+    }
+
+    fn build(self, window: &mut Window, cx: &mut App) -> AnyView {
+        match self.content {
+            TooltipContent::Text(text) => wrapped_tooltip(text, window, cx),
+            TooltipContent::Element(builder) => {
+                let max_w = tooltip_max_width(window);
+                KitTooltip::element(move |window, cx| {
+                    div()
+                        .max_w(max_w)
+                        .min_w_0()
+                        .whitespace_normal()
+                        .overflow_hidden()
+                        .child(builder(window, cx))
+                })
+                .build(window, cx)
+            }
+        }
+    }
+}
+
+/// App-wide Button wrapper so every `Button::tooltip(...)` uses `wrapped_tooltip`
+/// instead of gpui-component's unbounded single-line tooltip.
+#[derive(IntoElement)]
+struct Button {
+    inner: KitButton,
+    tooltip: Option<SharedString>,
+}
+
+impl Button {
+    fn new(id: impl Into<ElementId>) -> Self {
+        Self {
+            inner: KitButton::new(id),
+            tooltip: None,
+        }
+    }
+
+    fn label(mut self, label: impl Into<SharedString>) -> Self {
+        self.inner = self.inner.label(label);
+        self
+    }
+
+    fn icon(mut self, icon: impl Into<Icon>) -> Self {
+        self.inner = self.inner.icon(icon.into());
+        self
+    }
+
+    fn tooltip(mut self, tooltip: impl Into<SharedString>) -> Self {
+        self.tooltip = Some(tooltip.into());
+        self
+    }
+
+    fn accessibility_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.inner = self.inner.accessibility_label(label);
+        self
+    }
+
+    #[allow(dead_code)]
+    fn accessibility_id(mut self, id: impl Into<SharedString>) -> Self {
+        self.inner = self.inner.accessibility_id(id);
+        self
+    }
+
+    fn compact(mut self) -> Self {
+        self.inner = self.inner.compact();
+        self
+    }
+
+    fn outline(mut self) -> Self {
+        self.inner = self.inner.outline();
+        self
+    }
+
+    fn loading(mut self, loading: bool) -> Self {
+        self.inner = self.inner.loading(loading);
+        self
+    }
+
+    fn tab_stop(mut self, tab_stop: bool) -> Self {
+        self.inner = self.inner.tab_stop(tab_stop);
+        self
+    }
+
+    #[allow(dead_code)]
+    fn tab_index(mut self, tab_index: isize) -> Self {
+        self.inner = self.inner.tab_index(tab_index);
+        self
+    }
+
+    #[allow(dead_code)]
+    fn track_focus(mut self, focus_handle: &FocusHandle) -> Self {
+        self.inner = self.inner.track_focus(focus_handle);
+        self
+    }
+
+    #[allow(dead_code)]
+    fn dropdown_caret(mut self, dropdown_caret: bool) -> Self {
+        self.inner = self.inner.dropdown_caret(dropdown_caret);
+        self
+    }
+
+    #[allow(dead_code)]
+    fn toggled(mut self, toggled: bool) -> Self {
+        self.inner = self.inner.toggled(toggled);
+        self
+    }
+
+    fn on_click(mut self, handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
+        self.inner = self.inner.on_click(handler);
+        self
+    }
+
+    #[allow(dead_code)]
+    fn on_hover(mut self, handler: impl Fn(&bool, &mut Window, &mut App) + 'static) -> Self {
+        self.inner = self.inner.on_hover(handler);
+        self
+    }
+}
+
+impl Styled for Button {
+    fn style(&mut self) -> &mut StyleRefinement {
+        self.inner.style()
+    }
+}
+
+impl ParentElement for Button {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.inner.extend(elements);
+    }
+}
+
+impl InteractiveElement for Button {
+    fn interactivity(&mut self) -> &mut Interactivity {
+        self.inner.interactivity()
+    }
+}
+
+impl Disableable for Button {
+    fn disabled(mut self, disabled: bool) -> Self {
+        self.inner = self.inner.disabled(disabled);
+        self
+    }
+}
+
+impl FocusableExt for Button {
+    fn focus_ring(mut self, enabled: bool) -> Self {
+        self.inner = self.inner.focus_ring(enabled);
+        self
+    }
+
+    fn is_focus_ring_enabled(&self) -> bool {
+        self.inner.is_focus_ring_enabled()
+    }
+}
+
+impl Selectable for Button {
+    fn selected(mut self, selected: bool) -> Self {
+        self.inner = self.inner.selected(selected);
+        self
+    }
+
+    fn is_selected(&self) -> bool {
+        self.inner.is_selected()
+    }
+
+    fn open(mut self, open: bool) -> Self {
+        self.inner = self.inner.open(open);
+        self
+    }
+
+    fn is_open(&self) -> bool {
+        self.inner.is_open()
+    }
+}
+
+impl Sizable for Button {
+    fn with_size(mut self, size: impl Into<gpui::component::Size>) -> Self {
+        self.inner = self.inner.with_size(size);
+        self
+    }
+
+    fn prepare_for_toolbar(self) -> Self {
+        self.ghost().compact()
+    }
+}
+
+impl ButtonVariants for Button {
+    fn with_variant(mut self, variant: ButtonVariant) -> Self {
+        self.inner = self.inner.with_variant(variant);
+        self
+    }
+}
+
+impl DropdownMenu for Button {}
+
+impl RenderOnce for Button {
+    fn render(mut self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        if let Some(tip) = self.tooltip {
+            self.inner
+                .interactivity()
+                .tooltip(move |window, cx| wrapped_tooltip(tip.clone(), window, cx));
+        }
+        self.inner
+    }
+}
+
+fn truncated_label(
+    id: impl Into<ElementId>,
+    text: impl Into<SharedString>,
+    font_size: Pixels,
+    font_weight: FontWeight,
+    window: &mut Window,
+    cx: &mut App,
+) -> Stateful<Div> {
+    let id = id.into();
+    let text = text.into();
+    let single_line: SharedString = if text.contains('\n') {
+        text.replace('\n', " ").into()
+    } else {
+        text.clone()
+    };
+    let run = TextRun {
+        len: single_line.len(),
+        font: Font {
+            family: cx.theme().font_family.clone(),
+            weight: font_weight,
+            ..Default::default()
+        },
+        color: cx.theme().foreground,
+        ..Default::default()
+    };
+    let natural_width = window
+        .text_system()
+        .shape_line(single_line, font_size, &[run], None)
+        .width;
+    let truncated_state = window.use_keyed_state((id.clone(), "truncated"), cx, |_, _| false);
+    let is_truncated = *truncated_state.read(cx);
+    div()
+        .on_children_prepainted(move |bounds, window, cx| {
+            let box_w = bounds.first().map_or(px(0.), |b| b.size.width);
+            let next = box_w > px(0.) && natural_width > box_w + px(1.);
+            if *truncated_state.read(cx) != next {
+                let truncated_state = truncated_state.clone();
+                window.on_next_frame(move |_, cx| {
+                    truncated_state.update(cx, |state, cx| {
+                        *state = next;
+                        cx.notify();
+                    });
+                });
+            }
+        })
+        .id(id)
+        .min_w_0()
+        .when(is_truncated, |d| {
+            let tip = text.clone();
+            d.tooltip(move |window, cx| wrapped_tooltip(tip.clone(), window, cx))
+        })
+        .child(div().w_full().truncate().child(text))
+}
+
 fn hint(s: impl Into<SharedString>, cx: &App) -> Stateful<Div> {
     let s = s.into();
     div()
@@ -2057,16 +2953,9 @@ fn connection_indicator(status: &str, dark: bool, cx: &App) -> Div {
         cx.theme().ring
     };
     col()
-        .gap_2()
+        .gap_2p5()
         .items_center()
-        .child(
-            row()
-                .gap_1()
-                .text_color(ink)
-                .child(Icon::new(IconName::ChevronLeft).small())
-                .child(loading_bars(ink, 1.))
-                .child(Icon::new(IconName::ChevronRight).small()),
-        )
+        .child(loading_bars(ink, 1.))
         .child(hint(status.to_owned(), cx).when(dark, |d| d.text_color(rgb(0xc3c8cf))))
 }
 fn short(s: &str, n: usize) -> String {
@@ -2430,11 +3319,10 @@ impl Workspace {
                             window
                                 .spawn(cx, async move |cx| {
                                     if let Err(err) = task.await {
-                                        let _ = cx.update(|window, cx| {
-                                            window.push_notification(
-                                                notification::Notification::error(format!(
-                                                    "{label}失败（{err:#}）"
-                                                )),
+                                        let _ = cx.update(|_, cx| {
+                                            notices::push_global_notice(
+                                                notices::NoticeLevel::Error,
+                                                format!("{label}失败（{err:#}）"),
                                                 cx,
                                             );
                                         });
@@ -2450,26 +3338,6 @@ impl Workspace {
                     menu
                 }
             })
-    }
-
-    fn theme_toggle_button(&self, cx: &Context<Self>) -> Button {
-        let dark = cx.theme().is_dark();
-        Button::new("toggle-theme")
-            .ghost()
-            .size(px(32.))
-            .rounded(px(9.))
-            .icon(if dark {
-                gpui::assets::IconName::Sun
-            } else {
-                gpui::assets::IconName::Moon
-            })
-            .accessibility_label("切换深浅主题")
-            .tooltip(if dark {
-                "切换浅色主题"
-            } else {
-                "切换深色主题"
-            })
-            .on_click(cx.listener(|s, _, w, cx| s.click(Click::ToggleTheme, w, cx)))
     }
 
     fn sidebar_toggle(&self, side: SidebarSide, cx: &Context<Self>) -> Button {
@@ -2521,9 +3389,16 @@ impl Workspace {
         let workspace = v.library.workspace();
         let project_workspace = p.filter(|p| !p.scratch).and(workspace);
         let standalone = p.filter(|p| p.scratch).and(workspace);
-        let title = standalone
-            .and_then(|w| w.session())
-            .map(|session| session.name.clone())
+        let title = v
+            .library
+            .selected_group()
+            .and_then(|id| v.library.group(id))
+            .map(|(_, group)| group.name.clone())
+            .or_else(|| {
+                standalone
+                    .and_then(|w| w.session())
+                    .map(|session| session.name.clone())
+            })
             .or_else(|| workspace.map(|w| w.name.clone()))
             .or_else(|| p.map(|p| p.name()))
             .unwrap_or_else(|| "对话".into());
@@ -2548,7 +3423,7 @@ impl Workspace {
                     .flex_shrink_0()
                     .min_w(px(brand_width))
                     .justify_between()
-                    .pl(px(8.))
+                    .pl(px(3.))
                     .pr(px(SIDEBAR_HANDLE + 8.))
                     .gap_2p5()
                     .child(
@@ -2623,31 +3498,30 @@ impl Workspace {
                             .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
                     })
                     .when(v.is_git && project_workspace.is_some(), |d| {
-                        d.child(
-                            row()
-                                .id("workspace-branch")
-                                .occlude()
-                                .role(Role::Label)
-                                .aria_label(branch_aria.clone())
-                                .aria_value(branch_aria)
-                                .ml_1()
-                                .h(px(30.))
-                                .px_2p5()
-                                .gap_1p5()
-                                .rounded(px(9.))
-                                .bg(surfaces.top_pill)
-                                .border_1()
-                                .border_color(surfaces.line)
-                                .text_sm()
-                                .font_family(MONO)
-                                .text_color(surfaces.soft)
-                                .max_w(px(160.))
-                                .tooltip(move |w, cx| Tooltip::new(branch_tip.clone()).build(w, cx))
-                                .child(
-                                    Icon::new(gpui::assets::IconName::GitBranch).with_size(px(14.)),
-                                )
-                                .child(div().min_w_0().truncate().child(branch_label.to_owned())),
-                        )
+                        d.child(div().w(px(1.)).h(px(12.)).mx_1().bg(surfaces.line))
+                            .child(
+                                row()
+                                    .id("workspace-branch")
+                                    .occlude()
+                                    .role(Role::Label)
+                                    .aria_label(branch_aria.clone())
+                                    .aria_value(branch_aria)
+                                    .gap_1()
+                                    .text_xs()
+                                    .font_family(MONO)
+                                    .text_color(surfaces.sub)
+                                    .max_w(px(160.))
+                                    .tooltip(move |w, cx| {
+                                        Tooltip::new(branch_tip.clone()).build(w, cx)
+                                    })
+                                    .child(
+                                        Icon::new(gpui::assets::IconName::GitBranch)
+                                            .with_size(px(13.)),
+                                    )
+                                    .child(
+                                        div().min_w_0().truncate().child(branch_label.to_owned()),
+                                    ),
+                            )
                     }),
             )
             .child(
@@ -2660,36 +3534,7 @@ impl Workspace {
                     .children(self.titlebar_update_button(&surfaces, cx))
                     .child(self.open_in_editor(cx))
                     .child(div().w(px(1.)).h(px(18.)).mx_0p5().bg(surfaces.line))
-                    .child(self.theme_toggle_button(cx))
-                    .child(self.titlebar_notices_button(&surfaces, cx))
-                    .child({
-                        let changes = v.files.chunk_by(|a, b| a.path == b.path).count();
-                        div()
-                            .relative()
-                            .child(self.sidebar_toggle(SidebarSide::Right, cx))
-                            .when(changes > 0 && !self.panels.open, |d| {
-                                d.child(
-                                    div()
-                                        .absolute()
-                                        .top(px(4.))
-                                        .right(px(4.))
-                                        .size(px(6.))
-                                        .rounded_full()
-                                        .bg(cx.theme().ring),
-                                )
-                            })
-                    })
-                    .child(
-                        self.toolbar_button(
-                            "refresh",
-                            "刷新（F5）",
-                            IconName::RefreshCw,
-                            Click::Run(Command::Refresh),
-                            cx,
-                        )
-                        .size(px(32.))
-                        .rounded(px(9.)),
-                    ),
+                    .child(self.sidebar_toggle(SidebarSide::Right, cx)),
             )
     }
 
@@ -2732,7 +3577,7 @@ impl Workspace {
         }
     }
 
-    fn flush_ui_state_on_close(&mut self, window: &Window, cx: &App) {
+    fn flush_ui_state_on_close(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
         self.ui_state.window_bounds =
             SavedWindowBounds::from_gpui(window.window_bounds(), self.ui_state.window_bounds);
         if let Some(slug) = acp_chat::task(&self.view).map(|t| t.slug.clone()) {
@@ -2740,7 +3585,19 @@ impl Workspace {
             self.ui_state.set_draft(&slug, &text);
         }
         self.sync_expanded_projects_state();
-        self.save_ui_state_now();
+        self.ui_state_save_task = None;
+        let (keep_terminals, previous_terminals) = self.prepare_terminal_shutdown();
+        if let Err(error) = self.detach_chats() {
+            self.ui_state.background_terminals = previous_terminals;
+            self.push_notice(
+                notices::NoticeLevel::Error,
+                format!("保存后台会话失败：{error:#}"),
+                cx,
+            );
+            return false;
+        }
+        self.finish_terminal_shutdown(keep_terminals);
+        true
     }
 
     fn left_sidebar_max(viewport: f32, right_mounted: bool) -> f32 {
@@ -2749,7 +3606,12 @@ impl Workspace {
         } else {
             0.
         };
-        (viewport - 2. * PANEL_GAP - SIDEBAR_HANDLE - CENTER_MIN - right)
+        (viewport
+            - 2. * PANEL_GAP
+            - 2. * ACTIVITY_BAR_RESERVE
+            - SIDEBAR_HANDLE
+            - CENTER_MIN
+            - right)
             .clamp(LEFT_SIDEBAR_MIN, LEFT_SIDEBAR_MAX)
     }
 
@@ -2763,7 +3625,12 @@ impl Workspace {
     }
 
     fn right_sidebar_max(viewport: f32, left_reserved: f32) -> f32 {
-        (viewport - 2. * PANEL_GAP - left_reserved - SIDEBAR_HANDLE - CENTER_MIN)
+        (viewport
+            - 2. * PANEL_GAP
+            - left_reserved
+            - ACTIVITY_BAR_RESERVE
+            - SIDEBAR_HANDLE
+            - CENTER_MIN)
             .max(RIGHT_SIDEBAR_MIN)
     }
 
@@ -2899,6 +3766,9 @@ impl Workspace {
 }
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.cli_host {
+            return div().into_any_element();
+        }
         if self.settings.open {
             if window.focused(cx).is_none() {
                 self.settings.focus.focus(window, cx);
@@ -2909,7 +3779,13 @@ impl Render for Workspace {
             self.focus.focus(window, cx);
         }
         let v = &self.view;
+        let group = v
+            .library
+            .active_group()
+            .and_then(|id| v.library.group(id))
+            .map(|(_, g)| g);
         let chat = acp_chat::task(v);
+        let in_group = v.library.selected_group().is_some();
         let viewport_w = f32::from(window.viewport_size().width);
         let left_progress = spring(
             "left-sidebar-drawer",
@@ -2936,12 +3812,15 @@ impl Render for Workspace {
         let left_width = self.left_sidebar_width(viewport_w, right_mounted);
         let left_full_extent = left_width + SIDEBAR_HANDLE;
         let left_extent = left_full_extent * left_progress;
-        let brand_width = LEFT_SIDEBAR_MIN + (left_full_extent - LEFT_SIDEBAR_MIN) * left_progress;
-        let left_reserved = if self.left_sidebar_open || left_progress > 0. {
-            left_full_extent
-        } else {
-            0.
-        };
+        let brand_min = ACTIVITY_BAR_RESERVE + 150.;
+        let brand_open = ACTIVITY_BAR_RESERVE + left_full_extent;
+        let brand_width = brand_min + (brand_open - brand_min) * left_progress;
+        let left_reserved = ACTIVITY_BAR_RESERVE
+            + if self.left_sidebar_open || left_progress > 0. {
+                left_full_extent
+            } else {
+                0.
+            };
         let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
         let default_drawer_w = (viewport_w * 0.32).clamp(352.0, 440.0);
         let drawer_w = self
@@ -2957,15 +3836,20 @@ impl Render for Workspace {
                 Self::right_sidebar_max(viewport_w, left_reserved),
             );
         let right_extent = (drawer_w + SIDEBAR_HANDLE) * right_progress;
-        let center_width =
-            (viewport_w - 2. * PANEL_GAP - left_extent - right_extent).max(CENTER_MIN);
+        let center_width = (viewport_w
+            - 2. * PANEL_GAP
+            - 2. * ACTIVITY_BAR_RESERVE
+            - left_extent
+            - right_extent)
+            .max(CENTER_MIN);
         let project_workspace = v
             .library
             .project()
-            .filter(|p| !p.scratch)
+            .filter(|p| !p.scratch && !in_group)
             .and_then(|p| p.workspace());
-        let standalone_unread_strip =
-            project_workspace.is_none() && self.chats.next_unread_target(&v.library).is_some();
+        let standalone_unread_strip = !in_group
+            && project_workspace.is_none()
+            && self.chats.next_unread_target(&v.library).is_some();
         col()
             .size_full()
             .bg(self.settings.appearance.window_backdrop(cx))
@@ -2995,11 +3879,12 @@ impl Render for Workspace {
                         Self::left_sidebar_max(viewport, s.panels.open),
                     ),
                     SidebarSide::Right => {
-                        let left = if s.left_sidebar_open {
-                            s.left_sidebar_width(viewport, true) + SIDEBAR_HANDLE
-                        } else {
-                            0.
-                        };
+                        let left = ACTIVITY_BAR_RESERVE
+                            + if s.left_sidebar_open {
+                                s.left_sidebar_width(viewport, true) + SIDEBAR_HANDLE
+                            } else {
+                                0.
+                            };
                         (drag.start_width - delta)
                             .clamp(RIGHT_SIDEBAR_MIN, Self::right_sidebar_max(viewport, left))
                     }
@@ -3037,7 +3922,6 @@ impl Render for Workspace {
                     s.click(action, w, cx);
                 }
             }))
-            .on_action(cx.listener(|s, _: &Refresh, _, cx| s.run(Command::Refresh, cx)))
             .on_action(cx.listener(|s, _: &ToggleLeftSidebar, w, cx| {
                 s.click(Click::ToggleLeftSidebar, w, cx);
             }))
@@ -3050,39 +3934,39 @@ impl Render for Workspace {
                 if !s.view.is_git {
                     return;
                 }
-                if s.panels.open
-                    && !s.panels.choosing
-                    && s.active_side_tab() == Some(SideTab::Review)
-                {
+                if s.panels.open && s.active_side_tab() == Some(SideTab::Review) {
                     s.click(Click::ToggleSidebar, w, cx);
                 } else {
                     s.click(Click::SideTab(SideTab::Review), w, cx);
                 }
             }))
             .on_action(cx.listener(|s, _: &OpenTerminalPanel, w, cx| {
-                if s.panels.open
-                    && !s.panels.choosing
-                    && s.active_side_tab() == Some(SideTab::Terminal)
-                {
+                if s.panels.open && s.active_side_tab() == Some(SideTab::Terminal) {
                     s.click(Click::ToggleSidebar, w, cx);
                 } else {
                     s.click(Click::SideTab(SideTab::Terminal), w, cx);
                 }
             }))
             .on_action(cx.listener(|s, _: &OpenFilesPanel, w, cx| {
-                if s.panels.open
-                    && !s.panels.choosing
-                    && s.active_side_tab() == Some(SideTab::Files)
-                {
+                if s.panels.open && s.active_side_tab() == Some(SideTab::Files) {
                     s.click(Click::ToggleSidebar, w, cx);
                 } else {
                     s.click(Click::SideTab(SideTab::Files), w, cx);
+                }
+            }))
+            .on_action(cx.listener(|s, _: &OpenSideChat, w, cx| {
+                if s.panels.open && s.active_side_tab() == Some(SideTab::SideChat) {
+                    s.click(Click::ToggleSidebar, w, cx);
+                } else {
+                    s.click(Click::SideTab(SideTab::SideChat), w, cx);
                 }
             }))
             .on_action(cx.listener(|s, _: &CancelForm, w, cx| {
                 if s.image_preview.take().is_some() {
                     s.focus.focus(w, cx);
                     cx.notify();
+                } else if s.form.as_ref().is_some_and(Form::is_modal) {
+                    s.click(Click::Cancel, w, cx);
                 } else if s.diff_modal_open {
                     s.set_diff_modal_open(false, cx);
                     s.focus.focus(w, cx);
@@ -3092,13 +3976,10 @@ impl Render for Workspace {
                     s.click(Click::Cancel, w, cx);
                 } else if s.chats.search_open {
                     s.close_chat_search(w, cx);
-                } else if s.panels.open
-                    && s.panels.choosing
-                    && s.picker_focus.contains_focused(w, cx)
-                {
-                    s.click(Click::ChoosePanel, w, cx);
                 } else if s.terminal.focus.is_focused(w) {
                     cx.propagate();
+                } else if s.view.library.active_group().is_some() {
+                    s.run(Command::SelectGroup(None), cx);
                 } else if s.settings.general.escape_stops_agent {
                     s.stop_active_chat(w, cx);
                 } else {
@@ -3112,10 +3993,7 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|s, _: &FocusTerminal, w, cx| {
                 if s.form.is_none() {
-                    if s.panels.open
-                        && !s.panels.choosing
-                        && s.active_side_tab() == Some(SideTab::Terminal)
-                    {
+                    if s.panels.open && s.active_side_tab() == Some(SideTab::Terminal) {
                         s.terminal.focus.focus(w, cx);
                     } else {
                         s.click(Click::SideTab(SideTab::Terminal), w, cx);
@@ -3124,7 +4002,9 @@ impl Render for Workspace {
                 }
             }))
             .on_action(cx.listener(|s, _: &FocusInput, w, cx| {
-                if s.form.is_none() && acp_chat::task(&s.view).is_some() {
+                if s.form.is_none() && s.view.library.active_group().is_some() {
+                    s.groups.input.focus_handle(cx).focus(w, cx);
+                } else if s.form.is_none() && acp_chat::task(&s.view).is_some() {
                     s.chats.input.focus_handle(cx).focus(w, cx);
                     cx.notify();
                 }
@@ -3144,9 +4024,18 @@ impl Render for Workspace {
                     .min_h_0()
                     .px(px(PANEL_GAP))
                     .pb(px(PANEL_GAP))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .h_full()
+                            .pr(px(ACTIVITY_BAR_GAP))
+                            .child(self.activity_bar(cx)),
+                    )
                     .when(left_progress > 0., |d| {
                         d.child(
                             div()
+                                .flex()
+                                .justify_start()
                                 .w(px(left_extent))
                                 .flex_shrink_0()
                                 .h_full()
@@ -3154,6 +4043,7 @@ impl Render for Workspace {
                                 .opacity(left_progress)
                                 .child(
                                     row()
+                                        .flex_shrink_0()
                                         .w(px(left_full_extent))
                                         .h_full()
                                         .items_stretch()
@@ -3184,7 +4074,12 @@ impl Render for Workspace {
                                     .overflow_hidden()
                                     .bg(surfaces.content)
                                     .when_some(project_workspace, |d, workspace| {
-                                        d.child(self.session_tabs(workspace, center_width, cx))
+                                        d.child(self.session_tabs(
+                                            workspace,
+                                            center_width,
+                                            window,
+                                            cx,
+                                        ))
                                     })
                                     .when(standalone_unread_strip, |d| {
                                         d.child(self.standalone_session_strip(center_width, cx))
@@ -3195,60 +4090,65 @@ impl Render for Workspace {
                                             .flex_1()
                                             .min_h_0()
                                             .when_some(
-                                                self.error.as_ref().or(v.workspace_error.as_ref()),
-                                                |d, e| {
-                                                    let column =
-                                                        if chat.is_some() && self.form.is_none() {
-                                                            acp_chat::chat_column()
-                                                        } else {
-                                                            div().px_4()
-                                                        };
-                                                    d.child(column.py_1().child(error_message(
-                                                        "command-error",
-                                                        e,
-                                                        cx,
-                                                    )))
+                                                self.form
+                                                    .as_ref()
+                                                    .filter(|f| !f.is_modal())
+                                                    .or(self.form_backdrop.as_ref()),
+                                                |d, form| {
+                                                    d.child(
+                                                        scroll_edges::VerticalScroll::new(
+                                                            col()
+                                                                .id("form-scroll")
+                                                                .items_center()
+                                                                .p_4()
+                                                                .child(
+                                                                    div()
+                                                                        .w_full()
+                                                                        .max_w(px(620.))
+                                                                        .child(
+                                                                            self.form_panel(
+                                                                                form, window, cx,
+                                                                            ),
+                                                                        ),
+                                                                ),
+                                                        )
+                                                        .flex_1(),
+                                                    )
                                                 },
                                             )
-                                            .when(self.form.is_some(), |d| {
-                                                d.child(
-                                                    scroll_edges::VerticalScroll::new(
-                                                        col()
-                                                            .id("form-scroll")
-                                                            .items_center()
-                                                            .p_4()
-                                                            .child(
-                                                                div()
-                                                                    .w_full()
-                                                                    .max_w(px(620.))
-                                                                    .child(self.form_panel(cx)),
-                                                            ),
-                                                    )
-                                                    .flex_1(),
-                                                )
-                                            })
-                                            .when(self.form.is_none(), |d| {
-                                                let show_floating_details = project_workspace
-                                                    .is_none()
-                                                    && !standalone_unread_strip;
-                                                let main = if let Some(chat) = chat {
-                                                    self.render_chat(
-                                                        chat,
-                                                        show_floating_details,
-                                                        window,
-                                                        cx,
-                                                    )
-                                                } else {
-                                                    self.empty_workspace(cx)
-                                                };
-                                                d.child(main)
-                                            })
+                                            .when(
+                                                self.form
+                                                    .as_ref()
+                                                    .filter(|f| !f.is_modal())
+                                                    .or(self.form_backdrop.as_ref())
+                                                    .is_none(),
+                                                |d| {
+                                                    let show_floating_details = project_workspace
+                                                        .is_none()
+                                                        && !standalone_unread_strip;
+                                                    let main = if let Some(group) = group {
+                                                        self.render_group(group, cx)
+                                                    } else if let Some(chat) = chat {
+                                                        self.render_chat(
+                                                            chat,
+                                                            show_floating_details,
+                                                            window,
+                                                            cx,
+                                                        )
+                                                    } else {
+                                                        self.empty_workspace(cx)
+                                                    };
+                                                    d.child(main)
+                                                },
+                                            )
                                             .children(self.notification_toast(&surfaces, cx)),
                                     ),
                             )
                             .when(right_progress > 0., |d| {
                                 d.child(
                                     div()
+                                        .flex()
+                                        .justify_end()
                                         .w(px(right_extent))
                                         .h_full()
                                         .flex_shrink_0()
@@ -3256,6 +4156,7 @@ impl Render for Workspace {
                                         .opacity(right_progress)
                                         .child(
                                             row()
+                                                .flex_shrink_0()
                                                 .w(px(drawer_w + SIDEBAR_HANDLE))
                                                 .h_full()
                                                 .items_stretch()
@@ -3275,9 +4176,11 @@ impl Render for Workspace {
                                                         .overflow_hidden()
                                                         .bg(surfaces.sidebar)
                                                         .child(self.right_sidebar(
+                                                            drawer_w,
                                                             f32::from(
                                                                 window.viewport_size().height,
                                                             ),
+                                                            window,
                                                             cx,
                                                         )),
                                                 ),
@@ -3285,10 +4188,29 @@ impl Render for Workspace {
                                 )
                             }),
                     )
-                    .when(self.diff_modal_open && self.form.is_none(), |d| {
-                        d.when_some(self.review_diff_modal(&surfaces, cx), |d, modal| {
-                            d.child(modal)
-                        })
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .h_full()
+                            .pl(px(ACTIVITY_BAR_GAP))
+                            .child(self.right_activity_bar(cx)),
+                    )
+                    .when(
+                        self.diff_modal_open
+                            && self
+                                .form
+                                .as_ref()
+                                .filter(|f| !f.is_modal())
+                                .or(self.form_backdrop.as_ref())
+                                .is_none(),
+                        |d| {
+                            d.when_some(self.review_diff_modal(&surfaces, cx), |d, modal| {
+                                d.child(modal)
+                            })
+                        },
+                    )
+                    .when_some(self.form.as_ref().filter(|f| f.is_modal()), |d, form| {
+                        d.child(self.form_modal(form, &surfaces, window, cx))
                     })
                     .when_some(
                         self.image_preview_modal(&surfaces, window, cx),
@@ -3296,5 +4218,117 @@ impl Render for Workspace {
                     ),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tooltip_tests {
+    use super::{TOOLTIP_MAX_WIDTH, Tooltip};
+    use gpui::{AnyView, Context, IntoElement, ParentElement, Render, Styled, Window, div, px};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    #[gpui::test]
+    fn tooltips_respect_unified_max_width_and_wrap(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            gpui::init(cx);
+            crate::ui::init(cx);
+        });
+
+        struct TooltipHarness {
+            short_tip: AnyView,
+            long_tip: AnyView,
+            path_tip: AnyView,
+            measured: Rc<RefCell<Vec<(f32, f32)>>>,
+        }
+
+        impl Render for TooltipHarness {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let measured = self.measured.clone();
+                div()
+                    .w(px(1200.))
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .on_children_prepainted(move |bounds, _, _| {
+                        *measured.borrow_mut() = bounds
+                            .iter()
+                            .map(|b| (f32::from(b.size.width), f32::from(b.size.height)))
+                            .collect();
+                    })
+                    .child(self.short_tip.clone())
+                    .child(self.long_tip.clone())
+                    .child(self.path_tip.clone())
+            }
+        }
+
+        let measured = Rc::new(RefCell::new(Vec::new()));
+        let (_view, cx) = cx.add_window_view(|w, cx| TooltipHarness {
+            short_tip: Tooltip::new("设置（Ctrl+,）").build(w, cx),
+            long_tip: Tooltip::new(
+                "alma-send-file · Send a file to the user in the Alma chat when you run inside a Herdr pane. Use it whenever the user asks you to send, share, give or show them a file.",
+            )
+            .build(w, cx),
+            path_tip: Tooltip::new(
+                r"D:\code\yi-code\src\ui\acp_chat\groups\very_long_component_path_without_any_spaces_1234567890_abcdef.rs",
+            )
+            .build(w, cx),
+            measured: measured.clone(),
+        });
+        cx.run_until_parked();
+
+        let sizes = measured.borrow().clone();
+        assert_eq!(sizes.len(), 3, "sizes={sizes:?}");
+        let (short_w, short_h) = sizes[0];
+        let (long_w, long_h) = sizes[1];
+        let (path_w, _path_h) = sizes[2];
+
+        // KitTooltip adds m_3 (24px) + px_2 (16px) + border (2px) = 42px horizontal chrome.
+        let max_outer_w = TOOLTIP_MAX_WIDTH + 48.;
+        assert!(
+            short_w < 220.,
+            "short tooltip should stay compact: {sizes:?}"
+        );
+        assert!(
+            long_w <= max_outer_w,
+            "long tooltip exceeded max width: {sizes:?}"
+        );
+        assert!(
+            long_h > short_h + 10.,
+            "long tooltip should wrap to multiple lines: {sizes:?}"
+        );
+        assert!(
+            path_w <= max_outer_w,
+            "unbroken path tooltip exceeded max width: {sizes:?}"
+        );
+    }
+
+    #[test]
+    fn custom_theme_icons_parse_as_balanced_24px_svgs() {
+        for (name, bytes) in [
+            ("sun", super::SUN_ICON_SVG),
+            ("moon", super::MOON_ICON_SVG),
+            ("pi", super::PI_ICON_SVG),
+        ] {
+            let tree = resvg::usvg::Tree::from_data(bytes, &resvg::usvg::Options::default())
+                .unwrap_or_else(|err| panic!("{name}.svg should parse: {err}"));
+            let size = tree.size();
+            assert_eq!((size.width(), size.height()), (24.0, 24.0));
+            let mut pixmap = resvg::tiny_skia::Pixmap::new(24, 24).expect("24x24 pixmap");
+            resvg::render(
+                &tree,
+                resvg::tiny_skia::Transform::identity(),
+                &mut pixmap.as_mut(),
+            );
+            let inked = pixmap
+                .pixels()
+                .iter()
+                .filter(|px| px.alpha() > 40)
+                .count();
+            assert!(
+                (110..=240).contains(&inked),
+                "{name}.svg inked pixel count {inked} outside balanced visual range"
+            );
+        }
     }
 }

@@ -104,9 +104,85 @@ impl RenderOnce for VerticalScroll {
     }
 }
 
+const HORIZONTAL_TAB_REVEAL_PADDING: f32 = 8.0;
+
+/// Computes the minimal horizontal `ScrollHandle` offset (`<= 0`, clamped to
+/// `[-max_x, 0]`) that keeps `[child_left, child_right]` fully visible inside
+/// `[viewport_left, viewport_right]`, preserving `edge_padding` breathing room
+/// when space allows.
+pub(super) fn horizontal_reveal_offset(
+    viewport_left: f32,
+    viewport_right: f32,
+    child_left: f32,
+    child_right: f32,
+    current_x: f32,
+    max_x: f32,
+    edge_padding: f32,
+) -> f32 {
+    let viewport_width = viewport_right - viewport_left;
+    if viewport_width <= 0.0 || max_x <= 0.0 {
+        return 0.0;
+    }
+    let current = current_x.clamp(-max_x, 0.0);
+    let child_width = (child_right - child_left).max(0.0);
+    let pad = edge_padding
+        .max(0.0)
+        .min(((viewport_width - child_width) * 0.5).max(0.0));
+
+    let next = if child_width >= viewport_width {
+        viewport_left - child_left
+    } else if child_left + current < viewport_left {
+        (viewport_left + pad) - child_left
+    } else if child_right + current > viewport_right {
+        (viewport_right - pad) - child_right
+    } else {
+        current
+    };
+    next.clamp(-max_x, 0.0)
+}
+
+/// Immediately updates `handle`'s horizontal scroll offset so direct child
+/// `index` is inside the visible viewport.
+///
+/// Returns `None` when the container or child has not been laid out yet (so
+/// callers should retry on the next prepaint rather than marking the reveal
+/// complete), `Some(true)` when the offset changed and a next-frame redraw
+/// should be scheduled, and `Some(false)` when the tab was already visible.
+pub(super) fn reveal_horizontal_tab(handle: &ScrollHandle, index: usize) -> Option<bool> {
+    let viewport = handle.bounds();
+    if f32::from(viewport.size.width) <= 1.0 {
+        return None;
+    }
+    let child = handle.bounds_for_item(index)?;
+    let offset = handle.offset();
+    let max_x = f32::from(handle.max_offset().x);
+    let next_x = horizontal_reveal_offset(
+        f32::from(viewport.left()),
+        f32::from(viewport.right()),
+        f32::from(child.left()),
+        f32::from(child.right()),
+        f32::from(offset.x),
+        max_x,
+        HORIZONTAL_TAB_REVEAL_PADDING,
+    );
+    if (next_x - f32::from(offset.x)).abs() > 0.5 {
+        handle.set_offset(point(px(next_x), offset.y));
+        Some(true)
+    } else {
+        Some(false)
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{ease_scrim, should_stop_vertical_scroll};
+    use super::{
+        ease_scrim, horizontal_reveal_offset, reveal_horizontal_tab, should_stop_vertical_scroll,
+    };
+    use gpui::{
+        Context, InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle,
+        SharedString, StatefulInteractiveElement as _, Styled as _, TestAppContext, Window,
+        base::Tabs as BaseTabs, div, px,
+    };
 
     #[test]
     fn ease_scrim_is_smooth_monotonic_and_covers_edges() {
@@ -138,5 +214,158 @@ mod tests {
         assert!(should_stop_vertical_scroll(20.0, 40.0, 200.0));
         // Already at top (before_y == 0): propagate to outer.
         assert!(!should_stop_vertical_scroll(40.0, 40.0, 200.0));
+    }
+
+    #[test]
+    fn horizontal_reveal_offset_keeps_visible_and_scrolls_clipped_tabs() {
+        // Viewport [100, 400] (width 300), total content [100, 900] (max_x = 500).
+        // Already visible tab does not shift scroll offset.
+        assert_eq!(
+            horizontal_reveal_offset(100., 400., 120., 220., 0., 500., 8.),
+            0.0
+        );
+        // Tab clipped on right scrolls left with 8px breathing room.
+        assert_eq!(
+            horizontal_reveal_offset(100., 400., 600., 700., 0., 500., 8.),
+            -308.0
+        );
+        // Rightmost tab clamps cleanly to -max_x.
+        assert_eq!(
+            horizontal_reveal_offset(100., 400., 800., 900., 0., 500., 8.),
+            -500.0
+        );
+        // Tab clipped on left scrolls right with 8px breathing room.
+        assert_eq!(
+            horizontal_reveal_offset(100., 400., 300., 400., -500., 500., 8.),
+            -192.0
+        );
+        // Leftmost tab clamps cleanly to 0.
+        assert_eq!(
+            horizontal_reveal_offset(100., 400., 100., 200., -500., 500., 8.),
+            0.0
+        );
+        // Tab wider than viewport aligns its left edge to viewport left.
+        assert_eq!(
+            horizontal_reveal_offset(100., 400., 450., 850., 0., 500., 8.),
+            -350.0
+        );
+        // Non-overflowing strip always stays at 0.
+        assert_eq!(
+            horizontal_reveal_offset(100., 400., 100., 200., -20., 0., 8.),
+            0.0
+        );
+    }
+
+    #[gpui::test]
+    fn reveal_horizontal_tab_scrolls_active_tab_into_view_on_strip(cx: &mut TestAppContext) {
+        struct StripHarness {
+            scroll: ScrollHandle,
+            active: usize,
+            count: usize,
+            revealed: Option<(usize, usize, i32)>,
+        }
+
+        impl Render for StripHarness {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let active = self.active;
+                let count = self.count;
+                div()
+                    .w(px(300.))
+                    .h(px(40.))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .on_children_prepainted(cx.processor(move |this, _, window, cx| {
+                        let viewport_px = f32::from(this.scroll.bounds().size.width).round() as i32;
+                        let key = (active, count, viewport_px);
+                        if this.revealed != Some(key)
+                            && let Some(changed) = reveal_horizontal_tab(&this.scroll, active)
+                        {
+                            this.revealed = Some(key);
+                            if changed {
+                                let view = cx.entity_id();
+                                window.on_next_frame(move |_, cx| cx.notify(view));
+                            }
+                        }
+                    }))
+                    .child(
+                        div()
+                            .relative()
+                            .min_w_0()
+                            .flex_shrink(1.)
+                            .child(
+                                BaseTabs::new("test-tab-strip")
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .w_full()
+                                    .min_w_0()
+                                    .overflow_x_scroll()
+                                    .track_scroll(&self.scroll)
+                                    .children((0..self.count).map(|ix| {
+                                        div()
+                                            .id(SharedString::from(format!("tab-{ix}")))
+                                            .w(px(90.))
+                                            .h(px(28.))
+                                            .flex_shrink_0()
+                                    })),
+                            ),
+                    )
+            }
+        }
+
+        let (view, cx) = cx.add_window_view(|_, _| StripHarness {
+            scroll: ScrollHandle::new(),
+            active: 9,
+            count: 10,
+            revealed: None,
+        });
+
+        let assert_active_visible = |cx: &mut gpui::VisualTestContext, expected_active: usize| {
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                window.simulate_next_frame(cx);
+                window.draw(cx).clear(cx);
+            });
+            let (viewport, child, offset_x) = view.read_with(cx, |this, _| {
+                (
+                    this.scroll.bounds(),
+                    this.scroll
+                        .bounds_for_item(expected_active)
+                        .expect("active tab bounds"),
+                    this.scroll.offset().x,
+                )
+            });
+            let vis_left = f32::from(child.left() + offset_x);
+            let vis_right = f32::from(child.right() + offset_x);
+            assert!(
+                vis_left >= f32::from(viewport.left()) - 0.5
+                    && vis_right <= f32::from(viewport.right()) + 0.5,
+                "tab {expected_active} [{vis_left}..{vis_right}] should be inside [{:?}..{:?}] (offset_x={offset_x:?})",
+                viewport.left(),
+                viewport.right()
+            );
+        };
+
+        // Initial mount with last tab active scrolls all the way right.
+        assert_active_visible(cx, 9);
+        assert!(f32::from(view.read_with(cx, |this, _| this.scroll.offset().x)) < -500.0);
+
+        // Switching back to tab 0 scrolls back to left edge.
+        view.update(cx, |this, cx| {
+            this.active = 0;
+            cx.notify();
+        });
+        assert_active_visible(cx, 0);
+        assert_eq!(f32::from(view.read_with(cx, |this, _| this.scroll.offset().x)), 0.0);
+
+        // Appending and activating a new tab 10 reveals the new rightmost tab.
+        view.update(cx, |this, cx| {
+            this.count = 11;
+            this.active = 10;
+            cx.notify();
+        });
+        assert_active_visible(cx, 10);
     }
 }

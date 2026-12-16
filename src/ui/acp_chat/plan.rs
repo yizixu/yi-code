@@ -34,7 +34,7 @@ pub(super) struct StoredPlan {
 
 #[derive(Default)]
 pub(super) struct PlanState {
-    plans: Vec<StoredPlan>,
+    pub(super) plans: Vec<StoredPlan>,
     active: usize,
     expanded: bool,
     user_toggled: bool,
@@ -71,15 +71,7 @@ impl ChecklistStats {
     }
 
     fn progress_ratio(self) -> f32 {
-        if self.total == 0 {
-            return 0.0;
-        }
-        let exact = (self.completed as f32 / self.total as f32).clamp(0.0, 1.0);
-        if self.completed == 0 && self.in_progress > 0 {
-            0.06
-        } else {
-            exact
-        }
+        self.completed as f32 / self.total.max(1) as f32
     }
 }
 
@@ -162,6 +154,31 @@ fn meta_explanation(meta: Option<&serde_json::Map<String, serde_json::Value>>) -
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
+}
+
+pub(super) fn steps_plan(input: &serde_json::Value) -> Option<Plan> {
+    let decoded;
+    let input = if let Some(text) = input.as_str() {
+        decoded = serde_json::from_str::<serde_json::Value>(text).ok()?;
+        &decoded
+    } else {
+        input
+    };
+    let steps = input.get("steps")?.as_array()?;
+    let mut entries = Vec::with_capacity(steps.len());
+    for step in steps {
+        let title = step.get("title")?.as_str()?.trim();
+        if title.is_empty() {
+            return None;
+        }
+        let status = match step.get("status").and_then(serde_json::Value::as_str) {
+            Some("done" | "completed") => PlanEntryStatus::Completed,
+            Some("in_progress") => PlanEntryStatus::InProgress,
+            _ => PlanEntryStatus::Pending,
+        };
+        entries.push(PlanEntry::new(title, PlanEntryPriority::Medium, status));
+    }
+    Some(Plan::new(entries))
 }
 
 impl PlanState {
@@ -314,57 +331,51 @@ impl Workspace {
             PlanContent::Markdown { .. } => None,
         };
         let all_done = checklist_stats.is_some_and(ChecklistStats::all_done);
-        let has_in_progress = checklist_stats.is_some_and(|s| s.in_progress > 0);
-
-        let summary_text = active_plan.collapsed_summary();
-        let summary_tip = summary_text.clone();
-
-        let status_icon = if all_done {
-            row()
-                .size(px(20.))
-                .rounded(px(7.))
-                .flex_shrink_0()
-                .justify_center()
-                .bg(surfaces.positive.opacity(0.14))
-                .child(
-                    Icon::new(IconName::CircleCheck)
-                        .with_size(px(12.))
-                        .text_color(surfaces.positive),
-                )
+        let accent = if all_done {
+            surfaces.positive
         } else {
-            row()
-                .size(px(20.))
-                .rounded(px(7.))
-                .flex_shrink_0()
-                .justify_center()
-                .bg(theme.primary.opacity(0.12))
-                .child(
-                    Icon::new(IconName::ClipboardList)
-                        .with_size(px(12.))
-                        .text_color(theme.primary),
-                )
+            theme.ring
+        };
+        let icon = if all_done {
+            IconName::CircleCheck
+        } else {
+            IconName::ClipboardList
+        };
+        let summary = if expanded {
+            active_plan.explanation.clone()
+        } else {
+            Some(active_plan.collapsed_summary())
         };
 
         let badge = match (&active_plan.content, checklist_stats) {
             (PlanContent::Checklist(_), Some(stats)) => {
-                let (bg, fg) = if all_done {
-                    (surfaces.positive.opacity(0.14), surfaces.positive)
-                } else if has_in_progress {
-                    (theme.primary.opacity(0.12), theme.primary)
-                } else {
-                    (surfaces.over, theme.muted_foreground)
-                };
                 let pill_text = format!("{} / {}", stats.completed, stats.total);
-                div()
+                let progress = SharedString::from(format!("任务进度 · {pill_text}"));
+                row()
                     .id(SharedString::from(format!("plan-count-{}", task.slug)))
+                    .role(Role::Label)
+                    .aria_value(progress.clone())
+                    .aria_label(progress)
                     .flex_shrink_0()
-                    .px_2()
-                    .py(px(1.5))
-                    .rounded_full()
-                    .bg(bg)
+                    .gap_2()
                     .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(fg)
+                    .font_weight(FontWeight::NORMAL)
+                    .text_color(if all_done { accent } else { surfaces.sub })
+                    .child(
+                        div()
+                            .w(px(60.))
+                            .h(px(4.))
+                            .rounded_full()
+                            .overflow_hidden()
+                            .bg(surfaces.line)
+                            .child(
+                                div()
+                                    .h_full()
+                                    .rounded_full()
+                                    .bg(accent)
+                                    .w(relative(stats.progress_ratio())),
+                            ),
+                    )
                     .child(pill_text)
                     .tooltip(move |w, cx| {
                         let msg = if stats.all_done() {
@@ -394,15 +405,11 @@ impl Workspace {
                     .unwrap_or_else(|| "执行计划文档".into());
                 div()
                     .id(SharedString::from(format!("plan-doc-badge-{}", task.slug)))
-                    .flex_shrink_0()
                     .max_w(px(140.))
-                    .px_2()
-                    .py(px(1.5))
-                    .rounded_full()
-                    .bg(theme.primary.opacity(0.12))
+                    .min_w_0()
                     .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.primary)
+                    .font_weight(FontWeight::NORMAL)
+                    .text_color(surfaces.sub)
                     .truncate()
                     .child(label_text)
                     .tooltip(move |w, cx| Tooltip::new(full_tip.clone()).build(w, cx))
@@ -414,10 +421,7 @@ impl Workspace {
         let chevron_slug = slug.clone();
         let dismiss_slug = slug.clone();
 
-        let header = row()
-            .w_full()
-            .gap_1p5()
-            .items_center()
+        let header = panel_header(icon, accent)
             .child(
                 row()
                     .id(SharedString::from(format!(
@@ -427,9 +431,7 @@ impl Workspace {
                     .flex_1()
                     .min_w_0()
                     .gap_2()
-                    .items_center()
-                    .rounded_md()
-                    .py(px(1.))
+                    .h(px(26.))
                     .cursor_pointer()
                     .on_click(cx.listener(move |s, _, w, cx| {
                         s.click(
@@ -438,69 +440,28 @@ impl Workspace {
                             cx,
                         );
                     }))
-                    .child(status_icon)
                     .child(
                         div()
                             .flex_shrink_0()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.foreground)
                             .child("任务计划"),
                     )
-                    .when(!expanded, |d| {
-                        let summary_color = if all_done {
-                            surfaces.positive
-                        } else if has_in_progress {
-                            theme.foreground
-                        } else {
-                            theme.muted_foreground
-                        };
+                    .child(badge)
+                    .when_some(summary, |d, text| {
+                        let tip = text.clone();
                         d.child(
-                            div()
-                                .flex_shrink_0()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child("·"),
-                        )
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("plan-summary-{}", task.slug)))
-                                .flex_1()
-                                .min_w_0()
-                                .text_xs()
-                                .text_color(summary_color)
-                                .truncate()
-                                .child(summary_text)
-                                .tooltip(move |w, cx| {
-                                    Tooltip::new(summary_tip.clone()).build(w, cx)
-                                }),
-                        )
-                    })
-                    .when(expanded, |d| {
-                        d.when_some(active_plan.explanation.as_ref(), |d, explanation| {
-                            let tip = explanation.clone();
-                            d.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child("·"),
+                            label(
+                                SharedString::from(format!("plan-summary-{}", task.slug)),
+                                text,
                             )
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!(
-                                        "plan-explanation-{}",
-                                        task.slug
-                                    )))
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .truncate()
-                                    .child(explanation.clone())
-                                    .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx)),
-                            )
-                        })
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .font_weight(FontWeight::NORMAL)
+                            .text_color(surfaces.sub)
+                            .truncate()
+                            .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx)),
+                        )
                     }),
             )
             .child(
@@ -508,7 +469,6 @@ impl Workspace {
                     .flex_shrink_0()
                     .gap_1()
                     .items_center()
-                    .child(badge)
                     .child(
                         Button::new(SharedString::from(format!("plan-chevron-{}", task.slug)))
                             .ghost()
@@ -517,7 +477,7 @@ impl Workspace {
                             } else {
                                 IconName::ChevronDown
                             })
-                            .size(px(22.))
+                            .size(px(26.))
                             .rounded_md()
                             .accessibility_label(if expanded {
                                 "收起任务计划"
@@ -541,7 +501,7 @@ impl Workspace {
                         Button::new(SharedString::from(format!("plan-dismiss-{}", task.slug)))
                             .ghost()
                             .icon(IconName::X)
-                            .size(px(22.))
+                            .size(px(26.))
                             .rounded_md()
                             .accessibility_label("隐藏任务卡片")
                             .tooltip("隐藏任务卡片（下次更新时自动重新显示）")
@@ -554,30 +514,6 @@ impl Workspace {
                             })),
                     ),
             );
-
-        let progress_bar = checklist_stats.map(|stats| {
-            let ratio = stats.progress_ratio();
-            let fill_color = if all_done {
-                surfaces.positive
-            } else if stats.completed == 0 && stats.in_progress > 0 {
-                theme.primary.opacity(0.75)
-            } else {
-                theme.primary
-            };
-            div()
-                .w_full()
-                .h(px(3.))
-                .rounded_full()
-                .bg(surfaces.over)
-                .overflow_hidden()
-                .child(
-                    div()
-                        .h_full()
-                        .rounded_full()
-                        .bg(fill_color)
-                        .w(relative(ratio)),
-                )
-        });
 
         let plan_switcher = (expanded && chat.plan.plans.len() > 1).then(|| {
             row()
@@ -596,8 +532,8 @@ impl Workspace {
                         )))
                         .max_w(px(160.))
                         .px_2()
-                        .py(px(2.))
-                        .rounded_full()
+                        .py_1()
+                        .rounded(px(7.))
                         .cursor_pointer()
                         .text_xs()
                         .font_weight(if is_active {
@@ -606,12 +542,12 @@ impl Workspace {
                             FontWeight::NORMAL
                         })
                         .bg(if is_active {
-                            theme.primary.opacity(0.14)
+                            surfaces.tint
                         } else {
                             surfaces.over
                         })
                         .text_color(if is_active {
-                            theme.primary
+                            theme.foreground
                         } else {
                             theme.muted_foreground
                         })
@@ -633,46 +569,28 @@ impl Workspace {
             PlanContent::Checklist(entries) => {
                 let list = col()
                     .id(SharedString::from(format!("plan-entries-{}", task.slug)))
-                    .gap_0p5()
                     .children(entries.iter().enumerate().map(|(index, entry)| {
                         let is_completed = entry.status == PlanEntryStatus::Completed;
                         let is_in_progress = entry.status == PlanEntryStatus::InProgress;
                         let is_high = entry.priority == PlanEntryPriority::High && !is_completed;
-
-                        let icon = div()
-                            .h(px(18.))
-                            .w(px(14.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .flex_shrink_0()
-                            .child(if is_completed {
-                                Icon::new(IconName::CircleCheck)
-                                    .with_size(px(13.))
-                                    .text_color(surfaces.positive)
-                                    .into_any_element()
-                            } else if is_in_progress {
-                                Icon::new(IconName::LoaderCircle)
-                                    .with_size(px(13.))
-                                    .text_color(theme.primary)
-                                    .into_any_element()
-                            } else {
-                                div()
-                                    .size(px(11.))
-                                    .rounded_full()
-                                    .border_1()
-                                    .border_color(theme.muted_foreground.opacity(0.45))
-                                    .into_any_element()
-                            });
+                        let (status, icon, color) = match entry.status {
+                            PlanEntryStatus::Completed => {
+                                ("已完成", IconName::CircleCheck, surfaces.positive)
+                            }
+                            PlanEntryStatus::InProgress => {
+                                ("进行中", IconName::CircleDot, theme.ring)
+                            }
+                            _ => ("待处理", IconName::Circle, surfaces.mut_fg),
+                        };
+                        let accessible =
+                            SharedString::from(format!("{status} · {}", entry.content));
 
                         let text_el = div()
                             .flex_1()
                             .min_w_0()
-                            .text_xs()
-                            .line_height(px(18.))
-                            .when(is_completed, |d| {
-                                d.text_color(theme.muted_foreground).line_through()
-                            })
+                            .text_sm()
+                            .line_height(px(20.))
+                            .when(is_completed, |d| d.text_color(surfaces.mut_fg))
                             .when(is_in_progress, |d| {
                                 d.text_color(theme.foreground)
                                     .font_weight(FontWeight::MEDIUM)
@@ -687,54 +605,45 @@ impl Workspace {
                                 "plan-entry-{}-{index}",
                                 task.slug
                             )))
+                            .role(Role::Label)
+                            .aria_value(accessible.clone())
+                            .aria_label(accessible)
                             .w_full()
                             .items_start()
                             .gap_2()
-                            .px_2()
-                            .py_1()
-                            .rounded(px(9.))
-                            .when(is_in_progress, |d| d.bg(theme.primary.opacity(0.08)))
-                            .child(icon)
+                            .px_1p5()
+                            .py_1p5()
+                            .rounded(px(8.))
+                            .when(is_in_progress, |d| d.bg(surfaces.tint))
+                            .child(
+                                row()
+                                    .h(px(20.))
+                                    .flex_shrink_0()
+                                    .child(Icon::new(icon).with_size(px(16.)).text_color(color)),
+                            )
                             .child(text_el)
                             .when(is_high, |d| {
                                 d.child(
-                                    div()
-                                        .h(px(18.))
-                                        .flex()
-                                        .items_center()
+                                    row()
+                                        .h(px(20.))
                                         .flex_shrink_0()
-                                        .child(
-                                            div()
-                                                .h(px(16.))
-                                                .px_1p5()
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .rounded_full()
-                                                .bg(theme.primary.opacity(0.14))
-                                                .text_size(px(10.))
-                                                .line_height(px(10.))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(theme.primary)
-                                                .child("高"),
-                                        ),
+                                        .text_xs()
+                                        .text_color(surfaces.warning)
+                                        .child("高优先级"),
                                 )
                             })
                     }));
                 col()
                     .w_full()
-                    .gap_1p5()
-                    .child(div().w_full().h(px(1.)).bg(surfaces.line))
                     .child(scroll_edges::VerticalScroll::new(list).max_h(px(PLAN_LIST_MAX_HEIGHT)))
             }
             PlanContent::Markdown { content, path } => {
                 let md_id =
                     SharedString::from(format!("plan-markdown-{}-{}", task.slug, chat.plan.active));
-                let md_view = render_plan_markdown(md_id, content.clone(), &surfaces);
+                let md_view = render_plan_markdown(md_id, content.clone(), &surfaces, cx);
                 col()
                     .w_full()
                     .gap_1p5()
-                    .child(div().w_full().h(px(1.)).bg(surfaces.line))
                     .when_some(path.as_ref(), |d, path| {
                         let path_text = path.display().to_string();
                         let tip = path_text.clone();
@@ -781,31 +690,24 @@ impl Workspace {
         });
 
         Some(
-            col()
+            composer_panel(&surfaces)
                 .id(SharedString::from(format!("task-plan-card-{}", task.slug)))
                 .role(Role::Group)
                 .aria_label("任务计划")
                 .flex_shrink_0()
-                .bg(surfaces.card)
-                .border_1()
-                .border_color(if all_done {
-                    surfaces.positive.opacity(0.32)
-                } else {
-                    surfaces.accent_edge
-                })
-                .rounded(px(18.))
-                .px_3p5()
-                .py_2p5()
-                .gap_1p5()
                 .child(header)
-                .when_some(progress_bar, |d, bar| d.child(bar))
                 .when_some(plan_switcher, |d, switcher| d.child(switcher))
                 .when_some(body, |d, body| d.child(body)),
         )
     }
 }
 
-fn render_plan_markdown(id: impl Into<ElementId>, text: String, surfaces: &Surfaces) -> Div {
+fn render_plan_markdown(
+    id: impl Into<ElementId>,
+    text: String,
+    surfaces: &Surfaces,
+    cx: &App,
+) -> Div {
     div()
         .w_full()
         .min_w_0()
@@ -813,42 +715,133 @@ fn render_plan_markdown(id: impl Into<ElementId>, text: String, surfaces: &Surfa
         .line_height(rems(1.5))
         .text_color(surfaces.soft)
         .child(
-            TextView::markdown(id, text)
-                .markdown_extensions(crate::ui::math::extensions())
-                .style(
-                    TextViewStyle::default()
-                        .paragraph_gap(rems(0.45))
-                        .code_block(
-                            StyleRefinement::default()
-                                .pl_2p5()
-                                .pr_8()
-                                .py_2()
-                                .rounded(px(8.))
-                                .bg(surfaces.over)
-                                .border_1()
-                                .border_color(surfaces.line)
-                                .text_xs()
-                                .line_height(rems(1.45)),
-                        )
-                        .table(StyleRefinement::default().bg(surfaces.over)),
-                )
-                .scrollable(false)
-                .selectable(true)
-                .code_block_actions(|block, _, _| {
-                    Clipboard::new("copy-plan-code").value(block.code()).small()
-                }),
+            crate::ui::appearance::markdown_accent(
+                TextView::markdown(id, text)
+                    .markdown_extensions(crate::ui::math::extensions())
+                    .style(
+                        TextViewStyle::default()
+                            .paragraph_gap(rems(0.45))
+                            .code_block(
+                                StyleRefinement::default()
+                                    .pl_2p5()
+                                    .pr_8()
+                                    .py_2()
+                                    .rounded(px(8.))
+                                    .bg(surfaces.over)
+                                    .border_1()
+                                    .border_color(surfaces.line)
+                                    .text_xs()
+                                    .line_height(rems(1.45)),
+                            )
+                            .table(StyleRefinement::default().bg(surfaces.over))
+                            .table_head(crate::ui::appearance::markdown_table_head_style(cx)),
+                    )
+                    .scrollable(false)
+                    .selectable(true)
+                    .code_block_actions(|block, _, _| {
+                        Clipboard::new("copy-plan-code").value(block.code()).small()
+                    }),
+                cx,
+            ),
         )
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        Plan, PlanEntry, PlanEntryPriority, PlanEntryStatus, PlanRemoved, PlanState, PlanUpdate,
-        PlanUpdateContent,
+        Chat, Plan, PlanContent, PlanEntry, PlanEntryPriority, PlanEntryStatus, PlanRemoved,
+        PlanState, PlanUpdate, PlanUpdateContent, SessionUpdate,
     };
+    use agent_client_protocol::v1::schema::{
+        ToolCall, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
+    };
+    use serde_json::json;
 
     fn entry(text: &str, status: PlanEntryStatus) -> PlanEntry {
         PlanEntry::new(text, PlanEntryPriority::Medium, status)
+    }
+
+    #[test]
+    fn update_steps_tracks_the_checklist_across_partial_calls_and_replay() {
+        let mut chat = Chat::default();
+        let input = json!({"steps": [
+            {"title":"构建引擎", "status":"done"},
+            {"title":"接入侧栏", "status":"in_progress"},
+            {"title":"验收", "status":"pending"}
+        ]});
+        chat.update(SessionUpdate::ToolCall(
+            ToolCall::new("first", "Run update_steps")
+                .status(ToolCallStatus::InProgress)
+                .raw_input(input),
+        ));
+        let complete = ToolCallUpdate::new(
+            "first",
+            ToolCallUpdateFields::new()
+                .title("更新成功")
+                .status(ToolCallStatus::Completed),
+        );
+        chat.update(SessionUpdate::ToolCallUpdate(complete.clone()));
+        let plan = chat.plan.active_plan().unwrap();
+        assert_eq!(
+            plan.content,
+            PlanContent::Checklist(vec![
+                entry("构建引擎", PlanEntryStatus::Completed),
+                entry("接入侧栏", PlanEntryStatus::InProgress),
+                entry("验收", PlanEntryStatus::Pending),
+            ])
+        );
+        assert!(chat.plan.expanded);
+        assert_eq!(plan.collapsed_summary(), "接入侧栏");
+        chat.plan.dismiss();
+        chat.update(SessionUpdate::ToolCallUpdate(complete.clone()));
+        assert!(!chat.plan.is_visible());
+
+        chat.update(SessionUpdate::ToolCall(
+            ToolCall::new("last", "更新步骤")
+                .name("update_steps")
+                .status(ToolCallStatus::Completed)
+                .raw_input(json!(r#"{"steps":[{"title":"验收","status":"done"}]}"#)),
+        ));
+        chat.update(SessionUpdate::ToolCallUpdate(complete));
+        assert_eq!(chat.plan.plans.len(), 1);
+        assert!(chat.plan.is_visible());
+        assert!(!chat.plan.expanded);
+        assert_eq!(
+            chat.plan.active_plan().unwrap().collapsed_summary(),
+            "全部 1 项任务已完成"
+        );
+        chat.update(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+            "last",
+            ToolCallUpdateFields::new().raw_input(json!({"steps":[]})),
+        )));
+        assert!(!chat.plan.is_visible());
+    }
+
+    #[test]
+    fn invalid_or_failed_step_calls_do_not_replace_a_native_plan() {
+        let mut chat = Chat::default();
+        chat.update(SessionUpdate::Plan(Plan::new(vec![entry(
+            "已有任务",
+            PlanEntryStatus::InProgress,
+        )])));
+        for call in [
+            ToolCall::new("other", "Run update_steps")
+                .name("other")
+                .status(ToolCallStatus::Completed)
+                .raw_input(json!({"steps":[]})),
+            ToolCall::new("failed", "Run update_steps")
+                .status(ToolCallStatus::Failed)
+                .raw_input(json!({"steps":[]})),
+            ToolCall::new("partial", "Run update_steps")
+                .status(ToolCallStatus::Completed)
+                .raw_input(json!({"steps":[{"status":"done"}]})),
+        ] {
+            chat.update(SessionUpdate::ToolCall(call));
+            assert_eq!(
+                chat.plan.active_plan().unwrap().collapsed_summary(),
+                "已有任务"
+            );
+        }
     }
 
     #[test]

@@ -1,34 +1,45 @@
 use crate::{agent::Agent, antigravity, codex_chat, command};
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     process::{Command, Stdio},
     time::Duration,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Installation {
     Missing,
     Managed,
     External,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Status {
     pub installation: Installation,
+    #[serde(default)]
     pub signed_in: Option<bool>,
+    #[serde(default)]
     pub identity: Option<Identity>,
+    #[serde(default)]
     pub plan: Option<String>,
+    #[serde(default)]
     pub groups: Vec<QuotaGroup>,
+    #[serde(default)]
     pub credits: Option<String>,
+    #[serde(default)]
     pub reset_credits: u64,
+    #[serde(default)]
     pub resets: Vec<ResetCredit>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResetCredit {
     pub id: String,
     pub granted: DateTime<Utc>,
+    #[serde(default)]
     pub expires: Option<DateTime<Utc>>,
 }
 
@@ -52,6 +63,8 @@ impl ResetCredit {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum Identity {
     Email(String),
     ApiKey,
@@ -68,14 +81,18 @@ impl Identity {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct QuotaGroup {
     pub name: String,
+    #[serde(default)]
     pub windows: Vec<Quota>,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Quota {
     pub label: String,
     pub remaining: f32,
+    #[serde(default)]
     pub resets_at: Option<DateTime<Utc>>,
 }
 
@@ -305,6 +322,7 @@ pub fn status(agent: Agent) -> Status {
         }
         Agent::OpenCodeChat => probe_opencode(),
         Agent::CodeBuddyChat => probe_codebuddy(),
+        Agent::PiChat => probe_pi(),
     }
 }
 
@@ -334,6 +352,16 @@ pub fn perform(agent: Agent, action: Action) -> Result<()> {
             &command::codebuddy_npm_prefix()?,
             "@tencent-ai/codebuddy-code",
         ),
+        (Agent::PiChat, Action::Install) => npm_package(
+            "install",
+            &command::npm_global_prefix()?,
+            "@mariozechner/pi-coding-agent",
+        ),
+        (Agent::PiChat, Action::Uninstall) => npm_package(
+            "uninstall",
+            &command::pi_npm_prefix()?,
+            "@mariozechner/pi-coding-agent",
+        ),
         (Agent::CodexChat, Action::Login | Action::Logout) => {
             authenticate(&mut command::codex_command()?, action)
         }
@@ -353,6 +381,10 @@ pub fn perform(agent: Agent, action: Action) -> Result<()> {
         }
         (Agent::CodeBuddyChat, Action::Login | Action::Logout) => {
             let cmd = command::codebuddy_command()?;
+            authenticate_in_console(agent, cmd, action)
+        }
+        (Agent::PiChat, Action::Login | Action::Logout) => {
+            let cmd = command::pi_command()?;
             authenticate_in_console(agent, cmd, action)
         }
     }
@@ -599,6 +631,85 @@ fn probe_codebuddy() -> Status {
     status
 }
 
+fn pi_agent_dir() -> Option<std::path::PathBuf> {
+    if let Ok(dir) = std::env::var("PI_CODING_AGENT_DIR")
+        && !dir.trim().is_empty()
+    {
+        return Some(std::path::PathBuf::from(dir));
+    }
+    std::env::var_os("USERPROFILE").map(|h| std::path::PathBuf::from(h).join(".pi/agent"))
+}
+
+fn count_pi_custom_providers(models_json: &Value) -> usize {
+    models_json
+        .get("providers")
+        .and_then(Value::as_object)
+        .map(|obj| {
+            obj.values()
+                .filter(|v| !v.is_null() && v.as_object().is_none_or(|m| !m.is_empty()))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+fn has_pi_env_api_key() -> bool {
+    [
+        "DEEPSEEK_API_KEY",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "OPENROUTER_API_KEY",
+        "MISTRAL_API_KEY",
+        "GROQ_API_KEY",
+        "XAI_API_KEY",
+        "KIMI_API_KEY",
+        "MINIMAX_API_KEY",
+        "MINIMAX_CN_API_KEY",
+        "ZAI_API_KEY",
+        "XIAOMI_API_KEY",
+    ]
+    .iter()
+    .any(|key| std::env::var(key).is_ok_and(|val| !val.trim().is_empty()))
+}
+
+fn probe_pi() -> Status {
+    let installation = if command::executable("pi.exe").is_ok() {
+        Installation::External
+    } else if command::pi_command().is_ok() {
+        Installation::Managed
+    } else {
+        return Status::new(Installation::Missing);
+    };
+    let mut status = Status::new(installation);
+    if let Ok(cmd) = command::pi_command() {
+        status.plan = probe_cli_version(cmd);
+    }
+    let dir = pi_agent_dir();
+    let auth_count = dir
+        .as_ref()
+        .and_then(|d| command::read_json::<Value>(&d.join("auth.json")).ok())
+        .map(|json| count_opencode_auth_providers(&json))
+        .unwrap_or(0);
+    let custom_count = dir
+        .as_ref()
+        .and_then(|d| command::read_json::<Value>(&d.join("models.json")).ok())
+        .map(|json| count_pi_custom_providers(&json))
+        .unwrap_or(0);
+    let total_configured = auth_count + custom_count;
+    if total_configured > 0 {
+        status.signed_in = Some(true);
+        status.identity = Some(Identity::Label(format!(
+            "已配置 {total_configured} 个模型源"
+        )));
+    } else if has_pi_env_api_key() {
+        status.signed_in = Some(true);
+        status.identity = Some(Identity::ApiKey);
+    } else {
+        status.signed_in = Some(false);
+    }
+    status
+}
+
 fn fast_auth_snapshot(
     agent: Agent,
     codebuddy_id: Option<&str>,
@@ -648,6 +759,27 @@ fn fast_auth_snapshot(
             }
             (Some(false), None)
         }
+        Agent::PiChat => {
+            if let Some(dir) = pi_agent_dir() {
+                let auth_path = dir.join("auth.json");
+                let auth_mtime = std::fs::metadata(&auth_path)
+                    .and_then(|m| m.modified())
+                    .ok();
+                let auth_count = command::read_json::<Value>(&auth_path)
+                    .ok()
+                    .map(|json| count_opencode_auth_providers(&json))
+                    .unwrap_or(0);
+                let custom_count = command::read_json::<Value>(&dir.join("models.json"))
+                    .ok()
+                    .map(|json| count_pi_custom_providers(&json))
+                    .unwrap_or(0);
+                if auth_count + custom_count > 0 || has_pi_env_api_key() {
+                    return (Some(true), auth_mtime);
+                }
+                return (Some(false), auth_mtime);
+            }
+            (Some(has_pi_env_api_key()), None)
+        }
         _ => (None, None),
     }
 }
@@ -669,6 +801,14 @@ fn authenticate_in_console(agent: Agent, cmd: Command, action: Action) -> Result
         (Agent::OpenCodeChat, Action::Logout) => (
             "OpenCode 退出登录",
             "提示：请在终端中移除认证配置，完成后将自动刷新状态。",
+        ),
+        (Agent::PiChat, Action::Login) => (
+            "Pi 登录配置",
+            "提示：请在 Pi 终端中输入 /login 选择模型源（如 DeepSeek）完成配置，成功后将自动关闭此窗口。",
+        ),
+        (Agent::PiChat, Action::Logout) => (
+            "Pi 退出登录",
+            "提示：请在 Pi 终端中输入 /logout 移除认证配置，完成后将自动关闭此窗口。",
         ),
         _ => ("供应商认证", "请在终端中完成操作后关闭此窗口。"),
     };
@@ -854,6 +994,16 @@ mod tests {
         assert!(Agent::CodexChat.supports_quota());
         assert!(!Agent::OpenCodeChat.supports_quota());
         assert!(!Agent::CodeBuddyChat.supports_quota());
+        assert!(!Agent::PiChat.supports_quota());
+
+        let pi_models = json!({
+            "providers": {
+                "deepseek": {"baseUrl": "https://api.deepseek.com/v1"},
+                "ollama": {"baseUrl": "http://localhost:11434/v1"},
+                "empty": {}
+            }
+        });
+        assert_eq!(count_pi_custom_providers(&pi_models), 2);
     }
 
     #[test]

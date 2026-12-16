@@ -1,0 +1,1809 @@
+use crate::{
+    acp::{self, ContextUsage, Event, Input, Restore, SavedSession, TokenBreakdown},
+    attachment::Attachments,
+    command,
+    question::{Answer, AnswerValue, ChoiceOption, FieldKind, Question, QuestionField},
+    store::Conversation,
+};
+use agent_client_protocol::v1::schema::{
+    AvailableCommand, AvailableCommandsUpdate, Content, ContentBlock, ContentChunk, Diff,
+    ImageContent, SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption,
+    SessionId, SessionUpdate, StopReason, TextContent, ToolCall, ToolCallContent, ToolCallId,
+    ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+};
+use anyhow::{Context, Result, anyhow};
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicI64, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    process::{ChildStdin, Command},
+    sync::{mpsc, oneshot},
+    time::timeout,
+};
+use uuid::Uuid;
+
+const CONFIG_MODEL_ID: &str = "model";
+const CONFIG_THINKING_ID: &str = "thinking";
+
+const THINKING_LEVELS: [(&str, &str, &str); 6] = [
+    ("off", "关闭", "关闭思考推理"),
+    ("minimal", "极低", "极简推理预算"),
+    ("low", "低", "轻量推理"),
+    ("medium", "中", "均衡推理"),
+    ("high", "高", "深度推理"),
+    ("xhigh", "极高", "最高推理预算（仅部分模型支持）"),
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PiModel {
+    provider: String,
+    id: String,
+    name: String,
+    reasoning: bool,
+    context_window: Option<u64>,
+}
+
+impl PiModel {
+    fn key(&self) -> String {
+        format!("{}/{}", self.provider, self.id)
+    }
+
+    fn display_name(&self) -> String {
+        let base = if self.name.trim().is_empty() {
+            self.id.as_str()
+        } else {
+            self.name.trim()
+        };
+        if self.provider.is_empty()
+            || base
+                .to_ascii_lowercase()
+                .contains(&self.provider.to_ascii_lowercase())
+        {
+            base.to_owned()
+        } else {
+            format!("{base} ({})", self.provider)
+        }
+    }
+
+    fn description(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if !self.provider.is_empty() {
+            parts.push(self.provider.clone());
+        }
+        if let Some(ctx) = self.context_window.filter(|&w| w > 0) {
+            if ctx >= 1_000_000 {
+                parts.push(format!("{:.1}M 上下文", ctx as f64 / 1_000_000.0));
+            } else if ctx >= 1_000 {
+                parts.push(format!("{}K 上下文", ctx / 1_000));
+            } else {
+                parts.push(format!("{ctx} tokens"));
+            }
+        }
+        if self.reasoning {
+            parts.push("支持思考".into());
+        }
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UiMethod {
+    Select,
+    Confirm,
+    Input,
+    Editor,
+}
+
+struct PendingUiRequest {
+    pi_id: String,
+    method: UiMethod,
+}
+
+#[derive(Default)]
+struct RunState {
+    abort_requested: bool,
+    last_stop_reason: Option<String>,
+    last_error_message: Option<String>,
+    tool_args: HashMap<String, (String, Value)>,
+    questions: HashMap<Uuid, PendingUiRequest>,
+}
+
+enum InternalEvent {
+    AgentEnd {
+        stop_reason: StopReason,
+        error_message: Option<String>,
+    },
+    ReaderClosed,
+}
+
+type RpcWaiter = oneshot::Sender<Result<Value, String>>;
+
+struct PiRpc {
+    stdin: Arc<tokio::sync::Mutex<ChildStdin>>,
+    next_id: AtomicI64,
+    pending: Arc<Mutex<HashMap<String, RpcWaiter>>>,
+}
+
+impl PiRpc {
+    fn new(stdin: ChildStdin) -> Self {
+        Self {
+            stdin: Arc::new(tokio::sync::Mutex::new(stdin)),
+            next_id: AtomicI64::new(1),
+            pending: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    async fn send_json(&self, value: &Value) -> Result<()> {
+        let mut line = serde_json::to_string(value)?;
+        line.push('\n');
+        let mut stdin = self.stdin.lock().await;
+        stdin.write_all(line.as_bytes()).await?;
+        stdin.flush().await?;
+        Ok(())
+    }
+
+    async fn request(&self, mut command: Value, limit: Duration) -> Result<Value> {
+        let id = format!("yi-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
+        let cmd_name = command
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("command")
+            .to_owned();
+        if let Some(obj) = command.as_object_mut() {
+            obj.insert("id".into(), Value::String(id.clone()));
+        }
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().unwrap().insert(id.clone(), tx);
+        if let Err(error) = self.send_json(&command).await {
+            self.pending.lock().unwrap().remove(&id);
+            return Err(error);
+        }
+        match timeout(limit, rx).await {
+            Ok(Ok(Ok(value))) => Ok(value),
+            Ok(Ok(Err(message))) => Err(anyhow!("{message}")),
+            Ok(Err(_)) => Err(anyhow!("Pi 服务在响应 {cmd_name} 前已退出")),
+            Err(_) => {
+                self.pending.lock().unwrap().remove(&id);
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("等待 Pi {cmd_name} 响应超时"),
+                )
+                .into())
+            }
+        }
+    }
+}
+
+pub(crate) async fn connect(
+    task: Conversation,
+    directory: PathBuf,
+    commands: async_channel::Receiver<Input>,
+    events: &async_channel::Sender<Event>,
+    host: Option<&acp::ChatHost>,
+) -> Result<()> {
+    let (cwd, canonical) = acp::resolve_cwd(&task, &directory)?;
+    let mut command = command::pi_command()?;
+    command.args(["--mode", "rpc"]);
+    if let Some(saved) = &task.acp {
+        let target = saved.id.0.as_ref();
+        if !target.trim().is_empty() {
+            command.args(["--session", target]);
+        }
+    }
+    if let Some(host) = host {
+        host.cli.configure(&mut command);
+    }
+
+    let job = command::process_job().context("无法创建 Pi 进程作业")?;
+    let mut child = Command::from(command)
+        .current_dir(&cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("无法启动 Pi RPC 进程")?;
+    command::assign_job(&job, child.raw_handle().context("Pi 进程已退出")?)
+        .context("无法将 Pi 进程绑定到会话生命周期")?;
+
+    let stdin = child.stdin.take().context("Pi 缺少标准输入")?;
+    let stdout = child.stdout.take().context("Pi 缺少标准输出")?;
+    let stderr = child.stderr.take();
+
+    let stderr_tail = Arc::new(Mutex::new(VecDeque::<String>::with_capacity(24)));
+    let stderr_handle = stderr.map(|stream| {
+        let tail = stderr_tail.clone();
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(stream);
+            let mut buf = Vec::new();
+            loop {
+                buf.clear();
+                match reader.read_until(b'\n', &mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let line = String::from_utf8_lossy(&buf)
+                            .trim_end_matches(['\r', '\n'])
+                            .trim()
+                            .to_owned();
+                        if !line.is_empty() {
+                            let mut guard = tail.lock().unwrap();
+                            if guard.len() >= 20 {
+                                guard.pop_front();
+                            }
+                            guard.push_back(line);
+                        }
+                    }
+                }
+            }
+        })
+    });
+
+    let rpc = Arc::new(PiRpc::new(stdin));
+    let state = Arc::new(Mutex::new(RunState::default()));
+    let (internal_tx, mut internal_rx) = mpsc::unbounded_channel::<InternalEvent>();
+
+    let reader_rpc = rpc.clone();
+    let reader_state = state.clone();
+    let reader_events = events.clone();
+    let reader_cwd = cwd.clone();
+    let reader_internal = internal_tx.clone();
+    let reader_handle = tokio::spawn(async move {
+        let mut reader = BufReader::new(stdout);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let line = trim_jsonl_line(&buf);
+                    if line.is_empty() {
+                        continue;
+                    }
+                    let Ok(msg) = serde_json::from_str::<Value>(line) else {
+                        continue;
+                    };
+                    if msg.get("type").and_then(Value::as_str) == Some("response") {
+                        if let Some(id) = msg.get("id").and_then(Value::as_str)
+                            && let Some(tx) = reader_rpc.pending.lock().unwrap().remove(id)
+                        {
+                            if msg.get("success").and_then(Value::as_bool) == Some(true) {
+                                let _ = tx.send(Ok(msg.get("data").cloned().unwrap_or(Value::Null)));
+                            } else {
+                                let err = msg
+                                    .get("error")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("Pi 命令执行失败")
+                                    .to_owned();
+                                let _ = tx.send(Err(err));
+                            }
+                        }
+                        continue;
+                    }
+                    handle_event(
+                        &msg,
+                        &reader_cwd,
+                        &reader_state,
+                        &reader_events,
+                        &reader_internal,
+                    );
+                }
+            }
+        }
+        let waiters: Vec<_> = reader_rpc
+            .pending
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, tx)| tx)
+            .collect();
+        for tx in waiters {
+            let _ = tx.send(Err("Pi 进程已退出".into()));
+        }
+        let _ = reader_internal.send(InternalEvent::ReaderClosed);
+    });
+
+    let init_result: Result<(Value, Value, Result<Value>)> = async {
+        let (st, models, cmds) = tokio::join!(
+            rpc.request(json!({"type": "get_state"}), Duration::from_secs(20)),
+            rpc.request(
+                json!({"type": "get_available_models"}),
+                Duration::from_secs(20)
+            ),
+            rpc.request(json!({"type": "get_commands"}), Duration::from_secs(10)),
+        );
+        Ok((st?, models?, cmds))
+    }
+    .await;
+
+    let (state_data, models_data, commands_res) = match init_result {
+        Ok(triple) => triple,
+        Err(error) => {
+            reader_handle.abort();
+            if let Some(h) = stderr_handle {
+                h.abort();
+            }
+            let _ = child.start_kill();
+            let detail = format_stderr_tail(&stderr_tail);
+            if detail.is_empty() {
+                return Err(error.context("初始化 Pi RPC 会话失败"));
+            }
+            return Err(anyhow!("初始化 Pi RPC 会话失败：{error:#}\n{detail}"));
+        }
+    };
+
+    let session_key = state_data
+        .get("sessionFile")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            state_data
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        })
+        .map(str::to_owned)
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+    if task.acp.is_none() && !task.name.trim().is_empty() {
+        let _ = rpc
+            .request(
+                json!({"type": "set_session_name", "name": task.name}),
+                Duration::from_secs(5),
+            )
+            .await;
+    }
+
+    let mut saw_cli_prefix = false;
+    if task.acp.is_some() {
+        if let Ok(messages_data) = rpc
+            .request(json!({"type": "get_messages"}), Duration::from_secs(20))
+            .await
+            && let Some(messages) = messages_data.get("messages").and_then(Value::as_array)
+            && !messages.is_empty()
+        {
+            saw_cli_prefix = replay_messages(messages, &cwd, events);
+            let _ = events.try_send(Event::HistoryLoaded);
+        }
+        if let Ok(stats) = rpc
+            .request(
+                json!({"type": "get_session_stats"}),
+                Duration::from_secs(10),
+            )
+            .await
+            && let Some(usage) = parse_session_stats_usage(&stats)
+        {
+            let _ = events.try_send(Event::Usage(usage));
+        }
+    }
+
+    if let Ok(cmds_data) = commands_res {
+        let available = parse_commands(&cmds_data);
+        if !available.is_empty() {
+            let _ = events.try_send(Event::Update(Box::new(
+                SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(available)),
+            )));
+        }
+    }
+
+    let models = parse_models(&models_data);
+    let mut current_model = parse_model_key(state_data.get("model")).or_else(|| {
+        models.first().map(PiModel::key)
+    });
+    let mut current_thinking = state_data
+        .get("thinkingLevel")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| "off".to_owned());
+
+    let saved = SavedSession {
+        id: SessionId::new(session_key),
+        cwd: canonical,
+    };
+    let config = build_config_options(&models, current_model.as_deref(), &current_thinking);
+    let _ = events.try_send(Event::Ready(
+        saved,
+        Restore::Load,
+        (!config.is_empty()).then_some(config),
+    ));
+
+    let mut pending_host = if saw_cli_prefix { None } else { host };
+
+    loop {
+        tokio::select! {
+            internal = internal_rx.recv() => {
+                match internal {
+                    Some(InternalEvent::AgentEnd { stop_reason, error_message }) => {
+                        if let Ok(stats) = rpc
+                            .request(json!({"type": "get_session_stats"}), Duration::from_secs(10))
+                            .await
+                            && let Some(usage) = parse_session_stats_usage(&stats)
+                        {
+                            let _ = events.try_send(Event::Usage(usage));
+                        }
+                        if let Some(err) = error_message {
+                            let _ = events.try_send(Event::PromptError(format_pi_error(&err)));
+                        }
+                        let _ = events.try_send(Event::End(stop_reason));
+                    }
+                    Some(InternalEvent::ReaderClosed) | None => {
+                        let detail = format_stderr_tail(&stderr_tail);
+                        let msg = if detail.is_empty() {
+                            "Pi 进程已意外退出".to_owned()
+                        } else {
+                            format!("Pi 进程已意外退出：{detail}")
+                        };
+                        let _ = events.try_send(Event::Disconnected(msg));
+                        break;
+                    }
+                }
+            }
+            command = commands.recv() => {
+                let Ok(input) = command else {
+                    break;
+                };
+                match input {
+                    Input::Prompt(text, attachments) => {
+                        let (mut message, images) = build_pi_prompt(&text, &attachments);
+                        let mut injected_prompt = None;
+                        if let Some(host) = pending_host {
+                            let Some(memory) = host.read_memory(events) else {
+                                let _ = events.try_send(Event::End(StopReason::EndTurn));
+                                continue;
+                            };
+                            let prefix = host.cli.prompt_prefix(&memory);
+                            message = format!("{prefix}{message}");
+                            injected_prompt = Some(prefix);
+                        }
+                        let mut payload = json!({
+                            "type": "prompt",
+                            "message": message,
+                        });
+                        if !images.is_empty() {
+                            payload["images"] = Value::Array(images);
+                        }
+                        match rpc.request(payload, Duration::from_secs(30)).await {
+                            Ok(_) => {
+                                if let Some(prefix) = injected_prompt {
+                                    let _ = events.try_send(Event::InjectedPrompt(prefix));
+                                    pending_host = None;
+                                }
+                            }
+                            Err(error) => {
+                                let _ = events.try_send(Event::PromptError(format_pi_error(&format!("{error:#}"))));
+                                let _ = events.try_send(Event::End(StopReason::EndTurn));
+                            }
+                        }
+                    }
+                    Input::Steer { entry, text, attachments } => {
+                        let (message, images) = build_pi_prompt(&text, &attachments);
+                        let mut payload = json!({
+                            "type": "steer",
+                            "message": message,
+                        });
+                        if !images.is_empty() {
+                            payload["images"] = Value::Array(images);
+                        }
+                        let result = rpc
+                            .request(payload, Duration::from_secs(15))
+                            .await
+                            .map(|_| ())
+                            .map_err(|error| format!("{error:#}"));
+                        let _ = events.try_send(Event::SteerResult(entry, result));
+                    }
+                    Input::SetConfig(id, value, category) => {
+                        let outcome = if id.0.as_ref() == CONFIG_MODEL_ID
+                            || category == SessionConfigOptionCategory::Model
+                        {
+                            let (provider, model_id) =
+                                resolve_model_target(&models, value.0.as_ref());
+                            match (provider, model_id) {
+                                (Some(provider), Some(model_id)) => {
+                                    match rpc
+                                        .request(
+                                            json!({
+                                                "type": "set_model",
+                                                "provider": provider,
+                                                "modelId": model_id,
+                                            }),
+                                            Duration::from_secs(15),
+                                        )
+                                        .await
+                                    {
+                                        Ok(resp) => {
+                                            current_model = parse_model_key(Some(&resp))
+                                                .or_else(|| Some(format!("{provider}/{model_id}")));
+                                            if let Ok(st) = rpc
+                                                .request(
+                                                    json!({"type": "get_state"}),
+                                                    Duration::from_secs(10),
+                                                )
+                                                .await
+                                                && let Some(level) =
+                                                    st.get("thinkingLevel").and_then(Value::as_str)
+                                            {
+                                                current_thinking = level.to_owned();
+                                            }
+                                            Ok(build_config_options(
+                                                &models,
+                                                current_model.as_deref(),
+                                                &current_thinking,
+                                            ))
+                                        }
+                                        Err(error) => Err(format_pi_error(&format!("{error:#}"))),
+                                    }
+                                }
+                                _ => Err(format!("无效的模型标识：{}", value.0)),
+                            }
+                        } else if id.0.as_ref() == CONFIG_THINKING_ID
+                            || category == SessionConfigOptionCategory::ThoughtLevel
+                        {
+                            match rpc
+                                .request(
+                                    json!({
+                                        "type": "set_thinking_level",
+                                        "level": value.0.as_ref(),
+                                    }),
+                                    Duration::from_secs(10),
+                                )
+                                .await
+                            {
+                                Ok(_) => {
+                                    current_thinking = value.0.to_string();
+                                    Ok(build_config_options(
+                                        &models,
+                                        current_model.as_deref(),
+                                        &current_thinking,
+                                    ))
+                                }
+                                Err(error) => Err(format_pi_error(&format!("{error:#}"))),
+                            }
+                        } else {
+                            Ok(build_config_options(
+                                &models,
+                                current_model.as_deref(),
+                                &current_thinking,
+                            ))
+                        };
+                        let _ = events.try_send(Event::ConfigSet(outcome));
+                    }
+                    Input::Cancel => {
+                        state.lock().unwrap().abort_requested = true;
+                        let _ = rpc
+                            .request(json!({"type": "abort"}), Duration::from_secs(10))
+                            .await;
+                    }
+                    Input::Decide(token, _) => {
+                        let _ = events.try_send(Event::PermissionClosed(token));
+                    }
+                    Input::Answer(token, answer) => {
+                        let pending = state.lock().unwrap().questions.remove(&token);
+                        if let Some(req) = pending {
+                            let response = build_extension_ui_response(&req, &answer);
+                            let _ = rpc.send_json(&response).await;
+                        }
+                        let _ = events.try_send(Event::QuestionClosed(token));
+                    }
+                }
+            }
+        }
+    }
+
+    reader_handle.abort();
+    if let Some(h) = stderr_handle {
+        h.abort();
+    }
+    let _ = child.start_kill();
+    Ok(())
+}
+
+fn trim_jsonl_line(buf: &[u8]) -> &str {
+    let mut slice = buf;
+    if slice.ends_with(b"\n") {
+        slice = &slice[..slice.len() - 1];
+    }
+    if slice.ends_with(b"\r") {
+        slice = &slice[..slice.len() - 1];
+    }
+    std::str::from_utf8(slice).unwrap_or("").trim()
+}
+
+fn format_stderr_tail(tail: &Arc<Mutex<VecDeque<String>>>) -> String {
+    let guard = tail.lock().unwrap();
+    guard.iter().cloned().collect::<Vec<_>>().join("\n")
+}
+
+fn format_pi_error(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("no api key")
+        || lower.contains("api key")
+            && (lower.contains("missing")
+                || lower.contains("not found")
+                || lower.contains("invalid")
+                || lower.contains("required"))
+        || lower.contains("401")
+        || lower.contains("unauthorized")
+    {
+        format!("Pi 尚未完成模型认证或 API Key 无效（{raw}）。请点击「立即登录」在终端输入 /login 或配置环境变量后重试。")
+    } else {
+        raw.to_owned()
+    }
+}
+
+fn build_pi_prompt(text: &str, attachments: &Attachments) -> (String, Vec<Value>) {
+    let message = attachments.prompt_text(text).into_owned();
+    let images = attachments
+        .images
+        .iter()
+        .map(|image| {
+            json!({
+                "type": "image",
+                "data": image.data,
+                "mimeType": image.mime_type,
+            })
+        })
+        .collect();
+    (message, images)
+}
+
+fn parse_model_key(value: Option<&Value>) -> Option<String> {
+    let obj = value?.as_object()?;
+    let id = obj.get("id")?.as_str()?.trim();
+    if id.is_empty() {
+        return None;
+    }
+    let provider = obj
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if provider.is_empty() {
+        Some(id.to_owned())
+    } else {
+        Some(format!("{provider}/{id}"))
+    }
+}
+
+fn parse_models(data: &Value) -> Vec<PiModel> {
+    let Some(list) = data.get("models").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    let mut models = Vec::new();
+    for item in list {
+        let Some(id) = item.get("id").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        if id.is_empty() {
+            continue;
+        }
+        let provider = item
+            .get("provider")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned();
+        let key = if provider.is_empty() {
+            id.to_owned()
+        } else {
+            format!("{provider}/{id}")
+        };
+        if !seen.insert(key) {
+            continue;
+        }
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(id)
+            .to_owned();
+        let reasoning = item
+            .get("reasoning")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let context_window = item.get("contextWindow").and_then(Value::as_u64);
+        models.push(PiModel {
+            provider,
+            id: id.to_owned(),
+            name,
+            reasoning,
+            context_window,
+        });
+    }
+    models
+}
+
+fn resolve_model_target(models: &[PiModel], value: &str) -> (Option<String>, Option<String>) {
+    let trimmed = value.trim();
+    if let Some(model) = models.iter().find(|m| m.key() == trimmed || m.id == trimmed) {
+        return (Some(model.provider.clone()), Some(model.id.clone()));
+    }
+    if let Some((provider, model_id)) = trimmed.split_once('/') {
+        let provider = provider.trim();
+        let model_id = model_id.trim();
+        if !provider.is_empty() && !model_id.is_empty() {
+            return (Some(provider.to_owned()), Some(model_id.to_owned()));
+        }
+    }
+    (None, None)
+}
+
+fn build_config_options(
+    models: &[PiModel],
+    current_model: Option<&str>,
+    current_thinking: &str,
+) -> Vec<SessionConfigOption> {
+    let mut options = Vec::new();
+    let mut model_choices: Vec<SessionConfigSelectOption> = models
+        .iter()
+        .map(|model| {
+            let mut choice =
+                SessionConfigSelectOption::new(model.key(), model.display_name());
+            if let Some(desc) = model.description() {
+                choice = choice.description(desc);
+            }
+            choice
+        })
+        .collect();
+
+    if let Some(active) = current_model.filter(|s| !s.is_empty())
+        && !models.iter().any(|m| m.key() == active)
+    {
+        model_choices.insert(
+            0,
+            SessionConfigSelectOption::new(active.to_owned(), active.to_owned()),
+        );
+    }
+
+    if !model_choices.is_empty() {
+        let active_value = current_model
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| model_choices[0].value.0.to_string());
+        options.push(
+            SessionConfigOption::select(CONFIG_MODEL_ID, "模型", active_value, model_choices)
+                .category(SessionConfigOptionCategory::Model),
+        );
+    }
+
+    let supports_reasoning = current_model
+        .and_then(|active| models.iter().find(|m| m.key() == active))
+        .map(|m| m.reasoning)
+        .unwrap_or(true);
+    if supports_reasoning {
+        let active_thinking = if THINKING_LEVELS
+            .iter()
+            .any(|(id, _, _)| *id == current_thinking)
+        {
+            current_thinking
+        } else {
+            "off"
+        };
+        let choices = THINKING_LEVELS
+            .iter()
+            .map(|(id, label, desc)| {
+                SessionConfigSelectOption::new(*id, *label).description(*desc)
+            })
+            .collect::<Vec<_>>();
+        options.push(
+            SessionConfigOption::select(
+                CONFIG_THINKING_ID,
+                "思考强度",
+                active_thinking.to_owned(),
+                choices,
+            )
+            .category(SessionConfigOptionCategory::ThoughtLevel),
+        );
+    }
+
+    options
+}
+
+fn parse_commands(data: &Value) -> Vec<AvailableCommand> {
+    let Some(list) = data.get("commands").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    let mut commands = Vec::new();
+    for entry in list {
+        let Some(name) = entry
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if !seen.insert(name.to_owned()) {
+            continue;
+        }
+        let description = entry
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        commands.push(AvailableCommand::new(name.to_owned(), description.to_owned()));
+    }
+    commands
+}
+
+fn parse_session_stats_usage(stats: &Value) -> Option<ContextUsage> {
+    let mut usage = ContextUsage::default();
+    if let Some(ctx) = stats.get("contextUsage").and_then(Value::as_object) {
+        usage.context_used = ctx.get("tokens").and_then(Value::as_u64);
+        usage.context_size = ctx.get("contextWindow").and_then(Value::as_u64);
+    }
+    if let Some(tokens) = stats.get("tokens").and_then(Value::as_object) {
+        let input = tokens.get("input").and_then(Value::as_u64).unwrap_or(0);
+        let output = tokens.get("output").and_then(Value::as_u64).unwrap_or(0);
+        let cached_input = tokens.get("cacheRead").and_then(Value::as_u64).unwrap_or(0);
+        let cache_write = tokens.get("cacheWrite").and_then(Value::as_u64).unwrap_or(0);
+        let total = tokens
+            .get("total")
+            .and_then(Value::as_u64)
+            .unwrap_or(input + output + cached_input + cache_write);
+        if total > 0 {
+            usage.total = Some(TokenBreakdown {
+                total,
+                input,
+                cached_input,
+                cache_write,
+                output,
+                reasoning: 0,
+            });
+        }
+    }
+    if let Some(cost) = stats.get("cost").and_then(Value::as_f64).filter(|&c| c > 0.0) {
+        usage.cost_amount = Some(cost);
+        usage.cost_currency = Some("USD".into());
+    }
+    if usage.context_used.is_some()
+        || usage.context_size.is_some()
+        || usage.total.is_some()
+        || usage.cost_amount.is_some()
+    {
+        Some(usage)
+    } else {
+        None
+    }
+}
+
+fn parse_message_usage(message: &Value) -> Option<ContextUsage> {
+    let raw = message.get("usage")?.as_object()?;
+    let input = raw.get("input").and_then(Value::as_u64).unwrap_or(0);
+    let output = raw.get("output").and_then(Value::as_u64).unwrap_or(0);
+    let cached_input = raw.get("cacheRead").and_then(Value::as_u64).unwrap_or(0);
+    let cache_write = raw.get("cacheWrite").and_then(Value::as_u64).unwrap_or(0);
+    let total = raw
+        .get("totalTokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(input + output + cached_input + cache_write);
+    if total == 0 {
+        return None;
+    }
+    Some(ContextUsage {
+        last: Some(TokenBreakdown {
+            total,
+            input,
+            cached_input,
+            cache_write,
+            output,
+            reasoning: 0,
+        }),
+        ..ContextUsage::default()
+    })
+}
+
+fn handle_event(
+    msg: &Value,
+    cwd: &Path,
+    state: &Arc<Mutex<RunState>>,
+    events: &async_channel::Sender<Event>,
+    internal_tx: &mpsc::UnboundedSender<InternalEvent>,
+) {
+    let Some(kind) = msg.get("type").and_then(Value::as_str) else {
+        return;
+    };
+    match kind {
+        "agent_start" => {
+            let mut st = state.lock().unwrap();
+            st.abort_requested = false;
+            st.last_stop_reason = None;
+            st.last_error_message = None;
+            st.tool_args.clear();
+        }
+        "message_update" => {
+            let Some(delta_event) = msg.get("assistantMessageEvent") else {
+                return;
+            };
+            let Some(delta_type) = delta_event.get("type").and_then(Value::as_str) else {
+                return;
+            };
+            match delta_type {
+                "text_delta" => {
+                    if let Some(delta) = delta_event.get("delta").and_then(Value::as_str)
+                        && !delta.is_empty()
+                    {
+                        let _ = events.try_send(Event::Update(Box::new(
+                            SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                                ContentBlock::Text(TextContent::new(delta)),
+                            )),
+                        )));
+                    }
+                }
+                "thinking_delta" => {
+                    if let Some(delta) = delta_event.get("delta").and_then(Value::as_str)
+                        && !delta.is_empty()
+                    {
+                        let _ = events.try_send(Event::Update(Box::new(
+                            SessionUpdate::AgentThoughtChunk(ContentChunk::new(
+                                ContentBlock::Text(TextContent::new(delta)),
+                            )),
+                        )));
+                    }
+                }
+                "done" => {
+                    if let Some(reason) = delta_event.get("reason").and_then(Value::as_str) {
+                        state.lock().unwrap().last_stop_reason = Some(reason.to_owned());
+                    }
+                }
+                "error" => {
+                    let mut st = state.lock().unwrap();
+                    if let Some(reason) = delta_event.get("reason").and_then(Value::as_str) {
+                        st.last_stop_reason = Some(reason.to_owned());
+                    }
+                    if let Some(err) = delta_event
+                        .pointer("/error/errorMessage")
+                        .or_else(|| delta_event.get("errorMessage"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        st.last_error_message = Some(err.to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+        "message_end" => {
+            if let Some(message) = msg.get("message")
+                && message.get("role").and_then(Value::as_str) == Some("assistant")
+            {
+                let mut st = state.lock().unwrap();
+                if let Some(reason) = message.get("stopReason").and_then(Value::as_str) {
+                    st.last_stop_reason = Some(reason.to_owned());
+                }
+                if let Some(err) = message
+                    .get("errorMessage")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    st.last_error_message = Some(err.to_owned());
+                }
+                drop(st);
+                if let Some(usage) = parse_message_usage(message) {
+                    let _ = events.try_send(Event::Usage(usage));
+                }
+            }
+        }
+        "tool_execution_start" => {
+            let Some(call_id) = msg.get("toolCallId").and_then(Value::as_str) else {
+                return;
+            };
+            let tool_name = msg
+                .get("toolName")
+                .and_then(Value::as_str)
+                .unwrap_or("tool");
+            let args = msg.get("args").cloned().unwrap_or(Value::Null);
+            state
+                .lock()
+                .unwrap()
+                .tool_args
+                .insert(call_id.to_owned(), (tool_name.to_owned(), args.clone()));
+            let call = build_tool_call(call_id, tool_name, &args, cwd, ToolCallStatus::InProgress);
+            let _ = events.try_send(Event::Update(Box::new(SessionUpdate::ToolCall(call))));
+        }
+        "tool_execution_update" => {
+            let Some(call_id) = msg.get("toolCallId").and_then(Value::as_str) else {
+                return;
+            };
+            let partial_text = msg
+                .get("partialResult")
+                .map(extract_tool_result_text)
+                .unwrap_or_default();
+            if partial_text.is_empty() {
+                return;
+            }
+            let fields = ToolCallUpdateFields::new()
+                .status(ToolCallStatus::InProgress)
+                .content(vec![ToolCallContent::Content(Content::new(
+                    ContentBlock::Text(TextContent::new(partial_text)),
+                ))]);
+            let _ = events.try_send(Event::Update(Box::new(SessionUpdate::ToolCallUpdate(
+                ToolCallUpdate::new(ToolCallId::new(call_id), fields),
+            ))));
+        }
+        "tool_execution_end" => {
+            let Some(call_id) = msg.get("toolCallId").and_then(Value::as_str) else {
+                return;
+            };
+            let fallback_name = msg
+                .get("toolName")
+                .and_then(Value::as_str)
+                .unwrap_or("tool");
+            let (tool_name, args) = state
+                .lock()
+                .unwrap()
+                .tool_args
+                .remove(call_id)
+                .unwrap_or_else(|| (fallback_name.to_owned(), Value::Null));
+            let is_error = msg.get("isError").and_then(Value::as_bool).unwrap_or(false);
+            let result = msg.get("result").cloned().unwrap_or(Value::Null);
+            let update = build_tool_call_end_update(
+                call_id,
+                &tool_name,
+                &args,
+                &result,
+                is_error,
+                cwd,
+            );
+            let _ = events.try_send(Event::Update(Box::new(SessionUpdate::ToolCallUpdate(
+                update,
+            ))));
+        }
+        "agent_end" => {
+            let mut st = state.lock().unwrap();
+            let last_assistant = msg
+                .get("messages")
+                .and_then(Value::as_array)
+                .and_then(|arr| {
+                    arr.iter()
+                        .rev()
+                        .find(|m| m.get("role").and_then(Value::as_str) == Some("assistant"))
+                });
+            let stop_str = last_assistant
+                .and_then(|m| m.get("stopReason").and_then(Value::as_str))
+                .map(str::to_owned)
+                .or_else(|| st.last_stop_reason.take());
+            let error_message = last_assistant
+                .and_then(|m| m.get("errorMessage").and_then(Value::as_str))
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+                .or_else(|| st.last_error_message.take());
+            let aborted = st.abort_requested || stop_str.as_deref() == Some("aborted");
+            st.abort_requested = false;
+            drop(st);
+
+            let stop_reason = if aborted {
+                StopReason::Cancelled
+            } else if stop_str.as_deref() == Some("length") {
+                StopReason::MaxTokens
+            } else {
+                StopReason::EndTurn
+            };
+            let error_to_report = if aborted { None } else { error_message };
+            let _ = internal_tx.send(InternalEvent::AgentEnd {
+                stop_reason,
+                error_message: error_to_report,
+            });
+        }
+        "extension_ui_request" => {
+            let Some(pi_id) = msg.get("id").and_then(Value::as_str) else {
+                return;
+            };
+            let Some(method) = msg.get("method").and_then(Value::as_str) else {
+                return;
+            };
+            if let Some((ui_method, question)) = parse_extension_ui_question(method, msg) {
+                let token = Uuid::new_v4();
+                state.lock().unwrap().questions.insert(
+                    token,
+                    PendingUiRequest {
+                        pi_id: pi_id.to_owned(),
+                        method: ui_method,
+                    },
+                );
+                let _ = events.try_send(Event::Question(token, question));
+            } else if method == "notify"
+                && msg.get("notifyType").and_then(Value::as_str) == Some("error")
+                && let Some(text) = msg.get("message").and_then(Value::as_str)
+                && !text.trim().is_empty()
+            {
+                let _ = events.try_send(Event::PromptError(text.to_owned()));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn tool_kind(name: &str) -> ToolKind {
+    match name.to_ascii_lowercase().as_str() {
+        "read" => ToolKind::Read,
+        "edit" | "write" => ToolKind::Edit,
+        "bash" | "shell" => ToolKind::Execute,
+        "grep" | "find" | "ls" | "glob" => ToolKind::Search,
+        "fetch" | "web_fetch" | "web_search" => ToolKind::Fetch,
+        _ => ToolKind::Other,
+    }
+}
+
+fn tool_arg_path<'a>(args: &'a Value) -> Option<&'a str> {
+    args.get("path")
+        .or_else(|| args.get("file_path"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn resolve_tool_path(raw: &str, cwd: &Path) -> PathBuf {
+    let path = PathBuf::from(raw);
+    if path.is_absolute() {
+        path
+    } else {
+        cwd.join(path)
+    }
+}
+
+fn tool_title(name: &str, args: &Value, cwd: &Path) -> String {
+    match name.to_ascii_lowercase().as_str() {
+        "bash" | "shell" => args
+            .get("command")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.lines().next().unwrap_or(s).to_owned())
+            .unwrap_or_else(|| "Run bash".into()),
+        "read" | "edit" | "write" => tool_arg_path(args)
+            .map(|raw| format!("File {}", resolve_tool_path(raw, cwd).display()))
+            .unwrap_or_else(|| format!("Run {name}")),
+        "grep" => {
+            let pattern = args.get("pattern").and_then(Value::as_str).unwrap_or("");
+            if pattern.is_empty() {
+                "Grep".into()
+            } else {
+                format!("Grep {pattern}")
+            }
+        }
+        "find" => {
+            let pattern = args.get("pattern").and_then(Value::as_str).unwrap_or("");
+            if pattern.is_empty() {
+                "Find files".into()
+            } else {
+                format!("Find {pattern}")
+            }
+        }
+        "ls" => tool_arg_path(args)
+            .map(|p| format!("List {p}"))
+            .unwrap_or_else(|| "List directory".into()),
+        _ => format!("Run {name}"),
+    }
+}
+
+fn build_tool_call(
+    call_id: &str,
+    tool_name: &str,
+    args: &Value,
+    cwd: &Path,
+    status: ToolCallStatus,
+) -> ToolCall {
+    let mut call = ToolCall::new(ToolCallId::new(call_id), tool_title(tool_name, args, cwd))
+        .kind(tool_kind(tool_name))
+        .status(status);
+    if !args.is_null() {
+        call = call.raw_input(args.clone());
+    }
+    if let Some(raw_path) = tool_arg_path(args) {
+        let mut loc = ToolCallLocation::new(resolve_tool_path(raw_path, cwd));
+        if let Some(offset) = args.get("offset").and_then(Value::as_u64) {
+            loc = loc.line(offset as u32);
+        }
+        call = call.locations(vec![loc]);
+    }
+    call
+}
+
+fn extract_tool_result_text(result: &Value) -> String {
+    if let Some(text) = result.as_str() {
+        return text.to_owned();
+    }
+    let Some(blocks) = result.get("content").and_then(Value::as_array) else {
+        return String::new();
+    };
+    let mut out = Vec::new();
+    for block in blocks {
+        if block.get("type").and_then(Value::as_str) == Some("text")
+            && let Some(text) = block.get("text").and_then(Value::as_str)
+            && !text.is_empty()
+        {
+            out.push(text);
+        }
+    }
+    out.join("\n")
+}
+
+fn build_tool_diffs(tool_name: &str, args: &Value, cwd: &Path) -> Vec<ToolCallContent> {
+    let Some(raw_path) = tool_arg_path(args) else {
+        return Vec::new();
+    };
+    let path = resolve_tool_path(raw_path, cwd);
+    match tool_name.to_ascii_lowercase().as_str() {
+        "edit" => {
+            let mut diffs = Vec::new();
+            if let Some(edits) = args.get("edits").and_then(Value::as_array) {
+                for edit in edits {
+                    if let (Some(old_text), Some(new_text)) = (
+                        edit.get("oldText").and_then(Value::as_str),
+                        edit.get("newText").and_then(Value::as_str),
+                    ) {
+                        diffs.push(ToolCallContent::Diff(
+                            Diff::new(path.clone(), new_text).old_text(old_text),
+                        ));
+                    }
+                }
+            }
+            if diffs.is_empty()
+                && let (Some(old_text), Some(new_text)) = (
+                    args.get("oldText").and_then(Value::as_str),
+                    args.get("newText").and_then(Value::as_str),
+                )
+            {
+                diffs.push(ToolCallContent::Diff(
+                    Diff::new(path, new_text).old_text(old_text),
+                ));
+            }
+            diffs
+        }
+        "write" => {
+            if let Some(content) = args.get("content").and_then(Value::as_str) {
+                vec![ToolCallContent::Diff(Diff::new(path, content))]
+            } else {
+                Vec::new()
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn build_tool_call_end_update(
+    call_id: &str,
+    tool_name: &str,
+    args: &Value,
+    result: &Value,
+    is_error: bool,
+    cwd: &Path,
+) -> ToolCallUpdate {
+    let status = if is_error {
+        ToolCallStatus::Failed
+    } else {
+        ToolCallStatus::Completed
+    };
+    let mut fields = ToolCallUpdateFields::new().status(status);
+    if !result.is_null() {
+        fields = fields.raw_output(result.clone());
+    }
+    let mut contents = if !is_error {
+        build_tool_diffs(tool_name, args, cwd)
+    } else {
+        Vec::new()
+    };
+    let text = extract_tool_result_text(result);
+    if !text.is_empty() && (contents.is_empty() || is_error) {
+        contents.push(ToolCallContent::Content(Content::new(ContentBlock::Text(
+            TextContent::new(text),
+        ))));
+    }
+    if !contents.is_empty() {
+        fields = fields.content(contents);
+    }
+    ToolCallUpdate::new(ToolCallId::new(call_id), fields)
+}
+
+fn replay_messages(
+    messages: &[Value],
+    cwd: &Path,
+    events: &async_channel::Sender<Event>,
+) -> bool {
+    let mut saw_cli_prefix = false;
+    let mut tool_calls: HashMap<String, (String, Value)> = HashMap::new();
+    let mut resolved_tools: HashSet<String> = HashSet::new();
+
+    for msg in messages {
+        let Some(role) = msg.get("role").and_then(Value::as_str) else {
+            continue;
+        };
+        match role {
+            "user" => {
+                if let Some(text) = msg.get("content").and_then(Value::as_str) {
+                    if emit_replayed_user_text(text, events) {
+                        saw_cli_prefix = true;
+                    }
+                } else if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
+                    for block in blocks {
+                        match block.get("type").and_then(Value::as_str) {
+                            Some("text") => {
+                                if let Some(text) = block.get("text").and_then(Value::as_str)
+                                    && emit_replayed_user_text(text, events)
+                                {
+                                    saw_cli_prefix = true;
+                                }
+                            }
+                            Some("image") => {
+                                if let (Some(data), Some(mime)) = (
+                                    block.get("data").and_then(Value::as_str),
+                                    block.get("mimeType").and_then(Value::as_str),
+                                ) {
+                                    let _ = events.try_send(Event::Update(Box::new(
+                                        SessionUpdate::UserMessageChunk(ContentChunk::new(
+                                            ContentBlock::Image(ImageContent::new(data, mime)),
+                                        )),
+                                    )));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            "assistant" => {
+                if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
+                    for block in blocks {
+                        match block.get("type").and_then(Value::as_str) {
+                            Some("thinking") => {
+                                if let Some(thought) =
+                                    block.get("thinking").and_then(Value::as_str)
+                                    && !thought.is_empty()
+                                {
+                                    let _ = events.try_send(Event::Update(Box::new(
+                                        SessionUpdate::AgentThoughtChunk(ContentChunk::new(
+                                            ContentBlock::Text(TextContent::new(thought)),
+                                        )),
+                                    )));
+                                }
+                            }
+                            Some("text") => {
+                                if let Some(text) = block.get("text").and_then(Value::as_str)
+                                    && !text.is_empty()
+                                {
+                                    let _ = events.try_send(Event::Update(Box::new(
+                                        SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                                            ContentBlock::Text(TextContent::new(text)),
+                                        )),
+                                    )));
+                                }
+                            }
+                            Some("toolCall") => {
+                                let Some(call_id) = block.get("id").and_then(Value::as_str) else {
+                                    continue;
+                                };
+                                let tool_name =
+                                    block.get("name").and_then(Value::as_str).unwrap_or("tool");
+                                let args = block
+                                    .get("arguments")
+                                    .cloned()
+                                    .unwrap_or(Value::Null);
+                                tool_calls.insert(
+                                    call_id.to_owned(),
+                                    (tool_name.to_owned(), args.clone()),
+                                );
+                                let call = build_tool_call(
+                                    call_id,
+                                    tool_name,
+                                    &args,
+                                    cwd,
+                                    ToolCallStatus::InProgress,
+                                );
+                                let _ = events.try_send(Event::Update(Box::new(
+                                    SessionUpdate::ToolCall(call),
+                                )));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            "toolResult" => {
+                let Some(call_id) = msg.get("toolCallId").and_then(Value::as_str) else {
+                    continue;
+                };
+                let fallback_name = msg
+                    .get("toolName")
+                    .and_then(Value::as_str)
+                    .unwrap_or("tool");
+                let (tool_name, args) = tool_calls
+                    .get(call_id)
+                    .cloned()
+                    .unwrap_or_else(|| (fallback_name.to_owned(), Value::Null));
+                let is_error = msg.get("isError").and_then(Value::as_bool).unwrap_or(false);
+                resolved_tools.insert(call_id.to_owned());
+                let update =
+                    build_tool_call_end_update(call_id, &tool_name, &args, msg, is_error, cwd);
+                let _ = events.try_send(Event::Update(Box::new(SessionUpdate::ToolCallUpdate(
+                    update,
+                ))));
+            }
+            "bashExecution" => {
+                let cmd = msg
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .unwrap_or("bash");
+                let output = msg.get("output").and_then(Value::as_str).unwrap_or("");
+                let exit_code = msg.get("exitCode").and_then(Value::as_i64).unwrap_or(0);
+                let call_id = format!("bash-{}", Uuid::new_v4());
+                let status = if exit_code == 0 {
+                    ToolCallStatus::Completed
+                } else {
+                    ToolCallStatus::Failed
+                };
+                let mut call = ToolCall::new(ToolCallId::new(call_id), cmd.to_owned())
+                    .kind(ToolKind::Execute)
+                    .status(status);
+                if !output.is_empty() {
+                    call = call.content(vec![ToolCallContent::Content(Content::new(
+                        ContentBlock::Text(TextContent::new(output)),
+                    ))]);
+                }
+                let _ = events.try_send(Event::Update(Box::new(SessionUpdate::ToolCall(call))));
+            }
+            _ => {}
+        }
+    }
+
+    for call_id in tool_calls.keys() {
+        if !resolved_tools.contains(call_id) {
+            let fields = ToolCallUpdateFields::new().status(ToolCallStatus::Completed);
+            let _ = events.try_send(Event::Update(Box::new(SessionUpdate::ToolCallUpdate(
+                ToolCallUpdate::new(ToolCallId::new(call_id.clone()), fields),
+            ))));
+        }
+    }
+
+    saw_cli_prefix
+}
+
+fn emit_replayed_user_text(text: &str, events: &async_channel::Sender<Event>) -> bool {
+    let mut saw_prefix = false;
+    let display_text = if text.contains("[yi-code CLI]") {
+        saw_prefix = true;
+        let clean = yi_code::cli::user_text(text);
+        if clean.len() < text.len() {
+            let prefix = &text[..text.len() - clean.len()];
+            let _ = events.try_send(Event::InjectedPrompt(prefix.to_owned()));
+        }
+        clean
+    } else {
+        text
+    };
+    if !display_text.is_empty() {
+        let _ = events.try_send(Event::Update(Box::new(SessionUpdate::UserMessageChunk(
+            ContentChunk::new(ContentBlock::Text(TextContent::new(display_text))),
+        ))));
+    }
+    saw_prefix
+}
+
+fn parse_extension_ui_question(method: &str, msg: &Value) -> Option<(UiMethod, Question)> {
+    let title = msg
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("Pi 扩展请求")
+        .trim()
+        .to_owned();
+    match method {
+        "select" => {
+            let options: Vec<ChoiceOption> = msg
+                .get("options")
+                .and_then(Value::as_array)?
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|opt| ChoiceOption {
+                    value: opt.to_owned(),
+                    label: opt.to_owned(),
+                    description: None,
+                })
+                .collect();
+            if options.is_empty() {
+                return None;
+            }
+            Some((
+                UiMethod::Select,
+                Question {
+                    source: "Pi".into(),
+                    message: title.clone(),
+                    fields: vec![QuestionField {
+                        id: "value".into(),
+                        label: title,
+                        description: None,
+                        kind: FieldKind::Choice {
+                            options,
+                            multiple: false,
+                            other: None,
+                            default: Vec::new(),
+                            min: None,
+                            max: None,
+                        },
+                        required: true,
+                    }],
+                },
+            ))
+        }
+        "confirm" => {
+            let detail = msg
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            Some((
+                UiMethod::Confirm,
+                Question {
+                    source: "Pi".into(),
+                    message: detail.clone().unwrap_or_else(|| title.clone()),
+                    fields: vec![QuestionField {
+                        id: "confirmed".into(),
+                        label: title,
+                        description: detail,
+                        kind: FieldKind::Choice {
+                            options: vec![
+                                ChoiceOption {
+                                    value: "yes".into(),
+                                    label: "确认".into(),
+                                    description: None,
+                                },
+                                ChoiceOption {
+                                    value: "no".into(),
+                                    label: "取消".into(),
+                                    description: None,
+                                },
+                            ],
+                            multiple: false,
+                            other: None,
+                            default: vec!["yes".into()],
+                            min: None,
+                            max: None,
+                        },
+                        required: true,
+                    }],
+                },
+            ))
+        }
+        "input" | "editor" => {
+            let default = msg
+                .get("prefill")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let placeholder = msg
+                .get("placeholder")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let ui_method = if method == "editor" {
+                UiMethod::Editor
+            } else {
+                UiMethod::Input
+            };
+            Some((
+                ui_method,
+                Question {
+                    source: "Pi".into(),
+                    message: title.clone(),
+                    fields: vec![QuestionField {
+                        id: "value".into(),
+                        label: title,
+                        description: placeholder,
+                        kind: FieldKind::Text {
+                            secret: false,
+                            default,
+                            min: None,
+                            max: None,
+                            note: false,
+                        },
+                        required: true,
+                    }],
+                },
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn build_extension_ui_response(req: &PendingUiRequest, answer: &Answer) -> Value {
+    match answer {
+        Answer::Decline | Answer::Cancel => json!({
+            "type": "extension_ui_response",
+            "id": req.pi_id,
+            "cancelled": true,
+        }),
+        Answer::Submit(values) => {
+            let first = values.first().map(|(_, v)| v);
+            match req.method {
+                UiMethod::Confirm => {
+                    let confirmed = match first {
+                        Some(AnswerValue::Bool(b)) => *b,
+                        Some(AnswerValue::Text(s)) => s == "yes" || s.eq_ignore_ascii_case("true"),
+                        _ => false,
+                    };
+                    json!({
+                        "type": "extension_ui_response",
+                        "id": req.pi_id,
+                        "confirmed": confirmed,
+                    })
+                }
+                UiMethod::Select | UiMethod::Input | UiMethod::Editor => {
+                    let value = match first {
+                        Some(AnswerValue::Text(s) | AnswerValue::Note(s)) => s.clone(),
+                        Some(AnswerValue::Many(list)) => list.first().cloned().unwrap_or_default(),
+                        Some(AnswerValue::Integer(n)) => n.to_string(),
+                        Some(AnswerValue::Number(n)) => n.to_string(),
+                        Some(AnswerValue::Bool(b)) => b.to_string(),
+                        None => String::new(),
+                    };
+                    json!({
+                        "type": "extension_ui_response",
+                        "id": req.pi_id,
+                        "value": value,
+                    })
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_models_and_builds_config_options_with_thinking() {
+        let payload = json!({
+            "models": [
+                {
+                    "id": "deepseek-reasoner",
+                    "name": "DeepSeek Reasoner",
+                    "provider": "deepseek",
+                    "reasoning": true,
+                    "contextWindow": 131072
+                },
+                {
+                    "id": "deepseek-chat",
+                    "name": "DeepSeek Chat",
+                    "provider": "deepseek",
+                    "reasoning": false,
+                    "contextWindow": 65536
+                }
+            ]
+        });
+        let models = parse_models(&payload);
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].key(), "deepseek/deepseek-reasoner");
+
+        let opts_reasoning =
+            build_config_options(&models, Some("deepseek/deepseek-reasoner"), "high");
+        assert_eq!(opts_reasoning.len(), 2);
+        assert_eq!(opts_reasoning[0].id.0.as_ref(), CONFIG_MODEL_ID);
+        assert_eq!(opts_reasoning[1].id.0.as_ref(), CONFIG_THINKING_ID);
+
+        let opts_non_reasoning =
+            build_config_options(&models, Some("deepseek/deepseek-chat"), "off");
+        assert_eq!(opts_non_reasoning.len(), 1);
+        assert_eq!(opts_non_reasoning[0].id.0.as_ref(), CONFIG_MODEL_ID);
+    }
+
+    #[test]
+    fn builds_diffs_for_pi_edit_and_write_tools() {
+        let cwd = Path::new("D:/code/yi-code");
+        let edit_args = json!({
+            "path": "src/main.rs",
+            "edits": [
+                { "oldText": "fn a() {}", "newText": "fn a() {\n    println!(\"hi\");\n}" },
+                { "oldText": "let x = 1;", "newText": "let x = 2;" }
+            ]
+        });
+        let diffs = build_tool_diffs("edit", &edit_args, cwd);
+        assert_eq!(diffs.len(), 2);
+        match &diffs[0] {
+            ToolCallContent::Diff(diff) => {
+                assert_eq!(diff.path, PathBuf::from("D:/code/yi-code/src/main.rs"));
+                assert_eq!(diff.old_text.as_deref(), Some("fn a() {}"));
+                assert!(diff.new_text.contains("println!"));
+            }
+            other => panic!("expected Diff, got {other:?}"),
+        }
+
+        let write_args = json!({
+            "path": "README.md",
+            "content": "# Hello\n"
+        });
+        let write_diffs = build_tool_diffs("write", &write_args, cwd);
+        assert_eq!(write_diffs.len(), 1);
+    }
+
+    #[test]
+    fn parses_session_stats_usage() {
+        let stats = json!({
+            "tokens": {
+                "input": 50000,
+                "output": 10000,
+                "cacheRead": 40000,
+                "cacheWrite": 5000,
+                "total": 105000
+            },
+            "cost": 0.45,
+            "contextUsage": {
+                "tokens": 60000,
+                "contextWindow": 200000,
+                "percent": 30
+            }
+        });
+        let usage = parse_session_stats_usage(&stats).expect("usage");
+        assert_eq!(usage.context_used, Some(60000));
+        assert_eq!(usage.context_size, Some(200000));
+        assert_eq!(usage.cost_amount, Some(0.45));
+        assert_eq!(usage.cost_currency.as_deref(), Some("USD"));
+        let total = usage.total.expect("total");
+        assert_eq!(total.total, 105000);
+        assert_eq!(total.cached_input, 40000);
+    }
+
+    #[test]
+    fn replays_messages_and_maps_extension_ui_dialog() {
+        let (tx, rx) = async_channel::unbounded();
+        let messages = vec![
+            json!({
+                "role": "user",
+                "content": "hello pi"
+            }),
+            json!({
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "planning"},
+                    {"type": "toolCall", "id": "call-1", "name": "read", "arguments": {"path": "Cargo.toml"}},
+                    {"type": "text", "text": "done"}
+                ]
+            }),
+            json!({
+                "role": "toolResult",
+                "toolCallId": "call-1",
+                "toolName": "read",
+                "content": [{"type": "text", "text": "[package]"}],
+                "isError": false
+            }),
+        ];
+        assert!(!replay_messages(&messages, Path::new("D:/repo"), &tx));
+        let mut count = 0;
+        while rx.try_recv().is_ok() {
+            count += 1;
+        }
+        assert_eq!(count, 5);
+
+        let req_msg = json!({
+            "id": "ext-1",
+            "method": "confirm",
+            "title": "Run dangerous command?",
+            "message": "rm -rf dist"
+        });
+        let (method, question) =
+            parse_extension_ui_question("confirm", &req_msg).expect("confirm question");
+        assert_eq!(method, UiMethod::Confirm);
+        assert_eq!(question.fields.len(), 1);
+        let resp = build_extension_ui_response(
+            &PendingUiRequest {
+                pi_id: "ext-1".into(),
+                method,
+            },
+            &Answer::Submit(vec![("confirmed".into(), AnswerValue::Text("yes".into()))]),
+        );
+        assert_eq!(resp["confirmed"], true);
+        assert_eq!(resp["id"], "ext-1");
+    }
+}

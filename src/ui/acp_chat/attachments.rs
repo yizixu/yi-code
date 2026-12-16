@@ -736,7 +736,9 @@ impl Workspace {
         let current = preview.items.get(preview.index)?;
         let theme = cx.theme();
         let dark = theme.is_dark();
-        let backdrop = Hsla::from(rgba(if dark { 0x050712c2 } else { 0x10182b66 }));
+        let backdrop = Hsla::from(rgba(if dark { 0x050712c8 } else { 0x10182b72 }));
+        let modal_bg = theme.popover;
+        let stage_bg = Hsla::from(rgba(if dark { 0x111528ee } else { 0xeef1faee }));
 
         let viewport = window.viewport_size();
         let vp_w = f32::from(viewport.width);
@@ -787,9 +789,9 @@ impl Workspace {
                         .w(px(modal_w))
                         .h(px(modal_h))
                         .rounded(px(18.))
-                        .bg(surfaces.card)
+                        .bg(modal_bg)
                         .border_1()
-                        .border_color(surfaces.accent_edge)
+                        .border_color(surfaces.edge)
                         .shadow(Surfaces::pane_shadow(cx))
                         .overflow_hidden()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -919,7 +921,7 @@ impl Workspace {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .bg(surfaces.inset)
+                                .bg(stage_bg)
                                 .child(
                                     img(current.image.clone())
                                         .w(px(draw_w))
