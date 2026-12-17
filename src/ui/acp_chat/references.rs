@@ -12,7 +12,7 @@ struct Category(&'static str, IconName, &'static str);
 const SESSION: Category = Category(
     "会话",
     IconName::MessageSquare,
-    "所有工作区、侧聊、群成员和已归档会话",
+    "所有工作区、协作会话、群成员和已归档会话",
 );
 const MODEL: Category = Category(
     "模型",
@@ -25,6 +25,7 @@ const AGENT: Category = Category(
     "Antigravity、Codex、OpenCode、CodeBuddy",
 );
 const FILE: Category = Category("文件", IconName::File, "当前工作区的文件和目录");
+const TERMINAL: Category = Category("终端", IconName::SquareTerminal, "所有工作区已打开的终端标签页");
 const BOT: Category = Category("Bot", IconName::Bot, "全局 Bot");
 const GROUP: Category = Category("群聊", IconName::MessageSquare, "所有项目的群聊");
 const PROJECT: Category = Category("项目", IconName::Folder, "项目名称和路径");
@@ -35,8 +36,8 @@ const MEMORY: Category = Category("记忆", IconName::Brain, "全局、项目和
 const PLAN: Category = Category("计划", IconName::ClipboardList, "当前会话的任务和计划文档");
 const COMMAND: Category = Category("技能", IconName::Wrench, "当前智能体提供的技能和命令");
 const CATEGORIES: &[Category] = &[
-    SESSION, MODEL, AGENT, FILE, BOT, GROUP, PROJECT, WORKSPACE, GIT, MESSAGE, MEMORY, PLAN,
-    COMMAND,
+    SESSION, MODEL, AGENT, FILE, TERMINAL, BOT, GROUP, PROJECT, WORKSPACE, GIT, MESSAGE, MEMORY,
+    PLAN, COMMAND,
 ];
 
 pub(super) fn categories() -> Rc<[Row]> {
@@ -110,6 +111,8 @@ fn title(text: &str) -> &str {
         "@会话" | "@消息" => " · session_id=",
         "@群聊" => " · group_id=",
         "@工作区" => " · workspace_id=",
+        "@终端" if body.contains(" · workspace_id=") => " · workspace_id=",
+        "@终端" => " · terminal_id=",
         "@Bot" => " · bot_id=",
         "@模型" => " · model=",
         "@记忆" => " · target=",
@@ -381,10 +384,103 @@ impl Catalog {
         if let Some(chat) = current.and_then(|t| ws.chats.tasks.get(&t.slug)) {
             catalog.add_chat(chat);
         }
+        catalog.add_terminals(ws);
         if ws.view.is_git {
             catalog.add_git(&ws.view);
         }
         catalog
+    }
+
+    fn add_terminals(&mut self, ws: &Workspace) {
+        if ws.terminals.is_empty() {
+            return;
+        }
+        let mut areas: Vec<(PathBuf, Option<PathBuf>, String, String)> = Vec::new();
+        for project in &ws.view.library.projects {
+            let name = project.name();
+            for area in &project.workspaces {
+                let origin = if project.scratch {
+                    name.clone()
+                } else {
+                    format!("{name} / {}", area.name)
+                };
+                let raw = area.directory(project);
+                let canonical = raw.canonicalize().ok();
+                areas.push((raw.to_path_buf(), canonical, origin, area.id.clone()));
+            }
+        }
+        let area_for = |dir: &std::path::Path| -> Option<(&str, &str)> {
+            areas
+                .iter()
+                .find(|(raw, canonical, _, _)| {
+                    raw == dir || canonical.as_deref() == Some(dir)
+                })
+                .map(|(_, _, origin, id)| (origin.as_str(), id.as_str()))
+        };
+
+        let mut dirs: Vec<&PathBuf> = ws.terminals.keys().collect();
+        dirs.sort_by(|a, b| {
+            let a_current = ws.view.work_dir.as_ref() == Some(*a);
+            let b_current = ws.view.work_dir.as_ref() == Some(*b);
+            b_current.cmp(&a_current).then_with(|| {
+                let a_pos = areas
+                    .iter()
+                    .position(|(raw, canonical, _, _)| raw == *a || canonical.as_deref() == Some(a.as_path()))
+                    .unwrap_or(usize::MAX);
+                let b_pos = areas
+                    .iter()
+                    .position(|(raw, canonical, _, _)| raw == *b || canonical.as_deref() == Some(b.as_path()))
+                    .unwrap_or(usize::MAX);
+                a_pos.cmp(&b_pos).then_with(|| a.cmp(b))
+            })
+        });
+
+        for dir in dirs {
+            let Some(group) = ws.terminals.get(dir) else {
+                continue;
+            };
+            let is_current_dir = ws.view.work_dir.as_ref() == Some(dir);
+            let active_id = group.active_tab().map(|tab| tab.id);
+            let area = area_for(dir);
+            let fallback_origin = dir.display().to_string();
+            for tab in &group.tabs {
+                let update = tab.session.updates.borrow();
+                let status = match update.status {
+                    TerminalStatus::Starting => "启动中",
+                    TerminalStatus::Exited(_) => "已退出",
+                    TerminalStatus::Running if update.busy => "运行中",
+                    TerminalStatus::Running => "空闲",
+                };
+                let mut state = String::new();
+                if is_current_dir && active_id == Some(tab.id) {
+                    state.push_str("当前 · ");
+                }
+                state.push_str(status);
+                state.push_str(" · ");
+                let (origin, value) = match area {
+                    Some((origin, workspace_id)) => (
+                        origin,
+                        format!(
+                            "{} · {origin} · workspace_id={workspace_id} · terminal_id={}",
+                            tab.title, tab.session.worker_id
+                        ),
+                    ),
+                    None => (
+                        fallback_origin.as_str(),
+                        format!(
+                            "{} · {fallback_origin} · terminal_id={}",
+                            tab.title, tab.session.worker_id
+                        ),
+                    ),
+                };
+                let detail = format!(
+                    "{state}{origin} · {} · {}",
+                    tab.session.shell_name, tab.session.worker_id
+                );
+                self.entries
+                    .push(Reference::new(TERMINAL, &tab.title, detail, value));
+            }
+        }
     }
 
     fn add_session(&mut self, ws: &Workspace, session: &Conversation, origin: &str) {
@@ -401,7 +497,7 @@ impl Catalog {
             state.push_str("已关闭 · ");
         }
         if session.side_chat {
-            state.push_str("侧聊 · ");
+            state.push_str("协作 · ");
         }
         let mut id = format!("session_id={slug}");
         if session.is_group_member()
@@ -941,7 +1037,7 @@ mod tests {
             assert!(!catalog.loading() && catalog.memories.is_none());
             assert_eq!(items.len(), 16);
             let last = &items[15].resolve(ws).unwrap().detail;
-            assert!(last.contains("移动端") && last.contains("侧聊") && last.contains("已归档"));
+            assert!(last.contains("移动端") && last.contains("协作") && last.contains("已归档"));
         });
         cx.simulate_keystrokes("up tab");
         cx.simulate_input("@auto/example");
@@ -1010,6 +1106,129 @@ mod tests {
             assert!(items[0].resolve(ws).unwrap().label.ends_with("[Test]"));
             ws.chats.tasks.remove("chat-remote-1");
             assert!(items[0].resolve(ws).is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn reference_picker_searches_terminals_and_restores_tokens(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            gpui::init(cx);
+            crate::ui::init(cx);
+        });
+        let root = tempfile::tempdir().unwrap();
+        let unavailable = root.path().join("no-backend");
+        std::fs::write(&unavailable, []).unwrap();
+        let mut store = Store::open(root.path().join("library")).unwrap();
+        store.add(root.path()).unwrap();
+        store
+            .create_workspace(1, "主工作区".into(), Checkout::Project)
+            .unwrap();
+        let ws_dir = store
+            .library
+            .workspace()
+            .unwrap()
+            .directory(&store.library.projects[1])
+            .to_path_buf();
+        let ws_id = store.library.workspace().unwrap().id.clone();
+        store.new_session(1, 0, Agent::CodexChat).unwrap();
+        let slug = store.library.session().unwrap().slug.clone();
+
+        let dev_worker = uuid::Uuid::new_v4();
+        let idle_worker = uuid::Uuid::new_v4();
+
+        let (workspace, cx) = cx.add_window_view(|w, cx| {
+            let mut ws = Workspace::new(unavailable, w, cx);
+            ws.error = None;
+            ws.view.library = store.library;
+            ws.view.work_dir = Some(ws_dir.clone());
+            ws.chats.tasks.entry(slug.clone()).or_default().phase = Phase::Idle;
+            let mut group = crate::ui::terminal_pane::TerminalGroup::default();
+            group.tabs = vec![
+                crate::ui::terminal_pane::TerminalTab {
+                    id: uuid::Uuid::new_v4(),
+                    title: "dev-server".into(),
+                    session: crate::stream::Session::mock_for_test(
+                        dev_worker,
+                        "PowerShell 7",
+                        crate::stream::Update {
+                            screen: None,
+                            status: crate::stream::Status::Running,
+                            busy: true,
+                        },
+                    ),
+                },
+                crate::ui::terminal_pane::TerminalTab {
+                    id: uuid::Uuid::new_v4(),
+                    title: "PowerShell 7".into(),
+                    session: crate::stream::Session::mock_for_test(
+                        idle_worker,
+                        "PowerShell 7",
+                        crate::stream::Update {
+                            screen: None,
+                            status: crate::stream::Status::Running,
+                            busy: false,
+                        },
+                    ),
+                },
+            ];
+            group.active = 0;
+            ws.terminals.insert(ws_dir.clone(), group);
+            ws.chats.input.focus_handle(cx).focus(w, cx);
+            ws
+        });
+
+        let input = workspace.read_with(cx, |ws, _| ws.chats.input.clone());
+        cx.simulate_input("@");
+        cx.run_until_parked();
+        workspace.read_with(cx, |ws, cx| {
+            let items = ws.composer_popup_items(cx);
+            assert!(
+                items
+                    .iter()
+                    .any(|item| item.resolve(ws).is_some_and(|i| i.label == "终端"))
+            );
+        });
+
+        cx.simulate_input("终端:");
+        cx.run_until_parked();
+        workspace.read_with(cx, |ws, cx| {
+            let items = ws.composer_popup_items(cx);
+            assert_eq!(items.len(), 2);
+            let first = items[0].resolve(ws).unwrap();
+            assert_eq!(first.badge, Some("终端"));
+            assert_eq!(first.label, "dev-server");
+            assert!(first.detail.contains("当前 · 运行中"));
+            assert!(first.detail.contains(&dev_worker.to_string()));
+            let second = items[1].resolve(ws).unwrap();
+            assert!(second.detail.contains("空闲"));
+            assert!(second.detail.contains(&idle_worker.to_string()));
+        });
+
+        // 按终端 ID 搜索并插入 token
+        cx.simulate_input(&dev_worker.to_string());
+        cx.run_until_parked();
+        workspace.read_with(cx, |ws, cx| {
+            let items = ws.composer_popup_items(cx);
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].resolve(ws).unwrap().label, "dev-server");
+        });
+        cx.simulate_keystrokes("tab");
+        cx.run_until_parked();
+
+        let text = input.read_with(cx, |input, _| {
+            assert_eq!(input.tokens().len(), 1);
+            input.value().to_string()
+        });
+        assert!(text.starts_with("@终端「dev-server · "));
+        assert!(text.contains(&format!("workspace_id={ws_id}")));
+        assert!(text.contains(&format!("terminal_id={dev_worker}")));
+        assert!(!display(&text).contains("workspace_id="));
+        assert!(!display(&text).contains("terminal_id="));
+
+        cx.update(|w, cx| input.update(cx, |input, cx| restore(input, &text, w, cx)));
+        input.read_with(cx, |input, _| {
+            assert_eq!(input.tokens().len(), 1);
+            assert_eq!(input.value(), text);
         });
     }
 }

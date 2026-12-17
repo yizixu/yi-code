@@ -1,6 +1,8 @@
 mod office;
+mod video;
 
 pub use office::{OfficePreview, PresentationPreview, SpreadsheetPreview};
+pub use video::VideoPreview;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use encoding_rs::{DecoderResult, Encoding, GB18030, UTF_8, UTF_16BE, UTF_16LE};
@@ -45,6 +47,7 @@ pub enum Content {
     Image(Arc<RenderImage>),
     Pdf(PdfPreview),
     Office(OfficePreview),
+    Video(VideoPreview),
     Info { size: u64, extension: String },
 }
 
@@ -72,6 +75,9 @@ pub fn read(path: &Path) -> Result<Content> {
     }
     if office::is_office_extension(&extension) {
         return office::read(path, &extension, size, &prefix).map(Content::Office);
+    }
+    if video::is_video_extension(&extension) {
+        return video::open(path).map(Content::Video);
     }
     if let Some(format) = image_format(&prefix, &extension) {
         if format.reading_enabled() {
@@ -107,7 +113,11 @@ pub fn clipboard_contents(path: &Path) -> Result<ClipboardItem> {
     let mut reader = BufReader::new(file);
     let extension = extension(path);
     let prefix = reader.fill_buf()?;
-    if prefix.starts_with(b"%PDF-") || extension == "pdf" || office::is_office_extension(&extension) {
+    if prefix.starts_with(b"%PDF-")
+        || extension == "pdf"
+        || office::is_office_extension(&extension)
+        || video::is_video_extension(&extension)
+    {
         bail!("此文件不支持复制内容");
     }
     if let Some(format) = image_format(prefix, &extension) {
@@ -233,7 +243,7 @@ pub(super) fn system_fontdb() -> Arc<usvg::fontdb::Database> {
         .clone()
 }
 
-fn svg(data: &[u8]) -> Result<Arc<RenderImage>> {
+pub fn render_svg_sized(data: &[u8], max_scale: f32) -> Result<(Arc<RenderImage>, f32, f32)> {
     let fontdb = system_fontdb();
     let options = usvg::Options {
         fontdb,
@@ -246,9 +256,15 @@ fn svg(data: &[u8]) -> Result<Arc<RenderImage>> {
     };
     let tree = usvg::Tree::from_data(data, &options)?;
     let size = tree.size();
-    let scale = (IMAGE_EDGE as f32 / size.width().max(size.height())).min(3.);
-    let width = (size.width() * scale).ceil() as u32;
-    let height = (size.height() * scale).ceil() as u32;
+    let logical_w = size.width();
+    let logical_h = size.height();
+    ensure!(
+        logical_w.is_finite() && logical_h.is_finite() && logical_w > 0. && logical_h > 0.,
+        "SVG 尺寸无效"
+    );
+    let scale = (IMAGE_EDGE as f32 / logical_w.max(logical_h)).min(max_scale);
+    let width = (logical_w * scale).ceil().max(1.) as u32;
+    let height = (logical_h * scale).ceil().max(1.) as u32;
     let mut pixmap = tiny_skia::Pixmap::new(width, height).context("SVG 尺寸无效")?;
     resvg::render(
         &tree,
@@ -260,7 +276,11 @@ fn svg(data: &[u8]) -> Result<Arc<RenderImage>> {
         gpui::swap_rgba_pa_to_bgra(pixel);
     }
     let buffer = image::RgbaImage::from_raw(width, height, bgra).context("SVG 图像无效")?;
-    Ok(Arc::new(RenderImage::new([Frame::new(buffer)])))
+    Ok((Arc::new(RenderImage::new([Frame::new(buffer)])), logical_w, logical_h))
+}
+
+fn svg(data: &[u8]) -> Result<Arc<RenderImage>> {
+    render_svg_sized(data, 3.).map(|(image, _, _)| image)
 }
 
 pub(super) fn render_png_bytes(bytes: &[u8]) -> Result<Arc<RenderImage>> {

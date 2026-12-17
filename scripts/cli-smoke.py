@@ -12,7 +12,7 @@ import time
 from pywinauto import Application
 import win32con
 import win32gui
-from smoke_desktop import run_isolated
+from smoke_desktop import release_background_sessions, run_isolated
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -363,7 +363,7 @@ def check_notifications(data, fixture, run, yi, prompts, restart_app):
     first = yi("session", "send", target, "--text", "第一项任务", "--notify", sender=source)
     assert "第一项任务" in verify(first)["tasks"][0]["summary"]
     configured = yi(*new, "--model", "deep", "--text", "带配置的后台任务", "--notify", sender=source)
-    verify(configured)
+    assert verify(configured)["tasks"][0]["model"] == "模拟深度"
     wait_for(lambda: show(configured["session_id"])["status"] == "archived", "协助会话未自动归档")
     wait(configured)
     print("异步回传来源、已有会话、带配置创建、自动唤醒和归档回执通过。", flush=True)
@@ -374,6 +374,8 @@ def check_notifications(data, fixture, run, yi, prompts, restart_app):
         failed = yi(*new, "--text", "模拟错误", "--notify", sender=source)
         wait_for(lambda: any(e["event_id"] == failed["notification_id"] for e in events()), "失败未唤醒")
         code, body = run("session", "send", target, "--text", "循环回传", "--notify", sender=source)
+        assert code and "汇总轮次" in body["error"], body
+        code, body = run(*new, "--text", "汇总时新建会话", sender=source)
         assert code and "汇总轮次" in body["error"], body
         restart_app()
         assert run(*new, "--text", "重启后循环回传", "--notify", sender=source)[0] != 0
@@ -542,6 +544,26 @@ def check_notifications(data, fixture, run, yi, prompts, restart_app):
     finally:
         auth.unlink(missing_ok=True)
     print("执行中断线和连接失败的终态回传通过。", flush=True)
+
+    bot = yi("bot", "save", "--name", "协作助手", "--agent", "antigravity", "--text", "核对结果")["bot_id"]
+    child = yi(*new, "--wait", sender=source)
+    assert child["helper_for"] == source and not child["allow_delegation"]
+    for args in (new, (*new, "--activate"), (*new, "--allow-delegation"), ("bot", "run", "scratch", bot)):
+        code, body = run(*args, sender=child["session_id"])
+        assert code and "未获准" in body["error"], body
+    assert not yi("session", "list", "--parent", child["session_id"], "--archived")
+    leader = yi(*new, "--wait", "--allow-delegation", sender=source)["session_id"]
+    restart_app()
+    assert show(leader)["allow_delegation"]
+    sub = yi(*new, "--text", "检查接口", "--batch", "嵌套", sender=leader)
+    bot_job = yi("bot", "run", "scratch", bot, "--batch", "嵌套", sender=leader)
+    assert sub["helper_for"] == bot_job["helper_for"] == leader
+    assert sub["notification_id"] == bot_job["notification_id"] and not sub["allow_delegation"]
+    assert yi("session", "batch-close", "嵌套", sender=leader)["task_count"] == 2
+    wait_for(lambda: len(events(leader)) == 1, "已授权的协作分派未汇总")
+    assert [t["message_id"] for t in events(leader)[0]["tasks"]] == [sub["message_id"], bot_job["message_id"]]
+    wait_for(lambda: show(leader)["status"] == "archived", "汇总完成后协作会话未归档")
+    print("默认禁止协作会话继续创建、显式授权跨重启保留、Bot 与会话统一汇总通过。", flush=True)
 
 
 def check_memory_bot(root, data, run, yi, history, restart_app):
@@ -1159,7 +1181,7 @@ def main():
         settings = {
             "theme": "system", "accent": "violet", "font": "Microsoft YaHei UI", "size": 14,
             "updates": {"channel": "local"},
-            "providers": {"codex": False, "antigravity": True, "opencode": False, "codebuddy": False},
+            "providers": {"codex": False, "antigravity": True, "opencode": False, "codebuddy": False, "pi": False},
         }
         if options.group or options.session_file or options.notify:
             settings["general"] = {"desktop_notifications": False, "notification_sound": False}
@@ -1468,6 +1490,7 @@ def main():
         finally:
             if app:
                 stop_app(app, handle, root / "app.log")
+            release_background_sessions(data, root / "app.log")
 
 
 if __name__ == "__main__":

@@ -189,6 +189,8 @@ for line in sys.stdin:
                 message(text, "user_message_chunk")
                 if text == "检查配置渲染":
                     rich_reply()
+                elif text.startswith("[yi-code 异步协作结果]\n"):
+                    message("已汇总协作结果")
                 elif text == "合成流式回复":
                     message("流式前段 · ")
                     update("tool_call", toolCallId="replayed-stream", title="合成进度", status="completed")
@@ -247,6 +249,12 @@ for line in sys.stdin:
             prompt = None
         elif text == "检查配置渲染":
             rich_reply()
+            finish()
+        elif text == "检查原生子代理":
+            update("tool_call", toolCallId=f"native-{prompt}", title="Run spawn_agent", status="in_progress",
+                   rawInput={"description": "检查依赖"})
+            update("tool_call_update", toolCallId=f"native-{prompt}", status="completed")
+            message("已检查依赖")
             finish()
         elif text in ("更新任务步骤", "完成任务步骤"):
             done = text == "完成任务步骤"
@@ -405,10 +413,12 @@ for line in sys.stdin:
                     "options": opts,
                 },
             )
+        elif text.startswith("[yi-code 异步协作结果]\n"):
+            wait_for_gate("hold-notification", present=False)
+            message("已汇总协作结果")
+            finish()
         else:
             message("流式前段 · ")
-            if text.startswith("[yi-code 异步协作结果]"):
-                wait_for_gate("hold-notification", present=False)
             update(
                 "tool_call",
                 toolCallId=f"stream-{prompt}",

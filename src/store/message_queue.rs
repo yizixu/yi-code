@@ -1,7 +1,7 @@
 use super::*;
 use std::collections::{HashMap, VecDeque};
 mod callbacks;
-pub use callbacks::{CallbackRequest, Completion, TaskState};
+pub use callbacks::{Batch, CallbackRequest, Completion, TaskState};
 
 const QUEUES_FILE: &str = "queued-messages.json";
 
@@ -23,7 +23,7 @@ pub struct MessageQueues {
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct QueueState {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    callbacks: Vec<callbacks::Batch>,
+    callbacks: Vec<Batch>,
     #[serde(flatten)]
     by_session: HashMap<String, VecDeque<QueuedMessage>>,
 }

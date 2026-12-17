@@ -46,15 +46,68 @@ enum Outcome {
     Deferred(tokio::sync::oneshot::Receiver<Result<Value>>),
 }
 
-fn session_launch(sender: Option<&str>, activate: bool) -> SessionLaunch {
-    match (sender, activate) {
-        (_, true) => SessionLaunch::CliActive,
-        (Some(parent), false) => SessionLaunch::Helper(parent.to_owned()),
-        (None, false) => SessionLaunch::Background,
-    }
-}
-
 impl Workspace {
+    fn session_launch(
+        &self,
+        sender: Option<&str>,
+        target_workspace: &str,
+        activate: bool,
+        allow_delegation: bool,
+        standalone: bool,
+        has_callback: bool,
+    ) -> Result<SessionLaunch> {
+        if standalone {
+            ensure!(
+                !allow_delegation,
+                "独立会话本身具备完整权限，不需要 allow_delegation"
+            );
+            ensure!(
+                !has_callback,
+                "独立会话不参与协助回传，请去掉 notify 或 batch"
+            );
+        }
+        let Some(parent) = sender else {
+            ensure!(!allow_delegation, "多层协作需要托管会话发起");
+            if standalone {
+                return Ok(SessionLaunch::Regular { activate });
+            }
+            return Ok(if activate {
+                SessionLaunch::CliActive
+            } else {
+                SessionLaunch::Background
+            });
+        };
+        let (_, sender_workspace, source) = self
+            .view
+            .library
+            .session_workspace(parent)
+            .context("找不到发起会话")?;
+        ensure!(!source.archived, "发起会话已归档");
+        ensure!(
+            source.helper_for.is_none() || source.allow_delegation,
+            "当前协作会话未获准继续创建会话，请由发起会话统一分派"
+        );
+        ensure!(
+            !self.chats.notification_turn(parent),
+            "异步结果汇总轮次不能再次创建协作会话"
+        );
+        if standalone {
+            return Ok(SessionLaunch::Regular { activate });
+        }
+        if activate {
+            return Ok(SessionLaunch::CliActive);
+        }
+        let same_workspace = sender_workspace.id == target_workspace;
+        if !same_workspace && !has_callback && !allow_delegation {
+            return Ok(SessionLaunch::Regular { activate: false });
+        }
+        Ok(SessionLaunch::Helper {
+            parent: parent.to_owned(),
+            allow_delegation,
+            side_chat: same_workspace,
+        })
+    }
+
     pub(crate) fn watch_cli_host(
         &self,
         lease: std::sync::Arc<cli::background::Lease>,
@@ -125,6 +178,8 @@ impl Workspace {
                         action: cli::Session::New { .. }
                             | cli::Session::Send { .. }
                             | cli::Session::BatchClose { .. }
+                    } | cli::Command::Bot {
+                        action: cli::Bot::Run { .. }
                     }
                 );
                 while this
@@ -240,6 +295,7 @@ impl Workspace {
             };
             value["helper_for"] = json!(session.helper_for);
             value["side_chat"] = json!(session.side_chat);
+            value["allow_delegation"] = json!(session.allow_delegation);
         }
         if let Some(setup) = pending.setup {
             let CliSessionSetup {
@@ -629,8 +685,10 @@ impl Workspace {
                 configs,
                 wait,
                 text,
+                standalone,
                 notify,
                 batch,
+                allow_delegation,
                 activate,
                 ..
             } => {
@@ -645,6 +703,15 @@ impl Workspace {
                 {
                     require_terminal_user(sender, "切换权限模式")?;
                 }
+                let has_callback = notify || batch.is_some();
+                let launch = self.session_launch(
+                    sender,
+                    &workspace,
+                    activate,
+                    allow_delegation,
+                    standalone,
+                    has_callback,
+                )?;
                 let slug = format!("chat-{}", Uuid::new_v4().simple());
                 let callback = self.callback_request(sender, notify, batch)?;
                 let (first_message_id, mut value) = if let Some(text) = text {
@@ -668,13 +735,7 @@ impl Workspace {
                     })
                 });
                 return Ok(Outcome::Backend(
-                    Command::CreateSession(
-                        workspace,
-                        slug,
-                        name,
-                        agent,
-                        session_launch(sender, activate),
-                    ),
+                    Command::CreateSession(workspace, slug, name, agent, launch),
                     value,
                     setup,
                 ));
@@ -1151,8 +1212,21 @@ impl Workspace {
                 workspace,
                 id,
                 activate,
+                notify,
+                batch,
+                allow_delegation,
             } => {
                 self.cli_available()?;
+                let has_callback = notify || batch.is_some();
+                let launch = self.session_launch(
+                    sender,
+                    &workspace,
+                    activate,
+                    allow_delegation,
+                    false,
+                    has_callback,
+                )?;
+                let callback = self.callback_request(sender, notify, batch)?;
                 let bot = self.view.library.global_bot(id).context("找不到指定 Bot")?;
                 ensure!(
                     self.settings.can_use_provider(bot.agent),
@@ -1160,10 +1234,14 @@ impl Workspace {
                 );
                 self.cli_workspace(&workspace)?;
                 let slug = format!("bot-{}", Uuid::new_v4().simple());
-                let message_id = self.chats.queue_first_prompt(&slug, bot.prompt.clone())?;
-                let value = json!({"session_id": slug, "workspace_id": workspace, "scope": "global", "message_id": message_id, "state": "queued"});
+                let (_, mut value) =
+                    self.chats
+                        .message_queues()?
+                        .dispatch(&slug, bot.prompt.clone(), callback)?;
+                value["scope"] = json!("global");
+                value["workspace_id"] = json!(workspace);
                 Outcome::Backend(
-                    Command::RunGlobalBot(workspace, id, slug, session_launch(sender, activate)),
+                    Command::RunGlobalBot(workspace, id, slug, launch),
                     value,
                     None,
                 )

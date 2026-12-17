@@ -1,5 +1,5 @@
 use crate::{
-    command::{assign_job, process_job},
+    command::{assign_job, job_active_processes, process_job},
     terminal::{CELL_H, CELL_W},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -34,6 +34,7 @@ const SERVER_TAG_HISTORY: u8 = 1;
 const SERVER_TAG_OUTPUT: u8 = 2;
 const SERVER_TAG_EXITED: u8 = 3;
 const SERVER_TAG_DETACHED: u8 = 4;
+const SERVER_TAG_ACTIVITY: u8 = 5;
 
 pub fn worker_id() -> Option<Uuid> {
     let mut args = std::env::args_os().skip(1);
@@ -87,6 +88,7 @@ pub(super) enum ServerMsg {
     Output(Vec<u8>),
     Exited(String),
     Detached,
+    Activity(bool),
 }
 
 pub(super) async fn write_client_msg(
@@ -141,6 +143,7 @@ pub(super) async fn write_server_msg(
             write_tagged(writer, SERVER_TAG_EXITED, reason.as_bytes()).await
         }
         ServerMsg::Detached => write_tagged(writer, SERVER_TAG_DETACHED, &[]).await,
+        ServerMsg::Activity(busy) => write_tagged(writer, SERVER_TAG_ACTIVITY, &[u8::from(*busy)]).await,
     }
 }
 
@@ -164,6 +167,10 @@ pub(super) async fn read_server_msg(
             String::from_utf8_lossy(&payload).into_owned(),
         )),
         SERVER_TAG_DETACHED => Ok(ServerMsg::Detached),
+        SERVER_TAG_ACTIVITY => {
+            ensure!(payload.len() == 1, "终端活跃状态长度无效");
+            Ok(ServerMsg::Activity(payload[0] != 0))
+        }
         other => bail!("未知的终端服务端消息类型：{other}"),
     }
 }
@@ -421,6 +428,7 @@ async fn run_async(id: Uuid) -> Result<()> {
             &mut server,
             &*pair.master,
             &mut *child,
+            &job,
             &mut frames,
             &mut frames_closed,
             &input_tx,
@@ -487,6 +495,7 @@ async fn run_attached(
     server: &mut NamedPipeServer,
     master: &dyn portable_pty::MasterPty,
     child: &mut dyn portable_pty::Child,
+    job: &std::os::windows::io::OwnedHandle,
     frames: &mut mpsc::Receiver<Vec<u8>>,
     frames_closed: &mut bool,
     input_tx: &mpsc::Sender<Vec<u8>>,
@@ -502,12 +511,22 @@ async fn run_attached(
     if write_server_msg(server, &history).await.is_err() {
         return AttachOutcome::Detached;
     }
-    if let Some(reason) = exited.as_ref()
-        && write_server_msg(server, &ServerMsg::Exited(reason.clone()))
+    let mut last_busy = false;
+    if let Some(reason) = exited.as_ref() {
+        if write_server_msg(server, &ServerMsg::Exited(reason.clone()))
             .await
             .is_err()
-    {
-        return AttachOutcome::Detached;
+        {
+            return AttachOutcome::Detached;
+        }
+    } else {
+        last_busy = job_active_processes(job).is_ok_and(|count| count > 1);
+        if write_server_msg(server, &ServerMsg::Activity(last_busy))
+            .await
+            .is_err()
+        {
+            return AttachOutcome::Detached;
+        }
     }
 
     let (mut reader, mut writer) = tokio::io::split(server);
@@ -576,6 +595,14 @@ async fn run_attached(
                     *exited = Some(reason.clone());
                     if write_server_msg(&mut writer, &ServerMsg::Exited(reason)).await.is_err() {
                         return AttachOutcome::Detached;
+                    }
+                } else {
+                    let busy = job_active_processes(job).is_ok_and(|count| count > 1);
+                    if busy != last_busy {
+                        last_busy = busy;
+                        if write_server_msg(&mut writer, &ServerMsg::Activity(busy)).await.is_err() {
+                            return AttachOutcome::Detached;
+                        }
                     }
                 }
             }

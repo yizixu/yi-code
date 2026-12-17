@@ -12,6 +12,12 @@ fn main() {
         return;
     }
 
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+        && env::var("PROFILE").as_deref() == Ok("debug")
+    {
+        println!("cargo:rustc-link-arg-bin=yi-code=/STACK:4194304");
+    }
+
     let Some(rc) = find_rc() else {
         println!("cargo:warning=未找到 Windows SDK rc.exe，跳过内嵌应用图标");
         return;

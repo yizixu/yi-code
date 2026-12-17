@@ -21,13 +21,13 @@ TOOLS = {
     "yi_catalog": ("", ""),
     "yi_status": ("", ""),
     "yi_session_list": ("", "workspace archived side_chat parent"),
-    "yi_session_create": ("agent", "workspace name text model effort speed notify batch"),
+    "yi_session_create": ("agent", "workspace name text model effort speed standalone notify batch allow_delegation"),
     "yi_session_send": ("id text", "notify batch"),
     "yi_session_batch_close": ("batch", ""),
     "yi_session_read": ("id", "limit"),
     "yi_session_wait": ("id message_id", "timeout"),
     "yi_bot_list": ("", ""),
-    "yi_bot_run": ("id", "workspace"),
+    "yi_bot_run": ("id", "workspace notify batch allow_delegation"),
     "yi_group_list": ("", "workspace"),
     "yi_group_show": ("group_id", ""),
     "yi_group_read": ("group_id", "limit"),
@@ -368,7 +368,8 @@ def check_memory_bot(mcp, workspace, bot, bot_text, source):
     assert item["id"] == bot and item["name"] == "MCP 模拟 Bot", item
     assert "prompt" not in item and bot_text not in json.dumps(item, ensure_ascii=False), item
     mcp.rejected("yi_bot_run", id=MISSING_ID, workspace=workspace, reason="找不到指定 Bot")
-    launched = mcp.call("yi_bot_run", id=bot)
+    launched = mcp.call("yi_bot_run", id=bot, notify=True)
+    assert launched["notify_registered"] and launched["notification_id"], launched
     assert launched["helper_for"] == source and launched["side_chat"], launched
     assert launched["workspace_id"] == workspace and launched["scope"] == "global", launched
     reply = mcp.call("yi_session_wait", id=launched["session_id"], message_id=launched["message_id"], timeout=8)
@@ -425,7 +426,7 @@ def main():
     from pywinauto import Application
     import win32con
     import win32gui
-    from smoke_desktop import run_isolated
+    from smoke_desktop import release_background_sessions, run_isolated
 
     run_isolated()
     app_path = options.app.resolve(strict=True)
@@ -438,7 +439,7 @@ def main():
         settings = {
             "theme": "system", "accent": "violet", "font": "Microsoft YaHei UI", "size": 14,
             "updates": {"channel": "local"},
-            "providers": {"codex": False, "antigravity": True, "opencode": False, "codebuddy": False},
+            "providers": {"codex": False, "antigravity": True, "opencode": False, "codebuddy": False, "pi": False},
             "general": {"desktop_notifications": False, "notification_sound": False},
         }
         (data / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
@@ -524,7 +525,8 @@ def main():
                 app.kill()
                 app.wait(timeout=5)
                 raise
-        assert app.returncode == 0, (app.returncode, log_tail(app_log))
+            assert app.returncode == 0, (app.returncode, log_tail(app_log))
+            release_background_sessions(data, app_log)
     print("MCP 独立桌面验收通过。", flush=True)
 
 

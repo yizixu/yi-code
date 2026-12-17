@@ -35,7 +35,7 @@ impl SideTab {
             Self::Terminal => "终端",
             Self::Review => "审查",
             Self::Files => "文件",
-            Self::SideChat => "侧聊",
+            Self::SideChat => "协作",
         }
     }
 
@@ -53,7 +53,7 @@ impl SideTab {
             Self::Terminal => Asset::SquareTerminal,
             Self::Review => Asset::GitPullRequest,
             Self::Files => Asset::Files,
-            Self::SideChat => Asset::MessageSquare,
+            Self::SideChat => Asset::Network,
         }
     }
 }
@@ -62,10 +62,10 @@ impl SideTab {
 pub(super) struct SidePanels {
     active: Option<SideTab>,
     pub(super) open: bool,
-    pub(super) file_scroll: ScrollHandle,
+    pub(super) file_scroll: UniformListScrollHandle,
     pub(super) files: Option<Entity<FileTree>>,
     pub(super) review_draft: String,
-    pub(super) show_archived_chats: bool,
+    pub(super) collaboration_view: side_chat::CollaborationView,
 }
 
 impl SidePanels {
@@ -91,33 +91,6 @@ impl Workspace {
             })
     }
 
-    fn side_chat_status_group(&self) -> Option<WorkspaceStatusGroup> {
-        let merge = |best: Option<WorkspaceStatusGroup>, next: Option<WorkspaceStatusGroup>| {
-            match (best, next) {
-                (Some(WorkspaceStatusGroup::Pending), _)
-                | (_, Some(WorkspaceStatusGroup::Pending)) => Some(WorkspaceStatusGroup::Pending),
-                (Some(WorkspaceStatusGroup::Running), _)
-                | (_, Some(WorkspaceStatusGroup::Running)) => Some(WorkspaceStatusGroup::Running),
-                (Some(WorkspaceStatusGroup::Unread), _)
-                | (_, Some(WorkspaceStatusGroup::Unread)) => Some(WorkspaceStatusGroup::Unread),
-                (None, None) => None,
-            }
-        };
-        let mut best = None;
-        for session in self
-            .view
-            .library
-            .sessions()
-            .filter(|s| s.side_chat && !s.archived)
-        {
-            best = merge(best, navigation::status_group(self.chats.session_status(session)));
-            if best == Some(WorkspaceStatusGroup::Pending) {
-                return best;
-            }
-        }
-        best
-    }
-
     pub(super) fn right_activity_bar(&self, cx: &mut Context<Self>) -> Div {
         let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
         let active = self.active_side_tab();
@@ -125,7 +98,7 @@ impl Workspace {
         let busy = self.is_processing();
         let ready = self.tx.is_some();
         let changes = self.view.files.chunk_by(|a, b| a.path == b.path).count();
-        let side_chat_status = self.side_chat_status_group();
+        let (count, pending, unread) = self.collaboration_counts();
 
         let buttons = SideTab::ALL.into_iter().map(|tab| {
             let can_open = tab.can_open(&self.view);
@@ -138,11 +111,7 @@ impl Workspace {
             } else {
                 match tab {
                     SideTab::Review if changes > 0 => Some(cx.theme().ring),
-                    SideTab::SideChat => side_chat_status.map(|group| match group {
-                        WorkspaceStatusGroup::Pending => surfaces.warning,
-                        WorkspaceStatusGroup::Running => cx.theme().ring,
-                        WorkspaceStatusGroup::Unread => surfaces.positive_badge_fg,
-                    }),
+                    SideTab::SideChat if count == 0 && unread => Some(surfaces.positive_badge_fg),
                     _ => None,
                 }
             };
@@ -156,20 +125,17 @@ impl Workspace {
             } else {
                 match tab {
                     SideTab::Review if changes > 0 => {
-                        format!("{}（{}）· {changes} 处变更", tab.name(), tab.shortcut_hint())
+                        format!(
+                            "{}（{}）· {changes} 处变更",
+                            tab.name(),
+                            tab.shortcut_hint()
+                        )
                     }
-                    SideTab::SideChat => match side_chat_status {
-                        Some(WorkspaceStatusGroup::Pending) => {
-                            format!("{}（{}）· 有待处理审批", tab.name(), tab.shortcut_hint())
-                        }
-                        Some(WorkspaceStatusGroup::Running) => {
-                            format!("{}（{}）· 有正在回复的侧聊", tab.name(), tab.shortcut_hint())
-                        }
-                        Some(WorkspaceStatusGroup::Unread) => {
-                            format!("{}（{}）· 有已完成未读", tab.name(), tab.shortcut_hint())
-                        }
-                        None => format!("{}（{}）", tab.name(), tab.shortcut_hint()),
-                    },
+                    SideTab::SideChat if count > 0 => format!(
+                        "协作（Ctrl+4）· {} 个进行中，{pending} 个待处理",
+                        count - pending
+                    ),
+                    SideTab::SideChat if unread => "协作（Ctrl+4）· 有未读结果".into(),
                     _ => format!("{}（{}）", tab.name(), tab.shortcut_hint()),
                 }
             };
@@ -235,6 +201,33 @@ impl Workspace {
                             .size(px(6.))
                             .rounded_full()
                             .bg(color),
+                    )
+                })
+                .when(tab == SideTab::SideChat && count > 0, |d| {
+                    d.child(
+                        row()
+                            .absolute()
+                            .top(px(0.))
+                            .right(px(1.))
+                            .min_w(px(16.))
+                            .h(px(16.))
+                            .px_1()
+                            .justify_center()
+                            .rounded_full()
+                            .text_size(px(10.))
+                            .line_height(px(14.))
+                            .font_weight(FontWeight::BOLD)
+                            .bg(if pending > 0 {
+                                surfaces.warning
+                            } else {
+                                cx.theme().ring
+                            })
+                            .text_color(surfaces.terminal)
+                            .child(if count > 99 {
+                                "99+".into()
+                            } else {
+                                count.to_string()
+                            }),
                     )
                 })
         });

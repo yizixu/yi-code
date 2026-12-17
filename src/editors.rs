@@ -31,6 +31,26 @@ pub struct Editor {
     jetbrains: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DetectedEditor {
+    pub kind: EditorKind,
+    pub name: &'static str,
+    pub exe: PathBuf,
+}
+
+pub fn detect_all() -> Vec<DetectedEditor> {
+    EDITORS
+        .iter()
+        .filter_map(|editor| {
+            editor.locate().map(|exe| DetectedEditor {
+                kind: editor.kind,
+                name: editor.name,
+                exe,
+            })
+        })
+        .collect()
+}
+
 pub const EDITORS: [Editor; 6] = [
     Editor {
         kind: EditorKind::VsCode,

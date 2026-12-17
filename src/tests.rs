@@ -403,6 +403,65 @@ fn workspace_edits_preserve_identity_and_deletion_keeps_selection_valid() -> Res
 }
 
 #[test]
+fn delete_project_removes_workspaces_and_reselects_preserving_files() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let data = temp.path().join("data");
+    let first_dir = temp.path().join("proj-a");
+    let second_dir = temp.path().join("proj-b");
+    let third_dir = temp.path().join("proj-c");
+    for dir in [&first_dir, &second_dir, &third_dir] {
+        fs::create_dir(dir)?;
+        fs::write(dir.join("keep.txt"), "keep")?;
+    }
+
+    let mut store = Store::open(data.clone())?;
+    assert!(store.delete_project(0).is_err());
+
+    store.add_with_name(&first_dir, Some("项目A".into()))?;
+    let p1 = store.library.selected.unwrap();
+    store.create_workspace(p1, "默认".into(), Checkout::Project)?;
+    let s1 = new_named_session(&mut store, p1, 0, "A 的会话")?;
+
+    store.add_with_name(&second_dir, Some("项目B".into()))?;
+    let p2 = store.library.selected.unwrap();
+    store.create_workspace(p2, "开发".into(), Checkout::Project)?;
+
+    store.add_with_name(&third_dir, Some("项目C".into()))?;
+    assert_eq!(store.library.selected, Some(3));
+
+    // Delete unselected project A (index 1): selected shifts from 3 -> 2 (still 项目C)
+    store.delete_project(1)?;
+    assert_eq!(store.library.selected, Some(2));
+    assert_eq!(store.library.project().unwrap().name(), "项目C");
+    assert!(store.library.sessions().all(|t| t.slug != s1));
+    assert_eq!(fs::read_to_string(first_dir.join("keep.txt"))?, "keep");
+
+    // Delete selected last project C (index 2): selects previous real project B (index 1)
+    let mut backend = Backend::new(store);
+    let (view, err) = backend.execute(Command::DeleteProject(2));
+    assert!(err.is_none());
+    assert_eq!(view.notice, "项目已删除");
+    assert_eq!(view.library.selected, Some(1));
+    assert_eq!(view.library.project().unwrap().name(), "项目B");
+    assert_eq!(fs::read_to_string(third_dir.join("keep.txt"))?, "keep");
+
+    // Delete final real project B (index 1): falls back cleanly to scratch (index 0)
+    let (view, err) = backend.execute(Command::DeleteProject(1));
+    assert!(err.is_none());
+    assert_eq!(view.library.selected, Some(0));
+    assert!(view.library.project().unwrap().scratch);
+    assert_eq!(fs::read_to_string(second_dir.join("keep.txt"))?, "keep");
+    drop(backend);
+
+    // Persisted cleanly across reopen
+    let reopened = Store::open(data)?;
+    assert_eq!(reopened.library.projects.len(), 1);
+    assert!(reopened.library.projects[0].scratch);
+    assert_eq!(reopened.library.selected, Some(0));
+    Ok(())
+}
+
+#[test]
 fn git_project_supports_workspace_worktree_bindings() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let repo = temp.path().join("demo-repo");
@@ -586,7 +645,14 @@ fn side_chats_keep_their_location_across_selection_archive_and_restart() -> Resu
     let main = new_named_session(&mut store, 0, 0, "主对话")?;
     for (slug, launch) in [
         ("background", SessionLaunch::Background),
-        ("helper", SessionLaunch::Helper(main.clone())),
+        (
+            "helper",
+            SessionLaunch::Helper {
+                parent: main.clone(),
+                allow_delegation: false,
+                side_chat: true,
+            },
+        ),
         ("active", SessionLaunch::CliActive),
     ] {
         store.create_session(
@@ -618,6 +684,70 @@ fn side_chats_keep_their_location_across_selection_archive_and_restart() -> Resu
 }
 
 #[test]
+fn regular_launch_and_promote_keep_sessions_in_workspace_tabs() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let data = temp.path().join("data");
+    let proj_dir = temp.path().join("new-proj");
+    fs::create_dir(&proj_dir)?;
+
+    let mut store = Store::open(data)?;
+    let origin = new_named_session(&mut store, 0, 0, "发起会话")?;
+    store.add_with_name(&proj_dir, Some("新项目".into()))?;
+    let p = store.library.selected.unwrap();
+    store.create_workspace(p, "新工作区".into(), Checkout::Project)?;
+    let new_ws = store.library.workspace().unwrap().id.clone();
+    // Switch back to scratch so creating a Regular background session in new_ws shouldn't steal focus
+    store.select_workspace(0, 0)?;
+
+    store.create_session(
+        &new_ws,
+        "standalone-1".into(),
+        "独立任务".into(),
+        Agent::CodexChat,
+        SessionLaunch::Regular { activate: false },
+    )?;
+    // Active workspace stays on scratch
+    assert_eq!(store.library.workspace().unwrap().id, "scratch");
+    // New workspace automatically has the regular session as an open & selected tab
+    let target_ws = store.library.workspace_by_id(&new_ws).unwrap();
+    let tabs: Vec<_> = target_ws.open_tabs().collect();
+    assert_eq!(tabs.len(), 1);
+    assert_eq!(tabs[0].slug, "standalone-1");
+    assert!(!tabs[0].side_chat);
+    assert!(tabs[0].helper_for.is_none());
+    assert_eq!(target_ws.session().unwrap().slug, "standalone-1");
+
+    // Promote an existing side_chat helper into a regular workspace tab
+    store.create_session(
+        &new_ws,
+        "legacy-helper".into(),
+        "误建的协作会话".into(),
+        Agent::CodexChat,
+        SessionLaunch::Helper {
+            parent: origin,
+            allow_delegation: false,
+            side_chat: true,
+        },
+    )?;
+    assert_eq!(
+        store.library.workspace_by_id(&new_ws).unwrap().open_tabs().count(),
+        1
+    );
+    store.promote_side_chat("legacy-helper")?;
+    let target_ws = store.library.workspace_by_id(&new_ws).unwrap();
+    assert_eq!(target_ws.open_tabs().count(), 2);
+    let promoted = target_ws
+        .sessions
+        .iter()
+        .find(|s| s.slug == "legacy-helper")
+        .unwrap();
+    assert!(!promoted.side_chat);
+    assert!(promoted.helper_for.is_none());
+    assert_eq!(target_ws.session().unwrap().slug, "legacy-helper");
+    Ok(())
+}
+
+#[test]
 fn mixed_archive_rolls_back_partial_results_and_retries() -> Result<()> {
     use crate::store::HelperResult;
     let temp = tempfile::tempdir()?;
@@ -631,7 +761,11 @@ fn mixed_archive_rolls_back_partial_results_and_retries() -> Result<()> {
             slug.into(),
             slug.into(),
             Agent::CodexChat,
-            SessionLaunch::Helper(parent.clone()),
+            SessionLaunch::Helper {
+                parent: parent.clone(),
+                allow_delegation: false,
+                side_chat: true,
+            },
         )?;
         results.push(HelperResult {
             slug: slug.into(),

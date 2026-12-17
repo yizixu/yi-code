@@ -12,8 +12,8 @@ use agent_client_protocol::v1::schema::{
     AvailableCommand, ContentBlock, PermissionOptionId, PermissionOptionKind,
     RequestPermissionRequest, SessionConfigId, SessionConfigKind, SessionConfigOption,
     SessionConfigOptionCategory, SessionConfigSelectOption, SessionConfigSelectOptions,
-    SessionConfigValueId, SessionUpdate, StopReason, ToolCallContent, ToolCallId, ToolCallLocation,
-    ToolCallStatus,
+    SessionConfigValueId, SessionId, SessionUpdate, StopReason, ToolCallContent, ToolCallId,
+    ToolCallLocation, ToolCallStatus,
 };
 use gpui::{
     base::motion::{Transition, transition},
@@ -27,8 +27,10 @@ use uuid::Uuid;
 
 mod attachments;
 mod background;
+mod cache;
 pub(in crate::ui) mod cli;
 mod collaboration;
+mod collaboration_card;
 mod composer;
 mod details;
 pub(super) mod groups;
@@ -37,6 +39,7 @@ mod plan;
 mod questions;
 mod queue;
 mod references;
+mod replay;
 mod replies;
 mod transcript;
 use attachments::{AttachmentSource, DraftAttachment};
@@ -82,13 +85,13 @@ pub(super) enum ChatAction {
     DismissPlan(String),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct ForkTurn {
     pub(super) speaker: String,
     pub(super) body: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct ForkSeed {
     pub(super) origin_name: String,
     pub(super) origin_slug: Option<String>,
@@ -110,7 +113,7 @@ pub(super) fn task(view: &View) -> Option<&Conversation> {
     view.library.session()
 }
 
-#[derive(Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 enum Phase {
     #[default]
     Offline,
@@ -239,6 +242,13 @@ struct SelectConfig {
 }
 
 impl SelectConfig {
+    fn current_name(&self) -> &str {
+        self.choices
+            .iter()
+            .find(|c| c.value == self.current)
+            .map_or(self.current.0.as_ref(), |c| c.name.as_str())
+    }
+
     fn from_category(
         config: &[SessionConfigOption],
         category: SessionConfigOptionCategory,
@@ -267,7 +277,7 @@ impl SelectConfig {
     }
 }
 
-#[derive(Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 enum ReadingState {
     #[default]
     Following,
@@ -371,10 +381,14 @@ struct Chat {
     group_turn: Option<Uuid>,
     group_result: Option<groups::GroupResult>,
     message_replies: MessageReplies,
-    notification_turn: bool,
+    notification_turn: Option<Uuid>,
     helper_finished: bool,
     helper_retry_after: Option<Instant>,
     tools: HashMap<ToolCallId, Tool>,
+    subagent_states: HashMap<ToolCallId, transcript::subagents::AntigravitySubagentState>,
+    subagent_poll: Option<Task<()>>,
+    subagent_poll_generation: Uuid,
+    subagent_poll_count: usize,
     permissions: Vec<Permission>,
     questions: VecDeque<questions::QuestionCard>,
     plan: plan::PlanState,
@@ -401,6 +415,16 @@ struct Chat {
     exiting_landing: bool,
     send_on_connect: bool,
     cli_job: Option<cli::CliConfigJob>,
+    showing_cache: bool,
+    cache_session: Option<SessionId>,
+    cache_loading_session: Option<SessionId>,
+    replay_staging: Option<Box<Chat>>,
+    ready_buffer: Option<Box<replay::ReplayBuffer>>,
+}
+
+struct ReconcileOutcome {
+    transcript_replaced: bool,
+    should_save_cache: bool,
 }
 
 impl Chat {
@@ -546,6 +570,7 @@ impl Chat {
             None,
             text,
             Some(MessageDetails {
+                notification: self.notification_turn.filter(|_| steer.is_none()),
                 ended_at: Some(now),
                 elapsed: None,
                 steer,
@@ -638,7 +663,7 @@ impl Chat {
             return false;
         }
         self.group_turn = group;
-        self.notification_turn = notification;
+        self.notification_turn = message_id.filter(|_| notification);
         self.helper_finished = false;
         self.helper_retry_after = None;
         self.phase = Phase::Prompting;
@@ -792,7 +817,7 @@ impl Chat {
         let Some(turn) = self.active_turn.take() else {
             return;
         };
-        self.notification_turn = false;
+        self.notification_turn = None;
         let timing = turn.finished.unwrap_or_else(|| ReplyTiming {
             completed_at_ms: chrono::Utc::now().timestamp_millis(),
             elapsed: turn.started_at.elapsed(),
@@ -868,11 +893,18 @@ impl Chat {
                 timing.steer = Some(SteerStatus::Unconfirmed);
             }
         }
-        if self.phase.is_opening() {
+        self.replay_staging = None;
+        self.ready_buffer = None;
+        self.cache_loading_session = None;
+        if self.phase.is_opening() && !self.showing_cache {
             self.entries.clear();
             self.transcript = Transcript::default();
             self.activity_expanded.clear();
             self.tools.clear();
+            self.subagent_states.clear();
+            self.subagent_poll = None;
+            self.subagent_poll_generation = Uuid::nil();
+            self.subagent_poll_count = 0;
         }
         self.phase = Phase::Offline;
         self.interrupt_tools("连接已断开，结果待核对");
@@ -891,6 +923,317 @@ impl Chat {
             let _ = job.reply.send(Err(anyhow::anyhow!("{error}")));
         }
         self.error = Some(error);
+    }
+
+    fn reconcile_replay_staging(
+        &mut self,
+        slug: &str,
+        session: &acp::SavedSession,
+        restore: acp::Restore,
+        agent: Option<Agent>,
+        library: &Library,
+        reply_timing_dir: Option<&std::path::Path>,
+    ) -> ReconcileOutcome {
+        let Some(mut staging) = self.replay_staging.take() else {
+            return ReconcileOutcome {
+                transcript_replaced: false,
+                should_save_cache: false,
+            };
+        };
+        let same_session = self.cache_session.as_ref() == Some(&session.id);
+        if staging.entries.is_empty() && restore != acp::Restore::Load {
+            if same_session {
+                self.usage.merge(staging.usage);
+                if !staging.plan.plans.is_empty() && staging.plan.plans != self.plan.plans {
+                    let prev_revision = self.plan.revision;
+                    self.plan = staging.plan;
+                    self.plan.revision = self.plan.revision.max(prev_revision).wrapping_add(1);
+                }
+                if let Some(agent) = agent {
+                    if agent != Agent::CodexChat {
+                        self.reply_keys = ReplyKeys::antigravity();
+                    }
+                    if let Some(dir) = reply_timing_dir {
+                        match ReplyTimings::load(dir, slug, &session.id) {
+                            Ok(timings) => self.attach_reply_timings_preserving(timings),
+                            Err(error) => self.timing_error = Some(format!("{error:#}")),
+                        }
+                    }
+                }
+                self.showing_cache = false;
+                return ReconcileOutcome {
+                    transcript_replaced: false,
+                    should_save_cache: false,
+                };
+            }
+            self.entries.clear();
+            self.tools.clear();
+            self.subagent_states.clear();
+            self.subagent_poll = None;
+            self.subagent_poll_generation = Uuid::nil();
+            self.subagent_poll_count = 0;
+            self.turn_timings.clear();
+            self.activity_expanded.clear();
+            self.plan = staging.plan;
+            self.usage = staging.usage;
+            self.fork_context = None;
+            self.last_activity_at = None;
+            self.reading = ReadingState::Following;
+            self.transcript = Transcript::default();
+            self.showing_cache = false;
+            self.cache_session = None;
+            return ReconcileOutcome {
+                transcript_replaced: true,
+                should_save_cache: true,
+            };
+        }
+
+        staging.extract_fork_context_from_history(library, slug);
+        if restore == acp::Restore::Load
+            && let Some(agent) = agent
+        {
+            if agent != Agent::CodexChat {
+                staging.mark_acp_history_replies();
+                staging.reply_keys = ReplyKeys::antigravity();
+            }
+            if let Some(dir) = reply_timing_dir {
+                match ReplyTimings::load(dir, slug, &session.id) {
+                    Ok(timings) => staging.restore_reply_timings(timings),
+                    Err(error) => staging.timing_error = Some(format!("{error:#}")),
+                }
+            }
+        }
+        if same_session && cache::same_transcript(self, &staging) {
+            // Upgrade tools in place with full live payloads (preserving user expansion)
+            // while keeping visible entries, Transcript layout cache, and scroll position.
+            for (id, prev_tool) in &self.tools {
+                if prev_tool.expanded
+                    && let Some(live_tool) = staging.tools.get_mut(id)
+                {
+                    live_tool.expanded = true;
+                }
+            }
+            self.tools = staging.tools;
+            self.subagent_poll = None;
+            self.subagent_poll_generation = Uuid::nil();
+            self.subagent_poll_count = 0;
+            self.reply_timings = staging.reply_timings;
+            self.reply_keys = staging.reply_keys;
+            self.timing_error = staging.timing_error;
+            if staging.last_activity_at.is_some() {
+                self.last_activity_at = staging.last_activity_at;
+            }
+            let mut meta_changed = false;
+            if staging.usage != acp::ContextUsage::default() && staging.usage != self.usage {
+                self.usage.merge(staging.usage);
+                meta_changed = true;
+            }
+            if staging.plan.plans != self.plan.plans {
+                let prev_revision = self.plan.revision;
+                self.plan = staging.plan;
+                self.plan.revision = self.plan.revision.max(prev_revision).wrapping_add(1);
+                meta_changed = true;
+            } else if staging.plan.anchor_entry.is_some()
+                && self.plan.anchor_entry != staging.plan.anchor_entry
+            {
+                self.plan.anchor_entry = staging.plan.anchor_entry;
+                meta_changed = true;
+            }
+            self.showing_cache = false;
+            return ReconcileOutcome {
+                transcript_replaced: false,
+                should_save_cache: meta_changed,
+            };
+        }
+
+        cache::preserve_ui_state(self, &mut staging);
+        if same_session && staging.usage == acp::ContextUsage::default() {
+            staging.usage = self.usage.clone();
+        }
+        self.entries = staging.entries;
+        self.tools = staging.tools;
+        self.subagent_states.clear();
+        self.subagent_poll = None;
+        self.subagent_poll_generation = Uuid::nil();
+        self.subagent_poll_count = 0;
+        self.turn_timings = staging.turn_timings;
+        self.activity_expanded = staging.activity_expanded;
+        self.plan = staging.plan;
+        self.usage = staging.usage;
+        self.fork_context = staging.fork_context;
+        self.fork_expanded = staging.fork_expanded;
+        self.reply_timings = staging.reply_timings;
+        self.reply_keys = staging.reply_keys;
+        self.timing_error = staging.timing_error;
+        self.last_activity_at = staging.last_activity_at;
+        self.reading = ReadingState::Following;
+        self.transcript = Transcript::default();
+        self.showing_cache = false;
+        self.cache_session = Some(session.id.clone());
+        ReconcileOutcome {
+            transcript_replaced: true,
+            should_save_cache: true,
+        }
+    }
+
+    /// Reconciles a background-prepared `ReplayBuffer` into `self` on the UI thread with O(1) moves.
+    fn reconcile_replay_buffer(
+        &mut self,
+        slug: &str,
+        session: &acp::SavedSession,
+        restore: acp::Restore,
+        library: &Library,
+        mut buffer: replay::ReplayBuffer,
+    ) -> ReconcileOutcome {
+        if let Some(fork) = &mut buffer.fork_context
+            && fork.origin_slug.is_none()
+        {
+            fork.origin_slug = self
+                .fork_context
+                .as_ref()
+                .and_then(|prev| prev.origin_slug.clone())
+                .or_else(|| resolve_fork_origin_slug(library, slug, &fork.origin_name));
+        }
+
+        if !self.showing_cache {
+            self.entries = buffer.entries;
+            self.tools = buffer.tools;
+            self.turn_timings = buffer.turn_timings;
+            self.plan = buffer.plan;
+            self.usage.merge(buffer.usage);
+            if buffer.fork_context.is_some() {
+                self.fork_context = buffer.fork_context;
+            }
+            if buffer.last_activity_at.is_some() {
+                self.last_activity_at = buffer.last_activity_at;
+            }
+            self.reply_keys = buffer.reply_keys;
+            self.reply_timings = buffer.reply_timings;
+            self.timing_error = buffer.timing_error;
+            self.cache_session = Some(session.id.clone());
+            return ReconcileOutcome {
+                transcript_replaced: false,
+                should_save_cache: restore != acp::Restore::Unavailable && !self.entries.is_empty(),
+            };
+        }
+
+        let same_session = self.cache_session.as_ref() == Some(&session.id);
+        if buffer.entries.is_empty() && restore != acp::Restore::Load {
+            if same_session {
+                self.usage.merge(buffer.usage);
+                if !buffer.plan.plans.is_empty() && buffer.plan.plans != self.plan.plans {
+                    let prev_revision = self.plan.revision;
+                    self.plan = buffer.plan;
+                    self.plan.revision = self.plan.revision.max(prev_revision).wrapping_add(1);
+                }
+                self.reply_keys = buffer.reply_keys;
+                self.timing_error = buffer.timing_error;
+                if let Some(timings) = buffer.reply_timings {
+                    self.attach_reply_timings_preserving(timings);
+                }
+                self.showing_cache = false;
+                return ReconcileOutcome {
+                    transcript_replaced: false,
+                    should_save_cache: false,
+                };
+            }
+            self.entries.clear();
+            self.tools.clear();
+            self.subagent_states.clear();
+            self.subagent_poll = None;
+            self.subagent_poll_generation = Uuid::nil();
+            self.subagent_poll_count = 0;
+            self.turn_timings.clear();
+            self.activity_expanded.clear();
+            self.plan = buffer.plan;
+            self.usage = buffer.usage;
+            self.fork_context = None;
+            self.last_activity_at = None;
+            self.reading = ReadingState::Following;
+            self.transcript = Transcript::default();
+            self.showing_cache = false;
+            self.cache_session = None;
+            return ReconcileOutcome {
+                transcript_replaced: true,
+                should_save_cache: true,
+            };
+        }
+
+        if same_session && cache::same_transcript_buffer(self, &buffer) {
+            for (id, prev_tool) in &self.tools {
+                if prev_tool.expanded
+                    && let Some(live_tool) = buffer.tools.get_mut(id)
+                {
+                    live_tool.expanded = true;
+                }
+            }
+            self.tools = buffer.tools;
+            self.subagent_poll = None;
+            self.subagent_poll_generation = Uuid::nil();
+            self.subagent_poll_count = 0;
+            self.reply_timings = buffer.reply_timings;
+            self.reply_keys = buffer.reply_keys;
+            self.timing_error = buffer.timing_error;
+            if buffer.last_activity_at.is_some() {
+                self.last_activity_at = buffer.last_activity_at;
+            }
+            let mut meta_changed = false;
+            if buffer.usage != acp::ContextUsage::default() && buffer.usage != self.usage {
+                self.usage.merge(buffer.usage);
+                meta_changed = true;
+            }
+            if buffer.plan.plans != self.plan.plans {
+                let prev_revision = self.plan.revision;
+                self.plan = buffer.plan;
+                self.plan.revision = self.plan.revision.max(prev_revision).wrapping_add(1);
+                meta_changed = true;
+            } else if buffer.plan.anchor_entry.is_some()
+                && self.plan.anchor_entry != buffer.plan.anchor_entry
+            {
+                self.plan.anchor_entry = buffer.plan.anchor_entry;
+                meta_changed = true;
+            }
+            self.showing_cache = false;
+            return ReconcileOutcome {
+                transcript_replaced: false,
+                should_save_cache: meta_changed,
+            };
+        }
+
+        let mut next_activity_expanded = HashMap::new();
+        let next_fork_expanded = cache::preserve_ui_state_parts(
+            self,
+            &mut buffer.entries,
+            &mut buffer.tools,
+            &mut next_activity_expanded,
+        );
+        if same_session && buffer.usage == acp::ContextUsage::default() {
+            buffer.usage = self.usage.clone();
+        }
+        self.entries = buffer.entries;
+        self.tools = buffer.tools;
+        self.subagent_states.clear();
+        self.subagent_poll = None;
+        self.subagent_poll_generation = Uuid::nil();
+        self.subagent_poll_count = 0;
+        self.turn_timings = buffer.turn_timings;
+        self.activity_expanded = next_activity_expanded;
+        self.plan = buffer.plan;
+        self.usage = buffer.usage;
+        self.fork_context = buffer.fork_context;
+        self.fork_expanded = next_fork_expanded;
+        self.reply_timings = buffer.reply_timings;
+        self.reply_keys = buffer.reply_keys;
+        self.timing_error = buffer.timing_error;
+        self.last_activity_at = buffer.last_activity_at;
+        self.reading = ReadingState::Following;
+        self.transcript = Transcript::default();
+        self.showing_cache = false;
+        self.cache_session = Some(session.id.clone());
+        ReconcileOutcome {
+            transcript_replaced: true,
+            should_save_cache: true,
+        }
     }
 
     fn send(&mut self, input: acp::Input) -> bool {
@@ -930,11 +1273,12 @@ impl Chat {
             return;
         }
         if let SessionUpdate::Plan(plan) = update {
-            self.plan.apply_plan(plan);
+            self.plan.apply_plan_at(plan, Some(self.entries.len()));
             return;
         }
         if let SessionUpdate::PlanUpdate(plan_update) = update {
-            self.plan.apply_plan_update(plan_update);
+            self.plan
+                .apply_plan_update_at(plan_update, Some(self.entries.len()));
             return;
         }
         if let SessionUpdate::PlanRemoved(removed) = update {
@@ -1002,6 +1346,55 @@ impl Chat {
             _ => {}
         }
     }
+
+    pub(super) fn sync_transcript(&mut self) {
+        self.sync_transcript_running(self.active_turn.is_some());
+    }
+
+    pub(super) fn sync_transcript_running(&mut self, running: bool) {
+        let visible = plan::should_render_plan_card(self);
+        self.transcript.sync_with_plan(
+            &self.entries,
+            running,
+            visible,
+            self.plan.anchor_entry,
+            self.plan.revision,
+        );
+    }
+
+    fn antigravity_invoke_queries(&self) -> Vec<transcript::subagents::InvokeQuery> {
+        let mut seen = HashSet::new();
+        let mut queries = Vec::new();
+        for entry in &self.entries {
+            if let Entry::Tools { ids } = entry {
+                for id in ids {
+                    if seen.insert(id.clone())
+                        && let Some(tool) = self.tools.get(id)
+                        && let Some(query) = tool.invoke_query(id)
+                    {
+                        queries.push(query);
+                    }
+                }
+            }
+        }
+        queries
+    }
+
+    fn antigravity_session_id(&self) -> Option<String> {
+        self.session
+            .as_ref()
+            .map(|s| s.id.0.to_string())
+            .or_else(|| self.cache_session.as_ref().map(|id| id.0.to_string()))
+    }
+
+    fn needs_subagent_sync(&self, queries: &[transcript::subagents::InvokeQuery]) -> bool {
+        !queries.is_empty()
+            && queries.iter().any(|q| {
+                self.subagent_states
+                    .get(&q.tool_id)
+                    .is_none_or(|state| !state.status.is_terminal())
+            })
+    }
 }
 
 pub(super) struct Chats {
@@ -1011,6 +1404,7 @@ pub(super) struct Chats {
     callback_retry: bool,
     queues: Result<MessageQueues, String>,
     reply_timing_dir: Option<PathBuf>,
+    session_cache: Option<cache::CacheWriter>,
     attachment_dir: PathBuf,
     provider_configs: HashMap<Agent, serde_json::Value>,
     popup: PopupState,
@@ -1050,11 +1444,26 @@ impl Chats {
             if let Some(chat) = self.tasks.get_mut(&task.slug)
                 && chat.phase == Phase::Idle
             {
+                if let Some(writer) = &self.session_cache {
+                    writer.save_chat(&task.slug, chat, task.acp.as_ref());
+                }
                 chat.generation = Uuid::new_v4();
                 chat.attachment_import = None;
                 chat.connection = None;
                 chat.phase = Phase::Offline;
             }
+        }
+    }
+
+    pub(super) fn save_session_cache(&self, slug: &str, fallback_session: Option<&acp::SavedSession>) {
+        if let (Some(writer), Some(chat)) = (&self.session_cache, self.tasks.get(slug)) {
+            writer.save_chat(slug, chat, fallback_session);
+        }
+    }
+
+    pub(super) fn flush_session_cache(&self) {
+        if let Some(writer) = &self.session_cache {
+            writer.flush(Duration::from_secs(2));
         }
     }
 
@@ -1091,10 +1500,6 @@ impl Chats {
             .map(|session| session.id.0.to_string())
     }
 
-    pub(super) fn queue_first_prompt(&mut self, slug: &str, text: String) -> anyhow::Result<Uuid> {
-        self.queue_first_prompt_with_attachments(slug, text, Attachments::default())
-    }
-
     fn queue_first_prompt_with_attachments(
         &mut self,
         slug: &str,
@@ -1129,6 +1534,7 @@ impl Chats {
         send_key: SendKey,
         queues: Result<MessageQueues, String>,
         reply_timing_dir: Option<PathBuf>,
+        session_cache_dir: Option<PathBuf>,
         attachment_dir: PathBuf,
         w: &mut Window,
         cx: &mut Context<Workspace>,
@@ -1171,6 +1577,16 @@ impl Chats {
             }
         })
         .detach();
+        let diagram_notifier = crate::ui::diagram::notifier(cx);
+        cx.observe(&diagram_notifier, |s, _, cx| {
+            if let Some(slug) = task(&s.view).map(|t| t.slug.clone())
+                && let Some(chat) = s.chats.tasks.get_mut(&slug)
+            {
+                chat.transcript.remeasure_diagram_rows(&chat.entries);
+                cx.notify();
+            }
+        })
+        .detach();
         let search_input = cx.new(|cx| InputState::new(w, cx).placeholder("搜索当前会话消息…"));
         cx.subscribe_in(&search_input, w, |s, _, event, _, cx| {
             match event {
@@ -1193,6 +1609,7 @@ impl Chats {
             callback_retry: false,
             queues,
             reply_timing_dir,
+            session_cache: session_cache_dir.map(cache::CacheWriter::new),
             attachment_dir,
             provider_configs: HashMap::new(),
             popup: PopupState::default(),
@@ -1395,7 +1812,7 @@ impl Chats {
                 self.drive_cli_job(slug);
                 if let Some(chat) = self.tasks.get_mut(slug) {
                     if chat.phase == Phase::Idle && chat.send_on_connect(&mut self.queues, slug) {
-                        chat.transcript.sync(&chat.entries, true);
+                        chat.sync_transcript_running(true);
                     }
                     return chat.phase == Phase::Idle && chat.entries.is_empty();
                 }
@@ -1423,7 +1840,7 @@ impl Chats {
             if let Some(chat) = self.tasks.get_mut(slug) {
                 chat.drive_defaults();
                 if chat.phase == Phase::Idle && chat.send_on_connect(&mut self.queues, slug) {
-                    chat.transcript.sync(&chat.entries, true);
+                    chat.sync_transcript_running(true);
                 }
             }
             self.drive_cli_job(slug);
@@ -1432,6 +1849,13 @@ impl Chats {
 
     pub fn archive(&mut self, slug: &str) {
         self.tasks.remove(slug);
+    }
+
+    pub fn clear_helper_finished(&mut self, slug: &str) {
+        if let Some(chat) = self.tasks.get_mut(slug) {
+            chat.helper_finished = false;
+            chat.helper_retry_after = None;
+        }
     }
 
     pub fn delete_session_data(&mut self, slugs: &[&str]) -> anyhow::Result<()> {
@@ -1443,6 +1867,12 @@ impl Chats {
             for slug in slugs {
                 result = result.and(ReplyTimings::remove(dir, slug));
             }
+        }
+        if let Some(writer) = &self.session_cache {
+            for slug in slugs {
+                writer.remove_async((*slug).to_owned());
+            }
+            writer.flush(Duration::from_secs(2));
         }
         result
     }
@@ -1493,9 +1923,12 @@ impl Workspace {
             self.chats.search_cursor = 0;
             return;
         };
-        let matches = chat
-            .transcript
-            .search_rows(&chat.entries, &chat.tools, &query);
+        let matches = chat.transcript.search_rows_with_subagents(
+            &chat.entries,
+            &chat.tools,
+            &chat.subagent_states,
+            &query,
+        );
         if matches.is_empty() {
             self.chats.search_matches.clear();
             self.chats.search_cursor = 0;
@@ -1567,7 +2000,7 @@ impl Workspace {
                             .flex_shrink_0()
                             .px_1()
                             .text_xs()
-                            .font_family(MONO)
+                            .font_family(mono_font(cx))
                             .text_color(if total == 0 {
                                 surfaces.negative
                             } else {
@@ -1652,6 +2085,19 @@ impl Workspace {
             }
         }
         if let Some(next) = &next {
+            let next_acp = task(view).and_then(|t| t.acp.clone());
+            let should_hydrate = next_acp.is_some()
+                && !self.ui_state.background_sessions.contains_key(next)
+                && self
+                    .chats
+                    .tasks
+                    .get(next)
+                    .is_none_or(|chat| chat.phase == Phase::Offline && chat.entries.is_empty());
+            if should_hydrate
+                && let Some(saved) = &next_acp
+            {
+                self.hydrate_cached_chat(next, saved, cx);
+            }
             let chat = self.chats.tasks.entry(next.clone()).or_default();
             if self.form.is_none() {
                 chat.unread_completed_at = None;
@@ -1694,6 +2140,252 @@ impl Workspace {
                 bot: bot.map(|bot| (bot.id, bot.name.clone())),
             },
         })
+    }
+
+    fn bind_transcript_scroll(
+        slug: &str,
+        transcript: &Transcript,
+        cx: &mut Context<Self>,
+    ) {
+        let scroll_slug = slug.to_owned();
+        transcript.list.set_scroll_handler(cx.listener(
+            move |s, event: &ListScrollEvent, _, cx| {
+                if !event.is_following_tail
+                    && let Some(chat) = s.chats.tasks.get_mut(&scroll_slug)
+                    && chat.reading == ReadingState::Following
+                {
+                    chat.reading = ReadingState::History;
+                    cx.notify();
+                }
+            },
+        ));
+    }
+
+    fn prewarm_chat_diagrams(&self, slug: &str, cx: &mut Context<Self>) {
+        let Some(chat) = self.chats.tasks.get(slug) else {
+            return;
+        };
+        let diagram_texts: Vec<String> = chat
+            .entries
+            .iter()
+            .rev()
+            .take(16)
+            .filter_map(|entry| match entry {
+                Entry::Message(_, _, text, _)
+                    if crate::ui::diagram::contains_diagram_fence(text) =>
+                {
+                    Some(text.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        if !diagram_texts.is_empty() {
+            let dark = cx.theme().is_dark();
+            cx.background_executor()
+                .spawn(async move {
+                    for text in diagram_texts {
+                        crate::ui::diagram::prewarm_markdown(&text, dark);
+                    }
+                })
+                .detach();
+        }
+    }
+
+    fn apply_hydrated_cache(
+        &mut self,
+        slug: &str,
+        cached: cache::HydratedCache,
+        cx: &mut Context<Self>,
+    ) {
+        let chat = self.chats.tasks.entry(slug.to_owned()).or_default();
+        chat.activity_expanded.clear();
+        chat.reading = ReadingState::Following;
+        chat.transcript = Transcript::default();
+        Self::bind_transcript_scroll(slug, &chat.transcript, cx);
+        cached.apply_to(chat);
+        self.prewarm_chat_diagrams(slug, cx);
+        self.sync_antigravity_subagents(slug, cx);
+    }
+
+    fn hydrate_cached_chat(
+        &mut self,
+        slug: &str,
+        saved: &acp::SavedSession,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let already_loaded = self.chats.tasks.get(slug).is_some_and(|chat| {
+            !chat.entries.is_empty()
+                && (chat.cache_session.as_ref() == Some(&saved.id)
+                    || chat.session.as_ref().map(|s| &s.id) == Some(&saved.id))
+        });
+        if already_loaded {
+            if let Some(chat) = self.chats.tasks.get_mut(slug) {
+                chat.showing_cache = true;
+                chat.cache_session = Some(saved.id.clone());
+                chat.cache_loading_session = None;
+                Self::bind_transcript_scroll(slug, &chat.transcript, cx);
+            }
+            self.sync_antigravity_subagents(slug, cx);
+            return true;
+        }
+        let Some(writer) = &self.chats.session_cache else {
+            return false;
+        };
+        let cache_dir = writer.dir().to_path_buf();
+        let Some(file_len) = cache::file_size(&cache_dir, slug) else {
+            return false;
+        };
+        let reply_timing_dir = self.chats.reply_timing_dir.clone();
+        let has_images = cache::has_user_images(reply_timing_dir.as_deref(), slug);
+        if file_len <= cache::SYNC_LOAD_MAX_BYTES && !has_images {
+            let Some(cached) = cache::load_hydrated(&cache_dir, None, slug, &saved.id) else {
+                return false;
+            };
+            self.apply_hydrated_cache(slug, cached, cx);
+            return true;
+        }
+        // Oversized cache file or persisted user images: read, parse, and decode PNGs
+        // off the UI thread so loading animations stay smooth.
+        let already_loading = self
+            .chats
+            .tasks
+            .get(slug)
+            .is_some_and(|chat| chat.cache_loading_session.as_ref() == Some(&saved.id));
+        if already_loading {
+            return false;
+        }
+        let slug_owned = slug.to_owned();
+        let session_id = saved.id.clone();
+        self.chats
+            .tasks
+            .entry(slug_owned.clone())
+            .or_default()
+            .cache_loading_session = Some(session_id.clone());
+        cx.spawn(async move |this, cx| {
+            let slug_for_io = slug_owned.clone();
+            let sid_for_io = session_id.clone();
+            let loaded = cx
+                .background_executor()
+                .spawn(async move {
+                    cache::load_hydrated(
+                        &cache_dir,
+                        reply_timing_dir.as_deref(),
+                        &slug_for_io,
+                        &sid_for_io,
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                let Some(chat) = s.chats.tasks.get_mut(&slug_owned) else {
+                    return;
+                };
+                if chat.cache_loading_session.as_ref() != Some(&session_id) {
+                    return;
+                }
+                chat.cache_loading_session = None;
+                let Some(cached) = loaded else {
+                    return;
+                };
+                if chat.showing_cache
+                    || !matches!(
+                        chat.phase,
+                        Phase::Offline | Phase::Connecting | Phase::LoadingConfig
+                    )
+                {
+                    return;
+                }
+                s.apply_hydrated_cache(&slug_owned, cached, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        false
+    }
+
+    pub(super) fn sync_antigravity_subagents(&mut self, slug: &str, cx: &mut Context<Self>) {
+        let Some(chat) = self.chats.tasks.get_mut(slug) else {
+            return;
+        };
+        let queries = chat.antigravity_invoke_queries();
+        let Some(session_id) = chat.antigravity_session_id() else {
+            chat.subagent_poll = None;
+            chat.subagent_poll_count = 0;
+            return;
+        };
+        if !chat.needs_subagent_sync(&queries) {
+            chat.subagent_poll = None;
+            chat.subagent_poll_generation = Uuid::nil();
+            chat.subagent_poll_count = queries.len();
+            return;
+        }
+        let generation = chat.generation;
+        if chat.subagent_poll.is_some()
+            && chat.subagent_poll_generation == generation
+            && chat.subagent_poll_count == queries.len()
+        {
+            return;
+        }
+        chat.subagent_poll_generation = generation;
+        chat.subagent_poll_count = queries.len();
+        let slug_owned = slug.to_owned();
+        chat.subagent_poll = Some(cx.spawn(async move |this, cx| {
+            let mut active_queries = queries;
+            loop {
+                let sid = session_id.clone();
+                let qs = active_queries.clone();
+                let resolved = cx
+                    .background_executor()
+                    .spawn(async move {
+                        transcript::subagents::resolve_antigravity_subagents(&sid, &qs)
+                    })
+                    .await;
+                let next_queries = this
+                    .update(cx, |s, cx| {
+                        let Some(chat) = s
+                            .chats
+                            .tasks
+                            .get_mut(&slug_owned)
+                            .filter(|chat| chat.generation == generation)
+                        else {
+                            return None;
+                        };
+                        let mut changed_ids = HashSet::new();
+                        for (id, next) in resolved {
+                            if chat.subagent_states.get(&id) != Some(&next) {
+                                chat.subagent_states.insert(id.clone(), next);
+                                changed_ids.insert(id);
+                            }
+                        }
+                        if !changed_ids.is_empty() {
+                            for row in chat
+                                .transcript
+                                .rows_containing_tools(&chat.entries, &changed_ids)
+                            {
+                                chat.transcript.list.remeasure_items(row..row + 1);
+                            }
+                            cx.notify();
+                        }
+                        let latest = chat.antigravity_invoke_queries();
+                        if chat.needs_subagent_sync(&latest) {
+                            chat.subagent_poll_count = latest.len();
+                            Some(latest)
+                        } else {
+                            chat.subagent_poll = None;
+                            chat.subagent_poll_count = latest.len();
+                            None
+                        }
+                    })
+                    .ok()
+                    .flatten();
+                let Some(next) = next_queries else {
+                    break;
+                };
+                active_queries = next;
+                cx.background_executor()
+                    .timer(Duration::from_millis(1000))
+                    .await;
+            }
+        }));
     }
 
     pub(super) fn open_chat(&mut self, slug: &str, w: &mut Window, cx: &mut Context<Self>) {
@@ -1743,6 +2435,9 @@ impl Workspace {
         {
             task.acp = task.acp.or_else(|| chat.session.clone());
         }
+        let agent = task.agent;
+        let saved_acp = task.acp.clone();
+        let reply_timing_dir = self.chats.reply_timing_dir.clone();
         let resume = self.ui_state.background_sessions.get(&slug).copied();
         let (connection, events) = match acp::worker::Client::open(
             task,
@@ -1757,54 +2452,302 @@ impl Workspace {
                 return;
             }
         };
+        let using_cache = resume.is_none()
+            && saved_acp
+                .as_ref()
+                .is_some_and(|saved| self.hydrate_cached_chat(&slug, saved, cx));
+        let chat = self.chats.tasks.entry(slug.clone()).or_default();
+        if resume.is_some() {
+            chat.cache_loading_session = None;
+        }
         chat.phase = Phase::Connecting;
         chat.error = None;
-        chat.usage = acp::ContextUsage::default();
         chat.injected_prompt = None;
         chat.connected_at = Some(chrono::Local::now());
-        chat.entries.clear();
-        chat.activity_expanded.clear();
-        chat.turn_timings.clear();
         chat.active_turn = None;
         chat.reply_keys = ReplyKeys::default();
         chat.reply_timings = None;
         chat.timing_error = None;
-        chat.tools.clear();
-        chat.plan.clear();
         chat.pending_defaults.clear();
         chat.applying_default = false;
         chat.defaults_enqueued = false;
-        chat.reading = ReadingState::Following;
-        chat.transcript = Transcript::default();
+        chat.replay_staging = None;
+        chat.ready_buffer = None;
+        if !using_cache {
+            chat.showing_cache = false;
+            chat.cache_session = None;
+            chat.usage = acp::ContextUsage::default();
+            chat.entries.clear();
+            chat.activity_expanded.clear();
+            chat.turn_timings.clear();
+            chat.tools.clear();
+            chat.subagent_states.clear();
+            chat.subagent_poll = None;
+            chat.subagent_poll_count = 0;
+            chat.plan.clear();
+            chat.reading = ReadingState::Following;
+            chat.transcript = Transcript::default();
+            Self::bind_transcript_scroll(&slug, &chat.transcript, cx);
+        }
         let generation = Uuid::new_v4();
         chat.generation = generation;
+        chat.subagent_poll = None;
+        chat.subagent_poll_generation = Uuid::nil();
+        chat.subagent_poll_count = 0;
         chat.attachment_import = None;
         chat.connection = Some(connection);
-        let scroll_slug = slug.clone();
-        chat.transcript.list.set_scroll_handler(cx.listener(
-            move |s, event: &ListScrollEvent, _, cx| {
-                if !event.is_following_tail
-                    && let Some(chat) = s.chats.tasks.get_mut(&scroll_slug)
-                    && chat.reading == ReadingState::Following
-                {
-                    chat.reading = ReadingState::History;
-                    cx.notify();
-                }
-            },
-        ));
-        cx.spawn_in(w, async move |this, cx| {
-            while let Ok(delivery) = events.recv().await {
-                if this
-                    .update_in(cx, |s, w, cx| {
-                        s.deliver_chat(&slug, generation, delivery, w, cx)
-                    })
-                    .is_err()
-                {
-                    break;
-                }
+        self.sync_antigravity_subagents(&slug, cx);
+        if resume.is_none() {
+            // Cold open / session restore: accumulate all replay events, diffs, and
+            // persisted image decodes inside a background ReplayBuffer so the GPUI UI
+            // thread never stalls while recovering huge sessions.
+            enum OpeningPacket {
+                Forward(acp::worker::Delivery),
+                HistoryLoaded,
+                Ready {
+                    session: acp::SavedSession,
+                    restore: acp::Restore,
+                    config: Option<Vec<SessionConfigOption>>,
+                    buffer: Box<replay::ReplayBuffer>,
+                    remaining: async_channel::Receiver<acp::worker::Delivery>,
+                },
             }
-        })
-        .detach();
+
+            let (opening_tx, opening_rx) = async_channel::unbounded::<OpeningPacket>();
+            let bg_slug = slug.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    let mut buffer = replay::ReplayBuffer::default();
+                    while let Ok(delivery) = events.recv().await {
+                        match delivery.record {
+                            acp::worker::Record::Event(acp::Event::Update(update)) => {
+                                match update.as_ref() {
+                                    SessionUpdate::ConfigOptionUpdate(_)
+                                    | SessionUpdate::AvailableCommandsUpdate(_) => {
+                                        if opening_tx
+                                            .send(OpeningPacket::Forward(acp::worker::Delivery {
+                                                record: acp::worker::Record::Event(
+                                                    acp::Event::Update(update),
+                                                ),
+                                                previous: delivery.previous,
+                                            }))
+                                            .await
+                                            .is_err()
+                                        {
+                                            return;
+                                        }
+                                    }
+                                    _ => buffer.apply_update(*update),
+                                }
+                            }
+                            acp::worker::Record::Event(acp::Event::HistoryReply {
+                                id,
+                                completed_at,
+                                elapsed,
+                            }) => {
+                                buffer.apply_history_reply(id, completed_at, elapsed);
+                            }
+                            acp::worker::Record::Event(acp::Event::Usage(usage)) => {
+                                buffer.usage.merge(usage);
+                            }
+                            acp::worker::Record::Event(acp::Event::HistoryLoaded) => {
+                                if !buffer.entries.is_empty()
+                                    && opening_tx.send(OpeningPacket::HistoryLoaded).await.is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            acp::worker::Record::Event(acp::Event::Ready(
+                                session,
+                                restore,
+                                config,
+                            )) => {
+                                buffer.finalize_ready(
+                                    &bg_slug,
+                                    &session,
+                                    restore,
+                                    agent,
+                                    reply_timing_dir.as_deref(),
+                                );
+                                let _ = opening_tx
+                                    .send(OpeningPacket::Ready {
+                                        session,
+                                        restore,
+                                        config,
+                                        buffer: Box::new(buffer),
+                                        remaining: events,
+                                    })
+                                    .await;
+                                return;
+                            }
+                            acp::worker::Record::Event(acp::Event::Disconnected(error)) => {
+                                let _ = opening_tx
+                                    .send(OpeningPacket::Forward(acp::worker::Delivery {
+                                        record: acp::worker::Record::Event(
+                                            acp::Event::Disconnected(error),
+                                        ),
+                                        previous: delivery.previous,
+                                    }))
+                                    .await;
+                                return;
+                            }
+                            other => {
+                                if opening_tx
+                                    .send(OpeningPacket::Forward(acp::worker::Delivery {
+                                        record: other,
+                                        previous: delivery.previous,
+                                    }))
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                })
+                .detach();
+
+            cx.spawn_in(w, async move |this, cx| {
+                let mut live_events = None;
+                while let Ok(packet) = opening_rx.recv().await {
+                    match packet {
+                        OpeningPacket::Forward(delivery) => {
+                            if this
+                                .update_in(cx, |s, w, cx| {
+                                    s.deliver_chat(&slug, generation, delivery, w, cx);
+                                })
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        OpeningPacket::HistoryLoaded => {
+                            if this
+                                .update_in(cx, |s, _, cx| {
+                                    if let Some(chat) = s.chats.tasks.get_mut(&slug).filter(|c| {
+                                        c.generation == generation && c.phase == Phase::Connecting
+                                    }) {
+                                        chat.phase = Phase::LoadingConfig;
+                                        cx.notify();
+                                    }
+                                })
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        OpeningPacket::Ready {
+                            session,
+                            restore,
+                            config,
+                            buffer,
+                            remaining,
+                        } => {
+                            if this
+                                .update_in(cx, |s, w, cx| {
+                                    if let Some(chat) = s
+                                        .chats
+                                        .tasks
+                                        .get_mut(&slug)
+                                        .filter(|c| c.generation == generation)
+                                    {
+                                        chat.ready_buffer = Some(buffer);
+                                    }
+                                    s.deliver_chat(
+                                        &slug,
+                                        generation,
+                                        acp::worker::Delivery {
+                                            record: acp::worker::Record::Event(acp::Event::Ready(
+                                                session, restore, config,
+                                            )),
+                                            previous: false,
+                                        },
+                                        w,
+                                        cx,
+                                    );
+                                })
+                                .is_err()
+                            {
+                                return;
+                            }
+                            live_events = Some(remaining);
+                            break;
+                        }
+                    }
+                }
+                if let Some(live_events) = live_events {
+                    while let Ok(delivery) = live_events.recv().await {
+                        if this
+                            .update_in(cx, |s, w, cx| {
+                                s.deliver_chat(&slug, generation, delivery, w, cx);
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            })
+            .detach();
+        } else {
+            // Rejoining a detached background worker: yield periodically across bursts so
+            // window animations keep advancing while previous records catch up.
+            cx.spawn_in(w, async move |this, cx| {
+                const REPLAY_SLICE_BUDGET: Duration = Duration::from_millis(4);
+                const REPLAY_SLICE_MAX_EVENTS: usize = 128;
+                while let Ok(first) = events.recv().await {
+                    let mut should_yield = false;
+                    let keep_going = this
+                        .update_in(cx, |s, w, cx| {
+                            let started = Instant::now();
+                            let mut delivered = 1usize;
+                            let mut batched = first.previous
+                                || s.chats
+                                    .tasks
+                                    .get(&slug)
+                                    .is_some_and(|chat| chat.phase.is_opening());
+                            s.deliver_chat(&slug, generation, first, w, cx);
+                            if batched {
+                                while delivered < REPLAY_SLICE_MAX_EVENTS
+                                    && started.elapsed() < REPLAY_SLICE_BUDGET
+                                {
+                                    let Ok(next) = events.try_recv() else {
+                                        break;
+                                    };
+                                    let still_opening = next.previous
+                                        || s.chats
+                                            .tasks
+                                            .get(&slug)
+                                            .is_some_and(|chat| chat.phase.is_opening());
+                                    s.deliver_chat(&slug, generation, next, w, cx);
+                                    delivered += 1;
+                                    if !still_opening {
+                                        batched = false;
+                                        break;
+                                    }
+                                }
+                                if batched
+                                    && (delivered >= REPLAY_SLICE_MAX_EVENTS
+                                        || started.elapsed() >= REPLAY_SLICE_BUDGET)
+                                {
+                                    should_yield = true;
+                                }
+                            }
+                        })
+                        .is_ok();
+                    if !keep_going {
+                        break;
+                    }
+                    if should_yield {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(8))
+                            .await;
+                    }
+                }
+            })
+            .detach();
+        }
         cx.notify();
     }
 
@@ -1865,6 +2808,7 @@ impl Workspace {
         if let ChatAction::TogglePlan(target) = action {
             if let Some(chat) = self.chats.tasks.get_mut(&target) {
                 chat.plan.toggle();
+                chat.sync_transcript();
                 cx.notify();
             }
             return;
@@ -1872,6 +2816,7 @@ impl Workspace {
         if let ChatAction::SelectPlan(target, index) = action {
             if let Some(chat) = self.chats.tasks.get_mut(&target) {
                 chat.plan.select(index);
+                chat.sync_transcript();
                 cx.notify();
             }
             return;
@@ -1879,6 +2824,7 @@ impl Workspace {
         if let ChatAction::DismissPlan(target) = action {
             if let Some(chat) = self.chats.tasks.get_mut(&target) {
                 chat.plan.dismiss();
+                chat.sync_transcript();
                 cx.notify();
             }
             return;
@@ -2246,8 +3192,7 @@ impl Workspace {
             }
             _ => {}
         }
-        chat.transcript
-            .sync(&chat.entries, chat.active_turn.is_some());
+        chat.sync_transcript();
     }
 
     fn chat_event(
@@ -2291,11 +3236,22 @@ impl Workspace {
             && chat.active_turn.is_some()
             && self.view.is_git
             && selected;
+        let check_subagents = match &event {
+            acp::Event::Ready(..) | acp::Event::End(_) => true,
+            acp::Event::Update(update) => matches!(
+                update.as_ref(),
+                SessionUpdate::ToolCall(_) | SessionUpdate::ToolCallUpdate(_)
+            ),
+            _ => false,
+        };
         let mut config_updated = false;
         let mut cli_error: Option<String> = None;
         let mut disconnected: Option<String> = None;
         let mut alert_kind: Option<crate::notify::AlertKind> = None;
         let mut quota_activity = false;
+        let mut save_cache_after = false;
+        let mut rebind_scroll = false;
+        let mut prewarm_diagrams = false;
         let background = !selected || !w.is_window_active();
         match event {
             acp::Event::InjectedPrompt(prompt) => {
@@ -2304,14 +3260,25 @@ impl Workspace {
                 return;
             }
             acp::Event::HistoryLoaded => {
-                if chat.phase != Phase::Connecting || chat.entries.is_empty() {
+                if chat.phase != Phase::Connecting {
                     return;
                 }
-                chat.extract_fork_context_from_history(&self.view.library, slug);
-                chat.phase = Phase::LoadingConfig;
+                if let Some(staging) = chat.replay_staging.as_deref_mut() {
+                    if staging.entries.is_empty() {
+                        return;
+                    }
+                    staging.extract_fork_context_from_history(&self.view.library, slug);
+                    chat.phase = Phase::LoadingConfig;
+                } else {
+                    if chat.entries.is_empty() {
+                        return;
+                    }
+                    chat.extract_fork_context_from_history(&self.view.library, slug);
+                    chat.phase = Phase::LoadingConfig;
+                }
             }
             acp::Event::Ready(session, restore, config) => {
-                chat.extract_fork_context_from_history(&self.view.library, slug);
+                chat.cache_loading_session = None;
                 if let Some(config) = config {
                     chat.apply_config(config);
                     config_updated = true;
@@ -2319,18 +3286,52 @@ impl Workspace {
                 chat.session = Some(session.clone());
                 chat.restore = Some(restore);
                 let task = conversation;
-                if restore == acp::Restore::Load
-                    && let Some(task) = task
-                {
-                    if task.agent != Agent::CodexChat {
-                        chat.mark_acp_history_replies();
-                        chat.reply_keys = ReplyKeys::antigravity();
+                if let Some(buffer) = chat.ready_buffer.take() {
+                    let was_cached = chat.showing_cache;
+                    let outcome = chat.reconcile_replay_buffer(
+                        slug,
+                        &session,
+                        restore,
+                        &self.view.library,
+                        *buffer,
+                    );
+                    rebind_scroll = outcome.transcript_replaced;
+                    save_cache_after = outcome.should_save_cache;
+                    if !was_cached || outcome.transcript_replaced {
+                        prewarm_diagrams = true;
                     }
-                    if let Some(dir) = &self.chats.reply_timing_dir {
-                        match ReplyTimings::load(dir, slug, &session.id) {
-                            Ok(timings) => chat.restore_reply_timings(timings),
-                            Err(error) => chat.timing_error = Some(format!("{error:#}")),
+                } else if chat.replay_staging.is_some() {
+                    let outcome = chat.reconcile_replay_staging(
+                        slug,
+                        &session,
+                        restore,
+                        agent,
+                        &self.view.library,
+                        self.chats.reply_timing_dir.as_deref(),
+                    );
+                    rebind_scroll = outcome.transcript_replaced;
+                    save_cache_after = outcome.should_save_cache;
+                    if outcome.transcript_replaced {
+                        prewarm_diagrams = true;
+                    }
+                } else {
+                    chat.extract_fork_context_from_history(&self.view.library, slug);
+                    if restore == acp::Restore::Load
+                        && let Some(task) = task
+                    {
+                        if task.agent != Agent::CodexChat {
+                            chat.mark_acp_history_replies();
+                            chat.reply_keys = ReplyKeys::antigravity();
                         }
+                        if let Some(dir) = &self.chats.reply_timing_dir {
+                            match ReplyTimings::load(dir, slug, &session.id) {
+                                Ok(timings) => chat.restore_reply_timings(timings),
+                                Err(error) => chat.timing_error = Some(format!("{error:#}")),
+                            }
+                        }
+                    }
+                    if restore != acp::Restore::Unavailable && !chat.entries.is_empty() {
+                        save_cache_after = true;
                     }
                 }
                 let is_brand_new =
@@ -2373,7 +3374,11 @@ impl Workspace {
                 completed_at,
                 elapsed,
             } if chat.phase.is_opening() => {
-                if let Some(Entry::Message(_, _, _, details)) = chat.entries.iter_mut().rev().find(|entry| {
+                let target_entries = chat
+                    .replay_staging
+                    .as_deref_mut()
+                    .map_or(&mut chat.entries, |staging| &mut staging.entries);
+                if let Some(Entry::Message(_, _, _, details)) = target_entries.iter_mut().rev().find(|entry| {
                     matches!(entry, Entry::Message(RoleInChat::Agent, Some(key), ..) if *key == id)
                 }) {
                     *details = Some(MessageDetails {
@@ -2390,6 +3395,20 @@ impl Workspace {
                 if matches!(update.as_ref(), SessionUpdate::ConfigOptionUpdate(_)) {
                     config_updated = true;
                 }
+                if chat.phase.is_opening()
+                    && let Some(staging) = chat.replay_staging.as_deref_mut()
+                {
+                    match update.as_ref() {
+                        SessionUpdate::ConfigOptionUpdate(_)
+                        | SessionUpdate::AvailableCommandsUpdate(_) => chat.update(*update),
+                        _ => staging.update(*update),
+                    }
+                    if config_updated && let Some(agent) = agent {
+                        let snapshot = cli::chat_config_json(chat);
+                        self.chats.cache_provider_config(agent, snapshot);
+                    }
+                    return;
+                }
                 chat.update(*update);
                 if chat.phase.is_opening() {
                     if config_updated && let Some(agent) = agent {
@@ -2401,6 +3420,12 @@ impl Workspace {
             }
             acp::Event::Update(_) => {}
             acp::Event::Usage(usage) => {
+                if chat.phase.is_opening()
+                    && let Some(staging) = chat.replay_staging.as_deref_mut()
+                {
+                    staging.usage.merge(usage);
+                    return;
+                }
                 chat.usage.merge(usage);
             }
             acp::Event::SteerResult(entry, result) => {
@@ -2502,8 +3527,8 @@ impl Workspace {
             acp::Event::End(reason) if chat.active_turn.is_some() => {
                 let advance_queue =
                     chat.phase != Phase::Cancelling && reason == StopReason::EndTurn;
-                chat.helper_finished =
-                    advance_queue && conversation.is_some_and(|task| task.helper_for.is_some());
+                chat.helper_finished = advance_queue
+                    && conversation.is_some_and(|task| task.helper_for.is_some() && task.side_chat);
                 if !advance_queue {
                     chat.send_on_connect = false;
                 }
@@ -2524,6 +3549,7 @@ impl Workspace {
                 }
                 chat.finish_turn(outcome);
                 quota_activity = true;
+                save_cache_after = true;
                 if reason == StopReason::Cancelled {
                     chat.interrupt_tools("本轮已取消");
                 }
@@ -2549,8 +3575,12 @@ impl Workspace {
                 chat.questions.clear();
                 chat.phase = Phase::Idle;
                 chat.error = Some(error);
+                save_cache_after = true;
             }
             acp::Event::Disconnected(error) => {
+                if !chat.phase.is_opening() && !chat.showing_cache && !chat.entries.is_empty() {
+                    save_cache_after = true;
+                }
                 disconnected = Some(error);
             }
         }
@@ -2579,7 +3609,7 @@ impl Workspace {
             && let Some(chat) = self.chats.tasks.get_mut(slug)
             && chat.send_on_connect(&mut self.chats.queues, slug)
         {
-            chat.transcript.sync(&chat.entries, true);
+            chat.sync_transcript_running(true);
         }
         if let Some(error) = disconnected {
             self.chats.fail_cli_job(slug, &error);
@@ -2593,8 +3623,25 @@ impl Workspace {
         }
         if let Some(chat) = self.chats.tasks.get_mut(slug) {
             chat.send_on_connect(&mut self.chats.queues, slug);
-            chat.transcript
-                .sync(&chat.entries, chat.active_turn.is_some());
+            if rebind_scroll {
+                Self::bind_transcript_scroll(slug, &chat.transcript, cx);
+            }
+            chat.sync_transcript();
+        }
+        if prewarm_diagrams {
+            self.prewarm_chat_diagrams(slug, cx);
+        }
+        if check_subagents {
+            self.sync_antigravity_subagents(slug, cx);
+        }
+        if save_cache_after {
+            let saved_acp = self
+                .view
+                .library
+                .sessions()
+                .find(|task| task.slug == slug)
+                .and_then(|task| task.acp.as_ref());
+            self.chats.save_session_cache(slug, saved_acp);
         }
         if check_callbacks {
             self.drive_notifications(w, cx);
@@ -2728,6 +3775,7 @@ impl Workspace {
         &self,
         task: &Conversation,
         show_floating_details: bool,
+        transcript_width: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -2749,6 +3797,7 @@ impl Workspace {
         };
         let send_ready = *phase == Phase::Idle && !busy && provider_available;
         let input_enabled = !busy && provider_available && phase.accepts_input();
+        let can_type = !busy && provider_available && (phase.accepts_input() || phase.is_opening());
         let saved = task.acp.as_ref().or_else(|| {
             chat.and_then(|chat| {
                 chat.session
@@ -2765,23 +3814,47 @@ impl Workspace {
             .min_h_0()
             .gap_2()
             .items_center();
-        let visible_chat = chat.filter(|_| !phase.is_opening() || *phase == Phase::LoadingConfig);
+        let visible_chat = chat.filter(|chat| {
+            !phase.is_opening() || *phase == Phase::LoadingConfig || chat.showing_cache
+        });
         if let Some(chat) = visible_chat {
             let slug = task.slug.clone();
+            let list_state = chat.transcript.list.clone();
+            let scroll_slug = slug.clone();
             let render_row = cx.processor(move |s, index, window, cx| {
                 s.transcript_row(&slug, &s.chats.tasks[&slug], index, window, cx)
                     .into_any_element()
             });
-            transcript = transcript.child(
-                list(chat.transcript.list.clone(), render_row)
-                    .w_full()
-                    .flex_1()
-                    .min_h_0()
-                    .pt_4()
-                    .pb_3(),
-            );
+            transcript = transcript
+                .on_scroll(cx.listener(move |s, event: &ScrollEvent, _, cx| {
+                    let viewport = list_state.viewport_bounds();
+                    if viewport.size.width > px(0.) && viewport.contains(&event.position) {
+                        return;
+                    }
+                    let dy = event.delta.pixel_delta(px(20.)).y;
+                    if dy == px(0.) {
+                        return;
+                    }
+                    list_state.scroll_by(-dy);
+                    if dy > px(0.)
+                        && let Some(chat) = s.chats.tasks.get_mut(&scroll_slug)
+                        && chat.reading == ReadingState::Following
+                    {
+                        chat.reading = ReadingState::History;
+                    }
+                    cx.notify();
+                }))
+                .child(
+                    list(chat.transcript.list.clone(), render_row)
+                        .w(px(transcript_width))
+                        .flex_shrink_0()
+                        .flex_1()
+                        .min_h_0()
+                        .pt_4()
+                        .pb_3(),
+                );
         }
-        let empty_entries = visible_chat.is_none_or(|chat| chat.entries.is_empty());
+        let empty_entries = visible_chat.is_none_or(|chat| chat.transcript.list.item_count() == 0);
         let restoring =
             empty_entries && saved.is_some() && (*phase == Phase::Offline || phase.is_opening());
         let landing = empty_entries && !restoring;
@@ -3061,7 +4134,7 @@ impl Workspace {
                                 })
                                 .appearance(false)
                                 .aria_label("聊天消息")
-                                .disabled(!input_enabled),
+                                .disabled(!can_type),
                         ),
                 )
             })
@@ -3111,6 +4184,19 @@ impl Workspace {
                                 .child(div().w(px(1.)).h(px(16.)).mx_1().bg(surfaces.line))
                             })
                             .child(self.model_selector(task, chat, send_ready, cx))
+                            .when(
+                                chat.is_some_and(|c| c.showing_cache && c.phase.is_opening()),
+                                |d| {
+                                    d.child(
+                                        row()
+                                            .pl_1()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .child(loading_bars(cx.theme().ring, 0.45))
+                                            .child(hint("后台恢复中…", cx).text_xs()),
+                                    )
+                                },
+                            )
                             .when_some(
                                 self.thought_selector(task, chat, send_ready, cx),
                                 |d, el| d.child(el),
@@ -3155,6 +4241,7 @@ impl Workspace {
             .when_some(self.view.library.member_group(&task.slug),|d,group| {
                 d.child(row().px_3().py_1().child(self.button("return-to-group",format!("返回群聊 · {}",group.name),Click::Run(Command::SelectGroup(Some(group.id))),busy,cx).small().ghost()))
             })
+            .when_some(self.collaboration_origin(task, cx), |d, link| d.child(link))
             .when(self.chats.search_open, |d| {
                 d.child(self.render_chat_search_bar(window, cx))
             })
@@ -3427,48 +4514,7 @@ impl Workspace {
                 )
             })
             .child(
-                chat_column()
-                    .pb_3()
-                    .gap_2()
-                    .min_h_0()
-                    .when_some(
-                        chat.and_then(|chat| self.plan_card(chat, task, cx)),
-                        |d, card| d.child(card),
-                    )
-                    .when_some(
-                        chat.filter(|chat| !chat.permissions.is_empty()),
-                        |d, chat| {
-                            let approvals = col()
-                                .id(SharedString::from(format!("approvals-{}", task.slug)))
-                                .role(Role::Group)
-                                .aria_label("会话审批")
-                                .min_h_0()
-                                .max_h(px(APPROVAL_MAX_HEIGHT))
-                                .overflow_hidden();
-                            if let [permission] = chat.permissions.as_slice() {
-                                d.child(
-                                    approvals.child(self.permission(0, permission, chat, task, cx)),
-                                )
-                            } else {
-                                d.child(
-                                    scroll_edges::VerticalScroll::new(approvals.gap_2().children(
-                                        chat.permissions.iter().enumerate().map(
-                                            |(i, permission)| {
-                                                self.permission(i, permission, chat, task, cx)
-                                                    .flex_shrink_0()
-                                            },
-                                        ),
-                                    ))
-                                    .max_h(px(APPROVAL_MAX_HEIGHT)),
-                                )
-                            }
-                        },
-                    )
-                    .when_some(
-                        chat.filter(|chat| chat.permissions.is_empty())
-                            .and_then(|chat| Some((chat, chat.questions.front()?))),
-                        |d, (chat, card)| d.child(self.question_card(card, chat, task, cx)),
-                    )
+                self.composer_panels(task, chat, cx)
                     .when_some(chat.zip(queue), |d, (chat, queue)| {
                         d.child(
                             self.message_queue(chat, queue, busy, provider_available, window, cx)
@@ -3554,6 +4600,34 @@ impl Workspace {
             })
     }
 
+    fn composer_panels(&self, task: &Conversation, chat: Option<&Chat>, cx: &Context<Self>) -> Div {
+        let column = chat_column().pb_3().gap_2().min_h_0();
+        let Some(chat) = chat else { return column };
+        if chat.permissions.is_empty() {
+            return column.when_some(chat.questions.front(), |d, card| {
+                d.child(self.question_card(card, chat, task, cx))
+            });
+        }
+        let approvals = col()
+            .id(SharedString::from(format!("approvals-{}", task.slug)))
+            .role(Role::Group)
+            .aria_label("会话审批")
+            .min_h_0()
+            .max_h(px(APPROVAL_MAX_HEIGHT))
+            .overflow_hidden();
+        if let [permission] = chat.permissions.as_slice() {
+            return column.child(approvals.child(self.permission(0, permission, chat, task, cx)));
+        }
+        let cards = chat.permissions.iter().enumerate().map(|(i, permission)| {
+            self.permission(i, permission, chat, task, cx)
+                .flex_shrink_0()
+        });
+        column.child(
+            scroll_edges::VerticalScroll::new(approvals.gap_2().children(cards))
+                .max_h(px(APPROVAL_MAX_HEIGHT)),
+        )
+    }
+
     fn model_selector(
         &self,
         task: &Conversation,
@@ -3562,15 +4636,11 @@ impl Workspace {
         cx: &Context<Self>,
     ) -> AnyElement {
         let models = chat.and_then(|chat| chat.models.as_ref());
-        let name = models.map(|m| {
-            m.choices
-                .iter()
-                .find(|c| c.value == m.current)
-                .map_or(m.current.0.as_ref(), |c| c.name.as_str())
-        });
-        let label = name.unwrap_or_else(|| match chat.map(|c| &c.phase) {
-            None | Some(Phase::Offline | Phase::Connecting) => "连接后选择模型",
-            Some(Phase::LoadingConfig) => "正在加载会话配置…",
+        let name = models.map(|m| m.current_name());
+        let label = name.unwrap_or_else(|| match chat.map(|c| (&c.phase, c.showing_cache)) {
+            Some((Phase::Connecting, true)) => "正在恢复会话…",
+            None | Some((Phase::Offline | Phase::Connecting, _)) => "连接后选择模型",
+            Some((Phase::LoadingConfig, _)) => "正在加载会话配置…",
             _ => "运行时默认模型",
         });
         let button = Button::new(SharedString::from(format!("chat-model-{}", task.slug)))
@@ -3978,8 +5048,10 @@ fn user_message_bubble(surfaces: &Surfaces) -> Div {
         .bg(surfaces.bubble)
 }
 
+pub(super) const CHAT_COLUMN_MAX_WIDTH: f32 = 820.;
+
 pub(super) fn chat_column() -> Div {
-    col().w_full().max_w(px(820.)).mx_auto().px_5()
+    col().w_full().max_w(px(CHAT_COLUMN_MAX_WIDTH)).mx_auto().px_5()
 }
 
 fn composer_panel(surfaces: &Surfaces) -> Div {
@@ -4011,6 +5083,40 @@ fn panel_header(icon: gpui::assets::IconName, color: Hsla) -> Div {
                 .text_color(color)
                 .flex_shrink_0(),
         )
+}
+
+fn task_model_status(
+    line: Div,
+    model: Option<&str>,
+    status: &'static str,
+    surfaces: &Surfaces,
+    cx: &App,
+) -> Div {
+    let color = match status {
+        "已完成" | "已完成 · 未读" => surfaces.positive,
+        "失败" | "有错误" | "未找到" | "已中断" => surfaces.negative,
+        "待审批" | "待回答" | "已取消" => surfaces.warning,
+        "已归档" | "已移除" => surfaces.sub,
+        _ => cx.theme().ring,
+    };
+    line.when_some(model, |line, model| {
+        line.child(
+            div()
+                .min_w_0()
+                .max_w(relative(0.45))
+                .text_xs()
+                .text_color(surfaces.sub)
+                .truncate()
+                .child(model.to_owned()),
+        )
+    })
+    .child(
+        div()
+            .flex_shrink_0()
+            .text_xs()
+            .text_color(color)
+            .child(status),
+    )
 }
 
 fn panel_footer() -> Div {
@@ -4348,6 +5454,13 @@ impl Workspace {
     }
 
     fn sync_composer_popup(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let accepts_input = task(&self.view)
+            .and_then(|task| self.chats.tasks.get(&task.slug))
+            .is_some_and(|chat| chat.phase.accepts_input());
+        if !accepts_input {
+            self.chats.popup.close();
+            return;
+        }
         if self.chats.input.update(cx, |input, cx| {
             !input.selected_range().is_empty() || input.marked_text_range(w, cx).is_some()
         }) {
@@ -4489,7 +5602,7 @@ impl Workspace {
             .chats
             .tasks
             .get(slug)
-            .filter(|c| c.generation == generation)
+            .filter(|c| c.generation == generation && !c.phase.is_opening())
         else {
             return;
         };
@@ -4610,7 +5723,7 @@ impl Workspace {
             .chats
             .tasks
             .get(slug)
-            .filter(|c| c.generation == generation)
+            .filter(|c| c.generation == generation && !c.phase.is_opening())
         else {
             return;
         };
@@ -5468,7 +6581,11 @@ mod unread_tests {
             workspace.update(cx, |ws, cx| {
                 let message_id = ws
                     .chats
-                    .queue_first_prompt(&slug, "第二条消息".into())
+                    .queue_first_prompt_with_attachments(
+                        &slug,
+                        "第二条消息".into(),
+                        Attachments::default(),
+                    )
                     .unwrap();
                 for (phase, event) in [
                     (Phase::Prompting, acp::Event::End(StopReason::MaxTokens)),

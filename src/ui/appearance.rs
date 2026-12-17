@@ -2,6 +2,8 @@ use super::*;
 use serde::{Deserialize, Serialize};
 
 pub(super) const DEFAULT_FONT: &str = "Microsoft YaHei UI";
+pub(super) const DEFAULT_MONO_FONT: &str = "Consolas";
+pub(super) const FOLLOW_UI_FONT_LABEL: &str = "跟随全局字体";
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -87,6 +89,8 @@ pub(super) struct Appearance {
     pub(super) theme: ThemeChoice,
     pub(super) accent: Accent,
     pub(super) font: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) mono_font: Option<String>,
     pub(super) size: u8,
     #[serde(default = "frosted_glass_default")]
     pub(super) frosted_glass: bool,
@@ -102,6 +106,7 @@ impl Default for Appearance {
             theme: ThemeChoice::System,
             accent: Accent::Violet,
             font: DEFAULT_FONT.to_owned(),
+            mono_font: Some(DEFAULT_MONO_FONT.to_owned()),
             size: 14,
             frosted_glass: frosted_glass_default(),
         }
@@ -109,6 +114,13 @@ impl Default for Appearance {
 }
 
 impl Appearance {
+    pub(super) fn resolved_mono_font(&self) -> &str {
+        self.mono_font
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or(self.font.as_str())
+    }
     pub(super) fn background_appearance(&self) -> WindowBackgroundAppearance {
         if self.frosted_glass {
             WindowBackgroundAppearance::Blurred
@@ -156,11 +168,15 @@ impl Appearance {
         let dark = mode.is_dark();
         let accent = self.accent.color(dark);
         let rem_size = px(f32::from(self.size) * 16. / 14.);
+        let mono_family = self.resolved_mono_font().to_owned();
+        let mono_size = px((f32::from(self.size) - 1.).max(11.));
         window.set_rem_size(rem_size);
 
         Theme::update(cx, |theme| {
             theme.font_family = self.font.clone().into();
             theme.font_size = rem_size;
+            theme.mono_font_family = mono_family.clone().into();
+            theme.mono_font_size = mono_size;
             let colors = &mut theme.colors;
             colors.foreground = tone(dark, 0x19223c, 0xf5f6ff);
             colors.muted_foreground = tone(dark, 0x51607f, 0xadb4d0);
@@ -474,5 +490,43 @@ mod tests {
                 assert!(head.border_color.is_some());
             });
         }
+    }
+
+    #[gpui::test]
+    fn appearance_applies_mono_font_or_follows_global_font(cx: &mut TestAppContext) {
+        use gpui::component::ActiveTheme;
+
+        struct Empty;
+        impl Render for Empty {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+
+        cx.update(gpui::init);
+        let (_, cx) = cx.add_window_view(|_, _| Empty);
+
+        // 旧配置省略 mono_font 时自动跟随全局字体
+        let legacy: Appearance = serde_json::from_str(
+            r#"{"theme":"dark","accent":"fuchsia","font":"Maple Mono NF CN","size":15}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.mono_font, None);
+        assert_eq!(legacy.resolved_mono_font(), "Maple Mono NF CN");
+
+        cx.update(|window, cx| {
+            legacy.apply(window, cx);
+            assert_eq!(cx.theme().font_family.as_ref(), "Maple Mono NF CN");
+            assert_eq!(cx.theme().mono_font_family.as_ref(), "Maple Mono NF CN");
+            assert_eq!(cx.theme().mono_font_size, gpui::px(14.));
+
+            let explicit = Appearance {
+                mono_font: Some("JetBrains Mono".to_owned()),
+                ..legacy.clone()
+            };
+            explicit.apply(window, cx);
+            assert_eq!(cx.theme().font_family.as_ref(), "Maple Mono NF CN");
+            assert_eq!(cx.theme().mono_font_family.as_ref(), "JetBrains Mono");
+        });
     }
 }

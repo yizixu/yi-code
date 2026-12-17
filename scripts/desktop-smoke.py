@@ -94,7 +94,7 @@ def open_app():
             theme="system", accent="violet", font="Microsoft YaHei UI", size=14,
             general=dict(desktop_notifications=False, notification_sound=False),
             providers=dict(codex=False, antigravity="YI_CODE_ACP_FIXTURE" in ENV,
-                           opencode=False, codebuddy=False),
+                           opencode=False, codebuddy=False, pi=False),
             updates=dict(channel="local"),
         )), encoding="utf-8")
     process = subprocess.Popen([EXE], env=ENV, cwd=RUN)

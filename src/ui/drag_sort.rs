@@ -20,7 +20,6 @@ pub(super) enum SortListId {
     Bots,
     Groups,
     SessionTabs(String),
-    SessionListOpen(String),
     QueuedMessages(Uuid),
     GroupMembers,
     FilePreviews,

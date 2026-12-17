@@ -478,7 +478,11 @@ fn details_card(surfaces: &Surfaces) -> Div {
         .border_color(surfaces.line)
 }
 
-fn copy_icon_button(id: impl Into<ElementId>, text: String, tooltip: &'static str) -> Button {
+pub(super) fn copy_icon_button(
+    id: impl Into<ElementId>,
+    text: String,
+    tooltip: &'static str,
+) -> Button {
     Button::new(id.into())
         .ghost()
         .xsmall()
@@ -2609,6 +2613,7 @@ mod tests {
             permission_mode: None,
             bot_id: None,
             helper_for: None,
+            allow_delegation: false,
             side_chat: false,
         };
         let mut chat = Chat::default();

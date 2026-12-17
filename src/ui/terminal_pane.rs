@@ -7,6 +7,30 @@ use gpui::{assets::IconName as Asset, component::scroll::ScrollableMask};
 use state_store::{SavedTerminalGroup, SavedTerminalTab};
 use std::{cell::RefCell, collections::BTreeMap, ops::Range, rc::Rc, time::Instant};
 
+pub(super) fn is_idle_terminal_tab(update: &TerminalUpdate) -> bool {
+    match update.status {
+        TerminalStatus::Starting => false,
+        TerminalStatus::Exited(_) => true,
+        TerminalStatus::Running => !update.busy,
+    }
+}
+
+pub(super) fn resolve_terminal_dir(
+    dir: PathBuf,
+    active_work_dir: Option<&std::path::Path>,
+) -> (PathBuf, bool) {
+    let canonical = dir.canonicalize().unwrap_or(dir);
+    if let Some(work_dir) = active_work_dir
+        && (work_dir == canonical.as_path()
+            || work_dir
+                .canonicalize()
+                .is_ok_and(|active| active == canonical))
+    {
+        return (work_dir.to_path_buf(), true);
+    }
+    (canonical, false)
+}
+
 pub(super) struct TerminalTab {
     pub(super) id: Uuid,
     pub(super) title: String,
@@ -108,6 +132,12 @@ impl TerminalGroup {
         self.tabs.get(self.active).or_else(|| self.tabs.first())
     }
 
+    pub(super) fn tab_by_worker_id(&self, worker_id: Uuid) -> Option<&TerminalTab> {
+        self.tabs
+            .iter()
+            .find(|tab| tab.session.worker_id == worker_id)
+    }
+
     pub(super) fn select(&mut self, id: Uuid) -> bool {
         if let Some(idx) = self.tabs.iter().position(|tab| tab.id == id) {
             self.active = idx;
@@ -137,15 +167,27 @@ impl TerminalGroup {
     }
 
     pub(super) fn close_tab(&mut self, id: Uuid) -> bool {
-        if let Some(idx) = self.tabs.iter().position(|tab| tab.id == id) {
-            self.tabs.remove(idx);
-            if self.active >= self.tabs.len() {
-                self.active = self.tabs.len().saturating_sub(1);
-            }
-            true
-        } else {
-            false
+        self.close_tabs(&[id], None)
+    }
+
+    pub(super) fn close_tabs(&mut self, ids: &[Uuid], keep_active: Option<Uuid>) -> bool {
+        if ids.is_empty() {
+            return false;
         }
+        let prev_active = self.active_tab().map(|tab| tab.id);
+        let before = self.tabs.len();
+        self.tabs.retain(|tab| !ids.contains(&tab.id));
+        if self.tabs.len() == before {
+            return false;
+        }
+        if let Some(target) = keep_active.or(prev_active)
+            && let Some(idx) = self.tabs.iter().position(|tab| tab.id == target)
+        {
+            self.active = idx;
+        } else {
+            self.active = self.active.min(self.tabs.len().saturating_sub(1));
+        }
+        true
     }
 
     pub(super) fn reorder_slot(&mut self, from: usize, to: usize) -> bool {
@@ -330,11 +372,49 @@ impl Workspace {
         use anyhow::{Context as _, ensure};
         use serde_json::json;
         use yi_code::cli::Terminal as T;
+        if let T::List { workspace } = action {
+            let mut items = Vec::new();
+            for (project, area) in self.view.library.workspaces() {
+                if workspace.as_deref().is_some_and(|id| area.id != id) {
+                    continue;
+                }
+                let raw = area.directory(project);
+                let canonical = raw.canonicalize().ok();
+                let group = self
+                    .terminals
+                    .get(raw)
+                    .or_else(|| canonical.as_ref().and_then(|dir| self.terminals.get(dir)));
+                let Some(group) = group else {
+                    continue;
+                };
+                let active_id = group.active_tab().map(|tab| tab.id);
+                for tab in &group.tabs {
+                    let state = tab.session.updates.borrow();
+                    let status = match &state.status {
+                        TerminalStatus::Starting => "starting",
+                        TerminalStatus::Running => "running",
+                        TerminalStatus::Exited(_) => "exited",
+                    };
+                    items.push(json!({
+                        "workspace_id": area.id,
+                        "terminal_id": tab.session.worker_id,
+                        "title": tab.title,
+                        "shell": tab.session.shell_name,
+                        "status": status,
+                        "busy": state.busy,
+                        "idle": is_idle_terminal_tab(&state),
+                        "active": active_id == Some(tab.id),
+                    }));
+                }
+            }
+            return Ok(json!({ "terminals": items }));
+        }
         let id = match &action {
+            T::List { .. } => unreachable!(),
             T::Open { workspace }
-            | T::Read { workspace }
+            | T::Read { workspace, .. }
             | T::Send { workspace, .. }
-            | T::Close { workspace } => workspace,
+            | T::Close { workspace, .. } => workspace,
         };
         let (project, workspace) = self
             .view
@@ -344,6 +424,7 @@ impl Workspace {
             .context("找不到指定工作区")?;
         let dir = workspace.directory(project).canonicalize()?;
         match action {
+            T::List { .. } => unreachable!(),
             T::Open { .. } => {
                 let theme = terminal_theme(cx);
                 let preferred = self.settings.general.terminal_shell;
@@ -361,52 +442,94 @@ impl Workspace {
                 } else if group.tabs.is_empty() {
                     group.spawn_tab(dir.clone(), theme, shell, preferred, state_path);
                 }
-                Ok(json!({"workspace_id": id, "accepted": true}))
+                let active = group.active_tab();
+                Ok(json!({
+                    "workspace_id": id,
+                    "terminal_id": active.map(|tab| tab.session.worker_id),
+                    "title": active.map(|tab| tab.title.as_str()),
+                    "accepted": true,
+                }))
             }
-            T::Read { .. } => {
-                let state = self
-                    .terminals
-                    .get(&dir)
-                    .and_then(TerminalGroup::active_tab)
-                    .context("请先打开工作区终端")?
-                    .session
-                    .updates
-                    .borrow();
+            T::Read { terminal, .. } => {
+                let group = self.terminals.get(&dir).context("请先打开工作区终端")?;
+                let tab = match terminal {
+                    Some(worker_id) => group
+                        .tab_by_worker_id(worker_id)
+                        .context("找不到指定终端")?,
+                    None => group.active_tab().context("请先打开工作区终端")?,
+                };
+                let state = tab.session.updates.borrow();
                 let (status, detail) = match &state.status {
                     TerminalStatus::Starting => ("starting", None),
                     TerminalStatus::Running => ("running", None),
                     TerminalStatus::Exited(detail) => ("exited", Some(detail)),
                 };
-                Ok(
-                    json!({"status": status, "detail": detail, "screen": state.screen.as_ref().map(|screen| &screen.text)}),
-                )
+                Ok(json!({
+                    "terminal_id": tab.session.worker_id,
+                    "title": tab.title,
+                    "status": status,
+                    "busy": state.busy,
+                    "detail": detail,
+                    "screen": state.screen.as_ref().map(|screen| &screen.text),
+                }))
             }
             T::Send {
-                mut text, enter, ..
+                terminal,
+                mut text,
+                enter,
+                ..
             } => {
                 super::cli_commands::require_terminal_user(sender, "终端输入")?;
                 ensure!(
                     !text.chars().any(char::is_control),
                     "终端输入含控制字符，请使用单行文本和 --enter"
                 );
-                let terminal = &self
-                    .terminals
-                    .get(&dir)
-                    .and_then(TerminalGroup::active_tab)
-                    .context("请先打开工作区终端")?
-                    .session;
+                let group = self.terminals.get(&dir).context("请先打开工作区终端")?;
+                let tab = match terminal {
+                    Some(worker_id) => group
+                        .tab_by_worker_id(worker_id)
+                        .context("找不到指定终端")?,
+                    None => group.active_tab().context("请先打开工作区终端")?,
+                };
+                let session = &tab.session;
                 ensure!(
-                    matches!(terminal.updates.borrow().status, TerminalStatus::Running),
+                    matches!(session.updates.borrow().status, TerminalStatus::Running),
                     "工作区终端还未就绪"
                 );
                 if enter {
                     text.push('\r');
                 }
-                terminal.channel.send(TerminalInput::Text(text))?;
-                Ok(json!({"accepted": true}))
+                session.channel.send(TerminalInput::Text(text))?;
+                Ok(json!({
+                    "terminal_id": session.worker_id,
+                    "accepted": true,
+                }))
             }
-            T::Close { .. } => {
+            T::Close { terminal, .. } => {
                 super::cli_commands::require_terminal_user(sender, "关闭终端")?;
+                if let Some(worker_id) = terminal {
+                    let group = self.terminals.get_mut(&dir).context("工作区终端尚未打开")?;
+                    let tab_id = group
+                        .tab_by_worker_id(worker_id)
+                        .context("找不到指定终端")?
+                        .id;
+                    group.close_tab(tab_id);
+                    let empty = group.tabs.is_empty();
+                    if empty {
+                        self.terminals.remove(&dir);
+                        if self.view.work_dir.as_ref() == Some(&dir) {
+                            self.terminal.clear();
+                            self.panels.close(SideTab::Terminal);
+                        } else if let Some(panels) = self.inactive_panels.get_mut(&dir) {
+                            panels.close(SideTab::Terminal);
+                        }
+                    } else if self.view.work_dir.as_ref() == Some(&dir) {
+                        self.attach_active_terminal(&dir, cx);
+                        self.terminal.bump_tab_reveal();
+                    }
+                    cx.notify();
+                    return Ok(json!({"terminal_id": worker_id, "closed": true}));
+                }
                 self.terminals.remove(&dir).context("工作区终端尚未打开")?;
                 if self.view.work_dir.as_ref() == Some(&dir) {
                     self.terminal.clear();
@@ -444,6 +567,7 @@ impl Workspace {
                         let active = active_worker
                             .and_then(|id| tabs.iter().position(|tab| tab.worker_id == id))
                             .unwrap_or(0);
+                        let dir = dir.canonicalize().unwrap_or(dir);
                         live.push((
                             dir,
                             SavedTerminalGroup {
@@ -462,11 +586,12 @@ impl Workspace {
             let _ = this.update(cx, |s, cx| {
                 let theme = terminal_theme(cx);
                 for (dir, group) in live {
+                    let (dir, is_current) = resolve_terminal_dir(dir, s.view.work_dir.as_deref());
                     s.terminals
                         .entry(dir.clone())
                         .or_default()
                         .attach_saved_tabs(group, theme);
-                    if s.view.work_dir.as_ref() == Some(&dir) {
+                    if is_current {
                         s.attach_active_terminal(&dir, cx);
                         s.terminal.bump_tab_reveal();
                     }
@@ -599,6 +724,7 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Uuid {
+        let (dir, is_current_work_dir) = resolve_terminal_dir(dir, self.view.work_dir.as_deref());
         let theme = terminal_theme(cx);
         let preferred = self.settings.general.terminal_shell;
         let shell = self.settings.resolve_terminal_shell();
@@ -609,14 +735,16 @@ impl Workspace {
         let channel = tab.session.channel.clone();
         let mut updates = tab.session.updates.clone();
 
-        if activate_panel && self.view.work_dir.as_ref() == Some(&dir) {
+        if activate_panel && is_current_work_dir {
             self.panels.select(SideTab::Terminal);
             self.set_right_open(true, w, cx);
             self.attach_active_terminal(&dir, cx);
+            self.terminal.bump_tab_reveal();
             self.terminal.focus.focus(w, cx);
             cx.notify();
-        } else if self.view.work_dir.as_ref() == Some(&dir) {
+        } else if is_current_work_dir {
             self.attach_active_terminal(&dir, cx);
+            self.terminal.bump_tab_reveal();
             cx.notify();
         }
 
@@ -708,15 +836,28 @@ impl Workspace {
     }
 
     fn close_side_terminal_tab(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_side_terminal_tabs(vec![id], None, window, cx);
+    }
+
+    fn close_side_terminal_tabs(
+        &mut self,
+        ids: Vec<Uuid>,
+        keep_active: Option<Uuid>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(dir) = self.view.work_dir.clone() else {
             return;
         };
-        let empty = if let Some(group) = self.terminals.get_mut(&dir) {
-            group.close_tab(id);
-            group.tabs.is_empty()
+        let (changed, empty) = if let Some(group) = self.terminals.get_mut(&dir) {
+            let changed = group.close_tabs(&ids, keep_active);
+            (changed, group.tabs.is_empty())
         } else {
             return;
         };
+        if !changed {
+            return;
+        }
         if empty {
             self.terminals.remove(&dir);
             self.terminal.clear();
@@ -728,6 +869,51 @@ impl Workspace {
             self.terminal.focus.focus(window, cx);
         }
         cx.notify();
+    }
+
+    fn show_terminal_tab_menu(
+        &mut self,
+        tab_id: Uuid,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(dir) = self.view.work_dir.as_ref() else {
+            return;
+        };
+        let Some(group) = self.terminals.get(dir) else {
+            return;
+        };
+        let Some(target) = group.tabs.iter().find(|tab| tab.id == tab_id) else {
+            return;
+        };
+        let terminal_id = target.session.worker_id.to_string();
+        let other_ids: Vec<Uuid> = group
+            .tabs
+            .iter()
+            .filter(|tab| tab.id != tab_id)
+            .map(|tab| tab.id)
+            .collect();
+        let all_ids: Vec<Uuid> = group.tabs.iter().map(|tab| tab.id).collect();
+        let idle_ids: Vec<Uuid> = group
+            .tabs
+            .iter()
+            .filter(|tab| is_idle_terminal_tab(&tab.session.updates.borrow()))
+            .map(|tab| tab.id)
+            .collect();
+        cx.stop_propagation();
+        let weak = cx.weak_entity();
+        self.show_menu_at(event.position, window, cx, move |menu| {
+            build_terminal_tab_menu_items(
+                menu,
+                weak,
+                tab_id,
+                terminal_id,
+                other_ids,
+                all_ids,
+                idle_ids,
+            )
+        });
     }
 
     fn reorder_side_terminal_slot(
@@ -876,6 +1062,19 @@ impl Workspace {
                         },
                     )
                 })
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |s, event, w, cx| {
+                        s.show_terminal_tab_menu(id, event, w, cx);
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(move |s, _, w, cx| {
+                        cx.stop_propagation();
+                        s.close_side_terminal_tab(id, w, cx);
+                    }),
+                )
                 .on_click(cx.listener(move |s, _, w, cx| {
                     s.select_side_terminal_tab(id, w, cx);
                 }))
@@ -1075,18 +1274,87 @@ impl Workspace {
                                     })),
                             ),
                     )
-                    .child(self.terminal_grid(session, cx)),
+                    .child(self.terminal_grid(session, window, cx)),
             )
     }
 
-    fn terminal_grid(&self, session: &Session, cx: &Context<Self>) -> Stateful<Div> {
+    fn terminal_metrics(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (SharedString, f32, f32, f32) {
+        struct TerminalMetricCache {
+            family: SharedString,
+            font_size_bits: u32,
+            cell_w: f32,
+        }
+
+        let family = mono_font(cx);
+        let font_size = f32::from(self.settings.appearance.size).clamp(12., 18.);
+        let font_size_bits = font_size.to_bits();
+        let fg = cx.theme().foreground;
+        let measure = |window: &mut Window, family: SharedString| {
+            let sample = "0000000000";
+            let run = TextRun {
+                len: sample.len(),
+                font: Font {
+                    family,
+                    ..Default::default()
+                },
+                color: fg,
+                ..Default::default()
+            };
+            let measured = f32::from(
+                window
+                    .text_system()
+                    .shape_line(sample.into(), px(font_size), &[run], None)
+                    .width,
+            ) / 10.;
+            if measured.is_finite() && measured >= 4. {
+                measured.clamp(6., 24.)
+            } else {
+                CELL_W
+            }
+        };
+        let cache = window.use_keyed_state("terminal-cell-metrics", cx, |window, _| {
+            let cell_w = measure(window, family.clone());
+            TerminalMetricCache {
+                family: family.clone(),
+                font_size_bits,
+                cell_w,
+            }
+        });
+        let needs_remeasure = {
+            let current = cache.read(cx);
+            current.family != family || current.font_size_bits != font_size_bits
+        };
+        if needs_remeasure {
+            let cell_w = measure(window, family.clone());
+            cache.update(cx, |state, _| {
+                state.family = family.clone();
+                state.font_size_bits = font_size_bits;
+                state.cell_w = cell_w;
+            });
+        }
+        let cell_w = cache.read(cx).cell_w;
+        let cell_h = (font_size * (CELL_H / 14.)).round().clamp(16., 32.);
+        (family, font_size, cell_w, cell_h)
+    }
+
+    fn terminal_grid(
+        &self,
+        session: &Session,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let pane = &self.terminal;
         let size_tx = session.size.clone();
         let grid = pane.updates.screen.as_deref();
+        let (font_family, font_size, cell_w, cell_h) = self.terminal_metrics(window, cx);
         let (col_idx, row_idx) = grid.and_then(|g| g.cursor).unwrap_or_default();
         let caret = point(
-            px(f32::from(col_idx) * CELL_W),
-            px(f32::from(row_idx) * CELL_H),
+            px(f32::from(col_idx) * cell_w),
+            px(f32::from(row_idx) * cell_h),
         );
         let message = match &pane.updates.status {
             TerminalStatus::Starting => format!("正在启动 {}…", session.shell_name),
@@ -1132,12 +1400,12 @@ impl Workspace {
                 }
                 cx.stop_propagation();
             }))
-            .on_scroll(cx.listener(|s, e: &ScrollEvent, _, cx| {
-                let dy: f32 = e.delta.pixel_delta(px(CELL_H)).y.into();
+            .on_scroll(cx.listener(move |s, e: &ScrollEvent, _, cx| {
+                let dy: f32 = e.delta.pixel_delta(px(cell_h)).y.into();
                 if dy != 0.
                     && let Some(channel) = s.terminal.input()
                 {
-                    let _ = channel.send(TerminalInput::Scroll((-dy / CELL_H).round() as i32));
+                    let _ = channel.send(TerminalInput::Scroll((-dy / cell_h).round() as i32));
                     cx.stop_propagation();
                 }
             }))
@@ -1152,15 +1420,30 @@ impl Workspace {
             .focus(|d| d.border_color(cx.theme().ring))
             .px(px(SIDE_PANEL_INSET))
             .py_2()
-            .child(self.terminal_cells(size_tx, caret, grid, &message, cx))
+            .child(self.terminal_cells(
+                size_tx,
+                caret,
+                grid,
+                &message,
+                font_family,
+                font_size,
+                cell_w,
+                cell_h,
+                cx,
+            ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn terminal_cells(
         &self,
         size_tx: tokio::sync::watch::Sender<(u16, u16)>,
         caret: Point<Pixels>,
         grid: Option<&crate::terminal::Screen>,
         message: &str,
+        font_family: SharedString,
+        font_size: f32,
+        cell_w: f32,
+        cell_h: f32,
         cx: &Context<Self>,
     ) -> Div {
         let pane = &self.terminal;
@@ -1177,8 +1460,8 @@ impl Workspace {
                             let w: f32 = b.size.width.into();
                             let h: f32 = b.size.height.into();
                             let next = (
-                                (w / CELL_W).floor().clamp(2., 500.) as u16,
-                                (h / CELL_H).floor().clamp(2., 250.) as u16,
+                                (w / cell_w).floor().clamp(2., 500.) as u16,
+                                (h / cell_h).floor().clamp(2., 250.) as u16,
                             );
                             size_tx.send_if_modified(|s| {
                                 if *s == next {
@@ -1193,18 +1476,18 @@ impl Workspace {
             )
             .child(if let Some(g) = grid {
                 col()
-                    .font_family(MONO)
-                    .text_size(px(14.))
-                    .line_height(px(CELL_H))
+                    .font_family(font_family.clone())
+                    .text_size(px(font_size))
+                    .line_height(px(cell_h))
                     .children(g.lines.iter().map(|line| {
                         row()
-                            .h(px(CELL_H))
+                            .h(px(cell_h))
                             .flex_shrink_0()
                             .children(line.iter().map(|span| {
                                 div()
-                                    .w(px(f32::from(span.width) * CELL_W))
+                                    .w(px(f32::from(span.width) * cell_w))
                                     .flex_shrink_0()
-                                    .h(px(CELL_H))
+                                    .h(px(cell_h))
                                     .whitespace_nowrap()
                                     .text_color(rgb(span.fg))
                                     .when_some(span.bg, |d, bg| d.bg(rgb(bg)))
@@ -1239,7 +1522,7 @@ impl Workspace {
                                     marked,
                                     caret: Bounds::new(
                                         bounds.origin + caret,
-                                        size(px(CELL_W), px(CELL_H)),
+                                        size(px(cell_w), px(cell_h)),
                                     ),
                                     channel,
                                     workspace,
@@ -1259,12 +1542,183 @@ impl Workspace {
                             .top(caret.y)
                             .bg(Surfaces::new(cx).terminal)
                             .text_color(cx.theme().foreground)
-                            .font_family(MONO)
-                            .text_size(px(14.))
-                            .line_height(px(CELL_H))
+                            .font_family(font_family)
+                            .text_size(px(font_size))
+                            .line_height(px(cell_h))
                             .child(composition),
                     )
                 })
             })
+    }
+}
+
+fn build_terminal_tab_menu_items(
+    menu: PopupMenu,
+    weak: WeakEntity<Workspace>,
+    tab_id: Uuid,
+    terminal_id: String,
+    other_ids: Vec<Uuid>,
+    all_ids: Vec<Uuid>,
+    idle_ids: Vec<Uuid>,
+) -> PopupMenu {
+    let close_item =
+        |label: &'static str, icon: Asset, ids: Vec<Uuid>, keep_active: Option<Uuid>| {
+            let weak = weak.clone();
+            PopupMenuItem::new(label)
+                .icon(icon)
+                .on_click(move |_, window, cx| {
+                    let ids = ids.clone();
+                    let _ = weak.update(cx, |workspace, cx| {
+                        workspace.close_side_terminal_tabs(ids, keep_active, window, cx);
+                    });
+                })
+        };
+    let has_other = !other_ids.is_empty();
+    let has_all = !all_ids.is_empty();
+    let has_idle = !idle_ids.is_empty();
+    menu.item(
+        PopupMenuItem::new("复制终端 ID")
+            .icon(Asset::Copy)
+            .on_click(move |_, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(terminal_id.clone()));
+            }),
+    )
+    .separator()
+    .item(close_item("关闭标签页", Asset::X, vec![tab_id], None))
+    .item(
+        close_item("关闭其他标签页", Asset::CopyX, other_ids, Some(tab_id)).disabled(!has_other),
+    )
+    .item(close_item("关闭全部标签页", Asset::SquareX, all_ids, None).disabled(!has_all))
+    .item(close_item("关闭空闲标签页", Asset::BrushCleaning, idle_ids, None).disabled(!has_idle))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Session, TerminalGroup, TerminalStatus, TerminalTab, TerminalUpdate, Uuid,
+        is_idle_terminal_tab, resolve_terminal_dir,
+    };
+
+    fn mock_tab(title: &str, status: TerminalStatus, busy: bool) -> TerminalTab {
+        let worker_id = Uuid::new_v4();
+        TerminalTab {
+            id: Uuid::new_v4(),
+            title: title.to_owned(),
+            session: Session::mock_for_test(
+                worker_id,
+                "PowerShell 7",
+                TerminalUpdate {
+                    screen: None,
+                    status,
+                    busy,
+                },
+            ),
+        }
+    }
+
+    #[test]
+    fn terminal_idle_classification_matches_status_and_activity() {
+        assert!(!is_idle_terminal_tab(&TerminalUpdate {
+            screen: None,
+            status: TerminalStatus::Starting,
+            busy: false,
+        }));
+        assert!(!is_idle_terminal_tab(&TerminalUpdate {
+            screen: None,
+            status: TerminalStatus::Running,
+            busy: true,
+        }));
+        assert!(is_idle_terminal_tab(&TerminalUpdate {
+            screen: None,
+            status: TerminalStatus::Running,
+            busy: false,
+        }));
+        assert!(is_idle_terminal_tab(&TerminalUpdate {
+            screen: None,
+            status: TerminalStatus::Exited("已退出".into()),
+            busy: false,
+        }));
+    }
+
+    #[test]
+    fn terminal_group_close_tabs_handles_idle_other_and_all() {
+        let busy = mock_tab("dev", TerminalStatus::Running, true);
+        let idle = mock_tab("PowerShell 7", TerminalStatus::Running, false);
+        let exited = mock_tab("build", TerminalStatus::Exited("0".into()), false);
+        let starting = mock_tab("init", TerminalStatus::Starting, false);
+
+        let busy_id = busy.id;
+        let busy_worker = busy.session.worker_id;
+        let idle_id = idle.id;
+        let exited_id = exited.id;
+        let starting_id = starting.id;
+
+        let mut group = TerminalGroup {
+            tabs: vec![busy, idle, exited, starting],
+            active: 1,
+            next_index: 4,
+        };
+
+        assert_eq!(
+            group.tab_by_worker_id(busy_worker).map(|t| t.id),
+            Some(busy_id)
+        );
+
+        let idle_ids: Vec<Uuid> = group
+            .tabs
+            .iter()
+            .filter(|tab| is_idle_terminal_tab(&tab.session.updates.borrow()))
+            .map(|tab| tab.id)
+            .collect();
+        assert_eq!(idle_ids, vec![idle_id, exited_id]);
+        assert!(group.close_tabs(&idle_ids, None));
+        let remaining: Vec<Uuid> = group.tabs.iter().map(|tab| tab.id).collect();
+        assert_eq!(remaining, vec![busy_id, starting_id]);
+        assert_eq!(group.active_tab().map(|tab| tab.id), Some(starting_id));
+
+        // 关闭其他标签页，保持选中 busy_id
+        assert!(group.close_tabs(&[starting_id], Some(busy_id)));
+        assert_eq!(group.tabs.len(), 1);
+        assert_eq!(group.active_tab().map(|tab| tab.id), Some(busy_id));
+
+        // 关闭全部标签页
+        assert!(group.close_tabs(&[busy_id], None));
+        assert!(group.tabs.is_empty());
+        assert_eq!(group.active, 0);
+    }
+
+    #[test]
+    fn resolve_terminal_dir_matches_canonical_and_raw_workspace_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let raw_dir = root.path().to_path_buf();
+        let canonical_dir = raw_dir.canonicalize().unwrap();
+        let other_canonical = other.path().canonicalize().unwrap();
+
+        // UI 传入未 canonicalize 的路径时，应匹配 canonicalize 后的 active_work_dir
+        let (resolved, is_current) = resolve_terminal_dir(raw_dir.clone(), Some(&canonical_dir));
+        assert_eq!(resolved, canonical_dir);
+        assert!(is_current);
+
+        // 带相对段的同一目录也应匹配
+        let (resolved, is_current) = resolve_terminal_dir(raw_dir.join("."), Some(&canonical_dir));
+        assert_eq!(resolved, canonical_dir);
+        assert!(is_current);
+
+        // active_work_dir 未 canonicalize 时仍应匹配并返回 active_work_dir 作为分组 key
+        let (resolved, is_current) = resolve_terminal_dir(canonical_dir.clone(), Some(&raw_dir));
+        assert_eq!(resolved, raw_dir);
+        assert!(is_current);
+
+        // 不同工作区不应误判为当前工作区，但仍规范化分组 key
+        let (resolved, is_current) =
+            resolve_terminal_dir(other.path().to_path_buf(), Some(&canonical_dir));
+        assert_eq!(resolved, other_canonical);
+        assert!(!is_current);
+
+        // 当前无活动工作区时返回 canonical 路径且不激活
+        let (resolved, is_current) = resolve_terminal_dir(raw_dir, None);
+        assert_eq!(resolved, canonical_dir);
+        assert!(!is_current);
     }
 }

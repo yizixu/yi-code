@@ -301,7 +301,7 @@ impl Chats {
             let Some(pair) = next else {
                 let job = chat.cli_job.take().expect("cli_job checked");
                 if job.creation.is_some() && chat.send_on_connect(&mut self.queues, slug) {
-                    chat.transcript.sync(&chat.entries, true);
+                    chat.sync_transcript_running(true);
                 }
                 let config = chat_config_json(chat);
                 let status = live_status_str(chat, &self.queues, slug);
@@ -420,6 +420,7 @@ impl Workspace {
         json!({
             "id": task.slug, "name": task.name, "workspace_id": workspace,
             "helper_for": task.helper_for,
+            "allow_delegation": task.allow_delegation,
             "side_chat": task.side_chat,
             "agent": task.agent.name(), "provider_session_id": self.chats.session_id(task),
             "queue_count": self.session_queue_count(&task.slug),
@@ -619,7 +620,7 @@ impl Chats {
             chat.send_queued(queues, id, index, true),
             "未能提交插话消息"
         );
-        chat.transcript.sync(&chat.entries, true);
+        chat.sync_transcript_running(true);
         Ok(json!({"message_id": message, "accepted": true}))
     }
 
@@ -969,7 +970,7 @@ impl Workspace {
         }
         chat.send_on_connect = true;
         if chat.send_on_connect(&mut self.chats.queues, id) {
-            chat.transcript.sync(&chat.entries, true);
+            chat.sync_transcript_running(true);
         }
         self.open_chat(id, w, cx);
     }

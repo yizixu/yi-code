@@ -20,7 +20,7 @@ impl Chats {
     pub(in crate::ui) fn notification_turn(&self, slug: &str) -> bool {
         self.tasks
             .get(slug)
-            .is_some_and(|chat| chat.notification_turn && chat.active_turn.is_some())
+            .is_some_and(|chat| chat.notification_turn.is_some() && chat.active_turn.is_some())
     }
 }
 
@@ -68,7 +68,9 @@ impl Workspace {
         if let Some(chat) = self.chats.tasks.get(target)
             && chat.message_replies.contains(id)
         {
-            return chat.message_replies.completion(id);
+            return chat
+                .message_replies
+                .completion(id, chat.models.as_ref().map(|m| m.current_name()));
         }
         if queues
             .get(target)
@@ -79,6 +81,7 @@ impl Workspace {
         Some(Completion {
             state: TaskState::Cancelled,
             summary: "任务已移出队列或执行中断".into(),
+            model: None,
         })
     }
 

@@ -921,7 +921,7 @@ impl Workspace {
                 .bg(surfaces.over)
                 .border_1()
                 .border_color(surfaces.line)
-                .font_family(MONO)
+                .font_family(mono_font(cx))
                 .text_size(px(11.))
                 .line_height(px(14.))
                 .text_color(cx.theme().foreground)
@@ -1051,7 +1051,7 @@ impl Workspace {
             shortcut_row("切换文件面板", &[&["Ctrl", "1"]]),
             shortcut_row("切换审查（Git 变更）面板", &[&["Ctrl", "2"]]),
             shortcut_row("切换终端面板", &[&["Ctrl", "3"]]),
-            shortcut_row("切换侧聊面板", &[&["Ctrl", "4"]]),
+            shortcut_row("切换协作面板", &[&["Ctrl", "4"]]),
             shortcut_row("打开并聚焦终端", &[&["F6"]]),
             shortcut_row("终端粘贴文本", &[&["Ctrl", "V"], &["Shift", "Ins"]]),
         ];
@@ -1802,21 +1802,12 @@ impl Workspace {
                     ),
             );
 
-        let project_workspaces: Vec<(String, String, String)> = self
+        let has_project_workspaces = self
             .view
             .library
             .projects
             .iter()
-            .filter(|project| !project.scratch)
-            .flat_map(|project| {
-                let project_name = project.name();
-                project
-                    .workspaces
-                    .iter()
-                    .filter(|ws| ws.directory(project).is_dir())
-                    .map(move |ws| (ws.id.clone(), project_name.clone(), ws.name.clone()))
-            })
-            .collect();
+            .any(|project| !project.scratch && !project.workspaces.is_empty());
 
         let topic_button_base =
             Button::new(SharedString::from(format!("sidebar-bot-topic-{}", bot.id)))
@@ -1836,7 +1827,7 @@ impl Workspace {
                 })
                 .accessibility_label(format!("与 {} 新建话题", bot.name));
 
-        let new_topic_button: AnyElement = if project_workspaces.is_empty() {
+        let new_topic_button: AnyElement = if !has_project_workspaces {
             topic_button_base
                 .on_click(cx.listener(move |s, _, w, cx| {
                     s.click(Click::NewBotTopic(bot_id), w, cx);
@@ -1845,18 +1836,39 @@ impl Workspace {
         } else {
             let topic_weak = weak.clone();
             topic_button_base
-                .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
+                .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, cx| {
                     menu = menu.scrollable(true).max_h(px(320.));
                     let global_weak = topic_weak.clone();
-                    menu = menu
-                        .item(PopupMenuItem::new("全局话题").icon(Asset::Globe).on_click(
-                            move |_, w, cx| {
-                                _ = global_weak.update(cx, |s, cx| {
-                                    s.click(Click::NewBotTopic(bot_id), w, cx);
-                                });
-                            },
-                        ))
-                        .separator();
+                    menu = menu.item(PopupMenuItem::new("全局话题").icon(Asset::Globe).on_click(
+                        move |_, w, cx| {
+                            _ = global_weak.update(cx, |s, cx| {
+                                s.click(Click::NewBotTopic(bot_id), w, cx);
+                            });
+                        },
+                    ));
+                    let project_workspaces: Vec<(String, String, String)> = topic_weak
+                        .read_with(cx, |s, _| {
+                            s.view
+                                .library
+                                .projects
+                                .iter()
+                                .filter(|project| !project.scratch)
+                                .flat_map(|project| {
+                                    let project_name = project.name();
+                                    project
+                                        .workspaces
+                                        .iter()
+                                        .filter(|ws| ws.directory(project).is_dir())
+                                        .map(move |ws| {
+                                            (ws.id.clone(), project_name.clone(), ws.name.clone())
+                                        })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if !project_workspaces.is_empty() {
+                        menu = menu.separator();
+                    }
                     for (ws_id, proj_name, ws_name) in &project_workspaces {
                         let w_weak = topic_weak.clone();
                         let ws_id = ws_id.clone();
@@ -2763,6 +2775,12 @@ impl Workspace {
                     scope: crate::memory::MemoryScope::Project(memory_key),
                 },
             ))
+            .separator()
+            .item(item(
+                "删除项目",
+                Asset::Trash,
+                Form::DeleteProject(project_index),
+            ))
         });
     }
 
@@ -2891,6 +2909,8 @@ impl Workspace {
         &self,
         workspace: &WorkArea,
         center_width: f32,
+        target_center_width: f32,
+        sidebar_animating: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -2955,7 +2975,6 @@ impl Workspace {
                             weak_content.clone(),
                             popover,
                             max_body_h,
-                            window,
                             cx,
                         )
                     })
@@ -2983,8 +3002,13 @@ impl Workspace {
             } else {
                 0.0
             };
-        let estimated_strip_w = (center_width - reserved_right).max(80.0);
-        let tab_max_w = compute_tab_max_width(if measured_strip_w > 1.0 {
+        let effective_center_w = if sidebar_animating {
+            target_center_width
+        } else {
+            center_width
+        };
+        let estimated_strip_w = (effective_center_w - reserved_right).max(80.0);
+        let tab_max_w = compute_tab_max_width(if !sidebar_animating && measured_strip_w > 1.0 {
             measured_strip_w
         } else {
             estimated_strip_w
@@ -3246,6 +3270,9 @@ impl Workspace {
                 ))
             })
             .on_children_prepainted(cx.processor(move |s, _, window, cx| {
+                if sidebar_animating {
+                    return;
+                }
                 let viewport_px =
                     f32::from(s.session_tab_scroll.bounds().size.width).round() as i32;
                 let current = SessionTabReveal {
@@ -3391,8 +3418,7 @@ impl Workspace {
         weak: WeakEntity<Self>,
         popover: WeakEntity<PopoverState>,
         max_body_h: f32,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> Div {
         let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
         let theme = cx.theme().clone();
@@ -3599,13 +3625,8 @@ impl Workspace {
                 )
                 .child(div().text_xs().text_color(surfaces.sub).child(empty_text))
         } else {
-            let can_reorder_open = tab == SessionListTab::Open && !pending && open_count > 1;
-            let ws_id_owned = workspace_id.to_owned();
-            let list_id = drag_sort::SortListId::SessionListOpen(ws_id_owned.clone());
-            let open_slugs: Vec<String> = visible.iter().map(|s| s.slug.clone()).collect();
-            let frosted = self.settings.appearance.frosted_glass;
-            let mut row_els = Vec::with_capacity(visible.len());
-            for (row_index, session) in visible.into_iter().enumerate() {
+            col().w_full().p_2().gap_1().children(
+                visible.into_iter().map(|session| {
                     let slug = session.slug.clone();
                     let name = session.name.clone();
                     let is_active =
@@ -3673,9 +3694,6 @@ impl Workspace {
                         .cursor_pointer()
                         .tooltip(move |w, cx| Tooltip::new(row_tip.clone()).build(w, cx))
                         .on_click(move |_, w, cx| {
-                            if cx.has_active_drag() {
-                                return;
-                            }
                             let _ = pop_open.update(cx, |state, cx| state.dismiss(w, cx));
                             let _ = weak_open.update(cx, |s, cx| {
                                 let cmd = if tab == SessionListTab::Archived {
@@ -3841,32 +3859,7 @@ impl Workspace {
                         }),
                     );
 
-                    let motion = if can_reorder_open {
-                        drag_sort::slot_motion(&list_id, row_index, window, cx)
-                    } else {
-                        drag_sort::SlotMotion::default()
-                    };
-                    let drag_list = list_id.clone();
-                    let row_ghost = drag_sort::GhostSpec {
-                        label: SharedString::from(session.name.clone()),
-                        subtitle: None,
-                        icon: if is_bot {
-                            drag_sort::GhostIcon::Asset(Asset::Bot)
-                        } else {
-                            drag_sort::GhostIcon::Agent(session.agent)
-                        },
-                        icon_color: Some(if is_bot {
-                            cx.theme().primary
-                        } else {
-                            cx.theme().ring
-                        }),
-                        size: None,
-                        max_height: Some(px(34.)),
-                        radius: px(9.),
-                        compact: true,
-                        frosted,
-                    };
-                    let row_el = row()
+                    row()
                         .id(SharedString::from(format!("session-list-item-{slug}")))
                         .w_full()
                         .items_center()
@@ -3878,97 +3871,10 @@ impl Workspace {
                         .border_1()
                         .border_color(row_border)
                         .hover(move |s| s.bg(hover_bg))
-                        .when(can_reorder_open, |r| {
-                            r.on_drag(
-                                drag_sort::DragSessionTab {
-                                    list: drag_list.clone(),
-                                    slot: row_index,
-                                    spec: row_ghost,
-                                },
-                                move |drag, _, _, cx| {
-                                    let mut spec = drag.spec.clone();
-                                    spec.size = drag_sort::begin_drag(
-                                        drag_list.clone(),
-                                        drag_sort::SortAxis::Vertical,
-                                        drag.slot,
-                                        cx,
-                                    );
-                                    drag_sort::DragGhost::spawn(spec, cx)
-                                },
-                            )
-                        })
-                        .when(can_reorder_open, |r| {
-                            r.child(
-                                div()
-                                    .cursor_grab()
-                                    .child(drag_sort::drag_grip(surfaces.mut_fg.opacity(0.6))),
-                            )
-                        })
                         .child(main)
-                        .child(actions);
-                    row_els.push(drag_sort::wrap_animated_slot(row_el, motion, px(9.), cx));
-            }
-            let prepaint_list = list_id.clone();
-            let move_list = list_id.clone();
-            let check_list = list_id.clone();
-            let drop_list = list_id;
-            let weak_move = weak.clone();
-            let weak_drop = weak.clone();
-            let pop_move = popover.clone();
-            col()
-                .w_full()
-                .p_2()
-                .gap_1()
-                .when(can_reorder_open, |c| {
-                    c.on_children_prepainted(move |bounds, _, cx| {
-                        drag_sort::record_layout(
-                            prepaint_list.clone(),
-                            drag_sort::SortAxis::Vertical,
-                            bounds,
-                            cx,
-                        );
-                    })
-                    .on_drag_move(move |event: &DragMoveEvent<drag_sort::DragSessionTab>, _, cx| {
-                        if event.drag(cx).list == move_list
-                            && drag_sort::update_pointer(
-                                &move_list,
-                                event.event.position,
-                                None,
-                                cx,
-                            )
-                        {
-                            let _ = weak_move.update(cx, |_, cx| cx.notify());
-                            let _ = pop_move.update(cx, |_, cx| cx.notify());
-                        }
-                    })
-                    .can_drop(move |drag, _, _| {
-                        drag.downcast_ref::<drag_sort::DragSessionTab>()
-                            .is_some_and(|d| d.list == check_list)
-                    })
-                    .on_drop(move |drag: &drag_sort::DragSessionTab, w, cx| {
-                        if drag.list != drop_list {
-                            return;
-                        }
-                        if let Some((from, to)) = drag_sort::take_drop(&drop_list, cx)
-                            && from != to
-                            && let (Some(from_slug), Some(to_slug)) =
-                                (open_slugs.get(from), open_slugs.get(to))
-                        {
-                            let _ = weak_drop.update(cx, |s, cx| {
-                                s.click(
-                                    Click::Run(Command::ReorderSession(
-                                        ws_id_owned.clone(),
-                                        from_slug.clone(),
-                                        to_slug.clone(),
-                                    )),
-                                    w,
-                                    cx,
-                                );
-                            });
-                        }
-                    })
-                })
-                .children(row_els)
+                        .child(actions)
+                }),
+            )
         };
 
         col()
@@ -4024,6 +3930,7 @@ impl Workspace {
             return;
         };
         let name = session.name.clone();
+        let can_promote = (session.side_chat || session.helper_for.is_some()) && !session.is_group_member();
         let session_id = self.chats.session_id(session);
         let tab_close_targets = if is_tab {
             self.view
@@ -4051,7 +3958,15 @@ impl Workspace {
         let weak = cx.weak_entity();
         let slug_owned = slug.to_owned();
         self.show_menu_at(event.position, window, cx, move |menu| {
-            build_session_menu_items(menu, weak, slug_owned, name, session_id, tab_close_targets)
+            build_session_menu_items(
+                menu,
+                weak,
+                slug_owned,
+                name,
+                session_id,
+                can_promote,
+                tab_close_targets,
+            )
         })
     }
 
@@ -4068,60 +3983,107 @@ impl Workspace {
                     .map(move |s| (project, ws, s))
             })
             .collect();
+        let count = archived.len();
+        let header = row()
+            .flex_shrink_0()
+            .justify_between()
+            .px_4()
+            .py_3()
+            .border_b_1()
+            .border_color(surfaces.line)
+            .child(
+                row()
+                    .gap_2()
+                    .child(heading("已归档会话"))
+                    .when(count > 0, |r| {
+                        r.child(
+                            div()
+                                .px_1p5()
+                                .py(px(1.))
+                                .rounded_full()
+                                .bg(surfaces.tint)
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .font_family(mono_font(cx))
+                                .text_color(cx.theme().ring)
+                                .child(count.to_string()),
+                        )
+                    }),
+            )
+            .child(self.button(
+                "close-archives",
+                "返回会话",
+                Click::Cancel,
+                self.is_processing(),
+                cx,
+            ));
+
+        let body = if archived.is_empty() {
+            col()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .p_6()
+                .child(hint("当前没有已归档的会话。", cx))
+        } else {
+            let list = col()
+                .id("archived-sessions-list")
+                .p_3()
+                .gap_1()
+                .children(archived.into_iter().map(|(project, ws, session)| {
+                    let scope_label = if project.scratch {
+                        format!("对话 · {}", session.name)
+                    } else {
+                        format!("{} / {} · {}", project.name(), ws.name, session.name)
+                    };
+                    row()
+                        .flex_shrink_0()
+                        .gap_1()
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                self.sidebar_button(
+                                    SharedString::from(format!("restore-{}", session.slug)),
+                                    scope_label,
+                                    agent_icon(session.agent, cx),
+                                    Click::Run(Command::Archive(session.slug.clone(), false)),
+                                    false,
+                                    cx,
+                                )
+                                .accessibility_label(format!("重新打开 · {}", session.name)),
+                            ),
+                        )
+                        .child(
+                            self.toolbar_button(
+                                SharedString::from(format!("delete-{}", session.slug)),
+                                format!("删除 · {}", session.name),
+                                gpui::assets::IconName::Trash,
+                                Click::Form(Form::Delete(
+                                    session.slug.clone(),
+                                    session.name.clone(),
+                                )),
+                                cx,
+                            )
+                            .small(),
+                        )
+                }));
+            col().flex_1().min_h_0().child(
+                scroll_edges::VerticalScroll::new(list)
+                    .flex_1()
+                    .scrollbar(),
+            )
+        };
+
         col()
-            .gap_3()
-            .p_4()
+            .flex_1()
+            .min_h_0()
+            .w_full()
             .rounded(px(14.))
             .bg(surfaces.card)
             .border_1()
             .border_color(surfaces.line)
-            .child(
-                row()
-                    .justify_between()
-                    .child(heading("已归档会话"))
-                    .child(self.button(
-                        "close-archives",
-                        "返回会话",
-                        Click::Cancel,
-                        self.is_processing(),
-                        cx,
-                    )),
-            )
-            .when(archived.is_empty(), |d| {
-                d.child(hint("当前没有已归档的会话。", cx))
-            })
-            .children(archived.into_iter().map(|(project, ws, session)| {
-                let scope_label = if project.scratch {
-                    format!("对话 · {}", session.name)
-                } else {
-                    format!("{} / {} · {}", project.name(), ws.name, session.name)
-                };
-                row()
-                    .gap_1()
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            self.sidebar_button(
-                                SharedString::from(format!("restore-{}", session.slug)),
-                                scope_label,
-                                agent_icon(session.agent, cx),
-                                Click::Run(Command::Archive(session.slug.clone(), false)),
-                                false,
-                                cx,
-                            )
-                            .accessibility_label(format!("重新打开 · {}", session.name)),
-                        ),
-                    )
-                    .child(
-                        self.toolbar_button(
-                            SharedString::from(format!("delete-{}", session.slug)),
-                            format!("删除 · {}", session.name),
-                            gpui::assets::IconName::Trash,
-                            Click::Form(Form::Delete(session.slug.clone(), session.name.clone())),
-                            cx,
-                        )
-                        .small(),
-                    )
-            }))
+            .overflow_hidden()
+            .child(header)
+            .child(body)
     }
 
     pub(super) fn begin_workspace_form(
@@ -4343,6 +4305,7 @@ fn build_session_menu_items(
     slug_owned: String,
     name: String,
     session_id: Option<String>,
+    can_promote: bool,
     tab_close_targets: Option<(Vec<String>, Vec<String>, Vec<String>)>,
 ) -> PopupMenu {
     let item = |label, icon, action: Click| {
@@ -4357,7 +4320,15 @@ fn build_session_menu_items(
     };
     let slug_details = slug_owned.clone();
     let weak_details = weak.clone();
-    menu.item(item(
+    menu.when(can_promote, |menu| {
+        menu.item(item(
+            "转为常规会话",
+            Asset::ArrowUpRight,
+            Click::Run(Command::PromoteSideChat(slug_owned.clone())),
+        ))
+        .separator()
+    })
+    .item(item(
         "重命名会话",
         Asset::Pencil,
         Click::Form(Form::RenameSession(slug_owned.clone(), name.clone())),

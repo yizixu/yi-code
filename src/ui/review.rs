@@ -6,6 +6,7 @@ use gpui::{
     component::{
         diff::{Diff, DiffFile, DiffParseOptions, DiffState},
         popover::Popover,
+        scroll::ScrollableElement,
         spinner::Spinner,
     },
 };
@@ -110,7 +111,9 @@ impl Workspace {
     fn select_review_area(&mut self, area: Area, cx: &mut Context<Self>) {
         if self.review_area != area {
             self.review_area = area;
-            self.panels.file_scroll.set_offset(point(px(0.), px(0.)));
+            self.panels
+                .file_scroll
+                .scroll_to_item(0, ScrollStrategy::Top);
             cx.notify();
         }
     }
@@ -185,11 +188,7 @@ impl Workspace {
                     Ok(generated) => {
                         let text = generated.message;
                         s.review_message
-                            .update(cx, |input, cx| input.set_value(text.clone(), w, cx));
-                        if s.form == Some(Form::Commit) {
-                            s.message
-                                .update(cx, |input, cx| input.set_value(text, w, cx));
-                        }
+                            .update(cx, |input, cx| input.set_value(text, w, cx));
                         s.push_notice_titled(
                             notices::NoticeLevel::Success,
                             "AI 提交说明",
@@ -277,6 +276,33 @@ impl Workspace {
                     }),
             )
             .on_click(cx.listener(|s, _, w, cx| s.generate_commit_message(w, cx)))
+    }
+
+    pub(super) fn submit_review_commit(
+        &mut self,
+        wid: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_processing() || self.tx.is_none() {
+            return;
+        }
+        let has_staged = self.view.files.iter().any(|f| f.area == Area::Staged);
+        if !has_staged {
+            self.push_notice(
+                notices::NoticeLevel::Error,
+                "没有已暂存的改动，请先暂存文件",
+                cx,
+            );
+            return;
+        }
+        let message = self.review_message.read(cx).value().to_string();
+        if message.trim().is_empty() {
+            self.push_notice(notices::NoticeLevel::Error, "请输入提交说明", cx);
+            self.review_message.focus_handle(cx).focus(w, cx);
+            return;
+        }
+        self.run(Command::QuickCommit(wid, message), cx);
     }
 
     pub(super) fn set_diff_modal_open(&mut self, open: bool, cx: &mut Context<Self>) {
@@ -414,7 +440,7 @@ impl Workspace {
                 row()
                     .gap_1()
                     .text_xs()
-                    .font_family(MONO)
+                    .font_family(mono_font(cx))
                     .text_color(surfaces.soft)
                     .child(Icon::new(Asset::GitBranch).with_size(px(12.)))
                     .child(div().max_w(px(96.)).truncate().child(branch_label))
@@ -470,47 +496,59 @@ impl Workspace {
         let behind = v.sync.behind;
         let ahead = v.sync.ahead;
         let fetching = self.review_fetching.as_ref() == v.work_dir.as_ref() && v.work_dir.is_some();
-        let pull_tooltip = match (upstream, behind, fetching) {
-            (Some(u), n, _) if n > 0 => {
-                format!("有 {n} 个远端提交待拉取（{u} · git pull --ff-only）")
+        let pulling = matches!(self.pending_command, Some(PendingCommand::GitPull));
+        let pushing = matches!(self.pending_command, Some(PendingCommand::GitPush));
+        let pull_tooltip = if pulling {
+            "正在拉取远端…".into()
+        } else {
+            match (upstream, behind, fetching) {
+                (Some(u), n, _) if n > 0 => {
+                    format!("有 {n} 个远端提交待拉取（{u} · git pull --ff-only）")
+                }
+                (Some(u), _, true) => {
+                    format!("正在获取远端更新（{u}）…")
+                }
+                (Some(u), _, false) => {
+                    format!("拉取远端（已与 {u} 同步 · git pull --ff-only）")
+                }
+                (None, _, true) => "正在检查远端更新…".into(),
+                (None, _, false) => "拉取远端（当前分支未关联上游 · git pull --ff-only）".into(),
             }
-            (Some(u), _, true) => {
-                format!("正在获取远端更新（{u}）…")
-            }
-            (Some(u), _, false) => {
-                format!("拉取远端（已与 {u} 同步 · git pull --ff-only）")
-            }
-            (None, _, true) => "正在检查远端更新…".into(),
-            (None, _, false) => "拉取远端（当前分支未关联上游 · git pull --ff-only）".into(),
         };
-        let push_tooltip = match (upstream, ahead) {
-            (Some(u), n) if n > 0 => {
-                format!("有 {n} 个本地提交待推送（{u} · git push）")
+        let push_tooltip = if pushing {
+            "正在推送到远端…".into()
+        } else {
+            match (upstream, ahead) {
+                (Some(u), n) if n > 0 => {
+                    format!("有 {n} 个本地提交待推送（{u} · git push）")
+                }
+                (None, n) if n > 0 => {
+                    format!("有 {n} 个本地提交尚未推送到远端（当前分支未关联上游 · git push）")
+                }
+                (Some(u), _) => format!("推送到远端（已与 {u} 同步 · git push）"),
+                (None, _) => "推送到远端（当前分支未关联上游 · git push）".into(),
             }
-            (None, n) if n > 0 => {
-                format!("有 {n} 个本地提交尚未推送到远端（当前分支未关联上游 · git push）")
-            }
-            (Some(u), _) => format!("推送到远端（已与 {u} 同步 · git push）"),
-            (None, _) => "推送到远端（当前分支未关联上游 · git push）".into(),
         };
         let busy = self.is_processing() || self.tx.is_none();
         let sync_btn = |id: &'static str,
                         tooltip: String,
                         icon: Asset,
                         count: usize,
+                        loading: bool,
                         action: Click| {
             let has_pending = count > 0;
+            let highlight = has_pending || loading;
             Button::new(id)
                 .ghost()
                 .small()
                 .h(px(26.))
-                .when(has_pending, |b| {
-                    b.px_1p5()
-                        .bg(surfaces.tint)
+                .when(has_pending, |b| b.px_1p5())
+                .when(!has_pending, |b| b.w(px(26.)))
+                .when(highlight, |b| {
+                    b.bg(surfaces.tint)
                         .border_1()
                         .border_color(surfaces.accent_edge)
                 })
-                .when(!has_pending, |b| b.w(px(26.)))
                 .rounded(px(7.))
                 .disabled(busy)
                 .accessibility_label(tooltip.clone())
@@ -519,16 +557,25 @@ impl Workspace {
                     row()
                         .justify_center()
                         .gap(px(2.))
-                        .text_color(if has_pending {
+                        .text_color(if highlight {
                             cx.theme().ring
                         } else {
                             surfaces.soft
                         })
-                        .child(Icon::new(icon).with_size(px(if has_pending { 13. } else { 14. })))
+                        .child(if loading {
+                            Spinner::new()
+                                .xsmall()
+                                .color(cx.theme().ring)
+                                .into_any_element()
+                        } else {
+                            Icon::new(icon)
+                                .with_size(px(if has_pending { 13. } else { 14. }))
+                                .into_any_element()
+                        })
                         .when(has_pending, |r| {
                             r.child(
                                 div()
-                                    .font_family(MONO)
+                                    .font_family(mono_font(cx))
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(count.to_string()),
@@ -543,6 +590,7 @@ impl Workspace {
                 pull_tooltip,
                 Asset::ArrowDown,
                 behind,
+                pulling,
                 Click::Run(Command::GitPull(wid.to_owned())),
             ),
             sync_btn(
@@ -550,6 +598,7 @@ impl Workspace {
                 push_tooltip,
                 Asset::ArrowUp,
                 ahead,
+                pushing,
                 Click::Run(Command::GitPush(wid.to_owned())),
             ),
         ]
@@ -655,11 +704,11 @@ impl Workspace {
                     let wid = wid.clone();
                     let weak = weak.clone();
                     menu = menu.separator().item(
-                        PopupMenuItem::new("核对并提交")
+                        PopupMenuItem::new("提交")
                             .icon(Asset::GitCommitHorizontal)
                             .on_click(move |_, w, cx| {
                                 let _ = weak.update(cx, |s, cx| {
-                                    s.click(Click::Run(Command::Review(wid.clone())), w, cx)
+                                    s.submit_review_commit(wid.clone(), w, cx);
                                 });
                             }),
                     );
@@ -803,7 +852,7 @@ impl Workspace {
                                             .bg(accent.opacity(if selected { 0.18 } else { 0.11 }))
                                             .text_size(px(10.5))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .font_family(MONO)
+                                            .font_family(mono_font(cx))
                                             .text_color(accent)
                                             .child(count.to_string()),
                                     ),
@@ -817,19 +866,45 @@ impl Workspace {
 
         let files_card = active_group.map(|(area, items)| {
             let area = *area;
-            let file_rows = col().id("git-files").relative().p_1().gap(px(2.)).children(
-                items
-                    .iter()
-                    .map(|(i, f)| self.review_file(*i, f, workspace_id, surfaces, cx)),
-            );
-            let mut scroll = scroll_edges::VerticalScroll::new(file_rows)
-                .track_scroll(&self.panels.file_scroll)
-                .scrollbar();
-            scroll = if let Some(max_h) = list_max_h {
-                scroll.max_h(px(max_h))
-            } else {
-                scroll.flex_1()
-            };
+            let row_count = items.len();
+            let item_indices: Vec<usize> = items.iter().map(|(i, _)| *i).collect();
+            let wid = workspace_id.map(str::to_owned);
+            let file_list = uniform_list(
+                "git-files",
+                row_count,
+                cx.processor(move |s, range: std::ops::Range<usize>, _, cx| {
+                    let surfaces = Surfaces::for_mode(s.settings.appearance.frosted_glass, cx);
+                    range
+                        .filter_map(|slot| {
+                            let file_index = *item_indices.get(slot)?;
+                            let file = s.view.files.get(file_index)?;
+                            Some(div().w_full().h(px(34.)).px_1().py(px(1.)).child(
+                                s.review_file(file_index, file, wid.as_deref(), &surfaces, cx),
+                            ))
+                        })
+                        .collect()
+                }),
+            )
+            .track_scroll(&self.panels.file_scroll)
+            .size_full()
+            .min_h_0()
+            .min_w_0();
+            let list_body = div()
+                .relative()
+                .w_full()
+                .min_w_0()
+                .min_h_0()
+                .py(px(3.))
+                .map(|d| {
+                    if let Some(max_h) = list_max_h {
+                        let natural_h = row_count as f32 * 34. + 6.;
+                        d.h(px(natural_h.min(max_h))).flex_shrink_0()
+                    } else {
+                        d.flex_1()
+                    }
+                })
+                .child(file_list)
+                .vertical_scrollbar(&self.panels.file_scroll);
             col()
                 .id(SharedString::from(format!("review-group-{area:?}")))
                 .mx_3()
@@ -843,7 +918,7 @@ impl Workspace {
                 .overflow_hidden()
                 .child(tabs_bar)
                 .child(self.review_area_toolbar(area, items, workspace_id, surfaces, cx))
-                .child(scroll)
+                .child(list_body)
         });
 
         panel
@@ -1148,7 +1223,16 @@ impl Workspace {
     ) -> Div {
         let v = &self.view;
         let wid = wid.to_owned();
-        let has_staged = v.files.iter().any(|f| f.area == Area::Staged);
+        let staged_count = v.files.iter().filter(|f| f.area == Area::Staged).count();
+        let has_staged = staged_count > 0;
+        let committing = matches!(self.pending_command, Some(PendingCommand::GitCommit));
+        let commit_label = if committing {
+            "提交中…".to_owned()
+        } else if has_staged {
+            format!("提交 ({staged_count})")
+        } else {
+            "提交".to_owned()
+        };
         col()
             .flex_shrink_0()
             .px_3p5()
@@ -1213,23 +1297,33 @@ impl Workspace {
                     .border_1()
                     .border_color(surfaces.accent_edge)
                     .disabled(self.is_processing() || self.tx.is_none())
-                    .accessibility_label("核对并提交")
-                    .tooltip("核对已暂存内容并提交更改")
+                    .accessibility_label(if committing { "正在提交" } else { "提交" })
+                    .tooltip(if committing {
+                        "正在提交更改…"
+                    } else {
+                        "提交当前已暂存的更改"
+                    })
                     .child(
                         row()
                             .gap_2()
                             .text_sm()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(cx.theme().foreground)
-                            .child(
+                            .child(if committing {
+                                Spinner::new()
+                                    .xsmall()
+                                    .color(cx.theme().ring)
+                                    .into_any_element()
+                            } else {
                                 Icon::new(Asset::GitCommitHorizontal)
                                     .with_size(px(16.))
-                                    .text_color(cx.theme().ring),
-                            )
-                            .child("核对并提交"),
+                                    .text_color(cx.theme().ring)
+                                    .into_any_element()
+                            })
+                            .child(commit_label),
                     )
                     .on_click(cx.listener(move |s, _, w, cx| {
-                        s.click(Click::Run(Command::Review(wid.clone())), w, cx)
+                        s.submit_review_commit(wid.clone(), w, cx);
                     })),
             )
     }
@@ -1330,7 +1424,7 @@ impl Workspace {
                                         .child(
                                             div()
                                                 .text_xs()
-                                                .font_family(MONO)
+                                                .font_family(mono_font(cx))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(cx.theme().ring)
                                                 .child(commit.hash.clone()),
@@ -1510,7 +1604,7 @@ impl Workspace {
                             .flex_shrink_0()
                             .gap_1()
                             .text_xs()
-                            .font_family(MONO)
+                            .font_family(mono_font(cx))
                             .when(add > 0, |d| {
                                 d.child(
                                     div().text_color(surfaces.positive).child(format!("+{add}")),
@@ -1535,7 +1629,7 @@ impl Workspace {
                             .w(px(16.))
                             .flex_shrink_0()
                             .text_center()
-                            .font_family(MONO)
+                            .font_family(mono_font(cx))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_xs()
                             .text_color(status_color)
@@ -1692,7 +1786,7 @@ impl Workspace {
                                     col()
                                         .id("patch-details")
                                         .p_3()
-                                        .font_family(MONO)
+                                        .font_family(mono_font(cx))
                                         .text_size(rems(0.75))
                                         .child(content.to_owned()),
                                 )
@@ -1912,7 +2006,7 @@ impl Workspace {
                                                 col()
                                                     .id("diff-modal-patch-details")
                                                     .p_4()
-                                                    .font_family(MONO)
+                                                    .font_family(mono_font(cx))
                                                     .text_size(rems(0.8125))
                                                     .child(content.to_owned()),
                                             )
@@ -2005,7 +2099,7 @@ impl Workspace {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .font_family(MONO)
+                    .font_family(mono_font(cx))
                     .text_sm()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(cx.theme().foreground)
@@ -2021,7 +2115,7 @@ impl Workspace {
                         .flex_shrink_0()
                         .gap_1()
                         .text_xs()
-                        .font_family(MONO)
+                        .font_family(mono_font(cx))
                         .when(add > 0, |d| {
                             d.child(div().text_color(surfaces.positive).child(format!("+{add}")))
                         })
@@ -2060,7 +2154,7 @@ impl Workspace {
                             div()
                                 .px_1()
                                 .text_xs()
-                                .font_family(MONO)
+                                .font_family(mono_font(cx))
                                 .text_color(surfaces.sub)
                                 .child(format!("{} / {total}", idx + 1)),
                         )

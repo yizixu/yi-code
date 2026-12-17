@@ -13,10 +13,10 @@ use gpui::{
 use std::path::PathBuf;
 
 const DEFAULT_PLAN_ID: &str = "__default__";
-const PLAN_LIST_MAX_HEIGHT: f32 = 210.;
-const PLAN_MARKDOWN_MAX_HEIGHT: f32 = 220.;
+const PLAN_LIST_MAX_HEIGHT: f32 = 320.;
+const PLAN_MARKDOWN_MAX_HEIGHT: f32 = 360.;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) enum PlanContent {
     Checklist(Vec<PlanEntry>),
     Markdown {
@@ -25,7 +25,7 @@ pub(super) enum PlanContent {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct StoredPlan {
     pub(super) id: String,
     pub(super) explanation: Option<String>,
@@ -35,6 +35,8 @@ pub(super) struct StoredPlan {
 #[derive(Default)]
 pub(super) struct PlanState {
     pub(super) plans: Vec<StoredPlan>,
+    pub(super) anchor_entry: Option<usize>,
+    pub(super) revision: u64,
     active: usize,
     expanded: bool,
     user_toggled: bool,
@@ -187,12 +189,34 @@ impl PlanState {
     }
 
     pub(super) fn clear(&mut self) {
+        let next_revision = self.revision.wrapping_add(1);
         *self = Self::default();
+        self.revision = next_revision;
+    }
+
+    #[cfg(test)]
+    pub(super) fn restore_plans(&mut self, plans: Vec<StoredPlan>) {
+        self.restore_plans_at(plans, None);
+    }
+
+    pub(super) fn restore_plans_at(&mut self, plans: Vec<StoredPlan>, anchor_entry: Option<usize>) {
+        self.clear();
+        if plans.is_empty() {
+            return;
+        }
+        self.plans = plans;
+        self.anchor_entry = anchor_entry;
+        self.active = self.plans.len().saturating_sub(1);
+        self.expanded = self
+            .active_plan()
+            .is_some_and(|plan| !plan.is_all_done());
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub(super) fn toggle(&mut self) {
         self.expanded = !self.expanded;
         self.user_toggled = true;
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub(super) fn select(&mut self, index: usize) {
@@ -200,27 +224,42 @@ impl PlanState {
             self.active = index;
             self.expanded = true;
             self.user_toggled = true;
+            self.revision = self.revision.wrapping_add(1);
         }
     }
 
     pub(super) fn dismiss(&mut self) {
         self.dismissed = true;
+        self.revision = self.revision.wrapping_add(1);
     }
 
+    #[cfg(test)]
     pub(super) fn apply_plan(&mut self, plan: Plan) {
+        self.apply_plan_at(plan, None);
+    }
+
+    pub(super) fn apply_plan_at(&mut self, plan: Plan, anchor_entry: Option<usize>) {
         let explanation = meta_explanation(plan.meta.as_ref());
         if plan.entries.is_empty() {
             self.remove_by_id(DEFAULT_PLAN_ID);
             return;
         }
-        self.upsert(StoredPlan {
-            id: DEFAULT_PLAN_ID.to_owned(),
-            explanation,
-            content: PlanContent::Checklist(plan.entries),
-        });
+        self.upsert(
+            StoredPlan {
+                id: DEFAULT_PLAN_ID.to_owned(),
+                explanation,
+                content: PlanContent::Checklist(plan.entries),
+            },
+            anchor_entry,
+        );
     }
 
+    #[cfg(test)]
     pub(super) fn apply_plan_update(&mut self, update: PlanUpdate) {
+        self.apply_plan_update_at(update, None);
+    }
+
+    pub(super) fn apply_plan_update_at(&mut self, update: PlanUpdate, anchor_entry: Option<usize>) {
         let outer_explanation = meta_explanation(update.meta.as_ref());
         match update.plan {
             PlanUpdateContent::Items(items) => {
@@ -230,11 +269,14 @@ impl PlanState {
                     return;
                 }
                 let explanation = meta_explanation(items.meta.as_ref()).or(outer_explanation);
-                self.upsert(StoredPlan {
-                    id,
-                    explanation,
-                    content: PlanContent::Checklist(items.entries),
-                });
+                self.upsert(
+                    StoredPlan {
+                        id,
+                        explanation,
+                        content: PlanContent::Checklist(items.entries),
+                    },
+                    anchor_entry,
+                );
             }
             PlanUpdateContent::Markdown(md) => {
                 let id = md.plan_id.0.to_string();
@@ -243,14 +285,17 @@ impl PlanState {
                     return;
                 }
                 let explanation = meta_explanation(md.meta.as_ref()).or(outer_explanation);
-                self.upsert(StoredPlan {
-                    id,
-                    explanation,
-                    content: PlanContent::Markdown {
-                        content: md.content,
-                        path: md.path,
+                self.upsert(
+                    StoredPlan {
+                        id,
+                        explanation,
+                        content: PlanContent::Markdown {
+                            content: md.content,
+                            path: md.path,
+                        },
                     },
-                });
+                    anchor_entry,
+                );
             }
             _ => {}
         }
@@ -260,7 +305,7 @@ impl PlanState {
         self.remove_by_id(removed.plan_id.0.as_ref());
     }
 
-    fn upsert(&mut self, next: StoredPlan) {
+    fn upsert(&mut self, next: StoredPlan, anchor_entry: Option<usize>) {
         let next_all_done = next.is_all_done();
         let existing_pos = self.plans.iter().position(|plan| plan.id == next.id);
         let (was_new, was_all_done) = match existing_pos {
@@ -276,6 +321,9 @@ impl PlanState {
                 (true, false)
             }
         };
+        if let Some(anchor) = anchor_entry {
+            self.anchor_entry = Some(anchor);
+        }
         self.dismissed = false;
         if next_all_done && !was_all_done {
             self.expanded = false;
@@ -288,6 +336,7 @@ impl PlanState {
                 self.expanded = true;
             }
         }
+        self.revision = self.revision.wrapping_add(1);
     }
 
     fn remove_by_id(&mut self, id: &str) {
@@ -297,12 +346,14 @@ impl PlanState {
         self.plans.remove(index);
         if self.plans.is_empty() {
             self.active = 0;
+            self.anchor_entry = None;
             self.expanded = false;
             self.user_toggled = false;
             self.dismissed = false;
         } else if self.active >= self.plans.len() {
             self.active = self.plans.len() - 1;
         }
+        self.revision = self.revision.wrapping_add(1);
     }
 
     fn active_plan(&self) -> Option<&StoredPlan> {
@@ -310,21 +361,26 @@ impl PlanState {
     }
 }
 
+pub(super) fn should_render_plan_card(chat: &Chat) -> bool {
+    chat.plan.is_visible()
+        && (!chat.phase.is_opening() || chat.phase == Phase::LoadingConfig || chat.showing_cache)
+}
+
 impl Workspace {
     pub(super) fn plan_card(
         &self,
         chat: &Chat,
-        task: &Conversation,
+        slug: &str,
         cx: &Context<Self>,
     ) -> Option<Stateful<Div>> {
-        if !chat.plan.is_visible() {
+        if !should_render_plan_card(chat) {
             return None;
         }
         let active_plan = chat.plan.active_plan()?;
         let theme = cx.theme();
         let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
         let expanded = chat.plan.expanded;
-        let slug = task.slug.clone();
+        let slug = slug.to_owned();
 
         let checklist_stats = match &active_plan.content {
             PlanContent::Checklist(entries) => Some(ChecklistStats::from_entries(entries)),
@@ -352,7 +408,7 @@ impl Workspace {
                 let pill_text = format!("{} / {}", stats.completed, stats.total);
                 let progress = SharedString::from(format!("任务进度 · {pill_text}"));
                 row()
-                    .id(SharedString::from(format!("plan-count-{}", task.slug)))
+                    .id(SharedString::from(format!("plan-count-{slug}")))
                     .role(Role::Label)
                     .aria_value(progress.clone())
                     .aria_label(progress)
@@ -404,7 +460,7 @@ impl Workspace {
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| "执行计划文档".into());
                 div()
-                    .id(SharedString::from(format!("plan-doc-badge-{}", task.slug)))
+                    .id(SharedString::from(format!("plan-doc-badge-{slug}")))
                     .max_w(px(140.))
                     .min_w_0()
                     .text_xs()
@@ -414,7 +470,7 @@ impl Workspace {
                     .child(label_text)
                     .tooltip(move |w, cx| Tooltip::new(full_tip.clone()).build(w, cx))
             }
-            _ => div().id(SharedString::from(format!("plan-empty-{}", task.slug))),
+            _ => div().id(SharedString::from(format!("plan-empty-{slug}"))),
         };
 
         let toggle_slug = slug.clone();
@@ -424,10 +480,7 @@ impl Workspace {
         let header = panel_header(icon, accent)
             .child(
                 row()
-                    .id(SharedString::from(format!(
-                        "plan-toggle-area-{}",
-                        task.slug
-                    )))
+                    .id(SharedString::from(format!("plan-toggle-area-{slug}")))
                     .flex_1()
                     .min_w_0()
                     .gap_2()
@@ -451,7 +504,7 @@ impl Workspace {
                         let tip = text.clone();
                         d.child(
                             label(
-                                SharedString::from(format!("plan-summary-{}", task.slug)),
+                                SharedString::from(format!("plan-summary-{slug}")),
                                 text,
                             )
                             .flex_1()
@@ -470,7 +523,7 @@ impl Workspace {
                     .gap_1()
                     .items_center()
                     .child(
-                        Button::new(SharedString::from(format!("plan-chevron-{}", task.slug)))
+                        Button::new(SharedString::from(format!("plan-chevron-{slug}")))
                             .ghost()
                             .icon(if expanded {
                                 IconName::ChevronUp
@@ -498,7 +551,7 @@ impl Workspace {
                             })),
                     )
                     .child(
-                        Button::new(SharedString::from(format!("plan-dismiss-{}", task.slug)))
+                        Button::new(SharedString::from(format!("plan-dismiss-{slug}")))
                             .ghost()
                             .icon(IconName::X)
                             .size(px(26.))
@@ -526,10 +579,7 @@ impl Workspace {
                     let tip = tab_label.clone();
                     let select_slug = slug.clone();
                     div()
-                        .id(SharedString::from(format!(
-                            "plan-tab-{}-{index}",
-                            task.slug
-                        )))
+                        .id(SharedString::from(format!("plan-tab-{slug}-{index}")))
                         .max_w(px(160.))
                         .px_2()
                         .py_1()
@@ -568,7 +618,7 @@ impl Workspace {
         let body = expanded.then(|| match &active_plan.content {
             PlanContent::Checklist(entries) => {
                 let list = col()
-                    .id(SharedString::from(format!("plan-entries-{}", task.slug)))
+                    .id(SharedString::from(format!("plan-entries-{slug}")))
                     .children(entries.iter().enumerate().map(|(index, entry)| {
                         let is_completed = entry.status == PlanEntryStatus::Completed;
                         let is_in_progress = entry.status == PlanEntryStatus::InProgress;
@@ -601,10 +651,7 @@ impl Workspace {
                             .child(entry.content.clone());
 
                         row()
-                            .id(SharedString::from(format!(
-                                "plan-entry-{}-{index}",
-                                task.slug
-                            )))
+                            .id(SharedString::from(format!("plan-entry-{slug}-{index}")))
                             .role(Role::Label)
                             .aria_value(accessible.clone())
                             .aria_label(accessible)
@@ -639,7 +686,7 @@ impl Workspace {
             }
             PlanContent::Markdown { content, path } => {
                 let md_id =
-                    SharedString::from(format!("plan-markdown-{}-{}", task.slug, chat.plan.active));
+                    SharedString::from(format!("plan-markdown-{slug}-{}", chat.plan.active));
                 let md_view = render_plan_markdown(md_id, content.clone(), &surfaces, cx);
                 col()
                     .w_full()
@@ -660,10 +707,7 @@ impl Workspace {
                                 )
                                 .child(
                                     div()
-                                        .id(SharedString::from(format!(
-                                            "plan-md-path-{}",
-                                            task.slug
-                                        )))
+                                        .id(SharedString::from(format!("plan-md-path-{slug}")))
                                         .flex_1()
                                         .min_w_0()
                                         .text_xs()
@@ -679,7 +723,7 @@ impl Workspace {
                     .child(
                         scroll_edges::VerticalScroll::new(
                             div()
-                                .id(SharedString::from(format!("plan-md-scroll-{}", task.slug)))
+                                .id(SharedString::from(format!("plan-md-scroll-{slug}")))
                                 .px_1()
                                 .py_0p5()
                                 .child(md_view),
@@ -691,7 +735,7 @@ impl Workspace {
 
         Some(
             composer_panel(&surfaces)
-                .id(SharedString::from(format!("task-plan-card-{}", task.slug)))
+                .id(SharedString::from(format!("task-plan-card-{slug}")))
                 .role(Role::Group)
                 .aria_label("任务计划")
                 .flex_shrink_0()
@@ -749,8 +793,8 @@ fn render_plan_markdown(
 #[cfg(test)]
 mod tests {
     use super::{
-        Chat, Plan, PlanContent, PlanEntry, PlanEntryPriority, PlanEntryStatus, PlanRemoved,
-        PlanState, PlanUpdate, PlanUpdateContent, SessionUpdate,
+        Chat, Phase, Plan, PlanContent, PlanEntry, PlanEntryPriority, PlanEntryStatus, PlanRemoved,
+        PlanState, PlanUpdate, PlanUpdateContent, SessionUpdate, should_render_plan_card,
     };
     use agent_client_protocol::v1::schema::{
         ToolCall, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
@@ -907,5 +951,106 @@ mod tests {
 
         state.apply_plan_removed(PlanRemoved::new("plan-md"));
         assert!(!state.is_visible());
+    }
+
+    #[test]
+    fn plan_card_stays_hidden_while_connecting_history_replays() {
+        let mut chat = Chat {
+            phase: Phase::Connecting,
+            ..Chat::default()
+        };
+        chat.update(SessionUpdate::Plan(Plan::new(vec![entry(
+            "历史任务 1",
+            PlanEntryStatus::InProgress,
+        )])));
+        assert!(chat.plan.is_visible());
+        assert!(chat.plan.expanded);
+        assert!(!should_render_plan_card(&chat));
+
+        chat.update(SessionUpdate::Plan(Plan::new(vec![entry(
+            "历史任务 1",
+            PlanEntryStatus::Completed,
+        )])));
+        assert!(!chat.plan.expanded);
+        assert!(!should_render_plan_card(&chat));
+
+        chat.phase = Phase::LoadingConfig;
+        assert!(should_render_plan_card(&chat));
+
+        chat.phase = Phase::Idle;
+        assert!(should_render_plan_card(&chat));
+        assert!(!chat.plan.expanded);
+    }
+
+    #[test]
+    fn inline_plan_row_anchors_to_its_turn_moves_on_update_and_removes_on_dismiss() {
+        use crate::ui::acp_chat::{Entry, RoleInChat};
+
+        let mut chat = Chat {
+            phase: Phase::Idle,
+            ..Chat::default()
+        };
+
+        // Turn 1: user prompt + plan + agent reply
+        chat.entries
+            .push(Entry::Message(RoleInChat::User, None, "第一轮".into(), None));
+        chat.update(SessionUpdate::Plan(Plan::new(vec![
+            entry("步骤一", PlanEntryStatus::InProgress),
+            entry("步骤二", PlanEntryStatus::Pending),
+        ])));
+        chat.sync_transcript();
+        assert_eq!(chat.plan.anchor_entry, Some(1));
+        assert_eq!(chat.transcript.plan_row_index(), Some(1));
+        assert_eq!(chat.transcript.list.item_count(), 2);
+
+        // Agent reply in Turn 1 appends after the inline plan card
+        chat.entries.push(Entry::Message(
+            RoleInChat::Agent,
+            None,
+            "第一轮回复".into(),
+            None,
+        ));
+        chat.sync_transcript();
+        assert_eq!(chat.transcript.plan_row_index(), Some(1));
+        assert_eq!(chat.transcript.list.item_count(), 3);
+
+        // Turn 2 without plan updates: new messages append below, so Turn 1's plan scrolls up with Turn 1
+        chat.entries
+            .push(Entry::Message(RoleInChat::User, None, "第二轮".into(), None));
+        chat.entries.push(Entry::Message(
+            RoleInChat::Agent,
+            None,
+            "第二轮回复".into(),
+            None,
+        ));
+        chat.sync_transcript();
+        assert_eq!(chat.transcript.plan_row_index(), Some(1));
+        assert_eq!(chat.transcript.list.item_count(), 5);
+
+        // Turn 3 updates the plan: the single inline plan row moves down to Turn 3
+        chat.entries
+            .push(Entry::Message(RoleInChat::User, None, "第三轮".into(), None));
+        chat.update(SessionUpdate::Plan(Plan::new(vec![
+            entry("步骤一", PlanEntryStatus::Completed),
+            entry("步骤二", PlanEntryStatus::Completed),
+        ])));
+        chat.sync_transcript();
+        assert_eq!(chat.plan.anchor_entry, Some(5));
+        assert_eq!(chat.transcript.plan_row_index(), Some(5));
+        assert_eq!(chat.transcript.list.item_count(), 6);
+
+        // Toggle expand/collapse bumps revision and keeps row count stable
+        let rev_before = chat.plan.revision;
+        chat.plan.toggle();
+        chat.sync_transcript();
+        assert!(chat.plan.revision > rev_before);
+        assert_eq!(chat.transcript.plan_row_index(), Some(5));
+        assert_eq!(chat.transcript.list.item_count(), 6);
+
+        // Dismiss removes the inline plan row cleanly
+        chat.plan.dismiss();
+        chat.sync_transcript();
+        assert_eq!(chat.transcript.plan_row_index(), None);
+        assert_eq!(chat.transcript.list.item_count(), 5);
     }
 }

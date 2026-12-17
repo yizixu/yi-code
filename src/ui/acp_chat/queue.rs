@@ -27,7 +27,11 @@ impl Workspace {
             let msg_id = message.id;
             let id = SharedString::from(format!("queued-message-{msg_id}"));
             let count = message.attachments.images.len() + message.attachments.files.len();
-            let text = message.text.replace(['\n', '\r'], " ");
+            let text = if message.notification {
+                "协作结果 · 等待汇总".to_owned()
+            } else {
+                message.text.replace(['\n', '\r'], " ")
+            };
             let raw_preview = if count == 0 {
                 text
             } else {
@@ -187,7 +191,8 @@ impl Workspace {
         let generation = chat.generation;
         let id = message.id;
         let workspace = cx.weak_entity();
-        let can_edit = chat.phase.accepts_input()
+        let can_edit = !message.notification
+            && chat.phase.accepts_input()
             && self.chats.input.read(cx).value().is_empty()
             && chat.draft_attachments.is_empty()
             && chat.attachment_import.is_none();

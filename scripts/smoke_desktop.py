@@ -2,6 +2,7 @@
 
 import subprocess
 import sys
+import time
 import uuid
 
 import win32api
@@ -9,6 +10,19 @@ import win32con
 import win32event
 import win32process
 import win32service
+
+
+def release_background_sessions(data, log):
+    (data / "ui_state.json").unlink(missing_ok=True)
+    deadline = time.monotonic() + 35
+    while True:
+        try:
+            log.unlink(missing_ok=True)
+            return
+        except PermissionError as error:
+            if error.winerror != 32 or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.08)
 
 
 def run_isolated():

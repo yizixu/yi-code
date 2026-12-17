@@ -590,10 +590,12 @@ pub fn stage_and_launch_update(info: &UpdateInfo) -> Result<()> {
         "工作台和配套 CLI 的安装路径冲突"
     );
     let target_dir = target_exe.parent().context("无法定位当前程序目录")?;
+    cleanup_stale_backup_dir(target_dir)?;
+    let backup_dir = target_dir.join(".yi-code-update");
     ensure!(
-        !target_dir.join(".yi-code-update").exists(),
-        "更新备份目录已存在：{}",
-        target_dir.join(".yi-code-update").display()
+        !backup_dir.exists(),
+        "更新备份目录已存在且无法清理：{}",
+        backup_dir.display()
     );
     let staging = tempfile::Builder::new()
         .prefix("yi-code-update-")
@@ -893,7 +895,18 @@ try {{
 }} finally {{
     try {{
         if ($removeBackup) {{
-            foreach ($file in ($backups + $prepared)) {{ [IO.File]::Delete($file) }}
+            foreach ($file in ($backups + $prepared)) {{
+                if (-not [IO.File]::Exists($file)) {{ continue }}
+                for ($attempt = 0; $attempt -lt 10; $attempt++) {{
+                    try {{
+                        [IO.File]::Delete($file)
+                        break
+                    }} catch {{
+                        if ($attempt -eq 9) {{ throw }}
+                        Start-Sleep -Milliseconds 200
+                    }}
+                }}
+            }}
             [IO.Directory]::Delete($backupDir)
         }}
     }} catch {{
@@ -912,6 +925,42 @@ try {{
     file.write_all(&[0xEF, 0xBB, 0xBF])?;
     file.write_all(script.as_bytes())?;
     file.sync_all()?;
+    Ok(())
+}
+
+fn cleanup_stale_backup_dir(target_dir: &Path) -> Result<()> {
+    const KNOWN_FILES: [&str; 4] = ["workbench.bak", "cli.bak", "workbench.new", "cli.new"];
+
+    let backup_dir = target_dir.join(".yi-code-update");
+    let Ok(meta) = fs::symlink_metadata(&backup_dir) else {
+        return Ok(());
+    };
+    if !meta.is_dir() {
+        bail!("更新备份路径已被非目录占用：{}", backup_dir.display());
+    }
+    for entry in fs::read_dir(&backup_dir)
+        .with_context(|| format!("无法读取更新备份目录：{}", backup_dir.display()))?
+    {
+        let entry = entry?;
+        let path = entry.path();
+        let name = entry.file_name();
+        let known = name
+            .to_str()
+            .is_some_and(|n| KNOWN_FILES.iter().any(|k| n.eq_ignore_ascii_case(k)));
+        ensure!(
+            known && entry.file_type()?.is_file(),
+            "更新备份目录包含未知文件，请手动检查后清理：{}",
+            path.display()
+        );
+        fs::remove_file(&path).with_context(|| {
+            format!(
+                "无法清理上次更新残留的备份文件（可能仍被进程占用）：{}",
+                path.display()
+            )
+        })?;
+    }
+    fs::remove_dir(&backup_dir)
+        .with_context(|| format!("无法清理上次更新残留的备份目录：{}", backup_dir.display()))?;
     Ok(())
 }
 
@@ -1455,6 +1504,25 @@ try {
         let fp2 = local_dir_fingerprint(temp.path());
         assert!(fp2.is_some());
         assert_ne!(fp1, fp2);
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_stale_backup_dir_removes_leftover_cli_bak_and_preserves_unknown_files() -> Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let backup = temp.path().join(".yi-code-update");
+        fs::create_dir(&backup)?;
+        fs::write(backup.join("cli.bak"), b"stale-cli")?;
+        fs::write(backup.join("workbench.bak"), b"stale-app")?;
+        cleanup_stale_backup_dir(temp.path())?;
+        assert!(!backup.exists());
+
+        // Unknown files must never be silently deleted.
+        fs::create_dir(&backup)?;
+        fs::write(backup.join("user-note.txt"), b"keep")?;
+        assert!(cleanup_stale_backup_dir(temp.path()).is_err());
+        assert!(backup.join("user-note.txt").is_file());
         Ok(())
     }
 }

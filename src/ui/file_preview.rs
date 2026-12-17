@@ -1,14 +1,103 @@
 use super::*;
 use crate::file_preview::{
     self, Content, OfficePreview, PdfPreview, PresentationPreview, SpreadsheetPreview,
+    VideoPreview,
 };
-use gpui::component::{
-    clipboard::Clipboard,
-    input::{Editor, EditorState, Position},
-    text::{TextView, TextViewState, TextViewStyle},
+use gpui::{
+    assets::IconName as Asset,
+    component::{
+        clipboard::Clipboard,
+        input::{Editor, EditorState, Position},
+        text::{TextView, TextViewState, TextViewStyle},
+    },
 };
-use std::path::Path;
+use std::{
+    cell::Cell,
+    path::Path,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 use url::Url;
+
+const WHEEL_PIXEL_THRESHOLD: f32 = 40.0;
+const WHEEL_PIXEL_COOLDOWN: Duration = Duration::from_millis(160);
+const WHEEL_PIXEL_RESET_GAP: Duration = Duration::from_millis(320);
+
+#[derive(Default)]
+struct WheelPager {
+    pixel_accum: f32,
+    last_pixel_event: Option<Instant>,
+    last_pixel_turn: Option<Instant>,
+}
+
+impl WheelPager {
+    fn reset(&mut self) {
+        self.pixel_accum = 0.0;
+        self.last_pixel_event = None;
+        self.last_pixel_turn = None;
+    }
+
+    fn feed(&mut self, delta: ScrollDelta, touch_phase: TouchPhase, now: Instant) -> isize {
+        match delta {
+            ScrollDelta::Lines(lines) => {
+                self.pixel_accum = 0.0;
+                let value = if lines.y != 0.0 { lines.y } else { lines.x };
+                if value < 0.0 {
+                    1
+                } else if value > 0.0 {
+                    -1
+                } else {
+                    0
+                }
+            }
+            ScrollDelta::Pixels(pixels) => {
+                if touch_phase == TouchPhase::Ended {
+                    self.pixel_accum = 0.0;
+                    return 0;
+                }
+                let y = f32::from(pixels.y);
+                let x = f32::from(pixels.x);
+                let value = if y != 0.0 { y } else { x };
+                if value == 0.0 {
+                    return 0;
+                }
+                if self
+                    .last_pixel_event
+                    .is_some_and(|prev| now.saturating_duration_since(prev) > WHEEL_PIXEL_RESET_GAP)
+                {
+                    self.pixel_accum = 0.0;
+                }
+                self.last_pixel_event = Some(now);
+                if self
+                    .last_pixel_turn
+                    .is_some_and(|prev| now.saturating_duration_since(prev) < WHEEL_PIXEL_COOLDOWN)
+                {
+                    return 0;
+                }
+                if self.pixel_accum != 0.0 && self.pixel_accum.signum() != value.signum() {
+                    self.pixel_accum = 0.0;
+                }
+                self.pixel_accum += value;
+                if self.pixel_accum.abs() >= WHEEL_PIXEL_THRESHOLD {
+                    let step = if self.pixel_accum < 0.0 { 1 } else { -1 };
+                    self.pixel_accum = 0.0;
+                    self.last_pixel_turn = Some(now);
+                    step
+                } else {
+                    0
+                }
+            }
+        }
+    }
+}
+
+fn step_index(current: usize, count: usize, delta: isize) -> Option<usize> {
+    if count <= 1 || delta == 0 {
+        return None;
+    }
+    let next = current.checked_add_signed(delta)?;
+    (next < count).then_some(next)
+}
 
 pub(super) struct FilePreview {
     pub(super) path: Arc<Path>,
@@ -19,6 +108,10 @@ pub(super) struct FilePreview {
     line: Option<u32>,
     task: Option<Task<()>>,
     loading: bool,
+    wheel_pager: WheelPager,
+    video_frame: Option<Arc<RenderImage>>,
+    video_task: Option<Task<()>>,
+    seek_bounds: Rc<Cell<Bounds<Pixels>>>,
 }
 
 pub(super) struct OpenPreview(pub PathBuf);
@@ -36,6 +129,10 @@ impl FilePreview {
             line,
             task: None,
             loading: false,
+            wheel_pager: WheelPager::default(),
+            video_frame: None,
+            video_task: None,
+            seek_bounds: Rc::new(Cell::new(Bounds::default())),
         };
         preview.refresh(cx);
         preview
@@ -156,8 +253,140 @@ impl FilePreview {
     }
 
     pub(super) fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.wheel_pager.reset();
+        self.stop_video_loop(cx);
         let path = self.path.clone();
         self.load(move || file_preview::read(&path), cx);
+    }
+
+    pub(super) fn pause_media(&mut self, cx: &mut Context<Self>) {
+        if let Some(Ok(Content::Video(video))) = &self.content {
+            video.pause();
+            cx.notify();
+        }
+    }
+
+    fn stop_video_loop(&mut self, cx: &mut Context<Self>) {
+        self.video_task = None;
+        if let Some(old) = self.video_frame.take() {
+            cx.drop_image(old, None);
+        }
+    }
+
+    fn start_video_loop(&mut self, video: &VideoPreview, cx: &mut Context<Self>) {
+        self.stop_video_loop(cx);
+        if let Some(frame) = video.take_frame() {
+            self.video_frame = Some(frame);
+        }
+        let rx = video.wake_rx();
+        let video = video.clone();
+        self.video_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let playing = video.snapshot().playing;
+                if playing {
+                    let recv = rx.recv();
+                    let tick = cx.background_executor().timer(Duration::from_millis(200));
+                    futures_util::pin_mut!(recv, tick);
+                    match futures_util::future::select(recv, tick).await {
+                        futures_util::future::Either::Left((Err(_), _)) => break,
+                        _ => {}
+                    }
+                } else if rx.recv().await.is_err() {
+                    break;
+                }
+                let next_frame = video.take_frame();
+                let updated = this.update(cx, |view, cx| {
+                    if let Some(frame) = next_frame
+                        && let Some(old) = view.video_frame.replace(frame)
+                    {
+                        cx.drop_image(old, None);
+                    }
+                    cx.notify();
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn step_page(&mut self, delta: isize, cx: &mut Context<Self>) -> bool {
+        if self.loading || delta == 0 {
+            return false;
+        }
+        let Some(Ok(content)) = &self.content else {
+            return false;
+        };
+        match content {
+            Content::Pdf(pdf) => {
+                let Some(next) = step_index(pdf.index as usize, pdf.count as usize, delta) else {
+                    return false;
+                };
+                let pdf = pdf.clone();
+                self.load(move || pdf.page(next as u32).map(Content::Pdf), cx);
+                true
+            }
+            Content::Office(OfficePreview::Word(pdf)) => {
+                let Some(next) = step_index(pdf.index as usize, pdf.count as usize, delta) else {
+                    return false;
+                };
+                let pdf = pdf.clone();
+                self.load(
+                    move || {
+                        pdf.page(next as u32)
+                            .map(|p| Content::Office(OfficePreview::Word(p)))
+                    },
+                    cx,
+                );
+                true
+            }
+            Content::Office(OfficePreview::Presentation(deck)) => {
+                let Some(next) = step_index(deck.index, deck.count, delta) else {
+                    return false;
+                };
+                let deck = deck.clone();
+                self.load(
+                    move || {
+                        deck.slide(next)
+                            .map(|d| Content::Office(OfficePreview::Presentation(d)))
+                    },
+                    cx,
+                );
+                true
+            }
+            Content::Office(OfficePreview::Spreadsheet(sheet)) => {
+                let Some(next) = step_index(sheet.active, sheet.sheets.len(), delta) else {
+                    return false;
+                };
+                let sheet = sheet.clone();
+                self.load(
+                    move || {
+                        sheet
+                            .select_sheet(next)
+                            .map(|s| Content::Office(OfficePreview::Spreadsheet(s)))
+                    },
+                    cx,
+                );
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn handle_page_wheel(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if event.modifiers.control {
+            return;
+        }
+        cx.stop_propagation();
+        if self.loading {
+            return;
+        }
+        let step = self
+            .wheel_pager
+            .feed(event.delta, event.touch_phase, Instant::now());
+        if step != 0 {
+            self.step_page(step, cx);
+        }
     }
 
     fn load(
@@ -170,10 +399,19 @@ impl FilePreview {
         self.task = Some(cx.spawn(async move |this, cx| {
             let content = task.await.map_err(|err| format!("{err:#}"));
             let _ = this.update(cx, |view, cx| {
+                let video = match &content {
+                    Ok(Content::Video(video)) => Some(video.clone()),
+                    _ => None,
+                };
                 view.content = Some(content);
                 view.loading = false;
                 view.editor = None;
                 view.markdown = None;
+                if let Some(video) = video {
+                    view.start_video_loop(&video, cx);
+                } else {
+                    view.stop_video_loop(cx);
+                }
                 cx.notify();
             });
         }));
@@ -356,6 +594,273 @@ impl FilePreview {
             .border_color(theme.border)
             .children(tabs)
     }
+
+    fn render_video(&self, video: &VideoPreview, cx: &Context<Self>) -> Div {
+        let snapshot = video.snapshot();
+        if let Some(error) = &snapshot.error {
+            return col()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .p_3()
+                .child(error_message("video-preview-error", error, cx));
+        }
+        let theme = cx.theme();
+        let duration_secs = snapshot.duration.as_secs_f64();
+        let position_secs = snapshot.position.as_secs_f64();
+        let progress = if duration_secs > 0.0 {
+            (position_secs / duration_secs).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        let time_label = format!(
+            "{} / {}",
+            format_media_time(snapshot.position),
+            format_media_time(snapshot.duration)
+        );
+        let rate_label = format_playback_rate(snapshot.rate);
+        let res_label = (snapshot.width > 0 && snapshot.height > 0)
+            .then(|| format!("{}×{}", snapshot.width, snapshot.height));
+
+        let video_canvas_click = video.clone();
+        let canvas_el = div()
+            .id("file-preview-video")
+            .role(Role::Group)
+            .aria_label("视频预览")
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .m_3()
+            .rounded(px(10.))
+            .bg(hsla(0., 0., 0.05, 1.))
+            .border_1()
+            .border_color(theme.border)
+            .overflow_hidden()
+            .cursor_pointer()
+            .on_click(move |_, _, _| video_canvas_click.toggle_play())
+            .when_some(self.video_frame.as_ref(), |d, frame| {
+                d.child(img(frame.clone()).absolute().inset_0().size_full())
+            })
+            .when(self.video_frame.is_none(), |d| {
+                d.flex()
+                    .items_center()
+                    .justify_center()
+                    .child(hint("正在加载画面…", cx))
+            })
+            .when(!snapshot.playing, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(hsla(0., 0., 0., 0.18))
+                        .child(
+                            div()
+                                .size(px(46.))
+                                .rounded_full()
+                                .bg(hsla(0., 0., 0.08, 0.72))
+                                .border_1()
+                                .border_color(hsla(0., 0., 1., 0.28))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    Icon::new(Asset::Play)
+                                        .with_size(px(20.))
+                                        .text_color(hsla(0., 0., 1., 0.95)),
+                                ),
+                        ),
+                )
+            });
+
+        let bounds_cell = self.seek_bounds.clone();
+        let bounds_down = self.seek_bounds.clone();
+        let bounds_move = self.seek_bounds.clone();
+        let video_down = video.clone();
+        let video_move = video.clone();
+        let seek_bar = div()
+            .id("video-seek-bar")
+            .relative()
+            .w_full()
+            .h(px(18.))
+            .px_3()
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, move |event, _, cx| {
+                cx.stop_propagation();
+                if let Some(frac) = seek_fraction_at(bounds_down.get(), event.position.x) {
+                    video_down.seek_fraction(frac);
+                }
+            })
+            .on_mouse_move(move |event, _, _| {
+                if event.pressed_button == Some(MouseButton::Left)
+                    && let Some(frac) = seek_fraction_at(bounds_move.get(), event.position.x)
+                {
+                    video_move.seek_fraction(frac);
+                }
+            })
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .h(px(4.))
+                    .rounded_full()
+                    .bg(theme.secondary)
+                    .child(
+                        gpui::canvas(
+                            move |bounds, _, _| {
+                                bounds_cell.set(bounds);
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0()
+                        .size_full(),
+                    )
+                    .child(
+                        div()
+                            .h_full()
+                            .w(relative(progress))
+                            .rounded_full()
+                            .bg(theme.ring),
+                    ),
+            );
+
+        let video_play = video.clone();
+        let video_rate = video.clone();
+        let video_loop = video.clone();
+        let video_mute = video.clone();
+        let controls = row()
+            .w_full()
+            .flex_shrink_0()
+            .px_2()
+            .py_1()
+            .gap_1()
+            .justify_between()
+            .child(
+                row()
+                    .gap_1p5()
+                    .min_w_0()
+                    .child(
+                        Button::new("video-play-toggle")
+                            .ghost()
+                            .xsmall()
+                            .size(px(26.))
+                            .rounded(px(6.))
+                            .icon(if snapshot.playing {
+                                Asset::Pause
+                            } else if snapshot.ended {
+                                Asset::RotateCcw
+                            } else {
+                                Asset::Play
+                            })
+                            .tooltip(if snapshot.playing {
+                                "暂停"
+                            } else if snapshot.ended {
+                                "重播"
+                            } else {
+                                "播放"
+                            })
+                            .accessibility_label(if snapshot.playing {
+                                "暂停"
+                            } else if snapshot.ended {
+                                "重播"
+                            } else {
+                                "播放"
+                            })
+                            .on_click(move |_, _, _| video_play.toggle_play()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(time_label),
+                    )
+                    .when_some(res_label, |r, res| {
+                        r.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(theme.muted_foreground.opacity(0.75))
+                                .child(res),
+                        )
+                    }),
+            )
+            .child(
+                row()
+                    .gap_0p5()
+                    .flex_shrink_0()
+                    .child(
+                        Button::new("video-playback-rate")
+                            .ghost()
+                            .xsmall()
+                            .h(px(24.))
+                            .px_1p5()
+                            .rounded(px(6.))
+                            .label(rate_label)
+                            .tooltip("切换倍速")
+                            .accessibility_label("切换倍速")
+                            .on_click(move |_, _, _| video_rate.cycle_rate()),
+                    )
+                    .child(
+                        Button::new("video-loop-toggle")
+                            .ghost()
+                            .xsmall()
+                            .size(px(24.))
+                            .rounded(px(6.))
+                            .icon(
+                                Icon::new(Asset::Repeat)
+                                    .with_size(px(13.))
+                                    .text_color(if snapshot.looping {
+                                        theme.ring
+                                    } else {
+                                        theme.muted_foreground
+                                    }),
+                            )
+                            .tooltip(if snapshot.looping {
+                                "关闭循环播放"
+                            } else {
+                                "开启循环播放"
+                            })
+                            .accessibility_label("切换循环播放")
+                            .on_click(move |_, _, _| video_loop.toggle_loop()),
+                    )
+                    .child(
+                        Button::new("video-mute-toggle")
+                            .ghost()
+                            .xsmall()
+                            .size(px(24.))
+                            .rounded(px(6.))
+                            .icon(if snapshot.muted {
+                                Asset::VolumeX
+                            } else {
+                                Asset::Volume2
+                            })
+                            .tooltip(if snapshot.muted { "取消静音" } else { "静音" })
+                            .accessibility_label(if snapshot.muted { "取消静音" } else { "静音" })
+                            .on_click(move |_, _, _| video_mute.toggle_mute()),
+                    ),
+            );
+
+        col()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .overflow_hidden()
+            .child(canvas_el)
+            .child(
+                col()
+                    .flex_shrink_0()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .pt_1()
+                    .child(seek_bar)
+                    .child(controls),
+            )
+    }
 }
 
 impl Render for FilePreview {
@@ -424,28 +929,65 @@ impl Render for FilePreview {
             }
             Some(Ok(Content::Image(image))) => content.child(preview_image("图片预览", image)),
             Some(Ok(Content::Pdf(pdf))) => content
+                .on_scroll(cx.listener(Self::handle_page_wheel))
                 .child(preview_image("PDF 页面", &pdf.image))
                 .child(self.pdf_pager(pdf, false, cx)),
             Some(Ok(Content::Office(OfficePreview::Word(pdf)))) => content
+                .on_scroll(cx.listener(Self::handle_page_wheel))
                 .child(preview_image("Word 页面", &pdf.image))
                 .child(self.pdf_pager(pdf, true, cx)),
             Some(Ok(Content::Office(OfficePreview::Presentation(deck)))) => content
+                .on_scroll(cx.listener(Self::handle_page_wheel))
                 .child(preview_image("幻灯片", &deck.image))
                 .child(self.presentation_pager(deck, cx)),
             Some(Ok(Content::Office(OfficePreview::Spreadsheet(sheet)))) => {
                 let body = match &sheet.image {
-                    Some(image) => content.child(preview_image("工作表", image)),
-                    None => content.child(status("此工作表为空", cx)),
-                };
-                body.when(sheet.truncated, |d| {
-                    d.child(div().px_3().py_1().child(hint(
-                        "表格较大，仅预览前部区域；完整内容请用默认应用打开",
-                        cx,
-                    )))
-                })
-                .child(self.spreadsheet_tabs(sheet, cx))
+                    Some(image) => preview_image("工作表", image),
+                    None => status("此工作表为空", cx).id("xlsx-empty-sheet"),
+                }
+                .on_scroll(cx.listener(Self::handle_page_wheel));
+                content
+                    .child(body)
+                    .when(sheet.truncated, |d| {
+                        d.child(div().px_3().py_1().child(hint(
+                            "表格较大，仅预览前部区域；完整内容请用默认应用打开",
+                            cx,
+                        )))
+                    })
+                    .child(self.spreadsheet_tabs(sheet, cx))
             }
+            Some(Ok(Content::Video(video))) => self.render_video(video, cx),
         }
+    }
+}
+
+fn seek_fraction_at(bounds: Bounds<Pixels>, x: Pixels) -> Option<f64> {
+    let width = f32::from(bounds.size.width);
+    if width <= 1.0 {
+        return None;
+    }
+    let rel = (f32::from(x) - f32::from(bounds.left())) / width;
+    Some(f64::from(rel.clamp(0.0, 1.0)))
+}
+
+fn format_media_time(duration: Duration) -> String {
+    let total = duration.as_secs();
+    let hours = total / 3600;
+    let minutes = (total % 3600) / 60;
+    let seconds = total % 60;
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes:02}:{seconds:02}")
+    }
+}
+
+fn format_playback_rate(rate: f64) -> String {
+    if (rate - rate.round()).abs() < 0.01 {
+        format!("{}×", rate.round() as u32)
+    } else {
+        format!("{rate:.2}×")
+            .replace("0×", "×")
     }
 }
 
@@ -486,4 +1028,95 @@ fn preview_image(label: &'static str, image: &Arc<RenderImage>) -> Stateful<Div>
         .m_3()
         .overflow_hidden()
         .child(img(image.clone()).absolute().inset_0().size_full())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        WHEEL_PIXEL_COOLDOWN, WHEEL_PIXEL_RESET_GAP, WheelPager, format_media_time,
+        format_playback_rate, seek_fraction_at, step_index,
+    };
+    use gpui::{Bounds, ScrollDelta, TouchPhase, point, px, size};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn formats_media_time_rate_and_seek_fraction() {
+        assert_eq!(format_media_time(Duration::from_secs(0)), "00:00");
+        assert_eq!(format_media_time(Duration::from_secs(75)), "01:15");
+        assert_eq!(format_media_time(Duration::from_secs(3665)), "1:01:05");
+        assert_eq!(format_playback_rate(1.0), "1×");
+        assert_eq!(format_playback_rate(1.25), "1.25×");
+        assert_eq!(format_playback_rate(1.5), "1.5×");
+        assert_eq!(format_playback_rate(2.0), "2×");
+
+        let bounds = Bounds::new(point(px(10.), px(0.)), size(px(200.), px(4.)));
+        assert_eq!(seek_fraction_at(bounds, px(10.)), Some(0.0));
+        assert_eq!(seek_fraction_at(bounds, px(110.)), Some(0.5));
+        assert_eq!(seek_fraction_at(bounds, px(250.)), Some(1.0));
+        assert_eq!(seek_fraction_at(bounds, px(0.)), Some(0.0));
+        assert_eq!(seek_fraction_at(Bounds::default(), px(50.)), None);
+    }
+
+    #[test]
+    fn step_index_respects_page_bounds() {
+        assert_eq!(step_index(0, 1, 1), None);
+        assert_eq!(step_index(0, 3, -1), None);
+        assert_eq!(step_index(0, 3, 1), Some(1));
+        assert_eq!(step_index(1, 3, -1), Some(0));
+        assert_eq!(step_index(1, 3, 1), Some(2));
+        assert_eq!(step_index(2, 3, 1), None);
+    }
+
+    #[test]
+    fn wheel_pager_turns_pages_for_mouse_lines_and_touchpad_pixels() {
+        let mut pager = WheelPager::default();
+        let t0 = Instant::now();
+
+        // Standard mouse wheel: negative Y = wheel down = next page, positive Y = prev page.
+        assert_eq!(
+            pager.feed(ScrollDelta::Lines(point(0.0, -3.0)), TouchPhase::Moved, t0),
+            1
+        );
+        assert_eq!(
+            pager.feed(ScrollDelta::Lines(point(0.0, 3.0)), TouchPhase::Moved, t0),
+            -1
+        );
+
+        // Touchpad pixel stream accumulates to threshold then cools down briefly.
+        assert_eq!(
+            pager.feed(
+                ScrollDelta::Pixels(point(px(0.), px(-20.))),
+                TouchPhase::Moved,
+                t0
+            ),
+            0
+        );
+        assert_eq!(
+            pager.feed(
+                ScrollDelta::Pixels(point(px(0.), px(-25.))),
+                TouchPhase::Moved,
+                t0 + Duration::from_millis(16)
+            ),
+            1
+        );
+        // Immediate inertial tail inside cooldown is ignored.
+        assert_eq!(
+            pager.feed(
+                ScrollDelta::Pixels(point(px(0.), px(-60.))),
+                TouchPhase::Moved,
+                t0 + Duration::from_millis(50)
+            ),
+            0
+        );
+        // After cooldown + reset gap, scrolling up turns to previous page.
+        let t1 = t0 + WHEEL_PIXEL_COOLDOWN + WHEEL_PIXEL_RESET_GAP;
+        assert_eq!(
+            pager.feed(
+                ScrollDelta::Pixels(point(px(0.), px(45.))),
+                TouchPhase::Moved,
+                t1
+            ),
+            -1
+        );
+    }
 }

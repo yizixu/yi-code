@@ -42,7 +42,11 @@ struct Create {
     speed: Option<String>,
     text: Option<String>,
     #[serde(default)]
+    standalone: bool,
+    #[serde(default)]
     notify: bool,
+    #[serde(default)]
+    allow_delegation: bool,
     batch: Option<String>,
 }
 
@@ -82,6 +86,11 @@ struct Wait {
 struct RunBot {
     id: Uuid,
     workspace: Option<String>,
+    #[serde(default)]
+    notify: bool,
+    batch: Option<String>,
+    #[serde(default)]
+    allow_delegation: bool,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -235,7 +244,7 @@ impl Workbench {
     }
 
     #[tool(
-        description = "列出会话及队列、审批、追问和草稿状态。parent 精确匹配父会话 ID，archived 包含归档，side_chat 仅列侧聊"
+        description = "列出会话及队列、审批、追问和草稿状态。parent 精确匹配发起会话 ID，archived 包含归档，side_chat 筛选协作面板会话"
     )]
     async fn yi_session_list(&self, Parameters(p): Parameters<Sessions>) -> CallToolResult {
         self.session(Session::List {
@@ -248,7 +257,7 @@ impl Workbench {
     }
 
     #[tool(
-        description = "在指定或当前工作区创建后台协助会话。提供 text 时可用 notify=true 在结束后自动唤醒调用者，或传 batch 分组，派发完用 yi_session_batch_close 收批。保留 session_id 和 message_id"
+        description = "在 yi-code 工作台创建会话。新开独立常规会话（尤其在新建/其他工作区独立工作、无需回传汇总）传 standalone=true 且不传 notify/batch；需要协作回传时单任务传 text 和 notify=true，批量传 batch 并调用 yi_session_batch_close。仅在用户要求多层协作时传 allow_delegation=true。保留 session_id 和 message_id"
     )]
     async fn yi_session_create(&self, Parameters(p): Parameters<Create>) -> CallToolResult {
         self.session(Session::New {
@@ -258,6 +267,8 @@ impl Workbench {
             model: p.model,
             effort: p.effort,
             speed: p.speed,
+            standalone: p.standalone,
+            allow_delegation: p.allow_delegation,
             text: p.text,
             notify: p.notify,
             batch: p.batch,
@@ -331,7 +342,7 @@ impl Workbench {
     }
 
     #[tool(
-        description = "在指定或当前工作区运行 Bot 预设任务，返回 session_id、message_id、helper_for 和 side_chat"
+        description = "在工作台运行 Bot 预设任务，单任务传 notify=true 或用 batch 分组。仅在用户要求多层协作时传 allow_delegation=true"
     )]
     async fn yi_bot_run(&self, Parameters(p): Parameters<RunBot>) -> CallToolResult {
         response(
@@ -339,6 +350,9 @@ impl Workbench {
                 action: Bot::Run {
                     workspace: p.workspace.unwrap_or_else(|| self.workspace.clone()),
                     id: p.id,
+                    notify: p.notify,
+                    batch: p.batch,
+                    allow_delegation: p.allow_delegation,
                     activate: false,
                 },
             })

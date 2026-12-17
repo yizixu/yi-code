@@ -85,6 +85,16 @@ impl Workspace {
                             json!({"kind": "office", "format": "xlsx", "path": dunce::simplified(&path), "sheets": sheets})
                         }
                     },
+                    file_preview::Content::Video(video) => {
+                        let snap = video.snapshot();
+                        json!({
+                            "kind": "video",
+                            "path": dunce::simplified(&path),
+                            "width": snap.width,
+                            "height": snap.height,
+                            "duration_ms": snap.duration.as_millis(),
+                        })
+                    }
                     file_preview::Content::Info { size, extension } => json!({"kind": "binary", "size": size, "extension": extension}),
                 }),
                 F::Open { .. } => { file_preview::open_default(&path)?; Ok(json!({"opened": true})) }

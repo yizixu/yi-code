@@ -11,6 +11,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{cell::RefCell, rc::Rc};
 
+pub(super) mod subagents;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum RoleInChat {
     User,
@@ -50,6 +52,7 @@ struct CachedMarkdown {
     state: Entity<TextViewState>,
     expected_source: SharedString,
     last_committed_source: SharedString,
+    last_rendered_len: usize,
     applied_search: Option<(AppliedSearchHighlight, Option<u64>)>,
     _subscription: Subscription,
 }
@@ -60,9 +63,18 @@ struct MarkdownCache {
     row_keys: HashMap<usize, Vec<MarkdownKey>>,
 }
 
+enum TranscriptRow {
+    Entries(std::ops::Range<usize>),
+    Collaboration { id: Uuid, collapsed: bool },
+    Plan,
+}
+
 pub(super) struct Transcript {
     pub(super) list: ListState,
-    row_starts: Vec<usize>,
+    rows: Vec<TranscriptRow>,
+    pending_cards: HashMap<Uuid, usize>,
+    plan_row: Option<usize>,
+    plan_revision: u64,
     indexed_entries: usize,
     markdown: Rc<RefCell<MarkdownCache>>,
 }
@@ -70,10 +82,11 @@ pub(super) struct Transcript {
 impl Default for Transcript {
     fn default() -> Self {
         let markdown = Rc::new(RefCell::new(MarkdownCache::default()));
-        // Measure all rows eagerly and hold measurement readiness until async
-        // Markdown parses (>4 KB) finish committing, so upward scrolling across
-        // long replies never sees a stale empty-body placeholder height.
-        let list = ListState::new(0, ListAlignment::Top, px(320.)).measure_all();
+        // Use uniform height hints + generous overdraw + measurement readiness instead of
+        // eager `measure_all()`, so opening a 400+ row session never freezes the UI thread
+        // while upward scrolling across >4 KB replies still settles cleanly.
+        let list = ListState::new(0, ListAlignment::Top, px(640.))
+            .with_uniform_item_height(px(88.));
         list.set_follow_mode(FollowMode::Tail);
         let readiness = Rc::clone(&markdown);
         list.set_item_measurement_readiness(move |row_index, cx| {
@@ -91,7 +104,10 @@ impl Default for Transcript {
         });
         Self {
             list,
-            row_starts: Vec::new(),
+            rows: Vec::new(),
+            pending_cards: HashMap::new(),
+            plan_row: None,
+            plan_revision: 0,
             indexed_entries: 0,
             markdown,
         }
@@ -104,35 +120,240 @@ fn tail_is_agent_message(entries: &[Entry]) -> bool {
     matches!(entries.last(), Some(Entry::Message(RoleInChat::Agent, ..)))
 }
 
+impl Chats {
+    pub(in crate::ui) fn sync_collaboration_rows(&mut self, slug: &str) {
+        let (Some(chat), Ok(queues)) = (self.tasks.get_mut(slug), &self.queues) else {
+            return;
+        };
+        if chat.phase.is_opening() {
+            return;
+        }
+        let active = queues
+            .batches()
+            .iter()
+            .filter(|b| b.source == slug)
+            .map(|b| b.id);
+        let queued = queues
+            .get(slug)
+            .into_iter()
+            .flatten()
+            .filter(|m| m.notification)
+            .map(|m| m.id);
+        chat.transcript.sync_cards(active.chain(queued));
+    }
+}
+
 impl Transcript {
+    fn sync_cards(&mut self, ids: impl Iterator<Item = Uuid>) {
+        let ids: Vec<_> = ids.collect();
+        if self.pending_cards.keys().any(|id| !ids.contains(id)) {
+            let mut index = 0;
+            self.rows.retain(|row| {
+                if let TranscriptRow::Collaboration { id, .. } = row {
+                    if !ids.contains(id) {
+                        self.pending_cards.remove(id);
+                        self.list.splice(index..index + 1, 0);
+                        return false;
+                    }
+                    self.pending_cards.insert(*id, index);
+                } else if matches!(row, TranscriptRow::Plan) {
+                    self.plan_row = Some(index);
+                }
+                index += 1;
+                true
+            });
+            *self.markdown.borrow_mut() = MarkdownCache::default();
+            self.list.remeasure_items(0..self.rows.len());
+        }
+        let first = self.rows.len();
+        for id in ids {
+            if let std::collections::hash_map::Entry::Vacant(slot) = self.pending_cards.entry(id) {
+                slot.insert(self.rows.len());
+                self.rows.push(TranscriptRow::Collaboration {
+                    id,
+                    collapsed: false,
+                });
+            }
+        }
+        if first < self.rows.len() {
+            self.list.splice(first..first, self.rows.len() - first);
+            self.list.remeasure_items(first..self.rows.len());
+        }
+    }
+
+    pub(super) fn toggle_card(&mut self, id: Uuid) {
+        if let Some(&row) = self.pending_cards.get(&id)
+            && let TranscriptRow::Collaboration { collapsed, .. } = &mut self.rows[row]
+        {
+            *collapsed = !*collapsed;
+            self.list.remeasure_items(row..row + 1);
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn sync(&mut self, entries: &[Entry], running: bool) {
-        let old_rows = self.row_starts.len();
-        let previous_indexed = self.indexed_entries;
+        self.sync_with_plan(entries, running, false, None, 0);
+    }
+
+    #[cfg(test)]
+    pub(super) fn plan_row_index(&self) -> Option<usize> {
+        self.plan_row
+    }
+
+    pub(super) fn sync_with_plan(
+        &mut self,
+        entries: &[Entry],
+        running: bool,
+        plan_visible: bool,
+        plan_anchor: Option<usize>,
+        plan_revision: u64,
+    ) {
+        let old_rows = self.rows.len();
+        let mut remeasure_rows: Vec<usize> = Vec::new();
         for index in self.indexed_entries..entries.len() {
-            if index == 0
-                || matches!(entries[index], Entry::Message(..))
-                || matches!(entries[index - 1], Entry::Message(..))
+            if let Entry::Message(RoleInChat::User, _, _, Some(details)) = &entries[index]
+                && let Some(id) = details.notification
+                && let Some(row) = self.pending_cards.remove(&id)
             {
-                self.row_starts.push(index);
+                self.rows[row] = TranscriptRow::Entries(index..index + 1);
+                remeasure_rows.push(row);
+            } else if !matches!(entries[index], Entry::Message(..)) {
+                let merge_idx = match self.rows.last() {
+                    Some(TranscriptRow::Entries(range))
+                        if range.end == index
+                            && !matches!(entries[range.start], Entry::Message(..)) =>
+                    {
+                        Some(self.rows.len() - 1)
+                    }
+                    Some(TranscriptRow::Plan) if self.rows.len() >= 2 => {
+                        match &self.rows[self.rows.len() - 2] {
+                            TranscriptRow::Entries(range)
+                                if range.end == index
+                                    && !matches!(entries[range.start], Entry::Message(..)) =>
+                            {
+                                Some(self.rows.len() - 2)
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(idx) = merge_idx {
+                    if let TranscriptRow::Entries(range) = &mut self.rows[idx] {
+                        range.end += 1;
+                    }
+                    remeasure_rows.push(idx);
+                } else {
+                    self.rows.push(TranscriptRow::Entries(index..index + 1));
+                }
+            } else {
+                self.rows.push(TranscriptRow::Entries(index..index + 1));
             }
         }
         self.indexed_entries = entries.len();
-        let previous = self.list.item_count();
+        if self.rows.len() > old_rows {
+            self.list
+                .splice(old_rows..old_rows, self.rows.len() - old_rows);
+            self.list.remeasure_items(old_rows..self.rows.len());
+        }
+        for row in remeasure_rows {
+            if row < self.rows.len() {
+                self.list.remeasure_items(row..row + 1);
+            }
+        }
+
+        if !plan_visible {
+            if let Some(old_idx) = self.plan_row.take() {
+                self.remove_plan_row(old_idx);
+            }
+            self.plan_revision = plan_revision;
+        } else {
+            let desired_pos = self.desired_plan_row(plan_anchor);
+            match self.plan_row {
+                None => {
+                    self.insert_plan_row(desired_pos);
+                    self.plan_row = Some(desired_pos);
+                    self.plan_revision = plan_revision;
+                }
+                Some(old_idx) if old_idx != desired_pos => {
+                    self.remove_plan_row(old_idx);
+                    let insert_at = self.desired_plan_row(plan_anchor);
+                    self.insert_plan_row(insert_at);
+                    self.plan_row = Some(insert_at);
+                    self.plan_revision = plan_revision;
+                }
+                Some(idx) => {
+                    if self.plan_revision != plan_revision {
+                        self.plan_revision = plan_revision;
+                        self.list.remeasure_items(idx..idx + 1);
+                    }
+                }
+            }
+        }
+
         // When the trailing entry is already an Agent message, the live thinking/replying
         // indicator renders inline inside that message's fixed-height footer slot so finishing
         // a turn causes zero row-count or vertical-height shift.
         let trailing_thinking = running && !tail_is_agent_message(entries);
-        let count = self.row_starts.len() + usize::from(trailing_thinking);
-        if count != previous || self.row_starts.len() != old_rows {
-            self.list.splice(old_rows..previous, count - old_rows);
-            if count > old_rows {
-                // `ListState::splice` does not re-arm `measure_all`, so re-arm it
-                // for newly added rows without invalidating earlier measured rows.
-                self.list.remeasure_items(old_rows..count);
-            }
-        } else if self.indexed_entries > previous_indexed && old_rows > 0 {
-            self.list.remeasure_items(old_rows - 1..old_rows);
+        let target_count = self.rows.len() + usize::from(trailing_thinking);
+        let current_count = self.list.item_count();
+        if target_count > current_count {
+            self.list
+                .splice(current_count..current_count, target_count - current_count);
+            self.list.remeasure_items(current_count..target_count);
+        } else if target_count < current_count {
+            self.list.splice(target_count..current_count, 0);
         }
+    }
+
+    fn desired_plan_row(&self, anchor: Option<usize>) -> usize {
+        let Some(anchor) = anchor else {
+            return self
+                .rows
+                .iter()
+                .filter(|r| !matches!(r, TranscriptRow::Plan))
+                .count();
+        };
+        let mut pos = 0usize;
+        for row in &self.rows {
+            if matches!(row, TranscriptRow::Plan) {
+                continue;
+            }
+            if let TranscriptRow::Entries(range) = row
+                && range.start >= anchor
+            {
+                return pos;
+            }
+            pos += 1;
+        }
+        pos
+    }
+
+    fn remove_plan_row(&mut self, index: usize) {
+        self.rows.remove(index);
+        for row_idx in self.pending_cards.values_mut() {
+            if *row_idx > index {
+                *row_idx -= 1;
+            }
+        }
+        self.list.splice(index..index + 1, 0);
+        if index < self.rows.len() {
+            *self.markdown.borrow_mut() = MarkdownCache::default();
+        }
+    }
+
+    fn insert_plan_row(&mut self, index: usize) {
+        self.rows.insert(index, TranscriptRow::Plan);
+        for row_idx in self.pending_cards.values_mut() {
+            if *row_idx >= index {
+                *row_idx += 1;
+            }
+        }
+        self.list.splice(index..index, 1);
+        if index + 1 < self.rows.len() {
+            *self.markdown.borrow_mut() = MarkdownCache::default();
+        }
+        self.list.remeasure_items(index..index + 1);
     }
 
     pub(super) fn scroll_to_row(&self, row_index: usize) {
@@ -143,10 +364,62 @@ impl Transcript {
         });
     }
 
+    pub(super) fn remeasure_diagram_rows(&mut self, entries: &[Entry]) {
+        for (row_index, row) in self.rows.iter().enumerate() {
+            let TranscriptRow::Entries(range) = row else {
+                continue;
+            };
+            let has_diagram = entries.get(range.clone()).is_some_and(|slice| {
+                slice.iter().any(|entry| match entry {
+                    Entry::Message(_, _, text, _) => crate::ui::diagram::contains_diagram_fence(text),
+                    _ => false,
+                })
+            });
+            if has_diagram && row_index < self.list.item_count() {
+                self.list.remeasure_items(row_index..row_index + 1);
+            }
+        }
+    }
+
+    pub(super) fn rows_containing_tools(
+        &self,
+        entries: &[Entry],
+        tool_ids: &HashSet<ToolCallId>,
+    ) -> Vec<usize> {
+        if tool_ids.is_empty() {
+            return Vec::new();
+        }
+        let mut rows = Vec::new();
+        for (row_index, row) in self.rows.iter().enumerate() {
+            let TranscriptRow::Entries(range) = row else {
+                continue;
+            };
+            let hit = entries[range.clone()].iter().any(|entry| match entry {
+                Entry::Tools { ids } => ids.iter().any(|id| tool_ids.contains(id)),
+                _ => false,
+            });
+            if hit {
+                rows.push(row_index);
+            }
+        }
+        rows
+    }
+
+    #[cfg(test)]
     pub(super) fn search_rows(
         &self,
         entries: &[Entry],
         tools: &HashMap<ToolCallId, Tool>,
+        query: &str,
+    ) -> Vec<usize> {
+        self.search_rows_with_subagents(entries, tools, &HashMap::new(), query)
+    }
+
+    pub(super) fn search_rows_with_subagents(
+        &self,
+        entries: &[Entry],
+        tools: &HashMap<ToolCallId, Tool>,
+        subagent_states: &HashMap<ToolCallId, subagents::AntigravitySubagentState>,
         query: &str,
     ) -> Vec<usize> {
         let needle = query.trim().to_lowercase();
@@ -154,13 +427,11 @@ impl Transcript {
             return Vec::new();
         }
         let mut matched = Vec::new();
-        for (row_index, &first) in self.row_starts.iter().enumerate() {
-            let end = self
-                .row_starts
-                .get(row_index + 1)
-                .copied()
-                .unwrap_or(entries.len());
-            let hit = entries[first..end].iter().any(|entry| match entry {
+        for (row_index, row) in self.rows.iter().enumerate() {
+            let TranscriptRow::Entries(range) = row else {
+                continue;
+            };
+            let hit = entries[range.clone()].iter().any(|entry| match entry {
                 Entry::Message(_, _, text, _) => text.to_lowercase().contains(&needle),
                 Entry::Thought { text, .. } => text.to_lowercase().contains(&needle),
                 Entry::Tools { ids } => ids.iter().any(|id| {
@@ -173,6 +444,7 @@ impl Transcript {
                             || tool
                                 .yi_action()
                                 .is_some_and(|action| action.contains(&needle))
+                            || tool.subagent_matches(&needle, subagent_states.get(id))
                     })
                 }),
             });
@@ -186,6 +458,7 @@ impl Transcript {
 
 #[derive(Default)]
 pub(super) struct MessageDetails {
+    pub(super) notification: Option<Uuid>,
     pub(super) ended_at: Option<chrono::DateTime<chrono::Local>>,
     pub(super) elapsed: Option<Duration>,
     pub(super) steer: Option<SteerStatus>,
@@ -265,31 +538,108 @@ pub(super) enum SteerStatus {
 pub(super) struct Tool {
     pub title: String,
     pub kind: ToolKind,
-    name: Option<String>,
+    pub(super) name: Option<String>,
     pub status: ToolCallStatus,
     pub interrupted: Option<&'static str>,
     pub expanded: bool,
     pub input: Option<Value>,
-    locations: Vec<String>,
-    content: Vec<ToolResult>,
-    output: Option<Value>,
+    pub(super) locations: Vec<String>,
+    pub(super) content: Vec<ToolResult>,
+    pub(super) output: Option<Value>,
     pub edit_stats: Option<(usize, usize)>,
 }
 
 impl Tool {
-    fn updates_steps(&self) -> bool {
+    fn subagent_action(&self) -> Option<&str> {
+        match self.canonical_tool_name()? {
+            "codex/subagent" => Some(&self.title),
+            "spawn_agent" | "run_subagent" | "subagent" | "delegate_to_agent" => Some(
+                self.input
+                    .as_ref()
+                    .and_then(|args| args["description"].as_str())
+                    .unwrap_or("执行任务"),
+            ),
+            "invoke_subagent" => Some(
+                self.input
+                    .as_ref()
+                    .and_then(|args| {
+                        args.get("Role")
+                            .or_else(|| args.get("role"))
+                            .or_else(|| args.get("TypeName"))
+                            .or_else(|| args.get("type_name"))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .unwrap_or("启动子代理"),
+            ),
+            "define_subagent" => Some(
+                self.input
+                    .as_ref()
+                    .and_then(|args| {
+                        args.get("Name")
+                            .or_else(|| args.get("name"))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .unwrap_or("定义子代理"),
+            ),
+            "manage_subagents" => Some(
+                match self.input.as_ref().and_then(|args| {
+                    args.get("Action")
+                        .or_else(|| args.get("action"))
+                        .and_then(Value::as_str)
+                }) {
+                    Some("kill" | "kill_all") => "关闭子代理",
+                    Some("list") => "查看子代理",
+                    _ => "管理子代理",
+                },
+            ),
+            "send_message" => Some("向子代理发消息"),
+            "wait_agent" | "wait_for_agents" => Some("等待结果"),
+            "resume_agent" => Some("恢复"),
+            "close_agent" => Some("关闭"),
+            _ => None,
+        }
+    }
+
+    pub(super) fn updates_steps(&self) -> bool {
         matches!(
             self.name.as_deref().unwrap_or(&self.title).trim(),
             "update_steps" | "Run update_steps"
         )
     }
 
-    fn yi_action(&self) -> Option<&'static str> {
+    fn yi_tool_name(&self) -> Option<&str> {
         let name = self
             .name
             .as_deref()
             .or_else(|| (self.kind == ToolKind::Other).then_some(self.title.as_str()))?;
-        yi_tool_action(name)
+        Some(
+            name.strip_prefix("mcp__yi-code__")
+                .or_else(|| name.strip_prefix("yi-code_"))
+                .or_else(|| name.strip_prefix("yi-code / "))
+                .unwrap_or(name),
+        )
+    }
+
+    fn yi_action(&self) -> Option<&'static str> {
+        yi_tool_action(self.yi_tool_name()?)
+    }
+
+    fn helper_receipt(&self, source: &str) -> Option<(&str, Option<Uuid>)> {
+        if self.status != ToolCallStatus::Completed
+            || !matches!(self.yi_tool_name()?, "yi_session_create" | "yi_bot_run")
+        {
+            return None;
+        }
+        let output = self.output.as_ref()?;
+        let receipt = output.get("structuredContent").unwrap_or(output);
+        if receipt["helper_for"] != source || receipt["notify_registered"] != false {
+            return None;
+        }
+        let id = receipt["session_id"].as_str()?.trim();
+        let message = receipt["message_id"].as_str().and_then(|s| s.parse().ok());
+        (!id.is_empty()).then_some((id, message))
     }
 
     pub(super) fn paths(&self) -> Vec<String> {
@@ -315,16 +665,11 @@ impl Tool {
 }
 
 fn yi_tool_action(name: &str) -> Option<&'static str> {
-    let name = name
-        .strip_prefix("mcp__yi-code__")
-        .or_else(|| name.strip_prefix("yi-code_"))
-        .or_else(|| name.strip_prefix("yi-code / "))
-        .unwrap_or(name);
     Some(match name {
         "yi_catalog" => "查看工作台目录",
         "yi_status" => "查看工作台状态",
         "yi_session_list" => "列出会话",
-        "yi_session_create" => "创建协助会话",
+        "yi_session_create" => "创建协作会话",
         "yi_session_send" => "发送会话消息",
         "yi_session_batch_close" => "结束批次派发",
         "yi_session_read" => "读取会话消息",
@@ -344,50 +689,277 @@ fn yi_tool_action(name: &str) -> Option<&'static str> {
     })
 }
 
-impl Chat {
-    pub(super) fn restore_reply_timings(&mut self, timings: ReplyTimings) {
-        self.turn_timings.clear();
-        let mut latest = self.last_activity_at;
-        let mut user_occurrences: HashMap<[u8; 32], usize> = HashMap::new();
-        for (index, entry) in self.entries.iter_mut().enumerate() {
-            if let Entry::Message(RoleInChat::User, _, text, details) = entry {
-                let key = user_image_key(text, &mut user_occurrences);
-                if details.as_ref().is_none_or(|d| d.images.is_empty()) {
-                    let (image_attachments, images): (Vec<_>, Vec<_>) = timings
-                        .user_image_paths(&key)
-                        .iter()
-                        .filter_map(|path| attachments::load_message_image(path))
-                        .unzip();
-                    if !images.is_empty() {
-                        let details = details.get_or_insert_with(MessageDetails::default);
-                        details.images = images;
-                        details.image_attachments = image_attachments;
-                    }
-                }
-                if let Some(timing) = timings.get(&format!("turn:{key}")) {
-                    let converted = MessageDetails::from(timing);
-                    if let Some(ended) = converted.ended_at
-                        && latest.is_none_or(|prev| ended > prev)
-                    {
-                        latest = Some(ended);
-                    }
-                    self.turn_timings.insert(index, converted);
+pub(super) fn restore_user_images_into(entries: &mut [Entry], timings: &ReplyTimings) {
+    let mut user_occurrences: HashMap<[u8; 32], usize> = HashMap::new();
+    for entry in entries {
+        if let Entry::Message(RoleInChat::User, _, text, details) = entry {
+            let key = user_image_key(text, &mut user_occurrences);
+            if details.as_ref().is_none_or(|d| d.images.is_empty()) {
+                let (image_attachments, images): (Vec<_>, Vec<_>) = timings
+                    .user_image_paths(&key)
+                    .iter()
+                    .filter_map(|path| attachments::load_message_image(path))
+                    .unzip();
+                if !images.is_empty() {
+                    let details = details.get_or_insert_with(MessageDetails::default);
+                    details.images = images;
+                    details.image_attachments = image_attachments;
                 }
             }
-            if let Some(key) = self.reply_keys.key(entry)
-                && let Entry::Message(RoleInChat::Agent, _, _, details) = entry
-                && let Some(timing) = timings.get(&key)
-            {
+        }
+    }
+}
+
+pub(super) fn apply_timings_into(
+    entries: &mut [Entry],
+    turn_timings: &mut HashMap<usize, MessageDetails>,
+    reply_keys: &mut ReplyKeys,
+    last_activity_at: &mut Option<chrono::DateTime<chrono::Local>>,
+    timings: &ReplyTimings,
+) {
+    let mut latest = *last_activity_at;
+    let mut user_occurrences: HashMap<[u8; 32], usize> = HashMap::new();
+    for (index, entry) in entries.iter_mut().enumerate() {
+        if let Entry::Message(RoleInChat::User, _, text, details) = entry {
+            let key = user_image_key(text, &mut user_occurrences);
+            if details.as_ref().is_none_or(|d| d.images.is_empty()) {
+                let (image_attachments, images): (Vec<_>, Vec<_>) = timings
+                    .user_image_paths(&key)
+                    .iter()
+                    .filter_map(|path| attachments::load_message_image(path))
+                    .unzip();
+                if !images.is_empty() {
+                    let details = details.get_or_insert_with(MessageDetails::default);
+                    details.images = images;
+                    details.image_attachments = image_attachments;
+                }
+            }
+            if let Some(timing) = timings.get(&format!("turn:{key}")) {
                 let converted = MessageDetails::from(timing);
                 if let Some(ended) = converted.ended_at
                     && latest.is_none_or(|prev| ended > prev)
                 {
                     latest = Some(ended);
                 }
-                *details = Some(converted);
+                turn_timings.insert(index, converted);
             }
         }
-        self.last_activity_at = latest;
+        if let Some(key) = reply_keys.key(entry)
+            && let Entry::Message(RoleInChat::Agent, _, _, details) = entry
+            && let Some(timing) = timings.get(&key)
+        {
+            let converted = MessageDetails::from(timing);
+            if let Some(ended) = converted.ended_at
+                && latest.is_none_or(|prev| ended > prev)
+            {
+                latest = Some(ended);
+            }
+            *details = Some(converted);
+        }
+    }
+    *last_activity_at = latest;
+}
+
+pub(super) fn apply_user_image(
+    entries: &mut Vec<Entry>,
+    id: Option<String>,
+    attachment: ImageAttachment,
+    image: Arc<RenderImage>,
+) {
+    if let Some(Entry::Message(RoleInChat::User, key, _, details)) = entries.last_mut()
+        && *key == id
+    {
+        let details = details.get_or_insert_with(MessageDetails::default);
+        details.images.push(image);
+        details.image_attachments.push(attachment);
+        return;
+    }
+    entries.push(Entry::Message(
+        RoleInChat::User,
+        id,
+        String::new(),
+        Some(MessageDetails {
+            images: vec![image],
+            image_attachments: vec![attachment],
+            ..MessageDetails::default()
+        }),
+    ));
+}
+
+pub(super) fn mark_history_replies(entries: &mut [Entry]) {
+    let mut last_in_turn = true;
+    for entry in entries.iter_mut().rev() {
+        match entry {
+            Entry::Message(RoleInChat::User, ..) => last_in_turn = true,
+            Entry::Message(RoleInChat::Agent, _, text, details)
+                if last_in_turn && !text.trim().is_empty() =>
+            {
+                *details = Some(MessageDetails::default());
+                last_in_turn = false;
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(super) fn apply_message(
+    entries: &mut Vec<Entry>,
+    opening: bool,
+    role: RoleInChat,
+    id: Option<String>,
+    text: String,
+) {
+    if text.is_empty() {
+        if role == RoleInChat::User
+            && opening
+            && !matches!(entries.last(), Some(Entry::Message(RoleInChat::User, key, ..)) if *key == id)
+        {
+            entries.push(Entry::Message(role, id, text, None));
+        }
+        return;
+    }
+    if role == RoleInChat::Thought {
+        let previous = if id.is_some() {
+            entries
+                .iter_mut()
+                .rev()
+                .take_while(|e| !matches!(e, Entry::Message(RoleInChat::User, ..)))
+                .find(|e| matches!(e, Entry::Thought { id: key, .. } if *key == id))
+        } else {
+            entries.last_mut()
+        };
+        if let Some(Entry::Thought {
+            id: key,
+            text: body,
+            ..
+        }) = previous
+            && id == *key
+        {
+            body.push_str(&text);
+        } else {
+            entries.push(Entry::Thought {
+                id,
+                text,
+                expanded: false,
+            });
+        }
+        return;
+    }
+    // Explicit message IDs can span intervening tool notifications in one turn.
+    let prev_is_image_only_user = matches!(
+        entries.last(),
+        Some(Entry::Message(RoleInChat::User, None, body, Some(details)))
+            if body.is_empty() && !details.images.is_empty()
+    );
+    let starts_new_prefixed_user = role == RoleInChat::User
+        && id.is_none()
+        && !prev_is_image_only_user
+        && (text.starts_with("[yi-code CLI]\n") || text.starts_with("[yi-code CLI]\r\n"));
+    let previous = if starts_new_prefixed_user {
+        None
+    } else if id.is_some() && role != RoleInChat::User {
+        entries
+            .iter_mut()
+            .rev()
+            .take_while(|e| !matches!(e, Entry::Message(RoleInChat::User, ..)))
+            .find(|e| matches!(e, Entry::Message(r, key, ..) if role == *r && *key == id))
+    } else {
+        entries.last_mut()
+    };
+    if let Some(Entry::Message(r, key, body, _)) = previous
+        && role == *r
+        && id == *key
+    {
+        body.push_str(&text);
+        if role == RoleInChat::User {
+            format_replayed_user_prompt(body);
+        }
+    } else {
+        let mut text = text;
+        if role == RoleInChat::User {
+            format_replayed_user_prompt(&mut text);
+        }
+        entries.push(Entry::Message(role, id, text, None));
+    }
+}
+
+pub(super) fn apply_tool_update(
+    entries: &mut Vec<Entry>,
+    tools: &mut HashMap<ToolCallId, Tool>,
+    plan: &mut plan::PlanState,
+    update: ToolCallUpdate,
+) {
+    let tool = tools
+        .entry(update.tool_call_id.clone())
+        .or_insert_with(|| {
+            if let Some(Entry::Tools { ids, .. }) = entries.last_mut() {
+                ids.push(update.tool_call_id);
+            } else {
+                entries.push(Entry::Tools {
+                    ids: vec![update.tool_call_id],
+                });
+            }
+            Tool::default()
+        });
+    let f = update.fields;
+    let was_completed_plan = tool.status == ToolCallStatus::Completed && tool.updates_steps();
+    if let Some(title) = f.title {
+        tool.title = title;
+    }
+    if let Some(name) = f.name {
+        tool.name = Some(name);
+    } else if tool.name.is_none() && tool.updates_steps() {
+        tool.name = Some("update_steps".into());
+    }
+    if let Some(status) = f.status {
+        tool.status = status;
+        tool.interrupted = None;
+    }
+    if let Some(kind) = f.kind {
+        tool.kind = kind;
+    }
+    if let Some(locations) = f.locations {
+        tool.locations = file_locations(&locations);
+    }
+    if let Some(content) = f.content {
+        tool.content = content
+            .into_iter()
+            .filter_map(ToolResult::from_content)
+            .collect();
+    }
+    let steps_ready = tool.status == ToolCallStatus::Completed
+        && tool.updates_steps()
+        && (!was_completed_plan || (f.raw_input.is_some() && f.raw_input != tool.input));
+    if f.raw_input.is_some() {
+        tool.input = f.raw_input;
+    }
+    if f.raw_output.is_some() {
+        tool.output = f.raw_output;
+    }
+    tool.recompute_edit_stats();
+    if steps_ready && let Some(p) = tool.input.as_ref().and_then(plan::steps_plan) {
+        plan.apply_plan_at(p, Some(entries.len()));
+    }
+}
+
+impl Chat {
+    pub(super) fn restore_reply_timings(&mut self, timings: ReplyTimings) {
+        self.turn_timings.clear();
+        self.apply_reply_timings(timings);
+    }
+
+    pub(super) fn attach_reply_timings_preserving(&mut self, timings: ReplyTimings) {
+        self.apply_reply_timings(timings);
+    }
+
+    fn apply_reply_timings(&mut self, timings: ReplyTimings) {
+        apply_timings_into(
+            &mut self.entries,
+            &mut self.turn_timings,
+            &mut self.reply_keys,
+            &mut self.last_activity_at,
+            &timings,
+        );
         self.reply_timings = Some(timings);
     }
 
@@ -428,170 +1000,19 @@ impl Chat {
         attachment: ImageAttachment,
         image: Arc<RenderImage>,
     ) {
-        if let Some(Entry::Message(RoleInChat::User, key, _, details)) = self.entries.last_mut()
-            && *key == id
-        {
-            let details = details.get_or_insert_with(MessageDetails::default);
-            details.images.push(image);
-            details.image_attachments.push(attachment);
-            return;
-        }
-        self.entries.push(Entry::Message(
-            RoleInChat::User,
-            id,
-            String::new(),
-            Some(MessageDetails {
-                images: vec![image],
-                image_attachments: vec![attachment],
-                ..MessageDetails::default()
-            }),
-        ));
+        apply_user_image(&mut self.entries, id, attachment, image);
     }
 
     pub(super) fn mark_acp_history_replies(&mut self) {
-        let mut last_in_turn = true;
-        for entry in self.entries.iter_mut().rev() {
-            match entry {
-                Entry::Message(RoleInChat::User, ..) => last_in_turn = true,
-                Entry::Message(RoleInChat::Agent, _, text, details)
-                    if last_in_turn && !text.trim().is_empty() =>
-                {
-                    *details = Some(MessageDetails::default());
-                    last_in_turn = false;
-                }
-                _ => {}
-            }
-        }
+        mark_history_replies(&mut self.entries);
     }
 
     pub(super) fn message(&mut self, role: RoleInChat, id: Option<String>, text: String) {
-        if text.is_empty() {
-            if role == RoleInChat::User
-                && self.phase.is_opening()
-                && !matches!(self.entries.last(), Some(Entry::Message(RoleInChat::User, key, ..)) if *key == id)
-            {
-                self.entries.push(Entry::Message(role, id, text, None));
-            }
-            return;
-        }
-        if role == RoleInChat::Thought {
-            let previous = if id.is_some() {
-                self.entries
-                    .iter_mut()
-                    .rev()
-                    .take_while(|e| !matches!(e, Entry::Message(RoleInChat::User, ..)))
-                    .find(|e| matches!(e, Entry::Thought { id: key, .. } if *key == id))
-            } else {
-                self.entries.last_mut()
-            };
-            if let Some(Entry::Thought {
-                id: key,
-                text: body,
-                ..
-            }) = previous
-                && id == *key
-            {
-                body.push_str(&text);
-            } else {
-                self.entries.push(Entry::Thought {
-                    id,
-                    text,
-                    expanded: false,
-                });
-            }
-            return;
-        }
-        // Explicit message IDs can span intervening tool notifications in one turn.
-        let prev_is_image_only_user = matches!(
-            self.entries.last(),
-            Some(Entry::Message(RoleInChat::User, None, body, Some(details)))
-                if body.is_empty() && !details.images.is_empty()
-        );
-        let starts_new_prefixed_user = role == RoleInChat::User
-            && id.is_none()
-            && !prev_is_image_only_user
-            && (text.starts_with("[yi-code CLI]\n") || text.starts_with("[yi-code CLI]\r\n"));
-        let previous = if starts_new_prefixed_user {
-            None
-        } else if id.is_some() && role != RoleInChat::User {
-            self.entries
-                .iter_mut()
-                .rev()
-                .take_while(|e| !matches!(e, Entry::Message(RoleInChat::User, ..)))
-                .find(|e| matches!(e, Entry::Message(r, key, ..) if role == *r && *key == id))
-        } else {
-            self.entries.last_mut()
-        };
-        if let Some(Entry::Message(r, key, body, _)) = previous
-            && role == *r
-            && id == *key
-        {
-            body.push_str(&text);
-            if role == RoleInChat::User {
-                format_replayed_user_prompt(body);
-            }
-        } else {
-            let mut text = text;
-            if role == RoleInChat::User {
-                format_replayed_user_prompt(&mut text);
-            }
-            self.entries.push(Entry::Message(role, id, text, None));
-        }
+        apply_message(&mut self.entries, self.phase.is_opening(), role, id, text);
     }
 
     pub(super) fn tool_update(&mut self, update: ToolCallUpdate) {
-        let tool = self
-            .tools
-            .entry(update.tool_call_id.clone())
-            .or_insert_with(|| {
-                if let Some(Entry::Tools { ids, .. }) = self.entries.last_mut() {
-                    ids.push(update.tool_call_id);
-                } else {
-                    self.entries.push(Entry::Tools {
-                        ids: vec![update.tool_call_id],
-                    });
-                }
-                Tool::default()
-            });
-        let f = update.fields;
-        let was_completed_plan = tool.status == ToolCallStatus::Completed && tool.updates_steps();
-        if let Some(title) = f.title {
-            tool.title = title;
-        }
-        if let Some(name) = f.name {
-            tool.name = Some(name);
-        } else if tool.name.is_none() && tool.updates_steps() {
-            tool.name = Some("update_steps".into());
-        }
-        if let Some(status) = f.status {
-            tool.status = status;
-            tool.interrupted = None;
-        }
-        if let Some(kind) = f.kind {
-            tool.kind = kind;
-        }
-        if let Some(locations) = f.locations {
-            tool.locations = file_locations(&locations);
-        }
-        if let Some(content) = f.content {
-            tool.content = content
-                .into_iter()
-                .filter_map(ToolResult::from_content)
-                .collect();
-        }
-        let steps_ready = tool.status == ToolCallStatus::Completed
-            && tool.updates_steps()
-            && (!was_completed_plan || (f.raw_input.is_some() && f.raw_input != tool.input));
-        if f.raw_input.is_some() {
-            tool.input = f.raw_input;
-        }
-        if f.raw_output.is_some() {
-            tool.output = f.raw_output;
-        }
-        tool.recompute_edit_stats();
-        if steps_ready && let Some(plan) = tool.input.as_ref().and_then(plan::steps_plan) {
-            self.plan.apply_plan(plan);
-        }
+        apply_tool_update(&mut self.entries, &mut self.tools, &mut self.plan, update);
     }
 }
 
@@ -604,7 +1025,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let starts = &chat.transcript.row_starts;
+        let current = chat.transcript.rows.get(row_index);
         let search_match = self.chats.search_match_state(row_index);
         let content = chat_column()
             .when(row_index > 0, |d| d.pt_2())
@@ -619,7 +1040,12 @@ impl Workspace {
                     ))
                 })
             });
-        let content = if let Some(&first) = starts.get(row_index) {
+        let content = if let Some(TranscriptRow::Collaboration { id, collapsed }) = current {
+            content.children(self.live_collaboration_card(slug, *id, *collapsed, cx))
+        } else if let Some(TranscriptRow::Plan) = current {
+            content.children(self.plan_card(chat, slug, cx))
+        } else if let Some(TranscriptRow::Entries(range)) = current {
+            let first = range.start;
             if let Entry::Message(role, _, text, timing) = &chat.entries[first] {
                 content.child(self.chat_message(
                     slug,
@@ -634,15 +1060,11 @@ impl Workspace {
                     cx,
                 ))
             } else {
-                let end = starts
-                    .get(row_index + 1)
-                    .copied()
-                    .unwrap_or(chat.entries.len());
                 content.child(self.chat_activity(
                     slug,
                     row_index,
                     first,
-                    &chat.entries[first..end],
+                    &chat.entries[range.clone()],
                     chat,
                     search_match,
                     window,
@@ -971,6 +1393,12 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        if role == RoleInChat::User
+            && timing.is_none_or(|details| details.notification.is_some())
+            && let Some(batch) = crate::store::Batch::from_notification(slug, text)
+        {
+            return self.collaboration_result_card(&batch, index, chat, cx);
+        }
         let text = SharedString::from(text.to_owned());
         let key = SharedString::from(format!("{}-{index}", chat.generation));
         let is_user = role == RoleInChat::User;
@@ -1101,6 +1529,9 @@ impl Workspace {
                     true,
                     cx,
                 );
+                let pending_async_parse = !display.trim().is_empty()
+                    && md_state.read(cx).rendered_text().source().is_empty();
+                let pending_fallback = pending_async_parse.then(|| display.into_owned());
                 d.child(
                     div()
                         .when(search_match == Some(true), |d| {
@@ -1174,7 +1605,18 @@ impl Workspace {
                                 .max_w_full(),
                                 cx,
                             ),
-                        ),
+                        )
+                        .when_some(pending_fallback, |d, fallback| {
+                            d.child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .line_height(rems(1.6))
+                                    .text_color(cx.theme().foreground)
+                                    .child(fallback),
+                            )
+                        }),
                 )
             });
         let is_streaming_tail = streaming && index + 1 == chat.entries.len();
@@ -1244,7 +1686,7 @@ impl Workspace {
             cx,
             |_, cx| cx.focus_handle().tab_stop(false),
         );
-        let busy = self.is_processing();
+        let busy = self.is_processing() || chat.phase.is_opening();
         let regen_slug = slug.to_owned();
         let fork_slug = slug.to_owned();
         let generation = chat.generation;
@@ -1376,6 +1818,8 @@ impl Workspace {
         let mut failed = 0;
         let mut interrupted = 0;
         let mut active_tools = 0;
+        let mut subagents = subagents::Activity::default();
+        let mut helpers = Vec::new();
         for entry in entries {
             match entry {
                 Entry::Thought { .. } => thoughts += 1,
@@ -1383,6 +1827,12 @@ impl Workspace {
                     tools += ids.len();
                     for id in ids {
                         let tool = &chat.tools[id];
+                        subagents.record(id, tool, &chat.subagent_states);
+                        if let Some(receipt) = tool.helper_receipt(slug)
+                            && !helpers.contains(&receipt)
+                        {
+                            helpers.push(receipt);
+                        }
                         interrupted += usize::from(tool.interrupted.is_some());
                         failed += usize::from(tool.status == ToolCallStatus::Failed);
                         active_tools += usize::from(
@@ -1401,7 +1851,9 @@ impl Workspace {
         }
         let is_live_tail =
             chat.active_turn.is_some() && first + entries.len() == chat.entries.len();
-        let title = match (thoughts, tools) {
+        let subagent_actions = subagents.actions;
+        let mut title = match (thoughts, tools - subagent_actions) {
+            (0, 0) => String::new(),
             (0, tools) if !is_live_tail && active_tools == 0 && failed == 0 && interrupted == 0 => {
                 format!("已完成 {tools} 项操作")
             }
@@ -1409,6 +1861,12 @@ impl Workspace {
             (thoughts, 0) => format!("思考 {thoughts} 次"),
             (thoughts, tools) => format!("思考 {thoughts} 次 · 调用 {tools} 个工具"),
         };
+        if subagent_actions > 0 {
+            if !title.is_empty() {
+                title.push_str(" · ");
+            }
+            title.push_str(&format!("子代理操作 {subagent_actions} 次"));
+        }
         let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
         let status_badge: AnyElement = if active_tools > 0 || is_live_tail {
             gpui::component::spinner::Spinner::new()
@@ -1427,11 +1885,12 @@ impl Workspace {
                 .text_color(surfaces.positive)
                 .into_any_element()
         };
+        let only_agents = tools > 0 && subagent_actions + helpers.len() == tools && thoughts == 0;
         let open = chat
             .activity_expanded
             .get(&first)
             .copied()
-            .unwrap_or(!self.settings.general.compact_mode);
+            .unwrap_or(!self.settings.general.compact_mode && !only_agents);
         let reveal_id = SharedString::from(format!("{}-activity-{first}", chat.generation));
         let progress = activity_progress(reveal_id.clone().into(), open, window, cx);
         let toggle = Click::Chat(ChatAction::ToggleActivity(chat.generation, first, !open));
@@ -1476,9 +1935,8 @@ impl Workspace {
         let mut group = col()
             .id(("activity", first))
             .min_w_0()
-            .group(group_key.clone())
-            .child(heading);
-        if open || progress > 0. {
+            .group(group_key.clone());
+        let details = if open || progress > 0. {
             let mut entries_view = col().min_w_0().pb_1();
             for (offset, entry) in entries.iter().enumerate() {
                 match entry {
@@ -1512,14 +1970,37 @@ impl Workspace {
                     }
                 }
             }
-            group = group.child(activity_panel(
+            Some(activity_panel(
                 reveal_id.into(),
                 progress,
                 entries_view,
                 window,
                 cx,
-            ));
-        }
+            ))
+        } else {
+            None
+        };
+        let can_preview_file = self.panels.files.is_some();
+        group = if !helpers.is_empty() {
+            group
+                .when(subagent_actions > 0, |d| {
+                    d.child(subagents.card(&surfaces, can_preview_file, cx))
+                })
+                .child(
+                    self.helper_card(&helpers, &surfaces, cx)
+                        .child(heading)
+                        .children(details),
+                )
+        } else if subagent_actions > 0 {
+            group.child(
+                subagents
+                    .card(&surfaces, can_preview_file, cx)
+                    .child(heading)
+                    .children(details),
+            )
+        } else {
+            group.child(heading).children(details)
+        };
         if show_footer {
             let anchor_index = row_end.saturating_sub(1);
             let copy_text = SharedString::from(turn_agent_text(&chat.entries, row_end));
@@ -1718,21 +2199,15 @@ impl Workspace {
             )
     }
 
-    fn activity_tool(
-        &self,
-        id: &ToolCallId,
-        chat: &Chat,
-        search_match: Option<bool>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    fn tool_header(&self, tool: &Tool, search_match: Option<bool>, cx: &App) -> (Div, String) {
         use gpui::assets::IconName;
-        let tool = &chat.tools[id];
-        let raw_title = match tool.yi_action() {
-            Some(action) => action.to_owned(),
-            None if tool.updates_steps() => "更新任务计划".to_owned(),
-            None if tool.title.is_empty() => tool_kind(tool.kind),
-            None => tool.title.clone(),
+        let subagent = tool.subagent_action();
+        let raw_title = match (tool.yi_action(), subagent) {
+            (Some(action), _) => action.to_owned(),
+            (_, Some(action)) => format!("子代理 · {action}"),
+            _ if tool.updates_steps() => "更新任务计划".to_owned(),
+            _ if tool.title.is_empty() => tool_kind(tool.kind),
+            _ => tool.title.clone(),
         };
         let title = {
             let single = single_line_title(&raw_title);
@@ -1750,6 +2225,7 @@ impl Workspace {
             _ => cx.theme().ring,
         };
         let icon = match tool.kind {
+            _ if subagent.is_some() => IconName::GitFork,
             ToolKind::Read => IconName::FileCode,
             ToolKind::Edit => IconName::FilePenLine,
             ToolKind::Search => IconName::Search,
@@ -1757,9 +2233,6 @@ impl Workspace {
             ToolKind::Execute => IconName::SquareTerminal,
             _ => IconName::Wrench,
         };
-        let key = SharedString::from(format!("tool-{}", id.0));
-        let details = tool.has_details();
-        let expanded = tool.expanded;
         let title_el: AnyElement = if let Some(query) = self.chats.search_query(cx) {
             let ranges = find_match_ranges(&title, &query);
             if ranges.is_empty() {
@@ -1787,7 +2260,7 @@ impl Workspace {
                         .flex_shrink_0()
                         .gap_1()
                         .text_xs()
-                        .font_family(MONO)
+                        .font_family(mono_font(cx))
                         .when(removed > 0, |d| {
                             d.child(
                                 div()
@@ -1818,6 +2291,22 @@ impl Workspace {
             }
             None => format!("{title} · {status}"),
         };
+        (header, accessible)
+    }
+
+    fn activity_tool(
+        &self,
+        id: &ToolCallId,
+        chat: &Chat,
+        search_match: Option<bool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let tool = &chat.tools[id];
+        let (header, accessible) = self.tool_header(tool, search_match, cx);
+        let key = SharedString::from(format!("tool-{}", id.0));
+        let details = tool.has_details();
+        let expanded = tool.expanded;
         let mut node = col().min_w_0();
         if details {
             let reveal_id = SharedString::from(format!("{}-tool-{}", chat.generation, id.0));
@@ -1885,8 +2374,9 @@ impl Workspace {
             state
         } else {
             let state = cx.new(|cx| TextViewState::markdown(text, cx));
-            let initial_committed =
-                SharedString::from(state.read(cx).rendered_text().source().to_owned());
+            let initial_rendered = state.read(cx).rendered_text();
+            let initial_committed = SharedString::from(initial_rendered.source().to_owned());
+            let initial_rendered_len = initial_rendered.len();
             let cache = Rc::clone(&transcript.markdown);
             let list = transcript.list.clone();
             let subscription = cx.observe(&state, move |_ws, state, cx| {
@@ -1899,10 +2389,14 @@ impl Workspace {
                     };
                     let rendered = state.read(cx).rendered_text();
                     let source = rendered.source();
-                    if entry.last_committed_source.as_ref() == source {
+                    let rendered_len = rendered.len();
+                    if entry.last_committed_source.as_ref() == source
+                        && entry.last_rendered_len == rendered_len
+                    {
                         None
                     } else {
                         entry.last_committed_source = SharedString::from(source.to_owned());
+                        entry.last_rendered_len = rendered_len;
                         Some((entry.row_index, entry.affects_layout))
                     }
                 };
@@ -1922,6 +2416,7 @@ impl Workspace {
                     state: state.clone(),
                     expected_source: SharedString::from(text.to_owned()),
                     last_committed_source: initial_committed,
+                    last_rendered_len: initial_rendered_len,
                     applied_search: None,
                     _subscription: subscription,
                 },
@@ -1946,6 +2441,7 @@ impl Workspace {
                 if entry.last_committed_source.as_ref() != committed {
                     entry.last_committed_source = SharedString::from(committed.to_owned());
                 }
+                entry.last_rendered_len = rendered.len();
             }
         }
 
@@ -2115,7 +2611,7 @@ fn activity_content(content: Div, cap: Option<Pixels>, measured: Entity<Pixels>)
         .child(content.flex_shrink_0())
 }
 
-fn activity_branch(content: impl IntoElement, last: bool, cx: &App) -> Div {
+pub(super) fn activity_branch(content: impl IntoElement, last: bool, cx: &App) -> Div {
     let line = cx.theme().border;
     let spine_left = px(7.);
     let branch_width = px(13.);
@@ -2172,7 +2668,7 @@ pub(super) fn single_line_title(text: &str) -> String {
     out.trim_end().to_owned()
 }
 
-fn activity_button(id: impl Into<ElementId>) -> Button {
+pub(super) fn activity_button(id: impl Into<ElementId>) -> Button {
     Button::new(id)
         .ghost()
         .focus_ring(false)
@@ -2190,7 +2686,7 @@ fn activity_icon(icon: impl Into<Icon>, cx: &App) -> Icon {
         .text_color(cx.theme().muted_foreground)
 }
 
-fn activity_chevron(progress: f32, cx: &App) -> Icon {
+pub(super) fn activity_chevron(progress: f32, cx: &App) -> Icon {
     Icon::new(IconName::ChevronRight)
         .rotate(percentage(progress * 0.25))
         .with_size(ACTIVITY_CHEVRON_SIZE)
@@ -2213,7 +2709,7 @@ pub(super) fn elapsed_label(elapsed: Duration) -> String {
     }
 }
 
-fn compact_elapsed_label(elapsed: Duration) -> String {
+pub(super) fn compact_elapsed_label(elapsed: Duration) -> String {
     let seconds = elapsed.as_secs();
     if seconds < 60 {
         format!("{seconds}秒")
@@ -2268,7 +2764,8 @@ fn formatted(value: &Value) -> String {
         .unwrap_or_else(|| format!("{value:#}"))
 }
 
-enum ToolResult {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ToolResult {
     Text(&'static str, String),
     Diff(String, String, usize, usize),
 }
@@ -2555,7 +3052,7 @@ fn tool_details(id: &ToolCallId, tool: &Tool, cx: &App) -> impl IntoElement + us
                         .id((SharedString::from(format!("patch-{}", id.0)), i))
                         .role(Role::Document)
                         .aria_label(patch.clone())
-                        .font_family(MONO)
+                        .font_family(mono_font(cx))
                         .text_sm()
                         .children(patch.lines().map(|line| patch_line(line, cx))),
                 ),
@@ -2711,7 +3208,7 @@ fn render_thinking_footer(chat: &Chat, turn: &ActiveTurn, cx: &App) -> Stateful<
         )
 }
 
-fn user_image_key(text: &str, occurrences: &mut HashMap<[u8; 32], usize>) -> String {
+pub(super) fn user_image_key(text: &str, occurrences: &mut HashMap<[u8; 32], usize>) -> String {
     let digest = Sha256::digest(text.trim().as_bytes());
     let count = occurrences.entry(digest.into()).or_default();
     *count += 1;
@@ -2847,6 +3344,33 @@ mod tests {
     }
 
     #[test]
+    fn helper_cards_require_own_receipt_without_a_separate_notification() {
+        use super::{Tool, Uuid, Value};
+
+        let id = Uuid::new_v4();
+        let receipt = serde_json::json!({
+            "session_id": "worker", "helper_for": "origin", "message_id": id,
+            "notify_registered": false,
+        });
+        let mut call = Tool {
+            name: Some("mcp__yi-code__yi_session_create".into()),
+            status: ToolCallStatus::Completed,
+            output: Some(serde_json::json!({"structuredContent":receipt})),
+            ..Default::default()
+        };
+        assert_eq!(call.helper_receipt("origin"), Some(("worker", Some(id))));
+        assert_eq!(call.helper_receipt("other"), None);
+        call.name = Some("yi_bot_run".into());
+        call.output = Some(receipt);
+        assert_eq!(call.helper_receipt("origin"), Some(("worker", Some(id))));
+        call.output.as_mut().unwrap()["notify_registered"] = Value::Bool(true);
+        assert_eq!(call.helper_receipt("origin"), None);
+        call.output.as_mut().unwrap()["notify_registered"] = Value::Bool(false);
+        call.name = Some("yi_session_read".into());
+        assert_eq!(call.helper_receipt("origin"), None);
+    }
+
+    #[test]
     fn yi_acp_tool_action_survives_title_and_status_updates() {
         let mut chat = Chat::default();
         let id = ToolCallId::new("yi-wait");
@@ -2885,12 +3409,40 @@ mod tests {
     }
 
     #[test]
+    fn native_subagent_actions_are_distinct_from_workbench_and_shell_calls() {
+        let mut chat = Chat::default();
+        for (title, action) in [
+            ("Run spawn_agent", Some("执行任务")),
+            ("Run invoke_subagent", Some("启动子代理")),
+            ("define_subagent", Some("定义子代理")),
+            ("manage_subagents", Some("管理子代理")),
+            ("send_message", Some("向子代理发消息")),
+            ("wait_agent", Some("等待结果")),
+            ("yi_session_create", None),
+            ("yi_bot_run", None),
+        ] {
+            chat.tool_update(ToolCall::new(title, title).into());
+            assert_eq!(
+                chat.tools[&ToolCallId::new(title)].subagent_action(),
+                action
+            );
+        }
+        let id = ToolCallId::new("shell");
+        chat.tool_update(
+            ToolCall::new(id.clone(), "spawn_agent")
+                .kind(super::ToolKind::Execute)
+                .into(),
+        );
+        assert_eq!(chat.tools[&id].subagent_action(), None);
+    }
+
+    #[test]
     fn yi_tool_titles_only_match_known_names() {
         let mut chat = Chat::default();
         for (title, action) in [
             ("yi_memory_write", Some("写入记忆")),
             ("mcp__yi-code__yi_status", Some("查看工作台状态")),
-            ("yi-code_yi_session_create", Some("创建协助会话")),
+            ("yi-code_yi_session_create", Some("创建协作会话")),
             ("yi_skill_read", Some("读取工作台技能")),
             ("yi_unknown", None),
             ("user-mcp / yi_skill_read", None),
@@ -3029,6 +3581,53 @@ mod tests {
             })
             .collect();
         assert_eq!(texts, vec!["你好啊", "你好"]);
+    }
+
+    #[test]
+    fn collaboration_results_replace_the_dispatched_rows_in_reverse_completion_order() {
+        let mut chat = Chat::default();
+        let first = uuid::Uuid::new_v4();
+        let second = uuid::Uuid::new_v4();
+        chat.transcript.sync_cards([first, second].into_iter());
+        chat.transcript.sync_cards([first, second].into_iter());
+        chat.add_user_message("继续聊天".into(), Vec::new(), Vec::new(), None);
+        chat.transcript.sync(&chat.entries, false);
+        for (id, text) in [(second, "第二批结果"), (first, "第一批结果")] {
+            chat.notification_turn = Some(id);
+            chat.add_user_message(text.into(), Vec::new(), Vec::new(), None);
+            chat.transcript.sync(&chat.entries, true);
+            chat.transcript.sync(&chat.entries, false);
+        }
+        assert_eq!(chat.transcript.list.item_count(), 3);
+        let expected = ["第一批结果", "第二批结果", "继续聊天"];
+        for (index, text) in expected.iter().enumerate() {
+            assert_eq!(
+                chat.transcript
+                    .search_rows(&chat.entries, &chat.tools, text),
+                vec![index]
+            );
+        }
+    }
+
+    #[test]
+    fn rolling_back_a_dispatch_keeps_neighboring_chat_rows() {
+        let mut chat = Chat::default();
+        let first = uuid::Uuid::new_v4();
+        let second = uuid::Uuid::new_v4();
+        chat.tool_update(ToolCall::new("read", "读取文件").into());
+        chat.transcript.sync(&chat.entries, true);
+        chat.transcript.sync_cards([first, second].into_iter());
+        chat.tool_update(ToolCall::new("write", "写入文件").into());
+        chat.transcript.sync(&chat.entries, false);
+        chat.transcript.sync_cards([second].into_iter());
+        assert_eq!(chat.transcript.pending_cards[&second], 1);
+        chat.transcript.sync_cards(std::iter::empty());
+        assert_eq!(chat.transcript.list.item_count(), 1);
+        assert_eq!(
+            chat.transcript
+                .search_rows(&chat.entries, &chat.tools, "写入文件"),
+            vec![0]
+        );
     }
 
     #[test]

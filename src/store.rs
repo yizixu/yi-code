@@ -17,20 +17,40 @@ mod reply_timing;
 use groups::GroupSelection;
 pub use groups::{Group, GroupMember};
 pub use helper::HelperResult;
-pub use message_queue::{CallbackRequest, Completion, MessageQueues, QueuedMessage, TaskState};
+pub use message_queue::{
+    Batch, CallbackRequest, Completion, MessageQueues, QueuedMessage, TaskState,
+};
 pub use reply_timing::{ReplyTiming, ReplyTimings};
 
 #[derive(Clone, Debug)]
 pub enum SessionLaunch {
     Active,
+    Regular {
+        activate: bool,
+    },
     CliActive,
     Background,
-    Helper(String),
+    Helper {
+        parent: String,
+        allow_delegation: bool,
+        side_chat: bool,
+    },
 }
 
 impl SessionLaunch {
     pub fn activates(&self) -> bool {
-        matches!(self, Self::Active | Self::CliActive)
+        matches!(
+            self,
+            Self::Active | Self::CliActive | Self::Regular { activate: true }
+        )
+    }
+
+    pub fn is_side_chat(&self) -> bool {
+        match self {
+            Self::Active | Self::Regular { .. } => false,
+            Self::CliActive | Self::Background => true,
+            Self::Helper { side_chat, .. } => *side_chat,
+        }
     }
 }
 
@@ -56,6 +76,8 @@ pub struct Conversation {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub helper_for: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_delegation: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub side_chat: bool,
 }
 
@@ -73,6 +95,7 @@ impl Conversation {
             permission_mode: None,
             bot_id: None,
             helper_for: None,
+            allow_delegation: false,
             side_chat: false,
         }
     }
@@ -618,6 +641,10 @@ impl Store {
         self.dir.join("reply-timings")
     }
 
+    pub fn session_cache_dir(&self) -> PathBuf {
+        self.dir.join("session-cache")
+    }
+
     #[cfg(test)]
     pub fn add(&mut self, path: &Path) -> Result<()> {
         self.add_with_name(path, None)
@@ -738,6 +765,35 @@ impl Store {
             .filter(|p| !p.scratch)
             .context("项目已变化")?;
         p.name = Some(name.to_owned());
+        self.save(lib)
+    }
+
+    pub fn delete_project(&mut self, project: usize) -> Result<()> {
+        let mut lib = self.library.clone();
+        ensure!(
+            lib.projects
+                .get(project)
+                .is_some_and(|p| !p.scratch),
+            "项目已移除"
+        );
+        if lib.selected == Some(project) {
+            lib.group_selection = None;
+        }
+        lib.projects.remove(project);
+        lib.selected = match lib.selected {
+            Some(selected) if selected == project => (project < lib.projects.len()
+                && !lib.projects[project].scratch)
+                .then_some(project)
+                .or_else(|| {
+                    project
+                        .checked_sub(1)
+                        .filter(|&i| !lib.projects[i].scratch)
+                })
+                .or_else(|| lib.projects.iter().position(|p| !p.scratch))
+                .or_else(|| lib.projects.iter().position(|p| p.scratch)),
+            Some(selected) if selected > project => Some(selected - 1),
+            selected => selected,
+        };
         self.save(lib)
     }
 
@@ -1151,8 +1207,14 @@ impl Store {
         );
         session.name = title.to_owned();
         let activate = launch.activates();
-        session.side_chat = !matches!(launch, SessionLaunch::Active);
-        if let SessionLaunch::Helper(parent) = launch {
+        let side_chat = launch.is_side_chat();
+        session.side_chat = side_chat;
+        if let SessionLaunch::Helper {
+            parent,
+            allow_delegation,
+            ..
+        } = launch
+        {
             ensure!(
                 self.library
                     .session_workspace(&parent)
@@ -1160,13 +1222,33 @@ impl Store {
                 "来源会话已归档或移除"
             );
             session.helper_for = Some(parent);
+            session.allow_delegation = allow_delegation;
         }
         let workspace = &mut project.workspaces[w];
         workspace.sessions.push(session);
+        let idx = workspace.sessions.len() - 1;
         if activate {
-            workspace.selected = Some(workspace.sessions.len() - 1);
+            workspace.selected = Some(idx);
             lib.activate_workspace(p, w);
+        } else if !side_chat && workspace.session().is_none() {
+            workspace.selected = Some(idx);
         }
+        self.save(lib)
+    }
+
+    pub fn promote_side_chat(&mut self, slug: &str) -> Result<()> {
+        let mut lib = self.library.clone();
+        let (p, w, s) = lib.session_index(slug)?;
+        let workspace = &mut lib.projects[p].workspaces[w];
+        let session = &mut workspace.sessions[s];
+        ensure!(!session.archived, "会话已归档");
+        ensure!(!session.is_group_member(), "群聊成员会话不能转为常规会话");
+        ensure!(session.side_chat || session.helper_for.is_some(), "该会话已是常规会话");
+        session.side_chat = false;
+        session.helper_for = None;
+        session.allow_delegation = false;
+        session.closed = false;
+        workspace.selected = Some(s);
         self.save(lib)
     }
 
@@ -1183,6 +1265,7 @@ impl Store {
         } else {
             workspace.sessions[s].archived = archived;
             workspace.sessions[s].helper_for = None;
+            workspace.sessions[s].allow_delegation = false;
         }
         if archived {
             workspace.restore_selection(selection);
@@ -1248,6 +1331,7 @@ impl Store {
                             );
                         } else {
                             session.helper_for = None;
+                            session.allow_delegation = false;
                         }
                         if !archived {
                             session.closed = false;

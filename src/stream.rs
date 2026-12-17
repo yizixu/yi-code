@@ -22,6 +22,7 @@ use worker::{ClientMsg, Open, ServerMsg};
 pub struct Update {
     pub screen: Option<Arc<Screen>>,
     pub status: Status,
+    pub busy: bool,
 }
 
 #[derive(Clone, Default)]
@@ -170,11 +171,17 @@ impl Session {
                 match result {
                     Ok(RunOutcome::Detached) => {}
                     Ok(RunOutcome::Exited(message)) => {
-                        updates.send_modify(|update| update.status = Status::Exited(message));
+                        updates.send_modify(|update| {
+                            update.status = Status::Exited(message);
+                            update.busy = false;
+                        });
                     }
                     Err(error) => {
                         let message = format!("{error:#}");
-                        updates.send_modify(|update| update.status = Status::Exited(message));
+                        updates.send_modify(|update| {
+                            update.status = Status::Exited(message);
+                            update.busy = false;
+                        });
                     }
                 }
                 let _ = ack_tx.send(());
@@ -208,6 +215,30 @@ impl Session {
     pub fn wait_stopped(&mut self, deadline: Instant) {
         if let Some(ack) = self.stopped_ack.take() {
             let _ = ack.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+        }
+    }
+
+    #[cfg(test)]
+    pub fn mock_for_test(worker_id: Uuid, shell_name: &str, update: Update) -> Self {
+        let (input, _keys) = mpsc::channel(8);
+        let (size, _dimensions) = watch::channel((80, 24));
+        let (_updates, receiver) = watch::channel(update);
+        let (theme, _appearance) = watch::channel(TerminalTheme {
+            dark: true,
+            foreground: 0xffffff,
+            background: 0x000000,
+            cursor: 0xffffff,
+        });
+        Self {
+            worker_id,
+            shell: TerminalShell::Pwsh,
+            shell_name: shell_name.to_owned(),
+            channel: Channel(input),
+            size,
+            updates: receiver,
+            theme,
+            stop: None,
+            stopped_ack: None,
         }
     }
 }
@@ -300,6 +331,7 @@ async fn run(
     let mut tick = interval(Duration::from_millis(16));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut dirty = false;
+    let mut busy = false;
     let mut server_msg = Box::pin(worker::read_server_msg(&mut pipe_reader));
 
     loop {
@@ -356,11 +388,16 @@ async fn run(
                             updates.send_replace(Update {
                                 screen: Some(Arc::new(screen)),
                                 status: Status::Exited(reason.clone()),
+                                busy: false,
                             });
                         }
                         return Ok(RunOutcome::Exited(reason));
                     }
                     Ok(ServerMsg::Detached) => return Ok(RunOutcome::Detached),
+                    Ok(ServerMsg::Activity(next_busy)) => {
+                        busy = next_busy;
+                        updates.send_modify(|update| update.busy = next_busy);
+                    }
                     Err(_) => return Ok(RunOutcome::Exited("终端连接已断开".into())),
                 }
                 server_msg = Box::pin(worker::read_server_msg(&mut pipe_reader));
@@ -370,6 +407,7 @@ async fn run(
                     updates.send_replace(Update {
                         screen: Some(Arc::new(emulator.screen()?)),
                         status: Status::Running,
+                        busy,
                     });
                     dirty = false;
                 }

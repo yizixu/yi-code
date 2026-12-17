@@ -299,7 +299,7 @@ pub enum Session {
         workspace: Option<String>,
         #[arg(long)]
         archived: bool,
-        #[arg(long, help = "只列出侧聊会话")]
+        #[arg(long, help = "只列出协作面板中的会话")]
         side_chat: bool,
         #[arg(
             long,
@@ -347,8 +347,20 @@ pub enum Session {
         file: Option<PathBuf>,
         #[arg(long)]
         activate: bool,
+        #[arg(
+            long,
+            conflicts_with_all = ["notify", "batch", "allow_delegation"],
+            help = "作为目标工作区的常规标签页会话创建（不进入协作面板、不回传、不自动归档）"
+        )]
+        standalone: bool,
         #[arg(long, help = "首条任务结束后自动唤醒调用会话")]
         notify: bool,
+        #[arg(
+            long,
+            conflicts_with = "activate",
+            help = "用户指定多层协作时，允许新协作会话继续创建会话"
+        )]
+        allow_delegation: bool,
         #[arg(
             long,
             help = "加入调用会话的同名批次，隐含 --notify，派发完用 batch-close 收批"
@@ -641,6 +653,16 @@ pub enum Bot {
         id: Uuid,
         #[arg(long)]
         activate: bool,
+        #[arg(long, help = "Bot 任务结束后自动唤醒调用会话")]
+        notify: bool,
+        #[arg(long, help = "加入协作批次，派发完用 batch-close 收批")]
+        batch: Option<String>,
+        #[arg(
+            long,
+            conflicts_with = "activate",
+            help = "用户指定多层协作时，允许 Bot 继续创建会话"
+        )]
+        allow_delegation: bool,
     },
 }
 
@@ -680,20 +702,35 @@ pub enum Memory {
 
 #[derive(Subcommand, Serialize, Deserialize)]
 pub enum Terminal {
+    /// 列出已打开的终端标签页
+    List {
+        #[arg(long)]
+        workspace: Option<String>,
+    },
     /// 启动或复用工作区终端
     Open { workspace: String },
     /// 读取终端当前屏幕
-    Read { workspace: String },
+    Read {
+        workspace: String,
+        #[arg(long)]
+        terminal: Option<Uuid>,
+    },
     /// 输入文本，可用 --enter 执行一行命令
     Send {
         workspace: String,
+        #[arg(long)]
+        terminal: Option<Uuid>,
         #[arg(long)]
         text: String,
         #[arg(long)]
         enter: bool,
     },
-    /// 关闭工作区终端
-    Close { workspace: String },
+    /// 关闭工作区终端（传入 --terminal 时仅关闭对应标签页）
+    Close {
+        workspace: String,
+        #[arg(long)]
+        terminal: Option<Uuid>,
+    },
 }
 
 #[derive(Subcommand, Serialize, Deserialize)]
@@ -1000,7 +1037,7 @@ impl HostContext {
             self.workspace, self.session
         ));
         if self.skills.as_ref().is_none_or(|skills| !skills.is_empty()) {
-            parts.push("操作工作台、并行协作或代码审查时，用 yi_skill_list 发现适用技能，按需用 yi_skill_read 读取。".into());
+            parts.push("操作工作台或代码审查时，用 yi_skill_list 发现适用技能，按需用 yi_skill_read 读取。用户指定智能体、模型、Bot 协助或要求异步、多线程时，读取 yi-orchestration，使用工作台协作。原生子代理用于当前会话内部工作。".into());
         }
         if let Some(section) = memory
             && !section.trim().is_empty()

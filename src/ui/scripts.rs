@@ -158,7 +158,7 @@ impl Workspace {
                         .border_1()
                         .border_color(surfaces.line)
                         .p_2()
-                        .font_family(MONO)
+                        .font_family(mono_font(cx))
                         .child(
                             Textarea::new(&self.script_editor.command)
                                 .appearance(false)
@@ -328,7 +328,7 @@ impl Workspace {
                                 .bg(surfaces.tint)
                                 .text_size(px(11.))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .font_family(MONO)
+                                .font_family(mono_font(cx))
                                 .text_color(cx.theme().ring)
                                 .child(scripts.len().to_string()),
                         )
@@ -468,7 +468,7 @@ impl Workspace {
                                 div()
                                     .id(SharedString::from(format!("script-cmd-{script_id}")))
                                     .text_xs()
-                                    .font_family(MONO)
+                                    .font_family(mono_font(cx))
                                     .text_color(surfaces.sub)
                                     .truncate()
                                     .tooltip(move |w, cx| Tooltip::new(cmd_tip.clone()).build(w, cx))

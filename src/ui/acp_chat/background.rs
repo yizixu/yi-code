@@ -24,6 +24,15 @@ impl Workspace {
         let mut clients = Vec::new();
         let mut active = self.ui_state.background_sessions.clone();
         for (slug, chat) in &self.chats.tasks {
+            if !chat.showing_cache && !chat.phase.is_opening() && !chat.entries.is_empty() {
+                let saved = self
+                    .view
+                    .library
+                    .sessions()
+                    .find(|task| task.slug == *slug)
+                    .and_then(|task| task.acp.as_ref());
+                self.chats.save_session_cache(slug, saved);
+            }
             let park = self.cli_host && chat.phase == Phase::Idle && chat.active_turn.is_none();
             if (park
                 || chat.active_turn.is_some()
@@ -48,6 +57,7 @@ impl Workspace {
         for (client, _) in clients {
             client.wait_detached(deadline);
         }
+        self.chats.flush_session_cache();
         Ok(())
     }
 
@@ -96,7 +106,7 @@ impl Workspace {
                 }
                 Record::Posted(post) => chat.restore_post(post, true),
                 Record::Finished(event, timing) => {
-                    chat.notification_turn = false;
+                    chat.notification_turn = None;
                     if let Some(turn) = chat.active_turn.take() {
                         let outcome = match event {
                             acp::Event::End(reason) => ReplyOutcome::from(reason),
@@ -136,6 +146,15 @@ impl Workspace {
                     Err(error) => chat.timing_error = Some(format!("{error:#}")),
                 }
             }
+            if let Some(writer) = &self.chats.session_cache {
+                let saved_acp = self
+                    .view
+                    .library
+                    .sessions()
+                    .find(|task| task.slug == slug)
+                    .and_then(|task| task.acp.as_ref());
+                writer.save_chat(slug, chat, saved_acp);
+            }
         }
         match delivery.record {
             Record::Finished(event, timing) => {
@@ -143,6 +162,9 @@ impl Workspace {
                     turn.finished = Some(timing);
                 }
                 self.chat_event(slug, generation, event, w, cx);
+                if rejoining {
+                    self.sync_antigravity_subagents(slug, cx);
+                }
                 return;
             }
             Record::Event(event) => {
@@ -151,6 +173,9 @@ impl Workspace {
                     self.schedule_ui_state_save(cx);
                 }
                 self.chat_event(slug, generation, event, w, cx);
+                if rejoining {
+                    self.sync_antigravity_subagents(slug, cx);
+                }
                 return;
             }
             Record::Posted(post) => {
@@ -176,16 +201,16 @@ impl Workspace {
             }
             Record::Idle => {
                 chat.phase = Phase::Idle;
-                chat.notification_turn = false;
+                chat.notification_turn = None;
                 if !chat.entries.is_empty() {
                     chat.unread_completed_at = Some(chrono::Local::now());
                 }
             }
             Record::Detached => return,
         }
-        chat.transcript
-            .sync(&chat.entries, chat.active_turn.is_some());
+        chat.sync_transcript();
         if rejoining {
+            self.sync_antigravity_subagents(slug, cx);
             self.schedule_ui_state_save(cx);
             self.drive_notifications(w, cx);
         }
@@ -205,6 +230,7 @@ impl Chat {
             None,
             post.display,
             Some(MessageDetails {
+                notification: post.message.filter(|_| post.notification),
                 ended_at: Some(post.at.with_timezone(&chrono::Local)),
                 images,
                 image_attachments: post.images,
@@ -213,7 +239,7 @@ impl Chat {
             }),
         ));
         if post.steer.is_none() {
-            self.notification_turn = post.notification;
+            self.notification_turn = post.message.filter(|_| post.notification);
             self.helper_finished = false;
             self.helper_retry_after = None;
             if !previous {

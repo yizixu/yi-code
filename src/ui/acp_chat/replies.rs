@@ -54,7 +54,7 @@ impl MessageReplies {
         self.messages.contains_key(&id)
     }
 
-    pub(super) fn completion(&self, id: Uuid) -> Option<Completion> {
+    pub(super) fn completion(&self, id: Uuid, model: Option<&str>) -> Option<Completion> {
         let message = self.messages.get(&id)?;
         if message.awaiting_steer {
             return None;
@@ -67,6 +67,7 @@ impl MessageReplies {
         Some(Completion {
             state,
             summary: short(text, 1200),
+            model: model.map(str::to_owned),
         })
     }
 

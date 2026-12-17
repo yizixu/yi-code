@@ -30,7 +30,11 @@ $botId = (.\yi.exe bot save --name '摘要' --agent codex --text '整理项目�
 .\yi.exe bot run $workspaceId $botId --json
 ```
 
-通过 `session new` 和 `bot run` 创建的会话统一显示在右侧栏的 **侧聊** 面板。按 **Ctrl+4** 或执行 `yi panel open side-chat` 打开面板，按工作区查看状态和最新消息。点击会话可在中间阅读完整记录、回复或处理审批。使用 `--activate` 可以直接打开侧聊。`session list --side-chat` 筛选侧聊，可加 `--workspace <工作区ID>` 限定工作区，加 `--archived` 包含已归档的侧聊。`session show` 中的 `side_chat` 标记会随会话保存，归档的侧聊也可以从面板内恢复。
+按 **Ctrl+4** 或执行 `yi panel open side-chat` 打开右侧 **协作** 面板。默认查看 **当前会话** 发起的任务，切换到 **全部** 可按发起会话查看各组任务，普通终端通过 `session new` 和 `bot run` 创建的会话列在 **独立会话** 下。待审批和待回答的会话优先显示。点击任务可阅读、回复或处理审批，点击 **返回发起会话** 回到原对话。在 **已归档** 中可恢复协作会话。
+
+智能体内部调用的 **原生子代理** 在消息中显示为卡片。卡片展示任务、模型和最近一次上报的状态，收到结果后显示摘要。悬停可查看全文，展开可查看操作记录。用户指定智能体、模型、Bot 或要求异步、多线程分工时，内置协作技能引导智能体通过工作台派发，默认登记结果回传。单项任务和批次都在聊天记录中显示为 **协助会话** 卡片。卡片实时显示模型、状态和进度，回传后在原位显示摘要，展开可逐项查看和复制回传内容。
+
+`--activate` 可直接打开新建的会话。`session list --side-chat` 筛选协作会话，可加 `--workspace <工作区ID>` 限定工作区，加 `--archived` 包含已归档的协作会话。`session show` 中的 `side_chat` 标记会随会话保存。
 
 会话和 Bot 默认后台运行。目标会话忙时，`session send` 把消息加入已有待发队列。返回 `queued` 表示已保存待发消息，`submitted` 表示应用已交给运行时。通过 `session show` 和 `session read` 查看后续状态与结果。历史尚未加载时，可先执行 `session connect`。先前暂停的队列可以用 `session resume` 继续。
 
@@ -52,7 +56,9 @@ Antigravity 聊天使用 Google 官方 Windows CLI。按官方下载页安装到
 
 ### 异步跨会话协作
 
-在 yi-code 托管的独立会话里，给 `session new` 的首条任务或 `session send` 加 `--notify`。工作台按调用者身份和原消息 ID 登记。检查回执里的 `notify_registered` 为 `true` 后，发起会话就可以结束当前轮次，用户可以继续聊天。普通调用返回 `notify_registered: false`。
+在 yi-code 托管的独立会话里，给 `session new` 的首条任务、`session send` 或 `bot run` 加 `--notify`。工作台按调用者身份和原消息 ID 登记。检查回执里的 `notify_registered` 为 `true` 后，发起会话就可以结束当前轮次，用户可以继续聊天。普通调用返回 `notify_registered: false`。
+
+协作会话默认只能完成分给自己的任务。用户明确要求多层分工时，由发起会话在 `session new` 或 `bot run` 时加 `--allow-delegation`，对应 MCP 参数为 `allow_delegation: true`。该授权只允许这个新会话继续创建会话。结果汇总轮次禁止再次创建协作会话。
 
 ```powershell
 & $env:YI_CODE_CLI session new $env:YI_CODE_WORKSPACE_ID --agent codex --text '核对构建结果' --notify --json
@@ -67,7 +73,7 @@ Antigravity 聊天使用 Google 官方 Windows CLI。按官方下载页安装到
 & $env:YI_CODE_CLI session batch-close review --json
 ```
 
-MCP 单条派发可调用 `yi_session_send` 并传入 `{"id":"目标会话ID","text":"复核变更","notify":true}`。批量派发时，给 `yi_session_create` 和 `yi_session_send` 传入 `batch`，最后调用 `yi_session_batch_close` 并传入 `{"batch":"review"}`。收批回执包含登记数 `task_count` 和本次汇总的 `notification_id`。
+MCP 单条派发可调用 `yi_session_send` 并传入 `{"id":"目标会话ID","text":"复核变更","notify":true}`。批量派发时，给 `yi_session_create`、`yi_session_send` 或 `yi_bot_run` 传入 `batch`，最后调用 `yi_session_batch_close` 并传入 `{"batch":"review"}`。收批回执包含登记数 `task_count` 和本次汇总的 `notification_id`。
 
 任务完成、失败或取消后，工作台将 `yi.session.result` 事件放入发起会话的待发队列。每条结果包含目标 `session_id`、原 `message_id`、`state` 和 `summary`，可用原 ID 查询可用的完整回执。批次等待所有任务进入终态再投递一次。审批和追问仍由用户处理。汇总轮次只负责报告结果，工作台会拒绝该轮再次登记回传。
 
@@ -102,7 +108,7 @@ yi-code 在支持恢复时将会话 ID 和规范化工作树路径随会话保�
 左侧「对话」是独立的临时聊天入口。「项目」列出本地项目和各自的工作区。点击项目名展开或收起工作区列表，可同时展开多个项目。点击工作区后，该工作区的会话出现在聊天区顶部的标签栏。
 
 1. 选择 **添加项目** 并指定本地文件夹，然后为项目创建工作区。普通目录的工作区用于会话分组。Git 项目的工作区可使用项目目录、绑定已有工作树，或从当前 HEAD 创建新工作树，进入工作区后可使用审查面板。
-2. 首次展开右侧栏会显示 **打开面板**。可选择 **文件**（F）、**终端**（T）或 **侧聊**（C），Git 项目还可选择 **审查**（D）。面板打开后，点击标签旁的 **＋** 继续添加，点击标签切换，点击 **×** 关闭。关闭最后一个标签后回到面板列表。
+2. 在右侧活动栏点击 **文件**、**终端** 或 **协作** 切换面板，Git 项目还可选择 **审查**。协作图标的角标显示运行中和待处理的会话总数。
 3. 在终端运行 `Get-Location` 可以查看当前目录。初始目录为当前工作区目录。可以在 Git 项目的终端中修改文件，再切到 **审查** 查看差异。
 4. 同一工作树的会话共用右侧栏。切换会话时会保留标签、选中的审查文件、侧栏宽度和展开状态。切到其他工作树再返回，会恢复该工作树在当前窗口的布局和提交说明草稿。切换或关闭终端标签时 PowerShell 会继续运行，再次选择 **终端** 可接回原进程。输入 `exit` 后，点击 **重新打开** 可启动新的 PowerShell。
 5. 在工作区的 **审查** 面板 中选择未暂存或未跟踪文件，点击 **暂存文件**。同一文件可以同时出现在 **已暂存** 和 **未暂存** 两组，分别查看将要提交的版本和后续编辑。在已暂存组点击 **取消暂存** 会保留磁盘上的内容。
@@ -147,11 +153,11 @@ CLI 示例为 `yi bot save --name 秘书 --agent codex --text "整理待办" --m
 
 ## 对话中的 @ 引用
 
-在普通对话或侧聊中输入 `@` 或点击输入框下方的 **@**，选一个类别继续筛选，也可直接输入 `@关键词`。用 `↑`、`↓` 浏览，`Enter` 或 `Tab` 插入，`Esc` 收起。可连续插入多个引用，退格一次删除一个。鼠标停在引用上可核对完整内容。
+在普通对话或协作会话中输入 `@` 或点击输入框下方的 **@**，选一个类别继续筛选，也可直接输入 `@关键词`。用 `↑`、`↓` 浏览，`Enter` 或 `Tab` 插入，`Esc` 收起。可连续插入多个引用，退格一次删除一个。鼠标停在引用上可核对完整内容。
 
 | 输入示例 | 可选内容 |
 | --- | --- |
-| `@会话:复核` | 跨项目的会话、侧聊、群成员、已关闭和已归档会话，可按标题、工作区或会话 ID 搜索 |
+| `@会话:复核` | 跨项目的普通会话、协作会话、群成员、已关闭和已归档会话，可按标题、工作区或会话 ID 搜索 |
 | `@智能体:`、`@模型:`、`@Codex:gpt` | 四种智能体、它们已发现和配置的模型。可用 `@OpenCode:供应商/模型ID` 等形式手填 ID，目录外的 ID 会标注未验证 |
 | `@Bot:`、`@群聊:` | 全局 Bot 和所有工作区的群聊 |
 | `@项目:`、`@工作区:`、`@文件:main` | 项目和工作区，以及当前工作区索引中的文件和目录 |
@@ -223,7 +229,7 @@ $groupId = (.\yi.exe group create $workspaceId --name '复核组' --agent codex 
 | --- | --- |
 | Ctrl+O / Ctrl+N | 添加项目 / 新建会话（当前项目尚无工作区时打开创建表单） |
 | Ctrl+1 / Ctrl+2 | 切换文件面板 / 切换审查面板 |
-| Ctrl+3 / Ctrl+4 | 切换终端面板 / 切换侧聊面板 |
+| Ctrl+3 / Ctrl+4 | 切换终端面板 / 切换协作面板 |
 | F6 / Ctrl+L | 聚焦终端网格 / 在聊天模式聚焦消息输入框 |
 | Enter / Esc | 终端内交给当前程序；表单中确认或取消 |
 

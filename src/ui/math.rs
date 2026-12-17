@@ -11,10 +11,12 @@ use std::sync::LazyLock;
 
 pub(super) fn extensions() -> MarkdownExtensions {
     static EXTENSIONS: LazyLock<MarkdownExtensions> = LazyLock::new(|| {
-        MarkdownExtensions::default()
-            .plugin(InlineMath)
-            .block_parser(display_math)
-            .block_renderer("display-math", render_display_math)
+        super::diagram::register(
+            MarkdownExtensions::default()
+                .plugin(InlineMath)
+                .block_parser(display_math)
+                .block_renderer("display-math", render_display_math),
+        )
     });
     EXTENSIONS.clone()
 }

@@ -285,6 +285,7 @@ pub(super) struct Settings {
     pub(super) focus: FocusHandle,
     previous_focus: Option<FocusHandle>,
     fonts: Entity<SelectState<SearchableVec<String>>>,
+    mono_fonts: Entity<SelectState<SearchableVec<String>>>,
 }
 
 impl Settings {
@@ -308,7 +309,21 @@ impl Settings {
         if !families.contains(&appearance.font) {
             appearance.font = DEFAULT_FONT.to_owned();
         }
+        if let Some(mono) = &appearance.mono_font
+            && !families.contains(mono)
+        {
+            appearance.mono_font = families
+                .contains(&DEFAULT_MONO_FONT.to_owned())
+                .then(|| DEFAULT_MONO_FONT.to_owned());
+        }
         let selected = families.iter().position(|name| name == &appearance.font);
+        let mut mono_choices = Vec::with_capacity(families.len() + 1);
+        mono_choices.push(FOLLOW_UI_FONT_LABEL.to_owned());
+        mono_choices.extend(families.iter().cloned());
+        let selected_mono = match appearance.mono_font.as_deref() {
+            Some(name) => mono_choices.iter().position(|item| item == name),
+            None => Some(0),
+        };
         let fonts = cx.new(|cx| {
             SelectState::new(
                 SearchableVec::new(families),
@@ -318,10 +333,31 @@ impl Settings {
             )
             .searchable(true)
         });
+        let mono_fonts = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(mono_choices),
+                selected_mono.map(IndexPath::new),
+                w,
+                cx,
+            )
+            .searchable(true)
+        });
         cx.subscribe_in(&fonts, w, |workspace, _, event, w, cx| {
             if let SelectEvent::Confirm(Some(font)) = event {
                 let mut appearance = workspace.settings.appearance.clone();
                 appearance.font = font.clone();
+                workspace.settings.update(appearance, w, cx);
+            }
+        })
+        .detach();
+        cx.subscribe_in(&mono_fonts, w, |workspace, _, event, w, cx| {
+            if let SelectEvent::Confirm(Some(choice)) = event {
+                let mut appearance = workspace.settings.appearance.clone();
+                appearance.mono_font = if choice == FOLLOW_UI_FONT_LABEL {
+                    None
+                } else {
+                    Some(choice.clone())
+                };
                 workspace.settings.update(appearance, w, cx);
             }
         })
@@ -348,6 +384,7 @@ impl Settings {
             focus: cx.focus_handle(),
             previous_focus: None,
             fonts,
+            mono_fonts,
         }
     }
 
@@ -400,6 +437,14 @@ impl Settings {
             self.fonts.update(cx, |fonts, cx| {
                 fonts.set_selected_value(&self.appearance.font, w, cx);
             });
+            let mono_val = self
+                .appearance
+                .mono_font
+                .clone()
+                .unwrap_or_else(|| FOLLOW_UI_FONT_LABEL.to_owned());
+            self.mono_fonts.update(cx, |fonts, cx| {
+                fonts.set_selected_value(&mono_val, w, cx);
+            });
         } else {
             self.error = None;
             if self.appearance.frosted_glass != appearance.frosted_glass {
@@ -431,6 +476,12 @@ impl Workspace {
                 "theme" => appearance.theme = from_value(value)?,
                 "accent" => appearance.accent = from_value(value)?,
                 "font" => appearance.font = from_value(value)?,
+                "mono_font" => {
+                    let next: Option<String> = from_value(value)?;
+                    appearance.mono_font = next
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty() && s != FOLLOW_UI_FONT_LABEL);
+                }
                 "size" => {
                     appearance.size = from_value(value)?;
                     ensure!(
@@ -493,6 +544,15 @@ impl Workspace {
                 self.settings.update(appearance, w, cx);
                 self.settings.fonts.update(cx, |fonts, cx| {
                     fonts.set_selected_value(&self.settings.appearance.font, w, cx)
+                });
+                let mono_val = self
+                    .settings
+                    .appearance
+                    .mono_font
+                    .clone()
+                    .unwrap_or_else(|| FOLLOW_UI_FONT_LABEL.to_owned());
+                self.settings.mono_fonts.update(cx, |fonts, cx| {
+                    fonts.set_selected_value(&mono_val, w, cx)
                 });
             } else if matches!(
                 key.as_str(),
@@ -1611,6 +1671,22 @@ impl Workspace {
                                     .search_placeholder("搜索字体")
                                     .menu_max_h(px(280.)),
                             ),
+                        )
+                        .border_t_1()
+                        .border_color(cx.theme().border),
+                    )
+                    .child(
+                        option_row_with_hint(
+                            "代码与终端字体",
+                            "用于终端、行内代码、代码块与文件差异视图，可设为「跟随全局字体」。",
+                            div().w(px(226.)).child(
+                                Select::new(&self.settings.mono_fonts)
+                                    .accessibility_label("代码与终端字体")
+                                    .placeholder("选择代码与终端字体")
+                                    .search_placeholder("搜索字体")
+                                    .menu_max_h(px(280.)),
+                            ),
+                            cx,
                         )
                         .border_t_1()
                         .border_color(cx.theme().border),

@@ -284,7 +284,10 @@ impl Workspace {
         }
         if matches!(
             cmd,
-            Command::SaveGroup(..) | Command::DeleteGroup(..) | Command::DeleteWorkspace(..)
+            Command::SaveGroup(..)
+                | Command::DeleteGroup(..)
+                | Command::DeleteWorkspace(..)
+                | Command::DeleteProject(..)
         ) {
             let mut deleted = Vec::new();
             for group in previous.workspaces().flat_map(|(_, ws)| &ws.groups) {
@@ -304,7 +307,7 @@ impl Workspace {
                         );
                     }
                 }
-                if !matches!(cmd, Command::DeleteWorkspace(..)) {
+                if !matches!(cmd, Command::DeleteWorkspace(..) | Command::DeleteProject(..)) {
                     deleted.extend(
                         group
                             .members
@@ -749,7 +752,7 @@ impl Workspace {
                 chat.error.as_deref().unwrap_or("发送群消息失败")
             ));
         }
-        chat.transcript.sync(&chat.entries, true);
+        chat.sync_transcript_running(true);
         Ok(())
     }
 }

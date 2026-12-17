@@ -98,6 +98,20 @@ impl FileTree {
         self.tab_reveal_epoch = self.tab_reveal_epoch.wrapping_add(1);
     }
 
+    pub(super) fn pause_all_media(&self, cx: &mut Context<Self>) {
+        for tab in &self.previews {
+            tab.preview.update(cx, |preview, cx| preview.pause_media(cx));
+        }
+    }
+
+    fn pause_inactive_media(&self, cx: &mut Context<Self>) {
+        for tab in &self.previews {
+            if self.active_preview != Some(tab.id) {
+                tab.preview.update(cx, |preview, cx| preview.pause_media(cx));
+            }
+        }
+    }
+
     pub(super) fn open_preview(
         &mut self,
         path: Arc<Path>,
@@ -111,6 +125,7 @@ impl FileTree {
             .find(|tab| same_file_path(&tab.path, &path))
         {
             self.active_preview = Some(existing.id);
+            self.pause_inactive_media(cx);
             if let Some(line) = line {
                 existing
                     .preview
@@ -129,6 +144,7 @@ impl FileTree {
         .detach();
         self.previews.push(PreviewTab { id, path, preview });
         self.active_preview = Some(id);
+        self.pause_inactive_media(cx);
         self.request_tab_reveal();
         cx.notify();
     }
@@ -137,6 +153,7 @@ impl FileTree {
         if let Some(tab) = self.previews.iter().find(|tab| tab.id == id) {
             self.active_preview = Some(id);
             self.last_selected = Some(tab.path.clone());
+            self.pause_inactive_media(cx);
             self.request_tab_reveal();
             cx.notify();
         }
@@ -145,6 +162,7 @@ impl FileTree {
     fn show_file_tree(&mut self, cx: &mut Context<Self>) {
         if self.active_preview.is_some() {
             self.active_preview = None;
+            self.pause_all_media(cx);
             cx.notify();
         }
     }

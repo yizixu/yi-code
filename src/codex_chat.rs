@@ -1828,8 +1828,10 @@ fn replay_item(item: &Value, events: &async_channel::Sender<Event>) {
             if let Some(call) = tool_call_from_item(item, item_status(item)) {
                 let _ = events.try_send(Event::Update(Box::new(SessionUpdate::ToolCall(call))));
             }
-            if kind != "mcpToolCall"
-                && let Some(update) = tool_update_from_completed_item(item)
+            if !matches!(
+                kind,
+                "mcpToolCall" | "collabAgentToolCall" | "subAgentActivity"
+            ) && let Some(update) = tool_update_from_completed_item(item)
             {
                 let _ = events.try_send(Event::Update(Box::new(SessionUpdate::ToolCallUpdate(
                     update,
@@ -1908,7 +1910,7 @@ fn reasoning_text(item: &Value) -> String {
 fn item_status(item: &Value) -> ToolCallStatus {
     match item.get("status").and_then(Value::as_str) {
         Some("completed") => ToolCallStatus::Completed,
-        Some("failed" | "declined") => ToolCallStatus::Failed,
+        Some("failed" | "declined" | "interrupted") => ToolCallStatus::Failed,
         Some("inProgress") => ToolCallStatus::InProgress,
         _ => ToolCallStatus::Completed,
     }
@@ -1918,6 +1920,43 @@ fn tool_call_from_item(item: &Value, status: ToolCallStatus) -> Option<ToolCall>
     let kind = item.get("type").and_then(Value::as_str)?;
     let id = item.get("id").and_then(Value::as_str)?.to_owned();
     match kind {
+        "collabAgentToolCall" | "subAgentActivity" => {
+            let action = match item["tool"].as_str().or_else(|| item["kind"].as_str()) {
+                Some("spawnAgent" | "started") => "启动",
+                Some("sendInput" | "sendMessage" | "interacted") => "发送消息",
+                Some("followupTask") => "追加任务",
+                Some("resumeAgent") => "恢复",
+                Some("wait") => "等待结果",
+                Some("closeAgent") => "关闭",
+                Some("listAgents") => "查看列表",
+                Some("interruptAgent" | "interrupted") => "中断",
+                Some("completed") => "完成",
+                _ => "执行任务",
+            };
+            let mut title = action.to_owned();
+            for key in ["agentPath", "model"] {
+                if let Some(value) = item[key].as_str().filter(|v| !v.is_empty()) {
+                    title.push_str(" · ");
+                    title.push_str(value);
+                }
+            }
+            let mut call = ToolCall::new(id, title)
+                .name("codex/subagent".to_owned())
+                .status(status);
+            let mut input = serde_json::Map::new();
+            for key in ["prompt", "model", "agentPath", "agentThreadId", "kind"] {
+                if let Some(value) = item[key].as_str().filter(|s| !s.is_empty()) {
+                    input.insert(key.to_owned(), json!(value));
+                }
+            }
+            if !input.is_empty() {
+                call = call.raw_input(Value::Object(input));
+            }
+            if let Some(states) = item["agentsStates"].as_object().filter(|v| !v.is_empty()) {
+                call = call.raw_output(json!(states));
+            }
+            Some(call)
+        }
         "commandExecution" => {
             let command = item
                 .get("command")
@@ -2037,7 +2076,9 @@ fn tool_update_from_completed_item(item: &Value) -> Option<ToolCallUpdate> {
             }
             Some(ToolCallUpdate::new(ToolCallId::new(id), fields))
         }
-        "mcpToolCall" => tool_call_from_item(item, status).map(Into::into),
+        "mcpToolCall" | "collabAgentToolCall" | "subAgentActivity" => {
+            tool_call_from_item(item, status).map(Into::into)
+        }
         "webSearch" => Some(ToolCallUpdate::new(
             ToolCallId::new(id),
             ToolCallUpdateFields::new().status(status),
@@ -2106,6 +2147,44 @@ mod tests {
                 r#""YI_CODE_SESSION_ID"="chat-42", "YI_CODE_WORKSPACE_ID"="workspace-42"}, enabled=true}"#,
             ),
         );
+    }
+
+    #[test]
+    fn native_subagent_actions_survive_completion_and_replay() {
+        for item in [
+            json!({"type":"collabAgentToolCall", "id":"agent-call", "tool":"spawnAgent", "model":"model-a", "prompt":"检查实现", "status":"completed","agentsStates":{"child":{"status":"pendingInit","message":null}}}),
+            json!({"type":"collabAgentToolCall", "id":"agent-close", "tool":"closeAgent", "status":"completed","agentsStates":{"child":{"status":"completed","message":"实现已核对"}}}),
+            json!({"type":"subAgentActivity", "id":"activity", "kind":"completed", "agentPath":"/review", "agentThreadId":"child"}),
+        ] {
+            let call = tool_call_from_item(&item, ToolCallStatus::InProgress).unwrap();
+            assert_eq!(call.name.as_deref(), Some("codex/subagent"));
+            let update = tool_update_from_completed_item(&item).unwrap();
+            assert_eq!(update.tool_call_id, call.tool_call_id);
+            assert_eq!(update.fields.status, Some(ToolCallStatus::Completed));
+            if item["tool"] == "spawnAgent" {
+                assert_eq!(
+                    update.fields.raw_input.as_ref().unwrap()["model"],
+                    "model-a"
+                );
+            }
+            if item["tool"] == "closeAgent" {
+                assert_eq!(
+                    update.fields.raw_output.as_ref().unwrap()["child"]["message"],
+                    "实现已核对"
+                );
+            }
+            let (events, received) = async_channel::unbounded();
+            replay_turn(&json!({"items":[item]}), &events);
+            let Event::Update(replayed) = received.try_recv().unwrap() else {
+                panic!("缺少回放事件")
+            };
+            let SessionUpdate::ToolCall(replayed) = *replayed else {
+                panic!("应回放一次工具调用")
+            };
+            assert_eq!(call.name, replayed.name);
+            assert_eq!(call.title, replayed.title);
+            assert!(received.try_recv().is_err());
+        }
     }
 
     #[test]
@@ -2490,6 +2569,7 @@ mod tests {
             permission_mode: None,
             bot_id: None,
             helper_for: None,
+            allow_delegation: false,
             side_chat: false,
         };
         let (conn, rx) = acp::Connection::open(task, temp.path().to_path_buf(), None)?;

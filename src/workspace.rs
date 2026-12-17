@@ -19,6 +19,7 @@ pub enum Command {
     RefreshGit,
     Add(PathBuf, Option<String>),
     RenameProject(usize, String),
+    DeleteProject(usize),
     ReorderProject(usize, usize),
     ReorderWorkspace(usize, usize, usize),
     ReorderSession(String, String, String),
@@ -56,8 +57,11 @@ pub enum Command {
     GitFetch(String),
     GitPull(String),
     GitPush(String),
+    #[cfg_attr(not(test), allow(dead_code))]
     Review(String),
+    #[cfg_attr(not(test), allow(dead_code))]
     Commit(git::Review, String),
+    QuickCommit(String, String),
     Archive(String, bool),
     ArchiveSessions(Vec<String>, bool),
     ArchiveWithResults {
@@ -66,6 +70,7 @@ pub enum Command {
         automatic: bool,
     },
     RenameSession(String, String),
+    PromoteSideChat(String),
     Delete(String),
     DeleteSessions(Vec<String>),
     SaveAcp(String, SavedSession, uuid::Uuid),
@@ -134,6 +139,7 @@ impl Backend {
                 | Command::GitPull(_)
                 | Command::GitPush(_)
                 | Command::Commit(..)
+                | Command::QuickCommit(..)
         );
         let result = self.apply(cmd);
         let workspace_changed = self.view.library.workspace().map(|w| &w.id)
@@ -200,6 +206,11 @@ impl Backend {
             Command::RenameProject(project, name) => {
                 self.store.rename_project(project, name)?;
                 self.set_notice("项目已重命名");
+            }
+            Command::DeleteProject(project) => {
+                self.store.delete_project(project)?;
+                self.local();
+                self.set_notice("项目已删除");
             }
             Command::ReorderProject(from, to) => self.store.reorder_project(from, to)?,
             Command::ReorderWorkspace(project, from, to) => {
@@ -384,6 +395,12 @@ impl Backend {
                 );
                 self.set_notice(format!("已提交 · {}", git::commit(&review, &message)?));
             }
+            Command::QuickCommit(slug, message) => {
+                self.view.notice.clear();
+                let dir = self.checked_git_dir(&slug)?;
+                let review = git::review(&dir)?;
+                self.set_notice(format!("已提交 · {}", git::commit(&review, &message)?));
+            }
             Command::Archive(slug, archived) => {
                 self.store.archive(&slug, archived)?;
                 self.local();
@@ -418,6 +435,10 @@ impl Backend {
             Command::RenameSession(slug, name) => {
                 self.store.rename_session(&slug, name)?;
                 self.set_notice("会话已重命名");
+            }
+            Command::PromoteSideChat(slug) => {
+                self.store.promote_side_chat(&slug)?;
+                self.set_notice("已转为常规会话");
             }
             Command::Delete(slug) => {
                 self.store.delete_session(&slug)?;
