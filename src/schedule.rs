@@ -1,0 +1,1065 @@
+use crate::agent::Agent;
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, TimeZone, Timelike};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeSet,
+    io::Write,
+    path::{Path, PathBuf},
+};
+use uuid::Uuid;
+
+const FILE_NAME: &str = "schedules.json";
+pub const MAX_NAME_CHARS: usize = 80;
+pub const MAX_PROMPT_BYTES: usize = 1024 * 1024;
+pub const MAX_RUN_HISTORY: usize = 30;
+pub const MIN_INTERVAL_MINUTES: u32 = 1;
+pub const MAX_INTERVAL_MINUTES: u32 = 10_080; // 7 days
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ScheduleTrigger {
+    Once {
+        /// RFC3339 timestamp with timezone offset
+        at: String,
+    },
+    Interval {
+        every_minutes: u32,
+    },
+    Daily {
+        hour: u8,
+        minute: u8,
+    },
+    Weekly {
+        /// ISO weekdays: 1 = Mon .. 7 = Sun
+        days: Vec<u8>,
+        hour: u8,
+        minute: u8,
+    },
+    Cron {
+        /// Standard 5-field cron: "min hour dom month dow"
+        expression: String,
+    },
+}
+
+impl ScheduleTrigger {
+    pub fn normalize(self) -> Result<Self> {
+        match self {
+            Self::Once { at } => {
+                let dt = parse_local_datetime(&at)?;
+                Ok(Self::Once {
+                    at: dt.to_rfc3339(),
+                })
+            }
+            Self::Interval { every_minutes } => {
+                ensure!(
+                    (MIN_INTERVAL_MINUTES..=MAX_INTERVAL_MINUTES).contains(&every_minutes),
+                    "间隔分钟数需在 {MIN_INTERVAL_MINUTES} 至 {MAX_INTERVAL_MINUTES} 之间"
+                );
+                Ok(Self::Interval { every_minutes })
+            }
+            Self::Daily { hour, minute } => {
+                ensure!(hour <= 23 && minute <= 59, "时间需在 00:00 至 23:59 之间");
+                Ok(Self::Daily { hour, minute })
+            }
+            Self::Weekly { days, hour, minute } => {
+                ensure!(hour <= 23 && minute <= 59, "时间需在 00:00 至 23:59 之间");
+                let mut set = BTreeSet::new();
+                for d in days {
+                    ensure!((1..=7).contains(&d), "星期几需在 1（周一）至 7（周日）之间");
+                    set.insert(d);
+                }
+                ensure!(!set.is_empty(), "请至少选择一个星期");
+                Ok(Self::Weekly {
+                    days: set.into_iter().collect(),
+                    hour,
+                    minute,
+                })
+            }
+            Self::Cron { expression } => {
+                let trimmed = expression.split_whitespace().collect::<Vec<_>>().join(" ");
+                CronExpr::parse(&trimmed)?;
+                Ok(Self::Cron {
+                    expression: trimmed,
+                })
+            }
+        }
+    }
+
+    pub fn next_after(&self, from: DateTime<Local>) -> Result<Option<DateTime<Local>>> {
+        match self {
+            Self::Once { at } => {
+                let dt = parse_local_datetime(at)?;
+                Ok((dt > from).then_some(dt))
+            }
+            Self::Interval { every_minutes } => {
+                ensure!(
+                    (MIN_INTERVAL_MINUTES..=MAX_INTERVAL_MINUTES).contains(every_minutes),
+                    "间隔分钟数无效"
+                );
+                Ok(Some(from + Duration::minutes(i64::from(*every_minutes))))
+            }
+            Self::Daily { hour, minute } => {
+                ensure!(*hour <= 23 && *minute <= 59, "时间无效");
+                let today = from.date_naive();
+                for offset in 0..=2 {
+                    if let Some(date) = today.checked_add_days(chrono::Days::new(offset))
+                        && let Some(candidate) = local_datetime(date, *hour, *minute)
+                        && candidate > from
+                    {
+                        return Ok(Some(candidate));
+                    }
+                }
+                Ok(None)
+            }
+            Self::Weekly { days, hour, minute } => {
+                ensure!(*hour <= 23 && *minute <= 59, "时间无效");
+                ensure!(!days.is_empty(), "未选择星期");
+                let today = from.date_naive();
+                for offset in 0..=8 {
+                    if let Some(date) = today.checked_add_days(chrono::Days::new(offset)) {
+                        let iso = date.weekday().number_from_monday() as u8;
+                        if days.contains(&iso)
+                            && let Some(candidate) = local_datetime(date, *hour, *minute)
+                            && candidate > from
+                        {
+                            return Ok(Some(candidate));
+                        }
+                    }
+                }
+                Ok(None)
+            }
+            Self::Cron { expression } => {
+                let expr = CronExpr::parse(expression)?;
+                Ok(expr.next_after(from))
+            }
+        }
+    }
+
+    pub fn summary(&self) -> String {
+        match self {
+            Self::Once { at } => match parse_local_datetime(at) {
+                Ok(dt) => format!("一次性 · {}", dt.format("%Y-%m-%d %H:%M")),
+                Err(_) => format!("一次性 · {at}"),
+            },
+            Self::Interval { every_minutes } => {
+                if *every_minutes >= 60 && *every_minutes % 60 == 0 {
+                    let hours = every_minutes / 60;
+                    if hours >= 24 && hours % 24 == 0 {
+                        format!("每 {} 天", hours / 24)
+                    } else {
+                        format!("每 {hours} 小时")
+                    }
+                } else {
+                    format!("每 {every_minutes} 分钟")
+                }
+            }
+            Self::Daily { hour, minute } => format!("每天 {:02}:{:02}", hour, minute),
+            Self::Weekly { days, hour, minute } => {
+                let label = format_weekdays(days);
+                format!("每{label} {:02}:{:02}", hour, minute)
+            }
+            Self::Cron { expression } => format!("Cron · {expression}"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ScheduleTarget {
+    Agent {
+        workspace_id: String,
+        agent: Agent,
+        #[serde(default)]
+        reuse_session: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+    },
+    Bot {
+        workspace_id: String,
+        bot_id: Uuid,
+        #[serde(default)]
+        reuse_session: bool,
+    },
+    Session {
+        session_id: String,
+    },
+    Group {
+        group_id: Uuid,
+    },
+}
+
+impl ScheduleTarget {
+    pub fn allows_empty_prompt(&self) -> bool {
+        matches!(self, Self::Bot { .. })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunSource {
+    Scheduled,
+    Manual,
+}
+
+impl RunSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Scheduled => "定时触发",
+            Self::Manual => "手动触发",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunStatus {
+    Launched,
+    Skipped,
+    Failed,
+}
+
+impl RunStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Launched => "已触发",
+            Self::Skipped => "已跳过",
+            Self::Failed => "失败",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleRun {
+    pub id: Uuid,
+    pub started_at: String,
+    pub source: RunSource,
+    pub status: RunStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    #[serde(default)]
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduledTask {
+    pub id: Uuid,
+    pub name: String,
+    pub enabled: bool,
+    pub trigger: ScheduleTrigger,
+    pub target: ScheduleTarget,
+    #[serde(default)]
+    pub prompt: String,
+    #[serde(default)]
+    pub catch_up: bool,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_run_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_session_id: Option<String>,
+    #[serde(default)]
+    pub runs: Vec<ScheduleRun>,
+}
+
+impl ScheduledTask {
+    pub fn last_run(&self) -> Option<&ScheduleRun> {
+        self.runs.first()
+    }
+
+    pub fn last_failed(&self) -> bool {
+        self.last_run()
+            .is_some_and(|run| run.status == RunStatus::Failed)
+    }
+
+    pub fn recompute_next(&mut self, now: DateTime<Local>) -> Result<()> {
+        if !self.enabled {
+            self.next_run_at = None;
+            return Ok(());
+        }
+        let next = self.trigger.next_after(now)?;
+        self.next_run_at = next.map(|dt| dt.to_rfc3339());
+        if self.next_run_at.is_none() && matches!(self.trigger, ScheduleTrigger::Once { .. }) {
+            self.enabled = false;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ScheduleDraft {
+    pub id: Option<Uuid>,
+    pub name: String,
+    pub enabled: bool,
+    pub trigger: ScheduleTrigger,
+    pub target: ScheduleTarget,
+    pub prompt: String,
+    pub catch_up: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct ScheduleFile {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    tasks: Vec<ScheduledTask>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ScheduleStore {
+    tasks: Vec<ScheduledTask>,
+}
+
+impl ScheduleStore {
+    pub fn file_path(dir: &Path) -> PathBuf {
+        dir.join(FILE_NAME)
+    }
+
+    pub fn load(dir: &Path) -> Result<Self> {
+        let path = Self::file_path(dir);
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let file: ScheduleFile = crate::command::read_json(&path)
+            .with_context(|| format!("读取定时任务文件失败：{}", path.display()))?;
+        Ok(Self { tasks: file.tasks })
+    }
+
+    pub fn save(&self, dir: &Path) -> Result<()> {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("创建数据目录失败：{}", dir.display()))?;
+        let file = ScheduleFile {
+            version: 1,
+            tasks: self.tasks.clone(),
+        };
+        let bytes = serde_json::to_vec_pretty(&file).context("序列化定时任务失败")?;
+        let mut temp = tempfile::NamedTempFile::new_in(dir)
+            .with_context(|| format!("创建临时定时任务文件失败：{}", dir.display()))?;
+        temp.write_all(&bytes)?;
+        temp.as_file().sync_all()?;
+        temp.persist(Self::file_path(dir))
+            .map_err(|err| err.error)
+            .context("保存定时任务文件失败")?;
+        Ok(())
+    }
+
+    pub fn tasks(&self) -> &[ScheduledTask] {
+        &self.tasks
+    }
+
+    pub fn get(&self, id: Uuid) -> Option<&ScheduledTask> {
+        self.tasks.iter().find(|t| t.id == id)
+    }
+
+    pub fn has_recent_failure(&self) -> bool {
+        self.tasks.iter().any(ScheduledTask::last_failed)
+    }
+
+    pub fn upsert(&mut self, draft: ScheduleDraft, now: DateTime<Local>) -> Result<ScheduledTask> {
+        let name = draft.name.trim().to_owned();
+        ensure!(!name.is_empty(), "任务名称不能为空");
+        ensure!(
+            name.chars().count() <= MAX_NAME_CHARS,
+            "任务名称不能超过 {MAX_NAME_CHARS} 个字符"
+        );
+        let prompt = draft.prompt.trim().to_owned();
+        ensure!(prompt.len() <= MAX_PROMPT_BYTES, "提示词不能超过 1 MiB");
+        if !draft.target.allows_empty_prompt() {
+            ensure!(!prompt.is_empty(), "请填写任务提示词");
+        }
+        let trigger = draft.trigger.normalize()?;
+        if draft.enabled && matches!(trigger, ScheduleTrigger::Once { .. }) {
+            ensure!(
+                trigger.next_after(now)?.is_some(),
+                "一次性定时任务的触发时间必须晚于当前时间"
+            );
+        }
+
+        let now_str = now.to_rfc3339();
+        if let Some(id) = draft.id {
+            let existing = self
+                .tasks
+                .iter_mut()
+                .find(|t| t.id == id)
+                .with_context(|| format!("找不到定时任务 {id}"))?;
+            let target_changed = existing.target != draft.target;
+            existing.name = name;
+            existing.enabled = draft.enabled;
+            existing.trigger = trigger;
+            existing.target = draft.target;
+            existing.prompt = prompt;
+            existing.catch_up = draft.catch_up;
+            existing.updated_at = now_str;
+            if target_changed {
+                existing.last_session_id = None;
+            }
+            existing.recompute_next(now)?;
+            Ok(existing.clone())
+        } else {
+            let mut task = ScheduledTask {
+                id: Uuid::new_v4(),
+                name,
+                enabled: draft.enabled,
+                trigger,
+                target: draft.target,
+                prompt,
+                catch_up: draft.catch_up,
+                created_at: now_str.clone(),
+                updated_at: now_str,
+                next_run_at: None,
+                last_run_at: None,
+                last_session_id: None,
+                runs: Vec::new(),
+            };
+            task.recompute_next(now)?;
+            self.tasks.insert(0, task.clone());
+            Ok(task)
+        }
+    }
+
+    pub fn set_enabled(
+        &mut self,
+        id: Uuid,
+        enabled: bool,
+        now: DateTime<Local>,
+    ) -> Result<ScheduledTask> {
+        let task = self
+            .tasks
+            .iter_mut()
+            .find(|t| t.id == id)
+            .with_context(|| format!("找不到定时任务 {id}"))?;
+        if enabled && matches!(task.trigger, ScheduleTrigger::Once { .. }) {
+            ensure!(
+                task.trigger.next_after(now)?.is_some(),
+                "该一次性定时任务的触发时间已过，请编辑新的时间后再启用"
+            );
+        }
+        task.enabled = enabled;
+        task.updated_at = now.to_rfc3339();
+        task.recompute_next(now)?;
+        Ok(task.clone())
+    }
+
+    pub fn delete(&mut self, id: Uuid) -> Result<ScheduledTask> {
+        let index = self
+            .tasks
+            .iter()
+            .position(|t| t.id == id)
+            .with_context(|| format!("找不到定时任务 {id}"))?;
+        Ok(self.tasks.remove(index))
+    }
+
+    /// Reconcile schedules on app startup:
+    /// - Enabled tasks with missing `next_run_at` get computed.
+    /// - Enabled tasks whose `next_run_at <= now`:
+    ///   - If `catch_up` is true, trigger once and advance `next_run_at` past `now`.
+    ///   - If `catch_up` is false, skip missed slots (no storm) and advance `next_run_at` past `now`.
+    ///
+    /// Returns `(changed, catch_up_task_ids)`.
+    pub fn reconcile_on_startup(&mut self, now: DateTime<Local>) -> (bool, Vec<Uuid>) {
+        let mut changed = false;
+        let mut to_run = Vec::new();
+        for task in &mut self.tasks {
+            if !task.enabled {
+                if task.next_run_at.is_some() {
+                    task.next_run_at = None;
+                    changed = true;
+                }
+                continue;
+            }
+            let due = task
+                .next_run_at
+                .as_deref()
+                .and_then(|s| parse_local_datetime(s).ok());
+            match due {
+                Some(dt) if dt <= now => {
+                    changed = true;
+                    if task.catch_up {
+                        to_run.push(task.id);
+                        task.last_run_at = Some(now.to_rfc3339());
+                    }
+                    advance_after_fire(task, now);
+                }
+                None => {
+                    changed = true;
+                    advance_after_fire(task, now);
+                }
+                Some(_) => {}
+            }
+        }
+        (changed, to_run)
+    }
+
+    /// Advance all due enabled tasks at `now` and return their IDs to execute.
+    pub fn take_due(&mut self, now: DateTime<Local>) -> Vec<Uuid> {
+        let mut due_ids = Vec::new();
+        for task in &mut self.tasks {
+            if !task.enabled {
+                continue;
+            }
+            let Some(next) = task
+                .next_run_at
+                .as_deref()
+                .and_then(|s| parse_local_datetime(s).ok())
+            else {
+                advance_after_fire(task, now);
+                continue;
+            };
+            if next <= now {
+                due_ids.push(task.id);
+                task.last_run_at = Some(now.to_rfc3339());
+                advance_after_fire(task, now);
+            }
+        }
+        due_ids
+    }
+
+    pub fn record_run(
+        &mut self,
+        id: Uuid,
+        run: ScheduleRun,
+        update_last_session: Option<String>,
+    ) -> bool {
+        let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) else {
+            return false;
+        };
+        task.last_run_at = Some(run.started_at.clone());
+        if let Some(slug) = update_last_session {
+            task.last_session_id = Some(slug);
+        }
+        task.runs.insert(0, run);
+        if task.runs.len() > MAX_RUN_HISTORY {
+            task.runs.truncate(MAX_RUN_HISTORY);
+        }
+        true
+    }
+}
+
+fn advance_after_fire(task: &mut ScheduledTask, now: DateTime<Local>) {
+    match task.trigger.next_after(now) {
+        Ok(Some(next)) => {
+            task.next_run_at = Some(next.to_rfc3339());
+        }
+        Ok(None) | Err(_) => {
+            task.next_run_at = None;
+            if matches!(task.trigger, ScheduleTrigger::Once { .. }) {
+                task.enabled = false;
+            }
+        }
+    }
+}
+
+/// Parse RFC3339 or local formats like `YYYY-MM-DD HH:MM`, `YYYY-MM-DDTHH:MM`, `YYYY-MM-DD HH:MM:SS`.
+pub fn parse_local_datetime(raw: &str) -> Result<DateTime<Local>> {
+    let trimmed = raw.trim();
+    ensure!(!trimmed.is_empty(), "请输入触发时间");
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Ok(dt.with_timezone(&Local));
+    }
+    for fmt in [
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %H:%M",
+        "%Y-%m-%dT%H:%M",
+        "%Y/%m/%d %H:%M:%S",
+        "%Y/%m/%d %H:%M",
+    ] {
+        if let Ok(naive) = NaiveDateTime::parse_from_str(trimmed, fmt) {
+            return Local
+                .from_local_datetime(&naive)
+                .earliest()
+                .ok_or_else(|| anyhow!("无法解析本地时间：{trimmed}"));
+        }
+    }
+    bail!("时间格式无效，请使用 YYYY-MM-DD HH:MM 或 RFC3339 格式")
+}
+
+/// Parse `HH:MM` (24-hour).
+pub fn parse_hhmm(raw: &str) -> Result<(u8, u8)> {
+    let trimmed = raw.trim();
+    let (h, m) = trimmed
+        .split_once(':')
+        .with_context(|| format!("时间格式无效「{trimmed}」，请使用 HH:MM（如 09:30）"))?;
+    let hour: u8 = h
+        .trim()
+        .parse()
+        .with_context(|| format!("小时无效：「{h}」"))?;
+    let minute: u8 = m
+        .trim()
+        .parse()
+        .with_context(|| format!("分钟无效：「{m}」"))?;
+    ensure!(hour <= 23 && minute <= 59, "时间需在 00:00 至 23:59 之间");
+    Ok((hour, minute))
+}
+
+/// Parse comma-separated weekdays (`1..=7`, `mon..sun`, `周一..周日`).
+pub fn parse_weekdays(raw: &str) -> Result<Vec<u8>> {
+    let mut set = BTreeSet::new();
+    for token in raw.split([',', '，', '、', ' ']) {
+        let token = token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let day = match token.to_ascii_lowercase().as_str() {
+            "1" | "mon" | "monday" | "周一" | "星期一" | "一" => 1,
+            "2" | "tue" | "tues" | "tuesday" | "周二" | "星期二" | "二" => 2,
+            "3" | "wed" | "wednesday" | "周三" | "星期三" | "三" => 3,
+            "4" | "thu" | "thur" | "thurs" | "thursday" | "周四" | "星期四" | "四" => 4,
+            "5" | "fri" | "friday" | "周五" | "星期五" | "五" => 5,
+            "6" | "sat" | "saturday" | "周六" | "星期六" | "六" => 6,
+            "7" | "0" | "sun" | "sunday" | "周日" | "周天" | "星期日" | "星期天" | "日" => {
+                7
+            }
+            _ => bail!("无法识别的星期：「{token}」，请使用 1-7 或 周一至周日"),
+        };
+        set.insert(day);
+    }
+    ensure!(!set.is_empty(), "请至少选择一个星期");
+    Ok(set.into_iter().collect())
+}
+
+pub fn format_weekdays(days: &[u8]) -> String {
+    let mut sorted: Vec<u8> = days.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    if sorted == [1, 2, 3, 4, 5] {
+        return "工作日".into();
+    }
+    if sorted == [6, 7] {
+        return "周末".into();
+    }
+    if sorted == [1, 2, 3, 4, 5, 6, 7] {
+        return "天".into();
+    }
+    let names = sorted
+        .iter()
+        .filter_map(|d| match d {
+            1 => Some("一"),
+            2 => Some("二"),
+            3 => Some("三"),
+            4 => Some("四"),
+            5 => Some("五"),
+            6 => Some("六"),
+            7 => Some("日"),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    format!("周{}", names.join("、"))
+}
+
+pub fn format_local_display(rfc3339: &str) -> String {
+    match parse_local_datetime(rfc3339) {
+        Ok(dt) => dt.format("%Y-%m-%d %H:%M").to_string(),
+        Err(_) => rfc3339.to_owned(),
+    }
+}
+
+pub fn format_relative_next(next_rfc3339: &str, now: DateTime<Local>) -> String {
+    let Ok(dt) = parse_local_datetime(next_rfc3339) else {
+        return next_rfc3339.to_owned();
+    };
+    let diff = dt.signed_duration_since(now);
+    let secs = diff.num_seconds();
+    if secs <= 0 {
+        return "即将执行".into();
+    }
+    if secs < 60 {
+        return format!("{secs} 秒后");
+    }
+    let mins = (secs + 30) / 60;
+    if mins < 60 {
+        return format!("{mins} 分钟后");
+    }
+    let hours = mins / 60;
+    let rem_mins = mins % 60;
+    if hours < 24 {
+        if rem_mins == 0 {
+            return format!("{hours} 小时后");
+        }
+        return format!("{hours} 小时 {rem_mins} 分钟后");
+    }
+    let today = now.date_naive();
+    let date = dt.date_naive();
+    if Some(date) == today.succ_opt() {
+        return format!("明天 {}", dt.format("%H:%M"));
+    }
+    let days = (date - today).num_days();
+    if days <= 7 {
+        return format!("{days} 天后 {}", dt.format("%H:%M"));
+    }
+    dt.format("%Y-%m-%d %H:%M").to_string()
+}
+
+fn local_datetime(date: NaiveDate, hour: u8, minute: u8) -> Option<DateTime<Local>> {
+    let naive = date.and_hms_opt(u32::from(hour), u32::from(minute), 0)?;
+    Local.from_local_datetime(&naive).earliest()
+}
+
+/// Standard 5-field cron expression: `minute hour day-of-month month day-of-week`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CronExpr {
+    minutes: u64,
+    hours: u32,
+    dom: u32,
+    dom_wildcard: bool,
+    months: u16,
+    dow: u8,
+    dow_wildcard: bool,
+}
+
+impl CronExpr {
+    pub fn parse(input: &str) -> Result<Self> {
+        let fields: Vec<&str> = input.split_whitespace().collect();
+        ensure!(
+            fields.len() == 5,
+            "Cron 表达式需要 5 个字段（分 时 日 月 周），例如「0 9 * * 1-5」"
+        );
+        let (minutes, _) = parse_cron_field(fields[0], 0, 59, false, "分钟")?;
+        let (hours, _) = parse_cron_field(fields[1], 0, 23, false, "小时")?;
+        let (dom, dom_wildcard) = parse_cron_field(fields[2], 1, 31, false, "日期")?;
+        let (months, _) = parse_cron_field(fields[3], 1, 12, false, "月份")?;
+        let (dow, dow_wildcard) = parse_cron_field(fields[4], 0, 7, true, "星期")?;
+
+        Ok(Self {
+            minutes,
+            hours: hours as u32,
+            dom: dom as u32,
+            dom_wildcard,
+            months: months as u16,
+            dow: dow as u8,
+            dow_wildcard,
+        })
+    }
+
+    fn matches_day(&self, date: NaiveDate) -> bool {
+        let d_bit = 1u32 << date.day();
+        let dom_ok = (self.dom & d_bit) != 0;
+        let w_bit = 1u8 << date.weekday().num_days_from_sunday();
+        let dow_ok = (self.dow & w_bit) != 0;
+        match (self.dom_wildcard, self.dow_wildcard) {
+            (true, true) => true,
+            (false, true) => dom_ok,
+            (true, false) => dow_ok,
+            (false, false) => dom_ok || dow_ok,
+        }
+    }
+
+    pub fn next_after(&self, from: DateTime<Local>) -> Option<DateTime<Local>> {
+        let start = (from + Duration::minutes(1))
+            .with_second(0)?
+            .with_nanosecond(0)?;
+        let max_year = start.year() + 5;
+        let mut year = start.year();
+        let mut month = start.month();
+        let mut day = start.day();
+        let mut hour = start.hour();
+        let mut minute = start.minute();
+
+        while year <= max_year {
+            if (self.months & (1u16 << month)) == 0 {
+                if month == 12 {
+                    year += 1;
+                    month = 1;
+                } else {
+                    month += 1;
+                }
+                day = 1;
+                hour = 0;
+                minute = 0;
+                continue;
+            }
+            let Some(date) = NaiveDate::from_ymd_opt(year, month, day) else {
+                if month == 12 {
+                    year += 1;
+                    month = 1;
+                } else {
+                    month += 1;
+                }
+                day = 1;
+                hour = 0;
+                minute = 0;
+                continue;
+            };
+            if !self.matches_day(date) {
+                let next_date = date.succ_opt()?;
+                year = next_date.year();
+                month = next_date.month();
+                day = next_date.day();
+                hour = 0;
+                minute = 0;
+                continue;
+            }
+            let mut found_hour = None;
+            for h in hour..=23 {
+                if (self.hours & (1u32 << h)) != 0 {
+                    let m_start = if h == hour { minute } else { 0 };
+                    let mut found_min = None;
+                    for m in m_start..=59 {
+                        if (self.minutes & (1u64 << m)) != 0 {
+                            found_min = Some(m);
+                            break;
+                        }
+                    }
+                    if let Some(m) = found_min {
+                        found_hour = Some((h, m));
+                        break;
+                    }
+                }
+            }
+            if let Some((h, m)) = found_hour {
+                if let Some(dt) = local_datetime(date, h as u8, m as u8)
+                    && dt > from
+                {
+                    return Some(dt);
+                }
+                // Handle rare DST gap by advancing 1 minute
+                minute = m + 1;
+                hour = h;
+                if minute >= 60 {
+                    minute = 0;
+                    hour += 1;
+                }
+                if hour >= 24 {
+                    let next_date = date.succ_opt()?;
+                    year = next_date.year();
+                    month = next_date.month();
+                    day = next_date.day();
+                    hour = 0;
+                    minute = 0;
+                }
+                continue;
+            }
+            let next_date = date.succ_opt()?;
+            year = next_date.year();
+            month = next_date.month();
+            day = next_date.day();
+            hour = 0;
+            minute = 0;
+        }
+        None
+    }
+}
+
+fn parse_cron_field(raw: &str, min: u8, max: u8, is_dow: bool, label: &str) -> Result<(u64, bool)> {
+    ensure!(!raw.is_empty(), "Cron {label}字段为空");
+    let wildcard = raw == "*";
+    let mut mask = 0u64;
+    for part in raw.split(',') {
+        ensure!(!part.is_empty(), "Cron {label}字段包含空项");
+        let (range_part, step) = match part.split_once('/') {
+            Some((left, right)) => {
+                let s: u8 = right
+                    .parse()
+                    .with_context(|| format!("Cron {label}步长无效：「{right}」"))?;
+                ensure!(s >= 1, "Cron {label}步长必须大于 0");
+                (left, s)
+            }
+            None => (part, 1),
+        };
+        let (start, end) = if range_part == "*" {
+            (min, if is_dow { 6 } else { max })
+        } else if let Some((a, b)) = range_part.split_once('-') {
+            let start = parse_cron_atom(a, min, max, label)?;
+            let end = parse_cron_atom(b, min, max, label)?;
+            ensure!(
+                start <= end,
+                "Cron {label}范围起点大于终点：「{range_part}」"
+            );
+            (start, end)
+        } else {
+            let val = parse_cron_atom(range_part, min, max, label)?;
+            let end = if part.contains('/') {
+                if is_dow { 6 } else { max }
+            } else {
+                val
+            };
+            (val, end)
+        };
+        let mut v = start;
+        while v <= end {
+            let bit = if is_dow && v == 7 { 0 } else { v };
+            mask |= 1u64 << bit;
+            match v.checked_add(step) {
+                Some(next) => v = next,
+                None => break,
+            }
+        }
+    }
+    ensure!(mask != 0, "Cron {label}字段未匹配任何值");
+    Ok((mask, wildcard))
+}
+
+fn parse_cron_atom(raw: &str, min: u8, max: u8, label: &str) -> Result<u8> {
+    let val: u8 = raw
+        .parse()
+        .with_context(|| format!("Cron {label}数值无效：「{raw}」"))?;
+    ensure!(
+        (min..=max).contains(&val),
+        "Cron {label}需在 {min} 至 {max} 之间，实际为 {val}"
+    );
+    Ok(val)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dt(y: i32, m: u32, d: u32, hh: u32, mm: u32, ss: u32) -> DateTime<Local> {
+        let naive = NaiveDate::from_ymd_opt(y, m, d)
+            .unwrap()
+            .and_hms_opt(hh, mm, ss)
+            .unwrap();
+        Local.from_local_datetime(&naive).earliest().unwrap()
+    }
+
+    #[test]
+    fn cron_weekday_morning() {
+        let expr = CronExpr::parse("0 9 * * 1-5").unwrap();
+        // 2026-12-19 is Saturday
+        let sat = dt(2026, 12, 19, 10, 0, 0);
+        let next = expr.next_after(sat).unwrap();
+        assert_eq!(next, dt(2026, 12, 21, 9, 0, 0)); // Monday
+    }
+
+    #[test]
+    fn cron_step_and_sunday_7() {
+        let expr = CronExpr::parse("*/15 8-10 * * 7").unwrap();
+        // 2026-12-19 is Saturday -> Sunday 2026-12-20 08:00
+        let sat = dt(2026, 12, 19, 23, 50, 0);
+        assert_eq!(expr.next_after(sat).unwrap(), dt(2026, 12, 20, 8, 0, 0));
+        assert_eq!(
+            expr.next_after(dt(2026, 12, 20, 8, 0, 0)).unwrap(),
+            dt(2026, 12, 20, 8, 15, 0)
+        );
+    }
+
+    #[test]
+    fn cron_leap_year_feb_29() {
+        let expr = CronExpr::parse("30 12 29 2 *").unwrap();
+        let now = dt(2026, 12, 19, 0, 0, 0);
+        assert_eq!(expr.next_after(now).unwrap(), dt(2028, 2, 29, 12, 30, 0));
+    }
+
+    #[test]
+    fn cron_invalid_rejected() {
+        assert!(CronExpr::parse("0 9 * *").is_err());
+        assert!(CronExpr::parse("60 9 * * *").is_err());
+        assert!(CronExpr::parse("0 24 * * *").is_err());
+        assert!(CronExpr::parse("*/0 * * * *").is_err());
+        assert!(CronExpr::parse("10-5 * * * *").is_err());
+    }
+
+    #[test]
+    fn trigger_daily_and_weekly() {
+        let daily = ScheduleTrigger::Daily {
+            hour: 9,
+            minute: 30,
+        };
+        assert_eq!(
+            daily.next_after(dt(2026, 12, 19, 9, 29, 59)).unwrap(),
+            Some(dt(2026, 12, 19, 9, 30, 0))
+        );
+        assert_eq!(
+            daily.next_after(dt(2026, 12, 19, 9, 30, 0)).unwrap(),
+            Some(dt(2026, 12, 20, 9, 30, 0))
+        );
+
+        let weekly = ScheduleTrigger::Weekly {
+            days: vec![1, 3, 5],
+            hour: 18,
+            minute: 0,
+        };
+        // Saturday 2026-12-19 -> Monday 2026-12-21
+        assert_eq!(
+            weekly.next_after(dt(2026, 12, 19, 12, 0, 0)).unwrap(),
+            Some(dt(2026, 12, 21, 18, 0, 0))
+        );
+    }
+
+    #[test]
+    fn store_roundtrip_due_and_catch_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ScheduleStore::default();
+        let t0 = dt(2026, 12, 19, 10, 0, 0);
+        let task_once = store
+            .upsert(
+                ScheduleDraft {
+                    id: None,
+                    name: "一次性提醒".into(),
+                    enabled: true,
+                    trigger: ScheduleTrigger::Once {
+                        at: "2026-12-19 10:30".into(),
+                    },
+                    target: ScheduleTarget::Agent {
+                        workspace_id: "scratch".into(),
+                        agent: Agent::CodexChat,
+                        reuse_session: false,
+                        model: None,
+                    },
+                    prompt: "汇总进度".into(),
+                    catch_up: false,
+                },
+                t0,
+            )
+            .unwrap();
+        let task_repeat = store
+            .upsert(
+                ScheduleDraft {
+                    id: None,
+                    name: "每小时巡检".into(),
+                    enabled: true,
+                    trigger: ScheduleTrigger::Interval { every_minutes: 60 },
+                    target: ScheduleTarget::Agent {
+                        workspace_id: "scratch".into(),
+                        agent: Agent::AntigravityChat,
+                        reuse_session: true,
+                        model: None,
+                    },
+                    prompt: "检查构建状态".into(),
+                    catch_up: true,
+                },
+                t0,
+            )
+            .unwrap();
+        store.save(dir.path()).unwrap();
+
+        let mut loaded = ScheduleStore::load(dir.path()).unwrap();
+        assert_eq!(loaded.tasks().len(), 2);
+
+        // Simulate restart 3 hours later: once (catch_up=false) skips & disables; repeat (catch_up=true) runs once and advances.
+        let t1 = dt(2026, 12, 19, 13, 0, 0);
+        let (changed, catch_up_ids) = loaded.reconcile_on_startup(t1);
+        assert!(changed);
+        assert_eq!(catch_up_ids, vec![task_repeat.id]);
+        assert!(!loaded.get(task_once.id).unwrap().enabled);
+        assert_eq!(
+            loaded.get(task_repeat.id).unwrap().next_run_at.as_deref(),
+            Some(dt(2026, 12, 19, 14, 0, 0).to_rfc3339().as_str())
+        );
+
+        // At 14:00, take_due returns task_repeat and advances to 15:00
+        let due = loaded.take_due(dt(2026, 12, 19, 14, 0, 0));
+        assert_eq!(due, vec![task_repeat.id]);
+        assert_eq!(
+            loaded.get(task_repeat.id).unwrap().next_run_at.as_deref(),
+            Some(dt(2026, 12, 19, 15, 0, 0).to_rfc3339().as_str())
+        );
+    }
+
+    #[test]
+    fn parse_weekdays_variants() {
+        assert_eq!(parse_weekdays("1,3,5").unwrap(), vec![1, 3, 5]);
+        assert_eq!(parse_weekdays("周一、周三、周日").unwrap(), vec![1, 3, 7]);
+        assert_eq!(parse_weekdays("mon,fri,sun").unwrap(), vec![1, 5, 7]);
+        assert_eq!(format_weekdays(&[1, 2, 3, 4, 5]), "工作日");
+        assert_eq!(format_weekdays(&[6, 7]), "周末");
+    }
+}

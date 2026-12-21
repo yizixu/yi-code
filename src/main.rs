@@ -13,14 +13,17 @@ mod git;
 mod memory;
 mod notify;
 mod pi_chat;
+mod pi_models;
 mod providers;
 mod question;
+mod schedule;
 mod shells;
 mod store;
 mod stream;
 mod terminal;
 #[cfg(test)]
 mod tests;
+mod tray;
 mod ui;
 mod updater;
 mod workspace;
@@ -52,15 +55,24 @@ fn main() {
         return;
     }
     let dir = default_data_dir();
+    let background = background::is_host();
+    if !background && tray::try_activate_existing_instance(&dir) {
+        return;
+    }
     let lease = match background::Lease::enter(&dir) {
         Ok(Some(lease)) => std::sync::Arc::new(lease),
         Ok(None) => return,
         Err(error) => {
+            if !background && tray::try_activate_existing_instance(&dir) {
+                return;
+            }
             eprintln!("启动工作台失败：{error:#}");
             std::process::exit(1);
         }
     };
-    let background = background::is_host();
+    if !background {
+        notify::init_desktop_notifications(&dir);
+    }
     let host = background.then(|| lease.clone());
     application()
         .with_assets(gpui::assets::AllAssets)
@@ -95,6 +107,7 @@ fn main() {
             .expect("无法打开 GPUI 窗口");
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
+                    tray::shutdown();
                     cx.quit();
                 }
             })

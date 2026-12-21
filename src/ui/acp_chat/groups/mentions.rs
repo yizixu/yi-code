@@ -52,7 +52,7 @@ pub(super) fn mention_trigger(
     let before = &text[..input.cursor()];
     let (head, query) = before.rsplit_once('@')?;
     if query.contains(char::is_whitespace)
-        || head.ends_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | '@'))
+        || (!head.is_empty() && !head.ends_with(char::is_whitespace))
     {
         return None;
     }
@@ -272,19 +272,27 @@ mod tests {
             input.read_with(cx, |input, _| input.value()),
             "@开发 助手 核对"
         );
-        choose("@讨", "enter", cx);
-        assert_eq!(input.read_with(cx, |input, _| input.value()), "@讨论 核对");
-        choose(" @全", "tab", cx);
+        cx.simulate_input("@讨");
+        cx.run_until_parked();
+        workspace.read_with(cx, |ws, _| assert!(!ws.chats.popup.is_open()));
+        cx.simulate_keystrokes("backspace backspace");
+        choose(" @讨", "enter", cx);
+        assert_eq!(input.read_with(cx, |input, _| input.value()), "@讨论 核对 ");
+        choose("@全", "tab", cx);
         assert_eq!(input.read_with(cx, |input, _| input.value()), "@全体 核对 ");
-        cx.simulate_keystrokes("backspace home delete");
+        cx.simulate_keystrokes("backspace home delete end");
         assert_eq!(input.read_with(cx, |input, _| input.value()), "核对");
-        choose("@秘", "tab", cx);
-        assert_eq!(input.read_with(cx, |input, _| input.value()), "@秘书 核对");
+        choose(" @秘", "tab", cx);
+        assert_eq!(input.read_with(cx, |input, _| input.value()), "@秘书 核对 ");
         cx.simulate_keystrokes("home");
         choose("@讨", "enter", cx);
-        assert_eq!(input.read_with(cx, |input, _| input.value()), "@讨论 核对");
+        assert_eq!(input.read_with(cx, |input, _| input.value()), "@讨论 核对 ");
         cx.simulate_keystrokes("ctrl-a");
-        choose("@秘书@开", "tab", cx);
+        cx.simulate_input("@秘书@开");
+        cx.run_until_parked();
+        workspace.read_with(cx, |ws, _| assert!(!ws.chats.popup.is_open()));
+        cx.simulate_keystrokes("ctrl-a");
+        choose("@秘书 @开", "tab", cx);
         assert_eq!(
             input.read_with(cx, |input, _| input.value()),
             "@秘书 @开发 "

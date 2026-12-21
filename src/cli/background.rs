@@ -35,6 +35,7 @@ impl Command {
             Self::Status
             | Self::Catalog { .. }
             | Self::Memory { .. }
+            | Self::Schedule { .. }
             | Self::Provider {
                 action: super::Provider::Models { refresh: false, .. },
             } => true,

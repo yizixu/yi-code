@@ -17,7 +17,6 @@ use gpui::{
         button::{Button as KitButton, *},
         input::{Input, InputEvent, InputState, Textarea, TextareaState},
         menu::{DropdownMenu, PopupMenu, PopupMenuItem},
-        tooltip::Tooltip as KitTooltip,
         *,
     },
     prelude::*,
@@ -29,6 +28,7 @@ use uuid::Uuid;
 mod acp_chat;
 mod appearance;
 mod bots;
+mod browser_pane;
 mod cli_commands;
 mod diagram;
 mod drag_sort;
@@ -40,6 +40,7 @@ mod memory_panel;
 mod navigation;
 mod notices;
 mod review;
+mod schedules;
 mod scripts;
 mod scroll_edges;
 mod settings;
@@ -53,6 +54,7 @@ use appearance::{
     ThemeChoice,
 };
 use bots::BotEditor;
+use browser_pane::BrowserPane;
 use memory_panel::{MemoryAction, MemoryPanelState};
 use settings::{SendKey, Settings};
 use side_panels::{SIDE_PANEL_INSET, SidePanels, SideTab};
@@ -91,7 +93,11 @@ fn stable_transcript_width(
         .floor()
         .max(1.);
     if animating {
-        last_width.unwrap_or(current).min(target).min(current).max(1.)
+        last_width
+            .unwrap_or(current)
+            .min(target)
+            .min(current)
+            .max(1.)
     } else {
         current
     }
@@ -126,10 +132,23 @@ gpui::actions!(
         FocusSearch,
         FindInChat,
         SendChat,
+        SteerQueued,
         FocusTerminal,
         OpenTerminalPanel,
         OpenFilesPanel,
         OpenSideChat,
+        OpenBrowserPanel,
+        BrowserNewTab,
+        BrowserCloseTab,
+        BrowserFocusAddress,
+        BrowserReload,
+        BrowserDevTools,
+        BrowserCaptureRegion,
+        BrowserZoomIn,
+        BrowserZoomOut,
+        BrowserZoomReset,
+        BrowserBack,
+        BrowserForward,
         ToggleLeftSidebar,
         OpenSettings,
         CancelForm,
@@ -152,18 +171,46 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-2", Changes, Some("YiWorkspace")),
         KeyBinding::new("ctrl-3", OpenTerminalPanel, Some("YiWorkspace")),
         KeyBinding::new("ctrl-4", OpenSideChat, Some("YiWorkspace")),
+        KeyBinding::new("ctrl-5", OpenBrowserPanel, Some("YiWorkspace")),
         KeyBinding::new("f6", FocusTerminal, Some("YiWorkspace")),
-        KeyBinding::new("ctrl-l", FocusInput, Some("YiWorkspace && !YiTerminal")),
+        KeyBinding::new(
+            "ctrl-l",
+            FocusInput,
+            Some("YiWorkspace && !YiTerminal && !YiBrowser"),
+        ),
+        KeyBinding::new("ctrl-t", BrowserNewTab, Some("YiBrowser")),
+        KeyBinding::new("ctrl-w", BrowserCloseTab, Some("YiBrowser")),
+        KeyBinding::new("ctrl-l", BrowserFocusAddress, Some("YiBrowser")),
+        KeyBinding::new("ctrl-l", BrowserFocusAddress, Some("YiBrowser > Input")),
+        KeyBinding::new("f5", BrowserReload, Some("YiBrowser")),
+        KeyBinding::new("ctrl-r", BrowserReload, Some("YiBrowser")),
+        KeyBinding::new("f12", BrowserDevTools, Some("YiBrowser")),
+        KeyBinding::new("ctrl-shift-x", BrowserCaptureRegion, Some("YiBrowser")),
+        KeyBinding::new(
+            "ctrl-shift-x",
+            BrowserCaptureRegion,
+            Some("YiBrowser > Input"),
+        ),
+        KeyBinding::new("ctrl-=", BrowserZoomIn, Some("YiBrowser")),
+        KeyBinding::new("ctrl--", BrowserZoomOut, Some("YiBrowser")),
+        KeyBinding::new("ctrl-0", BrowserZoomReset, Some("YiBrowser")),
+        KeyBinding::new("alt-left", BrowserBack, Some("YiBrowser")),
+        KeyBinding::new("alt-right", BrowserForward, Some("YiBrowser")),
         KeyBinding::new("ctrl-f", FindInChat, Some("YiWorkspace")),
         KeyBinding::new("ctrl-f", FindInChat, Some("YiWorkspace > Input")),
         KeyBinding::new("ctrl-enter", SendChat, Some("YiChatInput > Input")),
+        KeyBinding::new(
+            "ctrl-enter",
+            SteerQueued,
+            Some("YiWorkspace && !YiTerminal && !Input"),
+        ),
         KeyBinding::new("up", PopupUp, Some("YiChatPopup > Input")),
         KeyBinding::new("down", PopupDown, Some("YiChatPopup > Input")),
         KeyBinding::new("tab", PopupConfirm, Some("YiChatPopup > Input")),
         KeyBinding::new("enter", PopupConfirm, Some("YiChatPopup > Input")),
         KeyBinding::new("escape", PopupDismiss, Some("YiChatPopup > Input")),
         KeyBinding::new("escape", CancelForm, Some("YiWorkspace")),
-        KeyBinding::new("escape", CloseSettings, Some("YiSettings")),
+        KeyBinding::new("escape", CloseSettings, Some("YiSettings && !YiTerminal")),
     ]);
 }
 #[derive(Clone, PartialEq, Eq)]
@@ -185,11 +232,14 @@ enum Form {
     DeleteGroup(Uuid),
     ScriptEditor(usize, Option<Uuid>),
     DeleteScript(usize, Uuid),
+    Schedules,
+    ScheduleEditor(Option<Uuid>),
+    DeleteSchedule(Uuid),
     Memory { scope: crate::memory::MemoryScope },
 }
 impl Form {
     fn is_modal(&self) -> bool {
-        !matches!(self, Form::AllArchives)
+        !matches!(self, Form::Schedules)
     }
 
     fn modal_max_width(&self) -> Pixels {
@@ -200,6 +250,7 @@ impl Form {
             | Form::DeleteBot(_)
             | Form::DeleteGroup(_)
             | Form::DeleteScript(..)
+            | Form::DeleteSchedule(_)
             | Form::RenameProject(..)
             | Form::RenameSession(..)
             | Form::NewBranch(_) => px(440.),
@@ -207,8 +258,10 @@ impl Form {
             Form::DiscardFiles(..) | Form::Project => px(480.),
             Form::WorkArea(_) | Form::EditWorkspace(_) | Form::ScriptEditor(..) => px(540.),
             Form::BotEditor(_) | Form::GroupEditor(_) => px(560.),
+            Form::ScheduleEditor(_) => px(580.),
+            Form::AllArchives => px(660.),
             Form::Memory { .. } => px(860.),
-            Form::AllArchives => px(620.),
+            Form::Schedules => px(980.),
         }
     }
 
@@ -231,7 +284,10 @@ impl Form {
             Form::Memory { .. } => 15,
             Form::ScriptEditor(..) => 16,
             Form::DeleteScript(..) => 17,
-            Form::AllArchives => 0,
+            Form::ScheduleEditor(_) => 19,
+            Form::DeleteSchedule(_) => 20,
+            Form::AllArchives => 21,
+            Form::Schedules => 0,
         }
     }
 }
@@ -271,10 +327,12 @@ enum Click {
 enum PendingCommand {
     Selection,
     Operation,
+    ConfigureSession(String, Agent),
     GitRefresh,
     GitPull,
     GitPush,
     GitCommit,
+    GitUndoCommit,
 }
 
 struct WorkspaceMenu {
@@ -332,9 +390,13 @@ pub struct Workspace {
     pending_cli: Option<cli_commands::Pending>,
     cli_dir: Option<PathBuf>,
     cli_host: bool,
+    tray_enabled: bool,
+    hidden_to_tray: bool,
+    exiting: bool,
     last_cli_call: std::time::Instant,
     terminal: Pane,
     terminals: std::collections::HashMap<PathBuf, terminal_pane::TerminalGroup>,
+    browser: BrowserPane,
     error: Option<String>,
     notices: notices::NoticeCenter,
     last_notice_seq: u64,
@@ -343,6 +405,9 @@ pub struct Workspace {
     bot_editor: BotEditor,
     group_editor: group_editor::GroupEditor,
     script_editor: scripts::ScriptEditorState,
+    schedules: schedules::ScheduleRuntime,
+    schedule_view: schedules::ScheduleViewState,
+    schedule_editor: schedules::ScheduleEditor,
     groups: acp_chat::groups::Groups,
     memory_panel: MemoryPanelState,
     last_editor: Option<crate::editors::EditorKind>,
@@ -362,13 +427,18 @@ pub struct Workspace {
     worktree_lookup: Option<Task<()>>,
     review_message: Entity<TextareaState>,
     sidebar_search: Entity<InputState>,
+    archive_modal: navigation::ArchiveModalState,
     right_anim_seq: u64,
     diff_modal_open: bool,
     image_preview: Option<acp_chat::ImagePreview>,
     review_fetch_last: std::collections::HashMap<PathBuf, std::time::Instant>,
     review_fetching: Option<PathBuf>,
+    workspace_merged: std::collections::HashMap<String, crate::git::MergedBranchInfo>,
+    merged_scan_task: Option<Task<()>>,
+    merged_scan_last: Option<std::time::Instant>,
+    merged_clean_attempted: HashSet<(String, String)>,
     panels: SidePanels,
-    inactive_panels: std::collections::HashMap<PathBuf, SidePanels>,
+    inactive_panels: std::collections::HashMap<Option<PathBuf>, SidePanels>,
     session_tab_scroll: ScrollHandle,
     session_tab_reveal: SessionTabReveal,
     session_tab_reveal_epoch: u64,
@@ -384,6 +454,7 @@ pub struct Workspace {
     agent: Agent,
     expanded_projects: HashSet<usize>,
     expanded_bots: HashSet<Uuid>,
+    expanded_schedules: HashSet<Uuid>,
     expanded_workspace_groups: std::collections::HashMap<String, WorkspaceStatusGroup>,
     pressed_sidebar_row: Option<SidebarRow>,
     diff_preview: Option<Entity<gpui::component::diff::DiffState>>,
@@ -450,15 +521,20 @@ impl Workspace {
         })
         .detach();
         cx.observe_window_activation(window, |s, w, cx| {
-            if w.is_window_active() && s.mark_visible_session_notices_read(w) {
-                cx.notify();
+            if w.is_window_active() {
+                let marked = s.mark_visible_session_notices_read(w);
+                s.refresh_merged_workspaces(false, cx);
+                if marked {
+                    cx.notify();
+                }
             }
         })
         .detach();
         cx.observe_window_bounds(window, |s, w, cx| {
-            if s.cli_host {
+            if s.cli_host || s.hidden_to_tray {
                 return;
             }
+            s.browser.notify_parent_window_position_changed();
             let next = SavedWindowBounds::from_gpui(w.window_bounds(), s.ui_state.window_bounds);
             if next != s.ui_state.window_bounds {
                 s.ui_state.window_bounds = next;
@@ -469,11 +545,16 @@ impl Workspace {
         let weak_close = cx.weak_entity();
         window.on_window_should_close(cx, move |w, cx| {
             weak_close
-                .update(cx, |s, cx| s.flush_ui_state_on_close(w, cx))
+                .update(cx, |s, cx| s.handle_window_close_request(w, cx))
                 .unwrap_or(true)
         });
-        cx.observe_global::<Theme>(|s, cx| s.sync_terminal_theme(cx))
-            .detach();
+        cx.observe_global::<Theme>(|s, cx| {
+            s.sync_terminal_theme(cx);
+            s.browser.sync_theme(cx);
+        })
+        .detach();
+        let browser = BrowserPane::new(dir.join("browser-profile"), &ui_state.browser, window, cx);
+        let (schedules, schedule_load_err) = schedules::ScheduleRuntime::load(&dir);
         let mut this = Self {
             view: View::default(),
             tx: None,
@@ -481,9 +562,13 @@ impl Workspace {
             pending_cli: None,
             cli_dir: None,
             cli_host: yi_code::cli::background::is_host(),
+            tray_enabled: false,
+            hidden_to_tray: false,
+            exiting: false,
             last_cli_call: std::time::Instant::now(),
             terminal,
             terminals: Default::default(),
+            browser,
             error: None,
             notices: notices::NoticeCenter::default(),
             last_notice_seq: 0,
@@ -492,6 +577,9 @@ impl Workspace {
             bot_editor: BotEditor::new(window, cx),
             group_editor: group_editor::GroupEditor::new(window, cx),
             script_editor: scripts::ScriptEditorState::new(window, cx),
+            schedules,
+            schedule_view: schedules::ScheduleViewState::default(),
+            schedule_editor: schedules::ScheduleEditor::new(window, cx),
             groups: acp_chat::groups::Groups::new(
                 dir.join("group-chats"),
                 store.as_ref().ok().map(|s| &s.library),
@@ -518,11 +606,16 @@ impl Workspace {
             worktree_lookup: None,
             review_message,
             sidebar_search,
+            archive_modal: navigation::ArchiveModalState::new(window, cx),
             right_anim_seq: 0,
             diff_modal_open: false,
             image_preview: None,
             review_fetch_last: Default::default(),
             review_fetching: None,
+            workspace_merged: Default::default(),
+            merged_scan_task: None,
+            merged_scan_last: None,
+            merged_clean_attempted: HashSet::new(),
             panels: SidePanels::default(),
             inactive_panels: Default::default(),
             session_tab_scroll: ScrollHandle::new(),
@@ -540,6 +633,7 @@ impl Workspace {
             agent: Agent::AntigravityChat,
             expanded_projects: HashSet::new(),
             expanded_bots: HashSet::new(),
+            expanded_schedules: HashSet::new(),
             expanded_workspace_groups: std::collections::HashMap::new(),
             pressed_sidebar_row: None,
             diff_preview: None,
@@ -552,7 +646,13 @@ impl Workspace {
             diff_loading: false,
         };
         cx.set_global(notices::ActiveNoticeWorkspace(Some(cx.weak_entity())));
+        if let Some(err) = schedule_load_err {
+            this.push_notice(notices::NoticeLevel::Error, err, cx);
+        }
+        this.init_browser_watcher(window, cx);
         if !this.cli_host {
+            this.init_desktop_notification_watcher(window, cx);
+            this.init_tray_watcher(window, cx);
             let detect = cx
                 .background_executor()
                 .spawn(async { crate::editors::detect_all() });
@@ -660,7 +760,9 @@ impl Workspace {
                             let changed = s.view.is_git != view.is_git
                                 || s.view.branch != view.branch
                                 || s.view.sync != view.sync
+                                || s.view.can_undo_commit != view.can_undo_commit
                                 || s.view.branches != view.branches
+                                || s.view.remote_branches != view.remote_branches
                                 || s.view.commits != view.commits
                                 || s.view.head != view.head
                                 || s.view.files != view.files
@@ -672,7 +774,9 @@ impl Workspace {
                                 s.view.is_git = view.is_git;
                                 s.view.branch = view.branch;
                                 s.view.sync = view.sync;
+                                s.view.can_undo_commit = view.can_undo_commit;
                                 s.view.branches = view.branches;
+                                s.view.remote_branches = view.remote_branches;
                                 s.view.commits = view.commits;
                                 s.view.head = view.head;
                                 s.view.files = view.files;
@@ -684,6 +788,7 @@ impl Workspace {
                                 s.finish_failed_cli_creation(cx);
                                 s.drive_notifications(w, cx);
                                 s.archive_finished_helpers(cx);
+                                s.refresh_merged_workspaces(cleared_pending, cx);
                                 cx.notify();
                             }
                             return;
@@ -716,7 +821,30 @@ impl Workspace {
                                 Command::Commit(..) | Command::QuickCommit(..) => {
                                     s.review_message.update(cx, |i, cx| i.set_value("", w, cx));
                                 }
-                                Command::Archive(..) | Command::ArchiveWithResults { automatic: false, .. } | Command::Delete(_) if s.pending_cli.is_none() => {
+                                Command::UndoCommit(_) => {
+                                    if let Some(message) = view.undone_commit_message.as_deref()
+                                        && !message.is_empty()
+                                    {
+                                        s.review_message
+                                            .update(cx, |i, cx| i.set_value(message, w, cx));
+                                    }
+                                    if view.files.iter().any(|f| f.area == Area::Staged) {
+                                        s.review_area = Area::Staged;
+                                    }
+                                }
+                                Command::Archive(_, false) if s.pending_cli.is_none() => {
+                                    s.clear_forms(w, cx);
+                                }
+                                Command::Archive(_, true)
+                                | Command::ArchiveWithResults { automatic: false, .. }
+                                    if s.pending_cli.is_none() =>
+                                {
+                                    s.close_form(w, cx);
+                                }
+                                Command::Delete(_)
+                                    if s.pending_cli.is_none()
+                                        && !matches!(s.form, Some(Form::AllArchives)) =>
+                                {
                                     s.close_form(w, cx);
                                 }
                                 Command::EditWorkspace(..)
@@ -781,18 +909,18 @@ impl Workspace {
                                 || s.view.library.workspace().map(|w| &w.id)
                                     != view.library.workspace().map(|w| &w.id));
                         if directory_changed {
+                            s.cancel_browser_annotation(w, cx);
+                            s.browser.hide_all_native();
+                            s.save_side_chat_draft(cx);
                             if let Some(files) = &s.panels.files {
                                 files.update(cx, |tree, cx| tree.pause_all_media(cx));
                             }
-                            if let Some(dir) = &s.view.work_dir {
-                                s.panels.review_draft = s.review_message.read(cx).value().to_string();
-                                s.inactive_panels
-                                    .insert(dir.clone(), std::mem::take(&mut s.panels));
-                            }
-                            s.panels = view
-                                .work_dir
-                                .as_ref()
-                                .and_then(|dir| s.inactive_panels.remove(dir))
+                            s.panels.review_draft = s.review_message.read(cx).value().to_string();
+                            s.inactive_panels
+                                .insert(s.view.work_dir.clone(), std::mem::take(&mut s.panels));
+                            s.panels = s
+                                .inactive_panels
+                                .remove(&view.work_dir)
                                 .unwrap_or_default();
                             let draft = std::mem::take(&mut s.panels.review_draft);
                             s.review_message.update(cx, |input, cx| input.set_value(draft, w, cx));
@@ -818,13 +946,7 @@ impl Workspace {
                             && let Some(workspace) = project.workspace()
                             && let Some(active) = view.library.session().filter(|session| !session.is_group_member())
                         {
-                            if active.side_chat {
-                                s.panels.select(SideTab::SideChat);
-                                if active.helper_for.is_none() || s.panels.collaboration_view == side_chat::CollaborationView::Archived {
-                                    s.panels.collaboration_view = side_chat::CollaborationView::All;
-                                }
-                                s.set_right_open(true, w, cx);
-                            } else if project.scratch {
+                            if project.scratch {
                                 s.reveal_conversation = workspace
                                     .sessions
                                     .iter()
@@ -841,11 +963,12 @@ impl Workspace {
                         }
                         if error.is_none() {
                             match &cmd {
-                                Command::Archive(slug, true)
-                                | Command::Delete(slug)
-                                | Command::ConfigureSession(slug, ..)
-                                | Command::AssignSessionBot(slug, ..) => {
+                                Command::Archive(slug, true) | Command::Delete(slug) => {
                                     s.chats.archive(slug);
+                                }
+                                Command::ConfigureSession(slug, ..)
+                                | Command::AssignSessionBot(slug, ..) => {
+                                    s.chats.reset_preserving_drafts(slug);
                                 }
                                 Command::ArchiveSessions(slugs, true)
                                 | Command::ArchiveWithResults { slugs, .. }
@@ -866,7 +989,8 @@ impl Workspace {
                                 Command::DeleteSessions(slugs) => {
                                     slugs.iter().map(String::as_str).collect()
                                 }
-                                Command::DeleteWorkspace(id) => s
+                                Command::DeleteWorkspace(id)
+                                | Command::CleanMergedWorkspace { id, .. } => s
                                     .view
                                     .library
                                     .workspace_index(id)
@@ -930,9 +1054,21 @@ impl Workspace {
                                     .map(|ws| ws.directory(removed).to_path_buf())
                                     .chain(std::iter::once(removed.dir.clone()))
                                     .collect();
+                                s.browser.remove_workspaces(&dirs);
+                                s.sync_browser_ui_state(cx);
                                 for dir in dirs {
-                                    s.inactive_panels.remove(&dir);
+                                    s.inactive_panels.remove(&Some(dir));
                                 }
+                            }
+                            if let Command::CleanMergedWorkspace { id, .. } = &cmd
+                                && let Some((p, w)) = s.view.library.workspace_index(id)
+                                && view.library.workspace_index(id).is_none()
+                            {
+                                let project = &s.view.library.projects[p];
+                                let dir = project.workspaces[w].directory(project).to_path_buf();
+                                s.browser.remove_workspaces(std::slice::from_ref(&dir));
+                                s.sync_browser_ui_state(cx);
+                                s.inactive_panels.remove(&Some(dir));
                             }
                             for err in cleanup_errors {
                                 s.push_notice(notices::NoticeLevel::Error, err, cx);
@@ -1038,7 +1174,57 @@ impl Workspace {
                                 view.notice.clone()
                             })
                             .filter(|msg| !msg.trim().is_empty());
+                        let cleaned_workspace_notice = if error.is_none()
+                            && let Command::CleanMergedWorkspace {
+                                id,
+                                branch,
+                                base_branch,
+                            } = &cmd
+                            && let Some((p, w)) = s.view.library.workspace_index(id)
+                            && view.library.workspace_index(id).is_none()
+                        {
+                            let project = &s.view.library.projects[p];
+                            let workspace = &project.workspaces[w];
+                            Some((
+                                id.clone(),
+                                format!(
+                                    "工作区「{} / {}」（分支 {} 已合并到 {}）已自动清理。",
+                                    project.name(),
+                                    workspace.name,
+                                    branch,
+                                    base_branch
+                                ),
+                            ))
+                        } else {
+                            None
+                        };
                         let previous = std::mem::replace(&mut s.view, view);
+                        s.sync_active_side_chat(w, cx);
+                        if error.is_none() {
+                            let side_chat_to_open = match &cmd {
+                                Command::SelectSession(slug)
+                                | Command::Archive(slug, false)
+                                | Command::CreateSession(_, slug, _, _, SessionLaunch::CliActive)
+                                | Command::RunGlobalBot(_, _, slug, SessionLaunch::CliActive) => {
+                                    Some(slug.clone())
+                                }
+                                _ => None,
+                            };
+                            if let Some(slug) = side_chat_to_open
+                                && s.view
+                                    .library
+                                    .workspace()
+                                    .and_then(|ws| ws.sessions.iter().find(|t| t.slug == slug))
+                                    .is_some_and(|t| !t.archived && t.side_chat)
+                            {
+                                let focus = s.panels.pending_focus_side_chat.as_deref()
+                                    == Some(slug.as_str());
+                                if focus {
+                                    s.panels.pending_focus_side_chat = None;
+                                }
+                                s.open_side_chat_session(&slug, focus, w, cx);
+                            }
+                        }
                         s.mark_visible_session_notices_read(w);
                         s.mark_inactive_session_notices_read();
                         if previous.library.projects.is_empty() && !s.view.library.projects.is_empty() {
@@ -1049,6 +1235,17 @@ impl Workspace {
                         }
                         if error.is_none() {
                             s.reconcile_groups(&cmd, &previous.library, w, cx);
+                        }
+                        if let Some((cleaned_id, msg)) = cleaned_workspace_notice {
+                            s.workspace_merged.remove(&cleaned_id);
+                            s.worktree_lookup = None;
+                            s.push_notice_with(
+                                notices::NoticeLevel::Success,
+                                Some("已自动清理已合并工作区".into()),
+                                msg,
+                                None,
+                                cx,
+                            );
                         }
                         if let Some(workspace_error) = workspace_error_to_push {
                             s.push_notice(notices::NoticeLevel::Error, workspace_error, cx);
@@ -1090,7 +1287,15 @@ impl Workspace {
                             | Command::CreateSession(_, slug, ..)
                             | Command::ForkSession(_, slug, ..) = &cmd
                         {
-                            s.open_chat(slug, w, cx);
+                            if s.schedules
+                                .pending_model
+                                .as_ref()
+                                .is_some_and(|(pending_slug, _)| pending_slug == slug)
+                            {
+                                s.finish_scheduled_model_if_needed(slug, w, cx);
+                            } else {
+                                s.open_chat(slug, w, cx);
+                            }
                         }
                         if error.is_none()
                             && let Command::CommitCliDraft(slug) = &cmd
@@ -1111,7 +1316,7 @@ impl Workspace {
                             && s.view.work_dir.is_some()
                         {
                             let slug = task.slug.clone();
-                            s.chat_action(ChatAction::Open(slug), w, cx);
+                            s.chat_action(ChatAction::Open(slug.clone()), w, cx);
                             if matches!(
                                 cmd,
                                 Command::NewSession(..)
@@ -1120,6 +1325,7 @@ impl Workspace {
                                     | Command::RunGlobalBot(_, _, _, SessionLaunch::Active | SessionLaunch::CliActive | SessionLaunch::Regular { activate: true })
                             ) && !s.settings.open
                                 && s.form.is_none()
+                                && s.chats.model_popover_open.as_deref() != Some(slug.as_str())
                             {
                                 s.chats.input.focus_handle(cx).focus(w, cx);
                             }
@@ -1129,6 +1335,29 @@ impl Workspace {
                             if s.panels.open && s.active_side_tab() == Some(SideTab::Review) {
                                 s.maybe_auto_fetch_git(false, cx);
                             }
+                        }
+                        if !s.cli_host
+                            && matches!(
+                                cmd,
+                                Command::Refresh
+                                    | Command::SelectWorkspace(..)
+                                    | Command::NewWorkspace(..)
+                                    | Command::EditWorkspace(..)
+                                    | Command::DeleteWorkspace(..)
+                                    | Command::CleanMergedWorkspace { .. }
+                                    | Command::CheckoutBranch(..)
+                                    | Command::CheckoutRemoteBranch(..)
+                                    | Command::GitFetch(_)
+                                    | Command::GitPull(_)
+                                    | Command::GitPush(_)
+                                    | Command::Commit(..)
+                                    | Command::QuickCommit(..)
+                                    | Command::UndoCommit(_)
+                            )
+                        {
+                            s.refresh_merged_workspaces(true, cx);
+                        } else if !s.cli_host {
+                            s.maybe_auto_clean_merged_workspace(cx);
                         }
                         if !s.cli_host && s.panels.open
                             && s.active_side_tab() == Some(SideTab::Terminal)
@@ -1142,6 +1371,7 @@ impl Workspace {
                         s.finish_failed_cli_creation(cx);
                         s.drive_notifications(w, cx);
                         s.archive_finished_helpers(cx);
+                        s.pump_schedule_queue(w, cx);
                         cx.notify();
                     })
                     .is_err()
@@ -1152,11 +1382,13 @@ impl Workspace {
         })
         .detach();
         this.start_cli(dir, window, cx);
+        this.start_schedule_loop(window, cx);
         this.restore_background_terminals(cx);
         this.run(Command::Refresh, cx);
         if !this.cli_host {
             this.start_auto_update_check(cx);
             this.start_quota_prewarm(cx);
+            this.start_merged_workspace_monitor(window, cx);
         }
         this
     }
@@ -1183,6 +1415,10 @@ impl Workspace {
                 PendingCommand::GitPush
             } else if matches!(cmd, Command::Commit(..) | Command::QuickCommit(..)) {
                 PendingCommand::GitCommit
+            } else if matches!(cmd, Command::UndoCommit(_)) {
+                PendingCommand::GitUndoCommit
+            } else if let Command::ConfigureSession(slug, agent) = &cmd {
+                PendingCommand::ConfigureSession(slug.clone(), *agent)
             } else if matches!(
                 cmd,
                 Command::SelectWorkspace(..)
@@ -1203,7 +1439,11 @@ impl Workspace {
             };
             let optimistic_reorder = match &cmd {
                 Command::ReorderProject(from, to) => {
-                    let ok = self.view.library.reorder_project(*from, *to).unwrap_or(false);
+                    let ok = self
+                        .view
+                        .library
+                        .reorder_project(*from, *to)
+                        .unwrap_or(false);
                     if ok {
                         self.expanded_projects = self
                             .expanded_projects
@@ -1266,10 +1506,12 @@ impl Workspace {
             self.pending_command,
             Some(
                 PendingCommand::Operation
+                    | PendingCommand::ConfigureSession(..)
                     | PendingCommand::GitRefresh
                     | PendingCommand::GitPull
                     | PendingCommand::GitPush
                     | PendingCommand::GitCommit
+                    | PendingCommand::GitUndoCommit
             )
         )
     }
@@ -1361,9 +1603,18 @@ impl Workspace {
                         self.begin_script_editor(*project, *script, w, cx);
                         return;
                     }
+                    Some(Form::ScheduleEditor(id)) => {
+                        self.begin_schedule_editor(*id, w, cx);
+                        return;
+                    }
                     Some(Form::Memory { .. }) => {
                         self.memory_panel.reset(w, cx);
                         self.memory_panel.add_input.focus_handle(cx).focus(w, cx);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Form::AllArchives) => {
+                        self.archive_modal.reset(w, cx);
                         cx.notify();
                         return;
                     }
@@ -1399,10 +1650,11 @@ impl Workspace {
                             | Form::DeleteProject(_)
                             | Form::DeleteWorkspace(_)
                             | Form::DiscardFiles(..)
-                            | Form::AllArchives
+                            | Form::Schedules
                             | Form::DeleteBot(_)
                             | Form::DeleteGroup(_)
                             | Form::DeleteScript(..)
+                            | Form::DeleteSchedule(_)
                     )
                 ) {
                     self.focus.focus(w, cx);
@@ -1516,9 +1768,7 @@ impl Workspace {
                     ),
                     cx,
                 ),
-                Some(Form::DeleteProject(project)) => {
-                    self.run(Command::DeleteProject(project), cx)
-                }
+                Some(Form::DeleteProject(project)) => self.run(Command::DeleteProject(project), cx),
                 Some(Form::DeleteWorkspace(id)) => self.run(Command::DeleteWorkspace(id), cx),
                 Some(Form::BotEditor(id)) => self.save_bot(id, cx),
                 Some(Form::GroupEditor(_)) => self.save_group_editor(cx),
@@ -1536,6 +1786,8 @@ impl Workspace {
                 Some(Form::DeleteScript(project, id)) => {
                     self.run(Command::DeleteProjectScript(project, id), cx)
                 }
+                Some(Form::ScheduleEditor(id)) => self.save_schedule_editor(id, w, cx),
+                Some(Form::DeleteSchedule(id)) => self.delete_schedule_confirmed(id, w, cx),
                 Some(Form::Project) => {
                     let path = self.path.read(cx).value();
                     if path.trim().is_empty() {
@@ -1552,7 +1804,7 @@ impl Workspace {
                         );
                     }
                 }
-                None | Some(Form::AllArchives | Form::Memory { .. }) => {}
+                None | Some(Form::AllArchives | Form::Schedules | Form::Memory { .. }) => {}
             },
             Click::NewSession(project, workspace) => {
                 if self.pending_command.is_some() || self.tx.is_none() {
@@ -1689,8 +1941,11 @@ impl Workspace {
                 let next = self.view.file.is_some() && !self.diff_modal_open;
                 self.set_diff_modal_open(next, cx);
             }
-            Click::OpenImagePreview(preview) => {
+            Click::OpenImagePreview(mut preview) => {
                 if !preview.items.is_empty() {
+                    let focus = cx.focus_handle();
+                    focus.focus(w, cx);
+                    preview.focus = Some(focus);
                     self.image_preview = Some(preview);
                     cx.notify();
                 }
@@ -1701,6 +1956,7 @@ impl Workspace {
                 {
                     let len = preview.items.len() as isize;
                     preview.index = (preview.index as isize + delta).rem_euclid(len) as usize;
+                    preview.reset_view();
                     cx.notify();
                 }
             }
@@ -1735,6 +1991,8 @@ impl Workspace {
                 self.panels.close(tab);
                 if tab == SideTab::Terminal {
                     self.terminal.clear();
+                } else if tab == SideTab::Browser {
+                    self.browser.hide_all_native();
                 }
                 if was_active && !self.panels.open {
                     self.set_right_open(false, w, cx);
@@ -1772,15 +2030,25 @@ impl Workspace {
         {
             self.finish_sidebar_resize();
         }
-        if !open
-            && let Some(files) = &self.panels.files
-        {
+        if !open && let Some(files) = &self.panels.files {
             files.update(cx, |tree, cx| tree.pause_all_media(cx));
+        }
+        if !open {
+            self.cancel_browser_annotation(w, cx);
+            self.browser.hide_all_native();
         }
         self.panels.open = open;
         self.right_anim_seq = self.right_anim_seq.wrapping_add(1);
-        if !open && self.terminal.focus.is_focused(w) {
+        if !open
+            && (self.terminal.focus.is_focused(w)
+                || self.browser.focus.is_focused(w)
+                || self.browser.address_input.focus_handle(cx).is_focused(w)
+                || self.chats.side_input.focus_handle(cx).is_focused(w))
+        {
             self.focus.focus(w, cx);
+        }
+        if !open {
+            self.chats.close_popup_for(acp_chat::ChatSurface::Side);
         }
     }
     fn activate_side_tab(&mut self, w: &mut Window, cx: &mut Context<Self>, defer_review: bool) {
@@ -1793,9 +2061,31 @@ impl Workspace {
         {
             files.update(cx, |tree, cx| tree.pause_all_media(cx));
         }
+        if tab != Some(SideTab::Browser) {
+            self.cancel_browser_annotation(w, cx);
+            self.browser.hide_all_native();
+        }
         match tab {
             None => self.focus.focus(w, cx),
-            Some(SideTab::SideChat) => self.focus.focus(w, cx),
+            Some(SideTab::SideChat) => {
+                self.sync_active_side_chat(w, cx);
+                self.focus.focus(w, cx);
+            }
+            Some(SideTab::Browser) => {
+                self.ensure_browser_active_tab(w, cx);
+                let address_empty = self
+                    .browser
+                    .address_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .is_empty();
+                if address_empty {
+                    self.browser.address_input.focus_handle(cx).focus(w, cx);
+                } else {
+                    self.browser.focus.focus(w, cx);
+                }
+            }
             Some(SideTab::Review) => {
                 self.focus.focus(w, cx);
                 if defer_review {
@@ -1859,21 +2149,158 @@ impl Workspace {
         let bg_dir = dir.clone();
         let bg = cx.background_executor().spawn(async move {
             let _ = crate::git::fetch(&bg_dir);
-            crate::git::sync_status(&bg_dir)
+            let sync = crate::git::sync_status(&bg_dir);
+            let can_undo_commit = crate::git::can_undo_commit_with_sync(&bg_dir, &sync);
+            let remote_branches = crate::git::remote_branches(&bg_dir).unwrap_or_default();
+            (sync, can_undo_commit, remote_branches)
         });
         cx.spawn(async move |this, cx| {
-            let sync = bg.await;
+            let (sync, can_undo_commit, remote_branches) = bg.await;
             let _ = this.update(cx, |s, cx| {
                 if s.review_fetching.as_ref() == Some(&dir) {
                     s.review_fetching = None;
                 }
                 if s.view.work_dir.as_ref() == Some(&dir) && s.view.is_git {
                     s.view.sync = sync;
+                    s.view.can_undo_commit = can_undo_commit;
+                    s.view.remote_branches = remote_branches;
                 }
+                s.refresh_merged_workspaces(true, cx);
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    fn start_merged_workspace_monitor(&self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(30))
+                    .await;
+                let alive = this.update(cx, |s, cx| {
+                    s.refresh_merged_workspaces(false, cx);
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn refresh_merged_workspaces(&mut self, force: bool, cx: &mut Context<Self>) {
+        const SCAN_COOLDOWN: Duration = Duration::from_secs(5);
+        if self.cli_host {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if !force
+            && self
+                .merged_scan_last
+                .is_some_and(|last| now.duration_since(last) < SCAN_COOLDOWN)
+        {
+            return;
+        }
+        let targets: Vec<(String, PathBuf)> = self
+            .view
+            .library
+            .projects
+            .iter()
+            .filter(|p| !p.scratch && p.is_git())
+            .flat_map(|p| {
+                p.workspaces
+                    .iter()
+                    .map(move |ws| (ws.id.clone(), ws.directory(p).to_path_buf()))
+            })
+            .collect();
+        if targets.is_empty() {
+            if !self.workspace_merged.is_empty() {
+                self.workspace_merged.clear();
+                cx.notify();
+            }
+            return;
+        }
+        self.merged_scan_last = Some(now);
+        let bg = cx.background_executor().spawn(async move {
+            let mut result = std::collections::HashMap::new();
+            for (id, dir) in targets {
+                if !dir.is_dir() {
+                    continue;
+                }
+                if let Some(info) = crate::git::merged_branch_info(&dir) {
+                    result.insert(id, info);
+                }
+            }
+            result
+        });
+        self.merged_scan_task = Some(cx.spawn(async move |this, cx| {
+            let scanned = bg.await;
+            let _ = this.update(cx, |s, cx| {
+                let valid_ids: HashSet<&str> = s
+                    .view
+                    .library
+                    .workspaces()
+                    .map(|(_, ws)| ws.id.as_str())
+                    .collect();
+                let filtered: std::collections::HashMap<String, crate::git::MergedBranchInfo> =
+                    scanned
+                        .into_iter()
+                        .filter(|(id, _)| valid_ids.contains(id.as_str()))
+                        .collect();
+                s.merged_clean_attempted.retain(|(id, branch)| {
+                    filtered.get(id).is_some_and(|info| info.branch == *branch)
+                });
+                let changed = s.workspace_merged != filtered;
+                s.workspace_merged = filtered;
+                s.maybe_auto_clean_merged_workspace(cx);
+                if changed {
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn maybe_auto_clean_merged_workspace(&mut self, cx: &mut Context<Self>) {
+        if self.cli_host
+            || !self.settings.general.auto_clean_merged_workspaces
+            || self.pending_command.is_some()
+            || self.tx.is_none()
+        {
+            return;
+        }
+        let Some((id, branch, base_branch)) = next_auto_clean_candidate(
+            &self.view.library,
+            &self.workspace_merged,
+            &self.merged_clean_attempted,
+            |session| {
+                matches!(
+                    self.chats.session_status(session),
+                    acp_chat::SessionStatus::Connecting
+                        | acp_chat::SessionStatus::Running
+                        | acp_chat::SessionStatus::Approval
+                        | acp_chat::SessionStatus::Question
+                        | acp_chat::SessionStatus::Queued
+                )
+            },
+        ) else {
+            return;
+        };
+        if let Some((p, w)) = self.view.library.workspace_index(&id)
+            && let Some(dir) = self.view.library.projects[p].workspaces[w].worktree.clone()
+        {
+            self.close_workspace_terminals(&dir);
+        }
+        self.merged_clean_attempted
+            .insert((id.clone(), branch.clone()));
+        self.run(
+            Command::CleanMergedWorkspace {
+                id,
+                branch,
+                base_branch,
+            },
+            cx,
+        );
     }
     fn sidebar_button(
         &self,
@@ -1963,15 +2390,19 @@ impl Workspace {
         let busy = self.is_processing();
         let key = form.modal_key();
         let viewport_height = f32::from(window.viewport_size().height);
-        let max_body_h = if matches!(form, Form::BotEditor(_)) {
+        let max_body_h = if matches!(form, Form::BotEditor(_) | Form::ScheduleEditor(_)) {
             (viewport_height - 80.).max(240.)
         } else {
             (viewport_height * 0.82).clamp(240.0, 760.0)
         };
-        let is_memory = matches!(form, Form::Memory { .. });
+        let handles_own_error = matches!(form, Form::Memory { .. } | Form::AllArchives);
         let body = if let Form::Memory { scope } = form {
             let modal_h = (f32::from(window.viewport_size().height) - 110.).clamp(420.0, 640.0);
             self.memory_center_modal(scope, modal_h, window, cx)
+                .into_any_element()
+        } else if matches!(form, Form::AllArchives) {
+            let modal_h = (f32::from(window.viewport_size().height) - 120.).clamp(380.0, 620.0);
+            self.archived_sessions_modal(modal_h, cx)
                 .into_any_element()
         } else {
             scroll_edges::VerticalScroll::new(
@@ -2017,7 +2448,7 @@ impl Workspace {
                     .shadow(Surfaces::pane_shadow(cx))
                     .overflow_hidden()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .when(!is_memory, |card| {
+                    .when(!handles_own_error, |card| {
                         card.when_some(self.error.as_ref(), |d, e| {
                             d.child(div().px_5().pt_4().pr_12().child(error_message(
                                 "command-error",
@@ -2074,8 +2505,11 @@ impl Workspace {
         {
             return self.workspace_form(project, Some(workspace), cx);
         }
-        if matches!(form, Form::AllArchives) {
-            return self.archived_sessions(cx);
+        if matches!(form, Form::Schedules) {
+            return self.schedules_view(window, cx);
+        }
+        if let Form::ScheduleEditor(id) = form {
+            return self.schedule_editor_form(*id, cx);
         }
         if let Form::BotEditor(bot) = form {
             return self.bot_form(*bot, cx);
@@ -2158,6 +2592,13 @@ impl Workspace {
                         "确认删除",
                     )
                 }),
+            Form::DeleteSchedule(id) => self.schedules.store.get(*id).map(|task| {
+                (
+                    format!("删除定时任务「{}」？", task.name),
+                    "将移除该定时任务及其执行记录。之前已触发创建的会话、群聊和消息均会保留。".into(),
+                    "确认删除",
+                )
+            }),
             Form::DiscardFiles(_, files) if files.len() == 1 => {
                 let file = &files[0];
                 Some((
@@ -2629,6 +3070,84 @@ fn tooltip_max_width(window: &Window) -> Pixels {
     px((f32::from(window.viewport_size().width) - 48.).clamp(TOOLTIP_MIN_WIDTH, TOOLTIP_MAX_WIDTH))
 }
 
+struct TrackedTooltip {
+    id: u64,
+    owner: Option<isize>,
+    content: TooltipContent,
+}
+
+impl TrackedTooltip {
+    fn build_view(content: TooltipContent, window: &Window, cx: &mut App) -> AnyView {
+        static NEXT_TOOLTIP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT_TOOLTIP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let owner = browser_pane::owner_hwnd_raw(window);
+        cx.new(|_| Self { id, owner, content }).into()
+    }
+}
+
+impl Render for TrackedTooltip {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let id = self.id;
+        let owner = self.owner;
+        let max_w = tooltip_max_width(window);
+        let radius = cx.theme().radius;
+        let body = match &self.content {
+            TooltipContent::Text(text) => div()
+                .max_w(max_w)
+                .min_w_0()
+                .whitespace_normal()
+                .overflow_hidden()
+                .child(text.clone())
+                .into_any_element(),
+            TooltipContent::Element(builder) => div()
+                .max_w(max_w)
+                .min_w_0()
+                .whitespace_normal()
+                .overflow_hidden()
+                .child(builder(window, cx))
+                .into_any_element(),
+        };
+        div()
+            .on_children_prepainted(move |bounds, window, _| {
+                if let (Some(owner), Some(pill_bounds)) = (owner, bounds.first().copied()) {
+                    browser_pane::update_tooltip_cutout(
+                        owner,
+                        id,
+                        pill_bounds,
+                        radius,
+                        window.scale_factor(),
+                    );
+                }
+            })
+            .child(
+                gpui::base::Tooltip::new("tooltip-popup")
+                    .h_flex()
+                    .font_family(cx.theme().font_family.clone())
+                    .m_3()
+                    .bg(cx.theme().tokens.popover)
+                    .text_color(cx.theme().popover_foreground)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .shadow_md()
+                    .rounded(radius)
+                    .justify_between()
+                    .py_0p5()
+                    .px_2()
+                    .text_sm()
+                    .gap_3()
+                    .child(body),
+            )
+    }
+}
+
+impl Drop for TrackedTooltip {
+    fn drop(&mut self) {
+        if let Some(owner) = self.owner {
+            browser_pane::clear_tooltip_cutout(owner, self.id);
+        }
+    }
+}
+
 fn wrapped_tooltip(text: impl Into<SharedString>, window: &mut Window, cx: &mut App) -> AnyView {
     let raw = text.into();
     let text: SharedString = if raw.chars().count() > TOOLTIP_MAX_CHARS {
@@ -2640,16 +3159,7 @@ fn wrapped_tooltip(text: impl Into<SharedString>, window: &mut Window, cx: &mut 
     } else {
         raw
     };
-    let max_w = tooltip_max_width(window);
-    KitTooltip::element(move |_, _| {
-        div()
-            .max_w(max_w)
-            .min_w_0()
-            .whitespace_normal()
-            .overflow_hidden()
-            .child(text.clone())
-    })
-    .build(window, cx)
+    TrackedTooltip::build_view(TooltipContent::Text(text), window, cx)
 }
 
 type TooltipBuilder = dyn Fn(&mut Window, &mut App) -> AnyElement;
@@ -2689,16 +3199,7 @@ impl Tooltip {
         match self.content {
             TooltipContent::Text(text) => wrapped_tooltip(text, window, cx),
             TooltipContent::Element(builder) => {
-                let max_w = tooltip_max_width(window);
-                KitTooltip::element(move |window, cx| {
-                    div()
-                        .max_w(max_w)
-                        .min_w_0()
-                        .whitespace_normal()
-                        .overflow_hidden()
-                        .child(builder(window, cx))
-                })
-                .build(window, cx)
+                TrackedTooltip::build_view(TooltipContent::Element(builder), window, cx)
             }
         }
     }
@@ -3376,74 +3877,77 @@ impl Workspace {
             .disabled(work_dir.is_none())
             .tooltip(pill_label.clone())
             .accessibility_label(pill_label)
-            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, cx| {
-                let Some(work_dir) = &work_dir else {
-                    return menu;
+            .on_click(cx.listener(move |s, event: &ClickEvent, window, cx| {
+                let Some(dir) = work_dir.clone() else {
+                    return;
                 };
-                let editors = weak
-                    .read_with(cx, |s, _| s.detected_editors.clone())
-                    .unwrap_or_default();
-                for editor in editors {
-                    let exe = editor.exe;
-                    let kind = editor.kind;
-                    let editor_name = editor.name;
-                    let label = format!("在 {editor_name} 中打开");
-                    let dir = work_dir.clone();
-                    let weak = weak.clone();
-                    let aria_label = label.clone();
-                    let tip_label = label.clone();
-                    menu = menu.item(
-                        PopupMenuItem::element(move |_, _| {
-                            let tip_label = tip_label.clone();
-                            row()
-                                .id(SharedString::from(format!(
-                                    "open-in-editor-item-{editor_name}"
-                                )))
-                                .role(Role::Label)
-                                .aria_label(aria_label.clone())
-                                .aria_value(aria_label.clone())
-                                .items_center()
-                                .gap_1p5()
-                                .whitespace_nowrap()
-                                .tooltip(move |w, cx| Tooltip::new(tip_label.clone()).build(w, cx))
-                                .child("在")
-                                .child(editor_icon(kind).with_size(px(15.)))
-                                .child("中打开")
-                        })
-                        .on_click(move |_, window, cx| {
-                            let _ = weak.update(cx, |workspace, cx| {
-                                workspace.last_editor = Some(kind);
-                                workspace.ui_state.last_editor = Some(kind);
-                                workspace.save_ui_state_now();
-                                cx.notify();
-                            });
-                            let (exe, dir) = (exe.clone(), dir.clone());
-                            let task = cx
-                                .background_executor()
-                                .spawn(async move { crate::editors::open(&exe, &dir) });
-                            let label = label.clone();
-                            window
-                                .spawn(cx, async move |cx| {
-                                    if let Err(err) = task.await {
-                                        let _ = cx.update(|_, cx| {
-                                            notices::push_global_notice(
-                                                notices::NoticeLevel::Error,
-                                                format!("{label}失败（{err:#}）"),
-                                                cx,
-                                            );
-                                        });
-                                    }
-                                })
-                                .detach();
-                        }),
-                    );
-                }
-                if menu.is_empty() {
-                    menu.label("没有可用的编辑器")
-                } else {
-                    menu
-                }
-            })
+                let editors = s.detected_editors.clone();
+                let weak = weak.clone();
+                s.show_menu_at(event.position(), window, cx, move |mut menu| {
+                    for editor in editors {
+                        let exe = editor.exe;
+                        let kind = editor.kind;
+                        let editor_name = editor.name;
+                        let label = format!("在 {editor_name} 中打开");
+                        let dir = dir.clone();
+                        let weak = weak.clone();
+                        let aria_label = label.clone();
+                        let tip_label = label.clone();
+                        menu = menu.item(
+                            PopupMenuItem::element(move |_, _| {
+                                let tip_label = tip_label.clone();
+                                row()
+                                    .id(SharedString::from(format!(
+                                        "open-in-editor-item-{editor_name}"
+                                    )))
+                                    .role(Role::Label)
+                                    .aria_label(aria_label.clone())
+                                    .aria_value(aria_label.clone())
+                                    .items_center()
+                                    .gap_1p5()
+                                    .whitespace_nowrap()
+                                    .tooltip(move |w, cx| {
+                                        Tooltip::new(tip_label.clone()).build(w, cx)
+                                    })
+                                    .child("在")
+                                    .child(editor_icon(kind).with_size(px(15.)))
+                                    .child("中打开")
+                            })
+                            .on_click(move |_, window, cx| {
+                                let _ = weak.update(cx, |workspace, cx| {
+                                    workspace.last_editor = Some(kind);
+                                    workspace.ui_state.last_editor = Some(kind);
+                                    workspace.save_ui_state_now();
+                                    cx.notify();
+                                });
+                                let (exe, dir) = (exe.clone(), dir.clone());
+                                let task = cx
+                                    .background_executor()
+                                    .spawn(async move { crate::editors::open(&exe, &dir) });
+                                let label = label.clone();
+                                window
+                                    .spawn(cx, async move |cx| {
+                                        if let Err(err) = task.await {
+                                            let _ = cx.update(|_, cx| {
+                                                notices::push_global_notice(
+                                                    notices::NoticeLevel::Error,
+                                                    format!("{label}失败（{err:#}）"),
+                                                    cx,
+                                                );
+                                            });
+                                        }
+                                    })
+                                    .detach();
+                            }),
+                        );
+                    }
+                    if menu.is_empty() {
+                        menu.label("没有可用的编辑器")
+                    } else {
+                        menu
+                    }
+                });
+            }))
     }
 
     fn sidebar_toggle(&self, side: SidebarSide, cx: &Context<Self>) -> Button {
@@ -3493,21 +3997,53 @@ impl Workspace {
         let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
         let p = v.library.project();
         let workspace = v.library.workspace();
-        let project_workspace = p.filter(|p| !p.scratch).and(workspace);
+        let in_schedule_view = matches!(
+            self.form
+                .as_ref()
+                .filter(|f| !f.is_modal())
+                .or(self.form_backdrop.as_ref()),
+            Some(Form::Schedules)
+        );
+        let scheduled_session = (!in_schedule_view)
+            .then(|| v.library.session().filter(|s| s.is_scheduled()))
+            .flatten();
+        let project_workspace = p.filter(|p| !p.scratch && !in_schedule_view).and(workspace);
         let standalone = p.filter(|p| p.scratch).and(workspace);
-        let title = v
-            .library
-            .selected_group()
-            .and_then(|id| v.library.group(id))
-            .map(|(_, group)| group.name.clone())
-            .or_else(|| {
-                standalone
-                    .and_then(|w| w.session())
-                    .map(|session| session.name.clone())
-            })
-            .or_else(|| workspace.map(|w| w.name.clone()))
-            .or_else(|| p.map(|p| p.name()))
-            .unwrap_or_else(|| "对话".into());
+        let title = if in_schedule_view {
+            self.schedule_view
+                .selected
+                .and_then(|id| self.schedules.store.get(id))
+                .or_else(|| self.schedules.store.tasks().first())
+                .map(|task| task.name.clone())
+                .unwrap_or_else(|| "全部任务".into())
+        } else if let Some(session) = scheduled_session {
+            session.name.clone()
+        } else {
+            v.library
+                .selected_group()
+                .and_then(|id| v.library.group(id))
+                .map(|(_, group)| group.name.clone())
+                .or_else(|| {
+                    standalone
+                        .and_then(|w| w.session())
+                        .map(|session| session.name.clone())
+                })
+                .or_else(|| workspace.map(|w| w.name.clone()))
+                .or_else(|| p.map(|p| p.name()))
+                .unwrap_or_else(|| "对话".into())
+        };
+        let parent_crumb: Option<(gpui::assets::IconName, String)> = if in_schedule_view {
+            Some((gpui::assets::IconName::Clock, "定时任务".into()))
+        } else if let Some(session) = scheduled_session {
+            let parent = self
+                .schedule_task_for_session(session)
+                .map(|t| format!("定时任务 · {}", t.name))
+                .unwrap_or_else(|| "定时任务".into());
+            Some((gpui::assets::IconName::Clock, parent))
+        } else {
+            p.filter(|p| workspace.is_some() && !p.scratch)
+                .map(|p| (gpui::assets::IconName::FolderOpen, p.name()))
+        };
         let location = v.work_dir.as_deref().map_or(String::new(), |dir| {
             dunce::simplified(dir).display().to_string()
         });
@@ -3555,14 +4091,13 @@ impl Workspace {
                     .flex_1()
                     .min_w_0()
                     .gap_2()
-                    .when_some(p.filter(|p| workspace.is_some() && !p.scratch), |d, p| {
+                    .when_some(parent_crumb, |d, (crumb_icon, name)| {
                         d.child(
-                            Icon::new(gpui::assets::IconName::FolderOpen)
+                            Icon::new(crumb_icon)
                                 .with_size(px(16.))
                                 .text_color(surfaces.soft),
                         )
                         .child({
-                            let name = p.name();
                             let tip = name.clone();
                             div()
                                 .id("titlebar-project-name")
@@ -3570,7 +4105,7 @@ impl Workspace {
                                 .text_sm()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(surfaces.soft)
-                                .max_w(px(160.))
+                                .max_w(px(180.))
                                 .truncate()
                                 .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
                                 .child(name)
@@ -3582,7 +4117,9 @@ impl Workspace {
                         )
                     })
                     .child(
-                        Icon::new(if p.is_some_and(|p| p.scratch) {
+                        Icon::new(if in_schedule_view {
+                            gpui::assets::IconName::Clock
+                        } else if scheduled_session.is_some() || p.is_some_and(|p| p.scratch) {
                             gpui::assets::IconName::MessageSquare
                         } else if workspace.is_some_and(|w| w.worktree.is_some()) {
                             gpui::assets::IconName::GitBranch
@@ -3683,15 +4220,98 @@ impl Workspace {
         }
     }
 
-    fn flush_ui_state_on_close(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
-        self.ui_state.window_bounds =
-            SavedWindowBounds::from_gpui(window.window_bounds(), self.ui_state.window_bounds);
+    fn init_tray_watcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (tx, rx) = async_channel::unbounded::<crate::tray::TrayEvent>();
+        if !crate::tray::start(&self.ui_state_dir, tx) {
+            return;
+        }
+        self.tray_enabled = true;
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(event) = rx.recv().await {
+                let updated = this.update_in(cx, |s, w, cx| match event {
+                    crate::tray::TrayEvent::Open => s.restore_from_tray(w, cx),
+                    crate::tray::TrayEvent::Quit => s.quit_from_tray(w, cx),
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn save_ui_state_snapshot(&mut self, window: &Window, cx: &Context<Self>, capture_bounds: bool) {
+        if capture_bounds {
+            self.ui_state.window_bounds =
+                SavedWindowBounds::from_gpui(window.window_bounds(), self.ui_state.window_bounds);
+        }
         if let Some(slug) = acp_chat::task(&self.view).map(|t| t.slug.clone()) {
             let text = self.chats.input.read(cx).value().to_string();
             self.ui_state.set_draft(&slug, &text);
         }
         self.sync_expanded_projects_state();
+        self.ui_state.browser = self.browser.export_state();
         self.ui_state_save_task = None;
+    }
+
+    fn handle_window_close_request(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        if self.tray_enabled && !self.exiting {
+            self.hide_to_tray(window, cx);
+            return false;
+        }
+        let closed = self.flush_ui_state_on_close(window, cx);
+        if closed {
+            crate::tray::shutdown();
+        }
+        closed
+    }
+
+    fn hide_to_tray(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.save_ui_state_snapshot(window, cx, !self.hidden_to_tray);
+        let _ = self.ui_state.save(&self.ui_state_dir);
+        self.browser.hide_all_native();
+        self.hidden_to_tray = true;
+        if let Some(hwnd) = browser_pane::owner_hwnd_raw(window) {
+            crate::tray::hide_window(hwnd);
+        }
+    }
+
+    pub(super) fn restore_from_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hidden_to_tray = false;
+        crate::notify::bring_main_window_to_front();
+        window.activate_window();
+        cx.activate(true);
+        cx.notify();
+    }
+
+    fn quit_from_tray(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.exiting {
+            return;
+        }
+        self.exiting = true;
+        let was_hidden = self.hidden_to_tray;
+        self.hidden_to_tray = false;
+        self.terminate_all_on_exit(window, cx, !was_hidden);
+        crate::tray::shutdown();
+        cx.quit();
+    }
+
+    fn terminate_all_on_exit(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+        capture_bounds: bool,
+    ) {
+        self.save_ui_state_snapshot(window, cx, capture_bounds);
+        self.shutdown_chats_for_exit();
+        self.ui_state.background_terminals.clear();
+        let _ = self.ui_state.save(&self.ui_state_dir);
+        self.finish_terminal_shutdown(false);
+        self.browser.shutdown();
+    }
+
+    fn flush_ui_state_on_close(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        self.save_ui_state_snapshot(window, cx, !self.hidden_to_tray);
         let (keep_terminals, previous_terminals) = self.prepare_terminal_shutdown();
         if let Err(error) = self.detach_chats() {
             self.ui_state.background_terminals = previous_terminals;
@@ -3703,6 +4323,7 @@ impl Workspace {
             return false;
         }
         self.finish_terminal_shutdown(keep_terminals);
+        self.browser.shutdown();
         true
     }
 
@@ -3753,16 +4374,16 @@ impl Workspace {
                 let width = width.unwrap_or(LEFT_SIDEBAR_WIDTH);
                 std::mem::replace(&mut widths.left, width) != width
             }
-            SidebarSide::Right => {
-                let Some(dir) = &self.view.work_dir else {
-                    return;
-                };
-                if let Some(width) = width {
-                    widths.right.insert(dir.clone(), width) != Some(width)
-                } else {
-                    widths.right.remove(dir).is_some()
+            SidebarSide::Right => match &self.view.work_dir {
+                Some(dir) => {
+                    if let Some(width) = width {
+                        widths.right.insert(dir.clone(), width) != Some(width)
+                    } else {
+                        widths.right.remove(dir).is_some()
+                    }
                 }
-            }
+                None => std::mem::replace(&mut widths.right_global, width) != width,
+            },
         };
         if changed && self.tx.is_some() {
             self.settings.save_sidebar_widths();
@@ -3876,25 +4497,18 @@ impl Render for Workspace {
             return div().into_any_element();
         }
         if self.settings.open {
+            self.browser.hide_all_native();
             if window.focused(cx).is_none() {
                 self.settings.focus.focus(window, cx);
             }
-            return self.settings_page(cx).into_any_element();
+            return self.settings_page(window, cx).into_any_element();
         }
         if window.focused(cx).is_none() {
             self.focus.focus(window, cx);
         }
-        let v = &self.view;
-        let group = v
-            .library
-            .active_group()
-            .and_then(|id| v.library.group(id))
-            .map(|(_, g)| g);
-        let chat = acp_chat::task(v);
-        if let Some(session) = chat {
-            self.chats.sync_collaboration_rows(&session.slug);
+        if let Some(slug) = acp_chat::task(&self.view).map(|session| session.slug.clone()) {
+            self.chats.sync_collaboration_rows(&slug);
         }
-        let in_group = v.library.selected_group().is_some();
         let viewport_w = f32::from(window.viewport_size().width);
         let left_progress = spring(
             "left-sidebar-drawer",
@@ -3904,7 +4518,8 @@ impl Render for Workspace {
             cx,
         )
         .clamp(0.0_f32, 1.);
-        let drawer_id = v
+        let drawer_id = self
+            .view
             .work_dir
             .as_deref()
             .map(|dir| ElementId::from(Arc::<std::path::Path>::from(dir)))
@@ -3917,6 +4532,16 @@ impl Render for Workspace {
             cx,
         )
         .clamp(0.0_f32, 1.);
+        let browser_surface_allowed = self.browser_surface_allowed(right_progress);
+        self.reconcile_browser_visibility(browser_surface_allowed, window, cx);
+        let v = &self.view;
+        let group = v
+            .library
+            .active_group()
+            .and_then(|id| v.library.group(id))
+            .map(|(_, g)| g);
+        let chat = acp_chat::task(v);
+        let in_group = v.library.selected_group().is_some();
         let right_mounted = self.panels.open || right_progress > 0.;
         let left_width = self.left_sidebar_width(viewport_w, right_mounted);
         let left_full_extent = left_width + SIDEBAR_HANDLE;
@@ -3934,10 +4559,9 @@ impl Render for Workspace {
         let default_drawer_w = (viewport_w * 0.32).clamp(352.0, 440.0);
         let drawer_w = self
             .sidebar_preview_width(SidebarSide::Right)
-            .or_else(|| {
-                v.work_dir
-                    .as_ref()
-                    .and_then(|dir| self.settings.sidebar_widths.right.get(dir).copied())
+            .or_else(|| match &v.work_dir {
+                Some(dir) => self.settings.sidebar_widths.right.get(dir).copied(),
+                None => self.settings.sidebar_widths.right_global,
             })
             .unwrap_or(default_drawer_w)
             .clamp(
@@ -3945,12 +4569,9 @@ impl Render for Workspace {
                 Self::right_sidebar_max(viewport_w, left_reserved),
             );
         let right_extent = (drawer_w + SIDEBAR_HANDLE) * right_progress;
-        let center_width = (viewport_w
-            - 2. * PANEL_GAP
-            - 2. * ACTIVITY_BAR_RESERVE
-            - left_extent
-            - right_extent)
-            .max(CENTER_MIN);
+        let center_width =
+            (viewport_w - 2. * PANEL_GAP - 2. * ACTIVITY_BAR_RESERVE - left_extent - right_extent)
+                .max(CENTER_MIN);
         let left_animating = left_progress > 0. && left_progress < 1.;
         let right_animating = right_progress > 0. && right_progress < 1.;
         let sidebar_animating = left_animating || right_animating;
@@ -3963,10 +4584,9 @@ impl Render for Workspace {
         let target_left_reserved = ACTIVITY_BAR_RESERVE + target_left_extent;
         let target_drawer_w = self
             .sidebar_preview_width(SidebarSide::Right)
-            .or_else(|| {
-                v.work_dir
-                    .as_ref()
-                    .and_then(|dir| self.settings.sidebar_widths.right.get(dir).copied())
+            .or_else(|| match &v.work_dir {
+                Some(dir) => self.settings.sidebar_widths.right.get(dir).copied(),
+                None => self.settings.sidebar_widths.right_global,
             })
             .unwrap_or(default_drawer_w)
             .clamp(
@@ -3991,12 +4611,24 @@ impl Render for Workspace {
             self.last_transcript_width,
         );
         self.last_transcript_width = Some(transcript_width);
+        let in_inline_view = matches!(
+            self.form
+                .as_ref()
+                .filter(|f| !f.is_modal())
+                .or(self.form_backdrop.as_ref()),
+            Some(Form::Schedules)
+        );
+        let in_scheduled_session = v
+            .library
+            .session()
+            .is_some_and(|session| session.is_scheduled());
         let project_workspace = v
             .library
             .project()
-            .filter(|p| !p.scratch && !in_group)
+            .filter(|p| !p.scratch && !in_group && !in_inline_view && !in_scheduled_session)
             .and_then(|p| p.workspace());
         let standalone_unread_strip = !in_group
+            && !in_inline_view
             && project_workspace.is_none()
             && self.chats.next_unread_target(&v.library).is_some();
         col()
@@ -4110,8 +4742,17 @@ impl Render for Workspace {
                     s.click(Click::SideTab(SideTab::SideChat), w, cx);
                 }
             }))
+            .on_action(cx.listener(|s, _: &OpenBrowserPanel, w, cx| {
+                if s.panels.open && s.active_side_tab() == Some(SideTab::Browser) {
+                    s.click(Click::ToggleSidebar, w, cx);
+                } else {
+                    s.click(Click::SideTab(SideTab::Browser), w, cx);
+                }
+            }))
             .on_action(cx.listener(|s, _: &CancelForm, w, cx| {
-                if s.image_preview.take().is_some() {
+                if s.is_browser_annotating() {
+                    s.cancel_browser_annotation(w, cx);
+                } else if s.image_preview.take().is_some() {
                     s.focus.focus(w, cx);
                     cx.notify();
                 } else if s.form.as_ref().is_some_and(Form::is_modal) {
@@ -4139,6 +4780,9 @@ impl Render for Workspace {
                 if s.form.is_none() && acp_chat::task(&s.view).is_some() {
                     s.open_chat_search(w, cx);
                 }
+            }))
+            .on_action(cx.listener(|s, _: &SteerQueued, w, cx| {
+                s.steer_queued_chat(w, cx);
             }))
             .on_action(cx.listener(|s, _: &FocusTerminal, w, cx| {
                 if s.form.is_none() {
@@ -4246,22 +4890,23 @@ impl Render for Workspace {
                                                     .filter(|f| !f.is_modal())
                                                     .or(self.form_backdrop.as_ref()),
                                                 |d, form| {
-                                                    if matches!(form, Form::AllArchives) {
+                                                    if matches!(form, Form::Schedules) {
                                                         d.child(
                                                             col()
                                                                 .flex_1()
                                                                 .min_h_0()
                                                                 .items_center()
-                                                                .p_4()
+                                                                .px_6()
+                                                                .py_5()
                                                                 .child(
                                                                     col()
                                                                         .w_full()
-                                                                        .max_w(px(620.))
+                                                                        .max_w(px(820.))
                                                                         .flex_1()
                                                                         .min_h_0()
                                                                         .child(
-                                                                            self.archived_sessions(
-                                                                                cx,
+                                                                            self.schedules_view(
+                                                                                window, cx,
                                                                             ),
                                                                         ),
                                                                 ),
@@ -4301,7 +4946,7 @@ impl Render for Workspace {
                                                         .is_none()
                                                         && !standalone_unread_strip;
                                                     let main = if let Some(group) = group {
-                                                        self.render_group(group, cx)
+                                                        self.render_group(group, window, cx)
                                                     } else if let Some(chat) = chat {
                                                         self.render_chat(
                                                             chat,
@@ -4355,6 +5000,7 @@ impl Render for Workspace {
                                                             f32::from(
                                                                 window.viewport_size().height,
                                                             ),
+                                                            browser_surface_allowed,
                                                             window,
                                                             cx,
                                                         )),
@@ -4394,6 +5040,42 @@ impl Render for Workspace {
             )
             .into_any_element()
     }
+}
+
+fn next_auto_clean_candidate(
+    library: &crate::store::Library,
+    merged_map: &std::collections::HashMap<String, crate::git::MergedBranchInfo>,
+    attempted: &HashSet<(String, String)>,
+    is_session_active: impl Fn(&crate::store::Conversation) -> bool,
+) -> Option<(String, String, String)> {
+    for project in &library.projects {
+        if project.scratch || !project.is_git() {
+            continue;
+        }
+        for workspace in &project.workspaces {
+            if workspace.worktree.is_none() {
+                continue;
+            }
+            let Some(info) = merged_map.get(&workspace.id) else {
+                continue;
+            };
+            if !info.clean {
+                continue;
+            }
+            if attempted.contains(&(workspace.id.clone(), info.branch.clone())) {
+                continue;
+            }
+            if workspace.sessions.iter().any(&is_session_active) {
+                continue;
+            }
+            return Some((
+                workspace.id.clone(),
+                info.branch.clone(),
+                info.base_branch.clone(),
+            ));
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -4495,11 +5177,7 @@ mod tooltip_tests {
                 resvg::tiny_skia::Transform::identity(),
                 &mut pixmap.as_mut(),
             );
-            let inked = pixmap
-                .pixels()
-                .iter()
-                .filter(|px| px.alpha() > 40)
-                .count();
+            let inked = pixmap.pixels().iter().filter(|px| px.alpha() > 40).count();
             assert!(
                 (110..=240).contains(&inked),
                 "{name}.svg inked pixel count {inked} outside balanced visual range"
@@ -4538,6 +5216,185 @@ mod tooltip_tests {
         assert_eq!(stable_transcript_width(604.0, 604.0, false, last), 604.0);
 
         // Mid-flight reversal (expanding to 604 then reversing to 870 at center=700): holds 604 without clipping.
-        assert_eq!(stable_transcript_width(700.0, 870.0, true, Some(604.0)), 604.0);
+        assert_eq!(
+            stable_transcript_width(700.0, 870.0, true, Some(604.0)),
+            604.0
+        );
+    }
+
+    #[test]
+    fn next_auto_clean_candidate_respects_worktree_clean_active_and_attempted_guards() {
+        use super::next_auto_clean_candidate;
+        use crate::git::MergedBranchInfo;
+        use crate::store::{Checkout, Store};
+        use std::collections::{HashMap, HashSet};
+        use std::process::Command as ProcessCommand;
+
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        let repo = temp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        for args in [
+            &["init", "-b", "main"][..],
+            &["config", "user.name", "Test"][..],
+            &["config", "user.email", "test@example.invalid"][..],
+        ] {
+            let status = ProcessCommand::new("git")
+                .args(["-C"])
+                .arg(&repo)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        std::fs::write(repo.join("a.txt"), "init\n").unwrap();
+        for args in [&["add", "."][..], &["commit", "-m", "init"][..]] {
+            let status = ProcessCommand::new("git")
+                .args(["-C"])
+                .arg(&repo)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+
+        let mut store = Store::open(data).unwrap();
+        store.add(&repo).unwrap();
+        let p = store.library.selected.unwrap();
+        store
+            .create_workspace(p, "主目录".into(), Checkout::Project)
+            .unwrap();
+        store
+            .create_workspace(p, "分支A".into(), Checkout::NewWorktree)
+            .unwrap();
+        store
+            .create_workspace(p, "分支B".into(), Checkout::NewWorktree)
+            .unwrap();
+        let ws_primary = store.library.projects[p].workspaces[0].id.clone();
+        let ws_a = store.library.projects[p].workspaces[1].id.clone();
+        let ws_b = store.library.projects[p].workspaces[2].id.clone();
+        store
+            .new_session(p, 1, crate::agent::Agent::CodexChat)
+            .unwrap();
+        let active_slug = store.library.projects[p].workspaces[1].sessions[0]
+            .slug
+            .clone();
+
+        let mut merged = HashMap::new();
+        // Primary project directory workspace must never be auto-cleaned.
+        merged.insert(
+            ws_primary,
+            MergedBranchInfo {
+                branch: "feat/primary".into(),
+                base_branch: "main".into(),
+                clean: true,
+            },
+        );
+        // ws_a is clean & merged, but has an active running session.
+        merged.insert(
+            ws_a.clone(),
+            MergedBranchInfo {
+                branch: "feat/a".into(),
+                base_branch: "main".into(),
+                clean: true,
+            },
+        );
+        // ws_b is merged, but dirty.
+        merged.insert(
+            ws_b.clone(),
+            MergedBranchInfo {
+                branch: "feat/b".into(),
+                base_branch: "main".into(),
+                clean: false,
+            },
+        );
+
+        let mut attempted = HashSet::new();
+        assert_eq!(
+            next_auto_clean_candidate(&store.library, &merged, &attempted, |s| {
+                s.slug == active_slug
+            }),
+            None
+        );
+
+        // Once ws_b becomes clean, it is picked.
+        merged.get_mut(&ws_b).unwrap().clean = true;
+        assert_eq!(
+            next_auto_clean_candidate(&store.library, &merged, &attempted, |s| {
+                s.slug == active_slug
+            }),
+            Some((ws_b.clone(), "feat/b".into(), "main".into()))
+        );
+
+        // Marking ws_b attempted prevents retrying it; once ws_a's session is idle, ws_a is picked.
+        attempted.insert((ws_b, "feat/b".into()));
+        assert_eq!(
+            next_auto_clean_candidate(&store.library, &merged, &attempted, |_| false),
+            Some((ws_a, "feat/a".into(), "main".into()))
+        );
+    }
+
+    #[gpui::test]
+    fn close_hides_to_tray_and_tray_quit_clears_background_state(cx: &mut gpui::TestAppContext) {
+        use super::{
+            UiState, Workspace,
+            state_store::{SavedTerminalGroup, SavedTerminalTab},
+        };
+
+        cx.update(|cx| {
+            gpui::init(cx);
+            crate::ui::init(cx);
+        });
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let unavailable_dir = root.path().join("no-backend");
+        std::fs::write(&unavailable_dir, []).unwrap();
+        let (workspace, cx) = cx.add_window_view(|w, cx| {
+            let mut workspace = Workspace::new(unavailable_dir, w, cx);
+            workspace.ui_state_dir = data_dir.clone();
+            workspace.tray_enabled = true;
+            workspace
+                .ui_state
+                .background_sessions
+                .insert("chat-1".into(), uuid::Uuid::new_v4());
+            workspace.ui_state.background_terminals.insert(
+                root.path().to_path_buf(),
+                SavedTerminalGroup {
+                    tabs: vec![SavedTerminalTab {
+                        worker_id: uuid::Uuid::new_v4(),
+                        title: "终端".into(),
+                        shell: crate::shells::TerminalShell::Pwsh,
+                        shell_name: "PowerShell".into(),
+                        script_id: None,
+                    }],
+                    active: 0,
+                    next_index: 2,
+                },
+            );
+            workspace
+        });
+
+        let should_close = workspace.update_in(cx, |s, w, cx| s.handle_window_close_request(w, cx));
+        assert!(!should_close, "closing with tray enabled should hide instead of quitting");
+        workspace.read_with(cx, |s, _| {
+            assert!(s.hidden_to_tray);
+            assert!(!s.ui_state.background_sessions.is_empty());
+            assert!(!s.ui_state.background_terminals.is_empty());
+        });
+
+        workspace.update_in(cx, |s, w, cx| s.restore_from_tray(w, cx));
+        workspace.read_with(cx, |s, _| {
+            assert!(!s.hidden_to_tray);
+        });
+
+        workspace.update_in(cx, |s, w, cx| s.terminate_all_on_exit(w, cx, true));
+        workspace.read_with(cx, |s, _| {
+            assert!(s.ui_state.background_sessions.is_empty());
+            assert!(s.ui_state.background_terminals.is_empty());
+        });
+        let saved = UiState::load(&data_dir);
+        assert!(saved.background_sessions.is_empty());
+        assert!(saved.background_terminals.is_empty());
     }
 }

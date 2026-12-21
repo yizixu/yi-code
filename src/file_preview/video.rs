@@ -781,8 +781,13 @@ mod tests {
         assert!(!snap.playing);
         assert!(snap.error.is_none());
 
-        let frame = preview.take_frame().expect("initial poster frame should be decoded");
-        assert_eq!(frame.size(0), gpui::size(gpui::DevicePixels(320), gpui::DevicePixels(180)));
+        let frame = preview
+            .take_frame()
+            .expect("initial poster frame should be decoded");
+        assert_eq!(
+            frame.size(0),
+            gpui::size(gpui::DevicePixels(320), gpui::DevicePixels(180))
+        );
 
         preview.toggle_mute();
         assert!(preview.snapshot().muted);

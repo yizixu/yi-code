@@ -24,6 +24,7 @@ pub(super) enum SortListId {
     GroupMembers,
     FilePreviews,
     TerminalTabs(PathBuf),
+    BrowserTabs(browser_pane::BrowserScopeKey),
     MemoryEntries(MemoryScope),
 }
 
@@ -81,8 +82,8 @@ impl ActiveSort {
         } else if len >= 2 {
             let prev = self.item_bounds[len - 2];
             let last = self.item_bounds[len - 1];
-            let gap = (self.axis_start(last) - (self.axis_start(prev) + self.axis_extent(prev)))
-                .max(0.0);
+            let gap =
+                (self.axis_start(last) - (self.axis_start(prev) + self.axis_extent(prev))).max(0.0);
             self.axis_extent(last) + gap
         } else {
             self.axis_extent(self.item_bounds[index])
@@ -118,9 +119,7 @@ impl ActiveSort {
         let dragged_pitch = self.pitch(self.from);
         if index == self.from {
             if self.from < self.target {
-                ((self.from + 1)..=self.target)
-                    .map(|j| self.pitch(j))
-                    .sum()
+                ((self.from + 1)..=self.target).map(|j| self.pitch(j)).sum()
             } else {
                 -((self.target..self.from).map(|j| self.pitch(j)).sum::<f32>())
             }
@@ -174,11 +173,7 @@ pub(super) fn record_layout(
     if !has_drag {
         rt.active = None;
     }
-    if rt
-        .active
-        .as_ref()
-        .is_some_and(|active| active.list == list)
-    {
+    if rt.active.as_ref().is_some_and(|active| active.list == list) {
         return;
     }
     rt.layouts.insert(
@@ -435,11 +430,7 @@ impl Render for DragGhost {
         let theme = cx.theme();
         let surfaces = Surfaces::for_mode(self.spec.frosted, cx);
         let icon_color = self.spec.icon_color.unwrap_or(theme.ring);
-        let icon_size = if self.spec.compact {
-            px(13.)
-        } else {
-            px(15.)
-        };
+        let icon_size = if self.spec.compact { px(13.) } else { px(15.) };
 
         let icon_el: AnyElement = match &self.spec.icon {
             GhostIcon::Asset(asset) => Icon::new(*asset)
@@ -455,7 +446,10 @@ impl Render for DragGhost {
         };
 
         let bg = if self.spec.frosted {
-            theme.popover.blend(surfaces.tint.opacity(0.45)).opacity(0.96)
+            theme
+                .popover
+                .blend(surfaces.tint.opacity(0.45))
+                .opacity(0.96)
         } else {
             surfaces.card.blend(surfaces.tint.opacity(0.35))
         };
@@ -576,6 +570,13 @@ pub(super) struct DragPreviewTab {
 #[derive(Clone)]
 pub(super) struct DragTerminalTab {
     pub dir: PathBuf,
+    pub slot: usize,
+    pub spec: GhostSpec,
+}
+
+#[derive(Clone)]
+pub(super) struct DragBrowserTab {
+    pub scope: browser_pane::BrowserScopeKey,
     pub slot: usize,
     pub spec: GhostSpec,
 }

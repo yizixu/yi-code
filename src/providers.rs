@@ -116,11 +116,24 @@ impl Status {
             self.identity = Some(Identity::ApiKey);
             return;
         }
-        self.identity = account["email"]
-            .as_str()
-            .map(|email| Identity::Email(email.to_owned()));
+        if account["type"] == "customProvider" {
+            self.identity = Some(
+                match account["provider"]
+                    .as_str()
+                    .filter(|provider| !provider.is_empty())
+                {
+                    Some(provider) => Identity::Label(format!("自定义模型源 · {provider}")),
+                    None => Identity::Label("自定义模型源".into()),
+                },
+            );
+        } else {
+            self.identity = account["email"]
+                .as_str()
+                .map(|email| Identity::Email(email.to_owned()));
+        }
         self.plan = account["planType"]
             .as_str()
+            .or_else(|| limits.and_then(|l| l["rateLimits"]["planType"].as_str()))
             .filter(|plan| !plan.is_empty() && *plan != "unknown")
             .map(|plan| {
                 let mut name = plan.to_owned();
@@ -631,7 +644,7 @@ fn probe_codebuddy() -> Status {
     status
 }
 
-fn pi_agent_dir() -> Option<std::path::PathBuf> {
+pub(crate) fn pi_agent_dir() -> Option<std::path::PathBuf> {
     if let Ok(dir) = std::env::var("PI_CODING_AGENT_DIR")
         && !dir.trim().is_empty()
     {
@@ -947,6 +960,22 @@ mod tests {
         logged_out.read_codex(&Value::Null, None);
         assert_eq!(logged_out.signed_in, Some(false));
         assert!(logged_out.identity.is_none());
+
+        let mut custom = Status::new(Installation::Managed);
+        custom.read_codex(
+            &json!({"type": "customProvider", "provider": "magpie"}),
+            Some(&json!({
+                "rateLimits": {
+                    "planType": "plus",
+                    "primary": {"usedPercent": 25, "windowDurationMins": 300}
+                }
+            })),
+        );
+        assert_eq!(custom.signed_in, Some(true));
+        assert_eq!(custom.identity.unwrap().label(), "自定义模型源 · magpie");
+        assert_eq!(custom.plan.as_deref(), Some("ChatGPT Plus"));
+        assert_eq!(custom.groups.len(), 1);
+        assert_eq!(custom.groups[0].windows[0].remaining, 75.);
     }
 
     #[test]

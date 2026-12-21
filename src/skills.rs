@@ -20,6 +20,7 @@ pub const TOOL_GROUPS: &[(&str, &str)] = &[
     ("session", "会话"),
     ("bot", "Bot"),
     ("group", "群聊"),
+    ("schedule", "定时任务"),
     ("memory", "记忆"),
 ];
 

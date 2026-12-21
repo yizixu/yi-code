@@ -20,6 +20,8 @@ pub(super) enum NoticeLevel {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum NoticeTarget {
     Session(String),
+    Group(Uuid),
+    Schedules,
     Updates,
 }
 
@@ -301,7 +303,9 @@ fn target_available(
                 let already_viewing = if let Some(group) = library.member_group(slug) {
                     library.active_group() == Some(group.id)
                 } else {
-                    library.session().is_some_and(|session| session.slug == *slug)
+                    library
+                        .session()
+                        .is_some_and(|session| session.slug == *slug)
                 };
                 if already_viewing {
                     return None;
@@ -309,6 +313,8 @@ fn target_available(
             }
             Some(NoticeTarget::Session(slug.clone()))
         }
+        NoticeTarget::Group(id) => library.group(*id).map(|_| NoticeTarget::Group(*id)),
+        NoticeTarget::Schedules => Some(NoticeTarget::Schedules),
         NoticeTarget::Updates => Some(NoticeTarget::Updates),
     }
 }
@@ -316,6 +322,8 @@ fn target_available(
 fn target_hint(target: &NoticeTarget) -> (&'static str, &'static str) {
     match target {
         NoticeTarget::Session(_) => ("前往会话", "点击跳转到对应会话"),
+        NoticeTarget::Group(_) => ("打开群聊", "点击跳转到对应群聊"),
+        NoticeTarget::Schedules => ("定时任务", "点击打开定时任务面板"),
         NoticeTarget::Updates => ("查看更新", "点击查看可用更新"),
     }
 }
@@ -388,28 +396,51 @@ impl Workspace {
             || self.form_backdrop.is_some()
             || self.diff_modal_open
             || self.image_preview.is_some();
-        target_available(target, &self.view.library, overlay_open)
+        let available = target_available(target, &self.view.library, overlay_open)?;
+        if !overlay_open
+            && let NoticeTarget::Session(slug) = &available
+            && self.is_side_chat_visible(slug)
+        {
+            return None;
+        }
+        Some(available)
     }
 
     pub(super) fn mark_visible_session_notices_read(&mut self, window: &Window) -> bool {
         if self.settings.open || self.form.is_some() || !window.is_window_active() {
             return false;
         }
+        let mut changed = false;
+        if self.panels.open
+            && self.active_side_tab() == Some(SideTab::SideChat)
+            && let Some(side_task) = self.active_side_chat_session()
+        {
+            let slug = side_task.slug.clone();
+            if self.notices.mark_read_for_session(&slug) {
+                crate::notify::clear_session_toasts(&slug);
+                changed = true;
+            }
+        }
         if let Some(group_id) = self.view.library.active_group()
             && let Some((_, group)) = self.view.library.group(group_id)
         {
             let slugs: Vec<String> = group.members.iter().map(|m| m.slug.clone()).collect();
-            let mut changed = false;
             for slug in slugs {
-                changed |= self.notices.mark_read_for_session(&slug);
+                if self.notices.mark_read_for_session(&slug) {
+                    crate::notify::clear_session_toasts(&slug);
+                    changed = true;
+                }
             }
             return changed;
         }
         if let Some(task) = acp_chat::task(&self.view) {
             let slug = task.slug.clone();
-            return self.notices.mark_read_for_session(&slug);
+            if self.notices.mark_read_for_session(&slug) {
+                crate::notify::clear_session_toasts(&slug);
+                changed = true;
+            }
         }
-        false
+        changed
     }
 
     fn activate_notice(
@@ -428,6 +459,22 @@ impl Workspace {
                     cx.notify();
                 }
             }
+            Some(NoticeTarget::Group(group_id)) => {
+                self.form = None;
+                self.form_backdrop = None;
+                self.settings.open = false;
+                self.run(Command::SelectGroup(Some(group_id)), cx);
+                if changed {
+                    cx.notify();
+                }
+            }
+            Some(NoticeTarget::Schedules) => {
+                self.settings.open = false;
+                self.ui_state.active_nav = NavSection::Schedules;
+                self.left_sidebar_open = true;
+                self.schedule_ui_state_save(cx);
+                self.click(Click::Form(Form::Schedules), window, cx);
+            }
             Some(NoticeTarget::Updates) => {
                 self.open_about_settings(window, cx);
             }
@@ -437,6 +484,34 @@ impl Workspace {
                 }
             }
         }
+    }
+
+    pub(super) fn init_desktop_notification_watcher(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(hwnd) = browser_pane::owner_hwnd_raw(window) {
+            crate::notify::register_main_window(hwnd);
+        }
+        let (tx, rx) = async_channel::unbounded::<crate::notify::ToastActivation>();
+        crate::notify::set_activation_sender(tx);
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(activation) = rx.recv().await {
+                let updated = this.update_in(cx, |s, w, cx| {
+                    s.restore_from_tray(w, cx);
+                    if let Some(slug) = activation.session_slug {
+                        let _ = s.notices.mark_read_for_session(&slug);
+                        s.open_notification_session(slug, w, cx);
+                    }
+                    cx.notify();
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     pub(super) fn activity_notices_button(&self, surfaces: &Surfaces, cx: &Context<Self>) -> Div {
@@ -1164,21 +1239,21 @@ mod tests {
             "chat-other".into(),
             "其他会话".into(),
             crate::agent::Agent::CodexChat,
-            crate::store::SessionLaunch::Background,
+            crate::store::SessionLaunch::Regular { activate: false },
         )?;
         store.create_session(
             &ws,
             "chat-closed".into(),
             "已关闭标签".into(),
             crate::agent::Agent::CodexChat,
-            crate::store::SessionLaunch::Background,
+            crate::store::SessionLaunch::Regular { activate: false },
         )?;
         store.create_session(
             &ws,
             "chat-archived".into(),
             "已归档会话".into(),
             crate::agent::Agent::CodexChat,
-            crate::store::SessionLaunch::Background,
+            crate::store::SessionLaunch::Regular { activate: false },
         )?;
         store.close_session("chat-closed")?;
 
@@ -1222,8 +1297,22 @@ mod tests {
         assert!(!center.mark_read_for_unavailable_sessions(&store.library));
 
         assert!(!center.items.iter().find(|n| n.id == n_other).unwrap().read);
-        assert!(center.items.iter().find(|n| n.id == n_archived).unwrap().read);
-        assert!(center.items.iter().find(|n| n.id == n_missing).unwrap().read);
+        assert!(
+            center
+                .items
+                .iter()
+                .find(|n| n.id == n_archived)
+                .unwrap()
+                .read
+        );
+        assert!(
+            center
+                .items
+                .iter()
+                .find(|n| n.id == n_missing)
+                .unwrap()
+                .read
+        );
         assert!(!center.items.iter().find(|n| n.id == n_update).unwrap().read);
         assert_eq!(center.unread_count(), 2);
 
@@ -1341,7 +1430,14 @@ mod tests {
             ),
             Some(NoticeTarget::Session("chat-archived".into()))
         );
-        assert!(center.items.iter().find(|n| n.id == n_archived).unwrap().read);
+        assert!(
+            center
+                .items
+                .iter()
+                .find(|n| n.id == n_archived)
+                .unwrap()
+                .read
+        );
         Ok(())
     }
 }

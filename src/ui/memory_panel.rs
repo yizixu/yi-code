@@ -401,8 +401,8 @@ impl Workspace {
                         style
                     }
                 })
-                .on_drop(cx.listener(
-                    move |s, drag: &drag_sort::DragMemoryEntry, w, cx| {
+                .on_drop(
+                    cx.listener(move |s, drag: &drag_sort::DragMemoryEntry, w, cx| {
                         drag_sort::clear_active(cx);
                         if drag.scope != drop_scope {
                             s.click(
@@ -415,8 +415,8 @@ impl Workspace {
                                 cx,
                             );
                         }
-                    },
-                ))
+                    }),
+                )
                 .accessibility_label(label)
                 .child(
                     row()
@@ -987,10 +987,7 @@ impl Workspace {
                     })
                     .when(can_reorder_entries, |c| {
                         c.on_drag_move(cx.listener(
-                            move |_,
-                                  event: &DragMoveEvent<drag_sort::DragMemoryEntry>,
-                                  _,
-                                  cx| {
+                            move |_, event: &DragMoveEvent<drag_sort::DragMemoryEntry>, _, cx| {
                                 if event.drag(cx).scope == move_scope
                                     && drag_sort::update_pointer(
                                         &move_list,
@@ -1176,13 +1173,9 @@ impl Workspace {
                             .gap_1p5()
                             .items_center()
                             .when(can_reorder || can_move_scope, |r| {
-                                r.child(
-                                    div()
-                                        .cursor_grab()
-                                        .child(drag_sort::drag_grip(
-                                            theme.muted_foreground.opacity(0.6),
-                                        )),
-                                )
+                                r.child(div().cursor_grab().child(drag_sort::drag_grip(
+                                    theme.muted_foreground.opacity(0.6),
+                                )))
                             })
                             .child(div().text_xs().text_color(theme.muted_foreground).child(
                                 if date_label.is_empty() {

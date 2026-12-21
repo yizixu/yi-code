@@ -101,7 +101,10 @@ impl Tool {
         self.canonical_tool_name() == Some("invoke_subagent")
     }
 
-    pub(in crate::ui::acp_chat) fn invoke_query(&self, tool_id: &ToolCallId) -> Option<InvokeQuery> {
+    pub(in crate::ui::acp_chat) fn invoke_query(
+        &self,
+        tool_id: &ToolCallId,
+    ) -> Option<InvokeQuery> {
         if !self.is_antigravity_invoke_subagent() {
             return None;
         }
@@ -112,7 +115,9 @@ impl Tool {
             .map(str::to_owned);
         Some(InvokeQuery {
             tool_id: tool_id.clone(),
-            role: self.subagent_input_any(&["Role", "role"]).map(str::to_owned),
+            role: self
+                .subagent_input_any(&["Role", "role"])
+                .map(str::to_owned),
             type_name: self
                 .subagent_input_any(&["TypeName", "type_name"])
                 .map(str::to_owned),
@@ -134,10 +139,19 @@ impl Tool {
             format!("原生子代理 · {action}")
                 .to_lowercase()
                 .contains(needle)
-                || ["prompt", "Prompt", "Role", "role", "TypeName", "type_name", "Message", "message"]
-                    .iter()
-                    .filter_map(|k| self.subagent_input(k))
-                    .any(|s| s.to_lowercase().contains(needle))
+                || [
+                    "prompt",
+                    "Prompt",
+                    "Role",
+                    "role",
+                    "TypeName",
+                    "type_name",
+                    "Message",
+                    "message",
+                ]
+                .iter()
+                .filter_map(|k| self.subagent_input(k))
+                .any(|s| s.to_lowercase().contains(needle))
                 || tracked.is_some_and(|state| {
                     state
                         .result
@@ -228,15 +242,16 @@ impl<'a> Activity<'a> {
                     let ids: Vec<&str> = tool
                         .input
                         .as_ref()
-                        .and_then(|v| v.get("ConversationIds").or_else(|| v.get("conversation_ids")))
+                        .and_then(|v| {
+                            v.get("ConversationIds")
+                                .or_else(|| v.get("conversation_ids"))
+                        })
                         .and_then(Value::as_array)
                         .map(|arr| arr.iter().filter_map(Value::as_str).collect())
                         .unwrap_or_default();
                     let mut updated = false;
                     for agent in &mut self.agents {
-                        if act == Some("kill_all")
-                            || agent.id.is_some_and(|id| ids.contains(&id))
-                        {
+                        if act == Some("kill_all") || agent.id.is_some_and(|id| ids.contains(&id)) {
                             agent.status = "已关闭";
                             agent.step_hint = None;
                             agent.active = false;
@@ -265,9 +280,7 @@ impl<'a> Activity<'a> {
                 });
             }
             Some("define_subagent") => {
-                let name = tool
-                    .subagent_input_any(&["Name", "name"])
-                    .unwrap_or(action);
+                let name = tool.subagent_input_any(&["Name", "name"]).unwrap_or(action);
                 let desc = tool.subagent_input_any(&["Description", "description"]);
                 self.agents.push(AgentRow {
                     id: None,
@@ -328,7 +341,10 @@ impl<'a> Activity<'a> {
             };
             let active = tool.interrupted.is_none() && state.status.is_active();
             (
-                state.conversation_id.as_deref().or(Some(tool_id.0.as_ref())),
+                state
+                    .conversation_id
+                    .as_deref()
+                    .or(Some(tool_id.0.as_ref())),
                 state.model.as_deref().or(input_model),
                 status_label,
                 if active {
@@ -451,7 +467,10 @@ impl<'a> Activity<'a> {
                 Some(hint) if agent.active => format!("{} · {hint}", agent.status),
                 _ => agent.status.to_owned(),
             };
-            let open_log_path = agent.log_path.filter(|_| can_preview_file).map(Path::to_path_buf);
+            let open_log_path = agent
+                .log_path
+                .filter(|_| can_preview_file)
+                .map(Path::to_path_buf);
             let line = row()
                 .min_w_0()
                 .gap_2()
@@ -669,9 +688,12 @@ fn resolve_antigravity_subagents_in(
         if query.inline_conversation_id.is_some() {
             continue;
         }
-        if let Some(pi) = parent.invokes.iter().enumerate().position(|(pi, item)| {
-            !used[pi] && invoke_matches_strict(query, item)
-        }) {
+        if let Some(pi) = parent
+            .invokes
+            .iter()
+            .enumerate()
+            .position(|(pi, item)| !used[pi] && invoke_matches_strict(query, item))
+        {
             used[pi] = true;
             matched_parent[qi] = Some(pi);
         }
@@ -681,9 +703,12 @@ fn resolve_antigravity_subagents_in(
         if query.inline_conversation_id.is_some() || matched_parent[qi].is_some() {
             continue;
         }
-        if let Some(pi) = parent.invokes.iter().enumerate().position(|(pi, item)| {
-            !used[pi] && invoke_matches_role_type(query, item)
-        }) {
+        if let Some(pi) = parent
+            .invokes
+            .iter()
+            .enumerate()
+            .position(|(pi, item)| !used[pi] && invoke_matches_role_type(query, item))
+        {
             used[pi] = true;
             matched_parent[qi] = Some(pi);
         }
@@ -954,7 +979,10 @@ fn inspect_subagent_log(path: &Path, parent_session_id: &str) -> SubagentLogSumm
             if let Some(model) = entry["model"].as_str().filter(|m| !m.is_empty()) {
                 summary.model = Some(model.to_owned());
             }
-            if let Some(content) = entry["content"].as_str().map(str::trim).filter(|s| !s.is_empty())
+            if let Some(content) = entry["content"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
             {
                 summary.last_content = Some(content.to_owned());
             }
@@ -969,9 +997,8 @@ fn inspect_subagent_log(path: &Path, parent_session_id: &str) -> SubagentLogSumm
                     if name == "send_message" {
                         let recipient = unwrap_arg_str(&call["args"]["Recipient"])
                             .or_else(|| unwrap_arg_str(&call["args"]["recipient"]));
-                        let matches_parent = recipient
-                            .as_deref()
-                            .is_none_or(|r| r == parent_session_id);
+                        let matches_parent =
+                            recipient.as_deref().is_none_or(|r| r == parent_session_id);
                         if matches_parent
                             && let Some(msg) = unwrap_arg_str(&call["args"]["Message"])
                                 .or_else(|| unwrap_arg_str(&call["args"]["message"]))
@@ -1195,11 +1222,7 @@ mod tests {
                 "Created the following subagent:\n{{\n  \"conversationId\": \"{child_id}\",\n  \"logAbsoluteUri\": \"{child_uri}\"\n}}"
             )
         });
-        std::fs::write(
-            &parent_log,
-            format!("{parent_spawn}\n{parent_created}\n"),
-        )
-        .unwrap();
+        std::fs::write(&parent_log, format!("{parent_spawn}\n{parent_created}\n")).unwrap();
 
         let call_id = ToolCallId::new("call_1");
         let tool = Tool {
@@ -1258,7 +1281,10 @@ mod tests {
         assert_eq!(activity.agents[0].badge, Some("research"));
         assert_eq!(activity.agents[0].model, Some("gemini-4-neon-high"));
         assert_eq!(activity.agents[0].status, "已完成");
-        assert_eq!(activity.agents[0].result, Some("Package: yi-code (36 deps)"));
+        assert_eq!(
+            activity.agents[0].result,
+            Some("Package: yi-code (36 deps)")
+        );
         assert!(tool.subagent_matches("36 deps", Some(st)));
 
         // Embedded log snippets from read_file must not be misparsed as spawn responses.

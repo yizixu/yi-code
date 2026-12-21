@@ -13,9 +13,11 @@ use gpui::component::{
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, io::Write, path::Path};
 
+mod pi_relays;
 mod providers;
 mod updates;
-use providers::{ProviderCard, ProviderPreferences};
+use pi_relays::PiRelaysState;
+use providers::{ProviderCard, ProviderPreferences, ProviderTerminalPane};
 use updates::UpdateState;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -66,6 +68,8 @@ pub(super) struct General {
     #[serde(default)]
     pub escape_stops_agent: bool,
     #[serde(default)]
+    pub auto_clean_merged_workspaces: bool,
+    #[serde(default)]
     pub terminal_shell: TerminalShell,
     #[serde(default = "default_true")]
     pub keep_terminals_in_background: bool,
@@ -87,6 +91,7 @@ impl Default for General {
             send_key: SendKey::default(),
             compact_mode: false,
             escape_stops_agent: false,
+            auto_clean_merged_workspaces: false,
             terminal_shell: TerminalShell::default(),
             keep_terminals_in_background: true,
             desktop_notifications: true,
@@ -102,6 +107,8 @@ impl Default for General {
 pub(super) struct SidebarWidths {
     pub left: f32,
     pub right: BTreeMap<PathBuf, f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right_global: Option<f32>,
 }
 
 impl Default for SidebarWidths {
@@ -109,6 +116,7 @@ impl Default for SidebarWidths {
         Self {
             left: LEFT_SIDEBAR_WIDTH,
             right: BTreeMap::new(),
+            right_global: None,
         }
     }
 }
@@ -275,6 +283,9 @@ pub(super) struct Settings {
     pub(super) sidebar_widths: SidebarWidths,
     providers: ProviderPreferences,
     provider_cards: [ProviderCard; Agent::ALL.len()],
+    selected_provider: Agent,
+    pub(in crate::ui) provider_terminal: ProviderTerminalPane,
+    pi_relays: PiRelaysState,
     updates: UpdateState,
     pub(super) codex_models_probing: bool,
     detected_shells: Vec<DetectedShell>,
@@ -365,6 +376,7 @@ impl Settings {
         w.set_background_appearance(appearance.background_appearance());
         appearance.apply(w, cx);
         let updates = UpdateState::new(updates, w, cx);
+        let provider_terminal = ProviderTerminalPane::new(w, cx);
         Self {
             page: Page::Appearance,
             open: false,
@@ -374,6 +386,9 @@ impl Settings {
             sidebar_widths,
             providers,
             provider_cards: Default::default(),
+            selected_provider: Agent::AntigravityChat,
+            provider_terminal,
+            pi_relays: PiRelaysState::default(),
             updates,
             codex_models_probing: false,
             detected_shells: Vec::new(),
@@ -551,9 +566,9 @@ impl Workspace {
                     .mono_font
                     .clone()
                     .unwrap_or_else(|| FOLLOW_UI_FONT_LABEL.to_owned());
-                self.settings.mono_fonts.update(cx, |fonts, cx| {
-                    fonts.set_selected_value(&mono_val, w, cx)
-                });
+                self.settings
+                    .mono_fonts
+                    .update(cx, |fonts, cx| fonts.set_selected_value(&mono_val, w, cx));
             } else if matches!(
                 key.as_str(),
                 "send_key"
@@ -592,6 +607,8 @@ impl Workspace {
             .save(self.settings.appearance.clone(), general)
         {
             Ok(()) => {
+                let enabled_auto_clean = !self.settings.general.auto_clean_merged_workspaces
+                    && general.auto_clean_merged_workspaces;
                 if general.compact_mode != self.settings.general.compact_mode {
                     self.chats.reset_activity_expansion();
                 }
@@ -601,6 +618,10 @@ impl Workspace {
                 self.groups.input.update(cx, |input, cx| {
                     input.set_submit_on_enter(general.send_key == SendKey::Enter, cx)
                 });
+                if enabled_auto_clean {
+                    self.merged_clean_attempted.clear();
+                    self.refresh_merged_workspaces(true, cx);
+                }
             }
             Err(error) => self.settings.error = Some(format!("保存设置失败 · {error:#}")),
         }
@@ -728,18 +749,18 @@ impl Workspace {
         self.settings.open = true;
         self.settings.focus.focus(w, cx);
         if self.settings.page == Page::Providers {
+            self.reload_pi_relays();
             self.refresh_providers(cx);
-        } else if self.settings.page == Page::General {
-            if !self.settings.shells_scanned {
-                self.scan_terminal_shells(cx);
-            }
-            if !self
-                .ui_state
-                .known_models
-                .contains_key(provider_config_key(Agent::CodexChat))
+            if self.settings.selected_provider == Agent::CodexChat
+                && !self
+                    .ui_state
+                    .known_models
+                    .contains_key(provider_config_key(Agent::CodexChat))
             {
                 self.probe_codex_models(cx);
             }
+        } else if self.settings.page == Page::General && !self.settings.shells_scanned {
+            self.scan_terminal_shells(cx);
         }
         cx.notify();
     }
@@ -757,6 +778,7 @@ impl Workspace {
     }
 
     pub(super) fn close_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.close_provider_terminal(true, None, cx);
         self.settings.open = false;
         self.settings
             .previous_focus
@@ -767,7 +789,7 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(super) fn settings_page(&self, cx: &Context<Self>) -> Div {
+    pub(super) fn settings_page(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         use gpui::assets::IconName;
         let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
         col()
@@ -872,18 +894,24 @@ impl Workspace {
                                                 ),
                                         )
                                         .on_click(cx.listener(move |s, _, _, cx| {
+                                            if page != Page::Providers {
+                                                s.close_provider_terminal(true, None, cx);
+                                            }
                                             s.settings.page = page;
                                             if page == Page::Providers {
+                                                s.reload_pi_relays();
                                                 s.refresh_providers(cx);
-                                            } else if page == Page::General {
-                                                if !s.settings.shells_scanned {
-                                                    s.scan_terminal_shells(cx);
-                                                }
-                                                if !s.ui_state.known_models.contains_key(
-                                                    provider_config_key(Agent::CodexChat),
-                                                ) {
+                                                if s.settings.selected_provider == Agent::CodexChat
+                                                    && !s.ui_state.known_models.contains_key(
+                                                        provider_config_key(Agent::CodexChat),
+                                                    )
+                                                {
                                                     s.probe_codex_models(cx);
                                                 }
+                                            } else if page == Page::General
+                                                && !s.settings.shells_scanned
+                                            {
+                                                s.scan_terminal_shells(cx);
                                             }
                                             cx.notify();
                                         }))
@@ -910,7 +938,7 @@ impl Workspace {
                                             Page::General => self.general_options(cx),
                                             Page::Appearance => self.appearance_options(cx),
                                             Page::Notifications => self.notification_options(cx),
-                                            Page::Providers => self.provider_options(cx),
+                                            Page::Providers => self.provider_options(window, cx),
                                             Page::Shortcuts => self.shortcuts_options(cx),
                                             Page::About => self.about(cx),
                                         }),
@@ -990,8 +1018,9 @@ impl Workspace {
                     best.name,
                     best.path.display()
                 ),
-                None => "优先使用 PowerShell 7，未安装时自动回退；仅作用于新建或重启的终端。"
-                    .to_owned(),
+                None => {
+                    "优先使用 PowerShell 7，未安装时自动回退；仅作用于新建或重启的终端。".to_owned()
+                }
             }
         } else if let Some(found) = detected_shells.iter().find(|s| s.kind == current_shell) {
             format!("{} · 仅作用于新建或重启的终端。", found.path.display())
@@ -1092,6 +1121,15 @@ impl Workspace {
                 general.keep_terminals_in_background = *enabled;
                 s.update_general(general, w, cx);
             }));
+        let auto_clean_merged = Switch::new("settings-auto-clean-merged-workspaces")
+            .accessibility_label("自动清理已合并工作区")
+            .checked(general.auto_clean_merged_workspaces)
+            .color(cx.theme().ring)
+            .on_change(cx.listener(|s, enabled: &bool, w, cx| {
+                let mut general = s.settings.general;
+                general.auto_clean_merged_workspaces = *enabled;
+                s.update_general(general, w, cx);
+            }));
         let defaults = self.settings.chat_defaults.clone();
         let default_full_access = Switch::new("settings-default-full-access")
             .accessibility_label("新建会话默认完全访问")
@@ -1130,154 +1168,6 @@ impl Workspace {
                 }
                 menu
             });
-
-        let enabled_agents: Vec<Agent> = Agent::ALL
-            .into_iter()
-            .filter(|agent| self.settings.provider_enabled(*agent))
-            .collect();
-        let model_rows: Vec<Div> = enabled_agents
-            .into_iter()
-            .enumerate()
-            .map(|(idx, agent)| {
-                let key = provider_config_key(agent);
-                let choices = self
-                    .ui_state
-                    .known_models
-                    .get(key)
-                    .cloned()
-                    .unwrap_or_default();
-                let current_val = defaults.default_model(agent).map(str::to_owned);
-                let current_label = match &current_val {
-                    None => "跟随供应商默认".to_owned(),
-                    Some(val) => choices
-                        .iter()
-                        .find(|c| c.value.eq_ignore_ascii_case(val))
-                        .map_or_else(|| val.clone(), |c| c.name.clone()),
-                };
-                let tip_label = current_label.clone();
-                let weak_model = cx.weak_entity();
-                let is_codex = agent == Agent::CodexChat;
-                let probing_codex = is_codex && self.settings.codex_models_probing;
-
-                let dropdown_label = if probing_codex && choices.is_empty() && current_val.is_none()
-                {
-                    "读取模型列表中…".to_owned()
-                } else {
-                    current_label
-                };
-                let dropdown_choices = choices.clone();
-                let current_val_menu = current_val.clone();
-                let dropdown = Button::new(SharedString::from(format!("settings-model-{key}")))
-                    .min_w(px(176.))
-                    .max_w(px(240.))
-                    .h(px(32.))
-                    .bg(cx.theme().secondary)
-                    .border_color(cx.theme().input)
-                    .dropdown_caret(true)
-                    .tooltip(tip_label)
-                    .accessibility_label(format!("{} 默认模型 · {dropdown_label}", agent.name()))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_left()
-                            .child(dropdown_label),
-                    )
-                    .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
-                        let weak_reset = weak_model.clone();
-                        menu = menu.item(
-                            PopupMenuItem::new("跟随供应商默认")
-                                .checked(current_val_menu.is_none())
-                                .on_click(move |_, _, cx| {
-                                    let _ = weak_reset.update(cx, |s, cx| {
-                                        let mut next = s.settings.chat_defaults.clone();
-                                        next.set_default_model(agent, None);
-                                        s.update_chat_defaults(next, cx);
-                                    });
-                                }),
-                        );
-                        if dropdown_choices.is_empty() {
-                            menu = menu.separator().label(if is_codex {
-                                "点击右侧刷新按钮或新建一次 Codex 会话以载入模型"
-                            } else {
-                                "打开一次该供应商会话后将自动载入可选模型"
-                            });
-                        } else {
-                            menu = menu.separator();
-                            for choice in &dropdown_choices {
-                                let weak = weak_model.clone();
-                                let value = choice.value.clone();
-                                let checked = current_val_menu
-                                    .as_deref()
-                                    .is_some_and(|v| v.eq_ignore_ascii_case(&value));
-                                menu = menu.item(
-                                    PopupMenuItem::new(choice.name.clone())
-                                        .checked(checked)
-                                        .on_click(move |_, _, cx| {
-                                            let _ = weak.update(cx, |s, cx| {
-                                                let mut next = s.settings.chat_defaults.clone();
-                                                next.set_default_model(agent, Some(value.clone()));
-                                                s.update_chat_defaults(next, cx);
-                                            });
-                                        }),
-                                );
-                            }
-                        }
-                        menu
-                    });
-
-                let right_controls = row()
-                    .gap_1p5()
-                    .items_center()
-                    .when(is_codex, |r| {
-                        r.child(
-                            Button::new("settings-refresh-codex-models")
-                                .ghost()
-                                .icon(gpui::assets::IconName::RefreshCw)
-                                .size(px(30.))
-                                .rounded(px(8.))
-                                .tooltip("刷新 Codex 可选模型列表")
-                                .accessibility_label("刷新 Codex 可选模型列表")
-                                .disabled(probing_codex)
-                                .on_click(cx.listener(|s, _, _, cx| {
-                                    s.probe_codex_models(cx);
-                                })),
-                        )
-                    })
-                    .child(dropdown);
-
-                let subtitle = if choices.is_empty() {
-                    if is_codex {
-                        "尚未缓存模型列表，可点击刷新按钮获取"
-                    } else {
-                        "打开一次该供应商会话后自动载入可选模型"
-                    }
-                } else {
-                    "新建该供应商会话时自动切换为所选模型"
-                };
-
-                let row_el = settings_row(
-                    col()
-                        .gap_1()
-                        .child(
-                            row()
-                                .gap_1p5()
-                                .items_center()
-                                .child(agent_icon(agent, cx).with_size(px(14.)))
-                                .child(option_label(agent.name())),
-                        )
-                        .child(hint(subtitle, cx)),
-                    right_controls,
-                )
-                .min_h(px(62.));
-                if idx > 0 {
-                    row_el.border_t_1().border_color(cx.theme().border)
-                } else {
-                    row_el
-                }
-            })
-            .collect();
 
         col()
             .w_full()
@@ -1332,6 +1222,16 @@ impl Workspace {
                         )
                         .border_t_1()
                         .border_color(cx.theme().border),
+                    )
+                    .child(
+                        option_row_with_hint(
+                            "自动清理已合并工作区",
+                            "开启后，当 Git 工作树工作区的分支已合并到主分支，且无未提交改动和运行中会话时，自动清理该工作区并在通知中心提醒。",
+                            auto_clean_merged,
+                            cx,
+                        )
+                        .border_t_1()
+                        .border_color(cx.theme().border),
                     ),
             )
             .child(hint("新会话默认配置", cx).font_weight(FontWeight::SEMIBOLD))
@@ -1359,18 +1259,6 @@ impl Workspace {
                         .border_color(cx.theme().border),
                     ),
             )
-            .when(!model_rows.is_empty(), |d| {
-                d.child(hint("各供应商默认模型", cx).font_weight(FontWeight::SEMIBOLD))
-                    .child(
-                        col()
-                            .px_4()
-                            .rounded_lg()
-                            .border_1()
-                            .border_color(cx.theme().border)
-                            .bg(Surfaces::new(cx).card)
-                            .children(model_rows),
-                    )
-            })
             .when_some(self.settings.error.as_ref(), |d, err| {
                 d.child(error_message("settings-error", err, cx))
             })
@@ -1434,11 +1322,24 @@ impl Workspace {
             .border_color(cx.theme().border)
             .label("发送测试提醒")
             .on_click(cx.listener(|s, _, _, cx| {
-                let message = if s.settings.general.notification_sound {
+                if s.settings.general.notification_sound {
                     crate::notify::play_sound(crate::notify::AlertKind::Completed);
-                    "已发送应用内提醒，请确认是否听到提示音。"
-                } else {
-                    "已发送应用内提醒，提示音已关闭。"
+                }
+                if s.settings.general.desktop_notifications {
+                    crate::notify::send_windows_toast(
+                        "测试提醒",
+                        "点击此系统通知可切换回 yi-code 窗口。",
+                        None,
+                    );
+                }
+                let message = match (
+                    s.settings.general.desktop_notifications,
+                    s.settings.general.notification_sound,
+                ) {
+                    (true, true) => "已发送系统通知与应用内提醒，请确认是否收到通知及提示音。",
+                    (true, false) => "已发送系统通知与应用内提醒，提示音已关闭。",
+                    (false, true) => "已发送应用内提醒，桌面通知已关闭，请确认是否听到提示音。",
+                    (false, false) => "已发送应用内提醒，桌面通知与提示音均已关闭。",
                 };
                 s.push_notice_titled(notices::NoticeLevel::Info, "测试提醒", message, cx);
             }));
@@ -1529,7 +1430,11 @@ impl Workspace {
         let dark = cx.theme().is_dark();
         let theme_choices = row().gap_1().children(
             [
-                (ThemeChoice::System, "跟随系统", Icon::new(IconName::Monitor)),
+                (
+                    ThemeChoice::System,
+                    "跟随系统",
+                    Icon::new(IconName::Monitor),
+                ),
                 (ThemeChoice::Light, "白天", sun_icon()),
                 (ThemeChoice::Dark, "黑夜", moon_icon()),
             ]
@@ -1890,15 +1795,19 @@ mod tests {
         let legacy: super::General = serde_json::from_str("{}").unwrap();
         assert_eq!(legacy.terminal_shell, super::TerminalShell::Auto);
         assert!(legacy.keep_terminals_in_background);
+        assert!(!legacy.auto_clean_merged_workspaces);
 
         let updated = super::General {
             terminal_shell: super::TerminalShell::Pwsh,
             keep_terminals_in_background: false,
+            auto_clean_merged_workspaces: true,
             ..legacy
         };
         let json = serde_json::to_string(&updated).unwrap();
         let restored: super::General = serde_json::from_str(&json).unwrap();
         assert_eq!(restored.terminal_shell, super::TerminalShell::Pwsh);
         assert!(!restored.keep_terminals_in_background);
+        assert!(restored.auto_clean_merged_workspaces);
+        assert!(!super::General::default().auto_clean_merged_workspaces);
     }
 }

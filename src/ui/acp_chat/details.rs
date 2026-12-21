@@ -779,10 +779,7 @@ impl Workspace {
         let memory = host.memory.prompt_section().ok()?;
         let text = match agent {
             Agent::CodexChat => host.cli.instructions(Some(&memory)),
-            Agent::AntigravityChat
-            | Agent::OpenCodeChat
-            | Agent::CodeBuddyChat
-            | Agent::PiChat => {
+            Agent::AntigravityChat | Agent::OpenCodeChat | Agent::CodeBuddyChat | Agent::PiChat => {
                 host.cli.prompt_prefix(&memory)
             }
         };
@@ -1817,6 +1814,14 @@ impl Workspace {
                         format!("{}×{} · {}", img.width, img.height, img.mime_type),
                     ),
                     DraftKind::File(file, _) => (file.name.clone(), file.uri.clone()),
+                    DraftKind::Context(ctx) => (
+                        ctx.label.clone(),
+                        if ctx.summary.is_empty() {
+                            "网页上下文".to_owned()
+                        } else {
+                            ctx.summary.clone()
+                        },
+                    ),
                 };
                 card = card.child(
                     row()
@@ -1875,6 +1880,17 @@ impl Workspace {
             };
             cmd_card = cmd_card.child(col().gap_1p5().children(commands.iter().take(limit).map(
                 |cmd| {
+                    let kind = cmd
+                        .meta
+                        .as_ref()
+                        .and_then(|meta| meta.get("kind"))
+                        .and_then(|value| value.as_str());
+                    let (prefix, kind_badge) = match kind {
+                        Some("skill") => ("$", Some("Skill")),
+                        Some("prompt") => ("/", Some("Prompt")),
+                        Some("command") => ("/", Some("命令")),
+                        _ => ("/", None),
+                    };
                     col()
                         .w_full()
                         .min_w_0()
@@ -1886,18 +1902,33 @@ impl Workspace {
                         .border_1()
                         .border_color(surfaces.line)
                         .child(
-                            row().child(
-                                div()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded(px(5.))
-                                    .bg(cx.theme().ring.opacity(0.1))
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(cx.theme().ring)
-                                    .child(format!("/{}", cmd.name)),
-                            ),
+                            row()
+                                .gap_1p5()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded(px(5.))
+                                        .bg(cx.theme().ring.opacity(0.1))
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(cx.theme().ring)
+                                        .child(format!("{prefix}{}", cmd.name)),
+                                )
+                                .when_some(kind_badge, |r, badge| {
+                                    r.child(
+                                        div()
+                                            .px_1p5()
+                                            .py(px(1.))
+                                            .rounded(px(4.))
+                                            .bg(surfaces.over)
+                                            .text_size(px(10.))
+                                            .text_color(surfaces.mut_fg)
+                                            .child(badge),
+                                    )
+                                }),
                         )
                         .when(!cmd.description.trim().is_empty(), |d| {
                             d.child(
@@ -1945,10 +1976,9 @@ impl Workspace {
         // 1. System / Host injected prompt
         let injection_mode = match task.agent {
             Agent::CodexChat => "系统指令与应用上下文",
-            Agent::AntigravityChat
-            | Agent::OpenCodeChat
-            | Agent::CodeBuddyChat
-            | Agent::PiChat => "首条前缀",
+            Agent::AntigravityChat | Agent::OpenCodeChat | Agent::CodeBuddyChat | Agent::PiChat => {
+                "首条前缀"
+            }
         };
         let host_expanded = self
             .chats
@@ -2231,10 +2261,15 @@ impl Workspace {
                                                     .child(format_time(time)),
                                             )
                                         })
-                                        .when(record.steer.is_some(), |r| {
+                                        .when_some(record.steer, |r, steer| {
+                                            let accent = match steer {
+                                                SteerStatus::Pending => surfaces.info,
+                                                SteerStatus::Confirmed => cx.theme().ring,
+                                                SteerStatus::Unconfirmed => surfaces.warning,
+                                            };
                                             r.child(status_pill(
-                                                "插话".into(),
-                                                surfaces.warning,
+                                                steer.label().into(),
+                                                accent,
                                                 surfaces,
                                             ))
                                         })
@@ -2333,9 +2368,8 @@ impl Workspace {
         }
 
         // 4. Current composer draft
-        let is_active_session = super::task(&self.view).is_some_and(|t| t.slug == task.slug);
-        let draft = if is_active_session {
-            self.chats.input.read(cx).value().to_string()
+        let draft = if let Some(surface) = self.surface_for_slug(&task.slug) {
+            self.chat_surface_input(surface).read(cx).value().to_string()
         } else {
             chat.map(|c| c.draft.clone()).unwrap_or_default()
         };
@@ -2387,38 +2421,36 @@ fn render_prompt_markdown(
         .text_xs()
         .line_height(rems(1.5))
         .text_color(surfaces.soft)
-        .child(
-            crate::ui::appearance::markdown_accent(
-                TextView::markdown(id, text)
-                    .markdown_extensions(crate::ui::math::extensions())
-                    .style(
-                        TextViewStyle::default()
-                            .paragraph_gap(rems(0.45))
-                            .code_block(
-                                StyleRefinement::default()
-                                    .pl_2p5()
-                                    .pr_8()
-                                    .py_2()
-                                    .rounded(px(8.))
-                                    .bg(surfaces.over)
-                                    .border_1()
-                                    .border_color(surfaces.line)
-                                    .text_xs()
-                                    .line_height(rems(1.45)),
-                            )
-                            .table(StyleRefinement::default().bg(surfaces.over))
-                            .table_head(crate::ui::appearance::markdown_table_head_style(cx)),
-                    )
-                    .scrollable(false)
-                    .selectable(true)
-                    .code_block_actions(|block, _, _| {
-                        Clipboard::new("copy-prompt-code")
-                            .value(block.code())
-                            .small()
-                    }),
-                cx,
-            ),
-        )
+        .child(crate::ui::appearance::markdown_accent(
+            TextView::markdown(id, text)
+                .markdown_extensions(crate::ui::math::extensions())
+                .style(
+                    TextViewStyle::default()
+                        .paragraph_gap(rems(0.45))
+                        .code_block(
+                            StyleRefinement::default()
+                                .pl_2p5()
+                                .pr_8()
+                                .py_2()
+                                .rounded(px(8.))
+                                .bg(surfaces.over)
+                                .border_1()
+                                .border_color(surfaces.line)
+                                .text_xs()
+                                .line_height(rems(1.45)),
+                        )
+                        .table(StyleRefinement::default().bg(surfaces.over))
+                        .table_head(crate::ui::appearance::markdown_table_head_style(cx)),
+                )
+                .scrollable(false)
+                .selectable(true)
+                .code_block_actions(|block, _, _| {
+                    Clipboard::new("copy-prompt-code")
+                        .value(block.code())
+                        .small()
+                }),
+            cx,
+        ))
 }
 
 fn section_expand_button(
@@ -2615,6 +2647,7 @@ mod tests {
             helper_for: None,
             allow_delegation: false,
             side_chat: false,
+            schedule_id: None,
         };
         let mut chat = Chat::default();
         let long_prompt = format!("{}完整提示词末尾", "汉".repeat(4_001));

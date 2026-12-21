@@ -27,7 +27,33 @@ impl Workspace {
     ) {
         let workspace = cx.weak_entity();
         self.show_menu_at(position, window, cx, move |menu| match link {
-            ChatLink::Web(url) => menu.link("直接打开", url.to_string()),
+            ChatLink::Web(url) => {
+                let open_url = url.to_string();
+                let copy_url = open_url.clone();
+                let ws = workspace.clone();
+                menu.item(
+                    PopupMenuItem::new("在侧栏浏览器打开")
+                        .icon(gpui::assets::IconName::Globe)
+                        .on_click(move |_, window, cx| {
+                            let _ = ws.update(cx, |workspace, cx| {
+                                workspace.open_browser_url(open_url.clone(), true, window, cx);
+                            });
+                        }),
+                )
+                .link("在外部浏览器打开", url.to_string())
+                .item(
+                    PopupMenuItem::new("复制链接")
+                        .icon(IconName::Copy)
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
+                            notices::push_global_notice(
+                                notices::NoticeLevel::Info,
+                                "已复制链接到剪贴板",
+                                cx,
+                            );
+                        }),
+                )
+            }
             ChatLink::File { path, line } => {
                 let file = path.clone();
                 let menu = menu.item(
@@ -44,6 +70,22 @@ impl Workspace {
                             });
                         }),
                 );
+                let menu = if browser_pane::is_html_preview_file(&path) {
+                    let preview_path = path.clone();
+                    menu.item(
+                        PopupMenuItem::new("在侧栏浏览器中预览")
+                            .icon(gpui::assets::IconName::Globe)
+                            .on_click(move |_, window, cx| {
+                                browser_pane::open_file_in_global_browser(
+                                    &preview_path,
+                                    window,
+                                    cx,
+                                );
+                            }),
+                    )
+                } else {
+                    menu
+                };
                 shell_file_items(menu, &path)
             }
         });

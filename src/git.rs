@@ -61,6 +61,38 @@ pub fn worktree(project: &Path, dir: &Path, branch: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn remove_worktree(project: &Path, dir: &Path, branch: Option<&str>) -> Result<()> {
+    if dir.is_dir() {
+        ensure!(
+            changes(dir)?.is_empty(),
+            "工作树存在未提交改动，已取消自动清理"
+        );
+    }
+    run(
+        git(project)?.args(["worktree", "remove", "--"]).arg(dir),
+        None,
+        &[0],
+    )?;
+    if let Some(branch) = branch.map(str::trim).filter(|b| !b.is_empty())
+        && main_branch(project).as_deref() != Some(branch)
+        && !branch.starts_with('-')
+    {
+        let deleted = git(project)
+            .and_then(|mut cmd| {
+                cmd.args(["branch", "-d", "--", branch]);
+                run(&mut cmd, None, &[0])
+            })
+            .is_ok();
+        if !deleted && branch.starts_with("yi/") {
+            let _ = git(project).and_then(|mut cmd| {
+                cmd.args(["branch", "-D", "--", branch]);
+                run(&mut cmd, None, &[0])
+            });
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct Worktree {
     pub dir: PathBuf,
@@ -487,6 +519,105 @@ pub fn branches(dir: &Path) -> Result<Vec<String>> {
         .collect())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteBranch {
+    /// Full remote-tracking name without `refs/remotes/`, e.g. `origin/fyjl-scene4.6`.
+    pub full_name: String,
+    /// Remote name, e.g. `origin`.
+    pub remote: String,
+    /// Local branch name without the remote prefix, e.g. `fyjl-scene4.6`.
+    pub name: String,
+}
+
+fn remote_names(dir: &Path) -> Vec<String> {
+    let mut remotes: Vec<String> = read(dir, ["remote"])
+        .ok()
+        .map(|out| {
+            out.lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    remotes.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    remotes
+}
+
+fn parse_remote_branch(raw: &str, remotes: &[String]) -> Option<RemoteBranch> {
+    let trimmed = raw.trim();
+    let full = trimmed.strip_prefix("refs/remotes/").unwrap_or(trimmed);
+    if full.is_empty() {
+        return None;
+    }
+    let (remote, name) = remotes
+        .iter()
+        .find_map(|r| {
+            full.strip_prefix(r.as_str())
+                .and_then(|rest| rest.strip_prefix('/'))
+                .map(|branch| (r.as_str(), branch))
+        })
+        .or_else(|| full.split_once('/'))?;
+    if remote.is_empty() || name.is_empty() || name == "HEAD" || name.starts_with('-') {
+        return None;
+    }
+    Some(RemoteBranch {
+        full_name: full.to_owned(),
+        remote: remote.to_owned(),
+        name: name.to_owned(),
+    })
+}
+
+fn parse_remote_branches_output(output: &str, remotes: &[String]) -> Vec<RemoteBranch> {
+    let mut seen = HashSet::new();
+    output
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim_end_matches('\r');
+            if line.is_empty() {
+                return None;
+            }
+            let (refname, symref) = line.split_once('\x1f').unwrap_or((line, ""));
+            if !symref.trim().is_empty() {
+                return None;
+            }
+            let parsed = parse_remote_branch(refname, remotes)?;
+            seen.insert(parsed.full_name.clone()).then_some(parsed)
+        })
+        .collect()
+}
+
+pub fn remote_branches(dir: &Path) -> Result<Vec<RemoteBranch>> {
+    let output = read(
+        dir,
+        [
+            "for-each-ref",
+            "--sort=-committerdate",
+            "--format=%(refname)\x1f%(symref)",
+            "refs/remotes",
+        ],
+    )?;
+    let remotes = remote_names(dir);
+    Ok(parse_remote_branches_output(&output, &remotes))
+}
+
+fn format_checkout_error(target: &str, err: anyhow::Error) -> anyhow::Error {
+    let detail = format!("{err:#}");
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("would be overwritten by checkout")
+        || lower.contains("would be overwritten by merge")
+        || lower.contains("overwritten by switching")
+        || lower.contains("untracked working tree files would be overwritten")
+        || lower.contains("local changes to the following files")
+    {
+        anyhow::anyhow!(
+            "无法切换到分支 {target}：本地存在未提交变更或冲突文件，已保留当前改动。请先提交、暂存或处理变更后再切换。\n{detail}"
+        )
+    } else {
+        err.context(format!("切换到分支 {target} 失败"))
+    }
+}
+
 pub fn checkout_branch(dir: &Path, branch: &str, create: bool) -> Result<()> {
     let branch = branch.trim();
     ensure!(!branch.is_empty(), "请输入分支名称");
@@ -496,8 +627,236 @@ pub fn checkout_branch(dir: &Path, branch: &str, create: bool) -> Result<()> {
     } else {
         cmd.args(["checkout", branch]);
     }
-    run(&mut cmd, None, &[0])?;
+    run(&mut cmd, None, &[0]).map_err(|err| format_checkout_error(branch, err))?;
     Ok(())
+}
+
+pub fn checkout_remote_branch(dir: &Path, remote_branch: &str) -> Result<String> {
+    let remote_branch = remote_branch.trim();
+    ensure!(!remote_branch.is_empty(), "请选择远程分支");
+    let remotes = remote_names(dir);
+    let parsed = parse_remote_branch(remote_branch, &remotes)
+        .with_context(|| format!("无效的远程分支名称：{remote_branch}"))?;
+    let full_ref = format!("refs/remotes/{}", parsed.full_name);
+    let exists = read(dir, ["show-ref", "--verify", "--quiet", &full_ref]).is_ok();
+    ensure!(
+        exists,
+        "远程分支 {} 不存在，请先刷新远端信息",
+        parsed.full_name
+    );
+
+    let local_ref = format!("refs/heads/{}", parsed.name);
+    if read(dir, ["show-ref", "--verify", "--quiet", &local_ref]).is_ok() {
+        let upstream = read(dir, ["for-each-ref", "--format=%(upstream)", &local_ref])
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        if upstream.as_deref() == Some(full_ref.as_str()) {
+            let mut cmd = git(dir)?;
+            cmd.args(["switch", &parsed.name]);
+            run(&mut cmd, None, &[0])
+                .map_err(|err| format_checkout_error(&parsed.full_name, err))?;
+            return Ok(parsed.name);
+        }
+        anyhow::bail!(
+            "本地已存在同名分支 {}，请先切换该本地分支或处理重名后再检出 {}",
+            parsed.name,
+            parsed.full_name
+        );
+    }
+
+    let mut cmd = git(dir)?;
+    cmd.args(["switch", "-c", &parsed.name, "--track", &full_ref]);
+    run(&mut cmd, None, &[0]).map_err(|err| format_checkout_error(&parsed.full_name, err))?;
+    Ok(parsed.name)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MergedBranchInfo {
+    /// Current branch checked out in the workspace.
+    pub branch: String,
+    /// Detected main/default branch name (e.g. `main` or `master`).
+    pub base_branch: String,
+    /// True when the workspace working tree has no staged, modified, or untracked files.
+    pub clean: bool,
+}
+
+fn ref_exists(dir: &Path, full_ref: &str) -> bool {
+    read(dir, ["show-ref", "--verify", "--quiet", full_ref]).is_ok()
+}
+
+fn branch_or_origin_exists(dir: &Path, name: &str) -> bool {
+    ref_exists(dir, &format!("refs/heads/{name}"))
+        || ref_exists(dir, &format!("refs/remotes/origin/{name}"))
+}
+
+pub fn main_branch(dir: &Path) -> Option<String> {
+    if let Ok(symref) = read(dir, ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"]) {
+        if let Some(name) = symref.trim().strip_prefix("refs/remotes/origin/")
+            && !name.is_empty()
+            && name != "HEAD"
+            && branch_or_origin_exists(dir, name)
+        {
+            return Some(name.to_owned());
+        }
+    }
+
+    let mut candidates: Vec<String> = vec!["main".into(), "master".into()];
+    if let Ok(default_branch) = read(dir, ["config", "--get", "init.defaultBranch"]) {
+        let name = default_branch.trim();
+        if !name.is_empty() && !candidates.iter().any(|c| c == name) {
+            candidates.push(name.to_owned());
+        }
+    }
+
+    candidates
+        .into_iter()
+        .find(|name| branch_or_origin_exists(dir, name))
+}
+
+fn base_ref_oids(dir: &Path, base_branch: &str) -> Vec<String> {
+    let mut oids = Vec::new();
+    for full_ref in [
+        format!("refs/heads/{base_branch}"),
+        format!("refs/remotes/origin/{base_branch}"),
+    ] {
+        if let Ok(oid) = read(dir, ["rev-parse", "--verify", "--quiet", &full_ref]) {
+            let oid = oid.trim().to_owned();
+            if !oid.is_empty() && !oids.contains(&oid) {
+                oids.push(oid);
+            }
+        }
+    }
+    oids
+}
+
+fn is_ancestor(dir: &Path, ancestor: &str, descendant: &str) -> bool {
+    git(dir)
+        .and_then(|mut cmd| {
+            cmd.args(["merge-base", "--is-ancestor", ancestor, descendant]);
+            run(&mut cmd, None, &[0])
+        })
+        .is_ok()
+}
+
+fn is_on_first_parent_chain(dir: &Path, ancestor: &str, descendant: &str) -> bool {
+    if ancestor == descendant {
+        return true;
+    }
+    let range = format!("{ancestor}..{descendant}");
+    let Ok(out) = read(dir, ["rev-list", "--first-parent", "--parents", &range]) else {
+        return true;
+    };
+    let Some(last_line) = out.lines().rev().find(|line| !line.trim().is_empty()) else {
+        return true;
+    };
+    last_line.split_whitespace().nth(1) == Some(ancestor)
+}
+
+fn branch_has_advanced_since_creation(dir: &Path, branch: &str, head_oid: &str) -> bool {
+    let ref_name = format!("refs/heads/{branch}");
+    let Ok(out) = read(dir, ["reflog", "show", "--format=%H", &ref_name]) else {
+        return false;
+    };
+    let mut lines = out.lines().map(str::trim).filter(|l| !l.is_empty());
+    let Some(first) = lines.next() else {
+        return false;
+    };
+    let last = lines.last().unwrap_or(first);
+    last != head_oid
+}
+
+fn is_cherry_merged(dir: &Path, base_oid: &str, head_oid: &str) -> bool {
+    let Ok(out) = read(dir, ["cherry", base_oid, head_oid]) else {
+        return false;
+    };
+    let mut has_equivalent = false;
+    for line in out.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if line.starts_with('+') {
+            return false;
+        }
+        if line.starts_with('-') {
+            has_equivalent = true;
+        }
+    }
+    has_equivalent
+}
+
+fn is_squash_merged(dir: &Path, base_oid: &str, head_oid: &str) -> bool {
+    let Ok(mb) = read(dir, ["merge-base", base_oid, head_oid]) else {
+        return false;
+    };
+    let mb = mb.trim();
+    if mb.is_empty() || mb == head_oid {
+        return false;
+    }
+    let Ok(changed_bytes) = git(dir).and_then(|mut cmd| {
+        cmd.args(["diff", "--name-only", "-z", mb, head_oid]);
+        run(&mut cmd, None, &[0])
+    }) else {
+        return false;
+    };
+    let changed_paths: Vec<&str> = changed_bytes
+        .split(|&b| b == 0)
+        .filter(|slice| !slice.is_empty())
+        .filter_map(|slice| std::str::from_utf8(slice).ok())
+        .collect();
+    if changed_paths.is_empty() {
+        return false;
+    }
+    for chunk in changed_paths.chunks(64) {
+        let same = git(dir)
+            .and_then(|mut cmd| {
+                cmd.args(["diff", "--quiet", base_oid, head_oid, "--"])
+                    .args(chunk);
+                run(&mut cmd, None, &[0])
+            })
+            .is_ok();
+        if !same {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_branch_merged_into_base(dir: &Path, branch: &str, head_oid: &str, base_oid: &str) -> bool {
+    if is_ancestor(dir, head_oid, base_oid) {
+        if head_oid != base_oid && !is_on_first_parent_chain(dir, head_oid, base_oid) {
+            return true;
+        }
+        return branch_has_advanced_since_creation(dir, branch, head_oid);
+    }
+    is_cherry_merged(dir, base_oid, head_oid) || is_squash_merged(dir, base_oid, head_oid)
+}
+
+pub fn merged_branch_info(dir: &Path) -> Option<MergedBranchInfo> {
+    let current = read(dir, ["branch", "--show-current"]).ok()?;
+    let current = current.trim();
+    if current.is_empty() {
+        return None;
+    }
+    let base_branch = main_branch(dir)?;
+    if current == base_branch {
+        return None;
+    }
+    let head_oid = read(dir, ["rev-parse", "--verify", "--quiet", "HEAD"]).ok()?;
+    let head_oid = head_oid.trim();
+    if head_oid.is_empty() {
+        return None;
+    }
+    let base_oids = base_ref_oids(dir, &base_branch);
+    if !base_oids
+        .iter()
+        .any(|base_oid| is_branch_merged_into_base(dir, current, head_oid, base_oid))
+    {
+        return None;
+    }
+    let clean = changes(dir).is_ok_and(|list| list.is_empty());
+    Some(MergedBranchInfo {
+        branch: current.to_owned(),
+        base_branch,
+        clean,
+    })
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -551,6 +910,104 @@ pub fn sync_status(dir: &Path) -> SyncStatus {
         ahead,
         behind: 0,
     }
+}
+
+fn head_is_unpushed_with_sync(dir: &Path, sync: &SyncStatus) -> bool {
+    if sync.upstream.is_some() {
+        return sync.ahead > 0;
+    }
+    if sync.ahead > 0 {
+        return true;
+    }
+    let has_remote = read(dir, ["remote"]).is_ok_and(|out| !out.trim().is_empty());
+    !has_remote
+}
+
+fn has_commit(dir: &Path, rev: &str) -> bool {
+    git(dir)
+        .and_then(|mut cmd| {
+            cmd.args(["rev-parse", "--verify", "--quiet", rev]);
+            run(&mut cmd, None, &[0, 1])
+        })
+        .ok()
+        .is_some_and(|out| !text(out).is_empty())
+}
+
+fn can_reset_head(dir: &Path) -> bool {
+    if !has_commit(dir, "HEAD") {
+        return false;
+    }
+    if has_commit(dir, "HEAD~1") {
+        return true;
+    }
+    git(dir)
+        .and_then(|mut cmd| {
+            cmd.args(["symbolic-ref", "--quiet", "HEAD"]);
+            run(&mut cmd, None, &[0, 1])
+        })
+        .ok()
+        .is_some_and(|out| !text(out).is_empty())
+}
+
+pub fn can_undo_commit_with_sync(dir: &Path, sync: &SyncStatus) -> bool {
+    head_is_unpushed_with_sync(dir, sync) && can_reset_head(dir)
+}
+
+#[cfg(test)]
+pub fn can_undo_commit(dir: &Path) -> bool {
+    let sync = sync_status(dir);
+    can_undo_commit_with_sync(dir, &sync)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UndoneCommit {
+    pub summary: String,
+    pub message: String,
+}
+
+pub fn undo_last_commit(dir: &Path) -> Result<UndoneCommit> {
+    let head_oid = text(run(
+        git(dir)?.args(["rev-parse", "--verify", "--quiet", "HEAD"]),
+        None,
+        &[0, 1],
+    )?);
+    ensure!(!head_oid.is_empty(), "当前分支还没有可撤销的提交");
+    let sync = sync_status(dir);
+    ensure!(
+        head_is_unpushed_with_sync(dir, &sync),
+        "最新提交已推送到远端，无法撤销"
+    );
+    let commit_summary = summary(dir, "HEAD")?;
+    let message = read(
+        dir,
+        [
+            "show",
+            "-s",
+            "--no-show-signature",
+            "--format=%B",
+            "HEAD",
+            "--",
+        ],
+    )?;
+    if has_commit(dir, "HEAD~1") {
+        run(git(dir)?.args(["reset", "--soft", "HEAD~1"]), None, &[0])?;
+    } else {
+        let symbolic = text(run(
+            git(dir)?.args(["symbolic-ref", "--quiet", "HEAD"]),
+            None,
+            &[0, 1],
+        )?);
+        ensure!(!symbolic.is_empty(), "分离头指针的根提交无法撤销");
+        run(
+            git(dir)?.args(["update-ref", "-d", "HEAD", &head_oid]),
+            None,
+            &[0],
+        )?;
+    }
+    Ok(UndoneCommit {
+        summary: commit_summary,
+        message,
+    })
 }
 
 fn parse_ahead_behind(output: &str) -> (usize, usize) {
@@ -1027,6 +1484,476 @@ mod tests {
             assert_eq!(read(dir, ["rev-parse", "HEAD^{tree}"])?, reviewed.tree);
             changed(dir, &b, Area::Untracked)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn parse_remote_branches_filters_symrefs_head_and_splits_remotes() {
+        let remotes = vec!["origin/mirror".to_owned(), "origin".to_owned()];
+        let output = concat!(
+            "refs/remotes/origin/HEAD\x1frefs/remotes/origin/main\n",
+            "refs/remotes/origin/HEAD\x1f\n",
+            "refs/remotes/origin/fyjl-scene4.6\x1f\n",
+            "refs/remotes/origin/feature/deep/topic\x1f\n",
+            "refs/remotes/origin/mirror/release-1\x1f\n",
+            "refs/remotes/origin/fyjl-scene4.6\x1f\n",
+            "refs/remotes/origin\x1f\n",
+        );
+        let parsed = parse_remote_branches_output(output, &remotes);
+        assert_eq!(
+            parsed,
+            vec![
+                RemoteBranch {
+                    full_name: "origin/fyjl-scene4.6".into(),
+                    remote: "origin".into(),
+                    name: "fyjl-scene4.6".into(),
+                },
+                RemoteBranch {
+                    full_name: "origin/feature/deep/topic".into(),
+                    remote: "origin".into(),
+                    name: "feature/deep/topic".into(),
+                },
+                RemoteBranch {
+                    full_name: "origin/mirror/release-1".into(),
+                    remote: "origin/mirror".into(),
+                    name: "release-1".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn remote_branches_and_checkout_remote_branch_tracks_and_preserves_conflicts() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let bare = temp.path().join("remote.git");
+        let local = temp.path().join("local");
+        let peer = temp.path().join("peer");
+        fs::create_dir(&bare)?;
+        fs::create_dir(&local)?;
+
+        run(
+            git(&bare)?.args(["init", "--bare", "-b", "main"]),
+            None,
+            &[0],
+        )?;
+        init_repo(&local, "--object-format=sha1")?;
+        fs::write(local.join("shared.txt"), "base\n")?;
+        run(git(&local)?.args(["add", "."]), None, &[0])?;
+        run(git(&local)?.args(["commit", "-m", "initial"]), None, &[0])?;
+
+        let bare_str = bare.to_str().unwrap();
+        run(
+            git(&local)?.args(["remote", "add", "origin", bare_str]),
+            None,
+            &[0],
+        )?;
+        run(
+            git(&local)?.args(["push", "-u", "origin", "main"]),
+            None,
+            &[0],
+        )?;
+
+        // Peer creates and pushes two remote branches: one flat, one nested.
+        run(
+            git(temp.path())?.args(["clone", bare_str, peer.to_str().unwrap()]),
+            None,
+            &[0],
+        )?;
+        run(
+            git(&peer)?.args(["config", "user.name", "Peer"]),
+            None,
+            &[0],
+        )?;
+        run(
+            git(&peer)?.args(["config", "user.email", "peer@example.invalid"]),
+            None,
+            &[0],
+        )?;
+        run(
+            git(&peer)?.args(["checkout", "-b", "fyjl-scene4.6"]),
+            None,
+            &[0],
+        )?;
+        fs::write(peer.join("shared.txt"), "remote scene4.6\n")?;
+        run(git(&peer)?.args(["commit", "-am", "scene4.6"]), None, &[0])?;
+        run(
+            git(&peer)?.args(["push", "-u", "origin", "fyjl-scene4.6"]),
+            None,
+            &[0],
+        )?;
+
+        run(
+            git(&peer)?.args(["checkout", "-b", "feature/nested", "main"]),
+            None,
+            &[0],
+        )?;
+        fs::write(peer.join("nested.txt"), "nested\n")?;
+        run(git(&peer)?.args(["add", "."]), None, &[0])?;
+        run(git(&peer)?.args(["commit", "-m", "nested"]), None, &[0])?;
+        run(
+            git(&peer)?.args(["push", "-u", "origin", "feature/nested"]),
+            None,
+            &[0],
+        )?;
+
+        // Fetch into local and ensure origin/HEAD symref exists and is filtered out.
+        fetch(&local)?;
+        run(
+            git(&local)?.args(["remote", "set-head", "origin", "-a"]),
+            None,
+            &[0],
+        )?;
+
+        let remotes = remote_branches(&local)?;
+        let remote_full_names: Vec<&str> = remotes.iter().map(|b| b.full_name.as_str()).collect();
+        assert!(!remote_full_names.contains(&"origin/HEAD"));
+        assert!(remote_full_names.contains(&"origin/main"));
+        assert!(remote_full_names.contains(&"origin/fyjl-scene4.6"));
+        assert!(remote_full_names.contains(&"origin/feature/nested"));
+
+        // Dirty conflicting local edit must block checkout cleanly and preserve the local edit.
+        fs::write(local.join("shared.txt"), "uncommitted local edit\n")?;
+        let conflict_err = checkout_remote_branch(&local, "origin/fyjl-scene4.6").unwrap_err();
+        assert!(
+            conflict_err.to_string().contains("未提交变更或冲突文件"),
+            "unexpected conflict error: {conflict_err:#}"
+        );
+        assert_eq!(branch(&local)?, "main");
+        assert!(!branches(&local)?.contains(&"fyjl-scene4.6".to_owned()));
+        assert_eq!(
+            fs::read_to_string(local.join("shared.txt"))?,
+            "uncommitted local edit\n"
+        );
+
+        // Discard local edit, then checkout remote branch -> creates tracking local branch.
+        fs::write(local.join("shared.txt"), "base\n")?;
+        let switched = checkout_remote_branch(&local, "origin/fyjl-scene4.6")?;
+        assert_eq!(switched, "fyjl-scene4.6");
+        assert_eq!(branch(&local)?, "fyjl-scene4.6");
+        assert_eq!(
+            sync_status(&local).upstream.as_deref(),
+            Some("origin/fyjl-scene4.6")
+        );
+        assert_eq!(
+            fs::read_to_string(local.join("shared.txt"))?,
+            "remote scene4.6\n"
+        );
+
+        // Nested remote branch checkout also tracks properly.
+        let switched_nested = checkout_remote_branch(&local, "origin/feature/nested")?;
+        assert_eq!(switched_nested, "feature/nested");
+        assert_eq!(branch(&local)?, "feature/nested");
+        assert_eq!(
+            sync_status(&local).upstream.as_deref(),
+            Some("origin/feature/nested")
+        );
+        assert_eq!(fs::read_to_string(local.join("nested.txt"))?, "nested\n");
+
+        // Re-checking out a remote branch whose local branch already tracks it switches cleanly.
+        let reswitched = checkout_remote_branch(&local, "origin/fyjl-scene4.6")?;
+        assert_eq!(reswitched, "fyjl-scene4.6");
+        assert_eq!(branch(&local)?, "fyjl-scene4.6");
+
+        // Existing unrelated local branch with the same name fails with a clear error.
+        run(
+            git(&local)?.args(["branch", "--unset-upstream", "feature/nested"]),
+            None,
+            &[0],
+        )?;
+        let dup_err = checkout_remote_branch(&local, "origin/feature/nested").unwrap_err();
+        assert!(
+            dup_err.to_string().contains("本地已存在同名分支"),
+            "unexpected dup error: {dup_err:#}"
+        );
+        assert_eq!(branch(&local)?, "fyjl-scene4.6");
+
+        // Non-existent remote branch fails clearly.
+        let missing_err = checkout_remote_branch(&local, "origin/does-not-exist").unwrap_err();
+        assert!(
+            missing_err.to_string().contains("不存在"),
+            "unexpected missing error: {missing_err:#}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn merged_branch_info_handles_fresh_merge_ff_rebase_squash_and_dirty() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let bare = temp.path().join("remote.git");
+        let main_dir = temp.path().join("repo");
+        fs::create_dir(&bare)?;
+        fs::create_dir(&main_dir)?;
+
+        run(git(&bare)?.args(["init", "--bare", "-b", "main"]), None, &[0])?;
+        init_repo(&main_dir, "--object-format=sha1")?;
+        fs::write(main_dir.join("base.txt"), "v1\n")?;
+        run(git(&main_dir)?.args(["add", "."]), None, &[0])?;
+        run(git(&main_dir)?.args(["commit", "-m", "initial"]), None, &[0])?;
+        run(
+            git(&main_dir)?.args(["remote", "add", "origin", bare.to_str().unwrap()]),
+            None,
+            &[0],
+        )?;
+        run(git(&main_dir)?.args(["push", "-u", "origin", "main"]), None, &[0])?;
+
+        // Main branch itself is never reported as merged.
+        assert_eq!(merged_branch_info(&main_dir), None);
+
+        // 1. Freshly created worktree with 0 commits is NOT merged, even after main advances.
+        let wt_fresh = temp.path().join("wt-fresh");
+        worktree(&main_dir, &wt_fresh, "yi/fresh123456")?;
+        assert_eq!(merged_branch_info(&wt_fresh), None);
+
+        fs::write(main_dir.join("base.txt"), "v2\n")?;
+        run(git(&main_dir)?.args(["commit", "-am", "main advance"]), None, &[0])?;
+        assert_eq!(merged_branch_info(&wt_fresh), None);
+
+        // 2. Standard merge commit (--no-ff) is detected as merged, and dirty state blocks remove_worktree.
+        let wt_merge = temp.path().join("wt-merge");
+        worktree(&main_dir, &wt_merge, "yi/merge123456")?;
+        fs::write(wt_merge.join("merge.txt"), "from merge\n")?;
+        run(git(&wt_merge)?.args(["add", "."]), None, &[0])?;
+        run(git(&wt_merge)?.args(["commit", "-m", "merge feat"]), None, &[0])?;
+        assert_eq!(merged_branch_info(&wt_merge), None);
+
+        run(
+            git(&main_dir)?.args(["merge", "--no-ff", "yi/merge123456", "-m", "merge branch"]),
+            None,
+            &[0],
+        )?;
+        assert_eq!(
+            merged_branch_info(&wt_merge),
+            Some(MergedBranchInfo {
+                branch: "yi/merge123456".into(),
+                base_branch: "main".into(),
+                clean: true,
+            })
+        );
+
+        // Dirty file marks clean=false and remove_worktree refuses.
+        fs::write(wt_merge.join("dirty.txt"), "keep me\n")?;
+        assert_eq!(
+            merged_branch_info(&wt_merge),
+            Some(MergedBranchInfo {
+                branch: "yi/merge123456".into(),
+                base_branch: "main".into(),
+                clean: false,
+            })
+        );
+        assert!(remove_worktree(&main_dir, &wt_merge, Some("yi/merge123456")).is_err());
+        fs::remove_file(wt_merge.join("dirty.txt"))?;
+        remove_worktree(&main_dir, &wt_merge, Some("yi/merge123456"))?;
+        assert!(!wt_merge.exists());
+        assert!(!branches(&main_dir)?.contains(&"yi/merge123456".to_owned()));
+
+        // 3. Fast-forward merge is detected via branch advancement reflog.
+        let wt_ff = temp.path().join("wt-ff");
+        worktree(&main_dir, &wt_ff, "yi/ff123456789")?;
+        fs::write(wt_ff.join("ff.txt"), "ff commit\n")?;
+        run(git(&wt_ff)?.args(["add", "."]), None, &[0])?;
+        run(git(&wt_ff)?.args(["commit", "-m", "ff feat"]), None, &[0])?;
+        assert_eq!(merged_branch_info(&wt_ff), None);
+
+        run(
+            git(&main_dir)?.args(["merge", "--ff-only", "yi/ff123456789"]),
+            None,
+            &[0],
+        )?;
+        assert_eq!(
+            merged_branch_info(&wt_ff),
+            Some(MergedBranchInfo {
+                branch: "yi/ff123456789".into(),
+                base_branch: "main".into(),
+                clean: true,
+            })
+        );
+
+        // 4. Squash merge is detected as merged even though commit SHA is not an ancestor.
+        let wt_squash = temp.path().join("wt-squash");
+        worktree(&main_dir, &wt_squash, "yi/squash12345")?;
+        fs::write(wt_squash.join("squash.txt"), "part 1\n")?;
+        run(git(&wt_squash)?.args(["add", "."]), None, &[0])?;
+        run(git(&wt_squash)?.args(["commit", "-m", "squash 1"]), None, &[0])?;
+        fs::write(wt_squash.join("squash.txt"), "part 1 + 2\n")?;
+        run(git(&wt_squash)?.args(["commit", "-am", "squash 2"]), None, &[0])?;
+        assert_eq!(merged_branch_info(&wt_squash), None);
+
+        run(
+            git(&main_dir)?.args(["merge", "--squash", "yi/squash12345"]),
+            None,
+            &[0],
+        )?;
+        run(git(&main_dir)?.args(["commit", "-m", "squashed"]), None, &[0])?;
+        assert_eq!(
+            merged_branch_info(&wt_squash),
+            Some(MergedBranchInfo {
+                branch: "yi/squash12345".into(),
+                base_branch: "main".into(),
+                clean: true,
+            })
+        );
+        // remove_worktree cleans up squash-merged yi/* branch too.
+        remove_worktree(&main_dir, &wt_squash, Some("yi/squash12345"))?;
+        assert!(!wt_squash.exists());
+        assert!(!branches(&main_dir)?.contains(&"yi/squash12345".to_owned()));
+
+        // 5. Remote merge on origin/main (fetched without updating local main) is detected too.
+        run(git(&main_dir)?.args(["push", "origin", "main"]), None, &[0])?;
+        let wt_remote = temp.path().join("wt-remote");
+        worktree(&main_dir, &wt_remote, "feat/remote-pr")?;
+        fs::write(wt_remote.join("pr.txt"), "pr change\n")?;
+        run(git(&wt_remote)?.args(["add", "."]), None, &[0])?;
+        run(git(&wt_remote)?.args(["commit", "-m", "pr commit"]), None, &[0])?;
+        run(
+            git(&wt_remote)?.args(["push", "origin", "feat/remote-pr"]),
+            None,
+            &[0],
+        )?;
+        assert_eq!(merged_branch_info(&wt_remote), None);
+
+        let peer = temp.path().join("peer");
+        run(
+            git(temp.path())?.args(["clone", bare.to_str().unwrap(), peer.to_str().unwrap()]),
+            None,
+            &[0],
+        )?;
+        run(git(&peer)?.args(["config", "user.name", "Peer"]), None, &[0])?;
+        run(
+            git(&peer)?.args(["config", "user.email", "peer@example.invalid"]),
+            None,
+            &[0],
+        )?;
+        run(
+            git(&peer)?.args(["merge", "--no-ff", "origin/feat/remote-pr", "-m", "PR #1"]),
+            None,
+            &[0],
+        )?;
+        run(git(&peer)?.args(["push", "origin", "main"]), None, &[0])?;
+        // Local main is NOT pulled; only fetch updates origin/main.
+        fetch(&main_dir)?;
+        assert_eq!(
+            merged_branch_info(&wt_remote),
+            Some(MergedBranchInfo {
+                branch: "feat/remote-pr".into(),
+                base_branch: "main".into(),
+                clean: true,
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn undo_last_commit_handles_unpushed_root_and_rejects_pushed() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let bare = temp.path().join("remote.git");
+        let local = temp.path().join("local");
+        fs::create_dir(&bare)?;
+        fs::create_dir(&local)?;
+
+        run(
+            git(&bare)?.args(["init", "--bare", "-b", "main"]),
+            None,
+            &[0],
+        )?;
+        init_repo(&local, "--object-format=sha1")?;
+
+        // Unborn HEAD: nothing to undo.
+        assert!(!can_undo_commit(&local));
+        assert!(undo_last_commit(&local).is_err());
+
+        // Local-only root commit with multiline message can be undone back to unborn HEAD.
+        fs::write(local.join("a.txt"), "first\n")?;
+        stage_all(&local)?;
+        let root_msg = "feat: 首次提交\n\n详细说明第一行\n详细说明第二行";
+        run(
+            git(&local)?.args(["commit", "-F", "-"]),
+            Some(root_msg.as_bytes()),
+            &[0],
+        )?;
+        assert!(can_undo_commit(&local));
+        let undone_root = undo_last_commit(&local)?;
+        assert_eq!(undone_root.message, root_msg);
+        assert!(undone_root.summary.contains("feat: 首次提交"));
+        assert!(!can_undo_commit(&local));
+        assert!(head_summary(&local)?.is_empty());
+        assert_eq!(branch(&local)?, "main");
+        changed(&local, "a.txt", Area::Staged)?;
+        assert_eq!(fs::read_to_string(local.join("a.txt"))?, "first\n");
+
+        // Re-commit and push to origin/main: pushed HEAD cannot be undone.
+        run(
+            git(&local)?.args(["commit", "-m", "chore: initial"]),
+            None,
+            &[0],
+        )?;
+        run(
+            git(&local)?.args(["remote", "add", "origin", bare.to_str().unwrap()]),
+            None,
+            &[0],
+        )?;
+        run(
+            git(&local)?.args(["push", "-u", "origin", "main"]),
+            None,
+            &[0],
+        )?;
+        assert!(!can_undo_commit(&local));
+        let pushed_err = undo_last_commit(&local).unwrap_err();
+        assert!(
+            pushed_err.to_string().contains("已推送"),
+            "unexpected error: {pushed_err:#}"
+        );
+
+        // Two unpushed commits: undo rolls back one by one, restoring each message and keeping changes staged.
+        fs::write(local.join("a.txt"), "second\n")?;
+        stage_all(&local)?;
+        run(
+            git(&local)?.args(["commit", "-m", "feat: 第一笔未推送"]),
+            None,
+            &[0],
+        )?;
+        fs::write(local.join("b.txt"), "third\n")?;
+        stage_all(&local)?;
+        let second_msg = "fix: 第二笔未推送\n\n补充测试与说明";
+        run(
+            git(&local)?.args(["commit", "-F", "-"]),
+            Some(second_msg.as_bytes()),
+            &[0],
+        )?;
+        assert!(can_undo_commit(&local));
+        assert_eq!(sync_status(&local).ahead, 2);
+
+        let undone_2 = undo_last_commit(&local)?;
+        assert_eq!(undone_2.message, second_msg);
+        assert_eq!(sync_status(&local).ahead, 1);
+        assert!(can_undo_commit(&local));
+        changed(&local, "b.txt", Area::Staged)?;
+
+        let undone_1 = undo_last_commit(&local)?;
+        assert_eq!(undone_1.message, "feat: 第一笔未推送");
+        assert_eq!(sync_status(&local).ahead, 0);
+        assert!(!can_undo_commit(&local));
+        changed(&local, "a.txt", Area::Staged)?;
+        changed(&local, "b.txt", Area::Staged)?;
+        assert!(undo_last_commit(&local).is_err());
+
+        // New branch without upstream: cannot undo at origin/main, can undo after local commit.
+        unstage_all(&local)?;
+        fs::remove_file(local.join("b.txt"))?;
+        fs::write(local.join("a.txt"), "first\n")?;
+        checkout_branch(&local, "feat/local-only", true)?;
+        assert!(!can_undo_commit(&local));
+        fs::write(local.join("c.txt"), "branch file\n")?;
+        stage_all(&local)?;
+        run(
+            git(&local)?.args(["commit", "-m", "feat: 新分支提交"]),
+            None,
+            &[0],
+        )?;
+        assert!(can_undo_commit(&local));
+        let undone_branch = undo_last_commit(&local)?;
+        assert_eq!(undone_branch.message, "feat: 新分支提交");
+        assert!(!can_undo_commit(&local));
+        changed(&local, "c.txt", Area::Staged)?;
         Ok(())
     }
 }

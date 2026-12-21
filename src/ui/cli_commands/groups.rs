@@ -3,6 +3,50 @@ use crate::store::{Conversation, Group, GroupMember};
 use crate::ui::acp_chat::groups::Target;
 
 impl Workspace {
+    fn is_group_member_sender(&self, sender: Option<&str>) -> bool {
+        let Some(slug) = sender else {
+            return false;
+        };
+        let library = &self.view.library;
+        library.member_group(slug).is_some()
+            || library
+                .session_workspace(slug)
+                .is_some_and(|(_, _, session)| session.is_group_member())
+    }
+
+    fn require_non_group_member(&self, sender: Option<&str>, action: &str) -> Result<()> {
+        ensure!(
+            !self.is_group_member_sender(sender),
+            "{action}由用户在应用或普通终端中执行"
+        );
+        Ok(())
+    }
+
+    fn ensure_can_create_group_member(&self, sender: Option<&str>, action: &str) -> Result<()> {
+        let Some(slug) = sender else {
+            return Ok(());
+        };
+        let (_, _, source) = self
+            .view
+            .library
+            .session_workspace(slug)
+            .context("找不到发起会话")?;
+        ensure!(!source.archived, "发起会话已归档");
+        ensure!(
+            !source.is_group_member() && self.view.library.member_group(slug).is_none(),
+            "{action}不能由群成员会话执行，请由普通会话或用户在应用、普通终端中执行"
+        );
+        ensure!(
+            source.helper_for.is_none() || source.allow_delegation,
+            "当前协作会话未获准继续{action}，请由发起会话统一分派"
+        );
+        ensure!(
+            !self.chats.notification_turn(slug),
+            "异步结果汇总轮次不能{action}"
+        );
+        Ok(())
+    }
+
     pub(super) fn handle_cli_group(
         &mut self,
         action: cli::Group,
@@ -14,11 +58,11 @@ impl Workspace {
         let library = &self.view.library;
         let group_id = match action {
             G::Member { action } => {
-                require_terminal_user(sender, "操作群成员会话")?;
-                return self.handle_group_member(action, w, cx);
+                self.require_non_group_member(sender, "操作群成员会话")?;
+                return self.handle_group_member(action, sender, w, cx);
             }
             G::Close { group_id } => {
-                require_terminal_user(sender, "关闭群聊")?;
+                self.require_non_group_member(sender, "关闭群聊")?;
                 self.cli_available()?;
                 let current = library.selected_group().context("当前没有打开群聊")?;
                 ensure!(
@@ -58,7 +102,9 @@ impl Workspace {
                 return Ok(Outcome::Now(json!(mentions)));
             }
             G::List { workspace } => {
-                if let Some(sender) = sender {
+                if let Some(sender) = sender
+                    && self.is_group_member_sender(Some(sender))
+                {
                     let visible = library
                         .member_group(sender)
                         .and_then(|group| library.group(group.id))
@@ -86,8 +132,9 @@ impl Workspace {
                 agent,
                 bot,
                 member,
+                host,
             } => {
-                require_terminal_user(sender, "创建群聊")?;
+                self.ensure_can_create_group_member(sender, "创建群聊")?;
                 self.cli_available()?;
                 self.cli_workspace(&workspace)?;
                 let name = name.trim().to_owned();
@@ -100,6 +147,9 @@ impl Workspace {
                 };
                 let (member, conversation) =
                     self.new_cli_group_member(&group, agent, bot, member)?;
+                if host {
+                    group.host = Some(member.slug.clone());
+                }
                 group.members.push(member);
                 return self.save_cli_group(workspace, group, Some(conversation));
             }
@@ -117,7 +167,9 @@ impl Workspace {
             | G::Status { group_id }
             | G::Stop { group_id, .. } => group_id,
         };
-        if let Some(sender) = sender {
+        if let Some(sender) = sender
+            && self.is_group_member_sender(Some(sender))
+        {
             ensure!(
                 library
                     .member_group(sender)
@@ -134,14 +186,14 @@ impl Workspace {
         }
         let result = match action {
             G::Open { .. } => {
-                require_terminal_user(sender, "打开群聊")?;
+                self.require_non_group_member(sender, "打开群聊")?;
                 self.cli_available()?;
                 return Ok(backend(Command::SelectGroup(Some(group_id))));
             }
             G::Host {
                 member_slug, clear, ..
             } => {
-                require_terminal_user(sender, "修改群聊主持人")?;
+                self.require_non_group_member(sender, "修改群聊主持人")?;
                 ensure!(clear == member_slug.is_none(), "请指定成员或使用 --clear");
                 validate_group_target(group, member_slug.as_deref())?;
                 let mut next = group.clone();
@@ -183,7 +235,7 @@ impl Workspace {
                 host,
                 ..
             } => {
-                require_terminal_user(sender, "添加群成员")?;
+                self.ensure_can_create_group_member(sender, "添加群成员")?;
                 let (member, conversation) =
                     self.new_cli_group_member(group, agent, bot, member)?;
                 let mut group = group.clone();
@@ -194,7 +246,7 @@ impl Workspace {
                 return self.save_cli_group(area.id.clone(), group, Some(conversation));
             }
             G::Remove { member_slug, .. } => {
-                require_terminal_user(sender, "移除群成员")?;
+                self.require_non_group_member(sender, "移除群成员")?;
                 let mut group = group.clone();
                 let index = group
                     .members
@@ -208,7 +260,7 @@ impl Workspace {
                 return self.save_cli_group(area.id.clone(), group, None);
             }
             G::Rename { name, .. } => {
-                require_terminal_user(sender, "重命名群聊")?;
+                self.require_non_group_member(sender, "重命名群聊")?;
                 let mut group = group.clone();
                 group.name = name.trim().to_owned();
                 ensure!(!group.name.is_empty(), "群名不能为空");
@@ -234,7 +286,7 @@ impl Workspace {
             G::Read { limit, .. } => self.group_read(group_id, limit)?,
             G::Status { .. } => self.group_status(group_id)?,
             G::Stop { member, .. } => {
-                require_terminal_user(sender, "停止群成员")?;
+                self.require_non_group_member(sender, "停止群成员")?;
                 validate_group_target(group, member.as_deref())?;
                 self.group_stop(group_id, member.as_deref(), w, cx)?;
                 json!({"accepted": true})
@@ -261,6 +313,7 @@ impl Workspace {
     fn handle_group_member(
         &mut self,
         action: cli::GroupMember,
+        sender: Option<&str>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<Outcome> {
@@ -324,6 +377,12 @@ impl Workspace {
                 ..
             } => {
                 let pairs = options.resolve()?;
+                if pairs
+                    .iter()
+                    .any(|pair| acp_chat::cli::is_permission_key(&pair.key))
+                {
+                    require_terminal_user(sender, "切换权限模式")?;
+                }
                 ensure!(
                     self.settings.can_use_provider(task.agent),
                     "供应商当前不可用"
@@ -332,7 +391,7 @@ impl Workspace {
                 Ok(Outcome::Deferred(self.chats.cli_config_batch(
                     &member_slug,
                     pairs,
-                    None,
+                    sender,
                 )?))
             }
             M::Approve {
@@ -340,13 +399,16 @@ impl Workspace {
                 request,
                 option,
                 ..
-            } => Ok(Outcome::Now(self.request_cli_approval(
-                &member_slug,
-                request,
-                &option,
-                w,
-                cx,
-            )?)),
+            } => {
+                require_terminal_user(sender, "群成员审批")?;
+                Ok(Outcome::Now(self.request_cli_approval(
+                    &member_slug,
+                    request,
+                    &option,
+                    w,
+                    cx,
+                )?))
+            }
             M::Show { .. } => unreachable!(),
         }
     }

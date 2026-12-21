@@ -107,7 +107,10 @@ impl DetectedShell {
 pub fn scan() -> Vec<DetectedShell> {
     TerminalShell::DETECTABLE
         .into_iter()
-        .filter_map(|kind| kind.locate().map(|path| DetectedShell::from_kind(kind, path)))
+        .filter_map(|kind| {
+            kind.locate()
+                .map(|path| DetectedShell::from_kind(kind, path))
+        })
         .collect()
 }
 
@@ -141,9 +144,7 @@ pub fn resolve(preferred: TerminalShell) -> Result<DetectedShell> {
 }
 
 fn app_path(exe: &str) -> Option<PathBuf> {
-    let registry_path = format!(
-        r"Software\Microsoft\Windows\CurrentVersion\App Paths\{exe}"
-    );
+    let registry_path = format!(r"Software\Microsoft\Windows\CurrentVersion\App Paths\{exe}");
     [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE]
         .into_iter()
         .filter_map(|hive| {
@@ -170,12 +171,7 @@ fn locate_pwsh() -> Option<PathBuf> {
                 }
             }
             if let Some(local) = env::var_os("LOCALAPPDATA").map(PathBuf::from) {
-                candidates.push(
-                    local
-                        .join("Microsoft")
-                        .join("WindowsApps")
-                        .join("pwsh.exe"),
-                );
+                candidates.push(local.join("Microsoft").join("WindowsApps").join("pwsh.exe"));
             }
             if let Some(profile) = env::var_os("USERPROFILE").map(PathBuf::from) {
                 candidates.push(profile.join(".dotnet").join("tools").join("pwsh.exe"));
@@ -218,10 +214,7 @@ fn locate_git_bash() -> Option<PathBuf> {
         .or_else(|| {
             let git = executable("git.exe").ok()?;
             // git.exe 通常位于 <GitRoot>\cmd\git.exe、<GitRoot>\bin\git.exe 或 <GitRoot>\mingw64\bin\git.exe
-            git.ancestors()
-                .skip(1)
-                .take(3)
-                .find_map(git_bash_from_root)
+            git.ancestors().skip(1).take(3).find_map(git_bash_from_root)
         })
         .or_else(|| {
             let mut roots = Vec::new();
@@ -233,9 +226,7 @@ fn locate_git_bash() -> Option<PathBuf> {
             if let Some(local) = env::var_os("LOCALAPPDATA").map(PathBuf::from) {
                 roots.push(local.join("Programs").join("Git"));
             }
-            roots
-                .into_iter()
-                .find_map(|root| git_bash_from_root(&root))
+            roots.into_iter().find_map(|root| git_bash_from_root(&root))
         })
 }
 
@@ -287,7 +278,10 @@ mod tests {
     #[test]
     fn resolve_from_prefers_first_for_auto_and_falls_back_when_missing() -> Result<()> {
         let available = vec![
-            sample(TerminalShell::Pwsh, r"C:\Program Files\PowerShell\7\pwsh.exe"),
+            sample(
+                TerminalShell::Pwsh,
+                r"C:\Program Files\PowerShell\7\pwsh.exe",
+            ),
             sample(
                 TerminalShell::Powershell,
                 r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
@@ -334,7 +328,11 @@ mod tests {
         assert!(!detected.is_empty(), "本机至少应扫描出一个可用终端");
         let mut seen = HashSet::new();
         for shell in &detected {
-            assert!(shell.path.is_absolute(), "路径应为绝对路径: {:?}", shell.path);
+            assert!(
+                shell.path.is_absolute(),
+                "路径应为绝对路径: {:?}",
+                shell.path
+            );
             assert!(shell.path.is_file(), "可执行文件应存在: {:?}", shell.path);
             assert!(seen.insert(shell.kind as u8), "不应出现重复的终端类型");
         }

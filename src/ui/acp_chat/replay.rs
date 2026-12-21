@@ -99,13 +99,15 @@ impl ReplayBuffer {
                             );
                         }
                     }
-                    other => transcript::apply_message(
-                        &mut self.entries,
-                        true,
-                        RoleInChat::User,
-                        id,
-                        content(other),
-                    ),
+                    other => {
+                        transcript::apply_message(
+                            &mut self.entries,
+                            true,
+                            RoleInChat::User,
+                            id,
+                            content(other),
+                        );
+                    }
                 }
             }
             SessionUpdate::AgentMessageChunk(chunk) => {
@@ -118,13 +120,15 @@ impl ReplayBuffer {
                     text,
                 );
             }
-            SessionUpdate::AgentThoughtChunk(chunk) => transcript::apply_message(
-                &mut self.entries,
-                true,
-                RoleInChat::Thought,
-                chunk.message_id.map(|id| id.0.to_string()),
-                content(chunk.content),
-            ),
+            SessionUpdate::AgentThoughtChunk(chunk) => {
+                transcript::apply_message(
+                    &mut self.entries,
+                    true,
+                    RoleInChat::Thought,
+                    chunk.message_id.map(|id| id.0.to_string()),
+                    content(chunk.content),
+                );
+            }
             SessionUpdate::ToolCall(call) => transcript::apply_tool_update(
                 &mut self.entries,
                 &mut self.tools,
@@ -147,9 +151,9 @@ impl ReplayBuffer {
         completed_at: Option<chrono::DateTime<chrono::Utc>>,
         elapsed: Option<Duration>,
     ) {
-        if let Some(Entry::Message(_, _, _, details)) = self.entries.iter_mut().rev().find(|entry| {
-            matches!(entry, Entry::Message(RoleInChat::Agent, Some(key), ..) if *key == id)
-        }) {
+        if let Some(Entry::Message(_, _, _, details)) = self.entries.iter_mut().rev().find(
+            |entry| matches!(entry, Entry::Message(RoleInChat::Agent, Some(key), ..) if *key == id),
+        ) {
             *details = Some(MessageDetails {
                 ended_at: completed_at.map(|time| time.with_timezone(&chrono::Local)),
                 elapsed,

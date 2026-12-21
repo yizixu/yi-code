@@ -15,6 +15,7 @@ pub(in crate::ui) struct Groups {
     dir: PathBuf,
     logs: HashMap<Uuid, Result<History, String>>,
     scroll: ScrollHandle,
+    scroll_follow: panel::GroupScrollFollow,
     visible: usize,
 }
 
@@ -44,6 +45,7 @@ impl Groups {
                     if let Some(trigger) =
                         input.update(cx, |input, cx| mentions::mention_trigger(input, w, cx))
                     {
+                        s.chats.popup_surface = ChatSurface::Main;
                         s.chats.popup.trigger = Some(trigger);
                         s.chats.popup_scroll.scroll_to_item(0, ScrollStrategy::Top);
                     }
@@ -93,6 +95,7 @@ impl Groups {
             dir,
             logs,
             scroll: ScrollHandle::new(),
+            scroll_follow: panel::GroupScrollFollow::default(),
             visible: 40,
         }
     }
@@ -287,6 +290,7 @@ impl Workspace {
             Command::SaveGroup(..)
                 | Command::DeleteGroup(..)
                 | Command::DeleteWorkspace(..)
+                | Command::CleanMergedWorkspace { .. }
                 | Command::DeleteProject(..)
         ) {
             let mut deleted = Vec::new();
@@ -307,7 +311,12 @@ impl Workspace {
                         );
                     }
                 }
-                if !matches!(cmd, Command::DeleteWorkspace(..) | Command::DeleteProject(..)) {
+                if !matches!(
+                    cmd,
+                    Command::DeleteWorkspace(..)
+                        | Command::CleanMergedWorkspace { .. }
+                        | Command::DeleteProject(..)
+                ) {
                     deleted.extend(
                         group
                             .members
@@ -498,7 +507,8 @@ impl Workspace {
         );
         let (_, group) = self.view.library.group(id).context("找不到群聊")?;
         let mut log = self.groups.log(id)?.clone();
-        let round = if let Some(sender) = sender {
+        let is_member = sender.is_some_and(|slug| group.members.iter().any(|m| m.slug == slug));
+        let round = if let Some(sender) = sender.filter(|_| is_member) {
             let parent = self
                 .chats
                 .tasks
@@ -512,7 +522,10 @@ impl Workspace {
                 .context("找不到当前群聊轮次")?;
             log.member_round(group, origin, sender, &text, target)?
         } else {
-            new_round(group, "我", &text, target)?
+            let author = sender
+                .and_then(|slug| self.view.library.session_workspace(slug))
+                .map(|(_, _, session)| format!("会话「{}」", session.name));
+            new_round(group, author.as_deref().unwrap_or("我"), &text, target)?
         };
         let to_user = round.mentions.as_deref() == Some("@我");
         let receipt = json!({"group_id":id,"round_id":round.id,"members":round.replies.iter().map(|r|&r.slug).collect::<Vec<_>>()});
@@ -525,11 +538,11 @@ impl Workspace {
         }
         log.push(round);
         self.groups.replace(id, log)?;
-        if let Some(sender) = sender.filter(|_| to_user) {
+        if let Some(sender) = sender.filter(|_| is_member && to_user) {
             self.group_mention(id, sender, w, cx);
         }
         self.drive_group(id, w, cx);
-        self.follow_group(id, true);
+        self.follow_group(id, true, cx);
         cx.notify();
         Ok(receipt)
     }
@@ -638,7 +651,7 @@ impl Workspace {
         } else {
             return;
         }
-        self.follow_group(id, false);
+        self.follow_group(id, false, cx);
     }
 
     fn drive_group(&mut self, id: Uuid, w: &mut Window, cx: &mut Context<Self>) {

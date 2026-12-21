@@ -2,8 +2,11 @@ use super::*;
 use gpui::assets::IconName;
 
 impl Workspace {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn message_queue(
         &self,
+        slug: &str,
+        surface: ChatSurface,
         chat: &Chat,
         queue: &VecDeque<QueuedMessage>,
         busy: bool,
@@ -26,7 +29,9 @@ impl Workspace {
         for (index, message) in queue.iter().enumerate() {
             let msg_id = message.id;
             let id = SharedString::from(format!("queued-message-{msg_id}"));
-            let count = message.attachments.images.len() + message.attachments.files.len();
+            let count = message.attachments.images.len()
+                + message.attachments.files.len()
+                + message.attachments.contexts.len();
             let text = if message.notification {
                 "协作结果 · 等待汇总".to_owned()
             } else {
@@ -96,6 +101,8 @@ impl Workspace {
                         .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
                 })
                 .child(self.queued_message_menu(
+                    slug,
+                    surface,
                     chat,
                     message,
                     index,
@@ -109,6 +116,8 @@ impl Workspace {
         let prepaint_list = list_id.clone();
         let move_list = list_id.clone();
         let drop_list = list_id;
+        let reorder_slug = slug.to_owned();
+        let resume_slug = slug.to_owned();
         let queue_col = col()
             .on_children_prepainted(move |bounds, _, cx| {
                 drag_sort::record_layout(
@@ -118,7 +127,7 @@ impl Workspace {
                     cx,
                 );
             })
-            .id("queue-list")
+            .id(surface.id("queue-list"))
             .when(can_reorder, |c| {
                 c.on_drag_move(cx.listener(
                     move |_, event: &DragMoveEvent<drag_sort::DragQueuedMessage>, _, cx| {
@@ -143,7 +152,12 @@ impl Workspace {
                             && let (Some(&from_id), Some(&to_id)) = (ids.get(from), ids.get(to))
                         {
                             s.click(
-                                Click::Chat(ChatAction::ReorderQueued(generation, from_id, to_id)),
+                                Click::Chat(ChatAction::ReorderQueued(
+                                    reorder_slug.clone(),
+                                    generation,
+                                    from_id,
+                                    to_id,
+                                )),
                                 w,
                                 cx,
                             );
@@ -154,20 +168,34 @@ impl Workspace {
             .children(rows);
 
         composer_panel(&Surfaces::for_mode(frosted, cx))
-            .id("queued-messages")
+            .id(surface.id("queued-messages"))
             .role(Role::Group)
             .aria_label("待发消息")
             .child(
                 panel_header(IconName::Clock, cx.theme().ring)
                     .child(
-                        label("queued-status", format!("{status} · {} 条", queue.len())).flex_1(),
+                        label(
+                            surface.id("queued-status"),
+                            format!("{status} · {} 条", queue.len()),
+                        )
+                        .flex_1(),
+                    )
+                    .when(
+                        chat.can_steer()
+                            && provider_available
+                            && !disabled
+                            && queue.iter().any(|m| !m.notification),
+                        |d| d.child(hint("Ctrl+Enter 插话", cx)),
                     )
                     .when(chat.phase == Phase::Idle, |d| {
                         d.child(
                             self.button(
-                                "resume-message-queue",
+                                surface.id("resume-message-queue"),
                                 "继续发送",
-                                Click::Chat(ChatAction::ResumeQueue(chat.generation)),
+                                Click::Chat(ChatAction::ResumeQueue(
+                                    resume_slug.clone(),
+                                    chat.generation,
+                                )),
                                 disabled || !provider_available,
                                 cx,
                             )
@@ -179,8 +207,11 @@ impl Workspace {
             .child(scroll_edges::VerticalScroll::new(queue_col).max_h(px(108.)))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn queued_message_menu(
         &self,
+        slug: &str,
+        surface: ChatSurface,
         chat: &Chat,
         message: &QueuedMessage,
         index: usize,
@@ -191,9 +222,10 @@ impl Workspace {
         let generation = chat.generation;
         let id = message.id;
         let workspace = cx.weak_entity();
+        let target_slug = slug.to_owned();
         let can_edit = !message.notification
             && chat.phase.accepts_input()
-            && self.chats.input.read(cx).value().is_empty()
+            && self.chat_surface_input(surface).read(cx).value().is_empty()
             && chat.draft_attachments.is_empty()
             && chat.attachment_import.is_none();
         let actions = [
@@ -236,6 +268,7 @@ impl Workspace {
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
                 for (label, icon, action, enabled, sep_before) in actions.iter().cloned() {
                     let workspace = workspace.clone();
+                    let target_slug = target_slug.clone();
                     if sep_before {
                         menu = menu.separator();
                     }
@@ -246,7 +279,12 @@ impl Workspace {
                             .on_click(move |_, w, cx| {
                                 let _ = workspace.update(cx, |s, cx| {
                                     s.click(
-                                        Click::Chat(ChatAction::Queued(generation, id, action)),
+                                        Click::Chat(ChatAction::Queued(
+                                            target_slug.clone(),
+                                            generation,
+                                            id,
+                                            action,
+                                        )),
                                         w,
                                         cx,
                                     );

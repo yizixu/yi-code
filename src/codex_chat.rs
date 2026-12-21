@@ -251,28 +251,161 @@ pub(crate) fn probe_models() -> Result<Vec<SessionConfigOption>> {
     })
 }
 
-pub(crate) fn probe_account() -> Result<(Value, Option<Value>)> {
-    probe(async |rpc| {
-        let result = rpc
-            .request(
+fn is_auth_invalid_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    [
+        "token_revoked",
+        "token_expired",
+        "refresh_token_reused",
+        "refresh_token_expired",
+        "refresh_token_invalidated",
+        "invalid_grant",
+        "invalidated oauth token",
+        "refresh token was revoked",
+        "refresh token has already been used",
+        "refresh token is expired",
+        "refresh token has expired",
+        "please log out and sign in again",
+        "please sign in again",
+        "401 unauthorized",
+        "status=401",
+        "\"status\": 401",
+        "\"status\":401",
+        "not logged in",
+        "not signed in",
+        "authentication required",
+        "unauthenticated",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn is_auth_invalid_error(error: &anyhow::Error) -> bool {
+    is_auth_invalid_message(&error.to_string())
+}
+
+fn parse_codex_model_provider(config_toml: &str) -> Option<String> {
+    for raw_line in config_toml.lines() {
+        let line = raw_line.split('#').next().unwrap_or_default().trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            break;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim() == "model_provider" {
+            let trimmed = value.trim().trim_matches('"').trim_matches('\'').trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn read_codex_model_provider() -> Option<String> {
+    let path = codex_home_dir()?.join("config.toml");
+    let raw = std::fs::read_to_string(path).ok()?;
+    parse_codex_model_provider(&raw)
+}
+
+async fn probe_account_with<F>(mut request: F) -> Result<(Value, Option<Value>)>
+where
+    F: AsyncFnMut(&str, Value, Duration) -> Result<Value>,
+{
+    let result = match request(
+        "account/read",
+        json!({"refreshToken": false}),
+        Duration::from_secs(8),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(err) if is_auth_invalid_error(&err) => return Ok((Value::Null, None)),
+        Err(err) => return Err(err),
+    };
+    let account = result
+        .get("account")
+        .context("缺少 Codex 账号状态")?
+        .clone();
+    let requires_openai_auth = result
+        .get("requiresOpenaiAuth")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    if account.is_null() {
+        if requires_openai_auth {
+            return Ok((Value::Null, None));
+        }
+        // Custom model_provider (e.g. local proxy / third-party endpoint) does not
+        // require OpenAI OAuth login; still probe rate limits opportunistically in
+        // case the proxy forwards ChatGPT usage data.
+        let limits = request(
+            "account/rateLimits/read",
+            json!({}),
+            Duration::from_secs(12),
+        )
+        .await
+        .ok();
+        let mut synthetic = json!({ "type": "customProvider" });
+        if let Some(provider) = read_codex_model_provider() {
+            synthetic["provider"] = Value::String(provider);
+        }
+        return Ok((synthetic, limits));
+    }
+    if account["type"] != "chatgpt" {
+        return Ok((account, None));
+    }
+    match request(
+        "account/rateLimits/read",
+        json!({}),
+        Duration::from_secs(12),
+    )
+    .await
+    {
+        Ok(limits) => Ok((account, Some(limits))),
+        Err(err) if is_auth_invalid_error(&err) => {
+            let refreshed = match request(
                 "account/read",
-                json!({"refreshToken": false}),
+                json!({"refreshToken": true}),
                 Duration::from_secs(8),
             )
-            .await?;
-        let account = result.get("account").context("缺少 Codex 账号状态")?;
-        let limits = if account["type"] == "chatgpt" {
-            rpc.request(
+            .await
+            {
+                Ok(result) => result.get("account").cloned().unwrap_or(Value::Null),
+                Err(refresh_err) if is_auth_invalid_error(&refresh_err) => {
+                    return Ok((Value::Null, None));
+                }
+                Err(_) => return Ok((account, None)),
+            };
+            if refreshed.is_null() {
+                return Ok((Value::Null, None));
+            }
+            if refreshed["type"] != "chatgpt" {
+                return Ok((refreshed, None));
+            }
+            match request(
                 "account/rateLimits/read",
                 json!({}),
                 Duration::from_secs(12),
             )
             .await
-            .ok()
-        } else {
-            None
-        };
-        Ok((account.clone(), limits))
+            {
+                Ok(limits) => Ok((refreshed, Some(limits))),
+                Err(retry_err) if is_auth_invalid_error(&retry_err) => Ok((Value::Null, None)),
+                Err(_) => Ok((refreshed, None)),
+            }
+        }
+        Err(_) => Ok((account, None)),
+    }
+}
+
+pub(crate) fn probe_account() -> Result<(Value, Option<Value>)> {
+    probe(async |rpc| {
+        probe_account_with(async |method, params, limit| rpc.request(method, params, limit).await)
+            .await
     })
 }
 
@@ -650,13 +783,12 @@ pub(crate) async fn connect(
         reader_handle.abort();
         return Ok(());
     }
-    if let Ok(skills_val) = skills {
-        let commands = parse_skill_commands(&skills_val);
-        if !commands.is_empty() {
-            let _ = events.try_send(Event::Update(Box::new(
-                SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(commands)),
-            )));
-        }
+    let custom_prompts = load_codex_custom_prompts();
+    let available = build_codex_available_commands(skills.as_ref().ok(), &custom_prompts);
+    if !available.is_empty() {
+        let _ = events.try_send(Event::Update(Box::new(
+            SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(available)),
+        )));
     }
 
     let mut selected_model: Option<String> = None;
@@ -665,13 +797,183 @@ pub(crate) async fn connect(
     let mut pending_host = host;
     while let Ok(input) = commands.recv().await {
         match input {
-            Input::Prompt(text, attachments) => {
-                {
-                    let mut st = state.lock().unwrap();
-                    st.streamed_items.clear();
-                    st.tool_outputs.clear();
-                    st.plan_deltas.clear();
+            Input::Prompt(mut text, attachments) => {
+                if let Some(slash) = parse_codex_slash_command(&text, &custom_prompts) {
+                    match slash {
+                        CodexSlashCommand::CustomPrompt { body, args } => {
+                            text = expand_custom_prompt(&body, &args);
+                        }
+                        CodexSlashCommand::Compact => {
+                            if has_attachments(&attachments) {
+                                let _ = events.try_send(Event::PromptError(
+                                    "/compact 命令不支持附带图片或文件。".into(),
+                                ));
+                                continue;
+                            }
+                            if pending_draft {
+                                let _ = events.try_send(Event::PromptError(
+                                    "当前是全新草稿会话，还没有可压缩的上下文。".into(),
+                                ));
+                                continue;
+                            }
+                            clear_turn_buffers(&state);
+                            if let Err(error) = rpc
+                                .request(
+                                    "thread/compact/start",
+                                    json!({"threadId": thread_id}),
+                                    Duration::from_secs(30),
+                                )
+                                .await
+                            {
+                                let _ = events.try_send(Event::PromptError(format!(
+                                    "触发上下文压缩失败：{error:#}"
+                                )));
+                            }
+                            continue;
+                        }
+                        CodexSlashCommand::Review(target) => {
+                            if has_attachments(&attachments) {
+                                let _ = events.try_send(Event::PromptError(
+                                    "/review 原生代码审查命令暂不支持附带图片或文件。".into(),
+                                ));
+                                continue;
+                            }
+                            clear_turn_buffers(&state);
+                            match rpc
+                                .request(
+                                    "review/start",
+                                    json!({
+                                        "threadId": thread_id,
+                                        "delivery": "inline",
+                                        "target": target.to_json(),
+                                    }),
+                                    Duration::from_secs(30),
+                                )
+                                .await
+                            {
+                                Ok(resp) => {
+                                    pending_draft = false;
+                                    if let Some(turn_id) = resp
+                                        .get("turn")
+                                        .and_then(|t| t.get("id"))
+                                        .and_then(Value::as_str)
+                                    {
+                                        state.lock().unwrap().turn_id = Some(turn_id.to_owned());
+                                    }
+                                }
+                                Err(error) => {
+                                    let _ = events.try_send(Event::PromptError(format!(
+                                        "启动 Codex 代码审查失败：{error:#}"
+                                    )));
+                                }
+                            }
+                            continue;
+                        }
+                        CodexSlashCommand::Shell(command) => {
+                            if has_attachments(&attachments) {
+                                let _ = events.try_send(Event::PromptError(
+                                    "/shell 命令不支持附带图片或文件。".into(),
+                                ));
+                                continue;
+                            }
+                            if command.trim().is_empty() {
+                                let _ = events.try_send(Event::PromptError(
+                                    "用法：`/shell <要在当前工作区执行的命令>`".into(),
+                                ));
+                                continue;
+                            }
+                            clear_turn_buffers(&state);
+                            match rpc
+                                .request(
+                                    "thread/shellCommand",
+                                    json!({
+                                        "threadId": thread_id,
+                                        "command": command,
+                                    }),
+                                    Duration::from_secs(30),
+                                )
+                                .await
+                            {
+                                Ok(_) => {
+                                    pending_draft = false;
+                                }
+                                Err(error) => {
+                                    let _ = events.try_send(Event::PromptError(format!(
+                                        "执行 Codex Shell 命令失败：{error:#}"
+                                    )));
+                                }
+                            }
+                            continue;
+                        }
+                        CodexSlashCommand::Goal(action) => {
+                            let reply = execute_codex_goal_command(&rpc, &thread_id, action).await;
+                            match reply {
+                                Ok(msg) => emit_instant_reply(events, msg),
+                                Err(error) => {
+                                    let _ = events.try_send(Event::PromptError(format!(
+                                        "执行 /goal 失败：{error:#}"
+                                    )));
+                                }
+                            }
+                            continue;
+                        }
+                        CodexSlashCommand::Status => {
+                            let (mcp, goal) = tokio::join!(
+                                rpc.request(
+                                    "mcpServerStatus/list",
+                                    json!({"limit": 100}),
+                                    Duration::from_secs(5),
+                                ),
+                                rpc.request(
+                                    "thread/goal/get",
+                                    json!({"threadId": thread_id}),
+                                    Duration::from_secs(5),
+                                ),
+                            );
+                            let mode_label = modes
+                                .as_ref()
+                                .and_then(|m| {
+                                    let current = m.current?;
+                                    m.available
+                                        .iter()
+                                        .find(|item| item.id == current)
+                                        .map(|item| item.id)
+                                })
+                                .unwrap_or("默认");
+                            let msg = format_codex_status_reply(
+                                &thread_id,
+                                &cwd_str,
+                                &current_model,
+                                current_effort.as_deref(),
+                                &current_tier,
+                                mode_label,
+                                goal.ok().as_ref(),
+                                mcp.ok().as_ref(),
+                            );
+                            emit_instant_reply(events, msg);
+                            continue;
+                        }
+                        CodexSlashCommand::Mcp => {
+                            match rpc
+                                .request(
+                                    "mcpServerStatus/list",
+                                    json!({"limit": 100}),
+                                    Duration::from_secs(10),
+                                )
+                                .await
+                            {
+                                Ok(val) => emit_instant_reply(events, format_codex_mcp_reply(&val)),
+                                Err(error) => {
+                                    let _ = events.try_send(Event::PromptError(format!(
+                                        "查询 MCP 服务器状态失败：{error:#}"
+                                    )));
+                                }
+                            }
+                            continue;
+                        }
+                    }
                 }
+                clear_turn_buffers(&state);
                 let mut params = json!({
                     "threadId": thread_id,
                     "input": build_codex_user_input(&text, &attachments),
@@ -1632,6 +1934,42 @@ fn handle_completed_item(
                 let _ = events.try_send(Event::Update(Box::new(SessionUpdate::PlanUpdate(update))));
             }
         }
+        "contextCompaction" => {
+            if let Some(update) = tool_update_from_completed_item(item) {
+                let _ = events.try_send(Event::Update(Box::new(SessionUpdate::ToolCallUpdate(
+                    update,
+                ))));
+            }
+            let chunk = ContentChunk::new(ContentBlock::Text(TextContent::new(
+                "已完成当前会话上下文压缩。",
+            )));
+            let _ = events.try_send(Event::Update(Box::new(SessionUpdate::AgentMessageChunk(
+                chunk,
+            ))));
+        }
+        "exitedReviewMode" => {
+            if let Some(update) = tool_update_from_completed_item(item) {
+                let _ = events.try_send(Event::Update(Box::new(SessionUpdate::ToolCallUpdate(
+                    update,
+                ))));
+            }
+            let streamed_any = !state.lock().unwrap().streamed_items.is_empty();
+            if !streamed_any
+                && let Some(review) = item
+                    .get("review")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+            {
+                let mut chunk = ContentChunk::new(ContentBlock::Text(TextContent::new(review)));
+                if !item_id.is_empty() {
+                    chunk.message_id = Some(item_id.into());
+                }
+                let _ = events.try_send(Event::Update(Box::new(SessionUpdate::AgentMessageChunk(
+                    chunk,
+                ))));
+            }
+        }
         _ => {
             if let Some(update) = tool_update_from_completed_item(item) {
                 let _ = events.try_send(Event::Update(Box::new(SessionUpdate::ToolCallUpdate(
@@ -1646,8 +1984,32 @@ fn replay_turn(turn: &Value, events: &async_channel::Sender<Event>) {
     let Some(items) = turn.get("items").and_then(Value::as_array) else {
         return;
     };
+    let has_agent_message = items.iter().any(|item| {
+        item.get("type").and_then(Value::as_str) == Some("agentMessage")
+            && item
+                .get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|text| !text.trim().is_empty())
+    });
     for item in items {
         replay_item(item, events);
+        if !has_agent_message
+            && item.get("type").and_then(Value::as_str) == Some("exitedReviewMode")
+            && let Some(review) = item
+                .get("review")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+        {
+            let mut chunk = ContentChunk::new(ContentBlock::Text(TextContent::new(review)));
+            chunk.message_id = item
+                .get("id")
+                .and_then(Value::as_str)
+                .map(|id| id.to_owned().into());
+            let _ = events.try_send(Event::Update(Box::new(SessionUpdate::AgentMessageChunk(
+                chunk,
+            ))));
+        }
     }
     let last_reply = items.iter().rev().find(|item| {
         item.get("type").and_then(Value::as_str) == Some("agentMessage")
@@ -1693,6 +2055,486 @@ fn build_codex_user_input(text: &str, attachments: &Attachments) -> Vec<Value> {
     input
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CodexCustomPrompt {
+    name: String,
+    description: String,
+    body: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CodexReviewTarget {
+    UncommittedChanges,
+    BaseBranch(String),
+    Commit(String),
+    Custom(String),
+}
+
+impl CodexReviewTarget {
+    fn to_json(&self) -> Value {
+        match self {
+            Self::UncommittedChanges => json!({"type": "uncommittedChanges"}),
+            Self::BaseBranch(branch) => json!({"type": "baseBranch", "branch": branch}),
+            Self::Commit(sha) => json!({"type": "commit", "sha": sha}),
+            Self::Custom(instructions) => json!({"type": "custom", "instructions": instructions}),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CodexGoalAction {
+    Get,
+    Clear,
+    Pause,
+    Resume,
+    Set(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CodexSlashCommand {
+    Compact,
+    Review(CodexReviewTarget),
+    Goal(CodexGoalAction),
+    Shell(String),
+    Status,
+    Mcp,
+    CustomPrompt { body: String, args: String },
+}
+
+fn tagged_command(
+    name: impl Into<String>,
+    description: impl Into<String>,
+    kind: &str,
+) -> AvailableCommand {
+    let mut meta = serde_json::Map::new();
+    meta.insert("kind".to_owned(), json!(kind));
+    AvailableCommand::new(name, description).meta(meta)
+}
+
+fn codex_builtin_commands() -> Vec<AvailableCommand> {
+    vec![
+        tagged_command(
+            "compact",
+            "压缩当前 Codex 会话上下文以释放窗口空间",
+            "command",
+        ),
+        tagged_command(
+            "review",
+            "使用 Codex 原生代码审查（默认审查未提交改动，支持 branch <分支> / commit <sha> / 自定义说明）",
+            "command",
+        ),
+        tagged_command(
+            "goal",
+            "查看、设置或清除当前 Codex 会话目标（/goal [目标 | pause | resume | clear]）",
+            "command",
+        ),
+        tagged_command(
+            "shell",
+            "在当前工作区执行 Shell 命令并将输出加入 Codex 上下文（/shell <命令>）",
+            "command",
+        ),
+        tagged_command(
+            "status",
+            "查看当前 Codex 会话状态（模型、推理等级、目标与 MCP）",
+            "command",
+        ),
+        tagged_command(
+            "mcp",
+            "查看当前 Codex 会话已加载的 MCP 服务器与工具状态",
+            "command",
+        ),
+    ]
+}
+
+fn codex_home_dir() -> Option<PathBuf> {
+    if let Ok(dir) = std::env::var("CODEX_HOME")
+        && !dir.trim().is_empty()
+    {
+        return Some(PathBuf::from(dir));
+    }
+    std::env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join(".codex"))
+}
+
+fn parse_custom_prompt_markdown(name: String, raw: &str) -> Option<CodexCustomPrompt> {
+    let normalized = raw.replace("\r\n", "\n");
+    let mut description = String::new();
+    let mut body = normalized.as_str();
+    if let Some(after_open) = normalized.strip_prefix("---\n")
+        && let Some(end) = after_open.find("\n---\n")
+    {
+        let frontmatter = &after_open[..end];
+        for line in frontmatter.lines() {
+            if let Some(rest) = line.trim().strip_prefix("description:") {
+                description = rest.trim().trim_matches('"').trim_matches('\'').to_owned();
+            }
+        }
+        body = &after_open[end + "\n---\n".len()..];
+    }
+    let body = body.trim().to_owned();
+    if body.is_empty() {
+        return None;
+    }
+    if description.is_empty() {
+        description = body
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("自定义 Codex 提示词")
+            .trim_start_matches('#')
+            .trim()
+            .chars()
+            .take(80)
+            .collect();
+    }
+    Some(CodexCustomPrompt {
+        name,
+        description,
+        body,
+    })
+}
+
+fn load_codex_custom_prompts_from(dir: &std::path::Path) -> Vec<CodexCustomPrompt> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut prompts = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file()
+            || !path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+        {
+            continue;
+        }
+        let Some(stem) = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if let Some(prompt) = parse_custom_prompt_markdown(stem.to_owned(), &raw) {
+            prompts.push(prompt);
+        }
+    }
+    prompts.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    prompts
+}
+
+fn load_codex_custom_prompts() -> Vec<CodexCustomPrompt> {
+    codex_home_dir()
+        .map(|home| load_codex_custom_prompts_from(&home.join("prompts")))
+        .unwrap_or_default()
+}
+
+fn expand_custom_prompt(body: &str, args: &str) -> String {
+    let args = args.trim();
+    if body.contains("$ARGUMENTS") {
+        body.replace("$ARGUMENTS", args)
+    } else if args.is_empty() {
+        body.to_owned()
+    } else {
+        format!("{body}\n\n{args}")
+    }
+}
+
+fn build_codex_available_commands(
+    skills: Option<&Value>,
+    custom_prompts: &[CodexCustomPrompt],
+) -> Vec<AvailableCommand> {
+    let mut seen = HashSet::new();
+    let mut commands = Vec::new();
+    for cmd in codex_builtin_commands() {
+        if seen.insert(cmd.name.to_lowercase()) {
+            commands.push(cmd);
+        }
+    }
+    for prompt in custom_prompts {
+        if seen.insert(prompt.name.to_lowercase()) {
+            commands.push(tagged_command(
+                prompt.name.clone(),
+                prompt.description.clone(),
+                "prompt",
+            ));
+        }
+    }
+    if let Some(skills_val) = skills {
+        for skill in parse_skill_commands(skills_val) {
+            if seen.insert(skill.name.to_lowercase()) {
+                commands.push(skill);
+            }
+        }
+    }
+    commands
+}
+
+fn parse_codex_slash_command(
+    text: &str,
+    custom_prompts: &[CodexCustomPrompt],
+) -> Option<CodexSlashCommand> {
+    let trimmed = text.trim();
+    let rest = trimmed.strip_prefix('/')?;
+    if rest.is_empty() {
+        return None;
+    }
+    let (name_raw, args_raw) = match rest.find(char::is_whitespace) {
+        Some(idx) => (&rest[..idx], rest[idx..].trim()),
+        None => (rest, ""),
+    };
+    let name = name_raw.to_ascii_lowercase();
+    match name.as_str() {
+        "compact" if args_raw.is_empty() => Some(CodexSlashCommand::Compact),
+        "review" => {
+            let target = if args_raw.is_empty() {
+                CodexReviewTarget::UncommittedChanges
+            } else if let Some(branch) = args_raw
+                .strip_prefix("branch ")
+                .or_else(|| args_raw.strip_prefix("base "))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                CodexReviewTarget::BaseBranch(branch.to_owned())
+            } else if let Some(sha) = args_raw
+                .strip_prefix("commit ")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                CodexReviewTarget::Commit(sha.to_owned())
+            } else {
+                CodexReviewTarget::Custom(args_raw.to_owned())
+            };
+            Some(CodexSlashCommand::Review(target))
+        }
+        "goal" => {
+            let action = if args_raw.is_empty() {
+                CodexGoalAction::Get
+            } else {
+                match args_raw.to_ascii_lowercase().as_str() {
+                    "clear" | "off" | "reset" => CodexGoalAction::Clear,
+                    "pause" => CodexGoalAction::Pause,
+                    "resume" | "active" => CodexGoalAction::Resume,
+                    _ => CodexGoalAction::Set(args_raw.to_owned()),
+                }
+            };
+            Some(CodexSlashCommand::Goal(action))
+        }
+        "shell" => Some(CodexSlashCommand::Shell(args_raw.to_owned())),
+        "status" if args_raw.is_empty() => Some(CodexSlashCommand::Status),
+        "mcp" if args_raw.is_empty() => Some(CodexSlashCommand::Mcp),
+        _ => custom_prompts
+            .iter()
+            .find(|prompt| prompt.name.eq_ignore_ascii_case(name_raw))
+            .map(|prompt| CodexSlashCommand::CustomPrompt {
+                body: prompt.body.clone(),
+                args: args_raw.to_owned(),
+            }),
+    }
+}
+
+fn has_attachments(attachments: &Attachments) -> bool {
+    !attachments.files.is_empty()
+        || !attachments.images.is_empty()
+        || !attachments.contexts.is_empty()
+}
+
+fn clear_turn_buffers(state: &Arc<Mutex<State>>) {
+    let mut st = state.lock().unwrap();
+    st.streamed_items.clear();
+    st.tool_outputs.clear();
+    st.plan_deltas.clear();
+}
+
+fn emit_instant_reply(events: &async_channel::Sender<Event>, text: String) {
+    let chunk = ContentChunk::new(ContentBlock::Text(TextContent::new(text)));
+    let _ = events.try_send(Event::Update(Box::new(SessionUpdate::AgentMessageChunk(
+        chunk,
+    ))));
+    let _ = events.try_send(Event::End(StopReason::EndTurn));
+}
+
+fn goal_status_label(status: &str) -> &str {
+    match status {
+        "active" => "进行中",
+        "paused" => "已暂停",
+        "blocked" => "阻塞中",
+        "usageLimited" => "受额度限制",
+        "budgetLimited" => "受预算限制",
+        "complete" => "已完成",
+        other => other,
+    }
+}
+
+fn format_goal_summary(goal: &Value) -> Option<String> {
+    let obj = goal
+        .get("goal")
+        .filter(|v| v.is_object())
+        .or_else(|| goal.get("objective").is_some().then_some(goal))?;
+    let objective = obj
+        .get("objective")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let status = obj
+        .get("status")
+        .and_then(Value::as_str)
+        .map(goal_status_label)
+        .unwrap_or("进行中");
+    let tokens = obj.get("tokensUsed").and_then(Value::as_u64);
+    let budget = obj.get("tokenBudget").and_then(Value::as_u64);
+    let mut out = format!("**当前会话目标**（{status}）\n\n{objective}");
+    if let Some(used) = tokens {
+        if let Some(limit) = budget {
+            out.push_str(&format!("\n\n- Token 消耗：{used} / {limit}"));
+        } else if used > 0 {
+            out.push_str(&format!("\n\n- Token 消耗：{used}"));
+        }
+    }
+    Some(out)
+}
+
+async fn execute_codex_goal_command(
+    rpc: &Rpc,
+    thread_id: &str,
+    action: CodexGoalAction,
+) -> Result<String> {
+    match action {
+        CodexGoalAction::Get => {
+            let val = rpc
+                .request(
+                    "thread/goal/get",
+                    json!({"threadId": thread_id}),
+                    Duration::from_secs(10),
+                )
+                .await?;
+            Ok(format_goal_summary(&val).unwrap_or_else(|| {
+                "当前会话尚未设置目标。\n\n使用 `/goal <目标描述>` 设置目标，或 `/goal clear` 清除目标。"
+                    .to_owned()
+            }))
+        }
+        CodexGoalAction::Clear => {
+            rpc.request(
+                "thread/goal/clear",
+                json!({"threadId": thread_id, "origin": "user"}),
+                Duration::from_secs(10),
+            )
+            .await?;
+            Ok("已清除当前会话目标。".to_owned())
+        }
+        CodexGoalAction::Pause => {
+            rpc.request(
+                "thread/goal/set",
+                json!({"threadId": thread_id, "status": "paused", "origin": "user"}),
+                Duration::from_secs(10),
+            )
+            .await?;
+            Ok("已暂停当前会话目标。".to_owned())
+        }
+        CodexGoalAction::Resume => {
+            rpc.request(
+                "thread/goal/set",
+                json!({"threadId": thread_id, "status": "active", "origin": "user"}),
+                Duration::from_secs(10),
+            )
+            .await?;
+            Ok("已恢复当前会话目标。".to_owned())
+        }
+        CodexGoalAction::Set(objective) => {
+            let val = rpc
+                .request(
+                    "thread/goal/set",
+                    json!({
+                        "threadId": thread_id,
+                        "objective": objective,
+                        "status": "active",
+                        "origin": "user",
+                    }),
+                    Duration::from_secs(10),
+                )
+                .await?;
+            Ok(format_goal_summary(&val)
+                .unwrap_or_else(|| format!("已设置当前会话目标：{objective}")))
+        }
+    }
+}
+
+fn format_codex_mcp_reply(value: &Value) -> String {
+    let servers = value
+        .get("data")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    if servers.is_empty() {
+        return "当前 Codex 会话未加载任何 MCP 服务器。".to_owned();
+    }
+    let mut lines = vec![format!("**Codex MCP 服务器（{} 个）**\n", servers.len())];
+    for server in servers {
+        let name = server
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let auth = server
+            .get("authStatus")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let tool_count = server
+            .get("tools")
+            .and_then(Value::as_object)
+            .map(|m| m.len())
+            .or_else(|| server.get("tools").and_then(Value::as_array).map(Vec::len))
+            .unwrap_or(0);
+        let resource_count = server
+            .get("resources")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0);
+        lines.push(format!(
+            "- `{name}` · 工具 {tool_count} 个 · 资源 {resource_count} 个 · 认证状态：`{auth}`"
+        ));
+    }
+    lines.join("\n")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_codex_status_reply(
+    thread_id: &str,
+    cwd: &str,
+    model: &str,
+    effort: Option<&str>,
+    tier: &str,
+    mode_label: &str,
+    goal: Option<&Value>,
+    mcp: Option<&Value>,
+) -> String {
+    let effort_label = effort.unwrap_or("默认");
+    let tier_label = if tier == "fast" { "快速" } else { "标准" };
+    let mcp_count = mcp
+        .and_then(|v| v.get("data"))
+        .and_then(Value::as_array)
+        .map(Vec::len);
+    let mut lines = vec![
+        "**Codex 会话状态**\n".to_owned(),
+        format!("- 模型：`{model}`"),
+        format!("- 推理强度：`{effort_label}` · 服务档位：{tier_label}"),
+        format!("- 权限模式：{mode_label}"),
+        format!("- 线程 ID：`{thread_id}`"),
+        format!("- 工作目录：`{cwd}`"),
+    ];
+    if let Some(count) = mcp_count {
+        lines.push(format!("- MCP 服务器：{count} 个（输入 `/mcp` 查看详情）"));
+    }
+    if let Some(summary) = goal.and_then(format_goal_summary) {
+        lines.push(String::new());
+        lines.push(summary);
+    }
+    lines.join("\n")
+}
+
 fn parse_skill_commands(value: &Value) -> Vec<AvailableCommand> {
     let mut seen = HashSet::new();
     let mut commands = Vec::new();
@@ -1724,9 +2566,10 @@ fn parse_skill_commands(value: &Value) -> Vec<AvailableCommand> {
                 .or_else(|| skill.get("description").and_then(Value::as_str))
                 .unwrap_or("")
                 .trim();
-            commands.push(AvailableCommand::new(
+            commands.push(tagged_command(
                 name.to_owned(),
                 description.to_owned(),
+                "skill",
             ));
         }
     }
@@ -2027,6 +2870,28 @@ fn tool_call_from_item(item: &Value, status: ToolCallStatus) -> Option<ToolCall>
                     .status(status),
             )
         }
+        "contextCompaction" => Some(
+            ToolCall::new(id, "压缩会话上下文")
+                .kind(ToolKind::Other)
+                .status(status),
+        ),
+        "enteredReviewMode" => {
+            let target = item
+                .get("review")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let title = match target {
+                Some(label) => format!("开始代码审查 · {label}"),
+                None => "开始代码审查".to_owned(),
+            };
+            Some(ToolCall::new(id, title).kind(ToolKind::Read).status(status))
+        }
+        "exitedReviewMode" => Some(
+            ToolCall::new(id, "完成代码审查")
+                .kind(ToolKind::Read)
+                .status(status),
+        ),
         _ => None,
     }
 }
@@ -2078,6 +2943,12 @@ fn tool_update_from_completed_item(item: &Value) -> Option<ToolCallUpdate> {
         }
         "mcpToolCall" | "collabAgentToolCall" | "subAgentActivity" => {
             tool_call_from_item(item, status).map(Into::into)
+        }
+        "contextCompaction" | "enteredReviewMode" | "exitedReviewMode" => {
+            Some(ToolCallUpdate::new(
+                ToolCallId::new(id),
+                ToolCallUpdateFields::new().status(ToolCallStatus::Completed),
+            ))
         }
         "webSearch" => Some(ToolCallUpdate::new(
             ToolCallId::new(id),
@@ -2448,7 +3319,10 @@ mod tests {
         );
 
         assert_eq!(state.lock().unwrap().turn_id.as_deref(), Some("turn-main"));
-        assert!(rx.try_recv().is_err(), "subagent notifications must not emit events");
+        assert!(
+            rx.try_recv().is_err(),
+            "subagent notifications must not emit events"
+        );
 
         // Main thread final message & completion still work normally.
         handle_notification(
@@ -2571,6 +3445,7 @@ mod tests {
             helper_for: None,
             allow_delegation: false,
             side_chat: false,
+            schedule_id: None,
         };
         let (conn, rx) = acp::Connection::open(task, temp.path().to_path_buf(), None)?;
         let mut ready = false;
@@ -2634,5 +3509,390 @@ mod tests {
         }
         anyhow::ensure!(ended && !reply.trim().is_empty(), "did not receive reply");
         Ok(())
+    }
+
+    #[test]
+    fn parses_codex_native_slash_commands_and_custom_prompts() {
+        let custom = vec![
+            parse_custom_prompt_markdown(
+                "audit".into(),
+                "---\ndescription: Security audit\n---\nPlease audit $ARGUMENTS carefully.",
+            )
+            .unwrap(),
+        ];
+
+        assert_eq!(
+            parse_codex_slash_command("/compact", &custom),
+            Some(CodexSlashCommand::Compact)
+        );
+        assert_eq!(
+            parse_codex_slash_command("/review", &custom),
+            Some(CodexSlashCommand::Review(
+                CodexReviewTarget::UncommittedChanges
+            ))
+        );
+        assert_eq!(
+            parse_codex_slash_command("/review branch main", &custom),
+            Some(CodexSlashCommand::Review(CodexReviewTarget::BaseBranch(
+                "main".into()
+            )))
+        );
+        assert_eq!(
+            parse_codex_slash_command("/review commit deadbeef", &custom),
+            Some(CodexSlashCommand::Review(CodexReviewTarget::Commit(
+                "deadbeef".into()
+            )))
+        );
+        assert_eq!(
+            parse_codex_slash_command("/review focus on error handling", &custom),
+            Some(CodexSlashCommand::Review(CodexReviewTarget::Custom(
+                "focus on error handling".into()
+            )))
+        );
+        assert_eq!(
+            parse_codex_slash_command("/goal", &custom),
+            Some(CodexSlashCommand::Goal(CodexGoalAction::Get))
+        );
+        assert_eq!(
+            parse_codex_slash_command("/goal clear", &custom),
+            Some(CodexSlashCommand::Goal(CodexGoalAction::Clear))
+        );
+        assert_eq!(
+            parse_codex_slash_command("/goal pause", &custom),
+            Some(CodexSlashCommand::Goal(CodexGoalAction::Pause))
+        );
+        assert_eq!(
+            parse_codex_slash_command("/goal resume", &custom),
+            Some(CodexSlashCommand::Goal(CodexGoalAction::Resume))
+        );
+        assert_eq!(
+            parse_codex_slash_command("/goal Ship v0.4", &custom),
+            Some(CodexSlashCommand::Goal(CodexGoalAction::Set(
+                "Ship v0.4".into()
+            )))
+        );
+        assert_eq!(
+            parse_codex_slash_command("/shell git status", &custom),
+            Some(CodexSlashCommand::Shell("git status".into()))
+        );
+        assert_eq!(
+            parse_codex_slash_command("/status", &custom),
+            Some(CodexSlashCommand::Status)
+        );
+        assert_eq!(
+            parse_codex_slash_command("/mcp", &custom),
+            Some(CodexSlashCommand::Mcp)
+        );
+        assert_eq!(
+            parse_codex_slash_command("/audit src/auth.rs", &custom),
+            Some(CodexSlashCommand::CustomPrompt {
+                body: "Please audit $ARGUMENTS carefully.".into(),
+                args: "src/auth.rs".into(),
+            })
+        );
+        assert_eq!(
+            expand_custom_prompt("Please audit $ARGUMENTS carefully.", "src/auth.rs"),
+            "Please audit src/auth.rs carefully."
+        );
+        assert_eq!(parse_codex_slash_command("hello /compact", &custom), None);
+
+        let skills = json!({
+            "data": [{
+                "skills": [
+                    {"name": "review", "description": "Duplicate skill should not shadow native /review", "enabled": true},
+                    {"name": "zentao-fix-bugs", "description": "Fix ZenTao bugs", "enabled": true}
+                ]
+            }]
+        });
+        let available = build_codex_available_commands(Some(&skills), &custom);
+        assert_eq!(available[0].name, "compact");
+        assert_eq!(
+            available[0]
+                .meta
+                .as_ref()
+                .and_then(|m| m.get("kind"))
+                .and_then(Value::as_str),
+            Some("command")
+        );
+        let review_entries: Vec<_> = available.iter().filter(|c| c.name == "review").collect();
+        assert_eq!(review_entries.len(), 1);
+        assert_eq!(
+            review_entries[0]
+                .meta
+                .as_ref()
+                .and_then(|m| m.get("kind"))
+                .and_then(Value::as_str),
+            Some("command")
+        );
+        assert!(available.iter().any(|c| {
+            c.name == "audit"
+                && c.meta
+                    .as_ref()
+                    .and_then(|m| m.get("kind"))
+                    .and_then(Value::as_str)
+                    == Some("prompt")
+        }));
+        assert!(available.iter().any(|c| {
+            c.name == "zentao-fix-bugs"
+                && c.meta
+                    .as_ref()
+                    .and_then(|m| m.get("kind"))
+                    .and_then(Value::as_str)
+                    == Some("skill")
+        }));
+    }
+
+    #[test]
+    fn handles_codex_compaction_and_review_mode_items() {
+        let state = Arc::new(Mutex::new(State {
+            thread_id: "thread-1".into(),
+            turn_id: Some("turn-1".into()),
+            approvals: HashMap::new(),
+            questions: HashMap::new(),
+            streamed_items: HashSet::new(),
+            tool_outputs: HashMap::new(),
+            plan_deltas: HashMap::new(),
+        }));
+        let (tx, rx) = async_channel::unbounded();
+
+        handle_notification(
+            "item/started",
+            json!({
+                "threadId": "thread-1",
+                "item": {"id": "cmp-1", "type": "contextCompaction"}
+            }),
+            &state,
+            &tx,
+        );
+        handle_notification(
+            "item/completed",
+            json!({
+                "threadId": "thread-1",
+                "item": {"id": "cmp-1", "type": "contextCompaction"}
+            }),
+            &state,
+            &tx,
+        );
+        handle_notification(
+            "item/completed",
+            json!({
+                "threadId": "thread-1",
+                "item": {"id": "rev-1", "type": "exitedReviewMode", "review": "No blocking issues found."}
+            }),
+            &state,
+            &tx,
+        );
+
+        let mut saw_compact_tool = false;
+        let mut saw_compact_reply = false;
+        let mut saw_review_reply = false;
+        while let Ok(event) = rx.try_recv() {
+            if let Event::Update(update) = event {
+                match *update {
+                    SessionUpdate::ToolCall(call) if call.title.contains("压缩") => {
+                        saw_compact_tool = true;
+                    }
+                    SessionUpdate::AgentMessageChunk(chunk) => {
+                        if let ContentBlock::Text(text) = chunk.content {
+                            if text.text.contains("上下文压缩") {
+                                saw_compact_reply = true;
+                            }
+                            if text.text.contains("No blocking issues found.") {
+                                saw_review_reply = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_compact_tool);
+        assert!(saw_compact_reply);
+        assert!(saw_review_reply);
+    }
+
+    #[test]
+    fn probe_account_treats_revoked_tokens_as_signed_out_but_preserves_transient_errors() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        // 1. account/read fails because refresh token was revoked -> signed out (Value::Null)
+        let (account, limits) = rt
+            .block_on(probe_account_with(async |method, params, _| {
+                assert_eq!(method, "account/read");
+                assert_eq!(params, json!({"refreshToken": false}));
+                Err(anyhow!(
+                    "account/read 失败：Your access token could not be refreshed because your refresh token was revoked. Please log out and sign in again."
+                ))
+            }))
+            .unwrap();
+        assert!(account.is_null());
+        assert!(limits.is_none());
+
+        // 2. account/read times out -> transient error (Err), NOT signed out
+        let err = rt.block_on(probe_account_with(async |_, _, _| {
+            Err(anyhow!("等待 Codex account/read 响应超时"))
+        }));
+        assert!(err.is_err());
+
+        // 3. Cached account succeeds, rateLimits fails with 401 token_revoked, refresh confirms null -> signed out
+        let step = std::cell::Cell::new(0usize);
+        let (account, limits) = rt
+            .block_on(probe_account_with(async |method, params, _| {
+                let i = step.get();
+                step.set(i + 1);
+                match (i, method) {
+                    (0, "account/read") => {
+                        assert_eq!(params, json!({"refreshToken": false}));
+                        Ok(json!({"account": {"type": "chatgpt", "email": "u@example.com"}}))
+                    }
+                    (1, "account/rateLimits/read") => Err(anyhow!(
+                        "account/rateLimits/read 失败：GET https://chatgpt.com/backend-api/wham/usage failed: 401 Unauthorized; body={{\"error\":{{\"code\":\"token_revoked\"}}}}"
+                    )),
+                    (2, "account/read") => {
+                        assert_eq!(params, json!({"refreshToken": true}));
+                        Ok(json!({"account": null, "requiresOpenaiAuth": true}))
+                    }
+                    _ => panic!("unexpected call {i}: {method}"),
+                }
+            }))
+            .unwrap();
+        assert!(account.is_null());
+        assert!(limits.is_none());
+
+        // 4. Cached account succeeds, rateLimits fails with 401, refresh recovers & retry succeeds -> signed in with limits
+        let step = std::cell::Cell::new(0usize);
+        let (account, limits) = rt
+            .block_on(probe_account_with(async |method, params, _| {
+                let i = step.get();
+                step.set(i + 1);
+                match (i, method) {
+                    (0, "account/read") => {
+                        assert_eq!(params, json!({"refreshToken": false}));
+                        Ok(json!({"account": {"type": "chatgpt", "email": "u@example.com"}}))
+                    }
+                    (1, "account/rateLimits/read") => {
+                        Err(anyhow!("account/rateLimits/read 失败：401 Unauthorized"))
+                    }
+                    (2, "account/read") => {
+                        assert_eq!(params, json!({"refreshToken": true}));
+                        Ok(json!({"account": {"type": "chatgpt", "email": "u@example.com", "planType": "plus"}}))
+                    }
+                    (3, "account/rateLimits/read") => {
+                        Ok(json!({"rateLimits": {"primary": {"usedPercent": 10}}}))
+                    }
+                    _ => panic!("unexpected call {i}: {method}"),
+                }
+            }))
+            .unwrap();
+        assert_eq!(account["email"], "u@example.com");
+        assert!(limits.is_some());
+
+        // 5. Cached account succeeds, rateLimits fails with 502 -> transient failure (account kept, limits None)
+        let step = std::cell::Cell::new(0usize);
+        let (account, limits) = rt
+            .block_on(probe_account_with(async |method, _, _| {
+                let i = step.get();
+                step.set(i + 1);
+                match (i, method) {
+                    (0, "account/read") => {
+                        Ok(json!({"account": {"type": "chatgpt", "email": "u@example.com"}}))
+                    }
+                    (1, "account/rateLimits/read") => {
+                        Err(anyhow!("account/rateLimits/read 失败：502 Bad Gateway"))
+                    }
+                    _ => panic!("unexpected call {i}: {method}"),
+                }
+            }))
+            .unwrap();
+        assert_eq!(account["email"], "u@example.com");
+        assert!(limits.is_none());
+
+        // 6. Cached account succeeds, rateLimits fails with 401, refresh times out -> transient failure (do NOT sign out)
+        let step = std::cell::Cell::new(0usize);
+        let (account, limits) = rt
+            .block_on(probe_account_with(async |method, _, _| {
+                let i = step.get();
+                step.set(i + 1);
+                match (i, method) {
+                    (0, "account/read") => {
+                        Ok(json!({"account": {"type": "chatgpt", "email": "u@example.com"}}))
+                    }
+                    (1, "account/rateLimits/read") => {
+                        Err(anyhow!("account/rateLimits/read 失败：401 Unauthorized"))
+                    }
+                    (2, "account/read") => Err(anyhow!("等待 Codex account/read 响应超时")),
+                    _ => panic!("unexpected call {i}: {method}"),
+                }
+            }))
+            .unwrap();
+        assert_eq!(account["email"], "u@example.com");
+        assert!(limits.is_none());
+
+        // 7. account is null with requiresOpenaiAuth=false (custom model_provider) -> signed in + opportunistic limits
+        let step = std::cell::Cell::new(0usize);
+        let (account, limits) = rt
+            .block_on(probe_account_with(async |method, _, _| {
+                let i = step.get();
+                step.set(i + 1);
+                match (i, method) {
+                    (0, "account/read") => Ok(json!({
+                        "account": null,
+                        "userId": null,
+                        "requiresOpenaiAuth": false
+                    })),
+                    (1, "account/rateLimits/read") => Ok(json!({
+                        "rateLimits": {
+                            "planType": "plus",
+                            "primary": {"usedPercent": 40, "windowDurationMins": 300}
+                        }
+                    })),
+                    _ => panic!("unexpected call {i}: {method}"),
+                }
+            }))
+            .unwrap();
+        assert_eq!(account["type"], "customProvider");
+        assert!(limits.is_some());
+
+        // 8. account is null with requiresOpenaiAuth=false and rateLimits fails -> still signed in
+        let step = std::cell::Cell::new(0usize);
+        let (account, limits) = rt
+            .block_on(probe_account_with(async |method, _, _| {
+                let i = step.get();
+                step.set(i + 1);
+                match (i, method) {
+                    (0, "account/read") => Ok(json!({
+                        "account": null,
+                        "requiresOpenaiAuth": false
+                    })),
+                    (1, "account/rateLimits/read") => {
+                        Err(anyhow!("account/rateLimits/read 失败：401 Unauthorized"))
+                    }
+                    _ => panic!("unexpected call {i}: {method}"),
+                }
+            }))
+            .unwrap();
+        assert_eq!(account["type"], "customProvider");
+        assert!(limits.is_none());
+
+        // 9. account is null with requiresOpenaiAuth=true -> signed out
+        let (account, limits) = rt
+            .block_on(probe_account_with(async |method, _, _| {
+                assert_eq!(method, "account/read");
+                Ok(json!({"account": null, "requiresOpenaiAuth": true}))
+            }))
+            .unwrap();
+        assert!(account.is_null());
+        assert!(limits.is_none());
+
+        assert_eq!(
+            parse_codex_model_provider(
+                "# comment\nmodel_provider = \"magpie\"\n[model_providers.magpie]\nmodel_provider = \"ignored\"\n"
+            )
+            .as_deref(),
+            Some("magpie")
+        );
     }
 }

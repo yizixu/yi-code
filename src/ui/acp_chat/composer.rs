@@ -13,6 +13,7 @@ use std::{
 
 const MAX_WORKSPACE_FILES: usize = 2_000;
 const MAX_POPUP_ITEMS: usize = 12;
+const MAX_SLASH_POPUP_ITEMS: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TriggerKind {
@@ -120,34 +121,25 @@ pub(super) fn detect_trigger(text: &str, cursor: usize) -> Option<Trigger> {
         return None;
     }
     let before = &text[..cursor];
-    let line_start = before.rfind('\n').map_or(0, |idx| idx + 1);
-    let line_before = &before[line_start..];
-    let token_rel = line_before.rfind(char::is_whitespace).map_or(0, |idx| {
-        idx + line_before[idx..].chars().next().map_or(1, char::len_utf8)
+    let token_start = before.rfind(char::is_whitespace).map_or(0, |idx| {
+        idx + before[idx..].chars().next().map_or(1, char::len_utf8)
     });
-    let token_start = line_start + token_rel;
     let token = &before[token_start..];
-    if let Some((head, query)) = token.rsplit_once('@')
-        && !head
-            .ends_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | '@'))
-        && !query.contains('「')
-    {
-        return Some(Trigger {
-            kind: TriggerKind::Mention,
-            range: token_start + head.len()..cursor,
-            query: query.to_owned(),
-        });
-    }
     let mut chars = token.chars();
     let first = chars.next()?;
     let query = chars.as_str();
     match first {
+        '@' if !query.contains('「') => Some(Trigger {
+            kind: TriggerKind::Mention,
+            range: token_start..cursor,
+            query: query.to_owned(),
+        }),
         '#' => Some(Trigger {
             kind: TriggerKind::Context,
             range: token_start..cursor,
             query: query.to_owned(),
         }),
-        '/' if line_before[..token_rel].trim().is_empty() => Some(Trigger {
+        '/' => Some(Trigger {
             kind: TriggerKind::Slash,
             range: token_start..cursor,
             query: query.to_owned(),
@@ -392,6 +384,38 @@ pub(super) fn build_context_items(
     scored.into_iter().map(|(_, item)| item).collect()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CodexSlashKind {
+    Command,
+    Prompt,
+    Skill,
+}
+
+fn codex_slash_kind(cmd: &AvailableCommand) -> CodexSlashKind {
+    match cmd
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.get("kind"))
+        .and_then(|value| value.as_str())
+    {
+        Some("command") => CodexSlashKind::Command,
+        Some("prompt") => CodexSlashKind::Prompt,
+        _ => CodexSlashKind::Skill,
+    }
+}
+
+fn codex_command_icon(name: &str) -> IconName {
+    match name {
+        "compact" => IconName::Minimize2,
+        "review" => IconName::GitCompareArrows,
+        "goal" => IconName::ClipboardList,
+        "shell" => IconName::Terminal,
+        "status" => IconName::BookOpen,
+        "mcp" => IconName::Wrench,
+        _ => IconName::Terminal,
+    }
+}
+
 pub(super) fn build_slash_items(
     query: &str,
     agent: Agent,
@@ -400,34 +424,67 @@ pub(super) fn build_slash_items(
 ) -> Vec<PopupItem> {
     let mut scored: Vec<(u32, PopupItem)> = Vec::new();
     let is_codex = agent == Agent::CodexChat;
+    let empty_query = query.trim().is_empty();
 
-    // 1. Runtime-reported slash commands / Codex skills
+    // 1. Runtime-reported slash commands / custom prompts / Codex skills
     for cmd in available_commands {
         let search = format!("{} {}", cmd.name, cmd.description);
         let Some(score) = match_score(query, &cmd.name, &search) else {
             continue;
         };
-        let insert = if is_codex {
-            format!("${} ", cmd.name)
+        if is_codex {
+            let kind = codex_slash_kind(cmd);
+            let (label, insert, badge, icon, tier_offset) = match kind {
+                CodexSlashKind::Command => {
+                    let insert = match cmd.name.as_str() {
+                        "compact" | "status" | "mcp" => format!("/{}", cmd.name),
+                        _ => format!("/{} ", cmd.name),
+                    };
+                    (
+                        format!("/{}", cmd.name),
+                        insert,
+                        "Codex",
+                        codex_command_icon(&cmd.name),
+                        0,
+                    )
+                }
+                CodexSlashKind::Prompt => (
+                    format!("/{}", cmd.name),
+                    format!("/{} ", cmd.name),
+                    "Prompt",
+                    IconName::File,
+                    if empty_query { 10 } else { 1 },
+                ),
+                CodexSlashKind::Skill => (
+                    format!("${}", cmd.name),
+                    format!("${} ", cmd.name),
+                    "Skill",
+                    IconName::Sparkles,
+                    if empty_query { 15 } else { 2 },
+                ),
+            };
+            scored.push((
+                score + tier_offset,
+                PopupItem {
+                    label,
+                    detail: cmd.description.clone(),
+                    badge: Some(badge),
+                    icon,
+                    action: PopupAction::Insert(insert),
+                },
+            ));
         } else {
-            format!("/{} ", cmd.name)
-        };
-        scored.push((
-            score,
-            PopupItem {
-                label: format!("/{}", cmd.name),
-                detail: cmd.description.clone(),
-                badge: Some(if is_codex {
-                    "Skill"
-                } else if agent == Agent::PiChat {
-                    "Pi"
-                } else {
-                    "ACP"
-                }),
-                icon: IconName::Sparkles,
-                action: PopupAction::Insert(insert),
-            },
-        ));
+            scored.push((
+                score,
+                PopupItem {
+                    label: format!("/{}", cmd.name),
+                    detail: cmd.description.clone(),
+                    badge: Some(if agent == Agent::PiChat { "Pi" } else { "ACP" }),
+                    icon: IconName::Sparkles,
+                    action: PopupAction::Insert(format!("/{} ", cmd.name)),
+                },
+            ));
+        }
     }
 
     // 2. Built-in workbench & common agent slash commands
@@ -518,7 +575,7 @@ pub(super) fn build_slash_items(
             continue;
         };
         scored.push((
-            score + 5,
+            score + if empty_query { 5 } else { 3 },
             PopupItem {
                 label: format!("/{name}"),
                 detail: (*desc).to_owned(),
@@ -532,7 +589,7 @@ pub(super) fn build_slash_items(
     if is_git && let Some(score) = match_score(query, "diff", "diff 打开右侧 Git 审查面板")
     {
         scored.push((
-            score + 6,
+            score + if empty_query { 6 } else { 4 },
             PopupItem {
                 label: "/diff".into(),
                 detail: "打开右侧 Git 变更审查面板".into(),
@@ -544,7 +601,7 @@ pub(super) fn build_slash_items(
     }
 
     scored.sort_by_key(|(score, _)| *score);
-    scored.truncate(MAX_POPUP_ITEMS);
+    scored.truncate(MAX_SLASH_POPUP_ITEMS);
     scored.into_iter().map(|(_, item)| item).collect()
 }
 
@@ -628,6 +685,15 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn detects_at_hash_and_slash_triggers_cleanly() {
+        // @ triggers only at start or after whitespace
+        assert_eq!(
+            detect_trigger("@src/cli", "@src/cli".len()),
+            Some(Trigger {
+                kind: TriggerKind::Mention,
+                range: 0.."@src/cli".len(),
+                query: "src/cli".into(),
+            })
+        );
         assert_eq!(
             detect_trigger("查看 @src/cli", "查看 @src/cli".len()),
             Some(Trigger {
@@ -636,9 +702,19 @@ mod tests {
                 query: "src/cli".into(),
             })
         );
-        // Email addresses must not trigger @
+        assert_eq!(
+            detect_trigger("第一行\n@src/cli", "第一行\n@src/cli".len()),
+            Some(Trigger {
+                kind: TriggerKind::Mention,
+                range: "第一行\n".len().."第一行\n@src/cli".len(),
+                query: "src/cli".into(),
+            })
+        );
+        // Email addresses, Chinese text, or punctuation directly before @ must not trigger
         assert_eq!(detect_trigger("foo@bar.com", "foo@bar.com".len()), None);
-        // Slash triggers at line start, not inside paths or URLs
+        assert_eq!(detect_trigger("请看@会话:界面", "请看@会话:界面".len()), None);
+        assert_eq!(detect_trigger("(@src", "(@src".len()), None);
+        // / triggers only at start or after whitespace, not inside paths, Chinese text, or URLs
         assert_eq!(
             detect_trigger("/rev", 4),
             Some(Trigger {
@@ -647,8 +723,28 @@ mod tests {
                 query: "rev".into(),
             })
         );
+        assert_eq!(
+            detect_trigger("hello /plan", "hello /plan".len()),
+            Some(Trigger {
+                kind: TriggerKind::Slash,
+                range: "hello ".len().."hello /plan".len(),
+                query: "plan".into(),
+            })
+        );
+        assert_eq!(
+            detect_trigger("第一行\n/plan", "第一行\n/plan".len()),
+            Some(Trigger {
+                kind: TriggerKind::Slash,
+                range: "第一行\n".len().."第一行\n/plan".len(),
+                query: "plan".into(),
+            })
+        );
         assert_eq!(detect_trigger("src/cli.rs", "src/cli.rs".len()), None);
-        assert_eq!(detect_trigger("hello /plan", "hello /plan".len()), None);
+        assert_eq!(detect_trigger("中文/plan", "中文/plan".len()), None);
+        assert_eq!(
+            detect_trigger("https://example.com", "https://example.com".len()),
+            None
+        );
         // Hash triggers before space, closes once space is typed (e.g. markdown heading)
         assert_eq!(
             detect_trigger("#chg", 4),
@@ -662,10 +758,10 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn mention_after_chinese_text_uses_byte_offsets() {
-        let text = "请看@会话:界面";
+    fn mention_after_chinese_text_and_space_uses_byte_offsets() {
+        let text = "请看 @会话:界面";
         let trigger = detect_trigger(text, text.len()).unwrap();
-        assert_eq!(trigger.range, "请看".len()..text.len());
+        assert_eq!(trigger.range, "请看 ".len()..text.len());
         assert_eq!(trigger.query, "会话:界面");
     }
 
@@ -697,5 +793,47 @@ mod tests {
         let context_items =
             build_context_items(&context.query, true, "main", &[], &files, &[], &[]);
         assert!(context_items.iter().any(|item| item.label.contains("main")));
+    }
+
+    #[::core::prelude::v1::test]
+    fn codex_slash_popup_prioritizes_commands_over_many_skills_and_matches_skills_on_query() {
+        let mut available = Vec::new();
+        for (name, desc, kind) in [
+            ("compact", "压缩上下文", "command"),
+            ("review", "原生代码审查", "command"),
+            ("goal", "管理会话目标", "command"),
+            ("shell", "执行 Shell 命令", "command"),
+            ("status", "查看会话状态", "command"),
+            ("mcp", "查看 MCP 状态", "command"),
+        ] {
+            let mut meta = serde_json::Map::new();
+            meta.insert("kind".into(), serde_json::Value::String(kind.into()));
+            available.push(AvailableCommand::new(name, desc).meta(meta));
+        }
+        for i in 0..20 {
+            let mut meta = serde_json::Map::new();
+            meta.insert("kind".into(), serde_json::Value::String("skill".into()));
+            available.push(
+                AvailableCommand::new(format!("skill-{i:02}"), format!("Skill #{i}")).meta(meta),
+            );
+        }
+
+        // Empty query ("/"): native Codex commands appear first, not crowded out by 20 skills
+        let all_items = build_slash_items("", Agent::CodexChat, true, &available);
+        assert_eq!(all_items[0].label, "/compact");
+        assert_eq!(all_items[0].badge, Some("Codex"));
+        assert_eq!(all_items[0].action, PopupAction::Insert("/compact".into()));
+        let review_item = all_items.iter().find(|i| i.label == "/review").unwrap();
+        assert_eq!(review_item.badge, Some("Codex"));
+        assert_eq!(review_item.action, PopupAction::Insert("/review ".into()));
+        // Workbench commands AND skills are both reachable (scrollable up to 64 items)
+        assert!(all_items.iter().any(|i| i.label == "/diff"));
+        assert!(all_items.iter().any(|i| i.label == "$skill-19"));
+
+        // Filtered query ("/skill-17"): matching skill rises to #1 and inserts "$skill-17 "
+        let filtered = build_slash_items("skill-17", Agent::CodexChat, true, &available);
+        assert_eq!(filtered[0].label, "$skill-17");
+        assert_eq!(filtered[0].badge, Some("Skill"));
+        assert_eq!(filtered[0].action, PopupAction::Insert("$skill-17 ".into()));
     }
 }

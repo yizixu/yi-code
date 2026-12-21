@@ -59,9 +59,11 @@ impl TaskRow<'_> {
             let slug = session.slug.clone();
             let archived = session.archived;
             let action = if archived {
-                "查看归档"
+                "恢复并在右侧打开"
+            } else if session.side_chat {
+                "在右侧打开协作"
             } else {
-                "打开协作"
+                "打开会话"
             };
             let mut tip = format!("{action} · {name}");
             if let Some(model) = &self.model {
@@ -79,9 +81,9 @@ impl TaskRow<'_> {
                 .tooltip(move |w, cx| wrapped_tooltip(tip.clone(), w, cx))
                 .on_click(cx.listener(move |s, _, w, cx| {
                     if archived {
-                        s.open_collaboration(CollaborationView::Archived, w, cx);
+                        s.click(Click::Run(Command::Archive(slug.clone(), false)), w, cx);
                     } else {
-                        s.click(Click::Run(Command::SelectSession(slug.clone())), w, cx);
+                        s.open_session_target(slug.clone(), w, cx);
                     }
                 }));
         }
@@ -369,6 +371,7 @@ impl Workspace {
             .any(|task| task.session.is_some_and(|s| s.archived && s.side_chat));
         let expanded = chat.activity_expanded.get(&index).copied().unwrap_or(false);
         let toggle = Click::Chat(ChatAction::ToggleActivity(
+            batch.source.clone(),
             chat.generation,
             index,
             !expanded,

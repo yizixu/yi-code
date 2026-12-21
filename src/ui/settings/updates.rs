@@ -32,7 +32,8 @@ fn update_notification_key(info: &UpdateInfo) -> String {
             format!("{sha256}|{cli_sha256}")
         }
         Some(updater::UpdateArtifact::LocalZip { sha256, .. }) => sha256.clone(),
-        Some(updater::UpdateArtifact::RemoteBinary { url, .. })
+        Some(updater::UpdateArtifact::WebsiteZip { url, .. })
+        | Some(updater::UpdateArtifact::RemoteBinary { url, .. })
         | Some(updater::UpdateArtifact::RemoteZip { url, .. }) => url.clone(),
         _ => info.detail.clone(),
     };
@@ -216,7 +217,7 @@ impl Workspace {
                             break;
                         }
                     }
-                    UpdateChannel::Stable | UpdateChannel::Beta => {
+                    UpdateChannel::Website | UpdateChannel::Stable | UpdateChannel::Beta => {
                         if last_remote.is_none_or(|t| t.elapsed() >= REMOTE_UPDATE_CHECK_INTERVAL)
                             && this
                                 .update(cx, |s, cx| {
@@ -298,6 +299,7 @@ impl Workspace {
         }
         let old = self.settings.updates.config.clone();
         self.settings.updates.config.channel = channel;
+        self.settings.updates.last_remote_check = None;
         self.settings.updates.check_generation =
             self.settings.updates.check_generation.wrapping_add(1);
         self.settings.updates.last_local_fingerprint = None;
@@ -502,6 +504,8 @@ impl Workspace {
                 match result {
                     Ok(()) => {
                         if s.flush_ui_state_on_close(w, cx) {
+                            s.exiting = true;
+                            crate::tray::shutdown();
                             cx.quit();
                         }
                     }
@@ -819,40 +823,42 @@ impl Workspace {
             Some(Ok(info)) if info.has_update && info.artifact.is_some()
         );
 
-        let channel_buttons = row().gap_1p5().children(UpdateChannel::ALL.map(|choice| {
-            let selected = channel == choice;
-            Button::new(SharedString::from(format!(
-                "update-channel-{}",
-                choice.label()
-            )))
-            .ghost()
-            .small()
-            .rounded(px(8.))
-            .border_1()
-            .border_color(if selected {
-                surfaces.accent_edge
-            } else {
-                surfaces.line
-            })
-            .when(selected, |b| b.bg(surfaces.tint))
-            .disabled(busy)
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(if selected {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .text_color(if selected {
-                        theme.foreground
-                    } else {
-                        surfaces.sub
-                    })
-                    .child(choice.label()),
-            )
-            .on_click(cx.listener(move |s, _, _, cx| s.set_update_channel(choice, cx)))
-        }));
+        let channel_buttons = row()
+            .gap_1p5()
+            .children(UpdateChannel::ALL.iter().map(|&choice| {
+                let selected = channel == choice;
+                Button::new(SharedString::from(format!(
+                    "update-channel-{}",
+                    choice.label()
+                )))
+                .ghost()
+                .small()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(if selected {
+                    surfaces.accent_edge
+                } else {
+                    surfaces.line
+                })
+                .when(selected, |b| b.bg(surfaces.tint))
+                .disabled(busy)
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(if selected {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if selected {
+                            theme.foreground
+                        } else {
+                            surfaces.sub
+                        })
+                        .child(choice.label()),
+                )
+                .on_click(cx.listener(move |s, _, _, cx| s.set_update_channel(choice, cx)))
+            }));
 
         let action_buttons = row()
             .gap_2()

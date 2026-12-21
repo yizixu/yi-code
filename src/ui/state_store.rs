@@ -116,6 +116,8 @@ pub(crate) struct SavedTerminalTab {
     pub shell: TerminalShell,
     #[serde(default)]
     pub shell_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_id: Option<uuid::Uuid>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,6 +129,72 @@ pub(crate) struct SavedTerminalGroup {
     pub next_index: usize,
 }
 
+fn default_browser_zoom() -> f64 {
+    1.0
+}
+
+fn is_default_browser_zoom(zoom: &f64) -> bool {
+    (*zoom - 1.0).abs() < 1e-4
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct SavedBrowserTab {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    #[serde(
+        default = "default_browser_zoom",
+        skip_serializing_if = "is_default_browser_zoom"
+    )]
+    pub zoom: f64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct SavedBrowserGroup {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tabs: Vec<SavedBrowserTab>,
+    #[serde(default)]
+    pub active: usize,
+}
+
+impl SavedBrowserGroup {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.tabs.is_empty()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SavedBrowserBookmark {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    pub url: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct SavedBrowserState {
+    #[serde(default, skip_serializing_if = "SavedBrowserGroup::is_empty")]
+    pub global: SavedBrowserGroup,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub workspaces: BTreeMap<PathBuf, SavedBrowserGroup>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bookmarks: Vec<SavedBrowserBookmark>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<SavedBrowserBookmark>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub show_bookmarks_bar: bool,
+}
+
+impl SavedBrowserState {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.global.is_empty()
+            && self.workspaces.is_empty()
+            && self.bookmarks.is_empty()
+            && self.history.is_empty()
+            && !self.show_bookmarks_bar
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum NavSection {
@@ -134,6 +202,7 @@ pub(crate) enum NavSection {
     Projects,
     Conversations,
     BotsAndGroups,
+    Schedules,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -162,6 +231,8 @@ pub(crate) struct UiState {
     pub background_sessions: BTreeMap<String, uuid::Uuid>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub background_terminals: BTreeMap<PathBuf, SavedTerminalGroup>,
+    #[serde(default, skip_serializing_if = "SavedBrowserState::is_empty")]
+    pub browser: SavedBrowserState,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub known_models: BTreeMap<String, Vec<CachedModelChoice>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -374,6 +445,7 @@ mod tests {
                     title: "PowerShell 7".into(),
                     shell: TerminalShell::Pwsh,
                     shell_name: "PowerShell 7".into(),
+                    script_id: Some(uuid::Uuid::new_v4()),
                 }],
                 active: 0,
                 next_index: 2,
@@ -419,5 +491,51 @@ mod tests {
         assert_eq!(restored.provider_quotas.get("Codex"), Some(&snapshot));
         assert!(restored.set_provider_quota("Codex", None));
         assert!(!restored.set_provider_quota("Codex", None));
+    }
+
+    #[test]
+    fn browser_tabs_bookmarks_and_history_persist_and_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let work_dir = PathBuf::from(r"D:\code\yi-code");
+        let mut state = UiState::default();
+        state.browser.show_bookmarks_bar = true;
+        state.browser.global = super::SavedBrowserGroup {
+            tabs: vec![super::SavedBrowserTab {
+                url: "https://example.com".into(),
+                title: "Example".into(),
+                zoom: 1.25,
+            }],
+            active: 0,
+        };
+        state.browser.workspaces.insert(
+            work_dir,
+            super::SavedBrowserGroup {
+                tabs: vec![
+                    super::SavedBrowserTab {
+                        url: "http://localhost:5173".into(),
+                        title: "Vite App".into(),
+                        zoom: 1.0,
+                    },
+                    super::SavedBrowserTab {
+                        url: String::new(),
+                        title: String::new(),
+                        zoom: 1.0,
+                    },
+                ],
+                active: 1,
+            },
+        );
+        state.browser.bookmarks.push(super::SavedBrowserBookmark {
+            title: "Docs".into(),
+            url: "https://docs.rs".into(),
+        });
+        state.browser.history.push(super::SavedBrowserBookmark {
+            title: "Local".into(),
+            url: "http://localhost:3000".into(),
+        });
+        state.save(dir.path()).unwrap();
+
+        let restored = UiState::load(dir.path());
+        assert_eq!(restored.browser, state.browser);
     }
 }

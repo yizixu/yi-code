@@ -666,14 +666,16 @@ fn side_chats_keep_their_location_across_selection_archive_and_restart() -> Resu
         assert_eq!(tabs.len(), 1);
         assert_eq!(tabs[0].slug, main);
     }
-    assert_eq!(store.library.session().unwrap().slug, "active");
+    assert_eq!(store.library.session().unwrap().slug, main);
     store.archive("active", true)?;
     assert_eq!(store.library.session().unwrap().slug, main);
     store.archive("active", false)?;
+    assert_eq!(store.library.session().unwrap().slug, main);
     drop(store);
     let mut store = Store::open(root)?;
-    assert!(store.library.session().unwrap().side_chat);
+    assert_eq!(store.library.session().unwrap().slug, main);
     store.select_session("helper")?;
+    assert_eq!(store.library.session().unwrap().slug, main);
     store.close_session("helper")?;
     assert_eq!(store.library.session().unwrap().slug, main);
     store.close_session(&main)?;
@@ -730,7 +732,12 @@ fn regular_launch_and_promote_keep_sessions_in_workspace_tabs() -> Result<()> {
         },
     )?;
     assert_eq!(
-        store.library.workspace_by_id(&new_ws).unwrap().open_tabs().count(),
+        store
+            .library
+            .workspace_by_id(&new_ws)
+            .unwrap()
+            .open_tabs()
+            .count(),
         1
     );
     store.promote_side_chat("legacy-helper")?;
@@ -744,6 +751,28 @@ fn regular_launch_and_promote_keep_sessions_in_workspace_tabs() -> Result<()> {
     assert!(!promoted.side_chat);
     assert!(promoted.helper_for.is_none());
     assert_eq!(target_ws.session().unwrap().slug, "legacy-helper");
+
+    // Side chats stay in the right collaboration panel and never steal main workspace selection.
+    store.create_session(
+        &new_ws,
+        "only-side".into(),
+        "旧协作".into(),
+        Agent::CodexChat,
+        SessionLaunch::Background,
+    )?;
+    store.select_session("only-side")?;
+    assert_eq!(store.library.session().unwrap().slug, "legacy-helper");
+    store.select_workspace(0, 0)?;
+    store.create_session(
+        &new_ws,
+        "standalone-2".into(),
+        "新独立会话".into(),
+        Agent::AntigravityChat,
+        SessionLaunch::Regular { activate: false },
+    )?;
+    assert_eq!(store.library.workspace().unwrap().id, "scratch");
+    let target_ws = store.library.workspace_by_id(&new_ws).unwrap();
+    assert_eq!(target_ws.session().unwrap().slug, "standalone-2");
     Ok(())
 }
 
@@ -1431,5 +1460,258 @@ fn reorder_projects_workspaces_sessions_and_bots_persist() -> Result<()> {
     let reopened_bots: Vec<uuid::Uuid> =
         reopened.library.global_bots.iter().map(|b| b.id).collect();
     assert_eq!(reopened_bots, vec![b3, b1, b2]);
+    Ok(())
+}
+
+#[test]
+fn backend_lists_and_checks_out_remote_branch() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let data = temp.path().join("data");
+    let remote = temp.path().join("remote.git");
+    let local = temp.path().join("local");
+    let peer = temp.path().join("peer");
+    fs::create_dir(&remote)?;
+    fs::create_dir(&local)?;
+
+    git_cmd(&remote, &["init", "--bare", "-b", "main"])?;
+    git_cmd(&local, &["init", "-b", "main"])?;
+    git_cmd(&local, &["config", "user.name", "Test"])?;
+    git_cmd(&local, &["config", "user.email", "test@example.invalid"])?;
+    fs::write(local.join("app.txt"), "main\n")?;
+    git_cmd(&local, &["add", "."])?;
+    git_cmd(&local, &["commit", "-m", "initial"])?;
+
+    let remote_str = remote.to_str().unwrap();
+    git_cmd(&local, &["remote", "add", "origin", remote_str])?;
+    git_cmd(&local, &["push", "-u", "origin", "main"])?;
+
+    git_cmd(temp.path(), &["clone", remote_str, peer.to_str().unwrap()])?;
+    git_cmd(&peer, &["config", "user.name", "Peer"])?;
+    git_cmd(&peer, &["config", "user.email", "peer@example.invalid"])?;
+    git_cmd(&peer, &["checkout", "-b", "fyjl-scene4.6"])?;
+    fs::write(peer.join("app.txt"), "scene4.6\n")?;
+    git_cmd(&peer, &["commit", "-am", "scene4.6"])?;
+    git_cmd(&peer, &["push", "-u", "origin", "fyjl-scene4.6"])?;
+
+    git::fetch(&local)?;
+    git_cmd(&local, &["remote", "set-head", "origin", "-a"])?;
+
+    let mut store = Store::open(data)?;
+    store.add(&local)?;
+    let p = store.library.selected.unwrap();
+    store.create_workspace(p, "默认".into(), Checkout::Project)?;
+    let wid = store.library.workspace().unwrap().id.clone();
+    let mut backend = Backend::new(store);
+    let (_, err) = backend.execute(Command::Refresh);
+    assert!(err.is_none(), "{err:?}");
+    let (view, err) = backend.execute(Command::RefreshGit);
+    assert!(err.is_none(), "{err:?}");
+    assert_eq!(view.branch, "main");
+    assert_eq!(view.branches, vec!["main".to_owned()]);
+    assert!(
+        view.remote_branches
+            .iter()
+            .any(|b| b.full_name == "origin/fyjl-scene4.6")
+    );
+    assert!(
+        view.remote_branches
+            .iter()
+            .all(|b| b.full_name != "origin/HEAD")
+    );
+
+    // Dirty conflict fails cleanly and preserves local change.
+    fs::write(local.join("app.txt"), "local-dirty\n")?;
+    let (view, err) = backend.execute(Command::CheckoutRemoteBranch(
+        wid.clone(),
+        "origin/fyjl-scene4.6".into(),
+    ));
+    let err = err.expect("conflict checkout should fail");
+    assert!(err.contains("未提交变更或冲突文件"), "{err}");
+    assert_eq!(view.branch, "main");
+    assert_eq!(fs::read_to_string(local.join("app.txt"))?, "local-dirty\n");
+
+    // Clean checkout succeeds and refreshes View branch/sync/branches.
+    fs::write(local.join("app.txt"), "main\n")?;
+    let (view, err) = backend.execute(Command::CheckoutRemoteBranch(
+        wid,
+        "origin/fyjl-scene4.6".into(),
+    ));
+    assert!(err.is_none(), "{err:?}");
+    assert_eq!(view.branch, "fyjl-scene4.6");
+    assert!(view.branches.contains(&"fyjl-scene4.6".to_owned()));
+    assert_eq!(view.sync.upstream.as_deref(), Some("origin/fyjl-scene4.6"));
+    assert!(view.notice.contains("origin/fyjl-scene4.6"));
+    Ok(())
+}
+
+#[test]
+fn backend_cleans_merged_worktree_and_skips_dirty_or_primary() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let data = temp.path().join("data");
+    let repo = temp.path().join("repo");
+    fs::create_dir(&repo)?;
+
+    git_cmd(&repo, &["init", "-b", "main"])?;
+    git_cmd(&repo, &["config", "user.name", "Test"])?;
+    git_cmd(&repo, &["config", "user.email", "test@example.invalid"])?;
+    fs::write(repo.join("base.txt"), "v1\n")?;
+    git_cmd(&repo, &["add", "."])?;
+    git_cmd(&repo, &["commit", "-m", "initial"])?;
+
+    let mut store = Store::open(data)?;
+    store.add(&repo)?;
+    let p = store.library.selected.unwrap();
+    store.create_workspace(p, "主目录".into(), Checkout::Project)?;
+    store.create_workspace(p, "特性树".into(), Checkout::NewWorktree)?;
+    let primary_id = store.library.projects[p].workspaces[0].id.clone();
+    let wt_id = store.library.projects[p].workspaces[1].id.clone();
+    let wt_dir = store.library.projects[p].workspaces[1]
+        .worktree
+        .clone()
+        .unwrap();
+    let wt_branch = git::branch(&wt_dir)?;
+
+    let mut backend = Backend::new(store);
+    let _ = backend.execute(Command::Refresh);
+
+    // Unmerged worktree must NOT be cleaned.
+    let (view, err) = backend.execute(Command::CleanMergedWorkspace {
+        id: wt_id.clone(),
+        branch: wt_branch.clone(),
+        base_branch: "main".into(),
+    });
+    assert!(err.is_none(), "{err:?}");
+    assert!(view.library.workspace_index(&wt_id).is_some());
+    assert!(wt_dir.is_dir());
+
+    // Commit on worktree and merge into main.
+    fs::write(wt_dir.join("feat.txt"), "hello\n")?;
+    git_cmd(&wt_dir, &["add", "."])?;
+    git_cmd(&wt_dir, &["commit", "-m", "feat commit"])?;
+    git_cmd(&repo, &["merge", "--no-ff", &wt_branch, "-m", "merge feat"])?;
+
+    // Dirty worktree must NOT be cleaned.
+    fs::write(wt_dir.join("untracked.txt"), "draft\n")?;
+    let (view, err) = backend.execute(Command::CleanMergedWorkspace {
+        id: wt_id.clone(),
+        branch: wt_branch.clone(),
+        base_branch: "main".into(),
+    });
+    assert!(err.is_none(), "{err:?}");
+    assert!(view.library.workspace_index(&wt_id).is_some());
+    assert!(wt_dir.join("untracked.txt").is_file());
+
+    // Clean worktree IS cleaned: workspace removed, managed worktree dir & branch removed.
+    fs::remove_file(wt_dir.join("untracked.txt"))?;
+    let (view, err) = backend.execute(Command::CleanMergedWorkspace {
+        id: wt_id.clone(),
+        branch: wt_branch.clone(),
+        base_branch: "main".into(),
+    });
+    assert!(err.is_none(), "{err:?}");
+    assert!(view.library.workspace_index(&wt_id).is_none());
+    assert!(!wt_dir.exists());
+    assert!(!git::branches(&repo)?.contains(&wt_branch));
+    assert_eq!(
+        view.library.workspace().map(|w| w.id.as_str()),
+        Some(primary_id.as_str())
+    );
+
+    // Primary Checkout::Project workspace is never auto-cleaned even when on a merged branch.
+    git_cmd(&repo, &["checkout", "-b", "feat/local"])?;
+    fs::write(repo.join("local.txt"), "local\n")?;
+    git_cmd(&repo, &["add", "."])?;
+    git_cmd(&repo, &["commit", "-m", "local feat"])?;
+    git_cmd(&repo, &["checkout", "main"])?;
+    git_cmd(&repo, &["merge", "--no-ff", "feat/local", "-m", "merge local"])?;
+    git_cmd(&repo, &["checkout", "feat/local"])?;
+    assert!(git::merged_branch_info(&repo).is_some());
+
+    let (view, err) = backend.execute(Command::CleanMergedWorkspace {
+        id: primary_id.clone(),
+        branch: "feat/local".into(),
+        base_branch: "main".into(),
+    });
+    assert!(err.is_none(), "{err:?}");
+    assert!(view.library.workspace_index(&primary_id).is_some());
+    Ok(())
+}
+
+#[test]
+fn backend_undo_commit_restores_message_and_blocks_after_push() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let data = temp.path().join("data");
+    let bare = temp.path().join("remote.git");
+    let local = temp.path().join("local");
+    fs::create_dir(&bare)?;
+    fs::create_dir(&local)?;
+
+    git_cmd(&bare, &["init", "--bare", "-b", "main"])?;
+    git_cmd(&local, &["init", "-b", "main"])?;
+    git_cmd(&local, &["config", "user.name", "Test"])?;
+    git_cmd(&local, &["config", "user.email", "test@example.invalid"])?;
+    git_cmd(&local, &["config", "commit.gpgsign", "false"])?;
+    fs::write(local.join("app.txt"), "v1\n")?;
+    git_cmd(&local, &["add", "."])?;
+    git_cmd(&local, &["commit", "-m", "initial"])?;
+    git_cmd(
+        &local,
+        &["remote", "add", "origin", bare.to_str().unwrap()],
+    )?;
+    git_cmd(&local, &["push", "-u", "origin", "main"])?;
+
+    let mut store = Store::open(data)?;
+    store.add(&local)?;
+    let p = store.library.selected.unwrap();
+    store.create_workspace(p, "主目录".into(), Checkout::Project)?;
+    let wid = store.library.projects[p].workspaces[0].id.clone();
+
+    let mut backend = Backend::new(store);
+    let (_, err) = backend.execute(Command::Refresh);
+    assert!(err.is_none(), "{err:?}");
+    let (view, err) = backend.execute(Command::RefreshGit);
+    assert!(err.is_none(), "{err:?}");
+    assert!(!view.can_undo_commit);
+    assert!(view.undone_commit_message.is_none());
+
+    // Stage and commit a local change.
+    fs::write(local.join("app.txt"), "v2\n")?;
+    let (_, err) = backend.execute(Command::StageAll(wid.clone()));
+    assert!(err.is_none(), "{err:?}");
+    let msg = "feat: 新增撤销提交\n\n支持回填提交说明";
+    let (view, err) = backend.execute(Command::QuickCommit(wid.clone(), msg.into()));
+    assert!(err.is_none(), "{err:?}");
+    assert!(view.can_undo_commit);
+    assert!(view.head.contains("feat: 新增撤销提交"));
+    assert!(view.files.is_empty());
+
+    // Undo the unpushed commit: message is returned and change stays staged.
+    let (view, err) = backend.execute(Command::UndoCommit(wid.clone()));
+    assert!(err.is_none(), "{err:?}");
+    assert_eq!(view.undone_commit_message.as_deref(), Some(msg));
+    assert!(view.notice.contains("已撤销提交"));
+    assert!(!view.can_undo_commit);
+    assert!(view.head.contains("initial"));
+    assert!(
+        view.files
+            .iter()
+            .any(|f| f.path == "app.txt" && f.area == git::Area::Staged)
+    );
+
+    // Subsequent commands clear the one-shot undone_commit_message.
+    let (view, err) = backend.execute(Command::RefreshGit);
+    assert!(err.is_none(), "{err:?}");
+    assert!(view.undone_commit_message.is_none());
+
+    // Re-commit and push -> undo is blocked.
+    let (view, err) = backend.execute(Command::QuickCommit(wid.clone(), msg.into()));
+    assert!(err.is_none(), "{err:?}");
+    assert!(view.can_undo_commit);
+    let (view, err) = backend.execute(Command::GitPush(wid.clone()));
+    assert!(err.is_none(), "{err:?}");
+    assert!(!view.can_undo_commit);
+    let (_, err) = backend.execute(Command::UndoCommit(wid));
+    assert!(err.is_some());
+    assert!(err.unwrap().contains("已推送"));
     Ok(())
 }

@@ -1,4 +1,4 @@
-use super::{PdfPreview, load_pdf_bytes, render_png_bytes, system_fontdb};
+use super::{PdfPreview, load_pdf_bytes, pdf_text, render_png_bytes, system_fontdb};
 use anyhow::{Context as _, Result, bail, ensure};
 use betteroffice_fonts::{FontError, FontFaceHandle, FontProvider, FontSource, LastResortOffice};
 use gpui::RenderImage;
@@ -6,6 +6,7 @@ use resvg::usvg::fontdb::{Database, Family, ID as FontId, Query, Source, Style, 
 use std::{
     collections::HashMap,
     fs,
+    io::Read as _,
     path::Path,
     sync::{Arc, Mutex, OnceLock},
 };
@@ -15,11 +16,62 @@ const SHEET_MAX_DIM: u32 = 3072;
 const RENDER_SCALE: f32 = 2.0;
 const OLE2_MAGIC: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
 
+#[derive(Clone, Debug)]
+pub struct TextSpan {
+    pub text: String,
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+    pub break_after: &'static str,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PageTextLayer {
+    pub spans: Vec<TextSpan>,
+}
+
 #[derive(Clone)]
 pub enum OfficePreview {
-    Word(PdfPreview),
+    Word(WordPreview),
     Spreadsheet(SpreadsheetPreview),
     Presentation(PresentationPreview),
+}
+
+impl OfficePreview {
+    pub fn markdown(&self) -> &str {
+        match self {
+            Self::Word(word) => &word.markdown,
+            Self::Spreadsheet(sheet) => &sheet.markdown,
+            Self::Presentation(deck) => &deck.markdown,
+        }
+    }
+
+    pub fn text_layer(&self) -> Option<&Arc<PageTextLayer>> {
+        match self {
+            Self::Word(word) => word.text_layer(),
+            Self::Spreadsheet(sheet) => Some(&sheet.text_layer),
+            Self::Presentation(deck) => Some(&deck.text_layer),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct WordPreview {
+    pub pdf: PdfPreview,
+    text_layers: Arc<Vec<Arc<PageTextLayer>>>,
+    pub markdown: Arc<str>,
+}
+
+impl WordPreview {
+    pub fn page(self, index: u32) -> Result<Self> {
+        let pdf = self.pdf.page(index)?;
+        Ok(Self { pdf, ..self })
+    }
+
+    pub fn text_layer(&self) -> Option<&Arc<PageTextLayer>> {
+        self.text_layers.get(self.pdf.index as usize)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,6 +80,8 @@ pub struct SheetTab {
     pub name: String,
 }
 
+type SheetCacheEntry = (Option<Arc<RenderImage>>, bool, Arc<PageTextLayer>);
+
 #[derive(Clone)]
 pub struct SpreadsheetPreview {
     bytes: Arc<[u8]>,
@@ -35,8 +89,12 @@ pub struct SpreadsheetPreview {
     pub active: usize,
     pub image: Option<Arc<RenderImage>>,
     pub truncated: bool,
-    cache: Arc<Mutex<HashMap<usize, (Option<Arc<RenderImage>>, bool)>>>,
+    pub text_layer: Arc<PageTextLayer>,
+    pub markdown: Arc<str>,
+    cache: Arc<Mutex<HashMap<usize, SheetCacheEntry>>>,
 }
+
+type SlideCacheEntry = (Arc<RenderImage>, Arc<PageTextLayer>);
 
 #[derive(Clone)]
 pub struct PresentationPreview {
@@ -44,17 +102,21 @@ pub struct PresentationPreview {
     pub index: usize,
     pub count: usize,
     pub image: Arc<RenderImage>,
-    cache: Arc<Mutex<HashMap<usize, Arc<RenderImage>>>>,
+    pub text_layer: Arc<PageTextLayer>,
+    pub markdown: Arc<str>,
+    cache: Arc<Mutex<HashMap<usize, SlideCacheEntry>>>,
 }
 
 pub(super) fn is_office_extension(extension: &str) -> bool {
-    matches!(
-        extension,
-        "docx" | "xlsx" | "pptx" | "doc" | "xls" | "ppt"
-    )
+    matches!(extension, "docx" | "xlsx" | "pptx" | "doc" | "xls" | "ppt")
 }
 
-pub(super) fn read(path: &Path, extension: &str, size: u64, prefix: &[u8]) -> Result<OfficePreview> {
+pub(super) fn read(
+    path: &Path,
+    extension: &str,
+    size: u64,
+    prefix: &[u8],
+) -> Result<OfficePreview> {
     if matches!(extension, "doc" | "xls" | "ppt") {
         bail!("暂不支持旧版二进制 Office 格式（.{extension}），请使用系统默认应用打开。");
     }
@@ -63,7 +125,7 @@ pub(super) fn read(path: &Path, extension: &str, size: u64, prefix: &[u8]) -> Re
     }
     ensure!(size <= OFFICE_FILE_LIMIT, "Office 文档超过 64 MiB 预览上限");
     ensure_font_source();
-    let bytes: Arc<[u8]> = fs::read(path).context("无法读取 Office 文档")?.into();
+    let bytes: Arc<[u8]> = read_bounded_bytes(path, OFFICE_FILE_LIMIT)?.into();
     match extension {
         "docx" => load_docx(&bytes).context("无法预览 Word 文档"),
         "xlsx" => load_xlsx(bytes).context("无法预览 Excel 工作簿"),
@@ -72,13 +134,40 @@ pub(super) fn read(path: &Path, extension: &str, size: u64, prefix: &[u8]) -> Re
     }
 }
 
+fn read_bounded_bytes(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    let file = fs::File::open(path).context("无法读取 Office 文档")?;
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .context("无法读取 Office 文档")?;
+    ensure!(
+        bytes.len() as u64 <= limit,
+        "Office 文档超过 64 MiB 预览上限"
+    );
+    Ok(bytes)
+}
+
 fn load_docx(bytes: &[u8]) -> Result<OfficePreview> {
     let document = betteroffice_docx::Document::open(bytes).context("Word 文档解析失败")?;
-    let exported = document
+    let markdown: Arc<str> = document
+        .export_markdown(&betteroffice_docx::ExportOptions::new(
+            betteroffice_docx::RevisionView::Accepted,
+        ))
+        .map(|content| strip_anchor_comments(&content.markdown))
+        .unwrap_or_default()
+        .into();
+    let pdf_export = document
         .export_pdf(&betteroffice_docx::PdfOptions::default())
         .context("Word 文档排版失败")?;
-    let pdf = load_pdf_bytes(&exported.bytes).context("无法渲染 Word 页面")?;
-    Ok(OfficePreview::Word(pdf))
+    let pdf = load_pdf_bytes(&pdf_export.bytes).context("无法渲染 Word 页面")?;
+    let mut extracted = pdf_text::extract_pdf_text_layers(&pdf_export.bytes);
+    extracted.resize_with(pdf.count as usize, PageTextLayer::default);
+    let text_layers: Vec<Arc<PageTextLayer>> = extracted.into_iter().map(Arc::new).collect();
+    Ok(OfficePreview::Word(WordPreview {
+        pdf,
+        text_layers: Arc::new(text_layers),
+        markdown,
+    }))
 }
 
 fn open_workbook(bytes: &[u8]) -> Result<betteroffice_xlsx::Workbook> {
@@ -92,6 +181,16 @@ fn open_workbook(bytes: &[u8]) -> Result<betteroffice_xlsx::Workbook> {
 
 fn load_xlsx(bytes: Arc<[u8]>) -> Result<OfficePreview> {
     let workbook = open_workbook(&bytes)?;
+    let markdown: Arc<str> = workbook
+        .export_markdown(
+            &betteroffice_xlsx::XlsxExportOptions::default(),
+            &betteroffice_xlsx::XlsxMarkdownOptions::default(),
+        )
+        .ok()
+        .and_then(Result::ok)
+        .map(|exported| strip_anchor_comments(&exported.content.markdown))
+        .unwrap_or_default()
+        .into();
     let info = workbook.sheet_info().context("无法读取工作表列表")?;
     ensure!(!info.sheet_names.is_empty(), "工作簿没有工作表");
     let sheets: Vec<SheetTab> = info
@@ -107,15 +206,17 @@ fn load_xlsx(bytes: Arc<[u8]>) -> Result<OfficePreview> {
         .iter()
         .position(|sheet| sheet.index == info.active_sheet.0)
         .unwrap_or(0);
-    let (image, truncated) = render_sheet_from(&workbook, sheets[active].index)?;
+    let (image, truncated, text_layer) = render_sheet_from(&workbook, sheets[active].index)?;
     let mut cache = HashMap::new();
-    cache.insert(active, (image.clone(), truncated));
+    cache.insert(active, (image.clone(), truncated, text_layer.clone()));
     Ok(OfficePreview::Spreadsheet(SpreadsheetPreview {
         bytes,
         sheets,
         active,
         image,
         truncated,
+        text_layer,
+        markdown,
         cache: Arc::new(Mutex::new(cache)),
     }))
 }
@@ -123,16 +224,25 @@ fn load_xlsx(bytes: Arc<[u8]>) -> Result<OfficePreview> {
 fn load_pptx(bytes: Arc<[u8]>) -> Result<OfficePreview> {
     let presentation =
         betteroffice_pptx::Presentation::open(&bytes).context("PowerPoint 演示文稿解析失败")?;
+    let markdown: Arc<str> = presentation
+        .export_markdown(&betteroffice_pptx::PptxExportOptions::default())
+        .ok()
+        .and_then(Result::ok)
+        .map(|exported| strip_anchor_comments(&exported.content.markdown))
+        .unwrap_or_default()
+        .into();
     let count = presentation.slides().len();
     ensure!(count > 0, "演示文稿没有幻灯片");
-    let image = render_slide(&presentation, 0)?;
+    let (image, text_layer) = render_slide(&presentation, 0)?;
     let mut cache = HashMap::new();
-    cache.insert(0, image.clone());
+    cache.insert(0, (image.clone(), text_layer.clone()));
     Ok(OfficePreview::Presentation(PresentationPreview {
         bytes,
         index: 0,
         count,
         image,
+        text_layer,
+        markdown,
         cache: Arc::new(Mutex::new(cache)),
     }))
 }
@@ -148,19 +258,22 @@ impl SpreadsheetPreview {
             .lock()
             .ok()
             .and_then(|guard| guard.get(&active).cloned());
-        if let Some((image, truncated)) = cached {
+        if let Some((image, truncated, text_layer)) = cached {
             self.image = image;
             self.truncated = truncated;
+            self.text_layer = text_layer;
             return Ok(self);
         }
         ensure_font_source();
         let workbook = open_workbook(&self.bytes)?;
-        let (image, truncated) = render_sheet_from(&workbook, self.sheets[active].index)?;
+        let (image, truncated, text_layer) =
+            render_sheet_from(&workbook, self.sheets[active].index)?;
         if let Ok(mut guard) = self.cache.lock() {
-            guard.insert(active, (image.clone(), truncated));
+            guard.insert(active, (image.clone(), truncated, text_layer.clone()));
         }
         self.image = image;
         self.truncated = truncated;
+        self.text_layer = text_layer;
         Ok(self)
     }
 }
@@ -168,7 +281,7 @@ impl SpreadsheetPreview {
 fn render_sheet_from(
     workbook: &betteroffice_xlsx::Workbook,
     sheet_index: u32,
-) -> Result<(Option<Arc<RenderImage>>, bool)> {
+) -> Result<(Option<Arc<RenderImage>>, bool, Arc<PageTextLayer>)> {
     let sheet_id = betteroffice_xlsx::SheetId(sheet_index);
     let info = workbook.sheet_info_for(sheet_id).ok();
     let truncated = info.as_ref().is_some_and(|info| {
@@ -181,6 +294,10 @@ fn render_sheet_from(
         max_height: Some(SHEET_MAX_DIM),
         ..Default::default()
     };
+    let text_layer = workbook
+        .range_png_display_list_for(sheet_id, &options)
+        .map(|(list, w, h)| Arc::new(build_xlsx_text_layer(&list, w, h)))
+        .unwrap_or_default();
     let rendered = match workbook.render_sheet(sheet_id, &options) {
         Ok(rendered) => rendered,
         Err(error) => {
@@ -188,13 +305,13 @@ fn render_sheet_from(
                 .as_ref()
                 .is_some_and(|info| info.content_width <= 0.0 || info.content_height <= 0.0)
             {
-                return Ok((None, false));
+                return Ok((None, false, Arc::new(PageTextLayer::default())));
             }
             return Err(error).context("无法渲染工作表");
         }
     };
     let image = render_png_bytes(&rendered.bytes).context("无法解码工作表图像")?;
-    Ok((Some(image), truncated))
+    Ok((Some(image), truncated, text_layer))
 }
 
 impl PresentationPreview {
@@ -205,22 +322,24 @@ impl PresentationPreview {
             .lock()
             .ok()
             .and_then(|guard| guard.get(&index).cloned());
-        if let Some(image) = cached {
+        if let Some((image, text_layer)) = cached {
             self.image = image;
+            self.text_layer = text_layer;
             self.index = index;
             return Ok(self);
         }
         ensure_font_source();
         let presentation = betteroffice_pptx::Presentation::open(&self.bytes)
             .context("PowerPoint 演示文稿解析失败")?;
-        let image = render_slide(&presentation, index)?;
+        let (image, text_layer) = render_slide(&presentation, index)?;
         if let Ok(mut guard) = self.cache.lock() {
             if guard.len() >= MAX_CACHED_SLIDES {
                 guard.clear();
             }
-            guard.insert(index, image.clone());
+            guard.insert(index, (image.clone(), text_layer.clone()));
         }
         self.image = image;
+        self.text_layer = text_layer;
         self.index = index;
         Ok(self)
     }
@@ -229,7 +348,7 @@ impl PresentationPreview {
 fn render_slide(
     presentation: &betteroffice_pptx::Presentation,
     index: usize,
-) -> Result<Arc<RenderImage>> {
+) -> Result<(Arc<RenderImage>, Arc<PageTextLayer>)> {
     let options = betteroffice_pptx::RenderOptions {
         scale: RENDER_SCALE,
         ..Default::default()
@@ -237,7 +356,317 @@ fn render_slide(
     let rendered = presentation
         .render_png(betteroffice_pptx::PngTarget { slide: index }, &options)
         .context("无法渲染幻灯片")?;
-    render_png_bytes(&rendered.bytes).context("无法解码幻灯片图像")
+    let text_layer = presentation
+        .render_slide(index)
+        .map(|slide| Arc::new(build_pptx_text_layer(&slide.display_list)))
+        .unwrap_or_default();
+    let image = render_png_bytes(&rendered.bytes).context("无法解码幻灯片图像")?;
+    Ok((image, text_layer))
+}
+
+fn strip_anchor_comments(markdown: &str) -> String {
+    let mut out = String::with_capacity(markdown.len());
+    let mut rest = markdown;
+    while let Some(start) = rest.find("<!--") {
+        out.push_str(&rest[..start]);
+        if let Some(end) = rest[start + 4..].find("-->") {
+            rest = &rest[start + 4 + end + 3..];
+        } else {
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out.trim().to_owned()
+}
+
+fn clamp01(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Transitive reading-order sort: sorts strictly by vertical midpoint, groups
+/// overlapping horizontal bands, and sorts each band strictly left-to-right.
+pub(super) fn sort_spans_into_lines(mut spans: Vec<TextSpan>) -> Vec<Vec<TextSpan>> {
+    if spans.is_empty() {
+        return Vec::new();
+    }
+    spans.sort_by(|a, b| {
+        let ca = (a.top + a.bottom) * 0.5;
+        let cb = (b.top + b.bottom) * 0.5;
+        ca.total_cmp(&cb).then_with(|| a.left.total_cmp(&b.left))
+    });
+    let mut bands: Vec<(f32, f32, Vec<TextSpan>)> = Vec::new();
+    for span in spans {
+        let cy = (span.top + span.bottom) * 0.5;
+        let h = (span.bottom - span.top).max(0.002);
+        if let Some((bt, bb, items)) = bands.last_mut() {
+            let bh = (*bb - *bt).max(0.002);
+            let bcy = (*bt + *bb) * 0.5;
+            let overlap = bb.min(span.bottom) - bt.max(span.top);
+            let min_h = bh.min(h);
+            if overlap >= min_h * 0.35 || (cy - bcy).abs() <= min_h * 0.45 {
+                *bt = bt.min(span.top);
+                *bb = bb.max(span.bottom);
+                items.push(span);
+                continue;
+            }
+        }
+        bands.push((span.top, span.bottom, vec![span]));
+    }
+    bands
+        .into_iter()
+        .map(|(_, _, mut line)| {
+            line.sort_by(|a, b| a.left.total_cmp(&b.left));
+            line
+        })
+        .collect()
+}
+
+fn transform_pptx_rect(
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+    cx: f32,
+    cy: f32,
+    rotation_deg: f32,
+    flip_h: bool,
+    flip_v: bool,
+) -> (f32, f32, f32, f32) {
+    if rotation_deg.abs() < 0.01 && !flip_h && !flip_v {
+        return (left, top, right, bottom);
+    }
+    let rad = rotation_deg.to_radians();
+    let (sin, cos) = rad.sin_cos();
+    let corners = [(left, top), (right, top), (right, bottom), (left, bottom)];
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for (x, y) in corners {
+        let mut dx = x - cx;
+        let mut dy = y - cy;
+        if flip_h {
+            dx = -dx;
+        }
+        if flip_v {
+            dy = -dy;
+        }
+        let rx = cx + dx * cos - dy * sin;
+        let ry = cy + dx * sin + dy * cos;
+        min_x = min_x.min(rx);
+        min_y = min_y.min(ry);
+        max_x = max_x.max(rx);
+        max_y = max_y.max(ry);
+    }
+    (min_x, min_y, max_x, max_y)
+}
+
+fn build_pptx_text_layer(list: &betteroffice_pptx::SurfaceDisplayList) -> PageTextLayer {
+    let width = list.width;
+    let height = list.height;
+    if width <= 0.0 || height <= 0.0 {
+        return PageTextLayer::default();
+    }
+    let mut raw = Vec::new();
+    collect_pptx_primitives(&list.primitives, width, height, &mut raw);
+    let lines = sort_spans_into_lines(raw);
+    let mut spans = Vec::new();
+    for mut line in lines {
+        let count = line.len();
+        for idx in 0..count {
+            if idx + 1 == count {
+                line[idx].break_after = "\n";
+            } else {
+                let h = (line[idx].bottom - line[idx].top).max(0.005);
+                let gap = line[idx + 1].left - line[idx].right;
+                line[idx].break_after = if gap > h * 1.4 {
+                    "\t"
+                } else if gap > h * 0.22 {
+                    " "
+                } else {
+                    ""
+                };
+            }
+        }
+        spans.extend(line);
+    }
+    PageTextLayer { spans }
+}
+
+fn collect_pptx_primitives(
+    primitives: &[betteroffice_pptx::Primitive],
+    slide_w: f32,
+    slide_h: f32,
+    out: &mut Vec<TextSpan>,
+) {
+    for primitive in primitives {
+        match primitive {
+            betteroffice_pptx::Primitive::TextBox {
+                x,
+                y,
+                w,
+                h,
+                lines,
+                transform,
+                ..
+            } => {
+                let cx = *x + *w * 0.5;
+                let cy = *y + *h * 0.5;
+                for line in lines {
+                    let line_top = line.y;
+                    let line_bottom = line.y + line.height.max(1.0);
+                    for run in &line.runs {
+                        if run.text.is_empty() {
+                            continue;
+                        }
+                        let font_px = run.font_size_px.max(1.0);
+                        let run_top = (line.baseline - font_px * 0.85).max(line_top);
+                        let run_bottom = (line.baseline + font_px * 0.25).min(line_bottom);
+                        let (t, b) = if run_bottom > run_top {
+                            (run_top, run_bottom)
+                        } else {
+                            (line_top, line_bottom)
+                        };
+                        let (rl, rt, rr, rb) = transform_pptx_rect(
+                            run.x,
+                            t,
+                            run.x + run.width.max(1.0),
+                            b,
+                            cx,
+                            cy,
+                            transform.rotation_deg,
+                            transform.flip_h,
+                            transform.flip_v,
+                        );
+                        let left = clamp01(rl / slide_w);
+                        let top = clamp01(rt / slide_h);
+                        let right = clamp01(rr / slide_w);
+                        let bottom = clamp01(rb / slide_h);
+                        if right > left && bottom > top {
+                            out.push(TextSpan {
+                                text: run.text.clone(),
+                                left,
+                                top,
+                                right,
+                                bottom,
+                                break_after: "",
+                            });
+                        }
+                    }
+                }
+            }
+            betteroffice_pptx::Primitive::Table { primitives, .. }
+            | betteroffice_pptx::Primitive::Chart { primitives, .. } => {
+                collect_pptx_primitives(primitives, slide_w, slide_h, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn estimate_text_visual_units(text: &str) -> f32 {
+    text.chars()
+        .map(|ch| {
+            if ch.is_ascii() {
+                match ch {
+                    ' ' | '.' | ',' | ':' | ';' | '!' | '|' | '\'' | 'i' | 'l' | 'I' | '1' => 0.55,
+                    'W' | 'M' | 'm' | 'w' => 1.25,
+                    _ => 0.95,
+                }
+            } else {
+                1.85
+            }
+        })
+        .sum()
+}
+
+fn build_xlsx_text_layer(
+    list: &betteroffice_xlsx::DisplayList,
+    width_px: u32,
+    height_px: u32,
+) -> PageTextLayer {
+    let w = width_px as f32;
+    let h = height_px as f32;
+    if w <= 0.0 || h <= 0.0 {
+        return PageTextLayer::default();
+    }
+    let mut raw = Vec::new();
+    for cmd in &list.commands {
+        if let betteroffice_xlsx::DrawCmd::Text {
+            x,
+            y,
+            text,
+            font_size,
+            clip,
+            align,
+            wrap,
+            ..
+        } = cmd
+        {
+            if text.is_empty() {
+                continue;
+            }
+            let (l, t, r, b) = if wrap.is_some() && clip.w > 0.0 && clip.h > 0.0 {
+                (clip.x, clip.y, clip.x + clip.w, clip.y + clip.h)
+            } else {
+                let font_px = (*font_size * (96.0 / 72.0)).max(10.0);
+                let est_w = (estimate_text_visual_units(text) * font_px * 0.56).max(font_px * 0.6);
+                let (mut l, mut r) = match align {
+                    betteroffice_xlsx::Align::Left => (*x, *x + est_w),
+                    betteroffice_xlsx::Align::Center => (*x - est_w * 0.5, *x + est_w * 0.5),
+                    betteroffice_xlsx::Align::Right => (*x - est_w, *x),
+                };
+                let mut t = *y - font_px * 0.85;
+                let mut b = *y + font_px * 0.25;
+                if clip.w > 0.0 && clip.h > 0.0 {
+                    let clip_r = clip.x + clip.w;
+                    let clip_b = clip.y + clip.h;
+                    l = l.clamp(clip.x, clip_r);
+                    r = r.clamp(clip.x, clip_r);
+                    t = t.clamp(clip.y, clip_b);
+                    b = b.clamp(clip.y, clip_b);
+                    if r <= l {
+                        l = clip.x;
+                        r = clip_r;
+                    }
+                    if b <= t {
+                        t = clip.y;
+                        b = clip_b;
+                    }
+                }
+                (l, t, r, b)
+            };
+            let nl = clamp01(l / w);
+            let nt = clamp01(t / h);
+            let nr = clamp01(r / w);
+            let nb = clamp01(b / h);
+            if nr > nl && nb > nt {
+                raw.push(TextSpan {
+                    text: text.to_string(),
+                    left: nl,
+                    top: nt,
+                    right: nr,
+                    bottom: nb,
+                    break_after: "",
+                });
+            }
+        }
+    }
+    let lines = sort_spans_into_lines(raw);
+    let mut spans = Vec::new();
+    for mut line in lines {
+        let count = line.len();
+        for (idx, span) in line.iter_mut().enumerate() {
+            span.break_after = if idx + 1 == count { "\n" } else { "\t" };
+        }
+        spans.extend(line);
+    }
+    PageTextLayer { spans }
 }
 
 fn ensure_font_source() {
@@ -338,7 +767,9 @@ fn family_aliases(family: &str) -> &'static [&'static str] {
         "华文黑体" => &["STHeiti", "SimHei", "Microsoft YaHei"],
         "华文楷体" => &["STKaiti", "KaiTi"],
         "华文仿宋" => &["STFangsong", "FangSong"],
-        "calibri" | "calibri light" | "aptos" | "aptos display" => &["Calibri", "Segoe UI", "Arial"],
+        "calibri" | "calibri light" | "aptos" | "aptos display" => {
+            &["Calibri", "Segoe UI", "Arial"]
+        }
         "cambria" | "georgia" => &["Cambria", "Georgia", "Times New Roman"],
         "consolas" | "courier new" => &["Consolas", "Courier New"],
         _ => &[],
@@ -424,7 +855,8 @@ fn extract_sfnt_face(data: Vec<u8>, face_index: u32) -> Result<Vec<u8>, FontErro
     let read_u32 = |off: usize| -> Option<u32> {
         Some(u32::from_be_bytes(data.get(off..off + 4)?.try_into().ok()?))
     };
-    let num_fonts = read_u32(8).ok_or_else(|| FontError::InvalidFontData("TTC 头部不完整".into()))?;
+    let num_fonts =
+        read_u32(8).ok_or_else(|| FontError::InvalidFontData("TTC 头部不完整".into()))?;
     if num_fonts == 0 {
         return Err(FontError::InvalidFontData("TTC 不包含字体".into()));
     }
@@ -448,8 +880,8 @@ fn extract_sfnt_face(data: Vec<u8>, face_index: u32) -> Result<Vec<u8>, FontErro
         let tag = data
             .get(rec..rec + 4)
             .ok_or_else(|| FontError::InvalidFontData("SFNT 表目录越界".into()))?;
-        let checksum =
-            read_u32(rec + 4).ok_or_else(|| FontError::InvalidFontData("SFNT 校验和越界".into()))?;
+        let checksum = read_u32(rec + 4)
+            .ok_or_else(|| FontError::InvalidFontData("SFNT 校验和越界".into()))?;
         let old_off = read_u32(rec + 8)
             .ok_or_else(|| FontError::InvalidFontData("SFNT 表偏移越界".into()))?
             as usize;
@@ -599,7 +1031,10 @@ mod tests {
         let legacy = dir.path().join("legacy.doc");
         fs::write(&legacy, OLE2_MAGIC)?;
         let err = super::super::read(&legacy).err().unwrap();
-        assert!(err.to_string().contains("旧版二进制 Office 格式"), "{err:#}");
+        assert!(
+            err.to_string().contains("旧版二进制 Office 格式"),
+            "{err:#}"
+        );
 
         let encrypted = dir.path().join("secret.docx");
         fs::write(&encrypted, OLE2_MAGIC)?;
@@ -612,7 +1047,7 @@ mod tests {
     fn renders_docx_xlsx_and_pptx_end_to_end() -> Result<()> {
         let dir = tempfile::tempdir()?;
 
-        // 1. Multi-page DOCX
+        // 1. Multi-page DOCX with colored heading (light/colored text), body paragraph, and 2-column table
         let docx_bytes = make_zip(&[
             (
                 "[Content_Types].xml",
@@ -624,17 +1059,80 @@ mod tests {
             ),
             (
                 "word/document.xml",
-                r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>第一页中文测试</w:t></w:r></w:p><w:p><w:r><w:br w:type="page"/><w:t>第二页中文测试</w:t></w:r></w:p><w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>"#,
+                r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:rPr><w:color w:val="99CCFF"/><w:sz w:val="36"/></w:rPr><w:t>浅色标题测试</w:t></w:r></w:p><w:p><w:r><w:t>第一页正文 Hello World</w:t></w:r></w:p><w:tbl><w:tblPr><w:tblW w:w="8000" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="4000"/><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>左列单元</w:t></w:r></w:p></w:tc><w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>右列数据</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p><w:r><w:br w:type="page"/><w:t>第二页中文测试</w:t></w:r></w:p><w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>"#,
             ),
         ]);
         let docx_path = dir.path().join("demo.docx");
         fs::File::create(&docx_path)?.write_all(&docx_bytes)?;
         match super::super::read(&docx_path)? {
-            super::super::Content::Office(OfficePreview::Word(pdf)) => {
-                assert_eq!(pdf.count, 2);
-                assert_eq!(pdf.index, 0);
-                let page2 = pdf.page(1)?;
-                assert_eq!(page2.index, 1);
+            super::super::Content::Office(OfficePreview::Word(word)) => {
+                assert_eq!(word.pdf.count, 2);
+                assert_eq!(word.pdf.index, 0);
+                assert!(word.markdown.contains("浅色标题测试"));
+                assert!(word.markdown.contains("第一页正文"));
+                let layer0 = word.text_layer().expect("page 0 text layer");
+                let heading = layer0
+                    .spans
+                    .iter()
+                    .find(|s| s.text.contains("浅色标题测试"))
+                    .expect("colored heading must be present in text layer");
+                let body_cn = layer0
+                    .spans
+                    .iter()
+                    .find(|s| s.text.contains("第一页正文"))
+                    .expect("body text present");
+                let hello = layer0
+                    .spans
+                    .iter()
+                    .find(|s| s.text == "Hello")
+                    .unwrap_or_else(|| {
+                        panic!("Hello word separated by space; spans={:#?}", layer0.spans)
+                    });
+                let world = layer0
+                    .spans
+                    .iter()
+                    .find(|s| s.text == "World")
+                    .expect("World word separated by space");
+                let left_cell = layer0
+                    .spans
+                    .iter()
+                    .find(|s| s.text == "左列单元")
+                    .expect("left table cell present as separate span");
+                let right_cell = layer0
+                    .spans
+                    .iter()
+                    .find(|s| s.text == "右列数据")
+                    .expect("right table cell present as separate span");
+                assert!(
+                    heading.bottom <= body_cn.top + 0.01,
+                    "heading ({heading:?}) should be strictly above body ({body_cn:?})"
+                );
+                assert!(
+                    body_cn.right < hello.left && hello.right < world.left,
+                    "words on body line should be strictly ordered left-to-right"
+                );
+                assert!(
+                    body_cn.bottom <= left_cell.top + 0.01,
+                    "body ({body_cn:?}) should be strictly above table ({left_cell:?})"
+                );
+                assert!(
+                    left_cell.right < right_cell.left,
+                    "left table cell ({left_cell:?}) should be strictly left of right cell ({right_cell:?})"
+                );
+                assert!(
+                    (left_cell.top - right_cell.top).abs() < 0.02,
+                    "table row cells should align vertically"
+                );
+                assert_eq!(left_cell.break_after, "\t");
+                let page2 = word.page(1)?;
+                assert_eq!(page2.pdf.index, 1);
+                let layer1 = page2.text_layer().expect("page 1 text layer");
+                assert!(
+                    layer1
+                        .spans
+                        .iter()
+                        .any(|s| s.text.contains("第二页中文测试"))
+                );
             }
             _ => bail!("expected Word preview"),
         }
@@ -674,6 +1172,14 @@ mod tests {
                 assert_eq!(sheet.sheets[0].name, "汇总");
                 assert_eq!(sheet.sheets[1].name, "空白表");
                 assert!(sheet.image.is_some());
+                assert!(sheet.markdown.contains("项目"));
+                assert!(
+                    sheet
+                        .text_layer
+                        .spans
+                        .iter()
+                        .any(|s| s.text.contains("项目"))
+                );
                 let second = sheet.select_sheet(1)?;
                 assert_eq!(second.active, 1);
             }
@@ -737,12 +1243,45 @@ mod tests {
             super::super::Content::Office(OfficePreview::Presentation(deck)) => {
                 assert_eq!(deck.count, 2);
                 assert_eq!(deck.index, 0);
+                assert!(deck.markdown.contains("第一张幻灯片"));
+                assert!(
+                    deck.text_layer
+                        .spans
+                        .iter()
+                        .any(|s| s.text.contains("第一张幻灯片"))
+                );
                 let second = deck.slide(1)?;
                 assert_eq!(second.index, 1);
+                assert!(
+                    second
+                        .text_layer
+                        .spans
+                        .iter()
+                        .any(|s| s.text.contains("第二张幻灯片"))
+                );
             }
             _ => bail!("expected Presentation preview"),
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_oversized_office_files_before_and_during_read() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let small = dir.path().join("sample.docx");
+        fs::write(&small, b"123456789")?;
+
+        let err = read(&small, "docx", OFFICE_FILE_LIMIT + 1, b"PK\x03\x04")
+            .err()
+            .expect("oversized metadata should be rejected");
+        assert!(err.to_string().contains("64 MiB"));
+
+        assert_eq!(read_bounded_bytes(&small, 9)?.len(), 9);
+        let bounded_err = read_bounded_bytes(&small, 8)
+            .err()
+            .expect("growing file exceeding limit should be rejected");
+        assert!(bounded_err.to_string().contains("64 MiB"));
         Ok(())
     }
 }

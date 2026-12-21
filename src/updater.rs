@@ -1,4 +1,6 @@
 use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
+use ring::signature::{ED25519, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -18,20 +20,34 @@ const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
 const UPDATE_READY_ENV: &str = "YI_CODE_UPDATE_READY_FILE";
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+const SITE_URL: Option<&str> = option_env!("YI_CODE_SITE_URL");
+const SITE_KEY: Option<&str> = option_env!("YI_CODE_SITE_KEY");
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UpdateChannel {
-    #[default]
+    Website,
     Stable,
     Beta,
     Local,
 }
 
+impl Default for UpdateChannel {
+    fn default() -> Self {
+        Self::ALL[0]
+    }
+}
+
 impl UpdateChannel {
-    pub const ALL: [Self; 3] = [Self::Stable, Self::Beta, Self::Local];
+    pub const ALL: &'static [Self] = if SITE_URL.is_some() && SITE_KEY.is_some() {
+        &[Self::Website, Self::Stable, Self::Beta, Self::Local]
+    } else {
+        &[Self::Stable, Self::Beta, Self::Local]
+    };
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Website => "官网",
             Self::Stable => "稳定",
             Self::Beta => "测试",
             Self::Local => "本地",
@@ -40,6 +56,7 @@ impl UpdateChannel {
 
     pub fn description(self) -> &'static str {
         match self {
+            Self::Website => "从局域网官网获取已签名的 Windows x64 更新。",
             Self::Stable => "从 GitHub Releases（yizixu/yi-code）获取正式发布版本。",
             Self::Beta => {
                 "从 GitHub Releases（yizixu/yi-code）获取含预发布（Pre-release）在内的最新测试版本。"
@@ -59,6 +76,10 @@ pub struct UpdateConfig {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UpdateArtifact {
+    WebsiteZip {
+        url: String,
+        sha256: String,
+    },
     LocalBinary {
         exe: PathBuf,
         cli: PathBuf,
@@ -193,6 +214,11 @@ pub fn local_dir_fingerprint(dir: &Path) -> Option<String> {
 pub fn check_for_updates(config: &UpdateConfig) -> Result<UpdateInfo> {
     let current = current_version();
     match config.channel {
+        UpdateChannel::Website => check_website(
+            SITE_URL.context("此构建缺少官网地址")?,
+            SITE_KEY.context("此构建缺少官网公钥")?,
+            current,
+        ),
         UpdateChannel::Local => {
             let current_exe = std::env::current_exe().context("无法定位当前程序路径")?;
             check_local_dir(Path::new(config.local_dir.trim()), current, &current_exe)
@@ -201,6 +227,64 @@ pub fn check_for_updates(config: &UpdateConfig) -> Result<UpdateInfo> {
             check_github_releases(config.channel, current)
         }
     }
+}
+
+#[derive(Deserialize)]
+struct SignedRelease {
+    payload: String,
+    signature: String,
+}
+
+#[derive(Deserialize)]
+struct WebsiteRelease {
+    version: String,
+    published_at: String,
+    notes: String,
+    sha256: String,
+}
+
+fn website_curl() -> Result<std::process::Command> {
+    let mut cmd = curl_command()?;
+    cmd.args(["--proto", "=http", "--noproxy", "*", "--max-redirs", "0"]);
+    Ok(cmd)
+}
+
+fn check_website(site: &str, key: &str, current: &str) -> Result<UpdateInfo> {
+    let mut cmd = website_curl()?;
+    cmd.args(["--max-time", "10", "--max-filesize", "65536", "--"])
+        .arg(format!("{site}/update.json"));
+    let raw = crate::command::run(&mut cmd, None, &[0]).context("无法连接局域网官网")?;
+    let signed: SignedRelease = serde_json::from_slice(&raw).context("官网更新清单无效")?;
+    UnparsedPublicKey::new(&ED25519, BASE64.decode(key)?)
+        .verify(signed.payload.as_bytes(), &BASE64.decode(signed.signature)?)
+        .map_err(|_| anyhow::anyhow!("官网更新清单签名校验失败"))?;
+    let release: WebsiteRelease = serde_json::from_str(&signed.payload)?;
+    let hash = release.sha256;
+    ensure!(
+        hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
+        "官网更新包摘要无效"
+    );
+    let version = release.version;
+    let has_update = compare_versions(&version, current) == Ordering::Greater;
+    Ok(UpdateInfo {
+        channel: UpdateChannel::Website,
+        current_version: current.into(),
+        latest_version: version.clone(),
+        published_at: Some(format_timestamp_str(&release.published_at)),
+        notes: Some(release.notes),
+        source_label: site.into(),
+        release_url: Some(format!("{site}/#release")),
+        has_update,
+        detail: if has_update {
+            format!("官网已发布 yi-code v{version}")
+        } else {
+            format!("当前已是最新（官网 v{version}）")
+        },
+        artifact: has_update.then(|| UpdateArtifact::WebsiteZip {
+            url: format!("{site}/yi-code-{hash}.zip"),
+            sha256: hash,
+        }),
+    })
 }
 
 fn check_local_dir(dir: &Path, current: &str, current_exe: &Path) -> Result<UpdateInfo> {
@@ -391,7 +475,8 @@ fn select_github_release(
         .filter(|rel| !rel.draft)
         .filter(|rel| match channel {
             UpdateChannel::Stable => !rel.prerelease,
-            UpdateChannel::Beta | UpdateChannel::Local => true,
+            UpdateChannel::Beta => true,
+            UpdateChannel::Local | UpdateChannel::Website => false,
         })
         .max_by(|a, b| compare_versions(&a.tag_name, &b.tag_name));
 
@@ -652,6 +737,13 @@ fn stage_artifact(artifact: &UpdateArtifact, staging_dir: &Path) -> Result<()> {
     let staged_cli = staging_dir.join("yi.exe");
     let staged_zip = staging_dir.join("update.zip");
     match artifact {
+        UpdateArtifact::WebsiteZip { url, sha256 } => {
+            let mut cmd = website_curl()?;
+            cmd.arg("--output").arg(&staged_zip).arg("--").arg(url);
+            crate::command::run(&mut cmd, None, &[0]).context("下载官网更新包失败")?;
+            verify_sha256(&staged_zip, sha256)?;
+            extract_zip_binaries(&staged_zip, staging_dir)?;
+        }
         UpdateArtifact::LocalBinary {
             exe,
             cli,
@@ -1120,6 +1212,32 @@ pub fn compare_versions(a: &str, b: &str) -> Ordering {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "需要已部署的官网和发布公钥"]
+    fn website_delivers_signed_pair_to_older_clients() -> Result<()> {
+        let site = SITE_URL.context("缺少官网地址")?;
+        let key = SITE_KEY.context("缺少发布公钥")?;
+        assert_eq!(UpdateChannel::default(), UpdateChannel::Website);
+        let latest = check_for_updates(&UpdateConfig::default())?;
+        assert_eq!(latest.latest_version, current_version());
+        assert!(!latest.has_update && latest.artifact.is_none());
+        assert!(check_website(site, &BASE64.encode([0; 32]), "0.1.0").is_err());
+
+        let update = check_website(site, key, "0.1.0")?;
+        assert!(update.has_update);
+        let stage = tempfile::tempdir()?;
+        stage_artifact(&update.artifact.unwrap(), stage.path())?;
+        for name in ["yi-code.exe", "yi.exe"] {
+            let path = stage.path().join(name);
+            verify_windows_pe(&path)?;
+            assert_eq!(
+                sha256_file(&path)?,
+                sha256_file(&Path::new("target/release").join(name))?
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn compares_semver_and_prereleases_correctly() {

@@ -207,9 +207,7 @@ impl PlanState {
         self.plans = plans;
         self.anchor_entry = anchor_entry;
         self.active = self.plans.len().saturating_sub(1);
-        self.expanded = self
-            .active_plan()
-            .is_some_and(|plan| !plan.is_all_done());
+        self.expanded = self.active_plan().is_some_and(|plan| !plan.is_all_done());
         self.revision = self.revision.wrapping_add(1);
     }
 
@@ -363,7 +361,9 @@ impl PlanState {
 
 pub(super) fn should_render_plan_card(chat: &Chat) -> bool {
     chat.plan.is_visible()
-        && (!chat.phase.is_opening() || chat.phase == Phase::LoadingConfig || chat.showing_cache)
+        && (!chat.phase.is_opening()
+            || matches!(chat.phase, Phase::LoadingConfig | Phase::Saving)
+            || chat.showing_cache)
 }
 
 impl Workspace {
@@ -503,17 +503,14 @@ impl Workspace {
                     .when_some(summary, |d, text| {
                         let tip = text.clone();
                         d.child(
-                            label(
-                                SharedString::from(format!("plan-summary-{slug}")),
-                                text,
-                            )
-                            .flex_1()
-                            .min_w_0()
-                            .text_xs()
-                            .font_weight(FontWeight::NORMAL)
-                            .text_color(surfaces.sub)
-                            .truncate()
-                            .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx)),
+                            label(SharedString::from(format!("plan-summary-{slug}")), text)
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .font_weight(FontWeight::NORMAL)
+                                .text_color(surfaces.sub)
+                                .truncate()
+                                .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx)),
                         )
                     }),
             )
@@ -758,36 +755,34 @@ fn render_plan_markdown(
         .text_xs()
         .line_height(rems(1.5))
         .text_color(surfaces.soft)
-        .child(
-            crate::ui::appearance::markdown_accent(
-                TextView::markdown(id, text)
-                    .markdown_extensions(crate::ui::math::extensions())
-                    .style(
-                        TextViewStyle::default()
-                            .paragraph_gap(rems(0.45))
-                            .code_block(
-                                StyleRefinement::default()
-                                    .pl_2p5()
-                                    .pr_8()
-                                    .py_2()
-                                    .rounded(px(8.))
-                                    .bg(surfaces.over)
-                                    .border_1()
-                                    .border_color(surfaces.line)
-                                    .text_xs()
-                                    .line_height(rems(1.45)),
-                            )
-                            .table(StyleRefinement::default().bg(surfaces.over))
-                            .table_head(crate::ui::appearance::markdown_table_head_style(cx)),
-                    )
-                    .scrollable(false)
-                    .selectable(true)
-                    .code_block_actions(|block, _, _| {
-                        Clipboard::new("copy-plan-code").value(block.code()).small()
-                    }),
-                cx,
-            ),
-        )
+        .child(crate::ui::appearance::markdown_accent(
+            TextView::markdown(id, text)
+                .markdown_extensions(crate::ui::math::extensions())
+                .style(
+                    TextViewStyle::default()
+                        .paragraph_gap(rems(0.45))
+                        .code_block(
+                            StyleRefinement::default()
+                                .pl_2p5()
+                                .pr_8()
+                                .py_2()
+                                .rounded(px(8.))
+                                .bg(surfaces.over)
+                                .border_1()
+                                .border_color(surfaces.line)
+                                .text_xs()
+                                .line_height(rems(1.45)),
+                        )
+                        .table(StyleRefinement::default().bg(surfaces.over))
+                        .table_head(crate::ui::appearance::markdown_table_head_style(cx)),
+                )
+                .scrollable(false)
+                .selectable(true)
+                .code_block_actions(|block, _, _| {
+                    Clipboard::new("copy-plan-code").value(block.code()).small()
+                }),
+            cx,
+        ))
 }
 
 #[cfg(test)]
@@ -992,8 +987,12 @@ mod tests {
         };
 
         // Turn 1: user prompt + plan + agent reply
-        chat.entries
-            .push(Entry::Message(RoleInChat::User, None, "第一轮".into(), None));
+        chat.entries.push(Entry::Message(
+            RoleInChat::User,
+            None,
+            "第一轮".into(),
+            None,
+        ));
         chat.update(SessionUpdate::Plan(Plan::new(vec![
             entry("步骤一", PlanEntryStatus::InProgress),
             entry("步骤二", PlanEntryStatus::Pending),
@@ -1015,8 +1014,12 @@ mod tests {
         assert_eq!(chat.transcript.list.item_count(), 3);
 
         // Turn 2 without plan updates: new messages append below, so Turn 1's plan scrolls up with Turn 1
-        chat.entries
-            .push(Entry::Message(RoleInChat::User, None, "第二轮".into(), None));
+        chat.entries.push(Entry::Message(
+            RoleInChat::User,
+            None,
+            "第二轮".into(),
+            None,
+        ));
         chat.entries.push(Entry::Message(
             RoleInChat::Agent,
             None,
@@ -1028,8 +1031,12 @@ mod tests {
         assert_eq!(chat.transcript.list.item_count(), 5);
 
         // Turn 3 updates the plan: the single inline plan row moves down to Turn 3
-        chat.entries
-            .push(Entry::Message(RoleInChat::User, None, "第三轮".into(), None));
+        chat.entries.push(Entry::Message(
+            RoleInChat::User,
+            None,
+            "第三轮".into(),
+            None,
+        ));
         chat.update(SessionUpdate::Plan(Plan::new(vec![
             entry("步骤一", PlanEntryStatus::Completed),
             entry("步骤二", PlanEntryStatus::Completed),

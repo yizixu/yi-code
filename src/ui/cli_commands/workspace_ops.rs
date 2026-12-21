@@ -52,12 +52,14 @@ impl Workspace {
         }
         if matches!(action, F::CopyPath { .. } | F::CopyContent { .. }) {
             let path = file_in_workspace(&dir, path)?;
-            let item = if matches!(action, F::CopyContent { .. }) {
-                file_preview::clipboard_contents(&path)?
+            if matches!(action, F::CopyContent { .. }) {
+                let payload = file_preview::clipboard_contents(&path)?;
+                file_preview::write_clipboard_payload(payload, cx)?;
             } else {
-                ClipboardItem::new_string(dunce::simplified(&path).display().to_string())
-            };
-            cx.write_to_clipboard(item);
+                cx.write_to_clipboard(ClipboardItem::new_string(
+                    dunce::simplified(&path).display().to_string(),
+                ));
+            }
             return Ok(Outcome::Now(json!({"copied": true})));
         }
         let path = path.clone();
@@ -74,11 +76,11 @@ impl Workspace {
                     Ok(json!({"entries": values, "truncated": truncated}))
                 }
                 F::Read { .. } => Ok(match file_preview::read(&path)? {
-                    file_preview::Content::Text { text, truncated } => json!({"kind": "text", "text": text, "truncated": truncated}),
+                    file_preview::Content::Text { text, truncated, .. } => json!({"kind": "text", "text": text, "truncated": truncated}),
                     file_preview::Content::Image(_) => json!({"kind": "image", "path": dunce::simplified(&path)}),
                     file_preview::Content::Pdf(pdf) => json!({"kind": "pdf", "path": dunce::simplified(&path), "pages": pdf.count}),
                     file_preview::Content::Office(office) => match office {
-                        file_preview::OfficePreview::Word(pdf) => json!({"kind": "office", "format": "docx", "path": dunce::simplified(&path), "pages": pdf.count}),
+                        file_preview::OfficePreview::Word(word) => json!({"kind": "office", "format": "docx", "path": dunce::simplified(&path), "pages": word.pdf.count}),
                         file_preview::OfficePreview::Presentation(deck) => json!({"kind": "office", "format": "pptx", "path": dunce::simplified(&path), "slides": deck.count}),
                         file_preview::OfficePreview::Spreadsheet(sheet) => {
                             let sheets: Vec<&str> = sheet.sheets.iter().map(|s| s.name.as_str()).collect();
@@ -204,6 +206,7 @@ impl Workspace {
             cli::PanelName::Review => SideTab::Review,
             cli::PanelName::Terminal => SideTab::Terminal,
             cli::PanelName::SideChat => SideTab::SideChat,
+            cli::PanelName::Browser => SideTab::Browser,
         };
         ensure!(tab.can_open(&self.view), "当前工作区没有此面板");
         self.click(

@@ -26,4 +26,4 @@ CLI 的 `session new`、`session send`、`bot run` 用 `--notify` 登记单任�
 
 ## 群聊
 
-在群聊里，用 `yi_group_show` 查成员 slug，用 `yi_group_send` 的 `to` 指定其他成员。每轮对同一成员只派发一次。主持人完成分派后结束当前回复，工作台会在各成员完成后发起汇总。需要用户查看或决定时才用 `@我`。
+需要新建群聊展开多人讨论时，普通会话可用 `yi_group_create` 创建群聊并加入首位成员，用 `yi_group_add` 添加其余成员（支持 `agent`/`bot`、`member`、`host`、`model`、`effort`、`speed`），再用 `yi_group_send` 发送开题（如 `@讨论 正文` 或 `@全体 正文`）。在群聊内部，成员用 `yi_group_show` 查成员 slug，用 `yi_group_send` 的 `to` 指定其他成员。每轮对同一成员只派发一次。主持人完成分派后结束当前回复，工作台会在各成员完成后发起汇总。需要用户查看或决定时才用 `@我`。

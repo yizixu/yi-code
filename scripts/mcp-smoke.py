@@ -20,21 +20,29 @@ MISSING_ID = "00000000-0000-0000-0000-000000000000"
 TOOLS = {
     "yi_catalog": ("", ""),
     "yi_status": ("", ""),
-    "yi_session_list": ("", "workspace archived side_chat parent"),
+    "yi_session_list": ("", "workspace archived side_chat parent since"),
     "yi_session_create": ("agent", "workspace name text model effort speed standalone notify batch allow_delegation"),
     "yi_session_send": ("id text", "notify batch"),
     "yi_session_batch_close": ("batch", ""),
-    "yi_session_read": ("id", "limit"),
+    "yi_session_read": ("id", "limit since"),
     "yi_session_wait": ("id message_id", "timeout"),
     "yi_bot_list": ("", ""),
     "yi_bot_run": ("id", "workspace notify batch allow_delegation"),
     "yi_group_list": ("", "workspace"),
+    "yi_group_create": ("name", "workspace agent bot member host model effort speed"),
+    "yi_group_add": ("group_id", "agent bot member host model effort speed"),
     "yi_group_show": ("group_id", ""),
     "yi_group_read": ("group_id", "limit"),
-    "yi_group_send": ("group_id text", "to"),
+    "yi_group_send": ("group_id text", "to all"),
     "yi_memory_search": ("target", "query"),
     "yi_memory_write": ("target text", "index"),
     "yi_provider_models": ("", "agent"),
+    "yi_schedule_list": ("", "enabled"),
+    "yi_schedule_show": ("id", "limit"),
+    "yi_schedule_save": ("", "id name enabled once every daily weekly cron agent workspace bot session group model reuse_session text catch_up"),
+    "yi_schedule_toggle": ("id enabled", ""),
+    "yi_schedule_run": ("id", ""),
+    "yi_schedule_delete": ("id", ""),
     "yi_skill_list": ("", ""),
     "yi_skill_read": ("name", ""),
 }
@@ -291,9 +299,16 @@ def check_sessions(mcp, yi, fixture, workspace, source, scratch):
                         "协助会话未归档")
     assert archived["helper_for"] == source and archived["provider_session_id"], archived
     assert archived["queue_count"] == 0 and not archived["has_draft"], archived
+    assert archived.get("updated_at"), archived
     assert target not in {row["id"] for row in mcp.items("yi_session_list", workspace=workspace)}
-    message, = mcp.items("yi_session_read", id=target, limit=1)
+    recent_archived = mcp.items("yi_session_list", workspace=workspace, archived=True, since="1d")
+    assert any(row["id"] == target for row in recent_archived), recent_archived
+    assert not mcp.items("yi_session_list", workspace=workspace, archived=True, since="2099-01-01")
+    mcp.rejected("yi_session_list", since="not-a-time", reason="无法解析 since")
+    message, = mcp.items("yi_session_read", id=target, limit=1, since="1d")
     assert message["role"] == "assistant" and message["text"].endswith(forwarded), message
+    assert message.get("timestamp"), message
+    assert not mcp.items("yi_session_read", id=target, since="2099-01-01")
 
     trace = [json.loads(line) for line in (fixture / f"{target}.jsonl").read_text(encoding="utf-8").splitlines()]
     wire_prompts = [event["request"]["params"]["prompt"][0]["text"] for event in trace
@@ -388,6 +403,8 @@ def check_group(mcp, yi, fixture, workspace, scratch, group_id, first, second, o
     for tool in ("yi_group_show", "yi_group_read"):
         mcp.rejected(tool, group_id=other_group, reason="只能访问自己所在的群聊")
     mcp.rejected("yi_group_send", group_id=other_group, text="跨群发送", reason="只能访问自己所在的群聊")
+    mcp.rejected("yi_group_create", name="群成员建群", agent="antigravity", reason="群成员会话")
+    mcp.rejected("yi_group_add", group_id=group_id, agent="antigravity", reason="群成员会话")
     mcp.rejected("yi_group_send", group_id=group_id, to=second, text="成员空闲时发送", reason="当前群聊轮次内")
     mcp.rejected("yi_session_read", id=second, reason="群成员会话请通过 group 命令访问")
     mcp.rejected("yi_session_send", id=second, text="绕过群聊发送", reason="群成员会话请通过 group 命令访问")
@@ -502,10 +519,32 @@ def main():
                 mcp.rejected("yi_skill_read", name="missing-mcp-smoke-skill")
                 check_sessions(mcp, yi, fixture, workspace, source, scratch)
                 check_memory_bot(mcp, workspace, bot, bot_text, source)
-                assert mcp.items("yi_group_list", workspace=workspace) == []
-                for tool in ("yi_group_show", "yi_group_read"):
-                    mcp.rejected(tool, group_id=group_id, reason="只能访问自己所在的群聊")
-                mcp.rejected("yi_group_send", group_id=group_id, text="群外发送", reason="只能访问自己所在的群聊")
+                listed_groups = {row["group_id"] for row in mcp.items("yi_group_list", workspace=workspace)}
+                assert {group_id, other_group}.issubset(listed_groups), listed_groups
+                created_group = mcp.call(
+                    "yi_group_create",
+                    name="MCP 托管建群",
+                    agent="antigravity",
+                    member="主",
+                    host=True,
+                    model="deep",
+                )
+                managed_group = created_group["group_id"]
+                assert created_group["config"][0]["current"] == "deep", created_group
+                added_member = mcp.call(
+                    "yi_group_add",
+                    group_id=managed_group,
+                    agent="antigravity",
+                    member="副",
+                    model="fast",
+                )
+                assert added_member["config"][0]["current"] == "fast", added_member
+                shown_managed = mcp.call("yi_group_show", group_id=managed_group)
+                assert shown_managed["host"] == created_group["member_id"] and shown_managed["member_count"] == 2, shown_managed
+                sent_managed = mcp.call("yi_group_send", group_id=managed_group, text="@讨论 托管会话开题")
+                assert yi("group", "wait", managed_group, sent_managed["round_id"], "--timeout", "8")["state"] == "completed"
+                assert mcp.items("yi_group_read", group_id=managed_group, limit=1)[0]["id"] == sent_managed["round_id"]
+                yi("group", "delete", managed_group, "--confirm")
 
             with open_mcp(cli, root, env, workspace, first) as mcp:
                 check_identity(mcp, yi, workspace, first)

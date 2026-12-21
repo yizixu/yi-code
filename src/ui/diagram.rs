@@ -8,12 +8,20 @@ use mermaid_rs_renderer::{
 };
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, LazyLock, Mutex},
+    sync::{
+        Arc, LazyLock, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    thread::ThreadId,
 };
 
 const MAX_DIAGRAM_BYTES: usize = 32 * 1024;
-const MAX_CACHED_DIAGRAMS: usize = 64;
+const MAX_CACHED_DIAGRAMS: usize = 256;
 const DIAGRAM_NODE_NAME: &str = "mermaid-diagram";
+
+static MAIN_THREAD_ID: OnceLock<ThreadId> = OnceLock::new();
+static LAST_DARK_THEME: AtomicBool = AtomicBool::new(true);
+static CACHE_TICK: AtomicU64 = AtomicU64::new(1);
 
 pub(super) fn register(extensions: MarkdownExtensions) -> MarkdownExtensions {
     extensions
@@ -25,6 +33,7 @@ pub(super) fn register(extensions: MarkdownExtensions) -> MarkdownExtensions {
 /// on a background thread so UI layout hits the cache instead of rasterizing synchronously.
 /// Renders from the last block backwards so bottom-most visible diagrams warm up first.
 pub(super) fn prewarm_markdown(text: &str, dark: bool) {
+    LAST_DARK_THEME.store(dark, Ordering::Relaxed);
     let mut blocks: Vec<String> = Vec::new();
     let mut lines = text.lines();
     while let Some(line) = lines.next() {
@@ -36,21 +45,30 @@ pub(super) fn prewarm_markdown(text: &str, dark: bool) {
         } else {
             continue;
         };
-        let fence_len = trimmed.bytes().take_while(|&b| b == fence_char as u8).count();
+        let fence_len = trimmed
+            .bytes()
+            .take_while(|&b| b == fence_char as u8)
+            .count();
         let lang = trimmed[fence_len..].trim();
         let lang_token = lang.split_whitespace().next().unwrap_or("");
         let mut body = String::new();
+        let mut closed = false;
         for body_line in lines.by_ref() {
             let b_trim = body_line.trim_start();
-            if b_trim.bytes().take_while(|&b| b == fence_char as u8).count() >= fence_len
+            if b_trim
+                .bytes()
+                .take_while(|&b| b == fence_char as u8)
+                .count()
+                >= fence_len
                 && b_trim[fence_len..].trim().is_empty()
             {
+                closed = true;
                 break;
             }
             body.push_str(body_line);
             body.push('\n');
         }
-        if let Some(mermaid) = normalize_diagram_source(lang_token, &body) {
+        if closed && let Some(mermaid) = normalize_diagram_source(lang_token, &body) {
             blocks.push(mermaid);
         }
     }
@@ -78,7 +96,10 @@ struct CacheKey {
 #[derive(Clone)]
 enum CacheEntry {
     Pending,
-    Ready(Option<Arc<RenderedDiagram>>),
+    Ready {
+        diagram: Option<Arc<RenderedDiagram>>,
+        last_used: u64,
+    },
 }
 
 static RENDER_CACHE: LazyLock<Mutex<HashMap<CacheKey, CacheEntry>>> =
@@ -90,6 +111,10 @@ struct DiagramNotifierGlobal(Entity<DiagramNotifier>);
 impl Global for DiagramNotifierGlobal {}
 
 pub(super) fn notifier(cx: &mut App) -> Entity<DiagramNotifier> {
+    let _ = MAIN_THREAD_ID.set(std::thread::current().id());
+    if let Some(theme) = cx.try_global::<gpui::component::theme::Theme>() {
+        LAST_DARK_THEME.store(theme.is_dark(), Ordering::Relaxed);
+    }
     if let Some(global) = cx.try_global::<DiagramNotifierGlobal>() {
         return global.0.clone();
     }
@@ -107,18 +132,66 @@ pub(super) fn contains_diagram_fence(text: &str) -> bool {
         || text.contains("~~~flow")
 }
 
+fn strip_blockquote_prefix(mut line: &str) -> &str {
+    loop {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix('>') {
+            line = rest;
+        } else {
+            return trimmed;
+        }
+    }
+}
+
+/// Returns true only when `source` is a complete, closed fenced code block.
+/// While a reply is streaming an unclosed ```mermaid block, keeping it as a plain
+/// code block prevents violent per-token height jumps and cache thrashing.
+fn is_closed_code_fence(source: &str) -> bool {
+    let mut lines = source.lines().filter(|l| !l.trim().is_empty());
+    let Some(first) = lines.next() else {
+        return false;
+    };
+    let Some(last) = lines.last() else {
+        return false;
+    };
+    let open = strip_blockquote_prefix(first);
+    let fence_ch = if open.starts_with("```") {
+        b'`'
+    } else if open.starts_with("~~~") {
+        b'~'
+    } else {
+        return false;
+    };
+    let open_len = open.bytes().take_while(|&b| b == fence_ch).count();
+    let close = strip_blockquote_prefix(last);
+    let close_len = close.bytes().take_while(|&b| b == fence_ch).count();
+    close_len >= open_len && close[close_len..].trim().is_empty()
+}
+
 fn parse_diagram_block(node: &Node, cx: &MarkdownParseContext<'_>) -> Option<MarkdownNode> {
     let Node::Code(code) = node else {
         return None;
     };
     let lang = code.lang.as_deref()?.trim();
+    let source = cx.node_source(node)?;
+    if !is_closed_code_fence(source) {
+        return None;
+    }
     let mermaid = normalize_diagram_source(lang, &code.value)?;
-    // Validate syntax during parse so incomplete/streaming blocks stay as normal code blocks.
+    // Validate syntax so invalid blocks stay as normal code blocks.
     let parsed = parse_mermaid(&mermaid).ok()?;
     if !graph_has_content(&parsed.graph) {
         return None;
     }
-    let source = cx.node_source(node).unwrap_or(&code.value);
+    // When running inside TextViewState's background parser thread, rasterize right away
+    // so the UI transitions directly from code block to finished image without a placeholder flash.
+    if MAIN_THREAD_ID
+        .get()
+        .is_some_and(|&main| std::thread::current().id() != main)
+    {
+        let dark = LAST_DARK_THEME.load(Ordering::Relaxed);
+        let _ = render_mermaid_image(&mermaid, dark);
+    }
     Some(MarkdownNode::new(DIAGRAM_NODE_NAME, DiagramSource { mermaid }).text(source.to_owned()))
 }
 
@@ -165,9 +238,7 @@ fn looks_like_mermaid_header(source: &str) -> bool {
             continue;
         }
         let lower = line.to_ascii_lowercase();
-        return lower.starts_with("flowchart")
-            || lower.starts_with("graph ")
-            || lower == "graph";
+        return lower.starts_with("flowchart") || lower.starts_with("graph ") || lower == "graph";
     }
     false
 }
@@ -343,12 +414,33 @@ fn render_mermaid_uncached(mermaid: &str, dark: bool) -> Option<Arc<RenderedDiag
     .flatten()
 }
 
+fn next_cache_tick() -> u64 {
+    CACHE_TICK.fetch_add(1, Ordering::Relaxed)
+}
+
 fn store_rendered(key: CacheKey, rendered: Option<Arc<RenderedDiagram>>) {
     if let Ok(mut cache) = RENDER_CACHE.lock() {
-        if cache.len() >= MAX_CACHED_DIAGRAMS {
-            cache.retain(|_, entry| matches!(entry, CacheEntry::Pending));
+        if !cache.contains_key(&key) && cache.len() >= MAX_CACHED_DIAGRAMS {
+            // Evict only the single least-recently-used Ready entry so visible diagrams never flash.
+            let oldest = cache
+                .iter()
+                .filter_map(|(k, v)| match v {
+                    CacheEntry::Ready { last_used, .. } => Some((k.clone(), *last_used)),
+                    CacheEntry::Pending => None,
+                })
+                .min_by_key(|(_, ts)| *ts)
+                .map(|(k, _)| k);
+            if let Some(evict_key) = oldest {
+                cache.remove(&evict_key);
+            }
         }
-        cache.insert(key, CacheEntry::Ready(rendered));
+        cache.insert(
+            key,
+            CacheEntry::Ready {
+                diagram: rendered,
+                last_used: next_cache_tick(),
+            },
+        );
     }
 }
 
@@ -357,10 +449,11 @@ fn render_mermaid_image(mermaid: &str, dark: bool) -> Option<Arc<RenderedDiagram
         mermaid: mermaid.to_owned(),
         dark,
     };
-    if let Ok(cache) = RENDER_CACHE.lock()
-        && let Some(CacheEntry::Ready(cached)) = cache.get(&key)
+    if let Ok(mut cache) = RENDER_CACHE.lock()
+        && let Some(CacheEntry::Ready { diagram, last_used }) = cache.get_mut(&key)
     {
-        return cached.clone();
+        *last_used = next_cache_tick();
+        return diagram.clone();
     }
     let rendered = render_mermaid_uncached(mermaid, dark);
     store_rendered(key, rendered.clone());
@@ -374,6 +467,7 @@ fn render_diagram_block(node: &MarkdownNode, _: &mut Window, cx: &mut App) -> An
     let (dark, card_bg, border_color, muted_fg) =
         if let Some(theme) = cx.try_global::<gpui::component::theme::Theme>() {
             let dark = theme.is_dark();
+            LAST_DARK_THEME.store(dark, Ordering::Relaxed);
             let card_bg = if dark {
                 theme.secondary.opacity(0.45)
             } else {
@@ -394,8 +488,15 @@ fn render_diagram_block(node: &MarkdownNode, _: &mut Window, cx: &mut App) -> An
     };
     let cached = {
         let mut cache = RENDER_CACHE.lock().ok();
-        match cache.as_ref().and_then(|map| map.get(&key).cloned()) {
-            Some(entry) => Some(entry),
+        match cache.as_deref_mut().and_then(|map| map.get_mut(&key)) {
+            Some(CacheEntry::Ready { diagram, last_used }) => {
+                *last_used = next_cache_tick();
+                Some(CacheEntry::Ready {
+                    diagram: diagram.clone(),
+                    last_used: *last_used,
+                })
+            }
+            Some(CacheEntry::Pending) => Some(CacheEntry::Pending),
             None => {
                 if let Some(map) = cache.as_deref_mut() {
                     map.insert(key.clone(), CacheEntry::Pending);
@@ -405,7 +506,10 @@ fn render_diagram_block(node: &MarkdownNode, _: &mut Window, cx: &mut App) -> An
         }
     };
     match cached {
-        Some(CacheEntry::Ready(Some(rendered))) => div()
+        Some(CacheEntry::Ready {
+            diagram: Some(rendered),
+            ..
+        }) => div()
             .w_full()
             .my_2()
             .p_3()
@@ -423,7 +527,9 @@ fn render_diagram_block(node: &MarkdownNode, _: &mut Window, cx: &mut App) -> An
                     .aspect_ratio(rendered.width / rendered.height),
             )
             .into_any_element(),
-        Some(CacheEntry::Ready(None)) => node.as_text().to_owned().into_any_element(),
+        Some(CacheEntry::Ready { diagram: None, .. }) => {
+            node.as_text().to_owned().into_any_element()
+        }
         Some(CacheEntry::Pending) => diagram_placeholder(card_bg, border_color, muted_fg),
         None => {
             let mermaid = source.mermaid.clone();
@@ -498,6 +604,11 @@ mod tests {
         let md_empty = "```mermaid\nflowchart TD\n```";
         let blocks = parse_markdown(md_empty, ext.clone()).unwrap();
         assert!(!matches!(blocks.as_slice(), [BlockNode::Custom { .. }]));
+
+        // Unclosed streaming fences must stay as plain code blocks so streaming never flickers.
+        let md_streaming = "```mermaid\nflowchart TD\n    A[开始] --> B[处理中]";
+        let blocks = parse_markdown(md_streaming, ext.clone()).unwrap();
+        assert!(matches!(blocks.as_slice(), [BlockNode::CodeBlock(_)]));
     }
 
     #[test]
@@ -540,7 +651,8 @@ mod tests {
     fn flowchart_block_renders_inside_markdown_preview(cx: &mut TestAppContext) {
         cx.update(gpui::base::init);
         let ext = Arc::new(extensions());
-        let md = "```mermaid\nflowchart TD\n    A[需求确认] --> B[实现方案]\n    B --> C[单元测试]\n```";
+        let md =
+            "```mermaid\nflowchart TD\n    A[需求确认] --> B[实现方案]\n    B --> C[单元测试]\n```";
         let mut blocks = parse_markdown(md, ext.clone()).unwrap();
         assert_eq!(blocks.len(), 1);
         let block = blocks.remove(0);

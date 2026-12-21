@@ -34,6 +34,11 @@ pub enum Command {
     NewWorkspace(usize, String, Checkout),
     EditWorkspace(String, String, Checkout),
     DeleteWorkspace(String),
+    CleanMergedWorkspace {
+        id: String,
+        branch: String,
+        base_branch: String,
+    },
     NewSession(usize, usize, Agent),
     SaveGlobalBot(Bot),
     DeleteGlobalBot(uuid::Uuid),
@@ -54,6 +59,7 @@ pub enum Command {
     Discard(String, git::Change),
     DiscardBatch(String, Vec<git::Change>),
     CheckoutBranch(String, String, bool),
+    CheckoutRemoteBranch(String, String),
     GitFetch(String),
     GitPull(String),
     GitPush(String),
@@ -62,6 +68,7 @@ pub enum Command {
     #[cfg_attr(not(test), allow(dead_code))]
     Commit(git::Review, String),
     QuickCommit(String, String),
+    UndoCommit(String),
     Archive(String, bool),
     ArchiveSessions(Vec<String>, bool),
     ArchiveWithResults {
@@ -93,7 +100,10 @@ pub struct View {
     pub is_git: bool,
     pub branch: String,
     pub sync: git::SyncStatus,
+    pub can_undo_commit: bool,
+    pub undone_commit_message: Option<String>,
     pub branches: Vec<String>,
+    pub remote_branches: Vec<git::RemoteBranch>,
     pub commits: Vec<git::CommitSummary>,
     pub files: Vec<git::Change>,
     pub file_stats: HashMap<git::Change, (usize, usize)>,
@@ -135,12 +145,15 @@ impl Backend {
                 | Command::Discard(..)
                 | Command::DiscardBatch(..)
                 | Command::CheckoutBranch(..)
+                | Command::CheckoutRemoteBranch(..)
                 | Command::GitFetch(_)
                 | Command::GitPull(_)
                 | Command::GitPush(_)
                 | Command::Commit(..)
                 | Command::QuickCommit(..)
+                | Command::UndoCommit(_)
         );
+        self.view.undone_commit_message = None;
         let result = self.apply(cmd);
         let workspace_changed = self.view.library.workspace().map(|w| &w.id)
             != self.store.library.workspace().map(|w| &w.id)
@@ -179,7 +192,9 @@ impl Backend {
             self.view.git_error.clear();
             self.view.branch.clear();
             self.view.sync = git::SyncStatus::default();
+            self.view.can_undo_commit = false;
             self.view.branches.clear();
+            self.view.remote_branches.clear();
             self.view.commits.clear();
             self.view.head.clear();
             self.view.files.clear();
@@ -247,6 +262,45 @@ impl Backend {
                 self.store.delete_workspace(&id)?;
                 self.local();
                 self.set_notice("工作区已删除");
+            }
+            Command::CleanMergedWorkspace {
+                id,
+                branch,
+                base_branch: _,
+            } => {
+                let Some((p, w)) = self.store.library.workspace_index(&id) else {
+                    return Ok(());
+                };
+                let project = &self.store.library.projects[p];
+                let workspace = &project.workspaces[w];
+                let Some(worktree_path) = workspace.worktree.clone() else {
+                    return Ok(());
+                };
+                if !project.is_git() || !worktree_path.is_dir() {
+                    return Ok(());
+                }
+                let Some(info) = git::merged_branch_info(&worktree_path) else {
+                    return Ok(());
+                };
+                if info.branch != branch || !info.clean {
+                    return Ok(());
+                }
+                let project_dir = project.dir.clone();
+                let managed = self.store.is_managed_worktree(&worktree_path);
+                let shared_worktree = self
+                    .store
+                    .library
+                    .projects
+                    .iter()
+                    .flat_map(|proj| proj.workspaces.iter())
+                    .any(|other| {
+                        other.id != id && other.worktree.as_deref() == Some(worktree_path.as_path())
+                    });
+                self.store.delete_workspace(&id)?;
+                self.local();
+                if managed && !shared_worktree {
+                    let _ = git::remove_worktree(&project_dir, &worktree_path, Some(&info.branch));
+                }
             }
             Command::NewSession(project, workspace, agent) => {
                 self.store.new_session(project, workspace, agent)?
@@ -359,6 +413,16 @@ impl Backend {
                     format!("已切换到分支 · {}", branch.trim())
                 });
             }
+            Command::CheckoutRemoteBranch(slug, remote_branch) => {
+                self.view.notice.clear();
+                let dir = self.checked_git_dir(&slug)?;
+                let local_branch = git::checkout_remote_branch(&dir, &remote_branch)?;
+                self.set_notice(format!(
+                    "已检出远程分支 {} · 当前分支 {}",
+                    remote_branch.trim(),
+                    local_branch
+                ));
+            }
             Command::GitFetch(slug) => {
                 self.view.notice.clear();
                 let dir = self.checked_git_dir(&slug)?;
@@ -400,6 +464,13 @@ impl Backend {
                 let dir = self.checked_git_dir(&slug)?;
                 let review = git::review(&dir)?;
                 self.set_notice(format!("已提交 · {}", git::commit(&review, &message)?));
+            }
+            Command::UndoCommit(slug) => {
+                self.view.notice.clear();
+                let dir = self.checked_git_dir(&slug)?;
+                let undone = git::undo_last_commit(&dir)?;
+                self.view.undone_commit_message = Some(undone.message);
+                self.set_notice(format!("已撤销提交 · {}", undone.summary));
             }
             Command::Archive(slug, archived) => {
                 self.store.archive(&slug, archived)?;
@@ -500,7 +571,9 @@ impl Backend {
         v.git_error.clear();
         v.branch.clear();
         v.sync = git::SyncStatus::default();
+        v.can_undo_commit = false;
         v.branches.clear();
+        v.remote_branches.clear();
         v.commits.clear();
         v.head.clear();
         v.files.clear();
@@ -514,7 +587,9 @@ impl Backend {
         let result = (|| -> Result<()> {
             v.branch = git::branch(dir)?;
             v.sync = git::sync_status(dir);
+            v.can_undo_commit = git::can_undo_commit_with_sync(dir, &v.sync);
             v.branches = git::branches(dir).unwrap_or_default();
+            v.remote_branches = git::remote_branches(dir).unwrap_or_default();
             v.commits = git::recent_commits(dir, 12).unwrap_or_default();
             v.head = git::head_summary(dir)?;
             v.files = git::changes(dir)?;

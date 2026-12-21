@@ -25,6 +25,14 @@ impl HelperResult {
         command::read_json(&path).context("无法读取已归档的协助结果")
     }
 
+    pub fn modified_at(root: &Path, slug: &str) -> Option<chrono::DateTime<chrono::Local>> {
+        let path = root
+            .join("library/helper-results")
+            .join(Self::file_name(slug).ok()?);
+        let modified = fs::metadata(path).ok()?.modified().ok()?;
+        Some(chrono::DateTime::<chrono::Local>::from(modified))
+    }
+
     pub fn remove(root: &Path, slug: &str) -> Result<()> {
         let path = root
             .join("library/helper-results")

@@ -207,9 +207,25 @@ fn live_status_str(
     }
 }
 
+fn snapshot_has_model(snapshot: &Value) -> bool {
+    snapshot.as_array().is_some_and(|items| {
+        items
+            .iter()
+            .any(|item| item.get("category").and_then(Value::as_str) == Some("model"))
+    })
+}
+
 impl Chats {
     pub(in crate::ui) fn cache_provider_config(&mut self, agent: Agent, snapshot: Value) {
         if snapshot.as_array().is_some_and(|items| !items.is_empty()) {
+            if !snapshot_has_model(&snapshot)
+                && self
+                    .provider_configs
+                    .get(&agent)
+                    .is_some_and(snapshot_has_model)
+            {
+                return;
+            }
             self.provider_configs.insert(agent, snapshot);
         }
     }
@@ -219,6 +235,7 @@ impl Chats {
         library: &Library,
         agent: Agent,
     ) -> Option<Value> {
+        let mut fallback = None;
         for task in library
             .sessions()
             .filter(|task| !task.archived && task.agent == agent)
@@ -228,11 +245,19 @@ impl Chats {
             {
                 let snapshot = chat_config_json(chat);
                 if snapshot.as_array().is_some_and(|items| !items.is_empty()) {
-                    return Some(snapshot);
+                    if snapshot_has_model(&snapshot) {
+                        return Some(snapshot);
+                    }
+                    fallback.get_or_insert(snapshot);
                 }
             }
         }
-        self.provider_configs.get(&agent).cloned()
+        if let Some(cached) = self.provider_configs.get(&agent)
+            && snapshot_has_model(cached)
+        {
+            return Some(cached.clone());
+        }
+        fallback.or_else(|| self.provider_configs.get(&agent).cloned())
     }
 
     pub(in crate::ui) fn session_offline(&self, slug: &str) -> bool {
@@ -380,8 +405,15 @@ impl Workspace {
         }) {
             return true;
         }
-        if !self.cli_host && task(&self.view).is_some_and(|current| current.slug == slug) {
-            return !self.chats.input.read(cx).value().trim().is_empty();
+        if !self.cli_host
+            && let Some(surface) = self.surface_for_slug(slug)
+        {
+            return !self
+                .chat_surface_input(surface)
+                .read(cx)
+                .value()
+                .trim()
+                .is_empty();
         }
         self.ui_state
             .drafts
@@ -397,6 +429,24 @@ impl Workspace {
             .ok()
             .and_then(|queues| queues.get(slug))
             .map_or(0, VecDeque::len)
+    }
+
+    pub(in crate::ui) fn session_updated_at(
+        &self,
+        task: &Conversation,
+    ) -> Option<chrono::DateTime<chrono::Local>> {
+        if let Some(time) = self.chats.last_activity_at(&task.slug) {
+            return Some(time);
+        }
+        if let Some(dir) = self.chats.session_cache_path()
+            && let Some(time) = super::cache::file_modified_at(dir, &task.slug)
+        {
+            return Some(time);
+        }
+        if task.archived && task.helper_for.is_some() {
+            return HelperResult::modified_at(&self.ui_state_dir, &task.slug);
+        }
+        None
     }
 
     pub(in crate::ui) fn cli_session(
@@ -429,6 +479,7 @@ impl Workspace {
             "has_draft": self.session_has_draft(&task.slug, cx),
             "status": if task.archived { "archived" } else { status },
             "closed": task.closed, "draft": task.draft,
+            "updated_at": self.session_updated_at(task).map(|time| time.to_rfc3339()),
             "error": chat.and_then(|chat| chat.error.as_ref().or(chat.queue_error.as_ref())),
         })
     }
@@ -500,33 +551,154 @@ impl Workspace {
     }
 }
 
+pub(super) struct RawMessage<'a> {
+    pub(super) is_user: bool,
+    pub(super) text: &'a str,
+    pub(super) timestamp: Option<chrono::DateTime<chrono::Local>>,
+}
+
+pub(super) fn format_recent_messages(
+    messages: Vec<RawMessage<'_>>,
+    limit: usize,
+    since: Option<chrono::DateTime<chrono::Local>>,
+) -> Vec<Value> {
+    let mut resolved: Vec<(&RawMessage<'_>, Option<chrono::DateTime<chrono::Local>>)> =
+        Vec::with_capacity(messages.len());
+    let mut start = 0;
+    while start < messages.len() {
+        let mut end = start + 1;
+        while end < messages.len() && !messages[end].is_user {
+            end += 1;
+        }
+        let group = &messages[start..end];
+        let user_ts = group
+            .first()
+            .filter(|msg| msg.is_user)
+            .and_then(|msg| msg.timestamp);
+        let agent_ts = group
+            .iter()
+            .rev()
+            .filter(|msg| !msg.is_user)
+            .find_map(|msg| msg.timestamp);
+        for msg in group {
+            let effective_ts = msg.timestamp.or(agent_ts).or(user_ts);
+            resolved.push((msg, effective_ts));
+        }
+        start = end;
+    }
+
+    let limit = limit.clamp(1, 100);
+    let mut formatted: Vec<Value> = resolved
+        .into_iter()
+        .rev()
+        .filter(|(_, ts)| match since {
+            Some(cutoff) => ts.is_some_and(|time| time >= cutoff),
+            None => true,
+        })
+        .take(limit)
+        .map(|(msg, ts)| {
+            let truncated = msg.text.chars().nth(25_000).is_some();
+            let text = if truncated {
+                msg.text.chars().take(25_000).collect::<String>()
+            } else {
+                msg.text.to_owned()
+            };
+            let mut item = json!({
+                "role": if msg.is_user { "user" } else { "assistant" },
+                "text": text,
+                "truncated": truncated,
+            });
+            if let Some(time) = ts {
+                item["timestamp"] = json!(time.to_rfc3339());
+            }
+            item
+        })
+        .collect();
+    formatted.reverse();
+    formatted
+}
+
+pub(in crate::ui) fn filter_saved_messages(
+    messages: Vec<Value>,
+    limit: usize,
+    since: Option<chrono::DateTime<chrono::Local>>,
+) -> Vec<Value> {
+    let mut filtered: Vec<Value> = match since {
+        Some(cutoff) => messages
+            .into_iter()
+            .filter(|item| {
+                item.get("timestamp")
+                    .and_then(Value::as_str)
+                    .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+                    .map(|time| time.with_timezone(&chrono::Local))
+                    .is_some_and(|time| time >= cutoff)
+            })
+            .collect(),
+        None => messages,
+    };
+    let start = filtered.len().saturating_sub(limit.clamp(1, 100));
+    filtered.split_off(start)
+}
+
 impl Chats {
-    pub(in crate::ui) fn cli_read(&self, id: &str, limit: usize) -> Result<Value> {
-        let chat = self
-            .tasks
-            .get(id)
-            .context("会话历史尚未加载，请先执行 session connect")?;
+    pub(in crate::ui) fn cli_read_loaded(
+        &self,
+        id: &str,
+        limit: usize,
+        since: Option<chrono::DateTime<chrono::Local>>,
+    ) -> Result<Option<Value>> {
+        let Some(chat) = self.tasks.get(id) else {
+            return Ok(None);
+        };
         ensure!(!chat.phase.is_opening(), "会话正在连接或加载历史");
-        Ok(Value::Array(Self::recent_messages(chat, limit)))
+        if chat.entries.is_empty() && !chat.showing_cache && chat.phase == Phase::Offline {
+            return Ok(None);
+        }
+        Ok(Some(Value::Array(Self::recent_messages_since(
+            chat, limit, since,
+        ))))
+    }
+
+    pub(in crate::ui) fn read_cached_messages(
+        cache_dir: &std::path::Path,
+        slug: &str,
+        expected_session: Option<&agent_client_protocol::v1::schema::SessionId>,
+        limit: usize,
+        since: Option<chrono::DateTime<chrono::Local>>,
+    ) -> Option<Value> {
+        super::cache::load_for_read(cache_dir, slug, expected_session)
+            .map(|cached| Value::Array(cached.recent_messages(limit, since)))
     }
 
     fn recent_messages(chat: &Chat, limit: usize) -> Vec<Value> {
-        let mut messages: Vec<_> = chat
+        Self::recent_messages_since(chat, limit, None)
+    }
+
+    fn recent_messages_since(
+        chat: &Chat,
+        limit: usize,
+        since: Option<chrono::DateTime<chrono::Local>>,
+    ) -> Vec<Value> {
+        let raw = chat
             .entries
             .iter()
-            .rev()
-            .filter_map(|entry| match entry {
-                Entry::Message(role, _, text, _) => Some(json!({
-                    "role": if *role == RoleInChat::User { "user" } else { "assistant" },
-                    "text": text.chars().take(25_000).collect::<String>(),
-                    "truncated": text.chars().nth(25_000).is_some(),
-                })),
+            .enumerate()
+            .filter_map(|(idx, entry)| match entry {
+                Entry::Message(role, _, text, details) if *role != RoleInChat::Thought => {
+                    let timestamp = details
+                        .as_ref()
+                        .and_then(|d| d.ended_at)
+                        .or_else(|| chat.turn_timings.get(&idx).and_then(|d| d.ended_at));
+                    Some(RawMessage {
+                        is_user: *role == RoleInChat::User,
+                        text: text.as_str(),
+                        timestamp,
+                    })
+                }
                 _ => None,
             })
-            .take(limit.clamp(1, 100))
             .collect();
-        messages.reverse();
-        messages
+        format_recent_messages(raw, limit, since)
     }
 
     pub(in crate::ui) fn cli_reply_status(&self, id: &str, message: Uuid) -> Result<Value> {
@@ -754,6 +926,7 @@ impl Workspace {
                     .as_ref()
                     .is_ok_and(|queues| queues.awaiting_callbacks(slug))
                 || task(&self.view).is_some_and(|current| current.slug == *slug)
+                || self.panels.active_side_chat.as_deref() == Some(slug.as_str())
                 || self.session_archive_blocker(slug, cx).is_some()
             {
                 continue;
@@ -824,8 +997,9 @@ impl Workspace {
                         && chat.attachment_import.is_none()
                 })
                 && self.ui_state.drafts.get(&slug).is_none_or(String::is_empty)
-                && !(task(&self.view).is_some_and(|task| task.slug == slug)
-                    && !self.chats.input.read(cx).value().is_empty());
+                && !self.surface_for_slug(&slug).is_some_and(|surface| {
+                    !self.chat_surface_input(surface).read(cx).value().is_empty()
+                });
             if !can_delete {
                 let _ = reply.send(Err(error));
                 continue;
@@ -1120,5 +1294,33 @@ mod tests {
             .to_string();
         assert!(missing.contains("可选值"));
         assert!(missing.contains("auto/gpt-6.2-sol"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn provider_config_cache_does_not_overwrite_models_with_mode_only_snapshot() {
+        let full = serde_json::json!([
+            {
+                "key": "model",
+                "current": "gemini-4-neon",
+                "category": "model",
+                "options": [{"value": "gemini-4-neon", "label": "Gemini 4 Neon"}]
+            },
+            {
+                "key": "mode",
+                "current": "full-access",
+                "category": "mode",
+                "options": [{"value": "full-access", "label": "Full access"}]
+            }
+        ]);
+        let mode_only = serde_json::json!([
+            {
+                "key": "mode",
+                "current": "full-access",
+                "category": "mode",
+                "options": [{"value": "full-access", "label": "Full access"}]
+            }
+        ]);
+        assert!(super::snapshot_has_model(&full));
+        assert!(!super::snapshot_has_model(&mode_only));
     }
 }

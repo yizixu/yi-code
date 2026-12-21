@@ -1612,7 +1612,10 @@ mod tests {
         // add prepends: [第三条, 第二条, 第一条]
         let doc = store.load(&scope).unwrap();
         assert_eq!(
-            doc.entries.iter().map(|e| e.content.as_str()).collect::<Vec<_>>(),
+            doc.entries
+                .iter()
+                .map(|e| e.content.as_str())
+                .collect::<Vec<_>>(),
             vec!["第三条", "第二条", "第一条"]
         );
 
@@ -1620,7 +1623,11 @@ mod tests {
         store.reorder(&scope, &doc.entries[0], 2).unwrap();
         let after = store.load(&scope).unwrap();
         assert_eq!(
-            after.entries.iter().map(|e| e.content.as_str()).collect::<Vec<_>>(),
+            after
+                .entries
+                .iter()
+                .map(|e| e.content.as_str())
+                .collect::<Vec<_>>(),
             vec!["第二条", "第一条", "第三条"]
         );
         assert_eq!(
@@ -1632,7 +1639,10 @@ mod tests {
         store.reorder(&scope, &after.entries[2], 0).unwrap();
         let back = store.load(&scope).unwrap();
         assert_eq!(
-            back.entries.iter().map(|e| e.content.as_str()).collect::<Vec<_>>(),
+            back.entries
+                .iter()
+                .map(|e| e.content.as_str())
+                .collect::<Vec<_>>(),
             vec!["第三条", "第二条", "第一条"]
         );
     }

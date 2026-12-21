@@ -1,15 +1,28 @@
 use anyhow::{Context, Result, bail, ensure};
-use std::ffi::OsStr;
+use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA, NO_ERROR};
+use windows_sys::Win32::NetworkManagement::IpHelper::{
+    GetExtendedTcpTable, MIB_TCP_STATE_LISTEN, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID,
+    MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
+};
+use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
-    QueryInformationJobObject, SetInformationJobObject,
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_PROCESS_ID_LIST,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
+    JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation, QueryInformationJobObject,
+    SetInformationJobObject,
+};
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 
 pub fn executable(name: &str) -> Result<PathBuf> {
@@ -237,8 +250,7 @@ pub fn pi_npm_entry(prefix: &Path) -> PathBuf {
 }
 
 pub fn pi_npm_package_healthy(prefix: &Path) -> bool {
-    pi_npm_entry(prefix).is_file()
-        && pi_npm_package_dir(prefix).join("package.json").is_file()
+    pi_npm_entry(prefix).is_file() && pi_npm_package_dir(prefix).join("package.json").is_file()
 }
 
 pub fn pi_npm_prefix() -> Result<PathBuf> {
@@ -249,10 +261,7 @@ pub fn pi_npm_prefix() -> Result<PathBuf> {
         return Ok(prefix.to_path_buf());
     }
     let prefix = npm_global_prefix()?;
-    ensure!(
-        pi_npm_package_healthy(&prefix),
-        "找不到完整的 Pi npm 安装"
-    );
+    ensure!(pi_npm_package_healthy(&prefix), "找不到完整的 Pi npm 安装");
     Ok(prefix)
 }
 
@@ -411,4 +420,240 @@ pub fn job_active_processes(job: &OwnedHandle) -> io::Result<u32> {
         return Err(io::Error::last_os_error());
     }
     Ok(info.ActiveProcesses)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ListeningSocket {
+    pub pid: u32,
+    pub addr: IpAddr,
+    pub port: u16,
+}
+
+pub fn job_process_ids(job: &OwnedHandle) -> io::Result<Vec<u32>> {
+    let list_offset = std::mem::offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList);
+    let header_words = list_offset.div_ceil(size_of::<usize>());
+    let mut capacity: usize = 32;
+    for _ in 0..6 {
+        let mut buf = vec![0usize; header_words + capacity];
+        let bytes = u32::try_from(buf.len() * size_of::<usize>())
+            .map_err(|_| io::Error::other("job pid buffer too large"))?;
+        let ok = unsafe {
+            QueryInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectBasicProcessIdList,
+                buf.as_mut_ptr().cast(),
+                bytes,
+                std::ptr::null_mut(),
+            )
+        };
+        let header = unsafe { &*buf.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>() };
+        if ok != 0 {
+            let count = (header.NumberOfProcessIdsInList as usize).min(capacity);
+            let list_ptr = unsafe { buf.as_ptr().cast::<u8>().add(list_offset).cast::<usize>() };
+            let slice = unsafe { std::slice::from_raw_parts(list_ptr, count) };
+            return Ok(slice
+                .iter()
+                .filter_map(|&pid| u32::try_from(pid).ok())
+                .collect());
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(ERROR_MORE_DATA as i32) {
+            capacity = (header.NumberOfAssignedProcesses as usize)
+                .max(capacity.saturating_mul(2))
+                .saturating_add(8);
+            continue;
+        }
+        return Err(err);
+    }
+    Err(io::Error::other("job pid list grew repeatedly"))
+}
+
+pub fn listening_tcp_sockets_for_pids(pids: &HashSet<u32>) -> Vec<ListeningSocket> {
+    if pids.is_empty() {
+        return Vec::new();
+    }
+    let mut sockets = Vec::new();
+    collect_listening_tcp_v4(pids, &mut sockets);
+    collect_listening_tcp_v6(pids, &mut sockets);
+    sockets
+}
+
+fn collect_listening_tcp_v4(pids: &HashSet<u32>, out: &mut Vec<ListeningSocket>) {
+    let mut size: u32 = 0;
+    let first = unsafe {
+        GetExtendedTcpTable(
+            std::ptr::null_mut(),
+            &mut size,
+            0,
+            u32::from(AF_INET),
+            TCP_TABLE_OWNER_PID_LISTENER,
+            0,
+        )
+    };
+    if first != ERROR_INSUFFICIENT_BUFFER || size == 0 {
+        return;
+    }
+    for _ in 0..4 {
+        let mut buf = vec![0u32; (size as usize).div_ceil(size_of::<u32>())];
+        let mut buf_size = (buf.len() * size_of::<u32>()) as u32;
+        let status = unsafe {
+            GetExtendedTcpTable(
+                buf.as_mut_ptr().cast(),
+                &mut buf_size,
+                0,
+                u32::from(AF_INET),
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0,
+            )
+        };
+        if status == ERROR_INSUFFICIENT_BUFFER {
+            size = buf_size.max(size.saturating_mul(2));
+            continue;
+        }
+        if status != NO_ERROR {
+            return;
+        }
+        let table_offset = std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table);
+        let total_bytes = buf.len() * size_of::<u32>();
+        if total_bytes < table_offset {
+            return;
+        }
+        let table = unsafe { &*buf.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>() };
+        let max_rows = (total_bytes - table_offset) / size_of::<MIB_TCPROW_OWNER_PID>();
+        let count = (table.dwNumEntries as usize).min(max_rows);
+        let rows_ptr = unsafe {
+            buf.as_ptr()
+                .cast::<u8>()
+                .add(table_offset)
+                .cast::<MIB_TCPROW_OWNER_PID>()
+        };
+        let rows = unsafe { std::slice::from_raw_parts(rows_ptr, count) };
+        for row in rows {
+            if row.dwState != MIB_TCP_STATE_LISTEN as u32 || !pids.contains(&row.dwOwningPid) {
+                continue;
+            }
+            let port = u16::from_be((row.dwLocalPort & 0xFFFF) as u16);
+            if port == 0 {
+                continue;
+            }
+            let addr = IpAddr::V4(Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes()));
+            out.push(ListeningSocket {
+                pid: row.dwOwningPid,
+                addr,
+                port,
+            });
+        }
+        return;
+    }
+}
+
+fn collect_listening_tcp_v6(pids: &HashSet<u32>, out: &mut Vec<ListeningSocket>) {
+    let mut size: u32 = 0;
+    let first = unsafe {
+        GetExtendedTcpTable(
+            std::ptr::null_mut(),
+            &mut size,
+            0,
+            u32::from(AF_INET6),
+            TCP_TABLE_OWNER_PID_LISTENER,
+            0,
+        )
+    };
+    if first != ERROR_INSUFFICIENT_BUFFER || size == 0 {
+        return;
+    }
+    for _ in 0..4 {
+        let mut buf = vec![0u32; (size as usize).div_ceil(size_of::<u32>())];
+        let mut buf_size = (buf.len() * size_of::<u32>()) as u32;
+        let status = unsafe {
+            GetExtendedTcpTable(
+                buf.as_mut_ptr().cast(),
+                &mut buf_size,
+                0,
+                u32::from(AF_INET6),
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0,
+            )
+        };
+        if status == ERROR_INSUFFICIENT_BUFFER {
+            size = buf_size.max(size.saturating_mul(2));
+            continue;
+        }
+        if status != NO_ERROR {
+            return;
+        }
+        let table_offset = std::mem::offset_of!(MIB_TCP6TABLE_OWNER_PID, table);
+        let total_bytes = buf.len() * size_of::<u32>();
+        if total_bytes < table_offset {
+            return;
+        }
+        let table = unsafe { &*buf.as_ptr().cast::<MIB_TCP6TABLE_OWNER_PID>() };
+        let max_rows = (total_bytes - table_offset) / size_of::<MIB_TCP6ROW_OWNER_PID>();
+        let count = (table.dwNumEntries as usize).min(max_rows);
+        let rows_ptr = unsafe {
+            buf.as_ptr()
+                .cast::<u8>()
+                .add(table_offset)
+                .cast::<MIB_TCP6ROW_OWNER_PID>()
+        };
+        let rows = unsafe { std::slice::from_raw_parts(rows_ptr, count) };
+        for row in rows {
+            if row.dwState != MIB_TCP_STATE_LISTEN as u32 || !pids.contains(&row.dwOwningPid) {
+                continue;
+            }
+            let port = u16::from_be((row.dwLocalPort & 0xFFFF) as u16);
+            if port == 0 {
+                continue;
+            }
+            let addr = IpAddr::V6(Ipv6Addr::from(row.ucLocalAddr));
+            out.push(ListeningSocket {
+                pid: row.dwOwningPid,
+                addr,
+                port,
+            });
+        }
+        return;
+    }
+}
+
+pub fn process_name_for_pid(pid: u32) -> Option<String> {
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if raw.is_null() {
+        return None;
+    }
+    let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let mut buf = vec![0u16; 1024];
+    let mut len = buf.len() as u32;
+    let ok = unsafe { QueryFullProcessImageNameW(handle.as_raw_handle(), 0, buf.as_mut_ptr(), &mut len) };
+    if ok == 0 || len == 0 {
+        return None;
+    }
+    let path = PathBuf::from(OsString::from_wide(&buf[..len as usize]));
+    path.file_stem()
+        .and_then(OsStr::to_str)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn detects_listening_tcp_sockets_for_current_process() {
+        let listener_v4 = TcpListener::bind("127.0.0.1:0").expect("bind ipv4 loopback");
+        let port_v4 = listener_v4.local_addr().unwrap().port();
+        let pids = HashSet::from([std::process::id()]);
+        let sockets = listening_tcp_sockets_for_pids(&pids);
+        assert!(
+            sockets.iter().any(|sock| {
+                sock.pid == std::process::id()
+                    && sock.port == port_v4
+                    && sock.addr == IpAddr::V4(Ipv4Addr::LOCALHOST)
+            }),
+            "expected IPv4 listener on port {port_v4}, got {sockets:?}"
+        );
+        assert!(process_name_for_pid(std::process::id()).is_some());
+    }
 }

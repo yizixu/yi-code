@@ -1,17 +1,23 @@
+use super::LocalService;
 use crate::{
-    command::{assign_job, job_active_processes, process_job},
+    command::{
+        ListeningSocket, assign_job, job_active_processes, job_process_ids,
+        listening_tcp_sockets_for_pids, process_job, process_name_for_pid,
+    },
     terminal::{CELL_H, CELL_W},
 };
 use anyhow::{Context, Result, bail, ensure};
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     io::{Read, Write},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
 };
+use url::Url;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::windows::named_pipe::{ClientOptions, NamedPipeClient, NamedPipeServer},
@@ -35,6 +41,20 @@ const SERVER_TAG_OUTPUT: u8 = 2;
 const SERVER_TAG_EXITED: u8 = 3;
 const SERVER_TAG_DETACHED: u8 = 4;
 const SERVER_TAG_ACTIVITY: u8 = 5;
+const SERVER_TAG_SERVICES: u8 = 6;
+const SERVICE_HINT_TAIL_BYTES: usize = 24 * 1024;
+const EPHEMERAL_PORT_START: u16 = 49_152;
+const IGNORED_SERVICE_PROCESSES: &[&str] = &[
+    "postgres",
+    "mysqld",
+    "mariadbd",
+    "redis-server",
+    "mongod",
+    "sshd",
+    "sqlservr",
+    "epmd",
+    "memcached",
+];
 
 pub fn worker_id() -> Option<Uuid> {
     let mut args = std::env::args_os().skip(1);
@@ -80,15 +100,12 @@ pub(super) enum ClientMsg {
 }
 
 pub(super) enum ServerMsg {
-    History {
-        cols: u16,
-        rows: u16,
-        data: Vec<u8>,
-    },
+    History { cols: u16, rows: u16, data: Vec<u8> },
     Output(Vec<u8>),
     Exited(String),
     Detached,
     Activity(bool),
+    Services(Vec<LocalService>),
 }
 
 pub(super) async fn write_client_msg(
@@ -108,9 +125,7 @@ pub(super) async fn write_client_msg(
     }
 }
 
-pub(super) async fn read_client_msg(
-    reader: &mut (impl AsyncReadExt + Unpin),
-) -> Result<ClientMsg> {
+pub(super) async fn read_client_msg(reader: &mut (impl AsyncReadExt + Unpin)) -> Result<ClientMsg> {
     let (tag, payload) = read_tagged(reader).await?;
     match tag {
         CLIENT_TAG_INPUT => Ok(ClientMsg::Input(payload)),
@@ -143,13 +158,17 @@ pub(super) async fn write_server_msg(
             write_tagged(writer, SERVER_TAG_EXITED, reason.as_bytes()).await
         }
         ServerMsg::Detached => write_tagged(writer, SERVER_TAG_DETACHED, &[]).await,
-        ServerMsg::Activity(busy) => write_tagged(writer, SERVER_TAG_ACTIVITY, &[u8::from(*busy)]).await,
+        ServerMsg::Activity(busy) => {
+            write_tagged(writer, SERVER_TAG_ACTIVITY, &[u8::from(*busy)]).await
+        }
+        ServerMsg::Services(services) => {
+            let payload = serde_json::to_vec(services)?;
+            write_tagged(writer, SERVER_TAG_SERVICES, &payload).await
+        }
     }
 }
 
-pub(super) async fn read_server_msg(
-    reader: &mut (impl AsyncReadExt + Unpin),
-) -> Result<ServerMsg> {
+pub(super) async fn read_server_msg(reader: &mut (impl AsyncReadExt + Unpin)) -> Result<ServerMsg> {
     let (tag, payload) = read_tagged(reader).await?;
     match tag {
         SERVER_TAG_HISTORY => {
@@ -170,6 +189,10 @@ pub(super) async fn read_server_msg(
         SERVER_TAG_ACTIVITY => {
             ensure!(payload.len() == 1, "终端活跃状态长度无效");
             Ok(ServerMsg::Activity(payload[0] != 0))
+        }
+        SERVER_TAG_SERVICES => {
+            let services = serde_json::from_slice(&payload).context("终端服务数据无效")?;
+            Ok(ServerMsg::Services(services))
         }
         other => bail!("未知的终端服务端消息类型：{other}"),
     }
@@ -313,6 +336,242 @@ impl OutputRing {
         }
         out
     }
+
+    fn tail(&self, max_bytes: usize) -> Vec<u8> {
+        if max_bytes == 0 || self.total == 0 {
+            return Vec::new();
+        }
+        let mut skip = self.total.saturating_sub(max_bytes);
+        let mut out = Vec::with_capacity(self.total.min(max_bytes));
+        for chunk in &self.chunks {
+            if skip >= chunk.len() {
+                skip -= chunk.len();
+                continue;
+            }
+            out.extend_from_slice(&chunk[skip..]);
+            skip = 0;
+        }
+        out
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct UrlHint {
+    scheme: String,
+    host: Option<String>,
+}
+
+fn strip_ansi_sequences(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\x1b' {
+            out.push(ch);
+            continue;
+        }
+        match chars.peek().copied() {
+            Some('[') => {
+                chars.next();
+                for next in chars.by_ref() {
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            Some(']') => {
+                chars.next();
+                let mut prev_esc = false;
+                for next in chars.by_ref() {
+                    if next == '\x07' || (prev_esc && next == '\\') {
+                        break;
+                    }
+                    prev_esc = next == '\x1b';
+                }
+            }
+            Some(_) => {
+                chars.next();
+            }
+            None => {}
+        }
+    }
+    out
+}
+
+fn is_local_hint_host(host: &str) -> bool {
+    let lower = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".localhost") {
+        return true;
+    }
+    if let Ok(ip) = lower.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => {
+                v4.is_loopback() || v4.is_unspecified() || v4.is_private() || v4.is_link_local()
+            }
+            IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || (v6.segments()[0] & 0xfe00) == 0xfc00
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+            }
+        };
+    }
+    false
+}
+
+fn extract_local_url_hints(raw_bytes: &[u8]) -> HashMap<u16, UrlHint> {
+    let text = String::from_utf8_lossy(raw_bytes);
+    let cleaned = strip_ansi_sequences(&text);
+    let mut hints = HashMap::new();
+    let bytes = cleaned.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &cleaned[i..];
+        let matched = rest.starts_with("http://") || rest.starts_with("https://");
+        if !matched {
+            i += cleaned[i..].chars().next().map_or(1, char::len_utf8);
+            continue;
+        }
+        let end = rest
+            .find(|c: char| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '"' | '\'' | '<' | '>' | '(' | ')' | '{' | '}' | ',' | ';' | '`'
+                    )
+            })
+            .unwrap_or(rest.len());
+        let candidate = rest[..end].trim_end_matches(['.', ':', ']', ')']);
+        if let Ok(parsed) = Url::parse(candidate)
+            && matches!(parsed.scheme(), "http" | "https")
+            && let Some(port) = parsed.port_or_known_default()
+            && let Some(host) = parsed.host_str()
+            && is_local_hint_host(host)
+        {
+            let preferred_host = if host.eq_ignore_ascii_case("localhost") {
+                Some("localhost".to_owned())
+            } else if host == "127.0.0.1" {
+                Some("127.0.0.1".to_owned())
+            } else {
+                None
+            };
+            hints.insert(
+                port,
+                UrlHint {
+                    scheme: parsed.scheme().to_owned(),
+                    host: preferred_host,
+                },
+            );
+        }
+        i += end.max(1);
+    }
+    hints
+}
+
+fn is_loopback_or_wildcard(addr: IpAddr) -> bool {
+    match addr {
+        IpAddr::V4(v4) => v4 == Ipv4Addr::LOCALHOST || v4.is_unspecified(),
+        IpAddr::V6(v6) => {
+            v6 == Ipv6Addr::LOCALHOST
+                || v6.is_unspecified()
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| v4 == Ipv4Addr::LOCALHOST || v4.is_unspecified())
+        }
+    }
+}
+
+fn format_service_url(scheme: &str, host: &str, port: u16) -> String {
+    let default_port = match scheme {
+        "https" => 443,
+        _ => 80,
+    };
+    if port == default_port {
+        format!("{scheme}://{host}")
+    } else {
+        format!("{scheme}://{host}:{port}")
+    }
+}
+
+fn build_local_services(
+    sockets: &[ListeningSocket],
+    url_hints: &HashMap<u16, UrlHint>,
+    mut process_name_lookup: impl FnMut(u32) -> Option<String>,
+) -> Vec<LocalService> {
+    struct PortEntry {
+        pid: u32,
+        addrs: Vec<IpAddr>,
+    }
+
+    let mut by_port: BTreeMap<u16, PortEntry> = BTreeMap::new();
+    for sock in sockets {
+        by_port
+            .entry(sock.port)
+            .and_modify(|entry| entry.addrs.push(sock.addr))
+            .or_insert_with(|| PortEntry {
+                pid: sock.pid,
+                addrs: vec![sock.addr],
+            });
+    }
+
+    let mut pid_names: HashMap<u32, String> = HashMap::new();
+    let mut services = Vec::new();
+    for (port, entry) in by_port {
+        let hint = url_hints.get(&port);
+        if port >= EPHEMERAL_PORT_START && hint.is_none() {
+            continue;
+        }
+        let process_name = pid_names
+            .entry(entry.pid)
+            .or_insert_with(|| process_name_lookup(entry.pid).unwrap_or_default())
+            .clone();
+        if IGNORED_SERVICE_PROCESSES
+            .iter()
+            .any(|ignored| process_name.eq_ignore_ascii_case(ignored))
+        {
+            continue;
+        }
+
+        let scheme = hint
+            .map(|h| h.scheme.as_str())
+            .unwrap_or(if port == 443 { "https" } else { "http" });
+        let host = if entry.addrs.iter().copied().any(is_loopback_or_wildcard) {
+            hint.and_then(|h| h.host.as_deref())
+                .unwrap_or("localhost")
+                .to_owned()
+        } else {
+            match entry.addrs[0] {
+                IpAddr::V4(v4) => v4.to_string(),
+                IpAddr::V6(v6) => {
+                    if let Some(v4) = v6.to_ipv4_mapped() {
+                        v4.to_string()
+                    } else {
+                        format!("[{v6}]")
+                    }
+                }
+            }
+        };
+        let url = format_service_url(scheme, &host, port);
+        services.push(LocalService {
+            port,
+            url,
+            process_name,
+        });
+    }
+    services
+}
+
+fn detect_job_services(job: &std::os::windows::io::OwnedHandle, ring: &OutputRing) -> Vec<LocalService> {
+    let Ok(pids) = job_process_ids(job) else {
+        return Vec::new();
+    };
+    let pid_set: HashSet<u32> = pids.into_iter().collect();
+    let sockets = listening_tcp_sockets_for_pids(&pid_set);
+    if sockets.is_empty() {
+        return Vec::new();
+    }
+    let tail = ring.tail(SERVICE_HINT_TAIL_BYTES);
+    let hints = extract_local_url_hints(&tail);
+    build_local_services(&sockets, &hints, process_name_for_pid)
 }
 
 #[derive(Deserialize)]
@@ -512,6 +771,7 @@ async fn run_attached(
         return AttachOutcome::Detached;
     }
     let mut last_busy = false;
+    let mut last_services: Vec<LocalService> = Vec::new();
     if let Some(reason) = exited.as_ref() {
         if write_server_msg(server, &ServerMsg::Exited(reason.clone()))
             .await
@@ -527,11 +787,19 @@ async fn run_attached(
         {
             return AttachOutcome::Detached;
         }
+        last_services = detect_job_services(job, ring);
+        if write_server_msg(server, &ServerMsg::Services(last_services.clone()))
+            .await
+            .is_err()
+        {
+            return AttachOutcome::Detached;
+        }
     }
 
     let (mut reader, mut writer) = tokio::io::split(server);
     let mut exit_tick = interval(Duration::from_millis(100));
     exit_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut service_scan_ticks: u8 = 0;
     let mut client_req = Box::pin(read_client_msg(&mut reader));
 
     loop {
@@ -598,10 +866,26 @@ async fn run_attached(
                     }
                 } else {
                     let busy = job_active_processes(job).is_ok_and(|count| count > 1);
-                    if busy != last_busy {
+                    let busy_changed = busy != last_busy;
+                    if busy_changed {
                         last_busy = busy;
                         if write_server_msg(&mut writer, &ServerMsg::Activity(busy)).await.is_err() {
                             return AttachOutcome::Detached;
+                        }
+                    }
+                    service_scan_ticks = service_scan_ticks.saturating_add(1);
+                    let scan_interval = if busy { 5 } else { 15 };
+                    if busy_changed || service_scan_ticks >= scan_interval {
+                        service_scan_ticks = 0;
+                        let next_services = detect_job_services(job, ring);
+                        if next_services != last_services {
+                            last_services = next_services.clone();
+                            if write_server_msg(&mut writer, &ServerMsg::Services(next_services))
+                                .await
+                                .is_err()
+                            {
+                                return AttachOutcome::Detached;
+                            }
                         }
                     }
                 }
@@ -622,10 +906,108 @@ mod tests {
         ring.push(b"5678".to_vec());
         ring.push(b"90ab".to_vec());
         assert_eq!(ring.snapshot(), b"567890ab");
+        assert_eq!(ring.tail(5), b"890ab");
+        assert_eq!(ring.tail(100), b"567890ab");
 
         // 超出上限的单块数据仅保留尾部
         ring.push(b"0123456789XYZ".to_vec());
         assert_eq!(ring.snapshot(), b"3456789XYZ");
+        assert_eq!(ring.tail(3), b"XYZ");
+    }
+
+    #[test]
+    fn extracts_ansi_colored_local_url_hints_and_ignores_public_urls() {
+        let output = concat!(
+            "  \x1b[32m➜\x1b[39m  \x1b[1mLocal\x1b[22m:   \x1b[36mhttp://localhost:\x1b[1m5173\x1b[22m/\x1b[39m\r\n",
+            "  Docs: https://vitejs.dev/guide/\r\n",
+            "  API: https://127.0.0.1:8443/health\r\n"
+        );
+        let hints = extract_local_url_hints(output.as_bytes());
+        assert_eq!(
+            hints.get(&5173),
+            Some(&UrlHint {
+                scheme: "http".into(),
+                host: Some("localhost".into()),
+            })
+        );
+        assert_eq!(
+            hints.get(&8443),
+            Some(&UrlHint {
+                scheme: "https".into(),
+                host: Some("127.0.0.1".into()),
+            })
+        );
+        assert!(!hints.contains_key(&443));
+    }
+
+    #[test]
+    fn builds_deduped_and_filtered_local_services() {
+        let sockets = vec![
+            // Dual-stack Vite listener on 5173 -> single localhost entry
+            ListeningSocket {
+                pid: 100,
+                addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                port: 5173,
+            },
+            ListeningSocket {
+                pid: 100,
+                addr: IpAddr::V6(Ipv6Addr::LOCALHOST),
+                port: 5173,
+            },
+            // Random ephemeral internal IPC port without URL hint -> filtered out
+            ListeningSocket {
+                pid: 100,
+                addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                port: 54321,
+            },
+            // Ephemeral port WITH explicit URL hint -> kept
+            ListeningSocket {
+                pid: 100,
+                addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                port: 55000,
+            },
+            // Database daemon -> filtered out
+            ListeningSocket {
+                pid: 200,
+                addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                port: 5432,
+            },
+            // Specific LAN bind -> preserves explicit IP
+            ListeningSocket {
+                pid: 300,
+                addr: IpAddr::V4(Ipv4Addr::new(10, 2, 126, 135)),
+                port: 8080,
+            },
+        ];
+        let hints = extract_local_url_hints(
+            b"Ready on https://localhost:5173/ and http://127.0.0.1:55000/",
+        );
+        let services = build_local_services(&sockets, &hints, |pid| match pid {
+            100 => Some("node".into()),
+            200 => Some("postgres".into()),
+            300 => Some("python".into()),
+            _ => None,
+        });
+        assert_eq!(
+            services,
+            vec![
+                LocalService {
+                    port: 5173,
+                    url: "https://localhost:5173".into(),
+                    process_name: "node".into(),
+                },
+                LocalService {
+                    port: 8080,
+                    url: "http://10.2.126.135:8080".into(),
+                    process_name: "python".into(),
+                },
+                LocalService {
+                    port: 55000,
+                    url: "http://127.0.0.1:55000".into(),
+                    process_name: "node".into(),
+                },
+            ]
+        );
     }
 
     #[test]

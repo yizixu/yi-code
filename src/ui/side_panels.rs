@@ -9,17 +9,25 @@ pub(super) enum SideTab {
     Review,
     Terminal,
     SideChat,
+    Browser,
 }
 
 impl SideTab {
-    pub(super) const ALL: [Self; 4] = [Self::Files, Self::Review, Self::Terminal, Self::SideChat];
+    pub(super) const ALL: [Self; 5] = [
+        Self::Files,
+        Self::Review,
+        Self::Terminal,
+        Self::SideChat,
+        Self::Browser,
+    ];
 
     pub(super) fn available(self, is_git: bool) -> bool {
         self != Self::Review || is_git
     }
 
     pub(super) fn can_open(self, view: &View) -> bool {
-        self == Self::SideChat || (view.work_dir.is_some() && self.available(view.is_git))
+        matches!(self, Self::SideChat | Self::Browser)
+            || (view.work_dir.is_some() && self.available(view.is_git))
     }
 
     pub(super) fn default_for(view: &View) -> Self {
@@ -36,6 +44,7 @@ impl SideTab {
             Self::Review => "审查",
             Self::Files => "文件",
             Self::SideChat => "协作",
+            Self::Browser => "浏览器",
         }
     }
 
@@ -45,6 +54,7 @@ impl SideTab {
             Self::Review => "Ctrl+2",
             Self::Terminal => "Ctrl+3",
             Self::SideChat => "Ctrl+4",
+            Self::Browser => "Ctrl+5",
         }
     }
 
@@ -54,6 +64,7 @@ impl SideTab {
             Self::Review => Asset::GitPullRequest,
             Self::Files => Asset::Files,
             Self::SideChat => Asset::Network,
+            Self::Browser => Asset::Globe,
         }
     }
 }
@@ -66,6 +77,8 @@ pub(super) struct SidePanels {
     pub(super) files: Option<Entity<FileTree>>,
     pub(super) review_draft: String,
     pub(super) collaboration_view: side_chat::CollaborationView,
+    pub(super) active_side_chat: Option<String>,
+    pub(super) pending_focus_side_chat: Option<String>,
 }
 
 impl SidePanels {
@@ -245,8 +258,9 @@ impl Workspace {
 
     pub(super) fn right_sidebar(
         &self,
-        _width: f32,
+        width: f32,
         viewport_h: f32,
+        browser_surface_allowed: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -270,7 +284,10 @@ impl Workspace {
                 Some(SideTab::Terminal) => panel.child(self.side_terminal(window, cx)),
                 Some(SideTab::Review) => panel.child(self.diff(viewport_h, cx)),
                 Some(SideTab::Files) => panel.children(self.panels.files.clone()),
-                Some(SideTab::SideChat) => panel.child(self.side_chat_panel(cx)),
+                Some(SideTab::SideChat) => panel.child(self.side_chat_panel(width, window, cx)),
+                Some(SideTab::Browser) => {
+                    panel.child(self.side_browser(browser_surface_allowed, window, cx))
+                }
             })
     }
 }
@@ -296,5 +313,16 @@ mod tests {
         // Closing the active tab collapses the drawer.
         panels.close(SideTab::Terminal);
         assert!(!panels.open);
+    }
+
+    #[::core::prelude::v1::test]
+    fn browser_tab_is_available_in_both_standalone_and_workspace_views() {
+        let mut view = View::default();
+        assert!(SideTab::Browser.can_open(&view));
+        assert!(!SideTab::Files.can_open(&view));
+
+        view.work_dir = Some(PathBuf::from(r"D:\code\yi-code"));
+        assert!(SideTab::Browser.can_open(&view));
+        assert!(SideTab::Files.can_open(&view));
     }
 }

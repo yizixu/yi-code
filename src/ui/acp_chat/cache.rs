@@ -1,12 +1,12 @@
 use super::{
-    Chat, Entry, ForkSeed, MessageDetails, RoleInChat, SteerStatus, Tool,
+    Chat, Entry, ForkSeed, MessageDetails, RoleInChat, SteerStatus, Tool, attachments,
     plan::StoredPlan,
-    replay::ReplayBuffer,
     transcript::{self, ToolResult},
 };
-use crate::{acp, store::ReplyTimings};
+use crate::{acp, attachment::ImageAttachment, store::ReplyTimings};
 use agent_client_protocol::v1::schema::{SessionId, ToolCallId, ToolCallStatus, ToolKind};
 use anyhow::Result;
+use gpui::RenderImage;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -15,7 +15,7 @@ use std::{
     fs,
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{Arc, mpsc},
     time::Duration,
 };
 
@@ -57,6 +57,7 @@ impl From<CachedRole> for RoleInChat {
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum CachedSteerStatus {
     Pending,
+    Confirmed,
     Unconfirmed,
 }
 
@@ -64,6 +65,7 @@ impl From<SteerStatus> for CachedSteerStatus {
     fn from(status: SteerStatus) -> Self {
         match status {
             SteerStatus::Pending => Self::Pending,
+            SteerStatus::Confirmed => Self::Confirmed,
             SteerStatus::Unconfirmed => Self::Unconfirmed,
         }
     }
@@ -72,6 +74,7 @@ impl From<SteerStatus> for CachedSteerStatus {
 impl From<CachedSteerStatus> for SteerStatus {
     fn from(status: CachedSteerStatus) -> Self {
         match status {
+            CachedSteerStatus::Confirmed => Self::Confirmed,
             // A pending steer from a previous run can no longer be confirmed in-flight.
             CachedSteerStatus::Pending | CachedSteerStatus::Unconfirmed => Self::Unconfirmed,
         }
@@ -104,10 +107,7 @@ impl From<&MessageDetails> for CachedMessageDetails {
 impl From<CachedMessageDetails> for MessageDetails {
     fn from(details: CachedMessageDetails) -> Self {
         Self {
-            notification: details
-                .notification
-                .as_deref()
-                .and_then(|s| s.parse().ok()),
+            notification: details.notification.as_deref().and_then(|s| s.parse().ok()),
             ended_at: details
                 .ended_at_ms
                 .and_then(chrono::DateTime::from_timestamp_millis)
@@ -473,11 +473,7 @@ impl CachedSession {
         })
     }
 
-    pub(super) fn hydrate(
-        self,
-        reply_timing_dir: Option<&Path>,
-        slug: &str,
-    ) -> HydratedCache {
+    pub(super) fn hydrate(self, reply_timing_dir: Option<&Path>, slug: &str) -> HydratedCache {
         let session = self.session;
         let mut entries: Vec<Entry> = self.entries.into_iter().map(Into::into).collect();
         let tools: HashMap<ToolCallId, Tool> = self
@@ -519,13 +515,48 @@ impl CachedSession {
     }
 
     #[cfg(test)]
-    pub(super) fn apply_to(
-        self,
-        chat: &mut Chat,
-        reply_timing_dir: Option<&Path>,
-        slug: &str,
-    ) {
+    pub(super) fn apply_to(self, chat: &mut Chat, reply_timing_dir: Option<&Path>, slug: &str) {
         self.hydrate(reply_timing_dir, slug).apply_to(chat);
+    }
+
+    pub(super) fn recent_messages(
+        &self,
+        limit: usize,
+        since: Option<chrono::DateTime<chrono::Local>>,
+    ) -> Vec<Value> {
+        let turn_times: HashMap<usize, i64> = self
+            .turn_timings
+            .iter()
+            .filter_map(|(idx, details)| details.ended_at_ms.map(|ms| (*idx, ms)))
+            .collect();
+        let raw = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, entry)| match entry {
+                CachedEntry::Message {
+                    role,
+                    text,
+                    details,
+                    ..
+                } if *role != CachedRole::Thought => {
+                    let ts_ms = details
+                        .as_ref()
+                        .and_then(|d| d.ended_at_ms)
+                        .or_else(|| turn_times.get(&idx).copied());
+                    let timestamp = ts_ms
+                        .and_then(chrono::DateTime::from_timestamp_millis)
+                        .map(|t| t.with_timezone(&chrono::Local));
+                    Some(super::cli::RawMessage {
+                        is_user: *role == CachedRole::User,
+                        text: text.as_str(),
+                        timestamp,
+                    })
+                }
+                _ => None,
+            })
+            .collect();
+        super::cli::format_recent_messages(raw, limit, since)
     }
 }
 
@@ -589,6 +620,14 @@ pub(super) fn file_size(dir: &Path, slug: &str) -> Option<u64> {
     (len as usize <= MAX_CACHE_BYTES).then_some(len)
 }
 
+pub(super) fn file_modified_at(dir: &Path, slug: &str) -> Option<chrono::DateTime<chrono::Local>> {
+    let modified = fs::metadata(dir.join(file_name(slug)))
+        .ok()?
+        .modified()
+        .ok()?;
+    Some(chrono::DateTime::<chrono::Local>::from(modified))
+}
+
 pub(super) fn has_user_images(reply_timing_dir: Option<&Path>, slug: &str) -> bool {
     let Some(dir) = reply_timing_dir else {
         return false;
@@ -598,6 +637,105 @@ pub(super) fn has_user_images(reply_timing_dir: Option<&Path>, slug: &str) -> bo
     fs::read_dir(images_dir)
         .ok()
         .is_some_and(|mut entries| entries.next().is_some())
+}
+
+pub(super) struct UserImageRequest {
+    pub(super) entry_index: usize,
+    pub(super) key: String,
+    pub(super) text_hash: [u8; 32],
+}
+
+pub(super) struct LoadedUserImage {
+    pub(super) entry_index: usize,
+    pub(super) text_hash: [u8; 32],
+    pub(super) images: Vec<Arc<RenderImage>>,
+    pub(super) image_attachments: Vec<ImageAttachment>,
+}
+
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<UserImageRequest>();
+    assert_send::<LoadedUserImage>();
+};
+
+pub(super) fn extract_user_image_requests(entries: &[Entry]) -> Vec<UserImageRequest> {
+    let mut occurrences: HashMap<[u8; 32], usize> = HashMap::new();
+    let mut requests = Vec::new();
+    for (entry_index, entry) in entries.iter().enumerate() {
+        if let Entry::Message(RoleInChat::User, _, text, details) = entry {
+            let text_hash: [u8; 32] = Sha256::digest(text.trim().as_bytes()).into();
+            let key = transcript::user_image_key(text, &mut occurrences);
+            if details.as_ref().is_none_or(|d| d.images.is_empty()) {
+                requests.push(UserImageRequest {
+                    entry_index,
+                    key,
+                    text_hash,
+                });
+            }
+        }
+    }
+    requests
+}
+
+pub(super) fn load_user_images(
+    reply_timing_dir: &Path,
+    slug: &str,
+    session: &SessionId,
+    requests: Vec<UserImageRequest>,
+) -> Vec<LoadedUserImage> {
+    if requests.is_empty() {
+        return Vec::new();
+    }
+    let Ok(timings) = ReplyTimings::load(reply_timing_dir, slug, session) else {
+        return Vec::new();
+    };
+    let mut loaded = Vec::new();
+    for req in requests {
+        let paths = timings.user_image_paths(&req.key);
+        if paths.is_empty() {
+            continue;
+        }
+        let (image_attachments, images): (Vec<_>, Vec<_>) = paths
+            .iter()
+            .filter_map(|path| attachments::load_message_image(path))
+            .unzip();
+        if !images.is_empty() {
+            loaded.push(LoadedUserImage {
+                entry_index: req.entry_index,
+                text_hash: req.text_hash,
+                images,
+                image_attachments,
+            });
+        }
+    }
+    loaded
+}
+
+/// Applies background-decoded user images into matching `User` entries in-place and returns
+/// the entry indices that actually gained images (for targeted row remeasurement).
+pub(super) fn apply_loaded_user_images(
+    entries: &mut [Entry],
+    loaded: Vec<LoadedUserImage>,
+) -> Vec<usize> {
+    let mut updated = Vec::new();
+    for item in loaded {
+        let Some(Entry::Message(RoleInChat::User, _, text, details)) =
+            entries.get_mut(item.entry_index)
+        else {
+            continue;
+        };
+        if Sha256::digest(text.trim().as_bytes()).as_slice() != item.text_hash {
+            continue;
+        }
+        if details.as_ref().is_some_and(|d| !d.images.is_empty()) {
+            continue;
+        }
+        let target = details.get_or_insert_with(MessageDetails::default);
+        target.images = item.images;
+        target.image_attachments = item.image_attachments;
+        updated.push(item.entry_index);
+    }
+    updated
 }
 
 pub(super) fn load_hydrated(
@@ -610,6 +748,14 @@ pub(super) fn load_hydrated(
 }
 
 pub(super) fn load(dir: &Path, slug: &str, session: &SessionId) -> Option<CachedSession> {
+    load_for_read(dir, slug, Some(session))
+}
+
+pub(super) fn load_for_read(
+    dir: &Path,
+    slug: &str,
+    session: Option<&SessionId>,
+) -> Option<CachedSession> {
     let path = dir.join(file_name(slug));
     let meta = fs::metadata(&path).ok()?;
     if meta.len() as usize > MAX_CACHE_BYTES {
@@ -617,7 +763,12 @@ pub(super) fn load(dir: &Path, slug: &str, session: &SessionId) -> Option<Cached
     }
     let bytes = fs::read(&path).ok()?;
     let cached: CachedSession = serde_json::from_slice(&bytes).ok()?;
-    if cached.version != CACHE_VERSION || cached.session != *session || cached.entries.is_empty() {
+    if cached.version != CACHE_VERSION || cached.entries.is_empty() {
+        return None;
+    }
+    if let Some(expected) = session
+        && cached.session != *expected
+    {
         return None;
     }
     Some(cached)
@@ -632,6 +783,13 @@ pub(super) fn save(dir: &Path, slug: &str, snapshot: &CachedSession) -> Result<(
     fs::create_dir_all(dir)?;
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
     file.write_all(&bytes)?;
+    file.flush()?;
+    if let Some(ms) = snapshot.last_activity_at_ms
+        && let Ok(ms_u64) = u64::try_from(ms)
+        && let Some(modified) = std::time::UNIX_EPOCH.checked_add(Duration::from_millis(ms_u64))
+    {
+        let _ = file.as_file().set_modified(modified);
+    }
     file.persist(dir.join(file_name(slug)))?;
     Ok(())
 }
@@ -716,6 +874,12 @@ impl CacheWriter {
             let _ = ack_rx.recv_timeout(timeout);
         }
     }
+
+    pub(super) fn flush_handle(&self) -> Option<mpsc::Receiver<()>> {
+        let (ack_tx, ack_rx) = mpsc::channel();
+        self.tx.send(CacheWriteOp::Flush(ack_tx)).ok()?;
+        Some(ack_rx)
+    }
 }
 
 fn same_tool(a: &Tool, b: &Tool) -> bool {
@@ -745,7 +909,13 @@ fn details_images_len(details: Option<&MessageDetails>) -> usize {
     details.map_or(0, |d| d.image_attachments.len())
 }
 
-fn same_entry(a: &Entry, b: &Entry, a_tools: &HashMap<ToolCallId, Tool>, b_tools: &HashMap<ToolCallId, Tool>) -> bool {
+#[cfg(test)]
+fn same_entry(
+    a: &Entry,
+    b: &Entry,
+    a_tools: &HashMap<ToolCallId, Tool>,
+    b_tools: &HashMap<ToolCallId, Tool>,
+) -> bool {
     match (a, b) {
         (
             Entry::Message(role_a, id_a, text_a, det_a),
@@ -756,10 +926,17 @@ fn same_entry(a: &Entry, b: &Entry, a_tools: &HashMap<ToolCallId, Tool>, b_tools
             }
             match role_a {
                 RoleInChat::User => {
-                    // Live user messages record local send timestamp while replayed user
-                    // messages may omit it; keep cache without flicker when text, steer
-                    // status, and image count match.
-                    details_steer(det_a.as_ref()) == details_steer(det_b.as_ref())
+                    // Live user messages record local send timestamp and confirmed steer status
+                    // while replayed user messages omit them; keep cache without flicker when
+                    // text, steer status, and image count match.
+                    let steer_matches = matches!(
+                        (details_steer(det_a.as_ref()), details_steer(det_b.as_ref())),
+                        (a, b) if a == b
+                    ) || matches!(
+                        (details_steer(det_a.as_ref()), details_steer(det_b.as_ref())),
+                        (Some(SteerStatus::Confirmed), None)
+                    );
+                    steer_matches
                         && details_images_len(det_a.as_ref()) == details_images_len(det_b.as_ref())
                 }
                 RoleInChat::Agent => {
@@ -784,16 +961,233 @@ fn same_entry(a: &Entry, b: &Entry, a_tools: &HashMap<ToolCallId, Tool>, b_tools
         ) => id_a == id_b && text_a == text_b,
         (Entry::Tools { ids: ids_a }, Entry::Tools { ids: ids_b }) => {
             ids_a == ids_b
-                && ids_a.iter().all(|id| match (a_tools.get(id), b_tools.get(id)) {
-                    (Some(ta), Some(tb)) => same_tool(ta, tb),
-                    (None, None) => true,
-                    _ => false,
-                })
+                && ids_a
+                    .iter()
+                    .all(|id| match (a_tools.get(id), b_tools.get(id)) {
+                        (Some(ta), Some(tb)) => same_tool(ta, tb),
+                        (None, None) => true,
+                        _ => false,
+                    })
         }
         _ => false,
     }
 }
 
+pub(super) fn same_structure_entry(a: &Entry, b: &Entry) -> bool {
+    match (a, b) {
+        (
+            Entry::Message(role_a, _, text_a, _),
+            Entry::Message(role_b, _, text_b, _),
+        ) => role_a == role_b && text_a == text_b,
+        (
+            Entry::Thought {
+                id: id_a,
+                text: text_a,
+                ..
+            },
+            Entry::Thought {
+                id: id_b,
+                text: text_b,
+                ..
+            },
+        ) => id_a == id_b && text_a == text_b,
+        (Entry::Tools { ids: ids_a }, Entry::Tools { ids: ids_b }) => ids_a == ids_b,
+        _ => false,
+    }
+}
+
+pub(super) fn same_structure_entries(cached: &[Entry], live: &[Entry]) -> bool {
+    cached.len() == live.len()
+        && cached
+            .iter()
+            .zip(live)
+            .all(|(a, b)| same_structure_entry(a, b))
+}
+
+pub(super) struct PatchOutcome {
+    pub(super) remeasure_entries: Vec<usize>,
+    pub(super) meaningful_change: bool,
+}
+
+/// Patches metadata, images, and tool summary changes in-place across a structurally
+/// identical prefix so the live `Transcript`, parsed `MarkdownCache`, and user scroll
+/// position stay completely undisturbed.
+pub(super) fn patch_matching_prefix(
+    cached_entries: &mut [Entry],
+    cached_tools: &HashMap<ToolCallId, Tool>,
+    cached_turn_timings: &mut HashMap<usize, MessageDetails>,
+    live_entries: &mut [Entry],
+    live_tools: &HashMap<ToolCallId, Tool>,
+    live_turn_timings: HashMap<usize, MessageDetails>,
+) -> PatchOutcome {
+    let mut remeasure_entries = Vec::new();
+    let mut meaningful_change = false;
+    let count = cached_entries.len().min(live_entries.len());
+    for idx in 0..count {
+        match (&mut cached_entries[idx], &mut live_entries[idx]) {
+            (
+                Entry::Message(RoleInChat::User, id_a, _, det_a),
+                Entry::Message(RoleInChat::User, id_b, _, det_b),
+            ) => {
+                if id_a != id_b {
+                    *id_a = id_b.clone();
+                }
+                let steer_a = details_steer(det_a.as_ref());
+                let steer_b = details_steer(det_b.as_ref());
+                let steer_changed = steer_a != steer_b
+                    && !matches!((steer_a, steer_b), (Some(SteerStatus::Confirmed), None));
+                if steer_changed {
+                    det_a.get_or_insert_with(MessageDetails::default).steer = steer_b;
+                    remeasure_entries.push(idx);
+                    meaningful_change = true;
+                }
+                if let Some(live_det) = det_b.as_mut() {
+                    if let Some(notification) = live_det.notification
+                        && det_a.as_ref().and_then(|d| d.notification) != Some(notification)
+                    {
+                        det_a
+                            .get_or_insert_with(MessageDetails::default)
+                            .notification = Some(notification);
+                        meaningful_change = true;
+                    }
+                    if !live_det.images.is_empty()
+                        && details_images_len(det_a.as_ref()) != live_det.image_attachments.len()
+                    {
+                        let target = det_a.get_or_insert_with(MessageDetails::default);
+                        target.images = std::mem::take(&mut live_det.images);
+                        target.image_attachments = std::mem::take(&mut live_det.image_attachments);
+                        remeasure_entries.push(idx);
+                        meaningful_change = true;
+                    }
+                }
+            }
+            (
+                Entry::Message(RoleInChat::Agent, id_a, _, det_a),
+                Entry::Message(RoleInChat::Agent, id_b, _, det_b),
+            ) => {
+                if id_a != id_b {
+                    *id_a = id_b.clone();
+                    meaningful_change = true;
+                }
+                let live_has_timing = det_b
+                    .as_ref()
+                    .is_some_and(|d| d.ended_at.is_some() || d.elapsed.is_some());
+                if live_has_timing
+                    && (details_ended_ms(det_a.as_ref()) != details_ended_ms(det_b.as_ref())
+                        || details_elapsed(det_a.as_ref()) != details_elapsed(det_b.as_ref()))
+                {
+                    let live_det = det_b.as_ref().unwrap();
+                    let target = det_a.get_or_insert_with(MessageDetails::default);
+                    if live_det.ended_at.is_some() {
+                        target.ended_at = live_det.ended_at;
+                    }
+                    if live_det.elapsed.is_some() {
+                        target.elapsed = live_det.elapsed;
+                    }
+                    meaningful_change = true;
+                }
+            }
+            (Entry::Tools { ids }, Entry::Tools { .. }) => {
+                let summary_changed = ids.iter().any(|id| match (cached_tools.get(id), live_tools.get(id)) {
+                    (Some(ta), Some(tb)) => !same_tool(ta, tb),
+                    (None, None) => false,
+                    _ => true,
+                });
+                if summary_changed {
+                    remeasure_entries.push(idx);
+                    meaningful_change = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    // Merge restored disk turn_timings without wiping live in-memory turn_timings that
+    // were never persisted as `turn:{key}` (normal turns persist by reply key instead).
+    for (idx, live_det) in live_turn_timings {
+        let differs = cached_turn_timings.get(&idx).is_none_or(|cached_det| {
+            details_ended_ms(Some(cached_det)) != details_ended_ms(Some(&live_det))
+                || cached_det.elapsed != live_det.elapsed
+        });
+        if differs {
+            cached_turn_timings.insert(idx, live_det);
+            meaningful_change = true;
+        }
+    }
+    PatchOutcome {
+        remeasure_entries,
+        meaningful_change,
+    }
+}
+
+pub(super) enum AnchorSignature {
+    Message {
+        role: RoleInChat,
+        text_hash: [u8; 32],
+    },
+    Thought {
+        id: Option<String>,
+        text_hash: [u8; 32],
+    },
+    Tools {
+        first_id: Option<ToolCallId>,
+    },
+}
+
+pub(super) fn capture_anchor(entry: &Entry) -> AnchorSignature {
+    match entry {
+        Entry::Message(role, _, text, _) => AnchorSignature::Message {
+            role: *role,
+            text_hash: Sha256::digest(text.as_bytes()).into(),
+        },
+        Entry::Thought { id, text, .. } => AnchorSignature::Thought {
+            id: id.clone(),
+            text_hash: Sha256::digest(text.as_bytes()).into(),
+        },
+        Entry::Tools { ids } => AnchorSignature::Tools {
+            first_id: ids.first().cloned(),
+        },
+    }
+}
+
+fn entry_matches_anchor(entry: &Entry, anchor: &AnchorSignature) -> bool {
+    match (entry, anchor) {
+        (Entry::Message(role, _, text, _), AnchorSignature::Message { role: a_role, text_hash }) => {
+            role == a_role && Sha256::digest(text.as_bytes()).as_slice() == text_hash
+        }
+        (
+            Entry::Thought { id, text, .. },
+            AnchorSignature::Thought {
+                id: a_id,
+                text_hash,
+            },
+        ) => id == a_id && Sha256::digest(text.as_bytes()).as_slice() == text_hash,
+        (Entry::Tools { ids }, AnchorSignature::Tools { first_id }) => {
+            first_id.as_ref().is_some_and(|id| ids.contains(id))
+        }
+        _ => false,
+    }
+}
+
+/// Finds the entry index in `next_entries` that best corresponds to the viewport's previous
+/// anchor entry so mid-history divergence still preserves the user's reading position.
+pub(super) fn find_anchor_entry(
+    next_entries: &[Entry],
+    prev_index: usize,
+    anchor: &AnchorSignature,
+) -> Option<usize> {
+    if next_entries.is_empty() {
+        return None;
+    }
+    next_entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry_matches_anchor(entry, anchor))
+        .min_by_key(|(idx, _)| idx.abs_diff(prev_index))
+        .map(|(idx, _)| idx)
+        .or_else(|| Some(prev_index.min(next_entries.len().saturating_sub(1))))
+}
+
+#[cfg(test)]
 pub(super) fn same_transcript_parts(
     cached_entries: &[Entry],
     cached_tools: &HashMap<ToolCallId, Tool>,
@@ -826,20 +1220,8 @@ pub(super) fn same_transcript_parts(
         .all(|(a, b)| same_entry(a, b, cached_tools, live_tools))
 }
 
+#[cfg(test)]
 pub(super) fn same_transcript(cached: &Chat, live: &Chat) -> bool {
-    same_transcript_parts(
-        &cached.entries,
-        &cached.tools,
-        cached.fork_context.as_ref(),
-        &cached.turn_timings,
-        &live.entries,
-        &live.tools,
-        live.fork_context.as_ref(),
-        &live.turn_timings,
-    )
-}
-
-pub(super) fn same_transcript_buffer(cached: &Chat, live: &ReplayBuffer) -> bool {
     same_transcript_parts(
         &cached.entries,
         &cached.tools,
@@ -878,17 +1260,32 @@ pub(super) fn preserve_ui_state_parts(
         })
         .collect();
     for (index, entry) in next_entries.iter_mut().enumerate() {
-        if let Entry::Thought { id, text, expanded } = entry {
-            let matched_id = id
-                .as_deref()
-                .is_some_and(|key| expanded_thought_ids.contains_key(key));
-            let matched_pos = matches!(
-                previous.entries.get(index),
-                Some(Entry::Thought { text: prev_text, expanded: true, .. }) if prev_text == text
-            );
-            if matched_id || matched_pos {
-                *expanded = true;
+        match entry {
+            Entry::Thought { id, text, expanded } => {
+                let matched_id = id
+                    .as_deref()
+                    .is_some_and(|key| expanded_thought_ids.contains_key(key));
+                let matched_pos = matches!(
+                    previous.entries.get(index),
+                    Some(Entry::Thought { text: prev_text, expanded: true, .. }) if prev_text == text
+                );
+                if matched_id || matched_pos {
+                    *expanded = true;
+                }
             }
+            Entry::Message(RoleInChat::User, _, text, details)
+                if details_steer(details.as_ref()).is_none() =>
+            {
+                if let Some(Entry::Message(RoleInChat::User, _, prev_text, prev_details)) =
+                    previous.entries.get(index)
+                    && prev_text == text
+                    && let Some(steer @ SteerStatus::Confirmed) =
+                        details_steer(prev_details.as_ref())
+                {
+                    details.get_or_insert_with(MessageDetails::default).steer = Some(steer);
+                }
+            }
+            _ => {}
         }
     }
     for (&index, &open) in &previous.activity_expanded {
@@ -902,6 +1299,7 @@ pub(super) fn preserve_ui_state_parts(
     previous.fork_expanded
 }
 
+#[cfg(test)]
 pub(super) fn preserve_ui_state(previous: &Chat, next: &mut Chat) {
     next.fork_expanded = preserve_ui_state_parts(
         previous,
@@ -1093,7 +1491,10 @@ mod tests {
         assert!(!outcome.should_save_cache);
         assert!(!chat.showing_cache);
         assert_eq!(chat.reading, ReadingState::History);
-        assert!(matches!(chat.entries[1], Entry::Thought { expanded: true, .. }));
+        assert!(matches!(
+            chat.entries[1],
+            Entry::Thought { expanded: true, .. }
+        ));
         assert!(chat.tools[&ToolCallId::new("tool-1")].expanded);
     }
 
@@ -1115,6 +1516,9 @@ mod tests {
 
         let mut staging = sample_chat();
         staging.phase = Phase::Connecting;
+        if let Some(Entry::Message(RoleInChat::Agent, _, text, _)) = staging.entries.last_mut() {
+            *text = "在外部 CLI 里改写后的回复".into();
+        }
         staging.entries.push(Entry::Message(
             RoleInChat::User,
             None,
@@ -1517,7 +1921,13 @@ mod tests {
         matching.apply_update(SessionUpdate::AgentMessageChunk(
             ContentChunk::new("检查完成。".into()).message_id("reply-1"),
         ));
-        matching.finalize_ready("slug-rb", &saved, acp::Restore::Load, Agent::CodexChat, None);
+        matching.finalize_ready(
+            "slug-rb",
+            &saved,
+            acp::Restore::Load,
+            Agent::CodexChat,
+            None,
+        );
 
         let outcome = cached_chat.reconcile_replay_buffer(
             "slug-rb",
@@ -1601,7 +2011,13 @@ mod tests {
         div_buf.apply_update(SessionUpdate::AgentMessageChunk(
             ContentChunk::new("新版本回复。".into()).message_id("reply-1"),
         ));
-        div_buf.finalize_ready("slug-rb", &saved, acp::Restore::Load, Agent::CodexChat, None);
+        div_buf.finalize_ready(
+            "slug-rb",
+            &saved,
+            acp::Restore::Load,
+            Agent::CodexChat,
+            None,
+        );
         let outcome = div_chat.reconcile_replay_buffer(
             "slug-rb",
             &saved,
@@ -1633,7 +2049,10 @@ mod tests {
         let mut png_bytes = Vec::new();
         let img = image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 0, 0, 255]));
         image::DynamicImage::ImageRgba8(img)
-            .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .write_to(
+                &mut std::io::Cursor::new(&mut png_bytes),
+                image::ImageFormat::Png,
+            )
             .unwrap();
 
         let mut timings = ReplyTimings::load(&timing_dir, slug, &saved.id).unwrap();
@@ -1664,6 +2083,451 @@ mod tests {
                 assert_eq!(details.image_attachments.len(), 1);
             }
             _ => panic!("expected user message with restored image"),
+        }
+    }
+
+    #[test]
+    fn confirmed_steer_status_persists_through_cache_and_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let saved = acp::SavedSession {
+            id: SessionId::new("sess-steer"),
+            cwd: dir.path().to_path_buf(),
+        };
+        let mut source = Chat::default();
+        source.entries.push(Entry::Message(
+            RoleInChat::User,
+            None,
+            "第一条".into(),
+            Some(MessageDetails {
+                steer: Some(SteerStatus::Confirmed),
+                ..MessageDetails::default()
+            }),
+        ));
+        source.entries.push(Entry::Message(
+            RoleInChat::User,
+            None,
+            "未完插话".into(),
+            Some(MessageDetails {
+                steer: Some(SteerStatus::Pending),
+                ..MessageDetails::default()
+            }),
+        ));
+
+        let snap = CachedSession::from_chat(saved.id.clone(), &source).unwrap();
+        save(dir.path(), "slug-steer", &snap).unwrap();
+        let loaded = load(dir.path(), "slug-steer", &saved.id).unwrap();
+        let mut restored = Chat::default();
+        loaded.apply_to(&mut restored, None, "slug-steer");
+
+        assert_eq!(
+            details_steer(match &restored.entries[0] {
+                Entry::Message(_, _, _, d) => d.as_ref(),
+                _ => None,
+            }),
+            Some(SteerStatus::Confirmed)
+        );
+        assert_eq!(
+            details_steer(match &restored.entries[1] {
+                Entry::Message(_, _, _, d) => d.as_ref(),
+                _ => None,
+            }),
+            Some(SteerStatus::Unconfirmed)
+        );
+
+        let mut replayed = Chat::default();
+        replayed.entries.push(Entry::Message(
+            RoleInChat::User,
+            None,
+            "第一条".into(),
+            None,
+        ));
+        let mut confirmed_only = Chat::default();
+        confirmed_only.entries.push(Entry::Message(
+            RoleInChat::User,
+            None,
+            "第一条".into(),
+            Some(MessageDetails {
+                steer: Some(SteerStatus::Confirmed),
+                ..MessageDetails::default()
+            }),
+        ));
+        assert!(same_transcript(&confirmed_only, &replayed));
+
+        preserve_ui_state(&confirmed_only, &mut replayed);
+        assert_eq!(
+            details_steer(match &replayed.entries[0] {
+                Entry::Message(_, _, _, d) => d.as_ref(),
+                _ => None,
+            }),
+            Some(SteerStatus::Confirmed)
+        );
+    }
+
+    #[test]
+    fn save_aligns_mtime_and_reads_offline_messages_with_since() {
+        use chrono::TimeZone;
+
+        let dir = tempfile::tempdir().unwrap();
+        let saved = acp::SavedSession {
+            id: SessionId::new("sess-offline-read"),
+            cwd: dir.path().to_path_buf(),
+        };
+        let old_time = chrono::Local
+            .with_ymd_and_hms(2026, 12, 10, 9, 0, 0)
+            .single()
+            .unwrap();
+        let recent_user_time = chrono::Local
+            .with_ymd_and_hms(2026, 12, 18, 10, 0, 0)
+            .single()
+            .unwrap();
+        let recent_agent_time = chrono::Local
+            .with_ymd_and_hms(2026, 12, 18, 10, 2, 0)
+            .single()
+            .unwrap();
+
+        let mut chat = Chat {
+            last_activity_at: Some(recent_agent_time),
+            ..Chat::default()
+        };
+        chat.entries.push(Entry::Message(
+            RoleInChat::User,
+            None,
+            "上周问题".into(),
+            Some(MessageDetails {
+                ended_at: Some(old_time),
+                ..MessageDetails::default()
+            }),
+        ));
+        chat.entries.push(Entry::Message(
+            RoleInChat::Agent,
+            None,
+            "上周回答".into(),
+            None,
+        ));
+        chat.entries.push(Entry::Thought {
+            id: None,
+            text: "内部思考不应出现在消息列表".into(),
+            expanded: false,
+        });
+        chat.entries.push(Entry::Message(
+            RoleInChat::User,
+            None,
+            "本周问题".into(),
+            Some(MessageDetails {
+                ended_at: Some(recent_user_time),
+                ..MessageDetails::default()
+            }),
+        ));
+        chat.entries.push(Entry::Message(
+            RoleInChat::Agent,
+            None,
+            "本周前半段回答".into(),
+            None,
+        ));
+        let last_idx = chat.entries.len();
+        chat.entries.push(Entry::Message(
+            RoleInChat::Agent,
+            None,
+            "本周总结回答".into(),
+            None,
+        ));
+        chat.turn_timings.insert(
+            last_idx,
+            MessageDetails {
+                ended_at: Some(recent_agent_time),
+                ..MessageDetails::default()
+            },
+        );
+
+        let snap = CachedSession::from_chat(saved.id.clone(), &chat).unwrap();
+        save(dir.path(), "slug-offline", &snap).unwrap();
+
+        let mtime = file_modified_at(dir.path(), "slug-offline").unwrap();
+        assert!((mtime.timestamp() - recent_agent_time.timestamp()).abs() <= 2);
+
+        let loaded = load_for_read(dir.path(), "slug-offline", Some(&saved.id)).unwrap();
+        let all = loaded.recent_messages(20, None);
+        assert_eq!(all.len(), 5);
+        assert_eq!(all[0]["role"], "user");
+        assert_eq!(all[0]["text"], "上周问题");
+        assert_eq!(all[1]["role"], "assistant");
+        assert_eq!(all[1]["text"], "上周回答");
+        assert_eq!(all[1]["timestamp"], old_time.to_rfc3339());
+        assert_eq!(all[3]["text"], "本周前半段回答");
+        assert_eq!(all[3]["timestamp"], recent_agent_time.to_rfc3339());
+
+        let cutoff = chrono::Local
+            .with_ymd_and_hms(2026, 12, 14, 0, 0, 0)
+            .single()
+            .unwrap();
+        let recent = loaded.recent_messages(20, Some(cutoff));
+        assert_eq!(recent.len(), 3);
+        assert_eq!(recent[0]["text"], "本周问题");
+        assert_eq!(recent[1]["text"], "本周前半段回答");
+        assert_eq!(recent[2]["text"], "本周总结回答");
+
+        // Wrong session id must be rejected when expected id is given
+        assert!(
+            load_for_read(
+                dir.path(),
+                "slug-offline",
+                Some(&SessionId::new("other-session"))
+            )
+            .is_none()
+        );
+        // None expected session id allows reading
+        assert!(load_for_read(dir.path(), "slug-offline", None).is_some());
+    }
+
+    #[test]
+    fn reconcile_live_turn_timings_and_clock_skew_keep_transcript_and_scroll() {
+        use super::super::replay::ReplayBuffer;
+        use agent_client_protocol::v1::schema::{
+            ContentChunk, SessionUpdate, ToolCall, ToolCallId, ToolCallStatus,
+        };
+
+        let saved = acp::SavedSession {
+            id: SessionId::new("sess-timing-skew"),
+            cwd: PathBuf::from("."),
+        };
+        let tool_id = ToolCallId::new("tool-1");
+        let mut chat = sample_chat();
+        // `sample_chat` has `turn_timings[0]` (just like live `finish_turn` inserts without
+        // writing `turn:{key}` to disk). Simulate user scrolling up before recovery completes.
+        chat.phase = Phase::Connecting;
+        chat.showing_cache = true;
+        chat.cache_session = Some(saved.id.clone());
+        chat.sync_transcript_running(false);
+        chat.reading = ReadingState::History;
+        chat.transcript.scroll_to_row(0);
+        assert_eq!(chat.transcript.list.logical_scroll_top().item_ix, 0);
+
+        let mut buffer = ReplayBuffer::default();
+        buffer.apply_update(SessionUpdate::UserMessageChunk(ContentChunk::new(
+            "帮我检查缓存逻辑".into(),
+        )));
+        buffer.apply_update(SessionUpdate::AgentThoughtChunk(
+            ContentChunk::new("先核对数据结构".into()).message_id("thought-1"),
+        ));
+        buffer.apply_update(SessionUpdate::ToolCall(
+            ToolCall::new(tool_id.clone(), "读取文件")
+                .kind(ToolKind::Read)
+                .status(ToolCallStatus::Completed),
+        ));
+        buffer.apply_update(SessionUpdate::AgentMessageChunk(
+            ContentChunk::new("检查完成，一切正常。".into()).message_id("msg-1"),
+        ));
+        // Codex server timestamp rounded to whole seconds & slightly different durationMs,
+        // and NO `turn_timings` on disk.
+        buffer.apply_history_reply(
+            "msg-1".into(),
+            chrono::DateTime::from_timestamp_secs(1_765_000_000),
+            Some(Duration::from_millis(3200)),
+        );
+        buffer.finalize_ready(
+            "slug-skew",
+            &saved,
+            acp::Restore::Load,
+            Agent::CodexChat,
+            None,
+        );
+        assert!(buffer.turn_timings.is_empty());
+
+        let outcome = chat.reconcile_replay_buffer(
+            "slug-skew",
+            &saved,
+            acp::Restore::Load,
+            &Library::default(),
+            buffer,
+        );
+        assert!(!outcome.transcript_replaced);
+        assert!(!chat.showing_cache);
+        assert_eq!(chat.reading, ReadingState::History);
+        assert_eq!(chat.transcript.list.logical_scroll_top().item_ix, 0);
+        assert!(chat.turn_timings.contains_key(&0));
+    }
+
+    #[test]
+    fn reconcile_appended_tail_and_mid_divergence_preserve_user_scroll_position() {
+        use super::super::replay::ReplayBuffer;
+        use agent_client_protocol::v1::schema::{
+            ContentChunk, SessionUpdate, ToolCall, ToolCallId, ToolCallStatus,
+        };
+
+        let saved = acp::SavedSession {
+            id: SessionId::new("sess-scroll-keep"),
+            cwd: PathBuf::from("."),
+        };
+        let tool_id = ToolCallId::new("tool-1");
+
+        // 1) Appended tail while user scrolled up: keeps Transcript, stays at row 0, marks UnreadReply.
+        let mut chat = sample_chat();
+        chat.phase = Phase::Connecting;
+        chat.showing_cache = true;
+        chat.cache_session = Some(saved.id.clone());
+        chat.sync_transcript_running(false);
+        chat.reading = ReadingState::History;
+        chat.transcript.scroll_to_row(0);
+
+        let mut appended = ReplayBuffer::default();
+        appended.apply_update(SessionUpdate::UserMessageChunk(ContentChunk::new(
+            "帮我检查缓存逻辑".into(),
+        )));
+        appended.apply_update(SessionUpdate::AgentThoughtChunk(
+            ContentChunk::new("先核对数据结构".into()).message_id("thought-1"),
+        ));
+        appended.apply_update(SessionUpdate::ToolCall(
+            ToolCall::new(tool_id.clone(), "读取文件")
+                .kind(ToolKind::Read)
+                .status(ToolCallStatus::Completed),
+        ));
+        appended.apply_update(SessionUpdate::AgentMessageChunk(
+            ContentChunk::new("检查完成，一切正常。".into()).message_id("msg-1"),
+        ));
+        appended.apply_update(SessionUpdate::UserMessageChunk(ContentChunk::new(
+            "后续补充问题".into(),
+        )));
+        appended.apply_update(SessionUpdate::AgentMessageChunk(
+            ContentChunk::new("后续补充回答".into()).message_id("reply-2"),
+        ));
+        appended.finalize_ready(
+            "slug-append",
+            &saved,
+            acp::Restore::Load,
+            Agent::CodexChat,
+            None,
+        );
+
+        let outcome = chat.reconcile_replay_buffer(
+            "slug-append",
+            &saved,
+            acp::Restore::Load,
+            &Library::default(),
+            appended,
+        );
+        chat.sync_transcript_running(false);
+        assert!(!outcome.transcript_replaced);
+        assert!(outcome.should_save_cache);
+        assert_eq!(chat.entries.len(), 6);
+        assert_eq!(chat.reading, ReadingState::UnreadReply);
+        assert!(!chat.transcript.list.is_following_tail());
+        assert_eq!(chat.transcript.list.logical_scroll_top().item_ix, 0);
+
+        // 2) True mid-history divergence while user scrolled to row 1: re-anchors instead of snapping to bottom.
+        let mut div_chat = sample_chat();
+        div_chat.phase = Phase::Connecting;
+        div_chat.showing_cache = true;
+        div_chat.cache_session = Some(saved.id.clone());
+        div_chat.sync_transcript_running(false);
+        div_chat.reading = ReadingState::History;
+        div_chat.transcript.scroll_to_row(1);
+        assert_eq!(div_chat.transcript.list.logical_scroll_top().item_ix, 1);
+
+        let mut divergent = ReplayBuffer::default();
+        divergent.apply_update(SessionUpdate::UserMessageChunk(ContentChunk::new(
+            "新增的最早一条消息".into(),
+        )));
+        divergent.apply_update(SessionUpdate::AgentMessageChunk(
+            ContentChunk::new("新增的最早一条回复".into()).message_id("msg-0"),
+        ));
+        divergent.apply_update(SessionUpdate::UserMessageChunk(ContentChunk::new(
+            "帮我检查缓存逻辑".into(),
+        )));
+        divergent.apply_update(SessionUpdate::AgentThoughtChunk(
+            ContentChunk::new("先核对数据结构".into()).message_id("thought-1"),
+        ));
+        divergent.apply_update(SessionUpdate::ToolCall(
+            ToolCall::new(tool_id, "读取文件")
+                .kind(ToolKind::Read)
+                .status(ToolCallStatus::Completed),
+        ));
+        divergent.apply_update(SessionUpdate::AgentMessageChunk(
+            ContentChunk::new("检查完成，一切正常。".into()).message_id("msg-1"),
+        ));
+        divergent.finalize_ready(
+            "slug-div",
+            &saved,
+            acp::Restore::Load,
+            Agent::CodexChat,
+            None,
+        );
+
+        let outcome = div_chat.reconcile_replay_buffer(
+            "slug-div",
+            &saved,
+            acp::Restore::Load,
+            &Library::default(),
+            divergent,
+        );
+        assert!(outcome.transcript_replaced);
+        assert_eq!(div_chat.reading, ReadingState::History);
+        assert!(!div_chat.transcript.list.is_following_tail());
+        // Row 1 (thought/tools group) shifted to row 3 after prepending 1 user + 1 agent row.
+        assert_eq!(div_chat.transcript.list.logical_scroll_top().item_ix, 3);
+    }
+
+    #[test]
+    fn async_user_image_patch_restores_images_without_resetting_scroll() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("session-cache");
+        let timing_dir = dir.path().join("reply-timings");
+        let saved = acp::SavedSession {
+            id: SessionId::new("sess-async-img"),
+            cwd: dir.path().to_path_buf(),
+        };
+        let slug = "slug-async-img";
+
+        let mut png_bytes = Vec::new();
+        let img = image::RgbaImage::from_pixel(1, 1, image::Rgba([0, 128, 255, 255]));
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut png_bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        let mut timings = ReplyTimings::load(&timing_dir, slug, &saved.id).unwrap();
+        let mut occurrences = HashMap::new();
+        let key = transcript::user_image_key("带图的提问", &mut occurrences);
+        timings
+            .record_user_images(key, &[("png", png_bytes)])
+            .unwrap();
+
+        let mut source = Chat::default();
+        source.entries.push(Entry::Message(
+            RoleInChat::User,
+            None,
+            "带图的提问".into(),
+            None,
+        ));
+        source.entries.push(Entry::Message(
+            RoleInChat::Agent,
+            Some("r1".into()),
+            "收到图片。".into(),
+            None,
+        ));
+        let snap = CachedSession::from_chat(saved.id.clone(), &source).unwrap();
+        save(&cache_dir, slug, &snap).unwrap();
+
+        // Sync Frame-0 hydrate without images, then user scrolls up.
+        let mut restored = Chat::default();
+        load_hydrated(&cache_dir, None, slug, &saved.id)
+            .unwrap()
+            .apply_to(&mut restored);
+        restored.reading = ReadingState::History;
+        restored.transcript.scroll_to_row(0);
+
+        let requests = extract_user_image_requests(&restored.entries);
+        assert_eq!(requests.len(), 1);
+        let loaded = load_user_images(&timing_dir, slug, &saved.id, requests);
+        let updated = apply_loaded_user_images(&mut restored.entries, loaded);
+        assert_eq!(updated, vec![0]);
+        assert_eq!(restored.reading, ReadingState::History);
+        assert_eq!(restored.transcript.list.logical_scroll_top().item_ix, 0);
+        match &restored.entries[0] {
+            Entry::Message(RoleInChat::User, _, _, Some(details)) => {
+                assert_eq!(details.images.len(), 1);
+            }
+            _ => panic!("expected patched user image"),
         }
     }
 }

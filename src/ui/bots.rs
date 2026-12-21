@@ -1,4 +1,4 @@
-use super::acp_chat::segment_group;
+use super::acp_chat::{segment_group, segment_pill_item};
 use super::*;
 use crate::store::{Bot, BotDefaults, DefaultThoughtLevel};
 use gpui::component::{checkbox::Checkbox, popover::Popover};
@@ -234,11 +234,7 @@ impl Workspace {
             return;
         }
         let Some(bot) = self.view.library.global_bot(id).cloned() else {
-            self.push_notice(
-                notices::NoticeLevel::Error,
-                "Bot 已移除，请重新选择。",
-                cx,
-            );
+            self.push_notice(notices::NoticeLevel::Error, "Bot 已移除，请重新选择。", cx);
             return;
         };
         if !self.settings.can_use_provider(bot.agent) {
@@ -649,37 +645,5 @@ fn bot_segment_pill(
     aria: impl Into<SharedString>,
     cx: &App,
 ) -> Stateful<Div> {
-    div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(aria)
-        .h(px(26.))
-        .px_3()
-        .rounded_full()
-        .border_1()
-        .flex()
-        .items_center()
-        .gap_1p5()
-        .text_size(rems(0.78125))
-        .when(selected, |d| {
-            d.bg(cx.theme().ring.opacity(0.15))
-                .border_color(cx.theme().ring.opacity(0.19))
-                .text_color(cx.theme().foreground)
-                .font_weight(FontWeight::SEMIBOLD)
-        })
-        .when(!selected, |d| {
-            d.border_color(transparent_black())
-                .text_color(cx.theme().muted_foreground)
-                .when(!disabled, |d| {
-                    d.cursor_pointer()
-                        .hover(|s| {
-                            s.bg(cx.theme().secondary_hover)
-                                .text_color(cx.theme().foreground)
-                        })
-                        .active(|s| s.bg(cx.theme().button_active))
-                })
-        })
-        .when(disabled, |d| d.opacity(0.55))
-        .child(icon.xsmall())
-        .child(label.into())
+    segment_pill_item(id, label, Some(icon), selected, disabled, aria, cx)
 }

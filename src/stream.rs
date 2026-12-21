@@ -6,6 +6,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use ghostty_vt::key::{Action, Encoder, Event, Key, Mods};
+use serde::{Deserialize, Serialize};
 use std::{
     path::PathBuf,
     sync::{Arc, mpsc as std_mpsc},
@@ -18,11 +19,19 @@ use tokio::{
 use uuid::Uuid;
 use worker::{ClientMsg, Open, ServerMsg};
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalService {
+    pub port: u16,
+    pub url: String,
+    pub process_name: String,
+}
+
 #[derive(Clone, Default)]
 pub struct Update {
     pub screen: Option<Arc<Screen>>,
     pub status: Status,
     pub busy: bool,
+    pub services: Vec<LocalService>,
 }
 
 #[derive(Clone, Default)]
@@ -159,13 +168,7 @@ impl Session {
                     .context("无法启动终端线程")
                     .and_then(|runtime| {
                         runtime.block_on(run(
-                            worker_id,
-                            mode,
-                            keys,
-                            dimensions,
-                            appearance,
-                            &updates,
-                            stopped,
+                            worker_id, mode, keys, dimensions, appearance, &updates, stopped,
                         ))
                     });
                 match result {
@@ -174,6 +177,7 @@ impl Session {
                         updates.send_modify(|update| {
                             update.status = Status::Exited(message);
                             update.busy = false;
+                            update.services.clear();
                         });
                     }
                     Err(error) => {
@@ -181,6 +185,7 @@ impl Session {
                         updates.send_modify(|update| {
                             update.status = Status::Exited(message);
                             update.busy = false;
+                            update.services.clear();
                         });
                     }
                 }
@@ -332,6 +337,7 @@ async fn run(
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut dirty = false;
     let mut busy = false;
+    let mut services: Vec<LocalService> = Vec::new();
     let mut server_msg = Box::pin(worker::read_server_msg(&mut pipe_reader));
 
     loop {
@@ -389,6 +395,7 @@ async fn run(
                                 screen: Some(Arc::new(screen)),
                                 status: Status::Exited(reason.clone()),
                                 busy: false,
+                                services: Vec::new(),
                             });
                         }
                         return Ok(RunOutcome::Exited(reason));
@@ -397,6 +404,10 @@ async fn run(
                     Ok(ServerMsg::Activity(next_busy)) => {
                         busy = next_busy;
                         updates.send_modify(|update| update.busy = next_busy);
+                    }
+                    Ok(ServerMsg::Services(next_services)) => {
+                        services = next_services.clone();
+                        updates.send_modify(|update| update.services = next_services);
                     }
                     Err(_) => return Ok(RunOutcome::Exited("终端连接已断开".into())),
                 }
@@ -408,6 +419,7 @@ async fn run(
                         screen: Some(Arc::new(emulator.screen()?)),
                         status: Status::Running,
                         busy,
+                        services: services.clone(),
                     });
                     dirty = false;
                 }

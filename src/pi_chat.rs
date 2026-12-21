@@ -19,7 +19,7 @@ use std::{
     process::Stdio,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicI64, Ordering},
+        atomic::{AtomicBool, AtomicI64, Ordering},
     },
     time::Duration,
 };
@@ -113,6 +113,9 @@ struct RunState {
     abort_requested: bool,
     last_stop_reason: Option<String>,
     last_error_message: Option<String>,
+    message_seq: u64,
+    active_message_id: Option<String>,
+    active_thought_id: Option<String>,
     tool_args: HashMap<String, (String, Value)>,
     questions: HashMap<Uuid, PendingUiRequest>,
 }
@@ -183,16 +186,45 @@ impl PiRpc {
     }
 }
 
-pub(crate) async fn connect(
-    task: Conversation,
-    directory: PathBuf,
-    commands: async_channel::Receiver<Input>,
+static PI_FORCE_NO_EXTENSIONS: AtomicBool = AtomicBool::new(false);
+
+struct InitializedPi {
+    _job: std::os::windows::io::OwnedHandle,
+    child: tokio::process::Child,
+    rpc: Arc<PiRpc>,
+    state: Arc<Mutex<RunState>>,
+    internal_rx: mpsc::UnboundedReceiver<InternalEvent>,
+    reader_handle: tokio::task::JoinHandle<()>,
+    stderr_handle: Option<tokio::task::JoinHandle<()>>,
+    stderr_tail: Arc<Mutex<VecDeque<String>>>,
+    state_data: Value,
+    models_data: Value,
+    commands_res: Result<Value>,
+}
+
+fn should_retry_without_extensions(stderr_detail: &str, error_text: &str) -> bool {
+    let combined = format!("{error_text}\n{stderr_detail}").to_ascii_lowercase();
+    combined.contains("failed to load extension")
+        || combined.contains("cannot find module")
+        || combined.contains("err_module_not_found")
+        || error_text.contains("响应 get_state 前已退出")
+        || error_text.contains("Pi 进程已退出")
+        || error_text.contains("响应超时")
+}
+
+async fn spawn_and_init_rpc(
+    task: &Conversation,
+    cwd: &Path,
     events: &async_channel::Sender<Event>,
     host: Option<&acp::ChatHost>,
-) -> Result<()> {
-    let (cwd, canonical) = acp::resolve_cwd(&task, &directory)?;
-    let mut command = command::pi_command()?;
+    no_extensions: bool,
+) -> Result<InitializedPi, (anyhow::Error, String)> {
+    let mut command = command::pi_command().map_err(|e| (e, String::new()))?;
+    command.env("PI_OFFLINE", "1");
     command.args(["--mode", "rpc"]);
+    if no_extensions {
+        command.arg("--no-extensions");
+    }
     if let Some(saved) = &task.acp {
         let target = saved.id.0.as_ref();
         if !target.trim().is_empty() {
@@ -203,20 +235,36 @@ pub(crate) async fn connect(
         host.cli.configure(&mut command);
     }
 
-    let job = command::process_job().context("无法创建 Pi 进程作业")?;
+    let job = command::process_job()
+        .context("无法创建 Pi 进程作业")
+        .map_err(|e| (e, String::new()))?;
     let mut child = Command::from(command)
-        .current_dir(&cwd)
+        .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .context("无法启动 Pi RPC 进程")?;
-    command::assign_job(&job, child.raw_handle().context("Pi 进程已退出")?)
-        .context("无法将 Pi 进程绑定到会话生命周期")?;
+        .context("无法启动 Pi RPC 进程")
+        .map_err(|e| (e, String::new()))?;
+    let raw_handle = child
+        .raw_handle()
+        .context("Pi 进程已退出")
+        .map_err(|e| (e, String::new()))?;
+    command::assign_job(&job, raw_handle)
+        .context("无法将 Pi 进程绑定到会话生命周期")
+        .map_err(|e| (e, String::new()))?;
 
-    let stdin = child.stdin.take().context("Pi 缺少标准输入")?;
-    let stdout = child.stdout.take().context("Pi 缺少标准输出")?;
+    let stdin = child
+        .stdin
+        .take()
+        .context("Pi 缺少标准输入")
+        .map_err(|e| (e, String::new()))?;
+    let stdout = child
+        .stdout
+        .take()
+        .context("Pi 缺少标准输出")
+        .map_err(|e| (e, String::new()))?;
     let stderr = child.stderr.take();
 
     let stderr_tail = Arc::new(Mutex::new(VecDeque::<String>::with_capacity(24)));
@@ -249,12 +297,12 @@ pub(crate) async fn connect(
 
     let rpc = Arc::new(PiRpc::new(stdin));
     let state = Arc::new(Mutex::new(RunState::default()));
-    let (internal_tx, mut internal_rx) = mpsc::unbounded_channel::<InternalEvent>();
+    let (internal_tx, internal_rx) = mpsc::unbounded_channel::<InternalEvent>();
 
     let reader_rpc = rpc.clone();
     let reader_state = state.clone();
     let reader_events = events.clone();
-    let reader_cwd = cwd.clone();
+    let reader_cwd = cwd.to_path_buf();
     let reader_internal = internal_tx.clone();
     let reader_handle = tokio::spawn(async move {
         let mut reader = BufReader::new(stdout);
@@ -276,7 +324,8 @@ pub(crate) async fn connect(
                             && let Some(tx) = reader_rpc.pending.lock().unwrap().remove(id)
                         {
                             if msg.get("success").and_then(Value::as_bool) == Some(true) {
-                                let _ = tx.send(Ok(msg.get("data").cloned().unwrap_or(Value::Null)));
+                                let _ =
+                                    tx.send(Ok(msg.get("data").cloned().unwrap_or(Value::Null)));
                             } else {
                                 let err = msg
                                     .get("error")
@@ -324,8 +373,20 @@ pub(crate) async fn connect(
     }
     .await;
 
-    let (state_data, models_data, commands_res) = match init_result {
-        Ok(triple) => triple,
+    match init_result {
+        Ok((state_data, models_data, commands_res)) => Ok(InitializedPi {
+            _job: job,
+            child,
+            rpc,
+            state,
+            internal_rx,
+            reader_handle,
+            stderr_handle,
+            stderr_tail,
+            state_data,
+            models_data,
+            commands_res,
+        }),
         Err(error) => {
             reader_handle.abort();
             if let Some(h) = stderr_handle {
@@ -333,12 +394,63 @@ pub(crate) async fn connect(
             }
             let _ = child.start_kill();
             let detail = format_stderr_tail(&stderr_tail);
+            Err((error, detail))
+        }
+    }
+}
+
+pub(crate) async fn connect(
+    task: Conversation,
+    directory: PathBuf,
+    commands: async_channel::Receiver<Input>,
+    events: &async_channel::Sender<Event>,
+    host: Option<&acp::ChatHost>,
+) -> Result<()> {
+    let (cwd, canonical) = acp::resolve_cwd(&task, &directory)?;
+    let force_no_ext = PI_FORCE_NO_EXTENSIONS.load(Ordering::Relaxed);
+    let initialized = match spawn_and_init_rpc(&task, &cwd, events, host, force_no_ext).await {
+        Ok(init) => init,
+        Err((error, detail))
+            if !force_no_ext && should_retry_without_extensions(&detail, &format!("{error:#}")) =>
+        {
+            match spawn_and_init_rpc(&task, &cwd, events, host, true).await {
+                Ok(init) => {
+                    PI_FORCE_NO_EXTENSIONS.store(true, Ordering::Relaxed);
+                    init
+                }
+                Err((retry_error, retry_detail)) => {
+                    let tail = if !retry_detail.is_empty() {
+                        retry_detail
+                    } else {
+                        detail
+                    };
+                    if tail.is_empty() {
+                        return Err(retry_error.context("初始化 Pi RPC 会话失败"));
+                    }
+                    return Err(anyhow!("初始化 Pi RPC 会话失败：{retry_error:#}\n{tail}"));
+                }
+            }
+        }
+        Err((error, detail)) => {
             if detail.is_empty() {
                 return Err(error.context("初始化 Pi RPC 会话失败"));
             }
             return Err(anyhow!("初始化 Pi RPC 会话失败：{error:#}\n{detail}"));
         }
     };
+    let InitializedPi {
+        _job,
+        mut child,
+        rpc,
+        state,
+        mut internal_rx,
+        reader_handle,
+        stderr_handle,
+        stderr_tail,
+        state_data,
+        models_data,
+        commands_res,
+    } = initialized;
 
     let session_key = state_data
         .get("sessionFile")
@@ -395,9 +507,8 @@ pub(crate) async fn connect(
     }
 
     let models = parse_models(&models_data);
-    let mut current_model = parse_model_key(state_data.get("model")).or_else(|| {
-        models.first().map(PiModel::key)
-    });
+    let mut current_model =
+        parse_model_key(state_data.get("model")).or_else(|| models.first().map(PiModel::key));
     let mut current_thinking = state_data
         .get("thinkingLevel")
         .and_then(Value::as_str)
@@ -633,7 +744,9 @@ fn format_pi_error(raw: &str) -> String {
         || lower.contains("401")
         || lower.contains("unauthorized")
     {
-        format!("Pi 尚未完成模型认证或 API Key 无效（{raw}）。请点击「立即登录」在终端输入 /login 或配置环境变量后重试。")
+        format!(
+            "Pi 尚未完成模型认证或 API Key 无效（{raw}）。请点击「立即登录」在终端输入 /login 或配置环境变量后重试。"
+        )
     } else {
         raw.to_owned()
     }
@@ -725,7 +838,10 @@ fn parse_models(data: &Value) -> Vec<PiModel> {
 
 fn resolve_model_target(models: &[PiModel], value: &str) -> (Option<String>, Option<String>) {
     let trimmed = value.trim();
-    if let Some(model) = models.iter().find(|m| m.key() == trimmed || m.id == trimmed) {
+    if let Some(model) = models
+        .iter()
+        .find(|m| m.key() == trimmed || m.id == trimmed)
+    {
         return (Some(model.provider.clone()), Some(model.id.clone()));
     }
     if let Some((provider, model_id)) = trimmed.split_once('/') {
@@ -747,8 +863,7 @@ fn build_config_options(
     let mut model_choices: Vec<SessionConfigSelectOption> = models
         .iter()
         .map(|model| {
-            let mut choice =
-                SessionConfigSelectOption::new(model.key(), model.display_name());
+            let mut choice = SessionConfigSelectOption::new(model.key(), model.display_name());
             if let Some(desc) = model.description() {
                 choice = choice.description(desc);
             }
@@ -791,9 +906,7 @@ fn build_config_options(
         };
         let choices = THINKING_LEVELS
             .iter()
-            .map(|(id, label, desc)| {
-                SessionConfigSelectOption::new(*id, *label).description(*desc)
-            })
+            .map(|(id, label, desc)| SessionConfigSelectOption::new(*id, *label).description(*desc))
             .collect::<Vec<_>>();
         options.push(
             SessionConfigOption::select(
@@ -832,7 +945,10 @@ fn parse_commands(data: &Value) -> Vec<AvailableCommand> {
             .and_then(Value::as_str)
             .unwrap_or("")
             .trim();
-        commands.push(AvailableCommand::new(name.to_owned(), description.to_owned()));
+        commands.push(AvailableCommand::new(
+            name.to_owned(),
+            description.to_owned(),
+        ));
     }
     commands
 }
@@ -847,7 +963,10 @@ fn parse_session_stats_usage(stats: &Value) -> Option<ContextUsage> {
         let input = tokens.get("input").and_then(Value::as_u64).unwrap_or(0);
         let output = tokens.get("output").and_then(Value::as_u64).unwrap_or(0);
         let cached_input = tokens.get("cacheRead").and_then(Value::as_u64).unwrap_or(0);
-        let cache_write = tokens.get("cacheWrite").and_then(Value::as_u64).unwrap_or(0);
+        let cache_write = tokens
+            .get("cacheWrite")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
         let total = tokens
             .get("total")
             .and_then(Value::as_u64)
@@ -863,7 +982,11 @@ fn parse_session_stats_usage(stats: &Value) -> Option<ContextUsage> {
             });
         }
     }
-    if let Some(cost) = stats.get("cost").and_then(Value::as_f64).filter(|&c| c > 0.0) {
+    if let Some(cost) = stats
+        .get("cost")
+        .and_then(Value::as_f64)
+        .filter(|&c| c > 0.0)
+    {
         usage.cost_amount = Some(cost);
         usage.cost_currency = Some("USD".into());
     }
@@ -904,6 +1027,38 @@ fn parse_message_usage(message: &Value) -> Option<ContextUsage> {
     })
 }
 
+fn pi_stream_chunk_id(
+    prefix: &str,
+    msg: &Value,
+    delta_event: &Value,
+    state: &Arc<Mutex<RunState>>,
+    is_thought: bool,
+) -> String {
+    if let Some(ts) = msg.pointer("/message/timestamp").and_then(Value::as_i64) {
+        if let Some(idx) = delta_event.get("contentIndex").and_then(Value::as_u64) {
+            return format!("{prefix}-{ts}-{idx}");
+        }
+        return format!("{prefix}-{ts}");
+    }
+    let mut st = state.lock().unwrap();
+    let slot = if is_thought {
+        &mut st.active_thought_id
+    } else {
+        &mut st.active_message_id
+    };
+    if let Some(existing) = slot.clone() {
+        return existing;
+    }
+    st.message_seq += 1;
+    let id = format!("{prefix}-{}", st.message_seq);
+    if is_thought {
+        st.active_thought_id = Some(id.clone());
+    } else {
+        st.active_message_id = Some(id.clone());
+    }
+    id
+}
+
 fn handle_event(
     msg: &Value,
     cwd: &Path,
@@ -920,7 +1075,16 @@ fn handle_event(
             st.abort_requested = false;
             st.last_stop_reason = None;
             st.last_error_message = None;
+            st.active_message_id = None;
+            st.active_thought_id = None;
             st.tool_args.clear();
+        }
+        "message_start" => {
+            if msg.pointer("/message/role").and_then(Value::as_str) == Some("assistant") {
+                let mut st = state.lock().unwrap();
+                st.active_message_id = None;
+                st.active_thought_id = None;
+            }
         }
         "message_update" => {
             let Some(delta_event) = msg.get("assistantMessageEvent") else {
@@ -934,10 +1098,11 @@ fn handle_event(
                     if let Some(delta) = delta_event.get("delta").and_then(Value::as_str)
                         && !delta.is_empty()
                     {
+                        let mut chunk = ContentChunk::new(ContentBlock::Text(TextContent::new(delta)));
+                        chunk.message_id =
+                            Some(pi_stream_chunk_id("pi-msg", msg, delta_event, state, false).into());
                         let _ = events.try_send(Event::Update(Box::new(
-                            SessionUpdate::AgentMessageChunk(ContentChunk::new(
-                                ContentBlock::Text(TextContent::new(delta)),
-                            )),
+                            SessionUpdate::AgentMessageChunk(chunk),
                         )));
                     }
                 }
@@ -945,10 +1110,11 @@ fn handle_event(
                     if let Some(delta) = delta_event.get("delta").and_then(Value::as_str)
                         && !delta.is_empty()
                     {
+                        let mut chunk = ContentChunk::new(ContentBlock::Text(TextContent::new(delta)));
+                        chunk.message_id =
+                            Some(pi_stream_chunk_id("pi-thought", msg, delta_event, state, true).into());
                         let _ = events.try_send(Event::Update(Box::new(
-                            SessionUpdate::AgentThoughtChunk(ContentChunk::new(
-                                ContentBlock::Text(TextContent::new(delta)),
-                            )),
+                            SessionUpdate::AgentThoughtChunk(chunk),
                         )));
                     }
                 }
@@ -979,6 +1145,8 @@ fn handle_event(
                 && message.get("role").and_then(Value::as_str) == Some("assistant")
             {
                 let mut st = state.lock().unwrap();
+                st.active_message_id = None;
+                st.active_thought_id = None;
                 if let Some(reason) = message.get("stopReason").and_then(Value::as_str) {
                     st.last_stop_reason = Some(reason.to_owned());
                 }
@@ -1004,11 +1172,13 @@ fn handle_event(
                 .and_then(Value::as_str)
                 .unwrap_or("tool");
             let args = msg.get("args").cloned().unwrap_or(Value::Null);
-            state
-                .lock()
-                .unwrap()
-                .tool_args
-                .insert(call_id.to_owned(), (tool_name.to_owned(), args.clone()));
+            {
+                let mut st = state.lock().unwrap();
+                st.active_message_id = None;
+                st.active_thought_id = None;
+                st.tool_args
+                    .insert(call_id.to_owned(), (tool_name.to_owned(), args.clone()));
+            }
             let call = build_tool_call(call_id, tool_name, &args, cwd, ToolCallStatus::InProgress);
             let _ = events.try_send(Event::Update(Box::new(SessionUpdate::ToolCall(call))));
         }
@@ -1048,14 +1218,8 @@ fn handle_event(
                 .unwrap_or_else(|| (fallback_name.to_owned(), Value::Null));
             let is_error = msg.get("isError").and_then(Value::as_bool).unwrap_or(false);
             let result = msg.get("result").cloned().unwrap_or(Value::Null);
-            let update = build_tool_call_end_update(
-                call_id,
-                &tool_name,
-                &args,
-                &result,
-                is_error,
-                cwd,
-            );
+            let update =
+                build_tool_call_end_update(call_id, &tool_name, &args, &result, is_error, cwd);
             let _ = events.try_send(Event::Update(Box::new(SessionUpdate::ToolCallUpdate(
                 update,
             ))));
@@ -1081,6 +1245,8 @@ fn handle_event(
                 .or_else(|| st.last_error_message.take());
             let aborted = st.abort_requested || stop_str.as_deref() == Some("aborted");
             st.abort_requested = false;
+            st.active_message_id = None;
+            st.active_thought_id = None;
             drop(st);
 
             let stop_reason = if aborted {
@@ -1307,11 +1473,7 @@ fn build_tool_call_end_update(
     ToolCallUpdate::new(ToolCallId::new(call_id), fields)
 }
 
-fn replay_messages(
-    messages: &[Value],
-    cwd: &Path,
-    events: &async_channel::Sender<Event>,
-) -> bool {
+fn replay_messages(messages: &[Value], cwd: &Path, events: &async_channel::Sender<Event>) -> bool {
     let mut saw_cli_prefix = false;
     let mut tool_calls: HashMap<String, (String, Value)> = HashMap::new();
     let mut resolved_tools: HashSet<String> = HashSet::new();
@@ -1354,18 +1516,23 @@ fn replay_messages(
                 }
             }
             "assistant" => {
+                let ts = msg.get("timestamp").and_then(Value::as_i64);
                 if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
-                    for block in blocks {
+                    for (block_idx, block) in blocks.iter().enumerate() {
                         match block.get("type").and_then(Value::as_str) {
                             Some("thinking") => {
-                                if let Some(thought) =
-                                    block.get("thinking").and_then(Value::as_str)
+                                if let Some(thought) = block.get("thinking").and_then(Value::as_str)
                                     && !thought.is_empty()
                                 {
+                                    let mut chunk = ContentChunk::new(ContentBlock::Text(
+                                        TextContent::new(thought),
+                                    ));
+                                    if let Some(ts) = ts {
+                                        chunk.message_id =
+                                            Some(format!("pi-thought-{ts}-{block_idx}").into());
+                                    }
                                     let _ = events.try_send(Event::Update(Box::new(
-                                        SessionUpdate::AgentThoughtChunk(ContentChunk::new(
-                                            ContentBlock::Text(TextContent::new(thought)),
-                                        )),
+                                        SessionUpdate::AgentThoughtChunk(chunk),
                                     )));
                                 }
                             }
@@ -1373,10 +1540,15 @@ fn replay_messages(
                                 if let Some(text) = block.get("text").and_then(Value::as_str)
                                     && !text.is_empty()
                                 {
+                                    let mut chunk = ContentChunk::new(ContentBlock::Text(
+                                        TextContent::new(text),
+                                    ));
+                                    if let Some(ts) = ts {
+                                        chunk.message_id =
+                                            Some(format!("pi-msg-{ts}-{block_idx}").into());
+                                    }
                                     let _ = events.try_send(Event::Update(Box::new(
-                                        SessionUpdate::AgentMessageChunk(ContentChunk::new(
-                                            ContentBlock::Text(TextContent::new(text)),
-                                        )),
+                                        SessionUpdate::AgentMessageChunk(chunk),
                                     )));
                                 }
                             }
@@ -1386,10 +1558,7 @@ fn replay_messages(
                                 };
                                 let tool_name =
                                     block.get("name").and_then(Value::as_str).unwrap_or("tool");
-                                let args = block
-                                    .get("arguments")
-                                    .cloned()
-                                    .unwrap_or(Value::Null);
+                                let args = block.get("arguments").cloned().unwrap_or(Value::Null);
                                 tool_calls.insert(
                                     call_id.to_owned(),
                                     (tool_name.to_owned(), args.clone()),
@@ -1431,10 +1600,7 @@ fn replay_messages(
                 ))));
             }
             "bashExecution" => {
-                let cmd = msg
-                    .get("command")
-                    .and_then(Value::as_str)
-                    .unwrap_or("bash");
+                let cmd = msg.get("command").and_then(Value::as_str).unwrap_or("bash");
                 let output = msg.get("output").and_then(Value::as_str).unwrap_or("");
                 let exit_code = msg.get("exitCode").and_then(Value::as_i64).unwrap_or(0);
                 let call_id = format!("bash-{}", Uuid::new_v4());
@@ -1805,5 +1971,136 @@ mod tests {
         );
         assert_eq!(resp["confirmed"], true);
         assert_eq!(resp["id"], "ext-1");
+    }
+
+    #[test]
+    fn detects_extension_startup_failures_for_no_extensions_fallback() {
+        assert!(should_retry_without_extensions(
+            "Error: Failed to load extension \"pi-subagents\": Cannot find module '@earendil-works/pi-coding-agent'",
+            "Pi 服务在响应 get_state 前已退出"
+        ));
+        assert!(should_retry_without_extensions(
+            "added 122 packages in 18s",
+            "等待 Pi get_state 响应超时"
+        ));
+        assert!(!should_retry_without_extensions("", "找不到目录"));
+    }
+
+    #[test]
+    fn stream_deltas_share_message_id_until_message_end_and_match_replay() {
+        let state = Arc::new(Mutex::new(RunState::default()));
+        let (events_tx, events_rx) = async_channel::unbounded();
+        let (internal_tx, _internal_rx) = mpsc::unbounded_channel();
+        let cwd = Path::new("D:/repo");
+
+        // 1. Timestamped deltas share one stable ID matching replay_messages.
+        handle_event(
+            &json!({
+                "type": "message_update",
+                "message": {"role": "assistant", "timestamp": 1700000001},
+                "assistantMessageEvent": {"type": "text_delta", "contentIndex": 1, "delta": "**预"}
+            }),
+            cwd,
+            &state,
+            &events_tx,
+            &internal_tx,
+        );
+        handle_event(
+            &json!({
+                "type": "message_update",
+                "message": {"role": "assistant", "timestamp": 1700000001},
+                "assistantMessageEvent": {"type": "text_delta", "contentIndex": 1, "delta": "研**"}
+            }),
+            cwd,
+            &state,
+            &events_tx,
+            &internal_tx,
+        );
+        handle_event(
+            &json!({
+                "type": "message_end",
+                "message": {"role": "assistant", "stopReason": "stop"}
+            }),
+            cwd,
+            &state,
+            &events_tx,
+            &internal_tx,
+        );
+
+        let extract_id = |rx: &async_channel::Receiver<Event>| match rx.try_recv().unwrap() {
+            Event::Update(u) => match *u {
+                SessionUpdate::AgentMessageChunk(chunk) => {
+                    chunk.message_id.map(|id| id.0.to_string())
+                }
+                _ => panic!("expected AgentMessageChunk"),
+            },
+            _ => panic!("expected Event::Update"),
+        };
+        let first_id = extract_id(&events_rx);
+        let second_id = extract_id(&events_rx);
+        assert_eq!(first_id.as_deref(), Some("pi-msg-1700000001-1"));
+        assert_eq!(first_id, second_id);
+
+        // Replay produces the exact same ID.
+        let (replay_tx, replay_rx) = async_channel::unbounded();
+        let replayed = vec![json!({
+            "role": "assistant",
+            "timestamp": 1700000001,
+            "content": [
+                {"type": "thinking", "thinking": "思考"},
+                {"type": "text", "text": "**预研**"}
+            ]
+        })];
+        replay_messages(&replayed, cwd, &replay_tx);
+        let _ = replay_rx.try_recv().unwrap(); // thinking chunk
+        assert_eq!(extract_id(&replay_rx), first_id);
+
+        // 2. Fallback sequence IDs stay consistent within one message and rotate after message_end.
+        handle_event(
+            &json!({
+                "type": "message_update",
+                "assistantMessageEvent": {"type": "text_delta", "delta": "甲"}
+            }),
+            cwd,
+            &state,
+            &events_tx,
+            &internal_tx,
+        );
+        handle_event(
+            &json!({
+                "type": "message_update",
+                "assistantMessageEvent": {"type": "text_delta", "delta": "乙"}
+            }),
+            cwd,
+            &state,
+            &events_tx,
+            &internal_tx,
+        );
+        handle_event(
+            &json!({
+                "type": "message_end",
+                "message": {"role": "assistant", "stopReason": "stop"}
+            }),
+            cwd,
+            &state,
+            &events_tx,
+            &internal_tx,
+        );
+        handle_event(
+            &json!({
+                "type": "message_update",
+                "assistantMessageEvent": {"type": "text_delta", "delta": "丙"}
+            }),
+            cwd,
+            &state,
+            &events_tx,
+            &internal_tx,
+        );
+        let a = extract_id(&events_rx);
+        let b = extract_id(&events_rx);
+        let c = extract_id(&events_rx);
+        assert!(a.is_some());
+        assert_eq!(a, b);
+        assert_ne!(b, c);
     }
 }

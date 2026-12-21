@@ -1,14 +1,6 @@
 use super::*;
 use gpui::component::scroll::ScrollableElement;
 
-/// Smooth scrim curve with zero first and second derivative at `t = 0` and
-/// complete coverage at `t = 1`. Used by text fades that dim glyphs directly.
-pub(super) fn ease_scrim(t: f32) -> f32 {
-    let t = t.clamp(0., 1.);
-    let s = t * t * (3. - 2. * t);
-    s * s.sqrt()
-}
-
 /// A clipped vertical scroller with an optional overlay scrollbar.
 #[derive(IntoElement)]
 pub(super) struct VerticalScroll {
@@ -175,27 +167,12 @@ pub(super) fn reveal_horizontal_tab(handle: &ScrollHandle, index: usize) -> Opti
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        ease_scrim, horizontal_reveal_offset, reveal_horizontal_tab, should_stop_vertical_scroll,
-    };
+    use super::{horizontal_reveal_offset, reveal_horizontal_tab, should_stop_vertical_scroll};
     use gpui::{
         Context, InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle,
         SharedString, StatefulInteractiveElement as _, Styled as _, TestAppContext, Window,
         base::Tabs as BaseTabs, div, px,
     };
-
-    #[test]
-    fn ease_scrim_is_smooth_monotonic_and_covers_edges() {
-        assert_eq!(ease_scrim(-0.5), 0.0);
-        assert_eq!(ease_scrim(0.0), 0.0);
-        assert_eq!(ease_scrim(1.0), 1.0);
-        let mut prev = 0.0;
-        for step in 1..=16 {
-            let value = ease_scrim(step as f32 / 16.0);
-            assert!(value > prev);
-            prev = value;
-        }
-    }
 
     #[test]
     fn nested_vertical_scroll_stops_propagation_until_boundaries() {
@@ -289,28 +266,24 @@ mod tests {
                         }
                     }))
                     .child(
-                        div()
-                            .relative()
-                            .min_w_0()
-                            .flex_shrink(1.)
-                            .child(
-                                BaseTabs::new("test-tab-strip")
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_1()
-                                    .w_full()
-                                    .min_w_0()
-                                    .overflow_x_scroll()
-                                    .track_scroll(&self.scroll)
-                                    .children((0..self.count).map(|ix| {
-                                        div()
-                                            .id(SharedString::from(format!("tab-{ix}")))
-                                            .w(px(90.))
-                                            .h(px(28.))
-                                            .flex_shrink_0()
-                                    })),
-                            ),
+                        div().relative().min_w_0().flex_shrink(1.).child(
+                            BaseTabs::new("test-tab-strip")
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .w_full()
+                                .min_w_0()
+                                .overflow_x_scroll()
+                                .track_scroll(&self.scroll)
+                                .children((0..self.count).map(|ix| {
+                                    div()
+                                        .id(SharedString::from(format!("tab-{ix}")))
+                                        .w(px(90.))
+                                        .h(px(28.))
+                                        .flex_shrink_0()
+                                })),
+                        ),
                     )
             }
         }
@@ -358,7 +331,10 @@ mod tests {
             cx.notify();
         });
         assert_active_visible(cx, 0);
-        assert_eq!(f32::from(view.read_with(cx, |this, _| this.scroll.offset().x)), 0.0);
+        assert_eq!(
+            f32::from(view.read_with(cx, |this, _| this.scroll.offset().x)),
+            0.0
+        );
 
         // Appending and activating a new tab 10 reveals the new rightmost tab.
         view.update(cx, |this, cx| {
@@ -367,5 +343,79 @@ mod tests {
             cx.notify();
         });
         assert_active_visible(cx, 10);
+    }
+
+    #[gpui::test]
+    fn padded_inner_child_keeps_scrollbar_clear_of_content_and_preserves_bottom_padding(
+        cx: &mut TestAppContext,
+    ) {
+        use std::{cell::RefCell, rc::Rc};
+
+        struct PanelHarness {
+            scroll: ScrollHandle,
+            content_right: Rc<RefCell<f32>>,
+        }
+
+        impl Render for PanelHarness {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let content_right = self.content_right.clone();
+                let body = div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .px_3p5()
+                    .pt_3()
+                    .pb_3p5()
+                    .on_children_prepainted(move |bounds, _, _| {
+                        if let Some(first) = bounds.first() {
+                            *content_right.borrow_mut() = f32::from(first.right());
+                        }
+                    })
+                    .child(div().w_full().h(px(300.)));
+
+                div().w(px(312.)).child(
+                    super::VerticalScroll::new(
+                        div()
+                            .id("quota-like-scroll")
+                            .flex()
+                            .flex_col()
+                            .w_full()
+                            .child(body),
+                    )
+                    .track_scroll(&self.scroll)
+                    .w_full()
+                    .max_h(px(200.))
+                    .scrollbar(),
+                )
+            }
+        }
+
+        let content_right = Rc::new(RefCell::new(0.0));
+        let (view, cx) = cx.add_window_view({
+            let content_right = content_right.clone();
+            move |_, _| PanelHarness {
+                scroll: ScrollHandle::new(),
+                content_right,
+            }
+        });
+        cx.run_until_parked();
+
+        let (viewport, max_y) = view.read_with(cx, |this, _| {
+            (this.scroll.bounds(), f32::from(this.scroll.max_offset().y))
+        });
+        // Scroll viewport spans the full 312px popover width so the overlay
+        // scrollbar hugs the outer edge, while inner content stays inset 14px.
+        assert!((f32::from(viewport.size.width) - 312.0).abs() < 0.5);
+        assert!(
+            (f32::from(viewport.right()) - *content_right.borrow() - 14.0).abs() < 0.5,
+            "content right {} should stay 14px clear of viewport right {:?}",
+            *content_right.borrow(),
+            viewport.right()
+        );
+        // 300px item + 12px top padding + 14px bottom padding - 200px viewport = 126px.
+        assert!(
+            (max_y - 126.0).abs() < 0.5,
+            "expected max_offset.y ≈ 126 (including bottom padding), got {max_y}"
+        );
     }
 }

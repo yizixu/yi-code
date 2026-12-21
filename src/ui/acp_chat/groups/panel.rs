@@ -1,5 +1,232 @@
 use super::*;
-use gpui::{assets::IconName as Asset, component::text::TextView};
+use gpui::{
+    assets::IconName as Asset,
+    component::{spinner::Spinner, text::TextView},
+};
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct GroupScrollFollow {
+    active_group: Option<Uuid>,
+    following: bool,
+    last_max_y: Pixels,
+    last_offset_y: Pixels,
+}
+
+impl Default for GroupScrollFollow {
+    fn default() -> Self {
+        Self {
+            active_group: None,
+            following: true,
+            last_max_y: px(0.),
+            last_offset_y: px(0.),
+        }
+    }
+}
+
+impl GroupScrollFollow {
+    fn activate(&mut self, id: Uuid, handle: &ScrollHandle) {
+        if self.active_group != Some(id) {
+            self.active_group = Some(id);
+            self.following = true;
+            self.last_max_y = px(0.);
+            self.last_offset_y = px(0.);
+            handle.set_offset(point(px(0.), px(0.)));
+        } else {
+            self.jump_to_bottom(handle);
+        }
+    }
+
+    fn jump_to_bottom(&mut self, handle: &ScrollHandle) {
+        self.following = true;
+        handle.scroll_to_bottom();
+        self.last_max_y = handle.max_offset().y.max(px(0.));
+        self.last_offset_y = handle.offset().y.clamp(-self.last_max_y, px(0.));
+    }
+
+    fn pause(&mut self) {
+        self.following = false;
+    }
+
+    fn sync_after_prepaint(&mut self, handle: &ScrollHandle) -> bool {
+        let max_y = handle.max_offset().y.max(px(0.));
+        let offset = handle.offset();
+        let offset_y = offset.y.clamp(-max_y, px(0.));
+        let was_following = self.following;
+        let distance_from_bottom = max_y + offset_y;
+        let scrolled_up = offset_y > self.last_offset_y + px(1.);
+        let scrolled_down = offset_y < self.last_offset_y - px(1.);
+
+        if self.following {
+            if scrolled_up && distance_from_bottom > px(8.) {
+                self.following = false;
+            }
+        } else if max_y <= px(0.5) || (scrolled_down && distance_from_bottom <= px(12.)) {
+            self.following = true;
+        }
+
+        let mut changed = self.following != was_following;
+        let final_y = if self.following && (distance_from_bottom > px(0.5) || offset_y != offset.y)
+        {
+            handle.set_offset(point(offset.x, -max_y));
+            changed = true;
+            -max_y
+        } else if offset_y != offset.y {
+            handle.set_offset(point(offset.x, offset_y));
+            changed = true;
+            offset_y
+        } else {
+            offset_y
+        };
+        self.last_max_y = max_y;
+        self.last_offset_y = final_y;
+        changed
+    }
+
+    fn show_jump_button(&self, handle: &ScrollHandle) -> bool {
+        !self.following && handle.max_offset().y + handle.offset().y > px(12.)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ReplyStatusDisplay {
+    header_badge: Option<&'static str>,
+    placeholder: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MemberLiveActivity {
+    Idle,
+    Connecting,
+    WaitingApproval,
+    WaitingQuestion,
+    RunningTool,
+    Thinking,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct GroupSidebarStatus {
+    icon: Option<SessionStatus>,
+    badge: Option<String>,
+}
+
+fn summarize_group_sidebar_status(
+    approval: bool,
+    question: bool,
+    running: usize,
+    queued: usize,
+    unread_completed: bool,
+) -> GroupSidebarStatus {
+    if approval {
+        GroupSidebarStatus {
+            icon: Some(SessionStatus::Approval),
+            badge: Some("待审批".to_owned()),
+        }
+    } else if question {
+        GroupSidebarStatus {
+            icon: Some(SessionStatus::Question),
+            badge: Some("待回答".to_owned()),
+        }
+    } else if running > 0 {
+        let label = if running + queued > 1 {
+            format!("{running} 回复中")
+        } else {
+            "回复中".to_owned()
+        };
+        GroupSidebarStatus {
+            icon: Some(SessionStatus::Running),
+            badge: Some(label),
+        }
+    } else if queued > 0 {
+        GroupSidebarStatus {
+            icon: Some(SessionStatus::Queued),
+            badge: Some("排队中".to_owned()),
+        }
+    } else if unread_completed {
+        GroupSidebarStatus {
+            icon: Some(SessionStatus::Unread),
+            badge: None,
+        }
+    } else {
+        GroupSidebarStatus {
+            icon: None,
+            badge: None,
+        }
+    }
+}
+
+fn reply_status_display(
+    state: State,
+    sequential: bool,
+    preceding_active_name: Option<&str>,
+    activity: MemberLiveActivity,
+    text_empty: bool,
+    has_error: bool,
+) -> ReplyStatusDisplay {
+    let empty_body = text_empty && !has_error;
+    match state {
+        State::Completed => ReplyStatusDisplay {
+            header_badge: None,
+            placeholder: None,
+        },
+        State::Queued => {
+            if empty_body {
+                let placeholder = if sequential && let Some(prev) = preceding_active_name {
+                    format!("等待 {prev} 发言…")
+                } else if activity == MemberLiveActivity::Connecting {
+                    "连接中…".to_owned()
+                } else {
+                    "排队中…".to_owned()
+                };
+                ReplyStatusDisplay {
+                    header_badge: None,
+                    placeholder: Some(placeholder),
+                }
+            } else {
+                ReplyStatusDisplay {
+                    header_badge: Some("排队中"),
+                    placeholder: None,
+                }
+            }
+        }
+        State::Running => {
+            // Running replies always show a live loading footer inside the bubble
+            // (with animated loading_bars + live activity + elapsed time), so the
+            // header row never duplicates the status text.
+            let placeholder = match activity {
+                MemberLiveActivity::WaitingApproval => "等待审批",
+                MemberLiveActivity::WaitingQuestion => "等待回答",
+                MemberLiveActivity::RunningTool => "正在处理工具调用…",
+                MemberLiveActivity::Thinking => "思考中",
+                MemberLiveActivity::Connecting => "连接中…",
+                MemberLiveActivity::Idle if text_empty => "思考中",
+                MemberLiveActivity::Idle => "正在回复…",
+            };
+            ReplyStatusDisplay {
+                header_badge: None,
+                placeholder: Some(placeholder.to_owned()),
+            }
+        }
+        State::Failed | State::Cancelled | State::Interrupted => {
+            let label = match state {
+                State::Failed => "失败",
+                State::Cancelled => "已停止",
+                State::Interrupted => "已中断",
+                _ => unreachable!(),
+            };
+            if empty_body {
+                ReplyStatusDisplay {
+                    header_badge: None,
+                    placeholder: Some(label.to_owned()),
+                }
+            } else {
+                ReplyStatusDisplay {
+                    header_badge: Some(label),
+                    placeholder: None,
+                }
+            }
+        }
+    }
+}
 
 fn member_bubble(surfaces: &Surfaces, to_user: bool) -> Div {
     col()
@@ -95,19 +322,40 @@ impl Workspace {
                 group.name.clone()
             };
             let selected = self.view.library.selected_group() == Some(group_id);
-            let count = group
-                .members
-                .iter()
-                .filter(|m| self.groups.pending(group_id, &m.slug).is_some())
-                .count();
-            let title_text = if count == 0 {
-                group_name.clone()
-            } else {
-                format!("{group_name} · {count} 进行中")
-            };
+            let mut approval = false;
+            let mut question = false;
+            let mut running = 0usize;
+            let mut queued = 0usize;
+            let mut unread_completed = false;
+            for m in &group.members {
+                if let Some(chat) = self.chats.tasks.get(&m.slug) {
+                    if !chat.permissions.is_empty() {
+                        approval = true;
+                    }
+                    if !chat.questions.is_empty() {
+                        question = true;
+                    }
+                    if !selected && chat.unread_completed_at.is_some() {
+                        unread_completed = true;
+                    }
+                }
+                match self.groups.pending(group_id, &m.slug).map(|r| r.state) {
+                    Some(State::Running) => running += 1,
+                    Some(State::Queued) => queued += 1,
+                    _ => {}
+                }
+            }
+            let sidebar_status = summarize_group_sidebar_status(
+                approval,
+                question,
+                running,
+                queued,
+                unread_completed,
+            );
+            let has_mention = self.ui_state.unread_group_mentions.contains(&group_id);
             let label_el = truncated_label(
                 SharedString::from(format!("group-label-{group_id}")),
-                title_text,
+                group_name.clone(),
                 row_font_size,
                 if selected {
                     FontWeight::MEDIUM
@@ -118,12 +366,29 @@ impl Workspace {
                 cx,
             )
             .flex_1();
-            let motion = drag_sort::slot_motion(
-                &drag_sort::SortListId::Groups,
-                group_index,
-                window,
-                cx,
-            );
+            let left_icon: AnyElement = if let Some(status) = sidebar_status.icon {
+                crate::ui::navigation::status_icon(status, px(15.), cx)
+            } else {
+                Icon::new(Asset::MessageSquare)
+                    .with_size(px(15.))
+                    .text_color(if selected {
+                        cx.theme().ring
+                    } else {
+                        surfaces.sub
+                    })
+                    .into_any_element()
+            };
+            let right_badge_color = match sidebar_status.icon {
+                Some(SessionStatus::Approval | SessionStatus::Question) => surfaces.warning,
+                Some(SessionStatus::Running) => cx.theme().ring,
+                _ => surfaces.sub,
+            };
+            let a11y_label = match &sidebar_status.badge {
+                Some(badge) => format!("群聊 · {group_name} · {badge}"),
+                None => format!("群聊 · {group_name}"),
+            };
+            let motion =
+                drag_sort::slot_motion(&drag_sort::SortListId::Groups, group_index, window, cx);
             let ghost = drag_sort::GhostSpec {
                 label: SharedString::from(group_name.clone()),
                 subtitle: None,
@@ -187,39 +452,40 @@ impl Workspace {
                         })
                         .disabled(self.is_processing())
                         .when(!self.is_processing(), |b| b.cursor_pointer())
-                        .accessibility_label(format!("群聊 · {group_name}"))
+                        .accessibility_label(a11y_label)
                         .child(
                             row()
                                 .w_full()
                                 .min_w_0()
-                                .gap_2p5()
+                                .gap_2()
                                 .text_sm()
                                 .text_color(if selected {
                                     cx.theme().foreground
                                 } else {
                                     surfaces.soft
                                 })
-                                .child(
-                                    Icon::new(Asset::MessageSquare)
-                                        .with_size(px(15.))
-                                        .text_color(if selected {
-                                            cx.theme().ring
-                                        } else {
-                                            surfaces.sub
-                                        })
-                                        .flex_shrink_0(),
-                                )
+                                .child(div().flex_shrink_0().flex().items_center().child(left_icon))
                                 .child(label_el)
-                                .when(
-                                    self.ui_state.unread_group_mentions.contains(&group_id),
-                                    |d| {
+                                .when(has_mention, |d| {
+                                    d.child(
+                                        label("group-mention", "@我")
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(cx.theme().ring),
+                                    )
+                                })
+                                .when(!has_mention, |d| {
+                                    d.when_some(sidebar_status.badge, |d, badge| {
                                         d.child(
-                                            label("group-mention", "@我")
+                                            div()
                                                 .flex_shrink_0()
-                                                .text_color(cx.theme().ring),
+                                                .text_xs()
+                                                .text_color(right_badge_color)
+                                                .child(badge),
                                         )
-                                    },
-                                ),
+                                    })
+                                }),
                         )
                         .on_click(cx.listener(move |s, _, _, cx| {
                             if cx.has_active_drag() {
@@ -254,16 +520,18 @@ impl Workspace {
                     },
                 ))
                 .can_drop(|drag, _, _| drag.downcast_ref::<drag_sort::DragGroup>().is_some())
-                .on_drop(cx.listener(move |s, _: &drag_sort::DragGroup, w, cx| {
-                    if let Some((from, to)) =
-                        drag_sort::take_drop(&drag_sort::SortListId::Groups, cx)
-                        && from != to
-                        && let (Some(&from_id), Some(&to_id)) =
-                            (group_ids.get(from), group_ids.get(to))
-                    {
-                        s.click(Click::Run(Command::ReorderGroup(from_id, to_id)), w, cx);
-                    }
-                }))
+                .on_drop(cx.listener(
+                    move |s, _: &drag_sort::DragGroup, w, cx| {
+                        if let Some((from, to)) =
+                            drag_sort::take_drop(&drag_sort::SortListId::Groups, cx)
+                            && from != to
+                            && let (Some(&from_id), Some(&to_id)) =
+                                (group_ids.get(from), group_ids.get(to))
+                        {
+                            s.click(Click::Run(Command::ReorderGroup(from_id, to_id)), w, cx);
+                        }
+                    },
+                ))
             })
             .children(items);
         Some(col().gap_1().child(title).child(groups_col))
@@ -329,7 +597,7 @@ impl Workspace {
                     input.focus(w, cx);
                 });
             }
-            self.follow_group(id, true);
+            self.groups.scroll_follow.activate(id, &self.groups.scroll);
             self.archive_finished_helpers(cx);
         } else if self.form.is_none() && !self.settings.open {
             self.focus.focus(w, cx);
@@ -337,12 +605,15 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(super) fn follow_group(&self, id: Uuid, force: bool) {
-        let handle = &self.groups.scroll;
-        if self.view.library.active_group() == Some(id)
-            && (force || handle.max_offset().y + handle.offset().y < px(40.))
-        {
-            handle.scroll_to_bottom();
+    pub(super) fn follow_group(&mut self, id: Uuid, force: bool, cx: &mut Context<Self>) {
+        if self.view.library.active_group() != Some(id) {
+            return;
+        }
+        if force {
+            self.groups.scroll_follow.jump_to_bottom(&self.groups.scroll);
+            cx.notify();
+        } else if self.groups.scroll_follow.following {
+            cx.notify();
         }
     }
 
@@ -373,6 +644,75 @@ impl Workspace {
         cx.notify();
     }
 
+    fn trigger_group_mention(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.chats.popup.dismissed = None;
+        self.groups.input.update(cx, |input, cx| {
+            input.focus(w, cx);
+            let current = input.value();
+            let cursor = input.selected_range().start;
+            let before = &current[..cursor];
+            if !matches!(
+                mentions::mention_trigger(input, w, cx),
+                Some(t) if t.query.is_empty()
+            ) {
+                let trigger = if before.is_empty() || before.ends_with(char::is_whitespace) {
+                    "@"
+                } else {
+                    " @"
+                };
+                input.replace_text_in_range(None, trigger, w, cx);
+            }
+        });
+        cx.notify();
+    }
+
+    fn apply_group_broadcast_prefix(
+        &mut self,
+        keyword: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((id, group)) = self
+            .view
+            .library
+            .active_group()
+            .and_then(|id| self.view.library.group(id).map(|(_, g)| (id, g.clone())))
+        else {
+            return;
+        };
+        let current = self.groups.input.read(cx).value().to_string();
+        let trimmed = current.trim_start();
+        let stripped = ["全体", "所有人", "讨论"]
+            .into_iter()
+            .find_map(|name| {
+                let prefix = format!("@{name}");
+                trimmed.strip_prefix(&prefix).and_then(|rest| {
+                    if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                        Some(rest.trim_start())
+                    } else {
+                        None
+                    }
+                })
+            })
+            .unwrap_or(trimmed);
+        let next = if stripped.is_empty() {
+            format!("@{keyword} ")
+        } else {
+            format!("@{keyword} {stripped}")
+        };
+        let cursor = next.len();
+        let content = mentions::draft(&group, &next);
+        self.groups.input.update(cx, |input, cx| {
+            input.set_value(content.unwrap_or_else(|_| next.clone().into()), w, cx);
+            input.set_selected_range(cursor..cursor, cx);
+            input.focus(w, cx);
+        });
+        self.ui_state.group_drafts.insert(id, next);
+        self.schedule_ui_state_save(cx);
+        self.chats.popup.close();
+        cx.notify();
+    }
+
     fn group_stop_button(
         &self,
         id: Uuid,
@@ -381,26 +721,37 @@ impl Workspace {
     ) -> Button {
         let slug = member.map(|m| m.slug.clone());
         let label = member.map_or_else(|| "全部停止".to_string(), |m| format!("停止 {}", m.name));
-        Button::new(SharedString::from(format!(
+        let button = Button::new(SharedString::from(format!(
             "stop-{}",
             slug.as_deref().unwrap_or("all")
         )))
-        .label(if member.is_some() {
-            "停止"
-        } else {
-            "全部停止"
-        })
-        .accessibility_label(label)
-        .small()
+        .accessibility_label(label.clone())
+        .tooltip(label)
         .ghost()
         .on_click(cx.listener(move |s, _, w, cx| {
             if let Err(error) = s.group_stop(id, slug.as_deref(), w, cx) {
                 s.push_notice(notices::NoticeLevel::Error, error.to_string(), cx);
             }
-        }))
+        }));
+        if member.is_some() {
+            button
+                .xsmall()
+                .icon(Asset::X)
+                .size(px(20.))
+                .rounded_full()
+        } else {
+            button
+                .small()
+                .h(px(28.))
+                .px_2()
+                .rounded(px(8.))
+                .icon(Asset::Pause)
+                .label("全部停止")
+        }
     }
 
     fn group_header(&self, group: &Group, cx: &Context<Self>) -> Div {
+        let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
         let id = group.id;
         let running = group
             .members
@@ -411,17 +762,51 @@ impl Workspace {
             .iter()
             .find(|m| Some(&m.slug) == group.host.as_ref());
         let mode = host.map_or_else(|| "默认全员".to_owned(), |m| format!("主持人 · {}", m.name));
-        let title = row()
+        let title_tip = group.name.clone();
+        let top_strip = row()
+            .h(STRIP_HEIGHT)
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .px_3p5()
             .gap_2()
+            .border_b_1()
+            .border_color(surfaces.line)
             .child(
-                div()
+                row()
+                    .id("group-header-title")
                     .flex_1()
                     .min_w_0()
-                    .truncate()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(group.name.clone()),
+                    .gap_2()
+                    .items_center()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(surfaces.tab_active_fg)
+                    .tooltip(move |w, cx| Tooltip::new(title_tip.clone()).build(w, cx))
+                    .child(
+                        Icon::new(Asset::MessageSquare)
+                            .with_size(px(15.))
+                            .text_color(cx.theme().ring)
+                            .flex_shrink_0(),
+                    )
+                    .child(div().min_w_0().truncate().child(group.name.clone()))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .h(px(22.))
+                            .px_2()
+                            .rounded_full()
+                            .bg(surfaces.over.opacity(0.75))
+                            .border_1()
+                            .border_color(surfaces.line)
+                            .flex()
+                            .items_center()
+                            .text_xs()
+                            .font_weight(FontWeight::NORMAL)
+                            .text_color(surfaces.sub)
+                            .child(mode),
+                    ),
             )
-            .child(hint(mode, cx))
             .when(running, |d| d.child(self.group_stop_button(id, None, cx)))
             .child(
                 self.toolbar_button(
@@ -431,7 +816,9 @@ impl Workspace {
                     Click::Form(Form::GroupEditor(Some(id))),
                     cx,
                 )
-                .small(),
+                .small()
+                .size(px(30.))
+                .rounded(px(8.)),
             )
             .child(
                 self.toolbar_button(
@@ -441,61 +828,240 @@ impl Workspace {
                     Click::Run(Command::SelectGroup(None)),
                     cx,
                 )
-                .small(),
+                .small()
+                .size(px(30.))
+                .rounded(px(8.)),
             );
-        let members = row()
-            .gap_2()
+        let members_strip = row()
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .px_3p5()
+            .py_1p5()
+            .gap_1p5()
             .flex_wrap()
+            .items_center()
+            .border_b_1()
+            .border_color(surfaces.line)
             .children(group.members.iter().map(|m| {
                 let active = self.groups.pending(id, &m.slug);
-                let status = match self.chats.tasks.get(&m.slug) {
-                    Some(chat) if !chat.permissions.is_empty() => " · 待审批",
-                    Some(chat) if !chat.questions.is_empty() => " · 待回答",
+                let is_host = group.host.as_deref() == Some(m.slug.as_str());
+                let (member_status, status_text) = match self.chats.tasks.get(&m.slug) {
+                    Some(chat) if !chat.permissions.is_empty() => {
+                        (Some(SessionStatus::Approval), Some("待审批"))
+                    }
+                    Some(chat) if !chat.questions.is_empty() => {
+                        (Some(SessionStatus::Question), Some("待回答"))
+                    }
                     _ => match active.map(|r| r.state) {
-                        Some(State::Queued) => " · 排队中",
-                        Some(State::Running) => " · 回复中",
-                        _ => "",
+                        Some(State::Queued) => (Some(SessionStatus::Queued), Some("排队中")),
+                        Some(State::Running) => (Some(SessionStatus::Running), Some("回复中")),
+                        _ => (None, None),
                     },
                 };
+                let session = self
+                    .view
+                    .library
+                    .sessions()
+                    .find(|session| session.slug == m.slug);
+                let icon: AnyElement = if let Some(status) = member_status {
+                    crate::ui::navigation::status_icon(status, px(13.), cx)
+                } else if let Some(session) = session {
+                    if session.bot_id.is_some() {
+                        Icon::new(Asset::Bot)
+                            .with_size(px(13.))
+                            .text_color(cx.theme().ring)
+                            .into_any_element()
+                    } else {
+                        agent_icon(session.agent, cx)
+                            .with_size(px(13.))
+                            .into_any_element()
+                    }
+                } else {
+                    Icon::new(Asset::Bot)
+                        .with_size(px(13.))
+                        .text_color(surfaces.sub)
+                        .into_any_element()
+                };
+                let is_warning = matches!(
+                    member_status,
+                    Some(SessionStatus::Approval | SessionStatus::Question)
+                );
+                let is_running = matches!(member_status, Some(SessionStatus::Running));
+                let slug = m.slug.clone();
+                let name = m.name.clone();
+                let disabled = self.is_processing();
+                let tip = format!("打开 {} 的会话", m.name);
                 row()
-                    .gap_1()
+                    .items_center()
+                    .gap_0p5()
+                    .h(px(26.))
+                    .pl_2p5()
+                    .pr(if active.is_some() { px(4.) } else { px(10.) })
+                    .rounded_full()
+                    .border_1()
+                    .border_color(if is_warning {
+                        surfaces.warning.opacity(0.35)
+                    } else if is_running {
+                        surfaces.accent_edge
+                    } else {
+                        surfaces.line
+                    })
+                    .bg(if is_warning {
+                        surfaces.warning.opacity(0.10)
+                    } else if is_running {
+                        surfaces.tint
+                    } else {
+                        transparent_black()
+                    })
                     .child(
-                        self.button(
-                            SharedString::from(format!("open-{}", m.slug)),
-                            format!("{}{status}", m.name),
-                            Click::Run(Command::SelectSession(m.slug.clone())),
-                            self.is_processing(),
-                            cx,
-                        )
-                        .small()
-                        .tooltip(format!("打开 {} 的会话", m.name)),
+                        div()
+                            .id(SharedString::from(format!("open-{}", m.slug)))
+                            .role(Role::Button)
+                            .aria_label(tip.clone())
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .text_xs()
+                            .text_color(if is_warning {
+                                surfaces.warning
+                            } else if is_running {
+                                cx.theme().foreground
+                            } else {
+                                surfaces.soft
+                            })
+                            .when(is_running, |d| d.font_weight(FontWeight::MEDIUM))
+                            .when(!disabled, |d| {
+                                d.cursor_pointer()
+                                    .hover(|s| s.text_color(cx.theme().foreground))
+                                    .on_click(cx.listener(move |s, _, w, cx| {
+                                        s.click(
+                                            Click::Run(Command::SelectSession(slug.clone())),
+                                            w,
+                                            cx,
+                                        );
+                                    }))
+                            })
+                            .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                            .child(icon)
+                            .child(name)
+                            .when(is_host && status_text.is_none(), |d| {
+                                d.child(
+                                    div()
+                                        .text_color(surfaces.sub)
+                                        .font_weight(FontWeight::NORMAL)
+                                        .child("· 主持"),
+                                )
+                            })
+                            .when_some(status_text, |d, status| {
+                                d.child(
+                                    div()
+                                        .text_color(if is_warning {
+                                            surfaces.warning
+                                        } else if is_running {
+                                            cx.theme().ring
+                                        } else {
+                                            surfaces.sub
+                                        })
+                                        .font_weight(FontWeight::NORMAL)
+                                        .child(format!("· {status}")),
+                                )
+                            }),
                     )
                     .when(active.is_some(), |d| {
                         d.child(self.group_stop_button(id, Some(m), cx))
                     })
             }));
         col()
-            .gap_2()
-            .pb_3()
-            .border_b_1()
-            .border_color(Surfaces::new(cx).line)
-            .child(title)
-            .child(members)
+            .w_full()
+            .flex_shrink_0()
+            .child(top_strip)
+            .child(members_strip)
     }
 
-    fn group_reply(&self, reply: &Reply, surfaces: &Surfaces, cx: &Context<Self>) -> Stateful<Div> {
-        let status = match reply.state {
-            State::Queued => "排队中",
-            State::Running => "回复中",
-            State::Completed => "",
-            State::Failed => "失败",
-            State::Cancelled => "已停止",
-            State::Interrupted => "已中断",
+    fn member_live_activity(&self, slug: &str) -> MemberLiveActivity {
+        let Some(chat) = self.chats.tasks.get(slug) else {
+            return MemberLiveActivity::Idle;
         };
+        if !chat.permissions.is_empty() {
+            return MemberLiveActivity::WaitingApproval;
+        }
+        if !chat.questions.is_empty() {
+            return MemberLiveActivity::WaitingQuestion;
+        }
+        if chat.phase == Phase::Connecting {
+            return MemberLiveActivity::Connecting;
+        }
+        if let Some(turn) = &chat.active_turn {
+            for entry in chat.entries[turn.first_entry..].iter().rev() {
+                match entry {
+                    Entry::Tools { ids }
+                        if ids.iter().any(|id| {
+                            chat.tools.get(id).is_some_and(|tool| {
+                                tool.interrupted.is_none()
+                                    && matches!(
+                                        tool.status,
+                                        ToolCallStatus::Pending | ToolCallStatus::InProgress
+                                    )
+                            })
+                        }) =>
+                    {
+                        return MemberLiveActivity::RunningTool;
+                    }
+                    Entry::Thought { .. } => return MemberLiveActivity::Thinking,
+                    Entry::Message(_, _, text, _) if !text.trim().is_empty() => {
+                        return MemberLiveActivity::Idle;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        MemberLiveActivity::Idle
+    }
+
+    fn group_reply(
+        &self,
+        round: &history::Round,
+        reply_index: usize,
+        reply: &Reply,
+        surfaces: &Surfaces,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
         let text = if reply.state == State::Running {
             self.group_stream(&reply.slug)
         } else {
             reply.text.clone()
+        };
+        let activity = self.member_live_activity(&reply.slug);
+        let preceding_active_name = round
+            .sequential
+            .then(|| {
+                round.replies[..reply_index]
+                    .iter()
+                    .find(|prev| prev.state.active())
+                    .map(|prev| prev.name.as_str())
+            })
+            .flatten();
+        let display = reply_status_display(
+            reply.state,
+            round.sequential,
+            preceding_active_name,
+            activity,
+            text.is_empty(),
+            reply.error.is_some(),
+        );
+        let live_chat = self.chats.tasks.get(&reply.slug);
+        let live_turn = (reply.state == State::Running)
+            .then(|| live_chat.and_then(|chat| chat.active_turn.as_ref()))
+            .flatten();
+        let live_elapsed = live_turn.map(|turn| transcript::compact_elapsed_label(turn.started_at.elapsed()));
+        let live_status_text = if reply.state == State::Running {
+            live_chat
+                .zip(live_turn)
+                .map(|(chat, turn)| chat.turn_status(turn).to_owned())
+                .or(display.placeholder.clone())
+        } else {
+            None
         };
         let member_session = self
             .view
@@ -515,6 +1081,10 @@ impl Workspace {
                 .text_color(surfaces.sub)
                 .into_any_element(),
         };
+        let waiting_user = matches!(
+            activity,
+            MemberLiveActivity::WaitingApproval | MemberLiveActivity::WaitingQuestion
+        );
         let title = row()
             .px_1()
             .gap_1p5()
@@ -527,41 +1097,132 @@ impl Workspace {
                     .text_color(surfaces.soft)
                     .child(reply.name.clone()),
             )
-            .when(!status.is_empty(), |d| d.child(hint(status, cx)));
-        let bubble = member_bubble(surfaces, history::user_message(&text).is_some())
-            .when(reply.error.is_some(), |d| {
-                d.border_color(cx.theme().danger.opacity(0.35))
+            .when(reply.state == State::Running, |d| {
+                if waiting_user {
+                    d.child(
+                        Icon::new(Asset::CircleAlert)
+                            .with_size(px(12.))
+                            .text_color(surfaces.warning),
+                    )
+                } else {
+                    d.child(
+                        Spinner::new()
+                            .icon(Icon::new(Asset::LoaderCircle))
+                            .with_size(px(12.))
+                            .color(cx.theme().ring),
+                    )
+                }
             })
-            .when(!text.is_empty(), |d| {
-                d.child(
-                    div()
-                        .id("reply-body")
-                        .role(Role::Label)
-                        .aria_label(text.clone())
-                        .aria_value(text.clone())
-                        .child(
-                            crate::ui::appearance::markdown_accent(
-                                TextView::markdown("group-reply", text.clone())
-                                    .markdown_extensions(crate::ui::math::extensions())
-                                    .style(
-                                        gpui::component::text::TextViewStyle::default().table_head(
-                                            crate::ui::appearance::markdown_table_head_style(cx),
-                                        ),
-                                    )
-                                    .scrollable(false)
-                                    .selectable(true),
+            .when_some(display.header_badge, |d, badge| d.child(hint(badge, cx)));
+        let bubble =
+            member_bubble(surfaces, history::user_message(&text).is_some())
+                .when(reply.error.is_some(), |d| {
+                    d.border_color(cx.theme().danger.opacity(0.35))
+                })
+                .when(!text.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .id("reply-body")
+                            .role(Role::Label)
+                            .aria_label(text.clone())
+                            .aria_value(text.clone())
+                            .child(crate::ui::appearance::markdown_accent(
+                                TextView::markdown(
+                                    SharedString::from(format!(
+                                        "group-reply-{}-{}",
+                                        round.id, reply.slug
+                                    )),
+                                    transcript::format_chat_markdown(&text).into_owned(),
+                                )
+                                .markdown_extensions(crate::ui::math::extensions())
+                                .style(gpui::component::text::TextViewStyle::default().table_head(
+                                    crate::ui::appearance::markdown_table_head_style(cx),
+                                ))
+                                .scrollable(false)
+                                .selectable(true),
                                 cx,
+                            )),
+                    )
+                })
+                .when_some(live_status_text, |d, status_text| {
+                    d.child(
+                        row()
+                            .items_center()
+                            .gap_2()
+                            .when(!text.is_empty(), |r| {
+                                r.mt_1()
+                                    .pt_1p5()
+                                    .border_t_1()
+                                    .border_color(surfaces.line.opacity(0.65))
+                            })
+                            .child(if waiting_user {
+                                Icon::new(Asset::CircleAlert)
+                                    .with_size(px(13.))
+                                    .text_color(surfaces.warning)
+                                    .into_any_element()
+                            } else {
+                                loading_bars(cx.theme().ring, 0.45).into_any_element()
+                            })
+                            .child(
+                                row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .text_xs()
+                                    .child(
+                                        div()
+                                            .text_color(if waiting_user {
+                                                surfaces.warning
+                                            } else {
+                                                surfaces.sub
+                                            })
+                                            .child(status_text),
+                                    )
+                                    .when_some(live_elapsed, |r, elapsed| {
+                                        r.child(
+                                            div()
+                                                .text_color(surfaces.mut_fg.opacity(0.65))
+                                                .child("·"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_color(surfaces.mut_fg.opacity(0.85))
+                                                .child(elapsed),
+                                        )
+                                    }),
                             ),
-                        ),
-                )
-            })
-            .when(
-                text.is_empty() && reply.error.is_none() && !status.is_empty(),
-                |d| d.child(hint(format!("{status}…"), cx)),
-            )
-            .when_some(reply.error.as_deref(), |d, error| {
-                d.child(error_message("reply-error", error, cx))
-            });
+                    )
+                })
+                .when(reply.state != State::Running, |d| {
+                    d.when_some(display.placeholder, |d, placeholder| {
+                        if reply.state == State::Queued {
+                            let queued_icon: AnyElement =
+                                if activity == MemberLiveActivity::Connecting {
+                                    Spinner::new()
+                                        .icon(Icon::new(Asset::LoaderCircle))
+                                        .with_size(px(12.))
+                                        .color(cx.theme().ring)
+                                        .into_any_element()
+                                } else {
+                                    Icon::new(Asset::Clock)
+                                        .with_size(px(12.))
+                                        .text_color(surfaces.sub)
+                                        .into_any_element()
+                                };
+                            d.child(
+                                row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(queued_icon)
+                                    .child(hint(placeholder, cx)),
+                            )
+                        } else {
+                            d.child(hint(placeholder, cx))
+                        }
+                    })
+                })
+                .when_some(reply.error.as_deref(), |d, error| {
+                    d.child(error_message("reply-error", error, cx))
+                });
         col()
             .id(SharedString::from(reply.slug.clone()))
             .role(Role::Group)
@@ -574,7 +1235,7 @@ impl Workspace {
             .child(bubble)
     }
 
-    fn group_history(&self, id: Uuid, cx: &Context<Self>) -> scroll_edges::VerticalScroll {
+    fn group_history(&self, id: Uuid, cx: &Context<Self>) -> Div {
         let mut body = chat_column().flex_shrink_0().py_4().gap_5();
         match self.groups.log(id) {
             Err(error) => body = body.child(error_message("group-error", &error.to_string(), cx)),
@@ -586,6 +1247,7 @@ impl Workspace {
                             .label("加载更早的消息")
                             .ghost()
                             .on_click(cx.listener(|s, _, _, cx| {
+                                s.groups.scroll_follow.pause();
                                 s.groups.visible += 40;
                                 cx.notify();
                             })),
@@ -626,66 +1288,519 @@ impl Workspace {
                             round
                                 .replies
                                 .iter()
-                                .map(|reply| self.group_reply(reply, &surfaces, cx)),
+                                .enumerate()
+                                .map(|(index, reply)| {
+                                    self.group_reply(round, index, reply, &surfaces, cx)
+                                }),
                         )
                 }));
             }
         }
-        scroll_edges::VerticalScroll::new(col().id("group-history").child(body))
+        let scroller = scroll_edges::VerticalScroll::new(
+            col()
+                .id("group-history")
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|s, event, w, cx| s.show_chat_selection_menu(event, w, cx)),
+                )
+                .child(body),
+        )
             .track_scroll(&self.groups.scroll)
             .scrollbar()
+            .flex_1();
+        let show_jump = self
+            .groups
+            .scroll_follow
+            .show_jump_button(&self.groups.scroll);
+        let surface = Surfaces::new(cx).floating;
+        div()
+            .relative()
+            .flex()
+            .flex_col()
             .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .on_children_prepainted(cx.processor(|s, _, window, cx| {
+                if s.groups.scroll_follow.sync_after_prepaint(&s.groups.scroll) {
+                    let view = cx.entity_id();
+                    window.on_next_frame(move |_, cx| cx.notify(view));
+                }
+            }))
+            .child(scroller)
+            .when(show_jump, |viewport| {
+                viewport.child(
+                    div()
+                        .absolute()
+                        .bottom(px(12.))
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            Button::new("group-scroll-to-bottom")
+                                .custom(
+                                    ButtonCustomVariant::new(cx)
+                                        .color(surface)
+                                        .hover(surface.blend(cx.theme().secondary_hover))
+                                        .active(surface.blend(cx.theme().button_active)),
+                                )
+                                .icon(Icon::new(Asset::ArrowDown))
+                                .size(px(30.))
+                                .rounded(cx.theme().radius_full())
+                                .bg(surface)
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .accessibility_label("回到底部")
+                                .tooltip("回到底部")
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    s.groups
+                                        .scroll_follow
+                                        .jump_to_bottom(&s.groups.scroll);
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
     }
 
-    fn group_composer(&self, cx: &Context<Self>) -> Div {
-        let send = Button::new("send-group")
-            .label("发送")
-            .accessibility_label("发送群消息")
-            .primary()
-            .disabled(self.groups.input.read(cx).value().trim().is_empty())
-            .on_click(cx.listener(|s, _, w, cx| s.send_group_input(w, cx)));
-        let surfaces = Surfaces::new(cx);
-        self.composer_input(cx)
-            .flex()
-            .items_end()
+    fn group_composer(&self, group: &Group, window: &Window, cx: &Context<Self>) -> Stateful<Div> {
+        let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
+        let id = group.id;
+        let running = group
+            .members
+            .iter()
+            .any(|m| self.groups.pending(id, &m.slug).is_some());
+        let has_text = !self.groups.input.read(cx).value().trim().is_empty();
+        let send_key = self.settings.general.send_key.label();
+        let host_name = group
+            .members
+            .iter()
+            .find(|m| Some(&m.slug) == group.host.as_ref())
+            .map(|m| m.name.as_str());
+        let route_hint = host_name.map_or_else(
+            || "未点名默认发给全员".to_owned(),
+            |name| format!("未点名默认发给主持人 {name}"),
+        );
+        let action_buttons = if running && !has_text {
+            row()
+                .gap_1()
+                .child(
+                    Button::new("send-group")
+                        .primary()
+                        .icon(Asset::Pause)
+                        .w(px(48.))
+                        .h(px(34.))
+                        .rounded(px(10.))
+                        .accessibility_label("全部停止")
+                        .tooltip("停止全部正在回复的成员")
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            if let Err(error) = s.group_stop(id, None, w, cx) {
+                                s.push_notice(notices::NoticeLevel::Error, error.to_string(), cx);
+                            }
+                        })),
+                )
+        } else {
+            row()
+                .gap_1()
+                .when(running, |d| {
+                    d.child(
+                        Button::new("group-composer-stop")
+                            .ghost()
+                            .icon(Asset::Pause)
+                            .size(px(32.))
+                            .rounded(px(9.))
+                            .accessibility_label("全部停止")
+                            .tooltip("停止全部正在回复的成员")
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                if let Err(error) = s.group_stop(id, None, w, cx) {
+                                    s.push_notice(
+                                        notices::NoticeLevel::Error,
+                                        error.to_string(),
+                                        cx,
+                                    );
+                                }
+                            })),
+                    )
+                })
+                .child(
+                    Button::new("send-group")
+                        .primary()
+                        .icon(Asset::CornerDownLeft)
+                        .w(px(48.))
+                        .h(px(34.))
+                        .rounded(px(10.))
+                        .accessibility_label("发送群消息")
+                        .tooltip(format!("发送群消息（{send_key}）"))
+                        .disabled(!has_text)
+                        .on_click(cx.listener(|s, _, w, cx| s.send_group_input(w, cx))),
+                )
+        };
+        col()
+            .id("group-composer")
+            .flex_shrink_0()
             .px_3p5()
-            .py_3()
+            .pt_3()
+            .pb_2p5()
             .gap_2()
-            .rounded(px(14.))
+            .rounded(px(18.))
             .bg(surfaces.composer)
             .border_1()
-            .border_color(surfaces.line)
-            .capture_action(
-                cx.listener(|s, _: &gpui::component::input::Backspace, w, cx| {
-                    s.select_mention_for_delete(true, w, cx);
-                }),
-            )
-            .capture_action(cx.listener(|s, _: &gpui::component::input::Delete, w, cx| {
-                s.select_mention_for_delete(false, w, cx);
-            }))
+            .border_color(if self.groups.input.focus_handle(cx).is_focused(window) {
+                cx.theme().ring
+            } else {
+                surfaces.accent_edge
+            })
+            .shadow(Surfaces::pane_shadow(cx))
             .child(
-                div().flex_1().min_w_0().child(
-                    Textarea::new(&self.groups.input)
-                        .appearance(false)
-                        .aria_label("群聊消息"),
-                ),
+                self.composer_input(cx)
+                    .capture_action(cx.listener(
+                        |s, _: &gpui::component::input::Backspace, w, cx| {
+                            s.select_mention_for_delete(true, w, cx);
+                        },
+                    ))
+                    .capture_action(cx.listener(
+                        |s, _: &gpui::component::input::Delete, w, cx| {
+                            s.select_mention_for_delete(false, w, cx);
+                        },
+                    ))
+                    .child(
+                        Textarea::new(&self.groups.input)
+                            .token(|token, _, _| {
+                                let trailing_gap =
+                                    if token.token().text().ends_with(char::is_whitespace) {
+                                        px(8.)
+                                    } else {
+                                        px(0.)
+                                    };
+                                let max_pill_width =
+                                    (token.available_width() - trailing_gap).max(px(1.));
+                                div().pr(trailing_gap).child(
+                                    gpui::component::input::InputToken::new(token)
+                                        .px_2()
+                                        .max_w(max_pill_width),
+                                )
+                            })
+                            .appearance(false)
+                            .aria_label("群聊消息"),
+                    ),
             )
-            .child(send)
+            .child(
+                row()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        row()
+                            .flex_1()
+                            .min_w_0()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new("group-trigger-mention")
+                                    .ghost()
+                                    .icon(Asset::AtSign)
+                                    .size(px(30.))
+                                    .rounded(px(9.))
+                                    .accessibility_label("点名群成员")
+                                    .tooltip("点名成员、@讨论 或 @全体（@）")
+                                    .on_click(cx.listener(|s, _, w, cx| {
+                                        s.trigger_group_mention(w, cx);
+                                    })),
+                            )
+                            .child(div().w(px(1.)).h(px(16.)).mx_1().bg(surfaces.line))
+                            .child(
+                                Button::new("group-quick-discuss")
+                                    .ghost()
+                                    .small()
+                                    .h(px(28.))
+                                    .px_2()
+                                    .rounded(px(8.))
+                                    .label("@讨论")
+                                    .tooltip("按成员顺序依次发言，后发言者可看到前面观点")
+                                    .on_click(cx.listener(|s, _, w, cx| {
+                                        s.apply_group_broadcast_prefix("讨论", w, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("group-quick-all")
+                                    .ghost()
+                                    .small()
+                                    .h(px(28.))
+                                    .px_2()
+                                    .rounded(px(8.))
+                                    .label("@全体")
+                                    .tooltip("所有成员同时并行回复")
+                                    .on_click(cx.listener(|s, _, w, cx| {
+                                        s.apply_group_broadcast_prefix("全体", w, cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .pl_1p5()
+                                    .text_xs()
+                                    .text_color(surfaces.sub)
+                                    .child(route_hint),
+                            ),
+                    )
+                    .child(action_buttons),
+            )
     }
 
-    pub(in crate::ui) fn render_group(&self, group: &Group, cx: &Context<Self>) -> Div {
+    pub(in crate::ui) fn render_group(
+        &self,
+        group: &Group,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
         col()
             .size_full()
             .min_h_0()
             .min_w_0()
-            .child(self.group_header(group, cx).px_4().pt_4())
+            .child(self.group_header(group, cx))
             .child(self.group_history(group.id, cx))
             .child(
                 chat_column()
                     .pb_3()
                     .gap_2()
                     .when_some(self.render_composer_popup(cx), |d, popup| d.child(popup))
-                    .child(self.group_composer(cx)),
+                    .child(self.group_composer(group, window, cx)),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        GroupScrollFollow, MemberLiveActivity, SessionStatus, State, col, reply_status_display,
+        scroll_edges, summarize_group_sidebar_status,
+    };
+    use gpui::{
+        Context, InteractiveElement, IntoElement, ParentElement, Render, ScrollHandle, Styled,
+        Window, div, point, px,
+    };
+
+    #[test]
+    fn sidebar_status_prioritizes_pending_running_queued_and_unread() {
+        let s = summarize_group_sidebar_status(true, true, 2, 1, true);
+        assert!(s.icon == Some(SessionStatus::Approval) && s.badge.as_deref() == Some("待审批"));
+
+        let s = summarize_group_sidebar_status(false, true, 1, 0, false);
+        assert!(s.icon == Some(SessionStatus::Question) && s.badge.as_deref() == Some("待回答"));
+
+        let s = summarize_group_sidebar_status(false, false, 1, 0, false);
+        assert!(s.icon == Some(SessionStatus::Running) && s.badge.as_deref() == Some("回复中"));
+
+        let s = summarize_group_sidebar_status(false, false, 1, 1, false);
+        assert!(s.icon == Some(SessionStatus::Running) && s.badge.as_deref() == Some("1 回复中"));
+
+        let s = summarize_group_sidebar_status(false, false, 0, 1, false);
+        assert!(s.icon == Some(SessionStatus::Queued) && s.badge.as_deref() == Some("排队中"));
+
+        let s = summarize_group_sidebar_status(false, false, 0, 0, true);
+        assert!(s.icon == Some(SessionStatus::Unread) && s.badge.is_none());
+
+        let s = summarize_group_sidebar_status(false, false, 0, 0, false);
+        assert!(s.icon.is_none() && s.badge.is_none());
+    }
+
+    #[test]
+    fn reply_status_display_never_duplicates_header_and_placeholder() {
+        let queued_seq = reply_status_display(
+            State::Queued,
+            true,
+            Some("Gemini Neon"),
+            MemberLiveActivity::Idle,
+            true,
+            false,
+        );
+        assert_eq!(queued_seq.header_badge, None);
+        assert_eq!(
+            queued_seq.placeholder.as_deref(),
+            Some("等待 Gemini Neon 发言…")
+        );
+
+        let queued_connecting = reply_status_display(
+            State::Queued,
+            false,
+            None,
+            MemberLiveActivity::Connecting,
+            true,
+            false,
+        );
+        assert_eq!(queued_connecting.header_badge, None);
+        assert_eq!(queued_connecting.placeholder.as_deref(), Some("连接中…"));
+
+        let running_thinking = reply_status_display(
+            State::Running,
+            true,
+            None,
+            MemberLiveActivity::Thinking,
+            true,
+            false,
+        );
+        assert_eq!(running_thinking.header_badge, None);
+        assert_eq!(running_thinking.placeholder.as_deref(), Some("思考中"));
+
+        let running_tool = reply_status_display(
+            State::Running,
+            true,
+            None,
+            MemberLiveActivity::RunningTool,
+            true,
+            false,
+        );
+        assert_eq!(running_tool.header_badge, None);
+        assert_eq!(
+            running_tool.placeholder.as_deref(),
+            Some("正在处理工具调用…")
+        );
+
+        let running_streaming = reply_status_display(
+            State::Running,
+            true,
+            None,
+            MemberLiveActivity::Idle,
+            false,
+            false,
+        );
+        assert_eq!(running_streaming.header_badge, None);
+        assert_eq!(running_streaming.placeholder.as_deref(), Some("正在回复…"));
+
+        let failed_with_error = reply_status_display(
+            State::Failed,
+            false,
+            None,
+            MemberLiveActivity::Idle,
+            true,
+            true,
+        );
+        assert_eq!(failed_with_error.header_badge, Some("失败"));
+        assert_eq!(failed_with_error.placeholder, None);
+
+        let cancelled_empty = reply_status_display(
+            State::Cancelled,
+            false,
+            None,
+            MemberLiveActivity::Idle,
+            true,
+            false,
+        );
+        assert_eq!(cancelled_empty.header_badge, None);
+        assert_eq!(cancelled_empty.placeholder.as_deref(), Some("已停止"));
+    }
+
+    #[gpui::test]
+    fn group_scroll_follow_sticks_to_bottom_during_streaming_and_respects_user_scroll_up(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct StreamHarness {
+            scroll: ScrollHandle,
+            follow: GroupScrollFollow,
+            content_height: f32,
+        }
+
+        impl Render for StreamHarness {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let height = self.content_height;
+                div()
+                    .w(px(320.))
+                    .h(px(200.))
+                    .flex()
+                    .flex_col()
+                    .on_children_prepainted(cx.processor(|this, _, window, cx| {
+                        if this.follow.sync_after_prepaint(&this.scroll) {
+                            let view = cx.entity_id();
+                            window.on_next_frame(move |_, cx| cx.notify(view));
+                        }
+                    }))
+                    .child(
+                        scroll_edges::VerticalScroll::new(
+                            col()
+                                .id("test-group-history")
+                                .child(div().w_full().h(px(height)).flex_shrink_0()),
+                        )
+                        .track_scroll(&self.scroll)
+                        .flex_1(),
+                    )
+            }
+        }
+
+        let (view, cx) = cx.add_window_view(|_, _| StreamHarness {
+            scroll: ScrollHandle::new(),
+            follow: GroupScrollFollow::default(),
+            content_height: 500.,
+        });
+
+        let draw_settle = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                window.simulate_next_frame(cx);
+                window.draw(cx).clear(cx);
+            });
+        };
+
+        // Initial layout snaps to bottom (500 - 200 = 300).
+        draw_settle(cx);
+        let (max_y, offset_y, following) = view.read_with(cx, |this, _| {
+            (
+                f32::from(this.scroll.max_offset().y),
+                f32::from(this.scroll.offset().y),
+                this.follow.following,
+            )
+        });
+        assert!(following);
+        assert!((max_y + offset_y).abs() < 1.0, "max_y={max_y}, offset_y={offset_y}");
+
+        // Streaming adds a large jump (> 40px): still sticks to the exact bottom.
+        view.update(cx, |this, cx| {
+            this.content_height = 820.;
+            cx.notify();
+        });
+        draw_settle(cx);
+        let (max_y, offset_y, following) = view.read_with(cx, |this, _| {
+            (
+                f32::from(this.scroll.max_offset().y),
+                f32::from(this.scroll.offset().y),
+                this.follow.following,
+            )
+        });
+        assert!(following);
+        assert!(max_y > 600. && (max_y + offset_y).abs() < 1.0, "max_y={max_y}, offset_y={offset_y}");
+
+        // User scrolls up: pauses following and stays at user's position during further streaming.
+        view.update(cx, |this, cx| {
+            let current = this.scroll.offset();
+            this.scroll.set_offset(point(current.x, current.y + px(120.)));
+            cx.notify();
+        });
+        draw_settle(cx);
+        let paused_offset = view.read_with(cx, |this, _| {
+            assert!(!this.follow.following);
+            assert!(this.follow.show_jump_button(&this.scroll));
+            f32::from(this.scroll.offset().y)
+        });
+
+        view.update(cx, |this, cx| {
+            this.content_height = 1050.;
+            cx.notify();
+        });
+        draw_settle(cx);
+        view.read_with(cx, |this, _| {
+            assert!(!this.follow.following);
+            assert!((f32::from(this.scroll.offset().y) - paused_offset).abs() < 1.0);
+        });
+
+        // User scrolls back down near bottom: resumes following automatically.
+        view.update(cx, |this, cx| {
+            let max_y = this.scroll.max_offset().y;
+            this.scroll.set_offset(point(px(0.), -max_y + px(4.)));
+            cx.notify();
+        });
+        draw_settle(cx);
+        view.read_with(cx, |this, _| {
+            assert!(this.follow.following);
+            let dist = f32::from(this.scroll.max_offset().y + this.scroll.offset().y);
+            assert!(dist.abs() < 1.0, "dist={dist}");
+        });
     }
 }

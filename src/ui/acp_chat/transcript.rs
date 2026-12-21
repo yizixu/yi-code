@@ -36,7 +36,6 @@ pub(super) enum Entry {
 enum MarkdownSlot {
     Message,
     Thought,
-    ThoughtFade,
     ForkTurn,
 }
 
@@ -48,7 +47,6 @@ struct MarkdownKey {
 
 struct CachedMarkdown {
     row_index: usize,
-    affects_layout: bool,
     state: Entity<TextViewState>,
     expected_source: SharedString,
     last_committed_source: SharedString,
@@ -61,6 +59,29 @@ struct CachedMarkdown {
 struct MarkdownCache {
     entries: HashMap<MarkdownKey, CachedMarkdown>,
     row_keys: HashMap<usize, Vec<MarkdownKey>>,
+}
+
+impl MarkdownCache {
+    fn shift_rows_from(&mut self, from_row: usize, delta: isize) {
+        if delta == 0 || self.entries.is_empty() {
+            return;
+        }
+        for entry in self.entries.values_mut() {
+            if entry.row_index >= from_row {
+                entry.row_index = entry.row_index.saturating_add_signed(delta);
+            }
+        }
+        let old_keys = std::mem::take(&mut self.row_keys);
+        self.row_keys.reserve(old_keys.len());
+        for (row, keys) in old_keys {
+            let next_row = if row >= from_row {
+                row.saturating_add_signed(delta)
+            } else {
+                row
+            };
+            self.row_keys.entry(next_row).or_default().extend(keys);
+        }
+    }
 }
 
 enum TranscriptRow {
@@ -85,8 +106,8 @@ impl Default for Transcript {
         // Use uniform height hints + generous overdraw + measurement readiness instead of
         // eager `measure_all()`, so opening a 400+ row session never freezes the UI thread
         // while upward scrolling across >4 KB replies still settles cleanly.
-        let list = ListState::new(0, ListAlignment::Top, px(640.))
-            .with_uniform_item_height(px(88.));
+        let list =
+            ListState::new(0, ListAlignment::Top, px(640.)).with_uniform_item_height(px(88.));
         list.set_follow_mode(FollowMode::Tail);
         let readiness = Rc::clone(&markdown);
         list.set_item_measurement_readiness(move |row_index, cx| {
@@ -96,9 +117,7 @@ impl Default for Transcript {
             };
             keys.iter().all(|key| {
                 cache.entries.get(key).is_none_or(|entry| {
-                    !entry.affects_layout
-                        || entry.state.read(cx).rendered_text().source()
-                            == entry.expected_source.as_ref()
+                    entry.state.read(cx).rendered_text().source() == entry.expected_source.as_ref()
                 })
             })
         });
@@ -254,7 +273,8 @@ impl Transcript {
         if self.rows.len() > old_rows {
             self.list
                 .splice(old_rows..old_rows, self.rows.len() - old_rows);
-            self.list.remeasure_items(old_rows..self.rows.len());
+            self.list
+                .remeasure_items(old_rows.saturating_sub(1)..self.rows.len());
         }
         for row in remeasure_rows {
             if row < self.rows.len() {
@@ -300,9 +320,14 @@ impl Transcript {
         if target_count > current_count {
             self.list
                 .splice(current_count..current_count, target_count - current_count);
-            self.list.remeasure_items(current_count..target_count);
+            self.list
+                .remeasure_items(current_count.saturating_sub(1)..target_count);
         } else if target_count < current_count {
             self.list.splice(target_count..current_count, 0);
+            if target_count > 0 {
+                self.list
+                    .remeasure_items((target_count - 1)..target_count);
+            }
         }
     }
 
@@ -338,7 +363,7 @@ impl Transcript {
         }
         self.list.splice(index..index + 1, 0);
         if index < self.rows.len() {
-            *self.markdown.borrow_mut() = MarkdownCache::default();
+            self.markdown.borrow_mut().shift_rows_from(index + 1, -1);
         }
     }
 
@@ -351,9 +376,61 @@ impl Transcript {
         }
         self.list.splice(index..index, 1);
         if index + 1 < self.rows.len() {
-            *self.markdown.borrow_mut() = MarkdownCache::default();
+            self.markdown.borrow_mut().shift_rows_from(index, 1);
         }
         self.list.remeasure_items(index..index + 1);
+    }
+
+    pub(super) fn row_for_entry(&self, entry_index: usize) -> Option<usize> {
+        self.rows.iter().position(|row| match row {
+            TranscriptRow::Entries(range) => range.contains(&entry_index),
+            _ => false,
+        })
+    }
+
+    pub(super) fn entry_index_for_row(&self, row_index: usize) -> Option<usize> {
+        match self.rows.get(row_index) {
+            Some(TranscriptRow::Entries(range)) => Some(range.start),
+            _ => self
+                .rows
+                .get(row_index..)
+                .and_then(|tail| {
+                    tail.iter().find_map(|row| match row {
+                        TranscriptRow::Entries(range) => Some(range.start),
+                        _ => None,
+                    })
+                })
+                .or_else(|| {
+                    self.rows.get(..row_index).and_then(|head| {
+                        head.iter().rev().find_map(|row| match row {
+                            TranscriptRow::Entries(range) => Some(range.start),
+                            _ => None,
+                        })
+                    })
+                }),
+        }
+    }
+
+    pub(super) fn remeasure_rows(&self, rows: impl IntoIterator<Item = usize>) {
+        let count = self.list.item_count();
+        for row in rows {
+            if row < count {
+                self.list.remeasure_items(row..row + 1);
+            }
+        }
+    }
+
+    pub(super) fn restore_scroll_anchor(&self, row_index: usize, offset_in_item: Pixels) {
+        let count = self.list.item_count();
+        if count == 0 {
+            return;
+        }
+        let clamped = row_index.min(count.saturating_sub(1));
+        self.list.pause_following_tail();
+        self.list.scroll_to(ListOffset {
+            item_ix: clamped,
+            offset_in_item,
+        });
     }
 
     pub(super) fn scroll_to_row(&self, row_index: usize) {
@@ -371,7 +448,9 @@ impl Transcript {
             };
             let has_diagram = entries.get(range.clone()).is_some_and(|slice| {
                 slice.iter().any(|entry| match entry {
-                    Entry::Message(_, _, text, _) => crate::ui::diagram::contains_diagram_fence(text),
+                    Entry::Message(_, _, text, _) => {
+                        crate::ui::diagram::contains_diagram_fence(text)
+                    }
                     _ => false,
                 })
             });
@@ -528,10 +607,29 @@ impl ReplyKeys {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SteerStatus {
     Pending,
+    Confirmed,
     Unconfirmed,
+}
+
+impl SteerStatus {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Pending => "插话待确认",
+            Self::Confirmed => "已插入当前轮",
+            Self::Unconfirmed => "插话未确认",
+        }
+    }
+
+    pub(super) fn tooltip(self) -> &'static str {
+        match self {
+            Self::Pending => "已发送插话，等待智能体确认",
+            Self::Confirmed => "智能体已接收此条插话并插入当前轮",
+            Self::Unconfirmed => "智能体未确认此条插话",
+        }
+    }
 }
 
 #[derive(Default)]
@@ -677,6 +775,8 @@ fn yi_tool_action(name: &str) -> Option<&'static str> {
         "yi_bot_list" => "列出 Bot",
         "yi_bot_run" => "运行 Bot",
         "yi_group_list" => "列出群聊",
+        "yi_group_create" => "创建群聊",
+        "yi_group_add" => "添加群成员",
         "yi_group_show" => "查看群成员",
         "yi_group_read" => "读取群聊消息",
         "yi_group_send" => "发送群聊消息",
@@ -802,13 +902,21 @@ pub(super) fn mark_history_replies(entries: &mut [Entry]) {
     }
 }
 
+fn is_turn_start_user(entry: &Entry) -> bool {
+    matches!(
+        entry,
+        Entry::Message(RoleInChat::User, _, _, details)
+            if details.as_ref().is_none_or(|d| d.steer.is_none())
+    )
+}
+
 pub(super) fn apply_message(
     entries: &mut Vec<Entry>,
     opening: bool,
     role: RoleInChat,
     id: Option<String>,
     text: String,
-) {
+) -> Option<usize> {
     if text.is_empty() {
         if role == RoleInChat::User
             && opening
@@ -816,36 +924,44 @@ pub(super) fn apply_message(
         {
             entries.push(Entry::Message(role, id, text, None));
         }
-        return;
+        return None;
     }
     if role == RoleInChat::Thought {
         let previous = if id.is_some() {
             entries
                 .iter_mut()
+                .enumerate()
                 .rev()
-                .take_while(|e| !matches!(e, Entry::Message(RoleInChat::User, ..)))
-                .find(|e| matches!(e, Entry::Thought { id: key, .. } if *key == id))
+                .take_while(|(_, e)| !is_turn_start_user(e))
+                .find(|(_, e)| matches!(e, Entry::Thought { id: key, .. } if *key == id))
         } else {
-            entries.last_mut()
+            let last_index = entries.len().saturating_sub(1);
+            entries.last_mut().map(|entry| (last_index, entry))
         };
-        if let Some(Entry::Thought {
-            id: key,
-            text: body,
-            ..
-        }) = previous
+        if let Some((
+            index,
+            Entry::Thought {
+                id: key,
+                text: body,
+                ..
+            },
+        )) = previous
             && id == *key
         {
             body.push_str(&text);
+            return Some(index);
         } else {
             entries.push(Entry::Thought {
                 id,
                 text,
                 expanded: false,
             });
+            return None;
         }
-        return;
     }
-    // Explicit message IDs can span intervening tool notifications in one turn.
+    // Explicit message IDs can span intervening tool notifications and mid-turn
+    // steered user bubbles within one turn, so an in-flight reply finishes intact
+    // above the steer bubble instead of being split mid-sentence.
     let prev_is_image_only_user = matches!(
         entries.last(),
         Some(Entry::Message(RoleInChat::User, None, body, Some(details)))
@@ -860,13 +976,15 @@ pub(super) fn apply_message(
     } else if id.is_some() && role != RoleInChat::User {
         entries
             .iter_mut()
+            .enumerate()
             .rev()
-            .take_while(|e| !matches!(e, Entry::Message(RoleInChat::User, ..)))
-            .find(|e| matches!(e, Entry::Message(r, key, ..) if role == *r && *key == id))
+            .take_while(|(_, e)| !is_turn_start_user(e))
+            .find(|(_, e)| matches!(e, Entry::Message(r, key, ..) if role == *r && *key == id))
     } else {
-        entries.last_mut()
+        let last_index = entries.len().saturating_sub(1);
+        entries.last_mut().map(|entry| (last_index, entry))
     };
-    if let Some(Entry::Message(r, key, body, _)) = previous
+    if let Some((index, Entry::Message(r, key, body, _))) = previous
         && role == *r
         && id == *key
     {
@@ -874,12 +992,14 @@ pub(super) fn apply_message(
         if role == RoleInChat::User {
             format_replayed_user_prompt(body);
         }
+        Some(index)
     } else {
         let mut text = text;
         if role == RoleInChat::User {
             format_replayed_user_prompt(&mut text);
         }
         entries.push(Entry::Message(role, id, text, None));
+        None
     }
 }
 
@@ -889,18 +1009,16 @@ pub(super) fn apply_tool_update(
     plan: &mut plan::PlanState,
     update: ToolCallUpdate,
 ) {
-    let tool = tools
-        .entry(update.tool_call_id.clone())
-        .or_insert_with(|| {
-            if let Some(Entry::Tools { ids, .. }) = entries.last_mut() {
-                ids.push(update.tool_call_id);
-            } else {
-                entries.push(Entry::Tools {
-                    ids: vec![update.tool_call_id],
-                });
-            }
-            Tool::default()
-        });
+    let tool = tools.entry(update.tool_call_id.clone()).or_insert_with(|| {
+        if let Some(Entry::Tools { ids, .. }) = entries.last_mut() {
+            ids.push(update.tool_call_id);
+        } else {
+            entries.push(Entry::Tools {
+                ids: vec![update.tool_call_id],
+            });
+        }
+        Tool::default()
+    });
     let f = update.fields;
     let was_completed_plan = tool.status == ToolCallStatus::Completed && tool.updates_steps();
     if let Some(title) = f.title {
@@ -1008,7 +1126,14 @@ impl Chat {
     }
 
     pub(super) fn message(&mut self, role: RoleInChat, id: Option<String>, text: String) {
-        apply_message(&mut self.entries, self.phase.is_opening(), role, id, text);
+        if let Some(updated_index) =
+            apply_message(&mut self.entries, self.phase.is_opening(), role, id, text)
+            && !self.phase.is_opening()
+            && updated_index + 1 < self.entries.len()
+            && let Some(row) = self.transcript.row_for_entry(updated_index)
+        {
+            self.transcript.remeasure_rows([row]);
+        }
     }
 
     pub(super) fn tool_update(&mut self, update: ToolCallUpdate) {
@@ -1017,17 +1142,24 @@ impl Chat {
 }
 
 impl Workspace {
-    pub(super) fn transcript_row(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn transcript_row_for(
         &self,
         slug: &str,
         chat: &Chat,
         row_index: usize,
+        item_count: usize,
+        surface: ChatSurface,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let current = chat.transcript.rows.get(row_index);
-        let search_match = self.chats.search_match_state(row_index);
-        let content = chat_column()
+        let search_match = if surface == ChatSurface::Main {
+            self.chats.search_match_state(row_index)
+        } else {
+            None
+        };
+        let content = chat_column_for(surface)
             .when(row_index > 0, |d| d.pt_2())
             .when(row_index == 0, |d| {
                 d.when_some(chat.fork_context.as_ref(), |d, fork| {
@@ -1076,9 +1208,18 @@ impl Workspace {
                 d.child(render_thinking_footer(chat, turn, cx))
             })
         };
+        let is_last = row_index + 1 == item_count;
         div()
-            .id(("transcript-row", row_index))
+            .id(SharedString::from(format!("transcript-row-{slug}-{row_index}")))
             .w_full()
+            .when(row_index == 0, |d| {
+                if surface.is_compact() {
+                    d.pt_3()
+                } else {
+                    d.pt_4()
+                }
+            })
+            .when(is_last, |d| d.pb_3())
             .child(content.when(search_match == Some(true), |d| {
                 d.rounded(px(12.))
                     .border_1()
@@ -1097,9 +1238,10 @@ impl Workspace {
     ) -> Div {
         let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
         let toggle_slug = slug.to_owned();
-        let origin_jump = fork.origin_slug.as_ref().filter(|origin| {
-            notices::session_is_navigable(&self.view.library, origin)
-        });
+        let origin_jump = fork
+            .origin_slug
+            .as_ref()
+            .filter(|origin| notices::session_is_navigable(&self.view.library, origin));
         col()
             .w_full()
             .min_w_0()
@@ -1493,10 +1635,7 @@ impl Workspace {
                                         })
                                         .collect();
                                     s.click(
-                                        Click::OpenImagePreview(ImagePreview {
-                                            items,
-                                            index: img_idx,
-                                        }),
+                                        Click::OpenImagePreview(ImagePreview::new(items, img_idx)),
                                         w,
                                         cx,
                                     );
@@ -1517,6 +1656,13 @@ impl Workspace {
                 } else {
                     std::borrow::Cow::Borrowed(text.as_ref())
                 };
+                // Keep streaming replies strictly prefix-monotonic so TextViewState uses
+                // incremental append instead of full re-parse + height invalidation on each newline.
+                let markdown_source = if is_user || !streaming {
+                    format_chat_markdown(&display)
+                } else {
+                    std::borrow::Cow::Borrowed(display.as_ref())
+                };
                 let md_state = self.markdown_state_with_search(
                     &chat.transcript,
                     row_index,
@@ -1524,7 +1670,7 @@ impl Workspace {
                         entry_index: index,
                         slot: MarkdownSlot::Message,
                     },
-                    &display,
+                    &markdown_source,
                     search_match,
                     true,
                     cx,
@@ -1566,46 +1712,42 @@ impl Workspace {
                             "助手回复"
                         })
                         .min_w_0()
-                        .child(
-                            crate::ui::appearance::markdown_accent(
-                                TextView::new(&md_state)
-                                    .markdown_extensions(crate::ui::math::extensions())
-                                    .style(
-                                        TextViewStyle::default()
-                                            .code_block(
-                                                StyleRefinement::default()
-                                                    .pl_3()
-                                                    .pr_10()
-                                                    .py_2p5()
-                                                    .rounded(px(12.))
-                                                    .bg(surfaces.inset)
-                                                    .border_1()
-                                                    .border_color(surfaces.line)
-                                                    .line_height(rems(1.55)),
-                                            )
-                                            .table(StyleRefinement::default().bg(surfaces.over))
-                                            .table_head(
-                                                crate::ui::appearance::markdown_table_head_style(
-                                                    cx,
-                                                ),
-                                            ),
-                                    )
-                                    .scrollable(false)
-                                    .selectable(true)
-                                    .stream_fade(streaming)
-                                    .code_block_actions(|block, _, _| {
-                                        Clipboard::new("copy-code")
-                                            .value(block.code())
-                                            .small()
+                        .child(crate::ui::appearance::markdown_accent(
+                            TextView::new(&md_state)
+                                .markdown_extensions(crate::ui::math::extensions())
+                                .style(
+                                    TextViewStyle::default()
+                                        .code_block(
+                                            StyleRefinement::default()
+                                                .pl_3()
+                                                .pr_10()
+                                                .py_2p5()
+                                                .rounded(px(12.))
+                                                .bg(surfaces.inset)
+                                                .border_1()
+                                                .border_color(surfaces.line)
+                                                .line_height(rems(1.55)),
+                                        )
+                                        .table(StyleRefinement::default().bg(surfaces.over))
+                                        .table_head(
+                                            crate::ui::appearance::markdown_table_head_style(cx),
+                                        ),
+                                )
+                                .scrollable(false)
+                                .selectable(true)
+                                .stream_fade(streaming)
+                                .code_block_actions(|block, _, _| {
+                                    Clipboard::new("copy-code")
+                                        .value(block.code())
+                                        .small()
                                         .tooltip("复制代码")
                                         .accessibility_label("复制代码")
                                 })
                                 .on_link_click(Self::chat_link_handler(cx))
                                 .min_w_0()
                                 .max_w_full(),
-                                cx,
-                            ),
-                        )
+                            cx,
+                        ))
                         .when_some(pending_fallback, |d, fallback| {
                             d.child(
                                 div()
@@ -1693,22 +1835,12 @@ impl Workspace {
         let can_regenerate = !is_user && find_turn_prompt(&chat.entries, anchor_index).is_some();
         let is_latest_reply = !is_user && is_latest_turn_tail(&chat.entries, row_end);
         let keep_visible = is_latest_reply && chat.active_turn.is_none();
+        let steer_status = is_user.then(|| timing.and_then(|t| t.steer)).flatten();
         let copy_text = copy_text.filter(|t| !t.trim().is_empty());
-        row()
-            .id(("message-footer", anchor_index))
-            .role(Role::Group)
-            .aria_label("消息操作")
-            .h(MESSAGE_FOOTER_HEIGHT)
+        let has_time_meta = timing.is_some_and(|t| t.elapsed.is_some() || t.ended_at.is_some());
+        let actions = row()
             .items_center()
-            .track_focus(footer_focus.read(cx))
-            .opacity(if keep_visible { 0.78 } else { 0. })
-            .group_hover(group_key, |style| style.opacity(1.))
-            .hover(|style| style.opacity(1.))
-            .when(window.last_input_was_keyboard(), |d| {
-                d.in_focus(|style| style.opacity(1.))
-            })
             .gap_1p5()
-            .map(|row| if is_user { row.self_end() } else { row })
             .when_some(copy_text, |r, value| {
                 r.child(
                     Clipboard::new(("copy-message", anchor_index))
@@ -1771,34 +1903,67 @@ impl Workspace {
                         );
                     })),
             )
-            .when(
-                timing.is_some_and(|t| t.elapsed.is_some() || t.ended_at.is_some()),
-                |d| {
-                    d.child(div().w(px(1.)).h(px(12.)).mx_0p5().bg(surfaces.line))
-                        .child(
-                            Icon::new(gpui::assets::IconName::Clock)
-                                .with_size(px(13.))
-                                .text_color(surfaces.sub),
-                        )
-                },
-            )
+            .when(has_time_meta, |d| {
+                d.child(div().w(px(1.)).h(px(12.)).mx_0p5().bg(surfaces.line))
+                    .child(
+                        Icon::new(gpui::assets::IconName::Clock)
+                            .with_size(px(13.))
+                            .text_color(surfaces.sub),
+                    )
+            })
             .when_some(timing.and_then(|t| t.elapsed), |d, elapsed| {
                 d.child(hint(elapsed_label(elapsed), cx))
             })
             .when_some(
-                timing.and_then(|timing| match timing.steer {
-                    Some(SteerStatus::Pending) => Some("插话待确认".into()),
-                    Some(SteerStatus::Unconfirmed) => Some("插话未确认".into()),
-                    None => timing.ended_at.map(|ended_at| {
+                timing.and_then(|timing| {
+                    timing.ended_at.map(|ended_at| {
                         format!(
                             "{} {}",
                             if is_user { "发送于" } else { "完成于" },
                             ended_at.format("%H:%M:%S")
                         )
-                    }),
+                    })
                 }),
                 |d, label| d.child(hint(label, cx)),
-            )
+            );
+
+        let footer = row()
+            .id(("message-footer", anchor_index))
+            .role(Role::Group)
+            .aria_label("消息操作")
+            .h(MESSAGE_FOOTER_HEIGHT)
+            .items_center()
+            .gap_1p5()
+            .map(|row| if is_user { row.self_end() } else { row });
+
+        if let Some(steer) = steer_status {
+            let hover_actions = actions
+                .id(("message-footer-actions", anchor_index))
+                .track_focus(footer_focus.read(cx))
+                .opacity(0.)
+                .group_hover(group_key, |style| style.opacity(1.))
+                .hover(|style| style.opacity(1.))
+                .when(window.last_input_was_keyboard(), |d| {
+                    d.in_focus(|style| style.opacity(1.))
+                })
+                .child(div().w(px(1.)).h(px(12.)).mx_0p5().bg(surfaces.line));
+            footer.child(hover_actions).child(render_steer_status(
+                anchor_index,
+                steer,
+                surfaces,
+                cx,
+            ))
+        } else {
+            footer
+                .track_focus(footer_focus.read(cx))
+                .opacity(if keep_visible { 0.78 } else { 0. })
+                .group_hover(group_key, |style| style.opacity(1.))
+                .hover(|style| style.opacity(1.))
+                .when(window.last_input_was_keyboard(), |d| {
+                    d.in_focus(|style| style.opacity(1.))
+                })
+                .child(actions)
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1893,7 +2058,12 @@ impl Workspace {
             .unwrap_or(!self.settings.general.compact_mode && !only_agents);
         let reveal_id = SharedString::from(format!("{}-activity-{first}", chat.generation));
         let progress = activity_progress(reveal_id.clone().into(), open, window, cx);
-        let toggle = Click::Chat(ChatAction::ToggleActivity(chat.generation, first, !open));
+        let toggle = Click::Chat(ChatAction::ToggleActivity(
+            slug.to_owned(),
+            chat.generation,
+            first,
+            !open,
+        ));
         let hover_outset = px(6.);
         let heading = activity_button(("activity-summary", first))
             .w_auto()
@@ -1936,6 +2106,10 @@ impl Workspace {
             .id(("activity", first))
             .min_w_0()
             .group(group_key.clone());
+        let show_bottom_collapse = thoughts + tools >= 3
+            || entries
+                .iter()
+                .any(|entry| matches!(entry, Entry::Thought { expanded: true, .. }));
         let details = if open || progress > 0. {
             let mut entries_view = col().min_w_0().pb_1();
             for (offset, entry) in entries.iter().enumerate() {
@@ -1943,6 +2117,7 @@ impl Workspace {
                     Entry::Thought { text, expanded, .. } => {
                         entries_view = entries_view.child(activity_branch(
                             self.activity_thought(
+                                slug,
                                 row_index,
                                 first + offset,
                                 text,
@@ -1952,15 +2127,17 @@ impl Workspace {
                                 window,
                                 cx,
                             ),
-                            offset + 1 == entries.len(),
+                            !show_bottom_collapse && offset + 1 == entries.len(),
                             cx,
                         ));
                     }
                     Entry::Tools { ids, .. } => {
                         for (tool_index, id) in ids.iter().enumerate() {
                             entries_view = entries_view.child(activity_branch(
-                                self.activity_tool(id, chat, search_match, window, cx),
-                                offset + 1 == entries.len() && tool_index + 1 == ids.len(),
+                                self.activity_tool(slug, id, chat, search_match, window, cx),
+                                !show_bottom_collapse
+                                    && offset + 1 == entries.len()
+                                    && tool_index + 1 == ids.len(),
                                 cx,
                             ));
                         }
@@ -1969,6 +2146,36 @@ impl Workspace {
                         unreachable!("activity groups only contain thinking and tools")
                     }
                 }
+            }
+            if show_bottom_collapse {
+                let collapse = Click::Chat(ChatAction::ToggleActivity(
+                    slug.to_owned(),
+                    chat.generation,
+                    first,
+                    false,
+                ));
+                entries_view = entries_view.child(activity_branch(
+                    row().h(px(28.)).pl_2().items_center().child(
+                        Button::new(("activity-collapse-bottom", first))
+                            .xsmall()
+                            .ghost()
+                            .focus_ring(false)
+                            .bg(cx.theme().secondary)
+                            .cursor_pointer()
+                            .icon(
+                                Icon::new(IconName::ChevronUp)
+                                    .with_size(ACTIVITY_CHEVRON_SIZE)
+                                    .text_color(cx.theme().muted_foreground),
+                            )
+                            .label("收起过程")
+                            .tooltip("收起思考与工具调用过程")
+                            .on_click(
+                                cx.listener(move |s, _, w, cx| s.click(collapse.clone(), w, cx)),
+                            ),
+                    ),
+                    true,
+                    cx,
+                ));
             }
             Some(activity_panel(
                 reveal_id.into(),
@@ -2025,6 +2232,7 @@ impl Workspace {
     #[allow(clippy::too_many_arguments)]
     fn activity_thought(
         &self,
+        slug: &str,
         row_index: usize,
         index: usize,
         text: &str,
@@ -2040,23 +2248,11 @@ impl Workspace {
         let measured = window.use_keyed_state((key.clone(), "height"), cx, |_, _| px(0.));
         let full_height = *measured.read(cx);
         let line_height = window.rem_size() * 1.25;
-        let fade_height = line_height * 1.7;
-        let preview_height = line_height * 4. + fade_height;
+        let preview_height = line_height * 6.;
         let clipped = full_height > preview_height + px(1.);
         let show_toggle = clipped || expanded;
         let progress = activity_progress(key.clone(), expanded, window, cx);
-        let fading = clipped && progress < 1.;
         let visible_height = preview_height + (full_height - preview_height).max(px(0.)) * progress;
-        let fade_height = fade_height * (1. - progress);
-        let fade_start = visible_height - fade_height;
-        const FADE_BANDS: usize = 12;
-        let fade_opacities: [f32; FADE_BANDS] = std::array::from_fn(|i| {
-            1. - crate::ui::scroll_edges::ease_scrim((i as f32 + 0.5) / FADE_BANDS as f32)
-        });
-        let band_height = fade_height / fade_opacities.len() as f32;
-        // Use the same device-pixel edge for each strip's position and clip.
-        let band_edge =
-            |window: &Window, index| window.pixel_snap(fade_start + band_height * index as f32);
         let thought_md = self.markdown_state_with_search(
             &chat.transcript,
             row_index,
@@ -2078,89 +2274,24 @@ impl Workspace {
             .line_height(rems(1.25))
             .text_color(cx.theme().muted_foreground)
             .child(activity_content(
-                div().child(
-                    crate::ui::appearance::markdown_accent(
-                        TextView::new(&thought_md)
-                            .markdown_extensions(crate::ui::math::extensions())
-                            .style(
-                                TextViewStyle::default().table_head(
-                                    crate::ui::appearance::markdown_table_head_style(cx),
-                                ),
-                            )
-                            .scrollable(false)
-                            .selectable(true)
-                            .on_link_click(Self::chat_link_handler(cx))
-                            .min_w_0()
-                            .max_w_full(),
-                        cx,
-                    ),
-                ),
-                (progress < 1.).then_some(if fading {
-                    band_edge(window, 0)
-                } else {
-                    visible_height
-                }),
-                measured,
-            ))
-            // Clip progressively fainter slices of the text, leaving the glass surface untouched.
-            .when(fading, |d| {
-                let fade_text = self.markdown_state_with_search(
-                    &chat.transcript,
-                    row_index,
-                    MarkdownKey {
-                        entry_index: index,
-                        slot: MarkdownSlot::ThoughtFade,
-                    },
-                    &text,
-                    search_match,
-                    false,
+                div().child(crate::ui::appearance::markdown_accent(
+                    TextView::new(&thought_md)
+                        .markdown_extensions(crate::ui::math::extensions())
+                        .style(
+                            TextViewStyle::default()
+                                .table_head(crate::ui::appearance::markdown_table_head_style(cx)),
+                        )
+                        .scrollable(false)
+                        .selectable(true)
+                        .on_link_click(Self::chat_link_handler(cx))
+                        .min_w_0()
+                        .max_w_full(),
                     cx,
-                );
-                d.children(
-                    fade_opacities
-                        .into_iter()
-                        .enumerate()
-                        .filter_map(|(i, opacity)| {
-                            let top = band_edge(window, i);
-                            let height = band_edge(window, i + 1) - top;
-                            (height > px(0.)).then(|| {
-                                div()
-                                    .id(("thought-fade-band", i))
-                                    .relative()
-                                    .h(height)
-                                    .overflow_hidden()
-                                    .child(
-                                        div()
-                                            .absolute()
-                                            .left_0()
-                                            .right_0()
-                                            .top(-top)
-                                            .opacity(opacity)
-                                            .child(
-                                                crate::ui::appearance::markdown_accent(
-                                                    TextView::new(&fade_text)
-                                                        .markdown_extensions(
-                                                            crate::ui::math::extensions(),
-                                                        )
-                                                        .style(
-                                                            TextViewStyle::default().table_head(
-                                                                crate::ui::appearance::markdown_table_head_style(cx),
-                                                            ),
-                                                        )
-                                                        .scrollable(false)
-                                                        .selectable(false)
-                                                        .on_link_click(Self::chat_link_handler(cx))
-                                                        .min_w_0()
-                                                        .max_w_full(),
-                                                    cx,
-                                                ),
-                                            ),
-                                    )
-                            })
-                        }),
-                )
-            });
-        let action = Click::Chat(ChatAction::ToggleThought(generation, index));
+                )),
+                (progress < 1.).then_some(visible_height),
+                measured,
+            ));
+        let action = Click::Chat(ChatAction::ToggleThought(slug.to_owned(), generation, index));
         col()
             .min_w_0()
             .child(
@@ -2187,9 +2318,16 @@ impl Workspace {
                             Button::new(("thought-preview-toggle", index))
                                 .xsmall()
                                 .ghost()
+                                .focus_ring(false)
                                 .bg(cx.theme().secondary)
                                 .self_start()
-                                .icon(activity_chevron(progress, cx))
+                                .cursor_pointer()
+                                .icon(
+                                    Icon::new(IconName::ChevronDown)
+                                        .rotate(percentage(progress * 0.5))
+                                        .with_size(ACTIVITY_CHEVRON_SIZE)
+                                        .text_color(cx.theme().muted_foreground),
+                                )
                                 .label(title)
                                 .on_click(
                                     cx.listener(move |s, _, w, cx| s.click(action.clone(), w, cx)),
@@ -2296,6 +2434,7 @@ impl Workspace {
 
     fn activity_tool(
         &self,
+        slug: &str,
         id: &ToolCallId,
         chat: &Chat,
         search_match: Option<bool>,
@@ -2311,7 +2450,11 @@ impl Workspace {
         if details {
             let reveal_id = SharedString::from(format!("{}-tool-{}", chat.generation, id.0));
             let progress = activity_progress(reveal_id.clone().into(), expanded, window, cx);
-            let action = Click::Chat(ChatAction::ToggleTool(chat.generation, id.clone()));
+            let action = Click::Chat(ChatAction::ToggleTool(
+                slug.to_owned(),
+                chat.generation,
+                id.clone(),
+            ));
             let tip = accessible.clone();
             let tip_key = SharedString::from(format!("tool-tip-{}", id.0));
             node = node.child(
@@ -2397,11 +2540,11 @@ impl Workspace {
                     } else {
                         entry.last_committed_source = SharedString::from(source.to_owned());
                         entry.last_rendered_len = rendered_len;
-                        Some((entry.row_index, entry.affects_layout))
+                        Some(entry.row_index)
                     }
                 };
-                if let Some((row_index, affects_layout)) = update {
-                    if affects_layout && row_index < list.item_count() {
+                if let Some(row_index) = update {
+                    if row_index < list.item_count() {
                         list.remeasure_items(row_index..row_index + 1);
                     }
                     cx.notify();
@@ -2412,7 +2555,6 @@ impl Workspace {
                 key,
                 CachedMarkdown {
                     row_index,
-                    affects_layout: key.slot != MarkdownSlot::ThoughtFade,
                     state: state.clone(),
                     expected_source: SharedString::from(text.to_owned()),
                     last_committed_source: initial_committed,
@@ -3183,6 +3325,49 @@ fn turn_agent_text(entries: &[Entry], row_end: usize) -> String {
     parts.join("\n\n")
 }
 
+fn render_steer_status(
+    anchor_index: usize,
+    steer: SteerStatus,
+    surfaces: &Surfaces,
+    cx: &App,
+) -> Stateful<Div> {
+    let (icon, text_color): (AnyElement, Hsla) = match steer {
+        SteerStatus::Pending => (
+            gpui::component::spinner::Spinner::new()
+                .icon(Icon::new(gpui::assets::IconName::LoaderCircle))
+                .with_size(px(12.))
+                .color(cx.theme().ring)
+                .into_any_element(),
+            surfaces.sub,
+        ),
+        SteerStatus::Confirmed => (
+            Icon::new(gpui::assets::IconName::CornerDownLeft)
+                .with_size(px(12.))
+                .text_color(cx.theme().ring.opacity(0.85))
+                .into_any_element(),
+            surfaces.sub,
+        ),
+        SteerStatus::Unconfirmed => (
+            Icon::new(gpui::assets::IconName::CircleAlert)
+                .with_size(px(12.))
+                .text_color(surfaces.warning)
+                .into_any_element(),
+            surfaces.warning,
+        ),
+    };
+    let text = steer.label();
+    let tip = steer.tooltip();
+    row()
+        .id(("steer-status", anchor_index))
+        .items_center()
+        .gap_1()
+        .text_size(rems(0.75))
+        .text_color(text_color)
+        .tooltip(move |w, cx| Tooltip::new(tip).build(w, cx))
+        .child(icon)
+        .child(label(("steer-status-label", anchor_index), text))
+}
+
 fn render_thinking_footer(chat: &Chat, turn: &ActiveTurn, cx: &App) -> Stateful<Div> {
     let surfaces = Surfaces::new(cx);
     let elapsed = compact_elapsed_label(turn.started_at.elapsed());
@@ -3236,6 +3421,250 @@ fn format_replayed_user_prompt(body: &mut String) {
     if stripped.len() != body.len() {
         *body = stripped.to_owned();
     }
+}
+
+pub(super) fn format_chat_markdown(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains('\n') && !text.contains('\r') {
+        return std::borrow::Cow::Borrowed(text);
+    }
+
+    let normalized_nl = if text.contains('\r') {
+        std::borrow::Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    };
+    let trailing_newline = normalized_nl.ends_with('\n');
+    let raw_lines: Vec<&str> = normalized_nl.split('\n').collect();
+    let count = if trailing_newline {
+        raw_lines.len().saturating_sub(1)
+    } else {
+        raw_lines.len()
+    };
+    let lines = &raw_lines[..count];
+
+    // Track fenced code blocks & display-math blocks per line so their newlines stay raw.
+    let mut in_raw_block = vec![false; count];
+    let mut fence: Option<(u8, usize)> = None;
+    let mut in_math = false;
+    for (i, &line) in lines.iter().enumerate() {
+        if let Some((ch, min_len)) = fence {
+            in_raw_block[i] = true;
+            if is_fence_closer(line, ch, min_len) {
+                fence = None;
+            }
+            continue;
+        }
+        if in_math {
+            in_raw_block[i] = true;
+            if line.trim() == "$$" {
+                in_math = false;
+            }
+            continue;
+        }
+        if let Some(opened) = fence_opener(line) {
+            in_raw_block[i] = true;
+            fence = Some(opened);
+        } else if line.trim() == "$$" {
+            in_raw_block[i] = true;
+            in_math = true;
+        }
+    }
+
+    // Preserve explicit single line breaks inside chat prose as Markdown hard breaks.
+    let mut changed = matches!(normalized_nl, std::borrow::Cow::Owned(_));
+    let mut out = String::with_capacity(text.len() + count * 2);
+    for i in 0..count {
+        let cur = lines[i];
+        out.push_str(cur);
+        if i + 1 < count {
+            let next = lines[i + 1];
+            if !in_raw_block[i] && !in_raw_block[i + 1] && should_insert_hard_break(cur, next) {
+                out.push_str("  ");
+                changed = true;
+            }
+            out.push('\n');
+        }
+    }
+    if trailing_newline {
+        out.push('\n');
+    }
+
+    if changed {
+        std::borrow::Cow::Owned(out)
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
+fn fence_opener(line: &str) -> Option<(u8, usize)> {
+    let bytes = line.as_bytes();
+    let indent = bytes.iter().take_while(|&&b| b == b' ').count();
+    if indent > 3 || indent >= bytes.len() {
+        return None;
+    }
+    let ch = bytes[indent];
+    if ch != b'`' && ch != b'~' {
+        return None;
+    }
+    let count = bytes[indent..].iter().take_while(|&&b| b == ch).count();
+    if count < 3 {
+        return None;
+    }
+    if ch == b'`' && bytes[indent + count..].contains(&b'`') {
+        return None;
+    }
+    Some((ch, count))
+}
+
+fn is_fence_closer(line: &str, ch: u8, min_len: usize) -> bool {
+    let bytes = line.as_bytes();
+    let indent = bytes.iter().take_while(|&&b| b == b' ').count();
+    if indent > 3 || indent >= bytes.len() || bytes[indent] != ch {
+        return false;
+    }
+    let count = bytes[indent..].iter().take_while(|&&b| b == ch).count();
+    count >= min_len
+        && bytes[indent + count..]
+            .iter()
+            .all(|&b| b == b' ' || b == b'\t')
+}
+
+fn standard_ordered_item(line: &str) -> Option<u64> {
+    let bytes = line.as_bytes();
+    let indent = bytes.iter().take_while(|&&b| b == b' ').count();
+    if indent > 3 || indent >= bytes.len() {
+        return None;
+    }
+    let digits_end = indent
+        + bytes[indent..]
+            .iter()
+            .take_while(|&&b| b.is_ascii_digit())
+            .count();
+    let digit_len = digits_end - indent;
+    if digit_len == 0 || digit_len > 9 || digits_end + 1 >= bytes.len() {
+        return None;
+    }
+    if (bytes[digits_end] == b'.' || bytes[digits_end] == b')')
+        && matches!(bytes[digits_end + 1], b' ' | b'\t')
+    {
+        line[indent..digits_end].parse::<u64>().ok()
+    } else {
+        None
+    }
+}
+
+fn is_bullet_list_item(line: &str) -> bool {
+    let trimmed = line.trim_start_matches(' ');
+    let indent = line.len() - trimmed.len();
+    if indent > 3 {
+        return false;
+    }
+    let bytes = trimmed.as_bytes();
+    bytes.len() >= 2 && matches!(bytes[0], b'-' | b'*' | b'+') && matches!(bytes[1], b' ' | b'\t')
+}
+
+fn is_atx_heading(line: &str) -> bool {
+    let trimmed = line.trim_start_matches(' ');
+    if line.len() - trimmed.len() > 3 {
+        return false;
+    }
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    (1..=6).contains(&hashes)
+        && trimmed
+            .as_bytes()
+            .get(hashes)
+            .is_none_or(|&b| b == b' ' || b == b'\t')
+}
+
+fn is_thematic_break(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.len() < 3 {
+        return false;
+    }
+    let mut marker: Option<char> = None;
+    let mut count = 0usize;
+    for ch in trimmed.chars() {
+        if ch == ' ' || ch == '\t' {
+            continue;
+        }
+        if matches!(ch, '-' | '*' | '_') {
+            if let Some(m) = marker {
+                if m != ch {
+                    return false;
+                }
+            } else {
+                marker = Some(ch);
+            }
+            count += 1;
+        } else {
+            return false;
+        }
+    }
+    count >= 3
+}
+
+fn is_setext_underline(line: &str) -> bool {
+    let trimmed = line.trim();
+    !trimmed.is_empty()
+        && (trimmed.bytes().all(|b| b == b'=') || trimmed.bytes().all(|b| b == b'-'))
+}
+
+fn is_table_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with('|')
+        || (trimmed.contains('|')
+            && trimmed
+                .chars()
+                .all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t')))
+}
+
+fn is_link_ref_def(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with('[') && trimmed.contains("]:")
+}
+
+fn should_insert_hard_break(cur: &str, next: &str) -> bool {
+    let cur_trim = cur.trim();
+    let next_trim = next.trim();
+    if cur_trim.is_empty() || next_trim.is_empty() {
+        return false;
+    }
+    if cur.ends_with("  ") || cur.ends_with('\\') {
+        return false;
+    }
+    if is_table_line(cur) || is_table_line(next) || is_setext_underline(next) {
+        return false;
+    }
+    if is_atx_heading(cur)
+        || is_thematic_break(cur)
+        || is_link_ref_def(cur)
+        || cur_trim.starts_with('<')
+    {
+        return false;
+    }
+    if is_atx_heading(next)
+        || is_thematic_break(next)
+        || is_bullet_list_item(next)
+        || is_link_ref_def(next)
+        || next_trim.starts_with('<')
+        || fence_opener(next).is_some()
+        || next_trim == "$$"
+    {
+        return false;
+    }
+    // CommonMark only allows ordered list starting at `1` to interrupt a paragraph,
+    // OR another ordered list item when `cur` is already a list item.
+    if let Some(start) = standard_ordered_item(next)
+        && (start == 1 || standard_ordered_item(cur).is_some() || is_bullet_list_item(cur))
+    {
+        return false;
+    }
+    let cur_quote = cur_trim.starts_with('>');
+    let next_quote = next_trim.starts_with('>');
+    if next_quote && (!cur_quote || next_trim == ">") {
+        return false;
+    }
+    true
 }
 
 #[cfg(test)]
@@ -4013,5 +4442,138 @@ mod tests {
             super::single_line_title("File /D:/code/yi-code/src/ui.rs"),
             "File /D:/code/yi-code/src/ui.rs"
         );
+    }
+
+    #[test]
+    fn steer_status_labels_and_reply_keys_handle_confirmed_steers() {
+        use super::{MessageDetails, SteerStatus};
+
+        assert_eq!(SteerStatus::Pending.label(), "插话待确认");
+        assert_eq!(SteerStatus::Confirmed.label(), "已插入当前轮");
+        assert_eq!(SteerStatus::Unconfirmed.label(), "插话未确认");
+
+        let mut keys = ReplyKeys::antigravity();
+        let prompt = Entry::Message(RoleInChat::User, None, "原始问题".into(), None);
+        let steered = Entry::Message(
+            RoleInChat::User,
+            None,
+            "中途插话".into(),
+            Some(MessageDetails {
+                steer: Some(SteerStatus::Confirmed),
+                ..MessageDetails::default()
+            }),
+        );
+        let reply = Entry::Message(RoleInChat::Agent, None, "最终回复".into(), None);
+        assert_eq!(keys.key(&prompt), None);
+        assert_eq!(keys.key(&steered), None);
+        let with_steer_key = keys.key(&reply);
+
+        let mut baseline = ReplyKeys::antigravity();
+        assert_eq!(baseline.key(&prompt), None);
+        assert_eq!(baseline.key(&reply), with_steer_key);
+    }
+
+    #[test]
+    fn format_chat_markdown_preserves_explicit_newlines_without_rewriting_prefixes() {
+        let user_list = "\
+1.左上角的logo和应用名称太小气了。
+2.去掉折叠左右侧边栏的功能吧。
+3.新建工程和后面的一排按钮看着太小气了。";
+        assert_eq!(
+            super::format_chat_markdown(user_list),
+            "\
+1.左上角的logo和应用名称太小气了。  
+2.去掉折叠左右侧边栏的功能吧。  
+3.新建工程和后面的一排按钮看着太小气了。"
+        );
+
+        // Standard Markdown ordered lists stay untouched.
+        let standard_list = "1. 你好\n2. 测试消息";
+        assert_eq!(super::format_chat_markdown(standard_list), standard_list);
+
+        // Plain multiline text & Chinese enumeration keep explicit line breaks via Markdown hard breaks.
+        assert_eq!(
+            super::format_chat_markdown("第一行\n第二行\n第三行"),
+            "第一行  \n第二行  \n第三行"
+        );
+        assert_eq!(
+            super::format_chat_markdown("一、第一条\n二、第二条"),
+            "一、第一条  \n二、第二条"
+        );
+
+        // Code fences, math blocks, and tables are left completely untouched.
+        let fenced = "```rust\nlet a = 1;\nlet b = 2;\n```\n\n| A | B |\n| - | - |\n| 1 | 2 |";
+        assert_eq!(super::format_chat_markdown(fenced), fenced);
+    }
+
+    #[test]
+    fn in_flight_message_and_thought_with_id_finish_above_steered_user_bubble() {
+        use super::{MessageDetails, SteerStatus};
+
+        let mut chat = Chat::default();
+        chat.entries.push(Entry::Message(
+            RoleInChat::User,
+            None,
+            "原始提问".into(),
+            None,
+        ));
+        let thought_id = Some("thought-1".to_owned());
+        let msg_1 = Some("msg-1".to_owned());
+        let msg_2 = Some("msg-2".to_owned());
+
+        chat.message(RoleInChat::Thought, thought_id.clone(), "先分析".into());
+        chat.message(
+            RoleInChat::Agent,
+            msg_1.clone(),
+            "重点负责**关键技术预".into(),
+        );
+        // Mid-sentence steer arrives before msg-1 finishes.
+        chat.entries.push(Entry::Message(
+            RoleInChat::User,
+            None,
+            "补充明年规划".into(),
+            Some(MessageDetails {
+                steer: Some(SteerStatus::Confirmed),
+                ..MessageDetails::default()
+            }),
+        ));
+
+        // Remaining deltas of thought-1 and msg-1 must append above the steer bubble.
+        chat.message(RoleInChat::Thought, thought_id, "完仓库".into());
+        chat.message(RoleInChat::Agent, msg_1, "研**。".into());
+        // Post-steer reply has a new message_id and appears below the steer bubble.
+        chat.message(RoleInChat::Agent, msg_2.clone(), "收到规划，重新拆分。".into());
+        // A non-steered user message starts a new turn boundary even if an ID repeats.
+        chat.entries.push(Entry::Message(
+            RoleInChat::User,
+            None,
+            "下一轮提问".into(),
+            None,
+        ));
+        chat.message(RoleInChat::Agent, msg_2, "下一轮回复".into());
+
+        assert!(matches!(
+            &chat.entries[..],
+            [
+                Entry::Message(RoleInChat::User, None, q0, None),
+                Entry::Thought { text: t0, .. },
+                Entry::Message(RoleInChat::Agent, Some(id1), a1, None),
+                Entry::Message(RoleInChat::User, None, steer, Some(d)),
+                Entry::Message(RoleInChat::Agent, Some(id2), a2, None),
+                Entry::Message(RoleInChat::User, None, q1, None),
+                Entry::Message(RoleInChat::Agent, Some(id3), a3, None),
+            ]
+                if q0 == "原始提问"
+                    && t0 == "先分析完仓库"
+                    && id1 == "msg-1"
+                    && a1 == "重点负责**关键技术预研**。"
+                    && steer == "补充明年规划"
+                    && d.steer == Some(SteerStatus::Confirmed)
+                    && id2 == "msg-2"
+                    && a2 == "收到规划，重新拆分。"
+                    && q1 == "下一轮提问"
+                    && id3 == "msg-2"
+                    && a3 == "下一轮回复"
+        ));
     }
 }

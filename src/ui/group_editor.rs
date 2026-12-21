@@ -209,11 +209,7 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(super) fn group_editor_panel(
-        &self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    pub(super) fn group_editor_panel(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let editing = match self.form.as_ref() {
             Some(Form::GroupEditor(id)) => *id,
             _ => None,
@@ -345,12 +341,7 @@ impl Workspace {
             })
     }
 
-    fn group_member_list(
-        &self,
-        busy: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    fn group_member_list(&self, busy: bool, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let editor = &self.group_editor;
         let list_id = drag_sort::SortListId::GroupMembers;
         let can_reorder = !busy && editor.members.len() > 1;

@@ -1,7 +1,10 @@
 mod office;
+mod pdf_text;
 mod video;
 
-pub use office::{OfficePreview, PresentationPreview, SpreadsheetPreview};
+pub use office::{
+    OfficePreview, PageTextLayer, PresentationPreview, SpreadsheetPreview, TextSpan, WordPreview,
+};
 pub use video::VideoPreview;
 
 use anyhow::{Context as _, Result, bail, ensure};
@@ -10,12 +13,13 @@ use gpui::{ClipboardItem, RenderImage};
 use image::{DynamicImage, Frame, ImageFormat, ImageReader, Limits};
 use resvg::{tiny_skia, usvg};
 use std::{
-    fs::File,
+    fs::{self, File},
     io::{self, BufRead, BufReader, Cursor, Read, Seek, SeekFrom},
     os::windows::ffi::OsStrExt,
-    path::Path,
+    path::{Path, PathBuf},
     ptr,
     sync::{Arc, OnceLock},
+    time::Duration,
 };
 use windows::{
     Data::Pdf::{PdfDocument, PdfPageRenderOptions},
@@ -28,27 +32,65 @@ use windows::{
     core::{HRESULT, HSTRING},
 };
 use windows_sys::Win32::{
-    Foundation::ERROR_WRONG_PASSWORD,
-    System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize},
+    Foundation::{ERROR_WRONG_PASSWORD, GlobalFree},
+    System::{
+        Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize},
+        DataExchange::{
+            CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW,
+            SetClipboardData,
+        },
+        Memory::{GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalUnlock},
+        Ole::{CF_HDROP, DROPEFFECT_COPY},
+    },
     UI::Shell::{
         SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, SHOpenFolderAndSelectItems,
         SHParseDisplayName, ShellExecuteExW,
     },
 };
 
-const TEXT_LIMIT: usize = 256 * 1024;
+const TEXT_LIMIT: usize = 1024 * 1024;
 const COPY_TEXT_LIMIT: usize = 16 * 1024 * 1024;
 const IMAGE_FILE_LIMIT: u64 = 64 * 1024 * 1024;
 const IMAGE_EDGE: u32 = 3072;
 const SVG_LIMIT: usize = 2 * 1024 * 1024;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextEncoding {
+    #[default]
+    Utf8,
+    Utf8Bom,
+    Utf16LeBom,
+    Utf16BeBom,
+    Gb18030,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LineEnding {
+    #[default]
+    Lf,
+    CrLf,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TextFormat {
+    pub encoding: TextEncoding,
+    pub line_ending: LineEnding,
+}
+
 pub enum Content {
-    Text { text: String, truncated: bool },
+    Text {
+        text: String,
+        truncated: bool,
+        format: TextFormat,
+    },
     Image(Arc<RenderImage>),
     Pdf(PdfPreview),
     Office(OfficePreview),
     Video(VideoPreview),
-    Info { size: u64, extension: String },
+    Info {
+        size: u64,
+        extension: String,
+    },
 }
 
 #[derive(Clone)]
@@ -100,16 +142,84 @@ pub fn read(path: &Path) -> Result<Content> {
 
     let truncated = prefix.len() > TEXT_LIMIT;
     prefix.truncate(TEXT_LIMIT);
-    if let Some(text) = text_preview(&prefix, &extension, truncated) {
-        return Ok(Content::Text { text, truncated });
+    if let Some((text, format)) = text_preview_with_format(&prefix, &extension, truncated) {
+        return Ok(Content::Text {
+            text,
+            truncated,
+            format,
+        });
     }
     Ok(Content::Info { size, extension })
 }
 
-pub fn clipboard_contents(path: &Path) -> Result<ClipboardItem> {
-    let file = File::open(path).context("无法读取文件")?;
-    let metadata = file.metadata().context("无法读取文件信息")?;
+pub fn write_text(path: &Path, text: &str, format: TextFormat) -> Result<()> {
+    let normalized = text.replace("\r\n", "\n");
+    let content = match format.line_ending {
+        LineEnding::Lf => std::borrow::Cow::Borrowed(normalized.as_str()),
+        LineEnding::CrLf => std::borrow::Cow::Owned(normalized.replace('\n', "\r\n")),
+    };
+    let bytes = encode_text(&content, format.encoding);
+    std::fs::write(path, bytes).context("无法写入文件")?;
+    Ok(())
+}
+
+fn encode_text(text: &str, encoding: TextEncoding) -> Vec<u8> {
+    match encoding {
+        TextEncoding::Utf8 => text.as_bytes().to_vec(),
+        TextEncoding::Utf8Bom => {
+            let mut out = Vec::with_capacity(3 + text.len());
+            out.extend_from_slice(b"\xef\xbb\xbf");
+            out.extend_from_slice(text.as_bytes());
+            out
+        }
+        TextEncoding::Utf16LeBom => {
+            let mut out = Vec::with_capacity(2 + text.len() * 2);
+            out.extend_from_slice(b"\xff\xfe");
+            for unit in text.encode_utf16() {
+                out.extend_from_slice(&unit.to_le_bytes());
+            }
+            out
+        }
+        TextEncoding::Utf16BeBom => {
+            let mut out = Vec::with_capacity(2 + text.len() * 2);
+            out.extend_from_slice(b"\xfe\xff");
+            for unit in text.encode_utf16() {
+                out.extend_from_slice(&unit.to_be_bytes());
+            }
+            out
+        }
+        TextEncoding::Gb18030 => {
+            let (cow, _, _) = GB18030.encode(text);
+            cow.into_owned()
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum ClipboardPayload {
+    Item(ClipboardItem),
+    File(PathBuf),
+}
+
+pub fn copies_as_file(path: &Path) -> bool {
+    let extension = extension(path);
+    extension == "pdf"
+        || office::is_office_extension(&extension)
+        || video::is_video_extension(&extension)
+}
+
+pub fn clipboard_file(path: &Path) -> Result<ClipboardPayload> {
+    let _ = fs::metadata(path).context("无法读取路径信息")?;
+    Ok(ClipboardPayload::File(normalize_clipboard_path(path)?))
+}
+
+pub fn clipboard_contents(path: &Path) -> Result<ClipboardPayload> {
+    let metadata = fs::metadata(path).context("无法读取文件信息")?;
+    if metadata.is_dir() {
+        return Ok(ClipboardPayload::File(normalize_clipboard_path(path)?));
+    }
     ensure!(metadata.is_file(), "此路径不是普通文件");
+    let file = File::open(path).context("无法读取文件")?;
     let mut reader = BufReader::new(file);
     let extension = extension(path);
     let prefix = reader.fill_buf()?;
@@ -118,29 +228,180 @@ pub fn clipboard_contents(path: &Path) -> Result<ClipboardItem> {
         || office::is_office_extension(&extension)
         || video::is_video_extension(&extension)
     {
-        bail!("此文件不支持复制内容");
+        return Ok(ClipboardPayload::File(normalize_clipboard_path(path)?));
     }
     if let Some(format) = image_format(prefix, &extension) {
-        ensure!(format.reading_enabled(), "此图片格式不支持复制内容");
-        ensure!(
-            metadata.len() <= IMAGE_FILE_LIMIT,
-            "图片超过 64 MiB 复制上限"
-        );
+        if !format.reading_enabled() || metadata.len() > IMAGE_FILE_LIMIT {
+            return Ok(ClipboardPayload::File(normalize_clipboard_path(path)?));
+        }
         let image = decode_raster(reader, format).context("无法读取图片")?;
         let mut png = Cursor::new(Vec::new());
         image.write_to(&mut png, ImageFormat::Png)?;
-        return Ok(ClipboardItem::new_image(&gpui::Image::from_bytes(
-            gpui::ImageFormat::Png,
-            png.into_inner(),
+        return Ok(ClipboardPayload::Item(ClipboardItem::new_image(
+            &gpui::Image::from_bytes(gpui::ImageFormat::Png, png.into_inner()),
         )));
+    }
+    if metadata.len() > COPY_TEXT_LIMIT as u64 {
+        if text_preview(prefix, &extension, true).is_none() {
+            return Ok(ClipboardPayload::File(normalize_clipboard_path(path)?));
+        }
+        bail!("文本超过 16 MiB 复制上限");
     }
     let mut bytes = Vec::new();
     reader
         .take((COPY_TEXT_LIMIT + 1) as u64)
         .read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= COPY_TEXT_LIMIT, "文本超过 16 MiB 复制上限");
-    let text = text_preview(&bytes, &extension, false).context("此文件不支持复制内容")?;
-    Ok(ClipboardItem::new_string(text))
+    if bytes.len() > COPY_TEXT_LIMIT {
+        if text_preview(&bytes[..bytes.len().min(8192)], &extension, true).is_none() {
+            return Ok(ClipboardPayload::File(normalize_clipboard_path(path)?));
+        }
+        bail!("文本超过 16 MiB 复制上限");
+    }
+    match text_preview(&bytes, &extension, false) {
+        Some(text) => Ok(ClipboardPayload::Item(ClipboardItem::new_string(text))),
+        None => Ok(ClipboardPayload::File(normalize_clipboard_path(path)?)),
+    }
+}
+
+pub fn write_clipboard_payload(payload: ClipboardPayload, cx: &mut gpui::App) -> Result<()> {
+    match payload {
+        ClipboardPayload::Item(item) => {
+            cx.write_to_clipboard(item);
+            Ok(())
+        }
+        ClipboardPayload::File(path) => {
+            #[cfg(test)]
+            {
+                cx.write_to_clipboard(ClipboardItem::from(
+                    gpui::ClipboardEntry::ExternalPaths(gpui::ExternalPaths(vec![path].into())),
+                ));
+                Ok(())
+            }
+            #[cfg(not(test))]
+            {
+                let _ = cx;
+                write_files_to_windows_clipboard(&[path])
+            }
+        }
+    }
+}
+
+fn normalize_clipboard_path(path: &Path) -> Result<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::path::absolute(path).context("无法解析文件路径")?
+    };
+    let simplified = dunce::simplified(&absolute);
+    Ok(PathBuf::from(
+        simplified.to_string_lossy().replace('/', "\\"),
+    ))
+}
+
+#[repr(C)]
+struct DropFilesHeader {
+    p_files: u32,
+    pt_x: i32,
+    pt_y: i32,
+    f_nc: i32,
+    f_wide: i32,
+}
+
+fn build_dropfiles_buffer(paths: &[PathBuf]) -> Result<Vec<u8>> {
+    ensure!(!paths.is_empty(), "没有可复制的文件路径");
+    let header_size = size_of::<DropFilesHeader>();
+    let header = DropFilesHeader {
+        p_files: header_size as u32,
+        pt_x: 0,
+        pt_y: 0,
+        f_nc: 0,
+        f_wide: 1,
+    };
+    let mut wide_len = 1usize; // final terminating NUL
+    for path in paths {
+        wide_len += path.as_os_str().encode_wide().count() + 1;
+    }
+    let mut buffer = Vec::with_capacity(header_size + wide_len * size_of::<u16>());
+    let header_bytes =
+        unsafe { std::slice::from_raw_parts((&header as *const DropFilesHeader).cast::<u8>(), header_size) };
+    buffer.extend_from_slice(header_bytes);
+    for path in paths {
+        for unit in path.as_os_str().encode_wide() {
+            buffer.extend_from_slice(&unit.to_le_bytes());
+        }
+        buffer.extend_from_slice(&0u16.to_le_bytes());
+    }
+    buffer.extend_from_slice(&0u16.to_le_bytes());
+    Ok(buffer)
+}
+
+#[cfg_attr(test, allow(dead_code))]
+fn write_files_to_windows_clipboard(paths: &[PathBuf]) -> Result<()> {
+    let dropfiles = build_dropfiles_buffer(paths)?;
+    let _guard = open_windows_clipboard()?;
+    unsafe {
+        ensure!(EmptyClipboard() != 0, "清空剪贴板失败");
+        set_clipboard_bytes(u32::from(CF_HDROP), &dropfiles)?;
+        let format_name: Vec<u16> = "Preferred DropEffect"
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        let drop_effect_format = RegisterClipboardFormatW(format_name.as_ptr());
+        if drop_effect_format != 0 {
+            let effect = DROPEFFECT_COPY.to_le_bytes();
+            let _ = set_clipboard_bytes(drop_effect_format, &effect);
+        }
+    }
+    Ok(())
+}
+
+#[cfg_attr(test, allow(dead_code))]
+struct ClipboardGuard;
+
+impl Drop for ClipboardGuard {
+    fn drop(&mut self) {
+        unsafe {
+            CloseClipboard();
+        }
+    }
+}
+
+#[cfg_attr(test, allow(dead_code))]
+fn open_windows_clipboard() -> Result<ClipboardGuard> {
+    for attempt in 0..5 {
+        if unsafe { OpenClipboard(ptr::null_mut()) } != 0 {
+            return Ok(ClipboardGuard);
+        }
+        if attempt < 4 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    Err(io::Error::last_os_error()).context("无法打开剪贴板，请重试")
+}
+
+#[cfg_attr(test, allow(dead_code))]
+unsafe fn set_clipboard_bytes(format: u32, data: &[u8]) -> Result<()> {
+    let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, data.len()) };
+    if hmem.is_null() {
+        return Err(io::Error::last_os_error()).context("分配剪贴板内存失败");
+    }
+    let locked = unsafe { GlobalLock(hmem).cast::<u8>() };
+    if locked.is_null() {
+        let err = io::Error::last_os_error();
+        unsafe { GlobalFree(hmem) };
+        return Err(err).context("锁定剪贴板内存失败");
+    }
+    unsafe {
+        ptr::copy_nonoverlapping(data.as_ptr(), locked, data.len());
+        GlobalUnlock(hmem);
+    }
+    if unsafe { SetClipboardData(format, hmem) }.is_null() {
+        let err = io::Error::last_os_error();
+        unsafe { GlobalFree(hmem) };
+        return Err(err).context("写入剪贴板数据失败");
+    }
+    // SetClipboardData succeeded: Windows now owns `hmem`.
+    Ok(())
 }
 
 fn extension(path: &Path) -> String {
@@ -157,47 +418,87 @@ fn image_format(prefix: &[u8], extension: &str) -> Option<ImageFormat> {
 }
 
 fn text_preview(bytes: &[u8], extension: &str, truncated: bool) -> Option<String> {
-    let (encoding, bytes) = if let Some(bytes) = bytes.strip_prefix(b"\xef\xbb\xbf") {
-        (UTF_8, bytes)
-    } else if let Some(bytes) = bytes.strip_prefix(b"\xff\xfe") {
-        (UTF_16LE, bytes)
-    } else if let Some(bytes) = bytes.strip_prefix(b"\xfe\xff") {
-        (UTF_16BE, bytes)
+    text_preview_with_format(bytes, extension, truncated).map(|(text, _)| text)
+}
+
+fn text_preview_with_format(
+    bytes: &[u8],
+    extension: &str,
+    truncated: bool,
+) -> Option<(String, TextFormat)> {
+    let (encoding, text_encoding, body) = if let Some(body) = bytes.strip_prefix(b"\xef\xbb\xbf") {
+        (UTF_8, TextEncoding::Utf8Bom, body)
+    } else if let Some(body) = bytes.strip_prefix(b"\xff\xfe") {
+        (UTF_16LE, TextEncoding::Utf16LeBom, body)
+    } else if let Some(body) = bytes.strip_prefix(b"\xfe\xff") {
+        (UTF_16BE, TextEncoding::Utf16BeBom, body)
     } else {
-        return decode_text(UTF_8, bytes, truncated).or_else(|| {
-            matches!(
-                extension,
-                "txt"
-                    | "log"
-                    | "csv"
-                    | "tsv"
-                    | "md"
-                    | "markdown"
-                    | "ini"
-                    | "cfg"
-                    | "conf"
-                    | "json"
-                    | "toml"
-                    | "yaml"
-                    | "yml"
-                    | "xml"
-                    | "html"
-                    | "css"
-                    | "js"
-                    | "sql"
-                    | "bat"
-                    | "cmd"
-                    | "ps1"
-                    | "py"
-                    | "c"
-                    | "h"
-                    | "cpp"
-            )
-            .then(|| decode_text(GB18030, bytes, truncated))
-            .flatten()
-        });
+        if let Some(text) = decode_text(UTF_8, bytes, truncated) {
+            let line_ending = detect_line_ending(&text);
+            return Some((
+                text,
+                TextFormat {
+                    encoding: TextEncoding::Utf8,
+                    line_ending,
+                },
+            ));
+        }
+        let text = matches!(
+            extension,
+            "txt"
+                | "log"
+                | "csv"
+                | "tsv"
+                | "md"
+                | "markdown"
+                | "ini"
+                | "cfg"
+                | "conf"
+                | "json"
+                | "toml"
+                | "yaml"
+                | "yml"
+                | "xml"
+                | "html"
+                | "css"
+                | "js"
+                | "sql"
+                | "bat"
+                | "cmd"
+                | "ps1"
+                | "py"
+                | "c"
+                | "h"
+                | "cpp"
+        )
+        .then(|| decode_text(GB18030, bytes, truncated))
+        .flatten()?;
+        let line_ending = detect_line_ending(&text);
+        return Some((
+            text,
+            TextFormat {
+                encoding: TextEncoding::Gb18030,
+                line_ending,
+            },
+        ));
     };
-    decode_text(encoding, bytes, truncated)
+    let text = decode_text(encoding, body, truncated)?;
+    let line_ending = detect_line_ending(&text);
+    Some((
+        text,
+        TextFormat {
+            encoding: text_encoding,
+            line_ending,
+        },
+    ))
+}
+
+fn detect_line_ending(text: &str) -> LineEnding {
+    if text.contains("\r\n") {
+        LineEnding::CrLf
+    } else {
+        LineEnding::Lf
+    }
 }
 
 fn decode_text(encoding: &'static Encoding, bytes: &[u8], truncated: bool) -> Option<String> {
@@ -276,7 +577,11 @@ pub fn render_svg_sized(data: &[u8], max_scale: f32) -> Result<(Arc<RenderImage>
         gpui::swap_rgba_pa_to_bgra(pixel);
     }
     let buffer = image::RgbaImage::from_raw(width, height, bgra).context("SVG 图像无效")?;
-    Ok((Arc::new(RenderImage::new([Frame::new(buffer)])), logical_w, logical_h))
+    Ok((
+        Arc::new(RenderImage::new([Frame::new(buffer)])),
+        logical_w,
+        logical_h,
+    ))
 }
 
 fn svg(data: &[u8]) -> Result<Arc<RenderImage>> {
@@ -436,5 +741,180 @@ impl WinRtApartment {
 impl Drop for WinRtApartment {
     fn drop(&mut self) {
         unsafe { RoUninitialize() };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ClipboardPayload, Content, DropFilesHeader, LineEnding, TextEncoding, TextFormat,
+        build_dropfiles_buffer, clipboard_contents, clipboard_file, copies_as_file, read, write_text,
+    };
+    use gpui::ClipboardEntry;
+    use image::{DynamicImage, ImageFormat};
+    use std::{fs, path::PathBuf};
+
+    #[test]
+    fn clipboard_contents_copies_video_pdf_office_binary_and_dir_as_file() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+
+        let mp4 = dir.path().join("seam-60.mp4");
+        fs::write(&mp4, b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom")?;
+        assert!(copies_as_file(&mp4));
+        match clipboard_contents(&mp4)? {
+            ClipboardPayload::File(path) => {
+                assert!(path.is_absolute());
+                assert!(!path.to_string_lossy().starts_with(r"\\?\"));
+                assert_eq!(path.file_name().and_then(|n| n.to_str()), Some("seam-60.mp4"));
+            }
+            ClipboardPayload::Item(_) => panic!("expected file clipboard payload for video"),
+        }
+
+        let pdf = dir.path().join("doc.pdf");
+        fs::write(&pdf, b"%PDF-1.7\n")?;
+        assert!(copies_as_file(&pdf));
+        assert!(matches!(clipboard_contents(&pdf)?, ClipboardPayload::File(_)));
+
+        let bin = dir.path().join("archive.bin");
+        fs::write(&bin, [0u8, 1, 2, 3, 255, 254, 0, 7])?;
+        assert!(!copies_as_file(&bin));
+        assert!(matches!(clipboard_contents(&bin)?, ClipboardPayload::File(_)));
+
+        let sub = dir.path().join("artifacts");
+        fs::create_dir(&sub)?;
+        assert!(matches!(clipboard_contents(&sub)?, ClipboardPayload::File(_)));
+        assert!(matches!(clipboard_file(&sub)?, ClipboardPayload::File(_)));
+
+        let txt = dir.path().join("hello.txt");
+        fs::write(&txt, "你好世界\n")?;
+        assert!(!copies_as_file(&txt));
+        match clipboard_contents(&txt)? {
+            ClipboardPayload::Item(item) => {
+                assert_eq!(item.text().as_deref(), Some("你好世界\n"));
+            }
+            ClipboardPayload::File(_) => panic!("expected text clipboard payload"),
+        }
+
+        let png = dir.path().join("sample.png");
+        DynamicImage::new_rgb8(4, 4).save_with_format(&png, ImageFormat::Png)?;
+        match clipboard_contents(&png)? {
+            ClipboardPayload::Item(item) => {
+                assert!(matches!(item.entries(), [ClipboardEntry::Image(_)]));
+            }
+            ClipboardPayload::File(_) => panic!("expected image clipboard payload"),
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn build_dropfiles_buffer_encodes_utf16_header_and_double_nul() -> anyhow::Result<()> {
+        let path = PathBuf::from(r"D:\code\yi-code\artifacts\seam-60.mp4");
+        let buf = build_dropfiles_buffer(&[path.clone()])?;
+        assert_eq!(size_of::<DropFilesHeader>(), 20);
+        assert_eq!(u32::from_le_bytes(buf[0..4].try_into()?), 20);
+        assert_eq!(i32::from_le_bytes(buf[16..20].try_into()?), 1);
+
+        let words: Vec<u16> = buf[20..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let expected: Vec<u16> = path
+            .to_string_lossy()
+            .encode_utf16()
+            .chain([0, 0])
+            .collect();
+        assert_eq!(words, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn read_and_write_text_preserves_encoding_bom_and_line_endings() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+
+        // 1. UTF-8 CRLF preserves CRLF even when editor supplies LF text.
+        let crlf_path = dir.path().join("crlf.rs");
+        fs::write(&crlf_path, b"fn a() {}\r\nfn b() {}\r\n")?;
+        let Content::Text {
+            text,
+            truncated,
+            format,
+        } = read(&crlf_path)?
+        else {
+            panic!("expected text content");
+        };
+        assert!(!truncated);
+        assert_eq!(
+            format,
+            TextFormat {
+                encoding: TextEncoding::Utf8,
+                line_ending: LineEnding::CrLf,
+            }
+        );
+        assert_eq!(text, "fn a() {}\r\nfn b() {}\r\n");
+        write_text(&crlf_path, "fn a() {}\nfn c() {}\n", format)?;
+        assert_eq!(fs::read(&crlf_path)?, b"fn a() {}\r\nfn c() {}\r\n");
+
+        // 2. UTF-8 BOM preserves BOM and LF.
+        let bom_path = dir.path().join("bom.txt");
+        fs::write(&bom_path, "\u{feff}你好\n世界".as_bytes())?;
+        let Content::Text { format, .. } = read(&bom_path)? else {
+            panic!("expected text content");
+        };
+        assert_eq!(format.encoding, TextEncoding::Utf8Bom);
+        assert_eq!(format.line_ending, LineEnding::Lf);
+        write_text(&bom_path, "已修改\n世界", format)?;
+        assert_eq!(fs::read(&bom_path)?, "\u{feff}已修改\n世界".as_bytes());
+
+        // 3. UTF-16LE BOM preserves encoding and CRLF.
+        let utf16_path = dir.path().join("utf16.txt");
+        let mut raw = vec![0xFF, 0xFE];
+        for unit in "第一行\r\n第二行".encode_utf16() {
+            raw.extend_from_slice(&unit.to_le_bytes());
+        }
+        fs::write(&utf16_path, &raw)?;
+        let Content::Text { text, format, .. } = read(&utf16_path)? else {
+            panic!("expected text content");
+        };
+        assert_eq!(text, "第一行\r\n第二行");
+        assert_eq!(format.encoding, TextEncoding::Utf16LeBom);
+        assert_eq!(format.line_ending, LineEnding::CrLf);
+        write_text(&utf16_path, "第一行\n第三行", format)?;
+        let Content::Text { text: reloaded, .. } = read(&utf16_path)? else {
+            panic!("expected reloaded text");
+        };
+        assert_eq!(reloaded, "第一行\r\n第三行");
+
+        // 4. GB18030 preserves GB18030 bytes.
+        let gb_path = dir.path().join("gb.txt");
+        let (encoded, _, _) = encoding_rs::GB18030.encode("中文配置\r\n第二行");
+        fs::write(&gb_path, encoded.as_ref())?;
+        let Content::Text { text, format, .. } = read(&gb_path)? else {
+            panic!("expected gb18030 text");
+        };
+        assert_eq!(text, "中文配置\r\n第二行");
+        assert_eq!(format.encoding, TextEncoding::Gb18030);
+        write_text(&gb_path, "中文配置\n已保存", format)?;
+        let saved_bytes = fs::read(&gb_path)?;
+        let (expected, _, _) = encoding_rs::GB18030.encode("中文配置\r\n已保存");
+        assert_eq!(saved_bytes, expected.as_ref());
+
+        // 5. Empty text file is readable and editable.
+        let empty_path = dir.path().join("empty.rs");
+        fs::write(&empty_path, b"")?;
+        let Content::Text {
+            text,
+            truncated,
+            format,
+        } = read(&empty_path)?
+        else {
+            panic!("expected empty text");
+        };
+        assert!(text.is_empty());
+        assert!(!truncated);
+        write_text(&empty_path, "fn main() {}\n", format)?;
+        assert_eq!(fs::read_to_string(&empty_path)?, "fn main() {}\n");
+
+        Ok(())
     }
 }

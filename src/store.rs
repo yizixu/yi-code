@@ -35,6 +35,7 @@ pub enum SessionLaunch {
         allow_delegation: bool,
         side_chat: bool,
     },
+    Scheduled(Uuid),
 }
 
 impl SessionLaunch {
@@ -47,9 +48,16 @@ impl SessionLaunch {
 
     pub fn is_side_chat(&self) -> bool {
         match self {
-            Self::Active | Self::Regular { .. } => false,
+            Self::Active | Self::Regular { .. } | Self::Scheduled(_) => false,
             Self::CliActive | Self::Background => true,
             Self::Helper { side_chat, .. } => *side_chat,
+        }
+    }
+
+    pub fn schedule_id(&self) -> Option<Uuid> {
+        match self {
+            Self::Scheduled(id) => Some(*id),
+            _ => None,
         }
     }
 }
@@ -79,6 +87,8 @@ pub struct Conversation {
     pub allow_delegation: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub side_chat: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_id: Option<Uuid>,
 }
 
 impl Conversation {
@@ -97,7 +107,12 @@ impl Conversation {
             helper_for: None,
             allow_delegation: false,
             side_chat: false,
+            schedule_id: None,
         }
+    }
+
+    pub fn is_scheduled(&self) -> bool {
+        self.schedule_id.is_some()
     }
 
     pub fn is_open(&self) -> bool {
@@ -109,7 +124,7 @@ impl Conversation {
     }
 
     pub fn is_regular(&self) -> bool {
-        !self.side_chat && !self.is_group_member()
+        !self.side_chat && !self.is_group_member() && !self.is_scheduled()
     }
 
     fn is_open_tab(&self) -> bool {
@@ -204,7 +219,9 @@ impl WorkArea {
     pub fn session(&self) -> Option<&Conversation> {
         self.selected
             .and_then(|i| self.sessions.get(i))
-            .filter(|session| session.is_open() && !session.is_group_member())
+            .filter(|session| {
+                session.is_open() && !session.is_group_member() && !session.side_chat
+            })
     }
 
     pub fn open_tabs(&self) -> impl Iterator<Item = &Conversation> {
@@ -214,9 +231,9 @@ impl WorkArea {
     fn restore_selection(&mut self, previous_slug: Option<String>) {
         self.selected = previous_slug
             .and_then(|slug| {
-                self.sessions
-                    .iter()
-                    .position(|s| s.slug == slug && s.is_open())
+                self.sessions.iter().position(|s| {
+                    s.slug == slug && s.is_open() && !s.side_chat && !s.is_group_member()
+                })
             })
             .or_else(|| self.sessions.iter().rposition(Conversation::is_open_tab));
     }
@@ -572,7 +589,7 @@ impl Store {
         let dir = root.join("library");
         fs::create_dir_all(&dir)?;
         let path = dir.join("workspace.json");
-        let library: Library = if path.try_exists()? {
+        let mut library: Library = if path.try_exists()? {
             command::read_json(&path).context("无法读取工作区状态")?
         } else {
             let scratch = dir.join("scratch");
@@ -592,6 +609,19 @@ impl Store {
                 group_order: Vec::new(),
             }
         };
+        for workspace in library
+            .projects
+            .iter_mut()
+            .flat_map(|p| &mut p.workspaces)
+        {
+            if workspace
+                .selected
+                .and_then(|i| workspace.sessions.get(i))
+                .is_some_and(|session| session.side_chat)
+            {
+                workspace.restore_selection(None);
+            }
+        }
         Ok(Self {
             dir,
             library,
@@ -696,11 +726,7 @@ impl Store {
         self.save(lib)
     }
 
-    pub fn save_project_script(
-        &mut self,
-        project: usize,
-        mut script: ProjectScript,
-    ) -> Result<()> {
+    pub fn save_project_script(&mut self, project: usize, mut script: ProjectScript) -> Result<()> {
         let name = script.name.trim();
         ensure!(
             !name.is_empty() && name.chars().count() <= 60,
@@ -727,9 +753,8 @@ impl Store {
             .filter(|p| !p.scratch)
             .context("找不到指定项目")?;
         ensure!(
-            !p.scripts
-                .iter()
-                .any(|existing| existing.id != script.id && existing.name.eq_ignore_ascii_case(&script.name)),
+            !p.scripts.iter().any(|existing| existing.id != script.id
+                && existing.name.eq_ignore_ascii_case(&script.name)),
             "该项目下已存在同名脚本「{}」",
             script.name
         );
@@ -771,9 +796,7 @@ impl Store {
     pub fn delete_project(&mut self, project: usize) -> Result<()> {
         let mut lib = self.library.clone();
         ensure!(
-            lib.projects
-                .get(project)
-                .is_some_and(|p| !p.scratch),
+            lib.projects.get(project).is_some_and(|p| !p.scratch),
             "项目已移除"
         );
         if lib.selected == Some(project) {
@@ -784,11 +807,7 @@ impl Store {
             Some(selected) if selected == project => (project < lib.projects.len()
                 && !lib.projects[project].scratch)
                 .then_some(project)
-                .or_else(|| {
-                    project
-                        .checked_sub(1)
-                        .filter(|&i| !lib.projects[i].scratch)
-                })
+                .or_else(|| project.checked_sub(1).filter(|&i| !lib.projects[i].scratch))
                 .or_else(|| lib.projects.iter().position(|p| !p.scratch))
                 .or_else(|| lib.projects.iter().position(|p| p.scratch)),
             Some(selected) if selected > project => Some(selected - 1),
@@ -897,6 +916,13 @@ impl Store {
         self.save(lib)
     }
 
+    pub fn is_managed_worktree(&self, path: &Path) -> bool {
+        let root = self.dir.join("worktrees");
+        let root_canon = root.canonicalize().unwrap_or(root);
+        let path_canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        path_canon.starts_with(&root_canon) && path_canon != root_canon
+    }
+
     fn resolve_checkout(
         &self,
         project: &Project,
@@ -941,9 +967,19 @@ impl Store {
     pub fn select_session(&mut self, slug: &str) -> Result<()> {
         let mut lib = self.library.clone();
         let (p, w, s) = lib.session_index(slug)?;
+        ensure!(
+            !lib.projects[p].workspaces[w].sessions[s].archived,
+            "会话已归档"
+        );
+        if lib.projects[p].workspaces[w].sessions[s].side_chat {
+            if lib.selected != Some(p) || lib.projects[p].selected != Some(w) {
+                lib.activate_workspace(p, w);
+            }
+            lib.projects[p].workspaces[w].sessions[s].closed = false;
+            return self.save(lib);
+        }
         lib.activate_workspace(p, w);
         let workspace = &mut lib.projects[p].workspaces[w];
-        ensure!(!workspace.sessions[s].archived, "会话已归档");
         if workspace.sessions[s].is_group_member() {
             let group = lib.member_group(slug).context("群成员已移除")?;
             lib.group_selection = Some(GroupSelection {
@@ -1147,7 +1183,9 @@ impl Store {
                 !session.archived && !session.side_chat && session.bot_id == Some(id)
             })
         });
-        let title = if is_scratch && !has_existing_global {
+        let title = if launch.schedule_id().is_some() {
+            format!("定时 · {}", bot.name)
+        } else if is_scratch && !has_existing_global {
             bot.name.clone()
         } else {
             format!("{} · 新话题", bot.name)
@@ -1197,6 +1235,7 @@ impl Store {
             lib.sessions().all(|existing| existing.slug != session.slug),
             "会话已存在"
         );
+        let target_is_active = lib.workspace().is_some_and(|w| w.id == workspace_id);
         let project = &mut lib.projects[p];
         let workspace = &project.workspaces[w];
         ensure!(workspace.directory(project).is_dir(), "工作区目录不存在");
@@ -1208,7 +1247,9 @@ impl Store {
         session.name = title.to_owned();
         let activate = launch.activates();
         let side_chat = launch.is_side_chat();
+        let schedule_id = launch.schedule_id();
         session.side_chat = side_chat;
+        session.schedule_id = schedule_id;
         if let SessionLaunch::Helper {
             parent,
             allow_delegation,
@@ -1224,13 +1265,19 @@ impl Store {
             session.helper_for = Some(parent);
             session.allow_delegation = allow_delegation;
         }
+        let is_scheduled = session.is_scheduled();
         let workspace = &mut project.workspaces[w];
         workspace.sessions.push(session);
         let idx = workspace.sessions.len() - 1;
         if activate {
-            workspace.selected = Some(idx);
+            if !side_chat {
+                workspace.selected = Some(idx);
+            }
             lib.activate_workspace(p, w);
-        } else if !side_chat && workspace.session().is_none() {
+        } else if !side_chat
+            && !is_scheduled
+            && (!target_is_active || workspace.session().is_none_or(|s| !s.is_open_tab()))
+        {
             workspace.selected = Some(idx);
         }
         self.save(lib)
@@ -1243,12 +1290,16 @@ impl Store {
         let session = &mut workspace.sessions[s];
         ensure!(!session.archived, "会话已归档");
         ensure!(!session.is_group_member(), "群聊成员会话不能转为常规会话");
-        ensure!(session.side_chat || session.helper_for.is_some(), "该会话已是常规会话");
+        ensure!(
+            session.side_chat || session.helper_for.is_some(),
+            "该会话已是常规会话"
+        );
         session.side_chat = false;
         session.helper_for = None;
         session.allow_delegation = false;
         session.closed = false;
         workspace.selected = Some(s);
+        lib.activate_workspace(p, w);
         self.save(lib)
     }
 
@@ -1270,9 +1321,14 @@ impl Store {
         if archived {
             workspace.restore_selection(selection);
         } else {
+            let is_side_chat = workspace.sessions[s].side_chat;
             workspace.sessions[s].closed = false;
-            workspace.selected = Some(s);
-            lib.activate_workspace(p, w);
+            if !is_side_chat {
+                workspace.selected = Some(s);
+                lib.activate_workspace(p, w);
+            } else if lib.selected != Some(p) || lib.projects[p].selected != Some(w) {
+                lib.activate_workspace(p, w);
+            }
         }
         self.save(lib)
     }

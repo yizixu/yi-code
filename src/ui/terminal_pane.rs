@@ -31,10 +31,35 @@ pub(super) fn resolve_terminal_dir(
     (canonical, false)
 }
 
+const SCRIPT_DISPATCH_BUSY_GRACE: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ScriptTerminalState {
+    Busy(Uuid),
+    Idle(Uuid),
+    Exited(Uuid),
+}
+
 pub(super) struct TerminalTab {
     pub(super) id: Uuid,
     pub(super) title: String,
+    pub(super) script_id: Option<Uuid>,
+    pub(super) last_script_dispatched: Option<Instant>,
     pub(super) session: Session,
+}
+
+impl TerminalTab {
+    pub(super) fn is_busy(&self) -> bool {
+        let update = self.session.updates.borrow();
+        if matches!(update.status, TerminalStatus::Exited(_)) {
+            return false;
+        }
+        if matches!(update.status, TerminalStatus::Starting) || update.busy {
+            return true;
+        }
+        self.last_script_dispatched
+            .is_some_and(|at| at.elapsed() < SCRIPT_DISPATCH_BUSY_GRACE)
+    }
 }
 
 #[derive(Default)]
@@ -45,10 +70,12 @@ pub(super) struct TerminalGroup {
 }
 
 impl TerminalGroup {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn spawn_tab_with_title(
         &mut self,
         dir: PathBuf,
         title: String,
+        script_id: Option<Uuid>,
         theme: TerminalTheme,
         shell: Option<DetectedShell>,
         preferred: TerminalShell,
@@ -58,6 +85,8 @@ impl TerminalGroup {
         let tab = TerminalTab {
             id: Uuid::new_v4(),
             title,
+            script_id,
+            last_script_dispatched: script_id.map(|_| Instant::now()),
             session: Session::start(dir, theme, shell, preferred, state_path),
         };
         self.tabs.push(tab);
@@ -85,6 +114,8 @@ impl TerminalGroup {
         let tab = TerminalTab {
             id: Uuid::new_v4(),
             title,
+            script_id: None,
+            last_script_dispatched: None,
             session: Session::start(dir, theme, shell, preferred, state_path),
         };
         self.tabs.push(tab);
@@ -112,6 +143,8 @@ impl TerminalGroup {
             restored.push(TerminalTab {
                 id: Uuid::new_v4(),
                 title,
+                script_id: tab.script_id,
+                last_script_dispatched: None,
                 session: Session::attach(tab.worker_id, theme, tab.shell, shell_name),
             });
         }
@@ -126,6 +159,67 @@ impl TerminalGroup {
             self.tabs = restored;
             self.active = saved.active.min(self.tabs.len().saturating_sub(1));
         }
+    }
+
+    pub(super) fn script_state(&self, script_id: Uuid) -> Option<ScriptTerminalState> {
+        let mut idle = None;
+        let mut exited = None;
+        for tab in self.tabs.iter().rev() {
+            if tab.script_id != Some(script_id) {
+                continue;
+            }
+            if tab.is_busy() {
+                return Some(ScriptTerminalState::Busy(tab.id));
+            }
+            let is_exited = matches!(
+                tab.session.updates.borrow().status,
+                TerminalStatus::Exited(_)
+            );
+            if is_exited {
+                exited.get_or_insert(tab.id);
+            } else {
+                idle.get_or_insert(tab.id);
+            }
+        }
+        idle.map(ScriptTerminalState::Idle)
+            .or_else(|| exited.map(ScriptTerminalState::Exited))
+    }
+
+    /// 查找可复用的归属该脚本的终端：优先复用空闲运行中的，其次原地重启已退出的；全部忙碌时返回 None（由调用方新开）。
+    pub(super) fn reusable_script_tab(&self, script_id: Uuid) -> Option<(usize, bool)> {
+        let mut exited = None;
+        for (idx, tab) in self.tabs.iter().enumerate().rev() {
+            if tab.script_id != Some(script_id) {
+                continue;
+            }
+            if tab.is_busy() {
+                continue;
+            }
+            let is_exited = matches!(
+                tab.session.updates.borrow().status,
+                TerminalStatus::Exited(_)
+            );
+            if !is_exited {
+                return Some((idx, false));
+            }
+            exited.get_or_insert(idx);
+        }
+        exited.map(|idx| (idx, true))
+    }
+
+    /// 查找点击「重启脚本」时应原地重启的终端：优先忙碌中的，其次任意关联该脚本的最近终端。
+    pub(super) fn script_restart_target(&self, script_id: Uuid) -> Option<usize> {
+        let mut fallback = None;
+        for (idx, tab) in self.tabs.iter().enumerate().rev() {
+            if tab.script_id != Some(script_id) {
+                continue;
+            }
+            if tab.is_busy() {
+                return Some(idx);
+            }
+            fallback.get_or_insert(idx);
+        }
+        fallback
     }
 
     pub(super) fn active_tab(&self) -> Option<&TerminalTab> {
@@ -156,10 +250,13 @@ impl TerminalGroup {
         state_path: PathBuf,
     ) {
         if let Some(tab) = self.tabs.get_mut(self.active) {
-            let base_title = shell
-                .as_ref()
-                .map_or_else(|| preferred.tab_title(), |detected| detected.tab_title);
-            tab.title = base_title.to_owned();
+            if tab.script_id.is_none() {
+                let base_title = shell
+                    .as_ref()
+                    .map_or_else(|| preferred.tab_title(), |detected| detected.tab_title);
+                tab.title = base_title.to_owned();
+            }
+            tab.last_script_dispatched = None;
             tab.session = Session::start(dir, theme, shell, preferred, state_path);
         } else {
             self.spawn_tab(dir, theme, shell, preferred, state_path);
@@ -194,13 +291,18 @@ impl TerminalGroup {
         if !crate::store::move_vec_item(&mut self.tabs, from, to) {
             return false;
         }
-        self.active =
-            crate::store::remap_reordered_index(Some(self.active), from, to).unwrap_or(0);
+        self.active = crate::store::remap_reordered_index(Some(self.active), from, to).unwrap_or(0);
         true
     }
 }
 
-fn terminal_theme(cx: &App) -> TerminalTheme {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TerminalTarget {
+    Side,
+    Provider,
+}
+
+pub(super) fn terminal_theme(cx: &App) -> TerminalTheme {
     let theme = cx.theme();
     TerminalTheme {
         dark: theme.is_dark(),
@@ -277,6 +379,7 @@ impl Pane {
 
 // The shell owns the editable line. Only the uncommitted IME composition lives here.
 struct GridIme {
+    target: TerminalTarget,
     marked: Rc<RefCell<String>>,
     caret: Bounds<Pixels>,
     channel: Channel,
@@ -326,7 +429,7 @@ impl InputHandler for GridIme {
             && let Err(error) = self.channel.send(TerminalInput::Text(text.into()))
         {
             let _ = self.workspace.update(cx, |s, cx| {
-                if s.terminal.is_session(&self.channel) {
+                if s.terminal_target_is_session(self.target, &self.channel) {
                     s.error = Some(error.to_string());
                 }
                 cx.notify();
@@ -520,7 +623,9 @@ impl Workspace {
                         if self.view.work_dir.as_ref() == Some(&dir) {
                             self.terminal.clear();
                             self.panels.close(SideTab::Terminal);
-                        } else if let Some(panels) = self.inactive_panels.get_mut(&dir) {
+                        } else if let Some(panels) =
+                            self.inactive_panels.get_mut(&Some(dir.clone()))
+                        {
                             panels.close(SideTab::Terminal);
                         }
                     } else if self.view.work_dir.as_ref() == Some(&dir) {
@@ -534,7 +639,7 @@ impl Workspace {
                 if self.view.work_dir.as_ref() == Some(&dir) {
                     self.terminal.clear();
                     self.panels.close(SideTab::Terminal);
-                } else if let Some(panels) = self.inactive_panels.get_mut(&dir) {
+                } else if let Some(panels) = self.inactive_panels.get_mut(&Some(dir.clone())) {
                     panels.close(SideTab::Terminal);
                 }
                 cx.notify();
@@ -627,6 +732,7 @@ impl Workspace {
                         title: tab.title.clone(),
                         shell: tab.session.shell,
                         shell_name: tab.session.shell_name.clone(),
+                        script_id: tab.script_id,
                     });
                 }
                 if !tabs.is_empty() {
@@ -715,9 +821,127 @@ impl Workspace {
         }));
     }
 
+    pub(super) fn script_terminal_state(
+        &self,
+        dir: Option<&std::path::Path>,
+        script_id: Uuid,
+    ) -> Option<ScriptTerminalState> {
+        let dir = dir?;
+        let (key, _) = resolve_terminal_dir(dir.to_path_buf(), self.view.work_dir.as_deref());
+        self.terminals
+            .get(&key)
+            .and_then(|group| group.script_state(script_id))
+    }
+
+    pub(super) fn running_script_count(&self, dir: Option<&std::path::Path>) -> usize {
+        let Some(dir) = dir else {
+            return 0;
+        };
+        let (key, _) = resolve_terminal_dir(dir.to_path_buf(), self.view.work_dir.as_deref());
+        let Some(group) = self.terminals.get(&key) else {
+            return 0;
+        };
+        let mut seen = HashSet::new();
+        for tab in &group.tabs {
+            if let Some(id) = tab.script_id
+                && tab.is_busy()
+            {
+                seen.insert(id);
+            }
+        }
+        seen.len()
+    }
+
+    pub(super) fn focus_script_terminal(
+        &mut self,
+        dir: PathBuf,
+        script_id: Uuid,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (dir, is_current_work_dir) = resolve_terminal_dir(dir, self.view.work_dir.as_deref());
+        let Some(tab_id) = self
+            .terminals
+            .get(&dir)
+            .and_then(|group| group.script_state(script_id))
+            .map(|state| match state {
+                ScriptTerminalState::Busy(id)
+                | ScriptTerminalState::Idle(id)
+                | ScriptTerminalState::Exited(id) => id,
+            })
+        else {
+            return false;
+        };
+        if let Some(group) = self.terminals.get_mut(&dir) {
+            group.select(tab_id);
+        }
+        if is_current_work_dir {
+            self.panels.select(SideTab::Terminal);
+            self.set_right_open(true, w, cx);
+            self.attach_active_terminal(&dir, cx);
+            self.terminal.bump_tab_reveal();
+            self.terminal.focus.focus(w, cx);
+            cx.notify();
+        }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn restart_script_terminal(
+        &mut self,
+        dir: PathBuf,
+        script_id: Uuid,
+        name: String,
+        command: String,
+        activate_panel: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Uuid {
+        let (resolved_dir, is_current_work_dir) =
+            resolve_terminal_dir(dir.clone(), self.view.work_dir.as_deref());
+        let existing_idx = self
+            .terminals
+            .get(&resolved_dir)
+            .and_then(|group| group.script_restart_target(script_id));
+        let Some(idx) = existing_idx else {
+            return self.run_script_in_terminal(
+                dir,
+                Some(script_id),
+                name,
+                command,
+                activate_panel,
+                w,
+                cx,
+            );
+        };
+        let theme = terminal_theme(cx);
+        let preferred = self.settings.general.terminal_shell;
+        let shell = self.settings.resolve_terminal_shell();
+        let state_path = UiState::path(&self.ui_state_dir);
+        let (tab_id, channel, updates) = {
+            let group = self.terminals.entry(resolved_dir.clone()).or_default();
+            let tab = &mut group.tabs[idx];
+            tab.title = name;
+            tab.script_id = Some(script_id);
+            tab.last_script_dispatched = Some(Instant::now());
+            tab.session = Session::start(resolved_dir.clone(), theme, shell, preferred, state_path);
+            group.active = idx;
+            (
+                tab.id,
+                tab.session.channel.clone(),
+                tab.session.updates.clone(),
+            )
+        };
+        self.reveal_script_terminal(&resolved_dir, is_current_work_dir, activate_panel, w, cx);
+        Self::dispatch_script_command(channel, updates, command, false, cx);
+        tab_id
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn run_script_in_terminal(
         &mut self,
         dir: PathBuf,
+        script_id: Option<Uuid>,
         name: String,
         command: String,
         activate_panel: bool,
@@ -729,30 +953,108 @@ impl Workspace {
         let preferred = self.settings.general.terminal_shell;
         let shell = self.settings.resolve_terminal_shell();
         let state_path = UiState::path(&self.ui_state_dir);
-        let group = self.terminals.entry(dir.clone()).or_default();
-        let tab = group.spawn_tab_with_title(dir.clone(), name, theme, shell, preferred, state_path);
-        let tab_id = tab.id;
-        let channel = tab.session.channel.clone();
-        let mut updates = tab.session.updates.clone();
+        let reusable = script_id.and_then(|id| {
+            self.terminals
+                .get(&dir)
+                .and_then(|group| group.reusable_script_tab(id))
+        });
 
+        let (tab_id, channel, updates, clear_line_first) = match reusable {
+            Some((idx, false)) => {
+                let group = self.terminals.entry(dir.clone()).or_default();
+                let tab = &mut group.tabs[idx];
+                tab.title = name;
+                tab.last_script_dispatched = Some(Instant::now());
+                group.active = idx;
+                (
+                    tab.id,
+                    tab.session.channel.clone(),
+                    tab.session.updates.clone(),
+                    true,
+                )
+            }
+            Some((idx, true)) => {
+                let group = self.terminals.entry(dir.clone()).or_default();
+                let tab = &mut group.tabs[idx];
+                tab.title = name;
+                tab.last_script_dispatched = Some(Instant::now());
+                tab.session = Session::start(dir.clone(), theme, shell, preferred, state_path);
+                group.active = idx;
+                (
+                    tab.id,
+                    tab.session.channel.clone(),
+                    tab.session.updates.clone(),
+                    false,
+                )
+            }
+            None => {
+                let group = self.terminals.entry(dir.clone()).or_default();
+                let tab = group.spawn_tab_with_title(
+                    dir.clone(),
+                    name,
+                    script_id,
+                    theme,
+                    shell,
+                    preferred,
+                    state_path,
+                );
+                (
+                    tab.id,
+                    tab.session.channel.clone(),
+                    tab.session.updates.clone(),
+                    false,
+                )
+            }
+        };
+
+        self.reveal_script_terminal(&dir, is_current_work_dir, activate_panel, w, cx);
+        Self::dispatch_script_command(channel, updates, command, clear_line_first, cx);
+        tab_id
+    }
+
+    fn reveal_script_terminal(
+        &mut self,
+        dir: &PathBuf,
+        is_current_work_dir: bool,
+        activate_panel: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if activate_panel && is_current_work_dir {
             self.panels.select(SideTab::Terminal);
             self.set_right_open(true, w, cx);
-            self.attach_active_terminal(&dir, cx);
+            self.attach_active_terminal(dir, cx);
             self.terminal.bump_tab_reveal();
             self.terminal.focus.focus(w, cx);
             cx.notify();
         } else if is_current_work_dir {
-            self.attach_active_terminal(&dir, cx);
+            self.attach_active_terminal(dir, cx);
             self.terminal.bump_tab_reveal();
             cx.notify();
         }
+    }
 
+    fn dispatch_script_command(
+        channel: Channel,
+        mut updates: tokio::sync::watch::Receiver<TerminalUpdate>,
+        command: String,
+        clear_line_first: bool,
+        cx: &mut Context<Self>,
+    ) {
         let mut normalized = command.replace("\r\n", "\r").replace('\n', "\r");
         if !normalized.ends_with('\r') {
             normalized.push('\r');
         }
         cx.spawn(async move |_, cx| {
+            if clear_line_first {
+                // 清空复用终端里可能尚未提交的半截输入，避免与新脚本拼接。
+                let _ = channel.send(TerminalInput::Text("\x03".into()));
+                cx.background_executor()
+                    .timer(Duration::from_millis(60))
+                    .await;
+                let _ = channel.send(TerminalInput::Text(normalized));
+                return;
+            }
             let deadline = Instant::now() + Duration::from_secs(8);
             loop {
                 let status = updates.borrow().status.clone();
@@ -775,7 +1077,6 @@ impl Workspace {
             let _ = channel.send(TerminalInput::Text(normalized));
         })
         .detach();
-        tab_id
     }
 
     pub(super) fn ensure_side_terminal(&mut self, restart: bool, cx: &mut Context<Self>) {
@@ -811,10 +1112,13 @@ impl Workspace {
         let preferred = self.settings.general.terminal_shell;
         let shell = self.settings.resolve_terminal_shell();
         let state_path = UiState::path(&self.ui_state_dir);
-        self.terminals
-            .entry(dir.clone())
-            .or_default()
-            .spawn_tab(dir.clone(), theme, shell, preferred, state_path);
+        self.terminals.entry(dir.clone()).or_default().spawn_tab(
+            dir.clone(),
+            theme,
+            shell,
+            preferred,
+            state_path,
+        );
         self.attach_active_terminal(&dir, cx);
         self.terminal.bump_tab_reveal();
         self.terminal.focus.focus(window, cx);
@@ -869,6 +1173,27 @@ impl Workspace {
             self.terminal.focus.focus(window, cx);
         }
         cx.notify();
+    }
+
+    pub(super) fn close_workspace_terminals(&mut self, dir: &std::path::Path) {
+        let canon = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        let keys: Vec<PathBuf> = self
+            .terminals
+            .keys()
+            .filter(|k| k.canonicalize().unwrap_or_else(|_| (*k).clone()) == canon)
+            .cloned()
+            .collect();
+        for key in keys {
+            if let Some(mut group) = self.terminals.remove(&key) {
+                let tab_ids: Vec<Uuid> = group.tabs.iter().map(|t| t.id).collect();
+                group.close_tabs(&tab_ids, None);
+            }
+            if self.view.work_dir.as_ref() == Some(&key) {
+                self.terminal.clear();
+                self.terminal.tab_scroll.set_offset(point(px(0.), px(0.)));
+                self.terminal.tab_reveal = TerminalTabReveal::default();
+            }
+        }
     }
 
     fn show_terminal_tab_menu(
@@ -999,10 +1324,7 @@ impl Workspace {
         for (tab_index, tab) in group.tabs.iter().enumerate() {
             let id = tab.id;
             let selected = id == active_id;
-            let running = matches!(
-                tab.session.updates.borrow().status,
-                TerminalStatus::Running
-            );
+            let running = matches!(tab.session.updates.borrow().status, TerminalStatus::Running);
             let title = if selected && exited {
                 format!("{} (已退出)", tab.title)
             } else {
@@ -1081,26 +1403,30 @@ impl Workspace {
                 .child(dot(running, cx))
                 .child(div().whitespace_nowrap().child(title))
                 .child(
-                    Button::new(SharedString::from(format!(
-                        "close-terminal-tab-{id}"
-                    )))
-                    .ghost()
-                    .xsmall()
-                    .size(px(16.))
-                    .rounded(px(4.))
-                    .icon(
-                        Icon::new(IconName::Close)
-                            .with_size(px(10.))
-                            .text_color(surfaces.mut_fg),
-                    )
-                    .tooltip("关闭此终端")
-                    .accessibility_label("关闭此终端")
-                    .on_click(cx.listener(move |s, _, w, cx| {
-                        cx.stop_propagation();
-                        s.close_side_terminal_tab(id, w, cx);
-                    })),
+                    Button::new(SharedString::from(format!("close-terminal-tab-{id}")))
+                        .ghost()
+                        .xsmall()
+                        .size(px(16.))
+                        .rounded(px(4.))
+                        .icon(
+                            Icon::new(IconName::Close)
+                                .with_size(px(10.))
+                                .text_color(surfaces.mut_fg),
+                        )
+                        .tooltip("关闭此终端")
+                        .accessibility_label("关闭此终端")
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            cx.stop_propagation();
+                            s.close_side_terminal_tab(id, w, cx);
+                        })),
                 );
-            term_tab_els.push(drag_sort::wrap_animated_tab(tab_el, motion, px(7.), false, cx));
+            term_tab_els.push(drag_sort::wrap_animated_tab(
+                tab_el,
+                motion,
+                px(7.),
+                false,
+                cx,
+            ));
         }
 
         let prepaint_term = term_list_id.clone();
@@ -1341,42 +1667,89 @@ impl Workspace {
         (family, font_size, cell_w, cell_h)
     }
 
+    fn terminal_target_focus(&self, target: TerminalTarget) -> &FocusHandle {
+        match target {
+            TerminalTarget::Side => &self.terminal.focus,
+            TerminalTarget::Provider => &self.settings.provider_terminal.focus,
+        }
+    }
+
+    fn terminal_target_marked(&self, target: TerminalTarget) -> &Rc<RefCell<String>> {
+        match target {
+            TerminalTarget::Side => &self.terminal.marked,
+            TerminalTarget::Provider => &self.settings.provider_terminal.marked,
+        }
+    }
+
+    fn terminal_target_input(&self, target: TerminalTarget) -> Option<&Channel> {
+        match target {
+            TerminalTarget::Side => self.terminal.input(),
+            TerminalTarget::Provider => self.settings.provider_terminal.input(),
+        }
+    }
+
+    fn terminal_target_is_session(&self, target: TerminalTarget, channel: &Channel) -> bool {
+        match target {
+            TerminalTarget::Side => self.terminal.is_session(channel),
+            TerminalTarget::Provider => self.settings.provider_terminal.is_session(channel),
+        }
+    }
+
     fn terminal_grid(
         &self,
         session: &Session,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let pane = &self.terminal;
+        self.render_terminal_grid(
+            TerminalTarget::Side,
+            "side-output",
+            session,
+            &self.terminal.updates,
+            window,
+            cx,
+        )
+    }
+
+    pub(super) fn render_terminal_grid(
+        &self,
+        target: TerminalTarget,
+        id: &'static str,
+        session: &Session,
+        updates: &TerminalUpdate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let focus = self.terminal_target_focus(target);
         let size_tx = session.size.clone();
-        let grid = pane.updates.screen.as_deref();
+        let grid = updates.screen.as_deref();
         let (font_family, font_size, cell_w, cell_h) = self.terminal_metrics(window, cx);
         let (col_idx, row_idx) = grid.and_then(|g| g.cursor).unwrap_or_default();
         let caret = point(
             px(f32::from(col_idx) * cell_w),
             px(f32::from(row_idx) * cell_h),
         );
-        let message = match &pane.updates.status {
+        let message = match &updates.status {
             TerminalStatus::Starting => format!("正在启动 {}…", session.shell_name),
             TerminalStatus::Running => session.shell_name.to_owned(),
             TerminalStatus::Exited(message) => message.clone(),
         };
         div()
-            .id("side-output")
-            .accessibility_id("side-output")
+            .id(id)
+            .accessibility_id(id)
             .role(Role::Log)
             .aria_label(grid.map_or_else(|| message.clone(), |g| g.text.clone()))
-            .track_focus(&pane.focus)
+            .track_focus(focus)
             .key_context("YiTerminal")
-            .on_click(cx.listener(|s, _, w, cx| {
-                s.terminal.focus.focus(w, cx);
+            .on_click(cx.listener(move |s, _, w, cx| {
+                s.terminal_target_focus(target).focus(w, cx);
                 cx.notify();
             }))
-            .on_key_down(cx.listener(|s, event: &KeyDownEvent, w, cx| {
-                if !s.terminal.focus.is_focused(w) {
+            .on_key_down(cx.listener(move |s, event: &KeyDownEvent, w, cx| {
+                if !s.terminal_target_focus(target).is_focused(w) {
                     return;
                 }
-                let Some(channel) = s.terminal.input() else {
+                let Some(channel) = s.terminal_target_input(target) else {
                     return;
                 };
                 let k = &event.keystroke;
@@ -1403,7 +1776,7 @@ impl Workspace {
             .on_scroll(cx.listener(move |s, e: &ScrollEvent, _, cx| {
                 let dy: f32 = e.delta.pixel_delta(px(cell_h)).y.into();
                 if dy != 0.
-                    && let Some(channel) = s.terminal.input()
+                    && let Some(channel) = s.terminal_target_input(target)
                 {
                     let _ = channel.send(TerminalInput::Scroll((-dy / cell_h).round() as i32));
                     cx.stop_propagation();
@@ -1421,6 +1794,8 @@ impl Workspace {
             .px(px(SIDE_PANEL_INSET))
             .py_2()
             .child(self.terminal_cells(
+                target,
+                updates,
                 size_tx,
                 caret,
                 grid,
@@ -1436,6 +1811,8 @@ impl Workspace {
     #[allow(clippy::too_many_arguments)]
     fn terminal_cells(
         &self,
+        target: TerminalTarget,
+        updates: &TerminalUpdate,
         size_tx: tokio::sync::watch::Sender<(u16, u16)>,
         caret: Point<Pixels>,
         grid: Option<&crate::terminal::Screen>,
@@ -1446,7 +1823,9 @@ impl Workspace {
         cell_h: f32,
         cx: &Context<Self>,
     ) -> Div {
-        let pane = &self.terminal;
+        let focus = self.terminal_target_focus(target).clone();
+        let marked = self.terminal_target_marked(target).clone();
+        let input_channel = self.terminal_target_input(target).cloned();
         div()
             .relative()
             .size_full()
@@ -1501,15 +1880,13 @@ impl Workspace {
                     .justify_center()
                     .items_center()
                     .px_3()
-                    .child(if matches!(pane.updates.status, TerminalStatus::Starting) {
+                    .child(if matches!(updates.status, TerminalStatus::Starting) {
                         connection_indicator(message, true, cx).into_any_element()
                     } else {
                         hint(message.to_owned(), cx).into_any_element()
                     })
             })
-            .when_some(pane.input().cloned(), |d, channel| {
-                let focus = pane.focus.clone();
-                let marked = pane.marked.clone();
+            .when_some(input_channel, |d, channel| {
                 let workspace = cx.weak_entity();
                 let composition = marked.borrow().clone();
                 d.child(
@@ -1519,6 +1896,7 @@ impl Workspace {
                             w.handle_input(
                                 &focus,
                                 GridIme {
+                                    target,
                                     marked,
                                     caret: Bounds::new(
                                         bounds.origin + caret,
@@ -1585,9 +1963,7 @@ fn build_terminal_tab_menu_items(
     )
     .separator()
     .item(close_item("关闭标签页", Asset::X, vec![tab_id], None))
-    .item(
-        close_item("关闭其他标签页", Asset::CopyX, other_ids, Some(tab_id)).disabled(!has_other),
-    )
+    .item(close_item("关闭其他标签页", Asset::CopyX, other_ids, Some(tab_id)).disabled(!has_other))
     .item(close_item("关闭全部标签页", Asset::SquareX, all_ids, None).disabled(!has_all))
     .item(close_item("关闭空闲标签页", Asset::BrushCleaning, idle_ids, None).disabled(!has_idle))
 }
@@ -1600,10 +1976,21 @@ mod tests {
     };
 
     fn mock_tab(title: &str, status: TerminalStatus, busy: bool) -> TerminalTab {
+        mock_script_tab(title, None, status, busy)
+    }
+
+    fn mock_script_tab(
+        title: &str,
+        script_id: Option<Uuid>,
+        status: TerminalStatus,
+        busy: bool,
+    ) -> TerminalTab {
         let worker_id = Uuid::new_v4();
         TerminalTab {
             id: Uuid::new_v4(),
             title: title.to_owned(),
+            script_id,
+            last_script_dispatched: None,
             session: Session::mock_for_test(
                 worker_id,
                 "PowerShell 7",
@@ -1611,6 +1998,7 @@ mod tests {
                     screen: None,
                     status,
                     busy,
+                    ..Default::default()
                 },
             ),
         }
@@ -1622,21 +2010,25 @@ mod tests {
             screen: None,
             status: TerminalStatus::Starting,
             busy: false,
+            ..Default::default()
         }));
         assert!(!is_idle_terminal_tab(&TerminalUpdate {
             screen: None,
             status: TerminalStatus::Running,
             busy: true,
+            ..Default::default()
         }));
         assert!(is_idle_terminal_tab(&TerminalUpdate {
             screen: None,
             status: TerminalStatus::Running,
             busy: false,
+            ..Default::default()
         }));
         assert!(is_idle_terminal_tab(&TerminalUpdate {
             screen: None,
             status: TerminalStatus::Exited("已退出".into()),
             busy: false,
+            ..Default::default()
         }));
     }
 
@@ -1720,5 +2112,61 @@ mod tests {
         let (resolved, is_current) = resolve_terminal_dir(raw_dir, None);
         assert_eq!(resolved, canonical_dir);
         assert!(!is_current);
+    }
+
+    #[test]
+    fn script_terminal_reuse_state_and_restart_selection() {
+        use super::{Instant, ScriptTerminalState};
+
+        let build_id = Uuid::new_v4();
+        let dev_id = Uuid::new_v4();
+        let other_id = Uuid::new_v4();
+
+        let dev_busy = mock_script_tab("dev", Some(dev_id), TerminalStatus::Running, true);
+        let build_exited = mock_script_tab(
+            "build",
+            Some(build_id),
+            TerminalStatus::Exited("0".into()),
+            false,
+        );
+        let build_idle = mock_script_tab("build", Some(build_id), TerminalStatus::Running, false);
+        let plain = mock_script_tab("PowerShell 7", None, TerminalStatus::Running, false);
+
+        let dev_busy_id = dev_busy.id;
+        let build_idle_id = build_idle.id;
+
+        let mut group = TerminalGroup {
+            tabs: vec![dev_busy, build_exited, build_idle, plain],
+            active: 3,
+            next_index: 4,
+        };
+
+        // 忙碌脚本：状态为 Busy，不复用（由调用方新开），重启命中该忙碌标签
+        assert_eq!(
+            group.script_state(dev_id),
+            Some(ScriptTerminalState::Busy(dev_busy_id))
+        );
+        assert_eq!(group.reusable_script_tab(dev_id), None);
+        assert_eq!(group.script_restart_target(dev_id), Some(0));
+
+        // 同时有已退出与空闲运行中标签：优先复用空闲运行中标签
+        assert_eq!(
+            group.script_state(build_id),
+            Some(ScriptTerminalState::Idle(build_idle_id))
+        );
+        assert_eq!(group.reusable_script_tab(build_id), Some((2, false)));
+
+        // 刚派发命令 1 秒内防抖判忙，不重复塞入同一标签，改由已退出标签原地重启
+        group.tabs[2].last_script_dispatched = Some(Instant::now());
+        assert_eq!(
+            group.script_state(build_id),
+            Some(ScriptTerminalState::Busy(build_idle_id))
+        );
+        assert_eq!(group.reusable_script_tab(build_id), Some((1, true)));
+        assert_eq!(group.script_restart_target(build_id), Some(2));
+
+        // 无匹配脚本
+        assert_eq!(group.script_state(other_id), None);
+        assert_eq!(group.reusable_script_tab(other_id), None);
     }
 }

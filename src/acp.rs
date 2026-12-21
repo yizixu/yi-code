@@ -10,12 +10,12 @@ use agent_client_protocol::{
     self as sdk, ByteStreams,
     schema::ProtocolVersion,
     v1::schema::{
-        CancelNotification, ClientCapabilities, ContentBlock, CreateElicitationRequest,
-        CreateElicitationResponse, ElicitationAcceptAction, ElicitationAction,
-        ElicitationCapabilities, ElicitationFormCapabilities, ElicitationMode, ElicitationScope,
-        EnvVariable, ImageContent, Implementation, InitializeRequest, LoadSessionRequest,
-        McpServer, McpServerStdio, NewSessionRequest, PermissionOptionId, PlanCapabilities,
-        PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
+        CancelNotification, ClientCapabilities, ConfigOptionUpdate, ContentBlock,
+        CreateElicitationRequest, CreateElicitationResponse, ElicitationAcceptAction,
+        ElicitationAction, ElicitationCapabilities, ElicitationFormCapabilities, ElicitationMode,
+        ElicitationScope, EnvVariable, ImageContent, Implementation, InitializeRequest,
+        LoadSessionRequest, McpServer, McpServerStdio, NewSessionRequest, PermissionOptionId,
+        PlanCapabilities, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
         RequestPermissionResponse, ResumeSessionRequest, SelectedPermissionOutcome,
         SessionConfigId, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
         SessionConfigSelectOption, SessionConfigSelectOptions, SessionConfigValueId, SessionId,
@@ -225,10 +225,7 @@ fn is_antigravity_full_access(value: &str) -> bool {
     value.eq_ignore_ascii_case(ANTIGRAVITY_FULL_ACCESS)
 }
 
-fn augment_antigravity_config_options(
-    options: &mut [SessionConfigOption],
-    skip_permissions: bool,
-) {
+fn augment_antigravity_config_options(options: &mut [SessionConfigOption], skip_permissions: bool) {
     for option in options {
         if option.category != Some(SessionConfigOptionCategory::Mode) {
             continue;
@@ -296,6 +293,16 @@ fn current_select_value<'a>(
     })
 }
 
+fn has_model_config(options: &[SessionConfigOption]) -> bool {
+    options.iter().any(|option| {
+        option.category == Some(SessionConfigOptionCategory::Model)
+            && matches!(
+                &option.kind,
+                SessionConfigKind::Select(select) if !select.current_value.0.is_empty()
+            )
+    })
+}
+
 #[derive(Default)]
 struct Route {
     id: Option<SessionId>,
@@ -343,6 +350,7 @@ async fn connect(
     let mut target_mode: Option<(SessionConfigId, SessionConfigValueId)> = None;
     let mut preserve_configs: Vec<(SessionConfigId, SessionConfigValueId)> = Vec::new();
     let mut carry_pending_host: Option<Option<&ChatHost>> = None;
+    let mut carry_pending_model: Option<(SessionConfigId, SessionConfigValueId)> = None;
 
     enum SessionExit<'a> {
         Done,
@@ -352,6 +360,7 @@ async fn connect(
             target_mode: Option<(SessionConfigId, SessionConfigValueId)>,
             preserve_configs: Vec<(SessionConfigId, SessionConfigValueId)>,
             pending_host: Option<&'a ChatHost>,
+            pending_model: Option<(SessionConfigId, SessionConfigValueId)>,
         },
     }
 
@@ -431,6 +440,7 @@ async fn connect(
         let restart_target_mode = target_mode.take();
         let restart_preserve_configs = std::mem::take(&mut preserve_configs);
         let restart_pending_host = carry_pending_host.take();
+        let mut pending_model = carry_pending_model.take();
         let client = sdk::Client.v1()
             .on_receive_notification(
                 async move |mut event: SessionNotification, _| {
@@ -649,6 +659,26 @@ async fn connect(
                             }
                         }
                     }
+                    if let Some((model_id, model_val)) = pending_model.clone() {
+                        if current_select_value(&latest, &model_id) == Some(&model_val) {
+                            pending_model = None;
+                        } else {
+                            let req = SetSessionConfigOptionRequest::new(
+                                id.clone(),
+                                model_id,
+                                model_val,
+                            );
+                            if let Ok(Ok(reply)) =
+                                timeout(Duration::from_secs(15), wire.send_request(req).block_task())
+                                    .await
+                            {
+                                latest = reply.config_options;
+                                if has_model_config(&latest) {
+                                    pending_model = None;
+                                }
+                            }
+                        }
+                    }
                     if let Some((mode_id, mode_val)) = restart_target_mode
                         && current_select_value(&latest, &mode_id) != Some(&mode_val)
                     {
@@ -749,6 +779,7 @@ async fn connect(
                                         target_mode: (!want_skip).then_some((config_id, value)),
                                         preserve_configs: preserved_non_mode_configs(&latest_config),
                                         pending_host,
+                                        pending_model,
                                     }));
                                 }
                                 if want_skip {
@@ -762,7 +793,11 @@ async fn connect(
                             } else {
                                 "切换模型"
                             };
-                            let request = SetSessionConfigOptionRequest::new(id.clone(), config_id, value);
+                            let request = SetSessionConfigOptionRequest::new(
+                                id.clone(),
+                                config_id.clone(),
+                                value.clone(),
+                            );
                             let result = tokio::select! {
                                 _ = wire.incoming_closed() => return Ok(Err(anyhow::anyhow!("{operation}时 ACP 已断开"))),
                                 result = timeout(Duration::from_secs(30), wire.send_request(request).block_task()) => result,
@@ -770,8 +805,8 @@ async fn connect(
                             let Ok(reply) = result else {
                                 return Ok(Err(anyhow::anyhow!("{operation}超时，请重新连接以核对当前设置")));
                             };
-                            let config = reply
-                                .map(|mut r| {
+                            let config = match reply {
+                                Ok(mut r) => {
                                     if is_antigravity {
                                         augment_antigravity_config_options(
                                             &mut r.config_options,
@@ -779,12 +814,57 @@ async fn connect(
                                         );
                                     }
                                     latest_config = r.config_options.clone();
-                                    r.config_options
-                                })
-                                .map_err(|e| protocol_error(agent, operation, &e).to_string());
+                                    if category == SessionConfigOptionCategory::Model {
+                                        if has_model_config(&latest_config) {
+                                            pending_model = None;
+                                        } else {
+                                            pending_model = Some((config_id, value));
+                                        }
+                                    }
+                                    Ok(r.config_options)
+                                }
+                                Err(e) => {
+                                    if category == SessionConfigOptionCategory::Model
+                                        && !has_model_config(&latest_config)
+                                    {
+                                        pending_model = Some((config_id, value));
+                                    }
+                                    Err(protocol_error(agent, operation, &e).to_string())
+                                }
+                            };
                             let _ = events.try_send(Event::ConfigSet(config));
                         }
                         Ok(Input::Prompt(mut text, attachments)) => {
+                            if !has_model_config(&latest_config)
+                                && let Some((model_id, model_val)) = pending_model.clone()
+                            {
+                                let req = SetSessionConfigOptionRequest::new(
+                                    id.clone(),
+                                    model_id,
+                                    model_val,
+                                );
+                                let applied = tokio::select! {
+                                    _ = wire.incoming_closed() => return Ok(Err(anyhow::anyhow!("切换模型时 ACP 已断开"))),
+                                    result = timeout(Duration::from_secs(15), wire.send_request(req).block_task()) => result,
+                                };
+                                if let Ok(Ok(mut r)) = applied {
+                                    if is_antigravity {
+                                        augment_antigravity_config_options(
+                                            &mut r.config_options,
+                                            skip_permissions,
+                                        );
+                                    }
+                                    latest_config = r.config_options.clone();
+                                    if has_model_config(&latest_config) {
+                                        pending_model = None;
+                                    }
+                                    let _ = events.try_send(Event::Update(Box::new(
+                                        SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(
+                                            r.config_options,
+                                        )),
+                                    )));
+                                }
+                            }
                             if let Some(host) = pending_host {
                                 let Some(memory) = host.read_memory(events) else {
                                     continue;
@@ -818,6 +898,7 @@ async fn connect(
                 target_mode: next_target,
                 preserve_configs: next_preserve,
                 pending_host: next_pending_host,
+                pending_model: next_pending_model,
             } => {
                 let _ = child.start_kill();
                 let _ = timeout(Duration::from_secs(2), child.wait()).await;
@@ -826,6 +907,7 @@ async fn connect(
                 target_mode = next_target;
                 preserve_configs = next_preserve;
                 carry_pending_host = Some(next_pending_host);
+                carry_pending_model = next_pending_model;
                 restarting = true;
             }
         }
@@ -1011,8 +1093,7 @@ mod tests {
 
         augment_antigravity_config_options(&mut options, false);
         assert_eq!(
-            current_select_value(&options, &SessionConfigId::new("mode"))
-                .map(|v| v.0.as_ref()),
+            current_select_value(&options, &SessionConfigId::new("mode")).map(|v| v.0.as_ref()),
             Some("auto")
         );
         let SessionConfigKind::Select(select) = &options[1].kind else {
@@ -1027,8 +1108,7 @@ mod tests {
         // Idempotent when called again with skip_permissions = true.
         augment_antigravity_config_options(&mut options, true);
         assert_eq!(
-            current_select_value(&options, &SessionConfigId::new("mode"))
-                .map(|v| v.0.as_ref()),
+            current_select_value(&options, &SessionConfigId::new("mode")).map(|v| v.0.as_ref()),
             Some(ANTIGRAVITY_FULL_ACCESS)
         );
         let SessionConfigKind::Select(select) = &options[1].kind else {
@@ -1047,5 +1127,7 @@ mod tests {
                 SessionConfigValueId::new("gemini-4-neon")
             )]
         );
+        assert!(has_model_config(&options));
+        assert!(!has_model_config(&options[1..]));
     }
 }

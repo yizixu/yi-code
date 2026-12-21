@@ -1,4 +1,7 @@
-use super::{Bot, Command, Group, Memory, Provider, ProviderName, Session, dispatch};
+use super::{
+    Bot, Command, ConfigOptions, Group, GroupMember, Memory, Provider, ProviderName, Schedule,
+    ScheduleSaveArgs, Session, dispatch,
+};
 use crate::skills;
 use anyhow::{Context, Result, ensure};
 use rmcp::{
@@ -29,6 +32,7 @@ struct Sessions {
     archived: bool,
     #[serde(default)]
     side_chat: bool,
+    since: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -71,6 +75,7 @@ struct BatchClose {
 struct ReadSession {
     id: String,
     limit: Option<usize>,
+    since: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -101,6 +106,35 @@ struct Groups {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct CreateGroup {
+    workspace: Option<String>,
+    name: String,
+    agent: Option<ProviderName>,
+    bot: Option<Uuid>,
+    member: Option<String>,
+    #[serde(default)]
+    host: bool,
+    model: Option<String>,
+    effort: Option<String>,
+    speed: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct AddGroupMember {
+    group_id: Uuid,
+    agent: Option<ProviderName>,
+    bot: Option<Uuid>,
+    member: Option<String>,
+    #[serde(default)]
+    host: bool,
+    model: Option<String>,
+    effort: Option<String>,
+    speed: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct ShowGroup {
     group_id: Uuid,
 }
@@ -117,6 +151,8 @@ struct ReadGroup {
 struct SendGroup {
     group_id: Uuid,
     to: Option<String>,
+    #[serde(default)]
+    all: bool,
     text: String,
 }
 
@@ -139,6 +175,55 @@ struct WriteMemory {
 #[serde(deny_unknown_fields)]
 struct ReadSkill {
     name: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ListSchedules {
+    #[serde(default)]
+    enabled: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ShowSchedule {
+    id: Uuid,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SaveSchedule {
+    id: Option<Uuid>,
+    name: Option<String>,
+    once: Option<String>,
+    every: Option<u32>,
+    daily: Option<String>,
+    weekly: Option<String>,
+    cron: Option<String>,
+    workspace: Option<String>,
+    agent: Option<ProviderName>,
+    model: Option<String>,
+    bot: Option<Uuid>,
+    session: Option<String>,
+    group: Option<Uuid>,
+    reuse_session: Option<bool>,
+    text: Option<String>,
+    enabled: Option<bool>,
+    catch_up: Option<bool>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ToggleSchedule {
+    id: Uuid,
+    enabled: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ScheduleId {
+    id: Uuid,
 }
 
 #[derive(Clone)]
@@ -208,6 +293,53 @@ impl Workbench {
         response(self.request(Command::Group { action }).await)
     }
 
+    async fn configure_group_member(
+        &self,
+        mut created: Value,
+        model: Option<String>,
+        effort: Option<String>,
+        speed: Option<String>,
+    ) -> Result<Value> {
+        if model.is_none() && effort.is_none() && speed.is_none() {
+            return Ok(created);
+        }
+        let group_id = created["group_id"]
+            .as_str()
+            .and_then(|value| Uuid::parse_str(value).ok())
+            .context("群聊返回缺少有效 group_id")?;
+        let member_slug = created["member_id"]
+            .as_str()
+            .context("群聊返回缺少有效 member_id")?
+            .to_owned();
+        let configured = self
+            .request(Command::Group {
+                action: Group::Member {
+                    action: GroupMember::Config {
+                        group_id,
+                        member_slug: member_slug.clone(),
+                        options: ConfigOptions::from_preferences(model, effort, speed),
+                    },
+                },
+            })
+            .await
+            .with_context(|| {
+                format!("群成员已加入（group_id={group_id}，member_id={member_slug}），但配置选项失败")
+            })?;
+        if let Some(body) = created.as_object_mut() {
+            if let Some(status) = configured.get("status").cloned() {
+                body.insert("status".to_owned(), status);
+            }
+            if let Some(config) = configured.get("config").cloned() {
+                body.insert("config".to_owned(), config);
+            }
+        }
+        Ok(created)
+    }
+
+    async fn schedule(&self, action: Schedule) -> CallToolResult {
+        response(self.request(Command::Schedule { action }).await)
+    }
+
     fn read(&self, name: &str) -> Result<String> {
         ensure!(
             self.skills.iter().any(|skill| skill.name == name),
@@ -244,7 +376,7 @@ impl Workbench {
     }
 
     #[tool(
-        description = "列出会话及队列、审批、追问和草稿状态。parent 精确匹配发起会话 ID，archived 包含归档，side_chat 筛选协作面板会话"
+        description = "列出会话及队列、审批、追问、草稿和最近活跃时间 updated_at。parent 精确匹配发起会话 ID，archived 包含归档，side_chat 筛选协作面板会话，since 按活跃时间筛选（如 7d、24h、2026-12-14 或 RFC3339）并倒序排列"
     )]
     async fn yi_session_list(&self, Parameters(p): Parameters<Sessions>) -> CallToolResult {
         self.session(Session::List {
@@ -252,6 +384,7 @@ impl Workbench {
             parent: p.parent,
             archived: p.archived,
             side_chat: p.side_chat,
+            since: p.since,
         })
         .await
     }
@@ -305,11 +438,14 @@ impl Workbench {
         self.session(Session::BatchClose { batch: p.batch }).await
     }
 
-    #[tool(description = "读取最近的会话消息或已归档协助记录，默认 20 条")]
+    #[tool(
+        description = "读取最近的会话消息（支持已加载会话、离线本地缓存或已归档协助记录），默认 20 条。可用 since（如 7d、2026-12-14 或 RFC3339）筛选指定时间之后的消息"
+    )]
     async fn yi_session_read(&self, Parameters(p): Parameters<ReadSession>) -> CallToolResult {
         self.session(Session::Read {
             id: p.id,
             limit: p.limit.unwrap_or(20),
+            since: p.since,
         })
         .await
     }
@@ -360,12 +496,63 @@ impl Workbench {
         )
     }
 
-    #[tool(description = "列出调用者所在的群聊")]
+    #[tool(description = "列出群聊（普通会话可见指定或全部工作区群聊，群成员仅见所在群）")]
     async fn yi_group_list(&self, Parameters(p): Parameters<Groups>) -> CallToolResult {
         self.group(Group::List {
             workspace: p.workspace,
         })
         .await
+    }
+
+    #[tool(
+        description = "创建群聊并添加首位成员。agent 与 bot 二选一，workspace 默认为当前工作区；可传 host=true 设为主持人，也可直接传 model、effort、speed 配置该成员"
+    )]
+    async fn yi_group_create(&self, Parameters(p): Parameters<CreateGroup>) -> CallToolResult {
+        let result = match self
+            .request(Command::Group {
+                action: Group::Create {
+                    workspace: p.workspace.unwrap_or_else(|| self.workspace.clone()),
+                    name: p.name,
+                    agent: p.agent,
+                    bot: p.bot,
+                    member: p.member,
+                    host: p.host,
+                },
+            })
+            .await
+        {
+            Ok(created) => {
+                self.configure_group_member(created, p.model, p.effort, p.speed)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        response(result)
+    }
+
+    #[tool(
+        description = "向已有群聊添加成员。agent 与 bot 二选一；可传 host=true 设为主持人，也可直接传 model、effort、speed 配置该成员"
+    )]
+    async fn yi_group_add(&self, Parameters(p): Parameters<AddGroupMember>) -> CallToolResult {
+        let result = match self
+            .request(Command::Group {
+                action: Group::Add {
+                    group_id: p.group_id,
+                    agent: p.agent,
+                    bot: p.bot,
+                    member: p.member,
+                    host: p.host,
+                },
+            })
+            .await
+        {
+            Ok(added) => {
+                self.configure_group_member(added, p.model, p.effort, p.speed)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        response(result)
     }
 
     #[tool(description = "查看群成员及其标识")]
@@ -385,13 +572,15 @@ impl Workbench {
         .await
     }
 
-    #[tool(description = "在当前群聊轮次用 to 指定成员 slug，或以 @我 开头提醒用户")]
+    #[tool(
+        description = "向群聊发消息。普通会话可发 @讨论、@全体、@成员名 或指定 to/all；群成员在当前轮次用 to 指定其他成员或以 @我 开头提醒用户"
+    )]
     async fn yi_group_send(&self, Parameters(p): Parameters<SendGroup>) -> CallToolResult {
         self.group(Group::Send {
             group_id: p.group_id,
             text: p.text,
             to: p.to,
-            all: false,
+            all: p.all,
         })
         .await
     }
@@ -449,6 +638,77 @@ impl Workbench {
             self.read(&p.name)
                 .map(|content| json!({"name":p.name,"content":content})),
         )
+    }
+
+    #[tool(description = "列出定时任务（含下次执行时间、目标与上次执行状态）")]
+    async fn yi_schedule_list(&self, Parameters(p): Parameters<ListSchedules>) -> CallToolResult {
+        self.schedule(Schedule::List { enabled: p.enabled }).await
+    }
+
+    #[tool(description = "查看单个定时任务详情与最近执行记录")]
+    async fn yi_schedule_show(&self, Parameters(p): Parameters<ShowSchedule>) -> CallToolResult {
+        self.schedule(Schedule::Show {
+            id: p.id,
+            limit: p.limit.unwrap_or(10),
+        })
+        .await
+    }
+
+    #[tool(
+        description = "新建或更新定时任务。调度参数五选一：once(YYYY-MM-DD HH:MM)、every(分钟)、daily(HH:MM)、weekly(星期@HH:MM)、cron(5字段)。目标参数四选一：agent(+workspace)、bot(+workspace)、session、group"
+    )]
+    async fn yi_schedule_save(&self, Parameters(p): Parameters<SaveSchedule>) -> CallToolResult {
+        let workspace = p
+            .workspace
+            .or_else(|| (p.agent.is_some() || p.bot.is_some()).then(|| self.workspace.clone()));
+        self.schedule(Schedule::Save(Box::new(ScheduleSaveArgs {
+            id: p.id,
+            name: p.name,
+            once: p.once,
+            every: p.every,
+            daily: p.daily,
+            weekly: p.weekly,
+            cron: p.cron,
+            workspace,
+            agent: p.agent,
+            model: p.model,
+            bot: p.bot,
+            session: p.session,
+            group: p.group,
+            reuse_session: p.reuse_session,
+            text: p.text,
+            file: None,
+            enabled: p.enabled,
+            catch_up: p.catch_up,
+        })))
+        .await
+    }
+
+    #[tool(description = "启用或暂停指定定时任务")]
+    async fn yi_schedule_toggle(
+        &self,
+        Parameters(p): Parameters<ToggleSchedule>,
+    ) -> CallToolResult {
+        let action = if p.enabled {
+            Schedule::Enable { id: p.id }
+        } else {
+            Schedule::Disable { id: p.id }
+        };
+        self.schedule(action).await
+    }
+
+    #[tool(description = "立即手动触发执行一次指定定时任务")]
+    async fn yi_schedule_run(&self, Parameters(p): Parameters<ScheduleId>) -> CallToolResult {
+        self.schedule(Schedule::Run { id: p.id }).await
+    }
+
+    #[tool(description = "删除指定定时任务")]
+    async fn yi_schedule_delete(&self, Parameters(p): Parameters<ScheduleId>) -> CallToolResult {
+        self.schedule(Schedule::Delete {
+            id: p.id,
+            confirm: true,
+        })
+        .await
     }
 }
 

@@ -1,4 +1,5 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
+use chrono::{DateTime, Duration as ChronoDuration, Local, NaiveDate, NaiveDateTime, TimeZone};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -22,7 +23,7 @@ pub mod mcp;
 #[derive(Parser)]
 #[command(name = "yi", version, about = "控制本机 yi-code 工作台和后台会话")]
 pub struct Arguments {
-    /// 指定应用数据目录，默认使用 YI_CODE_DATA_DIR 或程序旁的 data 目录
+    /// 指定应用数据目录，默认使用 YI_CODE_DATA_DIR、程序旁已有 data 目录或 %LOCALAPPDATA%\yi-code\data
     #[arg(long, global = true)]
     pub data_dir: Option<PathBuf>,
     /// 输出可供脚本读取的 JSON 回执
@@ -77,6 +78,11 @@ pub enum Command {
     Bot {
         #[command(subcommand)]
         action: Bot,
+    },
+    /// 管理或触发定时任务
+    Schedule {
+        #[command(subcommand)]
+        action: Schedule,
     },
     /// 读取或维护全局、项目和 Bot 记忆
     Memory {
@@ -168,6 +174,70 @@ pub fn parse_config_pair(input: &str) -> std::result::Result<ConfigPair, String>
         key: key.to_owned(),
         value: value.to_owned(),
     })
+}
+
+fn parse_relative_since(input: &str) -> Option<ChronoDuration> {
+    let unit = input.bytes().last()?;
+    if !unit.is_ascii_alphabetic() || input.len() < 2 {
+        return None;
+    }
+    let digits = &input[..input.len() - 1];
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let value: i64 = digits.parse().ok()?;
+    if value <= 0 {
+        return None;
+    }
+    let seconds = match unit.to_ascii_lowercase() {
+        b'm' => value.checked_mul(60)?,
+        b'h' => value.checked_mul(3_600)?,
+        b'd' => value.checked_mul(86_400)?,
+        b'w' => value.checked_mul(604_800)?,
+        _ => return None,
+    };
+    const MAX_SECONDS: i64 = 3_650 * 86_400; // 10 years
+    (seconds <= MAX_SECONDS).then(|| ChronoDuration::seconds(seconds))
+}
+
+fn resolve_local_naive(naive: NaiveDateTime) -> Result<DateTime<Local>> {
+    Local
+        .from_local_datetime(&naive)
+        .earliest()
+        .or_else(|| Local.from_local_datetime(&naive).latest())
+        .with_context(|| format!("无法将本地时间「{naive}」转换为带时区的时间戳"))
+}
+
+pub fn parse_since_cutoff(input: &str, now: DateTime<Local>) -> Result<DateTime<Local>> {
+    let trimmed = input.trim();
+    ensure!(
+        !trimmed.is_empty(),
+        "since 不能为空，可使用如 7d、24h、2026-12-14 或 RFC3339 时间"
+    );
+    if let Some(duration) = parse_relative_since(trimmed) {
+        return Ok(now - duration);
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Ok(dt.with_timezone(&Local));
+    }
+    for fmt in [
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%dT%H:%M",
+    ] {
+        if let Ok(naive) = NaiveDateTime::parse_from_str(trimmed, fmt) {
+            return resolve_local_naive(naive);
+        }
+    }
+    if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d")
+        && let Some(naive) = date.and_hms_opt(0, 0, 0)
+    {
+        return resolve_local_naive(naive);
+    }
+    bail!(
+        "无法解析 since 时间「{trimmed}」，支持相对时长（如 7d、24h、30m、1w）、日期（YYYY-MM-DD）、本地时间（YYYY-MM-DD HH:MM）或 RFC3339"
+    )
 }
 
 pub fn collect_configs(
@@ -307,14 +377,26 @@ pub enum Session {
             help = "只列出指定父会话的直接协助会话"
         )]
         parent: Option<String>,
+        #[arg(
+            long,
+            value_name = "TIME",
+            help = "只列出指定时间之后有活动的会话，并按活跃时间倒序排列（如 7d、24h、2026-12-14 或 RFC3339）"
+        )]
+        since: Option<String>,
     },
     /// 显示会话状态、模型选项和待审批操作
     Show { id: String },
-    /// 读取已加载的会话消息或已归档的协助记录
+    /// 读取会话消息（支持已加载会话、本地磁盘缓存或已归档协助记录）
     Read {
         id: String,
         #[arg(long, default_value_t = 20)]
         limit: usize,
+        #[arg(
+            long,
+            value_name = "TIME",
+            help = "只返回指定时间之后的消息（如 7d、24h、2026-12-14 或 RFC3339）"
+        )]
+        since: Option<String>,
     },
     /// 新建独立会话，默认在后台启动
     New {
@@ -454,6 +536,21 @@ pub struct ConfigOptions {
 }
 
 impl ConfigOptions {
+    pub(super) fn from_preferences(
+        model: Option<String>,
+        effort: Option<String>,
+        speed: Option<String>,
+    ) -> Self {
+        Self {
+            args: Vec::new(),
+            model,
+            effort,
+            speed,
+            permission: None,
+            configs: Vec::new(),
+        }
+    }
+
     pub fn resolve(self) -> Result<Vec<ConfigPair>> {
         resolve_config_args(
             self.args,
@@ -546,6 +643,9 @@ pub enum Group {
         bot: Option<Uuid>,
         #[arg(long)]
         member: Option<String>,
+        #[arg(long)]
+        #[serde(default)]
+        host: bool,
     },
     #[command(about = "添加群成员")]
     Add {
@@ -663,6 +763,92 @@ pub enum Bot {
             help = "用户指定多层协作时，允许 Bot 继续创建会话"
         )]
         allow_delegation: bool,
+    },
+}
+
+#[derive(clap::Args, Serialize, Deserialize)]
+pub struct ScheduleSaveArgs {
+    #[arg(long)]
+    pub id: Option<Uuid>,
+    #[arg(long)]
+    pub name: Option<String>,
+    /// 一次性触发时间（YYYY-MM-DD HH:MM 或 RFC3339）
+    #[arg(long, conflicts_with_all = ["every", "daily", "weekly", "cron"])]
+    pub once: Option<String>,
+    /// 固定间隔分钟数（1-10080）
+    #[arg(long, conflicts_with_all = ["once", "daily", "weekly", "cron"])]
+    pub every: Option<u32>,
+    /// 每天触发时间（HH:MM，如 09:00）
+    #[arg(long, conflicts_with_all = ["once", "every", "weekly", "cron"])]
+    pub daily: Option<String>,
+    /// 每周触发（格式：星期@HH:MM，如 1,3,5@09:30 或 周一,周五@18:00）
+    #[arg(long, conflicts_with_all = ["once", "every", "daily", "cron"])]
+    pub weekly: Option<String>,
+    /// 标准 5 字段 Cron 表达式（分 时 日 月 周，如 "0 9 * * 1-5"）
+    #[arg(long, conflicts_with_all = ["once", "every", "daily", "weekly"])]
+    pub cron: Option<String>,
+    /// 目标工作区 ID（智能体或 Bot 模式，默认 scratch）
+    #[arg(long)]
+    pub workspace: Option<String>,
+    /// 使用指定智能体执行
+    #[arg(long, conflicts_with_all = ["bot", "session", "group"])]
+    pub agent: Option<ProviderName>,
+    /// 指定模型（仅智能体模式）
+    #[arg(long)]
+    pub model: Option<String>,
+    /// 使用指定全局 Bot 执行
+    #[arg(long, conflicts_with_all = ["agent", "session", "group"])]
+    pub bot: Option<Uuid>,
+    /// 向指定已有会话发送消息
+    #[arg(long, conflicts_with_all = ["agent", "bot", "group"])]
+    pub session: Option<String>,
+    /// 向指定群聊发送消息
+    #[arg(long, conflicts_with_all = ["agent", "bot", "session"])]
+    pub group: Option<Uuid>,
+    /// 智能体/Bot 模式下复用固定会话
+    #[arg(long)]
+    pub reuse_session: Option<bool>,
+    /// 任务提示词（Bot 模式留空则沿用 Bot 默认提示词）
+    #[arg(long, conflicts_with = "file")]
+    pub text: Option<String>,
+    /// 从 UTF-8 文件读取任务提示词
+    #[arg(long, conflicts_with = "text")]
+    pub file: Option<PathBuf>,
+    /// 是否启用（新建默认启用）
+    #[arg(long)]
+    pub enabled: Option<bool>,
+    /// 错过计划时下次打开工作台补跑一次
+    #[arg(long)]
+    pub catch_up: Option<bool>,
+}
+
+#[derive(Subcommand, Serialize, Deserialize)]
+pub enum Schedule {
+    /// 列出所有定时任务
+    List {
+        /// 仅列出已启用的任务
+        #[arg(long)]
+        enabled: bool,
+    },
+    /// 查看指定定时任务详情与最近执行记录
+    Show {
+        id: Uuid,
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+    },
+    /// 新建或修改定时任务（传入 --id 更新现有任务）
+    Save(Box<ScheduleSaveArgs>),
+    /// 启用定时任务
+    Enable { id: Uuid },
+    /// 暂停定时任务
+    Disable { id: Uuid },
+    /// 立即手动执行一次定时任务
+    Run { id: Uuid },
+    /// 删除定时任务
+    Delete {
+        id: Uuid,
+        #[arg(long)]
+        confirm: bool,
     },
 }
 
@@ -927,6 +1113,7 @@ pub enum PanelName {
     Review,
     Terminal,
     SideChat,
+    Browser,
 }
 
 pub const DATA_DIR: &str = "YI_CODE_DATA_DIR";
@@ -1067,14 +1254,68 @@ pub fn user_text(text: &str) -> &str {
         .map_or(text, |(_, rest)| rest)
 }
 
-pub fn default_data_dir() -> PathBuf {
-    std::env::var_os(DATA_DIR)
+fn local_app_data_known_folder() -> PathBuf {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+    use windows_sys::Win32::{
+        System::Com::CoTaskMemFree,
+        UI::Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath},
+    };
+    let mut raw = std::ptr::null_mut();
+    let hr =
+        unsafe { SHGetKnownFolderPath(&FOLDERID_LocalAppData, 0, std::ptr::null_mut(), &mut raw) };
+    assert!(
+        hr >= 0 && !raw.is_null(),
+        "无法定位 Windows LocalAppData 目录: {hr:#x}"
+    );
+    let len = unsafe {
+        let mut n = 0;
+        while *raw.add(n) != 0 {
+            n += 1;
+        }
+        n
+    };
+    let path = PathBuf::from(OsString::from_wide(unsafe {
+        std::slice::from_raw_parts(raw, len)
+    }));
+    unsafe { CoTaskMemFree(raw.cast()) };
+    path
+}
+
+fn has_legacy_data(dir: &Path) -> bool {
+    dir.join("library").join("workspace.json").is_file()
+        || dir.join("workspace.json").is_file()
+        || dir.join("settings.json").is_file()
+}
+
+fn resolve_default_data_dir(
+    override_dir: Option<std::ffi::OsString>,
+    legacy_dir: Option<PathBuf>,
+    local_app_data: Option<std::ffi::OsString>,
+    known_folder: impl FnOnce() -> PathBuf,
+) -> PathBuf {
+    if let Some(dir) = override_dir.filter(|v| !v.is_empty()).map(PathBuf::from) {
+        return dir;
+    }
+    if let Some(dir) = legacy_dir.filter(|dir| has_legacy_data(dir)) {
+        return dir;
+    }
+    local_app_data
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            std::env::current_exe()
-                .expect("可执行文件路径")
-                .with_file_name("data")
-        })
+        .unwrap_or_else(known_folder)
+        .join("yi-code")
+        .join("data")
+}
+
+pub fn default_data_dir() -> PathBuf {
+    resolve_default_data_dir(
+        std::env::var_os(DATA_DIR),
+        std::env::current_exe()
+            .ok()
+            .map(|exe| exe.with_file_name("data")),
+        std::env::var_os("LOCALAPPDATA"),
+        local_app_data_known_folder,
+    )
 }
 
 pub fn identity() -> Value {
@@ -1199,6 +1440,13 @@ async fn dispatch(dir: &Path, mut command: Command) -> Result<Value> {
         } => {
             if let Some(path) = file.take() {
                 *text = Some(read_task_file(&path)?);
+            }
+        }
+        Command::Schedule {
+            action: Schedule::Save(args),
+        } => {
+            if let Some(path) = args.file.take() {
+                args.text = Some(read_task_file(&path)?);
             }
         }
         Command::Project {
@@ -1687,5 +1935,279 @@ mod tests {
                 }
             } if script == "构建"
         ));
+    }
+
+    #[test]
+    fn default_data_dir_resolves_override_legacy_and_local_appdata() {
+        let temp = tempfile::tempdir().unwrap();
+        let empty_legacy = temp.path().join("empty-data");
+        std::fs::create_dir_all(&empty_legacy).unwrap();
+
+        let populated_legacy = temp.path().join("legacy-data");
+        std::fs::create_dir_all(populated_legacy.join("library")).unwrap();
+        std::fs::write(
+            populated_legacy.join("library").join("workspace.json"),
+            "{}",
+        )
+        .unwrap();
+
+        assert_eq!(
+            resolve_default_data_dir(
+                Some(r"D:\custom\yi-data".into()),
+                Some(populated_legacy.clone()),
+                Some(r"C:\Users\demo\AppData\Local".into()),
+                || unreachable!(),
+            ),
+            PathBuf::from(r"D:\custom\yi-data"),
+        );
+        assert_eq!(
+            resolve_default_data_dir(
+                Some("".into()),
+                Some(populated_legacy.clone()),
+                Some(r"C:\Users\demo\AppData\Local".into()),
+                || unreachable!(),
+            ),
+            populated_legacy,
+        );
+        assert_eq!(
+            resolve_default_data_dir(
+                Some("".into()),
+                Some(empty_legacy),
+                Some(r"C:\Users\demo\AppData\Local".into()),
+                || unreachable!(),
+            ),
+            PathBuf::from(r"C:\Users\demo\AppData\Local\yi-code\data"),
+        );
+        assert_eq!(
+            resolve_default_data_dir(None, None, None, || PathBuf::from(r"C:\Known\Local")),
+            PathBuf::from(r"C:\Known\Local\yi-code\data"),
+        );
+        let known = local_app_data_known_folder();
+        assert!(known.is_absolute() && known.is_dir());
+    }
+
+    #[test]
+    fn parses_panel_browser_subcommands() {
+        let open = Arguments::try_parse_from(["yi", "panel", "open", "browser"]).unwrap();
+        assert!(matches!(
+            open.command,
+            Command::Panel {
+                action: Panel::Open {
+                    panel: PanelName::Browser
+                }
+            }
+        ));
+
+        let close = Arguments::try_parse_from(["yi", "panel", "close", "browser"]).unwrap();
+        assert!(matches!(
+            close.command,
+            Command::Panel {
+                action: Panel::Close {
+                    panel: PanelName::Browser
+                }
+            }
+        ));
+    }
+
+    #[test]
+    fn parses_schedule_subcommands() {
+        let save = Arguments::try_parse_from([
+            "yi",
+            "--json",
+            "schedule",
+            "save",
+            "--name",
+            "工作日晨报",
+            "--cron",
+            "0 9 * * 1-5",
+            "--agent",
+            "codex",
+            "--workspace",
+            "scratch",
+            "--text",
+            "总结昨日提交",
+            "--reuse-session",
+            "true",
+            "--catch-up",
+            "false",
+        ])
+        .unwrap();
+        assert!(save.command.background_capable());
+        let Command::Schedule {
+            action: Schedule::Save(args),
+        } = save.command
+        else {
+            panic!("expected schedule save");
+        };
+        assert_eq!(args.name.as_deref(), Some("工作日晨报"));
+        assert_eq!(args.cron.as_deref(), Some("0 9 * * 1-5"));
+        assert_eq!(args.workspace.as_deref(), Some("scratch"));
+        assert_eq!(args.text.as_deref(), Some("总结昨日提交"));
+        assert_eq!(args.reuse_session, Some(true));
+        assert_eq!(args.catch_up, Some(false));
+
+        // Conflicting schedule triggers must fail
+        assert!(
+            Arguments::try_parse_from([
+                "yi", "schedule", "save", "--name", "冲突", "--daily", "09:00", "--every", "30",
+            ])
+            .is_err()
+        );
+
+        let list = Arguments::try_parse_from(["yi", "schedule", "list", "--enabled"]).unwrap();
+        assert!(matches!(
+            list.command,
+            Command::Schedule {
+                action: Schedule::List { enabled: true }
+            }
+        ));
+
+        let id = Uuid::new_v4();
+        let id_str = id.to_string();
+        let run = Arguments::try_parse_from(["yi", "schedule", "run", &id_str]).unwrap();
+        assert!(matches!(
+            run.command,
+            Command::Schedule {
+                action: Schedule::Run { id: parsed }
+            } if parsed == id
+        ));
+    }
+
+    #[test]
+    fn parses_since_cutoff_and_session_since_flags() {
+        let now = Local
+            .with_ymd_and_hms(2026, 12, 20, 14, 30, 0)
+            .single()
+            .unwrap();
+        assert_eq!(
+            parse_since_cutoff("7d", now).unwrap(),
+            now - ChronoDuration::days(7)
+        );
+        assert_eq!(
+            parse_since_cutoff("24H", now).unwrap(),
+            now - ChronoDuration::hours(24)
+        );
+        assert_eq!(
+            parse_since_cutoff("30m", now).unwrap(),
+            now - ChronoDuration::minutes(30)
+        );
+        assert_eq!(
+            parse_since_cutoff("2w", now).unwrap(),
+            now - ChronoDuration::weeks(2)
+        );
+        assert_eq!(
+            parse_since_cutoff("2026-12-14", now).unwrap(),
+            Local
+                .with_ymd_and_hms(2026, 12, 14, 0, 0, 0)
+                .single()
+                .unwrap()
+        );
+        assert_eq!(
+            parse_since_cutoff("2026-12-14 09:15", now).unwrap(),
+            Local
+                .with_ymd_and_hms(2026, 12, 14, 9, 15, 0)
+                .single()
+                .unwrap()
+        );
+        assert_eq!(
+            parse_since_cutoff("2026-12-14T09:15:30+08:00", now).unwrap(),
+            DateTime::parse_from_rfc3339("2026-12-14T09:15:30+08:00")
+                .unwrap()
+                .with_timezone(&Local)
+        );
+        for invalid in ["", "   ", "0d", "-1d", "7x", "999999d", "not-a-time"] {
+            assert!(
+                parse_since_cutoff(invalid, now).is_err(),
+                "expected invalid since: {invalid:?}"
+            );
+        }
+
+        let list = Arguments::try_parse_from(["yi", "session", "list", "--since", "7d"]).unwrap();
+        assert!(matches!(
+            list.command,
+            Command::Session {
+                action: Session::List {
+                    since: Some(ref value),
+                    ..
+                }
+            } if value == "7d"
+        ));
+        let read = Arguments::try_parse_from([
+            "yi",
+            "session",
+            "read",
+            "chat-1",
+            "--limit",
+            "50",
+            "--since",
+            "2026-12-14",
+        ])
+        .unwrap();
+        assert!(matches!(
+            read.command,
+            Command::Session {
+                action: Session::Read {
+                    ref id,
+                    limit: 50,
+                    since: Some(ref value),
+                }
+            } if id == "chat-1" && value == "2026-12-14"
+        ));
+    }
+
+    #[test]
+    fn parses_group_create_host_and_config_preferences() {
+        let parsed = Arguments::try_parse_from([
+            "yi",
+            "group",
+            "create",
+            "ws-1",
+            "--name",
+            "架构讨论",
+            "--agent",
+            "antigravity",
+            "--member",
+            "主持",
+            "--host",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Group {
+                action: Group::Create {
+                    ref workspace,
+                    ref name,
+                    agent: Some(ProviderName::Antigravity),
+                    bot: None,
+                    member: Some(ref member),
+                    host: true,
+                }
+            } if workspace == "ws-1" && name == "架构讨论" && member == "主持"
+        ));
+
+        let pairs = ConfigOptions::from_preferences(
+            Some("gemini-4-neon".into()),
+            Some("high".into()),
+            Some("fast".into()),
+        )
+        .resolve()
+        .unwrap();
+        assert_eq!(
+            pairs,
+            vec![
+                ConfigPair {
+                    key: "model".into(),
+                    value: "gemini-4-neon".into()
+                },
+                ConfigPair {
+                    key: "effort".into(),
+                    value: "high".into()
+                },
+                ConfigPair {
+                    key: "speed".into(),
+                    value: "fast".into()
+                },
+            ]
+        );
     }
 }

@@ -920,10 +920,22 @@ def check_group(project, data, fixture, run, yi, history, restart_app):
     outsider = yi("session", "new", workspace, "--agent", "antigravity", "--name", "群外会话")["session_id"]
     side = yi("session", "list", "--workspace", workspace, "--side-chat")
     assert all(s["side_chat"] for s in side) and outsider in {s["id"] for s in side}
-    assert yi("group", "list", sender=outsider) == []
+    assert yi("group", "list", "--workspace", workspace, sender=outsider) == [summary]
     assert yi("group", "list", sender=second) == [summary]
+    assert yi("group", "read", group_id, sender=outsider) == before
     assert yi("group", "read", group_id, sender=second) == before
-    rejected("read", group_id, sender=outsider, error="只能访问自己所在的群聊")
+    managed_group = yi("group", "create", workspace, "--name", "托管建群验收", "--agent", "antigravity", "--member", "主", "--host", sender=outsider)
+    managed_gid, managed_first = managed_group["group_id"], managed_group["member_id"]
+    managed_second = yi("group", "add", managed_gid, "--agent", "antigravity", "--member", "副", sender=outsider)["member_id"]
+    assert yi("group", "show", managed_gid, sender=outsider)["host"] == managed_first
+    assert yi("group", "member", "config", managed_gid, managed_first, "--model", "deep", sender=outsider)["config"][0]["current"] == "deep"
+    rejected("member", "config", managed_gid, managed_first, "--permission", "full-access", sender=outsider, error="由用户在应用或普通终端中执行")
+    rejected("delete", managed_gid, "--confirm", sender=outsider, error="由用户在应用或普通终端中执行")
+    managed_round = yi("group", "send", managed_gid, "--text", "@讨论 托管会话建群开题", sender=outsider)["round_id"]
+    assert yi("group", "wait", managed_gid, managed_round, "--timeout", "8", sender=outsider)["state"] == "completed"
+    yi("group", "delete", managed_gid, "--confirm")
+    rejected("create", workspace, "--name", "成员禁建群", "--agent", "antigravity", sender=first, error="群成员会话")
+    rejected("add", group_id, "--agent", "antigravity", sender=first, error="群成员会话")
     rejected("send", group_id, "--text", "空闲成员发送", "--to", first, sender=second, error="当前群聊轮次内")
     rejected("stop", group_id, sender=first, error="由用户在应用或普通终端中执行")
     rejected("delete", group_id, "--confirm", sender=first, error="由用户在应用或普通终端中执行")

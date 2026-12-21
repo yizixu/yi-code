@@ -2,6 +2,103 @@ use super::*;
 use crate::providers::{self, Action, Installation, Status};
 use gpui::component::{progress::Progress, skeleton::Skeleton};
 use providers::ResetCredit;
+use std::{cell::RefCell, rc::Rc, time::Instant};
+use terminal_pane::TerminalTarget;
+
+pub(in crate::ui) struct ProviderTerminalSession {
+    pub(super) agent: Agent,
+    pub(super) command: String,
+    pub(super) hint: Option<&'static str>,
+    pub(super) session: Session,
+    pub(super) updates: TerminalUpdate,
+    _watcher: Task<()>,
+    saw_busy: bool,
+}
+
+pub(in crate::ui) struct ProviderTerminalPane {
+    pub(in crate::ui) focus: FocusHandle,
+    pub(in crate::ui) marked: Rc<RefCell<String>>,
+    pub(super) active: Option<ProviderTerminalSession>,
+}
+
+impl ProviderTerminalPane {
+    pub(super) fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
+        let focus = cx.focus_handle();
+        cx.on_blur(&focus, window, |s, _, cx| {
+            s.settings.provider_terminal.marked.borrow_mut().clear();
+            cx.notify();
+        })
+        .detach();
+        Self {
+            focus,
+            marked: Default::default(),
+            active: None,
+        }
+    }
+
+    pub(in crate::ui) fn input(&self) -> Option<&Channel> {
+        self.active.as_ref().and_then(|active| {
+            matches!(active.updates.status, TerminalStatus::Running)
+                .then_some(&active.session.channel)
+        })
+    }
+
+    pub(in crate::ui) fn is_session(&self, channel: &Channel) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|active| active.session.channel.same_session(channel))
+    }
+}
+
+fn provider_terminal_action_spec(
+    agent: Agent,
+    action: Action,
+) -> Option<(&'static str, Option<&'static str>)> {
+    match (agent, action) {
+        (Agent::OpenCodeChat, Action::Login) => Some(("opencode auth login", None)),
+        (Agent::OpenCodeChat, Action::Logout) => Some(("opencode auth logout", None)),
+        (Agent::CodeBuddyChat, Action::Login) => {
+            Some(("codebuddy", Some("在终端中输入 /login 完成认证")))
+        }
+        (Agent::CodeBuddyChat, Action::Logout) => {
+            Some(("codebuddy", Some("在终端中输入 /logout 退出登录")))
+        }
+        (Agent::PiChat, Action::Login) => Some(("pi", Some("在终端中输入 /login 配置模型源"))),
+        (Agent::PiChat, Action::Logout) => Some(("pi", Some("在终端中输入 /logout 移除认证"))),
+        _ => None,
+    }
+}
+
+fn provider_setup_command_spec(
+    agent: Agent,
+    missing: bool,
+) -> Option<(&'static str, &'static str, Option<&'static str>)> {
+    match (agent, missing) {
+        (Agent::OpenCodeChat, true) => Some(("npm i -g opencode-ai", "npm i -g opencode-ai", None)),
+        (Agent::OpenCodeChat, false) => Some(("opencode auth login", "opencode auth login", None)),
+        (Agent::CodeBuddyChat, true) => Some((
+            "npm i -g @tencent-ai/codebuddy-code",
+            "npm i -g @tencent-ai/codebuddy-code",
+            None,
+        )),
+        (Agent::CodeBuddyChat, false) => Some((
+            "codebuddy  →  /login",
+            "codebuddy",
+            Some("在终端中输入 /login 完成认证"),
+        )),
+        (Agent::PiChat, true) => Some((
+            "npm i -g @mariozechner/pi-coding-agent",
+            "npm i -g @mariozechner/pi-coding-agent",
+            None,
+        )),
+        (Agent::PiChat, false) => Some((
+            "pi  →  /login",
+            "pi",
+            Some("在终端中输入 /login 配置模型源"),
+        )),
+        _ => None,
+    }
+}
 
 const QUOTA_LABEL_HEIGHT: f32 = 1.4;
 const QUOTA_DATE_HEIGHT: f32 = 1.25;
@@ -99,7 +196,10 @@ fn is_transient_quota_failure(agent: Agent, next: &Status) -> bool {
     agent.supports_quota()
         && next.installation != Installation::Missing
         && next.signed_in != Some(false)
-        && !matches!(next.identity, Some(providers::Identity::ApiKey))
+        && !matches!(
+            next.identity,
+            Some(providers::Identity::ApiKey | providers::Identity::Label(_))
+        )
         && next.groups.is_empty()
 }
 
@@ -137,7 +237,10 @@ fn apply_probe_status(
         })
     } else if next.installation == Installation::Missing
         || next.signed_in == Some(false)
-        || matches!(next.identity, Some(providers::Identity::ApiKey))
+        || matches!(
+            next.identity,
+            Some(providers::Identity::ApiKey | providers::Identity::Label(_))
+        )
     {
         QuotaCacheUpdate::Remove
     } else {
@@ -238,7 +341,11 @@ fn quota_meter(
 ) -> Div {
     let percent = format_quota_percent(quota.remaining);
     let color = quota_color(quota.remaining, dimmed, surfaces, cx);
-    let label_color = if dimmed { surfaces.mut_fg } else { surfaces.sub };
+    let label_color = if dimmed {
+        surfaces.mut_fg
+    } else {
+        surfaces.sub
+    };
     let value_color = if dimmed {
         surfaces.sub
     } else if quota.remaining <= 20. {
@@ -280,7 +387,11 @@ fn quota_meter(
             row()
                 .h(rems(QUOTA_DATE_HEIGHT))
                 .text_xs()
-                .text_color(if dimmed { surfaces.mut_fg } else { surfaces.sub })
+                .text_color(if dimmed {
+                    surfaces.mut_fg
+                } else {
+                    surfaces.sub
+                })
                 .when_some(quota.resets_at, |row, time| {
                     let (label, _) = format_quota_reset(time, now, dimmed, checking, true);
                     row.child(label)
@@ -322,13 +433,26 @@ fn provider_usage(
                         .flex_shrink_0()
                         .text_sm()
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(if dimmed { surfaces.mut_fg } else { surfaces.soft })
+                        .text_color(if dimmed {
+                            surfaces.mut_fg
+                        } else {
+                            surfaces.soft
+                        })
                         .child(group.name.clone()),
                 )
                 .child(row().flex_1().min_w_0().flex_wrap().gap_5().children(
                     group.windows.iter().enumerate().map(|(position, quota)| {
                         let id = format!("quota-{}-{index}-{position}", agent.name());
-                        quota_meter(id, &group.name, quota, dimmed, card.checking, now, &surfaces, cx)
+                        quota_meter(
+                            id,
+                            &group.name,
+                            quota,
+                            dimmed,
+                            card.checking,
+                            now,
+                            &surfaces,
+                            cx,
+                        )
                     }),
                 ))
         }))
@@ -626,10 +750,9 @@ impl Workspace {
     ) {
         let changed = match update {
             QuotaCacheUpdate::None => false,
-            QuotaCacheUpdate::Save(snapshot) => {
-                self.ui_state
-                    .set_provider_quota(agent.name(), Some(snapshot))
-            }
+            QuotaCacheUpdate::Save(snapshot) => self
+                .ui_state
+                .set_provider_quota(agent.name(), Some(snapshot)),
             QuotaCacheUpdate::Remove => self.ui_state.set_provider_quota(agent.name(), None),
         };
         if changed {
@@ -739,10 +862,15 @@ impl Workspace {
             .reduce(f32::min)
     }
 
+    pub(in crate::ui) fn quota_popover_max_body_height(viewport_height: f32) -> f32 {
+        (viewport_height - 104.).clamp(240., 560.)
+    }
+
     pub(in crate::ui) fn quota_popover_panel(
         &self,
         weak: gpui::WeakEntity<Workspace>,
         popover: gpui::WeakEntity<gpui::component::popover::PopoverState>,
+        max_body_h: f32,
         cx: &App,
     ) -> Div {
         let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
@@ -770,11 +898,16 @@ impl Workspace {
 
         let body = if enabled.is_empty() {
             col()
-                .py_1p5()
+                .w_full()
+                .px_3p5()
+                .py_3p5()
                 .child(hint("未启用任何供应商，点击右上角设置图标开启。", cx))
         } else {
             col()
-                .py_0p5()
+                .w_full()
+                .px_3p5()
+                .pt_3()
+                .pb_3p5()
                 .gap_3p5()
                 .children(enabled.into_iter().enumerate().map(|(idx, agent)| {
                 let card = &self.settings.provider_cards[agent as usize];
@@ -1092,10 +1225,12 @@ impl Workspace {
 
         col()
             .w_full()
-            .p_3p5()
-            .gap_3()
             .child(
                 row()
+                    .w_full()
+                    .px_3p5()
+                    .pt_3()
+                    .pb_2p5()
                     .justify_between()
                     .gap_2()
                     .child(
@@ -1113,12 +1248,7 @@ impl Workspace {
                                     .child("额度概览"),
                             )
                             .when_some(header_status, |r, text| {
-                                r.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(surfaces.mut_fg)
-                                        .child(text),
-                                )
+                                r.child(div().text_xs().text_color(surfaces.mut_fg).child(text))
                             }),
                     )
                     .child(
@@ -1162,9 +1292,12 @@ impl Workspace {
             )
             .child(div().h(px(1.)).bg(surfaces.line))
             .child(
-                scroll_edges::VerticalScroll::new(body.id("quota-hover-scroll"))
-                    .max_h(px(440.))
-                    .scrollbar(),
+                scroll_edges::VerticalScroll::new(
+                    col().id("quota-hover-scroll").w_full().child(body),
+                )
+                .w_full()
+                .max_h(px(max_body_h))
+                .scrollbar(),
             )
     }
 
@@ -1189,6 +1322,147 @@ impl Workspace {
         cx.notify();
     }
 
+    pub(super) fn open_provider_terminal(
+        &mut self,
+        agent: Agent,
+        command: impl Into<String>,
+        tip_hint: Option<&'static str>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let command = command.into();
+        if let Some(prev) = self.settings.provider_terminal.active.take()
+            && prev.agent != agent
+        {
+            if prev.agent == Agent::PiChat {
+                self.reload_pi_relays();
+            }
+            self.run_provider_action(prev.agent, None, cx);
+        }
+        self.settings.provider_terminal.marked.borrow_mut().clear();
+
+        let theme = terminal_pane::terminal_theme(cx);
+        let preferred = self.settings.general.terminal_shell;
+        let shell = self.settings.resolve_terminal_shell();
+        let state_path = UiState::path(&self.ui_state_dir);
+        let dir = std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .or_else(|| self.view.work_dir.clone())
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(std::env::temp_dir);
+
+        let session = Session::start(dir, theme, shell, preferred, state_path);
+        let worker_id = session.worker_id;
+        let channel = session.channel.clone();
+        let mut updates = session.updates.clone();
+        let mut send_updates = session.updates.clone();
+        let initial = updates.borrow().clone();
+
+        let watcher = cx.spawn(async move |this, cx| {
+            while updates.changed().await.is_ok() {
+                let latest = updates.borrow().clone();
+                let keep = this.update(cx, |s, cx| {
+                    let Some(active) = s.settings.provider_terminal.active.as_mut() else {
+                        return false;
+                    };
+                    if active.session.worker_id != worker_id {
+                        return false;
+                    }
+                    let was_running = !matches!(active.updates.status, TerminalStatus::Exited(_));
+                    let exited_now =
+                        was_running && matches!(latest.status, TerminalStatus::Exited(_));
+                    let finished_cmd = active.saw_busy && !latest.busy;
+                    if latest.busy {
+                        active.saw_busy = true;
+                    }
+                    active.updates = latest;
+                    if finished_cmd || exited_now {
+                        active.saw_busy = false;
+                        if agent == Agent::PiChat {
+                            s.reload_pi_relays();
+                        }
+                        s.run_provider_action(agent, None, cx);
+                    }
+                    cx.notify();
+                    true
+                });
+                if !matches!(keep, Ok(true)) {
+                    break;
+                }
+            }
+        });
+
+        let mut normalized = command.replace("\r\n", "\r").replace('\n', "\r");
+        if !normalized.ends_with('\r') {
+            normalized.push('\r');
+        }
+        cx.spawn(async move |this, cx| {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            loop {
+                let status = send_updates.borrow().status.clone();
+                match status {
+                    TerminalStatus::Running => break,
+                    TerminalStatus::Exited(_) => return,
+                    TerminalStatus::Starting => {
+                        if Instant::now() >= deadline || send_updates.changed().await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(120))
+                .await;
+            let still_active = this
+                .update(cx, |s, _| {
+                    s.settings
+                        .provider_terminal
+                        .active
+                        .as_ref()
+                        .is_some_and(|active| active.session.worker_id == worker_id)
+                })
+                .unwrap_or(false);
+            if still_active {
+                let _ = channel.send(TerminalInput::Text(normalized));
+            }
+        })
+        .detach();
+
+        self.settings.provider_terminal.active = Some(ProviderTerminalSession {
+            agent,
+            command,
+            hint: tip_hint,
+            session,
+            updates: initial,
+            _watcher: watcher,
+            saw_busy: false,
+        });
+        self.settings.provider_terminal.focus.focus(w, cx);
+        cx.notify();
+    }
+
+    pub(super) fn close_provider_terminal(
+        &mut self,
+        refresh: bool,
+        return_focus: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(prev) = self.settings.provider_terminal.active.take() else {
+            return;
+        };
+        self.settings.provider_terminal.marked.borrow_mut().clear();
+        if let Some(window) = return_focus {
+            self.settings.focus.focus(window, cx);
+        }
+        if refresh {
+            if prev.agent == Agent::PiChat {
+                self.reload_pi_relays();
+            }
+            self.run_provider_action(prev.agent, None, cx);
+        }
+        cx.notify();
+    }
+
     pub(in crate::ui) fn request_provider_action(
         &mut self,
         agent: Agent,
@@ -1196,6 +1470,11 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let inline_terminal = if self.settings.open && self.settings.page == Page::Providers {
+            provider_terminal_action_spec(agent, action)
+        } else {
+            None
+        };
         if matches!(action, Action::Uninstall | Action::Logout) {
             let title = format!("{} {}？", action.label(), agent.name());
             let detail = if action == Action::Uninstall {
@@ -1210,18 +1489,26 @@ impl Workspace {
                 &["取消", action.label()],
                 cx,
             );
-            cx.spawn(async move |this, cx| {
+            cx.spawn_in(w, async move |this, cx| {
                 if answer.await == Ok(1) {
-                    let _ = this.update(cx, |s, cx| s.run_provider_action(agent, Some(action), cx));
+                    let _ = this.update_in(cx, |s, w, cx| {
+                        if let Some((cmd, tip)) = inline_terminal {
+                            s.open_provider_terminal(agent, cmd, tip, w, cx);
+                        } else {
+                            s.run_provider_action(agent, Some(action), cx);
+                        }
+                    });
                 }
             })
             .detach();
+        } else if let Some((cmd, tip)) = inline_terminal {
+            self.open_provider_terminal(agent, cmd, tip, w, cx);
         } else {
             self.run_provider_action(agent, Some(action), cx);
         }
     }
 
-    fn run_provider_action(
+    pub(super) fn run_provider_action(
         &mut self,
         agent: Agent,
         action: Option<Action>,
@@ -1335,34 +1622,216 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(super) fn provider_options(&self, cx: &Context<Self>) -> Div {
+    pub(super) fn provider_options(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let checking = self
             .settings
             .provider_cards
             .iter()
             .any(|card| card.checking);
+        let selected = self.settings.selected_provider;
+        let surfaces = Surfaces::new(cx);
+
         col()
             .w_full()
-            .max_w(px(720.))
+            .max_w(px(1020.))
             .mx_auto()
             .gap_4()
             .child(
-                row().justify_between().child(heading("供应商")).child(
-                    Button::new("refresh-providers")
-                        .small()
-                        .ghost()
-                        .icon(IconName::RefreshCw)
-                        .loading(checking)
-                        .disabled(checking)
-                        .label("刷新状态")
-                        .accessibility_label("刷新状态")
-                        .on_click(cx.listener(|s, _, _, cx| s.refresh_providers(cx))),
-                ),
+                row()
+                    .justify_between()
+                    .items_center()
+                    .gap_3()
+                    .child(col().gap_0p5().child(heading("供应商")).child(
+                        hint("管理本地 CLI 供应商、账号额度与 Pi 中转站自定义模型。", cx).text_xs(),
+                    ))
+                    .child(
+                        Button::new("refresh-providers")
+                            .small()
+                            .ghost()
+                            .icon(IconName::RefreshCw)
+                            .loading(checking)
+                            .disabled(checking)
+                            .label("刷新全部")
+                            .accessibility_label("刷新全部供应商状态")
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.reload_pi_relays();
+                                s.refresh_providers(cx);
+                            })),
+                    ),
             )
-            .children(Agent::ALL.map(|agent| self.provider_card(agent, cx)))
             .when_some(self.settings.error.as_ref(), |d, err| {
                 d.child(error_message("settings-error", err, cx))
             })
+            .child(
+                row()
+                    .items_start()
+                    .gap_4()
+                    .w_full()
+                    .child(col().w(px(236.)).flex_shrink_0().gap_1p5().children(
+                        Agent::ALL.map(|agent| self.provider_rail_item(agent, &surfaces, cx)),
+                    ))
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_4()
+                            .child(self.provider_detail_panel(selected, &surfaces, window, cx)),
+                    ),
+            )
+    }
+
+    fn provider_rail_item(
+        &self,
+        agent: Agent,
+        surfaces: &Surfaces,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let card = &self.settings.provider_cards[agent as usize];
+        let status = card.status.as_ref();
+        let installation = status.map(|info| info.installation);
+        let signed_in = status.and_then(|info| info.signed_in);
+        let enabled = self.settings.provider_enabled(agent);
+        let active = self.settings.selected_provider == agent;
+
+        let (dot_color, status_text): (Hsla, String) = if let Some(action) = card.action {
+            (cx.theme().ring, format!("正在{}…", action.label()))
+        } else if installation.is_none() && card.checking {
+            (surfaces.soft, "检测中…".into())
+        } else if installation == Some(Installation::Missing) {
+            (surfaces.soft, "未安装".into())
+        } else if signed_in == Some(true) {
+            (cx.theme().success, "已就绪".into())
+        } else if signed_in == Some(false) {
+            (cx.theme().warning, "未登录".into())
+        } else {
+            (surfaces.soft, "待检测".into())
+        };
+
+        let pi_relay_count = if agent == Agent::PiChat {
+            self.settings.pi_relays.providers.len()
+        } else {
+            0
+        };
+
+        Button::new(("provider-nav", agent as usize))
+            .ghost()
+            .w_full()
+            .h(px(58.))
+            .px_3()
+            .rounded(px(12.))
+            .cursor_pointer()
+            .border_1()
+            .border_color(if active {
+                surfaces.accent_edge
+            } else {
+                transparent_black()
+            })
+            .when(active, |b| b.bg(surfaces.tint))
+            .accessibility_label(format!("选择供应商 {}", agent.name()))
+            .child(
+                row()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap_2p5()
+                    .child(
+                        row()
+                            .justify_center()
+                            .items_center()
+                            .flex_shrink_0()
+                            .size(px(32.))
+                            .rounded(px(9.))
+                            .bg(if active { surfaces.card } else { surfaces.over })
+                            .when(!enabled, |tile| tile.opacity(0.5))
+                            .child(agent_icon(agent, cx).with_size(px(18.))),
+                    )
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                row()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_sm()
+                                            .when(active, |d| d.font_weight(FontWeight::MEDIUM))
+                                            .when(!enabled, |d| d.text_color(surfaces.soft))
+                                            .child(agent.name()),
+                                    )
+                                    .when(!enabled, |r| {
+                                        r.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(px(10.))
+                                                .text_color(surfaces.soft)
+                                                .bg(surfaces.over)
+                                                .rounded(px(5.))
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .child("已停用"),
+                                        )
+                                    })
+                                    .when(enabled && pi_relay_count > 0, |r| {
+                                        r.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(px(10.))
+                                                .text_color(cx.theme().ring)
+                                                .bg(surfaces.tint)
+                                                .rounded(px(5.))
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .child(format!("{pi_relay_count} 中转")),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .size(px(6.))
+                                            .rounded_full()
+                                            .flex_shrink_0()
+                                            .bg(dot_color),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(surfaces.soft)
+                                            .child(status_text),
+                                    ),
+                            ),
+                    ),
+            )
+            .on_click(cx.listener(move |s, _, _, cx| {
+                if s.settings.selected_provider != agent {
+                    s.close_provider_terminal(true, None, cx);
+                }
+                s.settings.selected_provider = agent;
+                if agent == Agent::PiChat && !s.settings.pi_relays.loaded {
+                    s.reload_pi_relays();
+                } else if agent == Agent::CodexChat
+                    && !s
+                        .ui_state
+                        .known_models
+                        .contains_key(provider_config_key(Agent::CodexChat))
+                {
+                    s.probe_codex_models(cx);
+                }
+                cx.notify();
+            }))
     }
 
     fn provider_menu(
@@ -1412,11 +1881,18 @@ impl Workspace {
             })
     }
 
-    fn provider_card(&self, agent: Agent, cx: &Context<Self>) -> Div {
+    fn provider_detail_panel(
+        &self,
+        agent: Agent,
+        surfaces: &Surfaces,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let card = &self.settings.provider_cards[agent as usize];
         let status = card.status.as_ref();
         let installation = status.map(|info| info.installation);
         let signed_in = status.and_then(|info| info.signed_in);
+        let enabled = self.settings.provider_enabled(agent);
         let identity = match installation {
             None => {
                 if agent.supports_quota() {
@@ -1425,7 +1901,7 @@ impl Workspace {
                     "正在检测本地 CLI 状态…"
                 }
             }
-            Some(Installation::Missing) => "尚未安装 CLI",
+            Some(Installation::Missing) => "尚未安装本地 CLI",
             Some(_) => match signed_in {
                 Some(true) => status
                     .and_then(|info| info.identity.as_ref().map(providers::Identity::label))
@@ -1433,46 +1909,67 @@ impl Workspace {
                 Some(false) => match agent {
                     Agent::OpenCodeChat => "已安装 · 点击登录配置模型（opencode auth login）",
                     Agent::CodeBuddyChat => "已安装 · 点击登录并在终端输入 /login",
-                    Agent::PiChat => "已安装 · 点击登录并在终端输入 /login（支持 DeepSeek 等模型）",
+                    Agent::PiChat => {
+                        "已安装 · 可在下方直接添加中转站，或通过终端 /login 登录官方模型源"
+                    }
                     _ => "已安装 · 尚未登录",
                 },
                 None => "已安装 · 无法确认登录状态",
             },
         }
         .to_owned();
+        let protocol_tag = match agent {
+            Agent::AntigravityChat => "Antigravity CLI",
+            Agent::CodexChat => "Codex App Server",
+            Agent::OpenCodeChat => "ACP · opencode",
+            Agent::CodeBuddyChat => "ACP · codebuddy",
+            Agent::PiChat => "RPC · pi",
+        };
         let disabled = card.checking || card.action.is_some();
-        let surfaces = Surfaces::new(cx);
-        col()
+
+        let hero = col()
             .w_full()
             .rounded(px(16.))
             .border_1()
             .border_color(surfaces.line)
             .bg(surfaces.card)
-            .px_4()
-            .py_3()
+            .p_5()
             .gap_3()
             .child(
                 row()
                     .gap_3()
+                    .items_center()
                     .child(
                         row()
                             .justify_center()
+                            .items_center()
                             .flex_shrink_0()
-                            .size(px(42.))
-                            .rounded(px(12.))
+                            .size(px(46.))
+                            .rounded(px(13.))
                             .bg(surfaces.tint)
-                            .child(agent_icon(agent, cx).with_size(px(23.))),
+                            .child(agent_icon(agent, cx).with_size(px(25.))),
                     )
                     .child(
                         col()
                             .flex_1()
                             .min_w_0()
-                            .gap_0p5()
+                            .gap_1()
                             .child(
                                 row()
                                     .gap_2()
                                     .flex_wrap()
+                                    .items_center()
                                     .child(heading(agent.name()).text_base())
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(surfaces.soft)
+                                            .bg(surfaces.over)
+                                            .rounded(px(6.))
+                                            .px_2()
+                                            .py_0p5()
+                                            .child(protocol_tag),
+                                    )
                                     .when_some(
                                         status.and_then(|info| info.plan.as_ref()),
                                         |row, plan| {
@@ -1492,6 +1989,7 @@ impl Workspace {
                             .child(
                                 row()
                                     .gap_1p5()
+                                    .items_center()
                                     .when(signed_in == Some(true), |row| {
                                         row.child(dot(true, cx).flex_shrink_0())
                                     })
@@ -1504,111 +2002,103 @@ impl Workspace {
                                     ),
                             ),
                     )
-                    .when_some(installation, |row, installation| {
-                        let action = if installation == Installation::Missing {
-                            Some(Action::Install)
-                        } else if signed_in != Some(true) {
-                            Some(Action::Login)
-                        } else {
-                            None
-                        };
-                        row.when_some(action, |row, action| {
-                            row.child(
-                                Button::new((agent.name(), action as usize))
-                                    .small()
-                                    .primary()
+                    .child(
+                        row()
+                            .gap_2()
+                            .items_center()
+                            .flex_shrink_0()
+                            .when_some(installation, |row, installation| {
+                                let action = if installation == Installation::Missing {
+                                    Some(Action::Install)
+                                } else if signed_in != Some(true) {
+                                    Some(Action::Login)
+                                } else {
+                                    None
+                                };
+                                row.when_some(action, |row, action| {
+                                    let cta_label = if agent == Agent::PiChat
+                                        && action == Action::Login
+                                    {
+                                        "终端登录"
+                                    } else {
+                                        action.label()
+                                    };
+                                    row.child(
+                                        Button::new((agent.name(), action as usize))
+                                            .small()
+                                            .primary()
+                                            .rounded(px(8.))
+                                            .label(cta_label)
+                                            .accessibility_label(format!(
+                                                "{cta_label} {}",
+                                                agent.name()
+                                            ))
+                                            .disabled(disabled)
+                                            .on_click(cx.listener(move |s, _, w, cx| {
+                                                s.request_provider_action(agent, action, w, cx)
+                                            })),
+                                    )
+                                })
+                            })
+                            .child(
+                                Button::new(("provider-refresh-one", agent as usize))
+                                    .ghost()
+                                    .size(px(30.))
                                     .rounded(px(8.))
-                                    .label(action.label())
-                                    .accessibility_label(format!(
-                                        "{} {}",
-                                        action.label(),
-                                        agent.name()
-                                    ))
+                                    .icon(IconName::RefreshCw)
+                                    .loading(card.checking)
                                     .disabled(disabled)
-                                    .on_click(cx.listener(move |s, _, w, cx| {
-                                        s.request_provider_action(agent, action, w, cx)
+                                    .accessibility_label(format!("刷新 {} 状态", agent.name()))
+                                    .tooltip("刷新当前供应商状态")
+                                    .on_click(cx.listener(move |s, _, _, cx| {
+                                        if agent == Agent::PiChat {
+                                            s.reload_pi_relays();
+                                        }
+                                        s.run_provider_action(agent, None, cx);
                                     })),
                             )
-                        })
-                    })
-                    .child(
-                        Switch::new(("enable-provider", agent as usize))
-                            .accessibility_label(format!("启用 {}", agent.name()))
-                            .checked(self.settings.provider_enabled(agent))
-                            .on_click(cx.listener(move |s, on: &bool, _, cx| {
-                                s.toggle_provider(agent, *on, cx)
-                            })),
-                    )
-                    .when(
-                        installation.is_some_and(|kind| kind != Installation::Missing),
-                        |row| {
-                            row.child(Self::provider_menu(
-                                agent,
-                                installation,
-                                signed_in,
-                                disabled,
-                                cx,
-                            ))
-                        },
+                            .child(
+                                Switch::new(("enable-provider", agent as usize))
+                                    .accessibility_label(format!("启用 {}", agent.name()))
+                                    .checked(enabled)
+                                    .on_click(cx.listener(move |s, on: &bool, _, cx| {
+                                        s.toggle_provider(agent, *on, cx)
+                                    })),
+                            )
+                            .when(
+                                installation.is_some_and(|kind| kind != Installation::Missing),
+                                |row| {
+                                    row.child(Self::provider_menu(
+                                        agent,
+                                        installation,
+                                        signed_in,
+                                        disabled,
+                                        cx,
+                                    ))
+                                },
+                            ),
                     ),
             )
-            .when(agent.supports_quota() && status.is_none() && card.checking, |d| {
-                d.child(usage_placeholder(agent, cx))
-            })
-            .when_some(
-                status.filter(|info| agent.supports_quota() && info.signed_in == Some(true)),
-                |d, info| d.child(provider_usage(agent, info, card, disabled, cx)),
-            )
-            .when_some(
-                (status.is_some() && !agent.supports_quota() && signed_in != Some(true)).then(|| {
-                    let missing = installation == Some(Installation::Missing);
-                    match (agent, missing) {
-                        (Agent::OpenCodeChat, true) => {
-                            "通过标准 ACP（opencode acp）接入多模型，可点击「安装」一键全局安装 opencode-ai。"
-                        }
-                        (Agent::OpenCodeChat, false) => {
-                            "点击「登录」或在终端运行 opencode auth login 配置模型源后即可使用。"
-                        }
-                        (Agent::CodeBuddyChat, true) => {
-                            "通过标准 ACP（codebuddy --acp）接入腾讯 CodeBuddy，可点击「安装」全局安装 @tencent-ai/codebuddy-code。"
-                        }
-                        (Agent::CodeBuddyChat, false) => {
-                            "点击「登录」并在终端输入 /login 完成认证后即可使用。"
-                        }
-                        (Agent::PiChat, true) => {
-                            "通过 Pi RPC（pi --mode rpc）接入 DeepSeek 及多模型，可点击「安装」全局安装 @mariozechner/pi-coding-agent。"
-                        }
-                        (Agent::PiChat, false) => {
-                            "点击「登录」并在终端输入 /login 配置 DeepSeek 等模型源，或设置 DEEPSEEK_API_KEY 环境变量后即可使用。"
-                        }
-                        _ => "",
-                    }
-                })
-                .filter(|note| !note.is_empty()),
-                |card, note| {
-                    card.child(
-                        div()
-                            .border_t_1()
-                            .border_color(surfaces.line)
-                            .pt_2p5()
-                            .child(hint(note, cx)),
-                    )
-                },
-            )
             .when_some(card.action, |d, action| {
-                d.child(hint(
-                    if action == Action::Login {
-                        if agent.supports_quota() {
-                            "请在供应商打开的浏览器中完成登录。".into()
-                        } else {
-                            "请在弹出的终端窗口中完成登录配置，认证成功后将自动关闭终端并刷新状态。"
-                                .into()
-                        }
-                    } else {
-                        format!("正在{}…", action.label())
-                    },
-                    cx,
-                ))
+                d.child(
+                    div()
+                        .border_t_1()
+                        .border_color(surfaces.line)
+                        .pt_2p5()
+                        .child(hint(
+                            if action == Action::Login {
+                                if agent.supports_quota() {
+                                    "请在供应商打开的浏览器中完成登录。".into()
+                                } else {
+                                    "请在弹出的终端窗口中完成登录配置，认证成功后将自动关闭终端并刷新状态。"
+                                        .into()
+                                }
+                            } else {
+                                format!("正在{}…", action.label())
+                            },
+                            cx,
+                        )),
+                )
             })
             .when_some(card.feedback.as_ref(), |d, result| match result {
                 Ok(message) => d.child(hint(message.clone(), cx)),
@@ -1623,6 +2113,516 @@ impl Workspace {
                     error,
                     cx,
                 )),
+            });
+
+        let mut panel = col().w_full().gap_4().child(hero);
+
+        if agent.supports_quota() {
+            if status.is_none() && card.checking {
+                panel = panel.child(
+                    col()
+                        .w_full()
+                        .rounded(px(16.))
+                        .border_1()
+                        .border_color(surfaces.line)
+                        .bg(surfaces.card)
+                        .p_5()
+                        .gap_3()
+                        .child(heading("账号额度").text_base())
+                        .child(usage_placeholder(agent, cx)),
+                );
+            } else if let Some(info) = status.filter(|info| info.signed_in == Some(true)) {
+                panel = panel.child(
+                    col()
+                        .w_full()
+                        .rounded(px(16.))
+                        .border_1()
+                        .border_color(surfaces.line)
+                        .bg(surfaces.card)
+                        .p_5()
+                        .gap_3()
+                        .child(heading("账号额度").text_base())
+                        .child(provider_usage(agent, info, card, disabled, cx)),
+                );
+            }
+            panel = panel.child(self.provider_default_model_card(agent, surfaces, cx));
+            if status.is_some_and(|info| info.signed_in != Some(true)) {
+                panel = panel.child(self.provider_setup_card(
+                    agent,
+                    installation,
+                    surfaces,
+                    window,
+                    cx,
+                ));
+            }
+        } else if agent == Agent::PiChat {
+            panel = panel.child(self.provider_default_model_card(agent, surfaces, cx));
+            panel = panel.child(self.pi_relays_section(cx));
+            panel =
+                panel.child(self.provider_setup_card(agent, installation, surfaces, window, cx));
+        } else {
+            panel = panel.child(self.provider_default_model_card(agent, surfaces, cx));
+            panel =
+                panel.child(self.provider_setup_card(agent, installation, surfaces, window, cx));
+        }
+
+        panel
+    }
+
+    fn provider_default_model_card(
+        &self,
+        agent: Agent,
+        surfaces: &Surfaces,
+        cx: &Context<Self>,
+    ) -> Div {
+        let key = provider_config_key(agent);
+        let choices = self
+            .ui_state
+            .known_models
+            .get(key)
+            .cloned()
+            .unwrap_or_default();
+        let current_val = self
+            .settings
+            .chat_defaults
+            .default_model(agent)
+            .map(str::to_owned);
+        let current_label = match &current_val {
+            None => "跟随供应商默认".to_owned(),
+            Some(val) => choices
+                .iter()
+                .find(|c| c.value.eq_ignore_ascii_case(val))
+                .map_or_else(|| val.clone(), |c| c.name.clone()),
+        };
+        let tip_label = current_label.clone();
+        let weak_model = cx.weak_entity();
+        let is_codex = agent == Agent::CodexChat;
+        let probing_codex = is_codex && self.settings.codex_models_probing;
+        let can_refresh_codex = is_codex && self.settings.can_probe_provider(Agent::CodexChat);
+
+        let dropdown_label = if probing_codex && choices.is_empty() && current_val.is_none() {
+            "读取模型列表中…".to_owned()
+        } else {
+            current_label
+        };
+        let dropdown_choices = choices.clone();
+        let current_val_menu = current_val.clone();
+        let dropdown = Button::new(SharedString::from(format!("settings-model-{key}")))
+            .min_w(px(176.))
+            .max_w(px(240.))
+            .h(px(32.))
+            .bg(cx.theme().secondary)
+            .border_color(cx.theme().input)
+            .dropdown_caret(true)
+            .tooltip(tip_label)
+            .accessibility_label(format!("{} 默认模型 · {dropdown_label}", agent.name()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_left()
+                    .child(dropdown_label),
+            )
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+                let weak_reset = weak_model.clone();
+                menu = menu.item(
+                    PopupMenuItem::new("跟随供应商默认")
+                        .checked(current_val_menu.is_none())
+                        .on_click(move |_, _, cx| {
+                            let _ = weak_reset.update(cx, |s, cx| {
+                                let mut next = s.settings.chat_defaults.clone();
+                                next.set_default_model(agent, None);
+                                s.update_chat_defaults(next, cx);
+                            });
+                        }),
+                );
+                if dropdown_choices.is_empty() {
+                    menu = menu.separator().label(if is_codex {
+                        "点击刷新按钮或新建一次 Codex 会话以载入模型"
+                    } else {
+                        "打开一次该供应商会话后将自动载入可选模型"
+                    });
+                } else {
+                    menu = menu.separator();
+                    for choice in &dropdown_choices {
+                        let weak = weak_model.clone();
+                        let value = choice.value.clone();
+                        let checked = current_val_menu
+                            .as_deref()
+                            .is_some_and(|v| v.eq_ignore_ascii_case(&value));
+                        menu = menu.item(
+                            PopupMenuItem::new(choice.name.clone())
+                                .checked(checked)
+                                .on_click(move |_, _, cx| {
+                                    let _ = weak.update(cx, |s, cx| {
+                                        let mut next = s.settings.chat_defaults.clone();
+                                        next.set_default_model(agent, Some(value.clone()));
+                                        s.update_chat_defaults(next, cx);
+                                    });
+                                }),
+                        );
+                    }
+                }
+                menu
+            });
+
+        let right_controls = row()
+            .gap_1p5()
+            .items_center()
+            .flex_shrink_0()
+            .when(is_codex, |r| {
+                r.child(
+                    Button::new("settings-refresh-codex-models")
+                        .ghost()
+                        .icon(IconName::RefreshCw)
+                        .size(px(30.))
+                        .rounded(px(8.))
+                        .loading(probing_codex)
+                        .tooltip("刷新 Codex 可选模型列表")
+                        .accessibility_label("刷新 Codex 可选模型列表")
+                        .disabled(probing_codex || !can_refresh_codex)
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.probe_codex_models(cx);
+                        })),
+                )
+            })
+            .child(dropdown);
+
+        let subtitle = if choices.is_empty() {
+            if is_codex {
+                "尚未缓存模型列表，可点击刷新按钮获取"
+            } else {
+                "打开一次该供应商会话后自动载入可选模型"
+            }
+        } else {
+            "新建该供应商会话时自动切换为所选模型"
+        };
+
+        col()
+            .w_full()
+            .rounded(px(16.))
+            .border_1()
+            .border_color(surfaces.line)
+            .bg(surfaces.card)
+            .p_5()
+            .child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap_4()
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(heading("默认模型").text_base())
+                            .child(hint(subtitle, cx).text_sm()),
+                    )
+                    .child(right_controls),
+            )
+    }
+
+    fn provider_setup_card(
+        &self,
+        agent: Agent,
+        installation: Option<Installation>,
+        surfaces: &Surfaces,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let missing = installation == Some(Installation::Missing);
+        let (title, summary) = match (agent, missing) {
+            (Agent::AntigravityChat, true) => (
+                "安装与登录说明",
+                "Antigravity 提供 Gemini / Claude 等多模型代理能力。点击右上角「安装」即可安装本机 CLI 并登录账号。",
+            ),
+            (Agent::AntigravityChat, false) => (
+                "登录说明",
+                "本机 CLI 已就绪，点击右上角「登录」在浏览器中完成 Google 账号授权后，即可查看额度并创建 Antigravity 会话。",
+            ),
+            (Agent::CodexChat, true) => (
+                "安装与登录说明",
+                "Codex 通过 App Server 提供 GPT / Codex 系列模型与原生子代理能力。点击右上角「安装」即可安装。",
+            ),
+            (Agent::CodexChat, false) => (
+                "登录说明",
+                "本机 Codex CLI 已安装，点击右上角「登录」完成 ChatGPT 账号授权后即可查看额度并使用。",
+            ),
+            (Agent::OpenCodeChat, true) => (
+                "接入说明",
+                "通过标准 ACP（opencode acp）接入多模型源。点击右上角「安装」或下方命令即可在内置终端安装 opencode-ai。",
+            ),
+            (Agent::OpenCodeChat, false) => (
+                "接入与模型源",
+                "已检测到 OpenCode CLI。点击下方命令即可直接用已配置的终端在此登录管理内置模型源。",
+            ),
+            (Agent::CodeBuddyChat, true) => (
+                "接入说明",
+                "通过标准 ACP（codebuddy --acp）接入腾讯 CodeBuddy。点击右上角「安装」或下方命令即可在内置终端安装官方 CLI。",
+            ),
+            (Agent::CodeBuddyChat, false) => (
+                "接入与认证说明",
+                "已检测到 CodeBuddy CLI。点击下方命令即可直接用已配置的终端启动，并输入 /login 完成认证。",
+            ),
+            (Agent::PiChat, true) => (
+                "Pi CLI 与内置登录",
+                "通过 Pi RPC（pi --mode rpc）接入 DeepSeek、Anthropic、OpenAI 及上方自定义中转站。请先点击右上角「安装」或下方命令安装 Pi CLI。",
+            ),
+            (Agent::PiChat, false) => (
+                "Pi CLI 与内置登录",
+                "除上方中转站外，Pi 也支持通过下方内置终端运行 /login 登录官方模型源，或直接读取 DEEPSEEK_API_KEY 等系统环境变量。保存中转站后，下次新建或切换 Pi 会话时将自动加载新模型。",
+            ),
+        };
+        let command_spec = provider_setup_command_spec(agent, missing);
+        let active_terminal = self
+            .settings
+            .provider_terminal
+            .active
+            .as_ref()
+            .filter(|active| active.agent == agent);
+        let configured_shell_label = self
+            .settings
+            .resolve_terminal_shell()
+            .map(|shell| shell.tab_title)
+            .unwrap_or_else(|| self.settings.general.terminal_shell.tab_title());
+
+        let mono = self.settings.appearance.resolved_mono_font().to_owned();
+        col()
+            .w_full()
+            .rounded(px(16.))
+            .border_1()
+            .border_color(surfaces.line)
+            .bg(surfaces.card)
+            .p_5()
+            .gap_3()
+            .child(heading(title).text_sm())
+            .child(hint(summary, cx).text_sm())
+            .when_some(command_spec, |card, (display_cmd, run_cmd, tip_hint)| {
+                let running_this = active_terminal.is_some();
+                let run_tooltip = format!("点击使用 {configured_shell_label} 直接在此运行");
+                card.child(
+                    div()
+                        .id(("provider-run-cmd", agent as usize))
+                        .w_full()
+                        .cursor_pointer()
+                        .rounded(px(10.))
+                        .bg(surfaces.content)
+                        .border_1()
+                        .border_color(if running_this {
+                            surfaces.accent_edge
+                        } else {
+                            surfaces.line
+                        })
+                        .hover(|d| d.border_color(surfaces.accent_edge).bg(surfaces.tint))
+                        .px_3()
+                        .py_2()
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(run_tooltip.clone()).build(window, cx)
+                        })
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            s.open_provider_terminal(agent, run_cmd, tip_hint, w, cx);
+                        }))
+                        .child(
+                            row()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .child(
+                                    row()
+                                        .items_center()
+                                        .gap_2()
+                                        .min_w_0()
+                                        .child(
+                                            Icon::new(gpui::assets::IconName::Terminal)
+                                                .xsmall()
+                                                .text_color(if running_this {
+                                                    cx.theme().ring
+                                                } else {
+                                                    surfaces.soft
+                                                })
+                                                .flex_shrink_0(),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(mono.clone())
+                                                .text_xs()
+                                                .text_color(if running_this {
+                                                    cx.theme().foreground
+                                                } else {
+                                                    surfaces.soft
+                                                })
+                                                .truncate()
+                                                .child(display_cmd),
+                                        ),
+                                )
+                                .child(
+                                    row()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .flex_shrink_0()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(if running_this {
+                                                    cx.theme().ring
+                                                } else {
+                                                    surfaces.soft
+                                                })
+                                                .child(if running_this {
+                                                    format!("重新在 {configured_shell_label} 运行")
+                                                } else {
+                                                    format!("在 {configured_shell_label} 运行")
+                                                }),
+                                        )
+                                        .child(
+                                            Icon::new(gpui::assets::IconName::CornerDownLeft)
+                                                .xsmall()
+                                                .text_color(if running_this {
+                                                    cx.theme().ring
+                                                } else {
+                                                    surfaces.soft
+                                                }),
+                                        ),
+                                ),
+                        ),
+                )
+            })
+            .when_some(active_terminal, |card, active| {
+                let is_running = matches!(active.updates.status, TerminalStatus::Running);
+                let dot_color = if is_running {
+                    cx.theme().success
+                } else {
+                    surfaces.soft
+                };
+                let rerun_cmd = active.command.clone();
+                let rerun_hint = active.hint;
+                let shell_name = active.session.shell_name.clone();
+                let status_label = match &active.updates.status {
+                    TerminalStatus::Starting => "启动中…",
+                    TerminalStatus::Running => "运行中",
+                    TerminalStatus::Exited(_) => "已退出",
+                };
+                let grid = self.render_terminal_grid(
+                    TerminalTarget::Provider,
+                    "provider-inline-terminal",
+                    &active.session,
+                    &active.updates,
+                    window,
+                    cx,
+                );
+                card.child(
+                    col()
+                        .w_full()
+                        .rounded(px(12.))
+                        .border_1()
+                        .border_color(surfaces.line)
+                        .bg(surfaces.terminal)
+                        .overflow_hidden()
+                        .child(
+                            row()
+                                .w_full()
+                                .h(px(34.))
+                                .px_3()
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .bg(surfaces.content)
+                                .border_b_1()
+                                .border_color(surfaces.line)
+                                .child(
+                                    row()
+                                        .items_center()
+                                        .gap_2()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .size(px(6.))
+                                                .rounded_full()
+                                                .flex_shrink_0()
+                                                .bg(dot_color),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(cx.theme().foreground)
+                                                .flex_shrink_0()
+                                                .child(shell_name),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(surfaces.soft)
+                                                .flex_shrink_0()
+                                                .child(status_label),
+                                        )
+                                        .when_some(active.hint, |r, tip| {
+                                            r.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(surfaces.soft)
+                                                    .truncate()
+                                                    .child(format!("· {tip}")),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    row()
+                                        .items_center()
+                                        .gap_1()
+                                        .flex_shrink_0()
+                                        .child(
+                                            Button::new("provider-inline-terminal-refresh")
+                                                .ghost()
+                                                .xsmall()
+                                                .rounded(px(6.))
+                                                .icon(IconName::RefreshCw)
+                                                .tooltip("刷新当前供应商登录状态")
+                                                .accessibility_label("刷新当前供应商登录状态")
+                                                .on_click(cx.listener(move |s, _, _, cx| {
+                                                    if agent == Agent::PiChat {
+                                                        s.reload_pi_relays();
+                                                    }
+                                                    s.run_provider_action(agent, None, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("provider-inline-terminal-rerun")
+                                                .ghost()
+                                                .xsmall()
+                                                .rounded(px(6.))
+                                                .icon(gpui::assets::IconName::RotateCcw)
+                                                .tooltip("重新启动终端并运行")
+                                                .accessibility_label("重新启动终端并运行")
+                                                .on_click(cx.listener(move |s, _, w, cx| {
+                                                    s.open_provider_terminal(
+                                                        agent,
+                                                        rerun_cmd.clone(),
+                                                        rerun_hint,
+                                                        w,
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("provider-inline-terminal-close")
+                                                .ghost()
+                                                .xsmall()
+                                                .rounded(px(6.))
+                                                .icon(gpui::assets::IconName::X)
+                                                .tooltip("关闭终端并刷新状态")
+                                                .accessibility_label("关闭终端并刷新状态")
+                                                .on_click(cx.listener(|s, _, w, cx| {
+                                                    s.close_provider_terminal(true, Some(w), cx);
+                                                })),
+                                        ),
+                                ),
+                        )
+                        .child(col().w_full().h(px(340.)).child(grid)),
+                )
             })
     }
 }
@@ -1685,14 +2685,8 @@ mod tests {
             resets: Vec::new(),
         };
         let utc1 = utc0 + ChronoDuration::minutes(5);
-        let update = apply_probe_status(
-            &mut card,
-            Agent::CodexChat,
-            timeout_status,
-            None,
-            t0,
-            utc1,
-        );
+        let update =
+            apply_probe_status(&mut card, Agent::CodexChat, timeout_status, None, t0, utc1);
         assert_eq!(update, QuotaCacheUpdate::None);
         assert!(card.is_dimmed());
         assert!(card.stale);
@@ -1766,9 +2760,18 @@ mod tests {
     #[test]
     fn formats_relative_times_and_expired_reset_windows() {
         let now = chrono::DateTime::from_timestamp(1_765_000_000, 0).unwrap();
-        assert_eq!(format_relative_updated(now - ChronoDuration::seconds(30), now), "刚刚更新");
-        assert_eq!(format_relative_updated(now - ChronoDuration::minutes(4), now), "4 分钟前");
-        assert_eq!(format_relative_updated(now - ChronoDuration::hours(2), now), "2 小时前");
+        assert_eq!(
+            format_relative_updated(now - ChronoDuration::seconds(30), now),
+            "刚刚更新"
+        );
+        assert_eq!(
+            format_relative_updated(now - ChronoDuration::minutes(4), now),
+            "4 分钟前"
+        );
+        assert_eq!(
+            format_relative_updated(now - ChronoDuration::hours(2), now),
+            "2 小时前"
+        );
         assert_eq!(
             format_stale_age(Some(now - ChronoDuration::minutes(7)), now),
             "刷新失败，显示 7 分钟前数据"
@@ -1781,5 +2784,50 @@ mod tests {
 
         let (label_idle, _) = format_quota_reset(past, now, true, false, false);
         assert_eq!(label_idle, "已到期");
+    }
+
+    #[test]
+    fn quota_popover_max_body_height_scales_with_viewport() {
+        assert_eq!(super::Workspace::quota_popover_max_body_height(300.), 240.);
+        assert_eq!(super::Workspace::quota_popover_max_body_height(560.), 456.);
+        assert_eq!(super::Workspace::quota_popover_max_body_height(664.), 560.);
+        assert_eq!(super::Workspace::quota_popover_max_body_height(900.), 560.);
+    }
+
+    #[test]
+    fn inline_provider_terminal_maps_setup_and_auth_commands() {
+        assert_eq!(
+            super::provider_setup_command_spec(Agent::OpenCodeChat, false),
+            Some(("opencode auth login", "opencode auth login", None))
+        );
+        assert_eq!(
+            super::provider_setup_command_spec(Agent::OpenCodeChat, true),
+            Some(("npm i -g opencode-ai", "npm i -g opencode-ai", None))
+        );
+        assert_eq!(
+            super::provider_setup_command_spec(Agent::CodeBuddyChat, false).map(|(d, c, _)| (d, c)),
+            Some(("codebuddy  →  /login", "codebuddy"))
+        );
+        assert_eq!(
+            super::provider_setup_command_spec(Agent::PiChat, false).map(|(d, c, _)| (d, c)),
+            Some(("pi  →  /login", "pi"))
+        );
+        assert_eq!(
+            super::provider_setup_command_spec(Agent::CodexChat, false),
+            None
+        );
+
+        assert_eq!(
+            super::provider_terminal_action_spec(Agent::OpenCodeChat, super::Action::Login),
+            Some(("opencode auth login", None))
+        );
+        assert_eq!(
+            super::provider_terminal_action_spec(Agent::OpenCodeChat, super::Action::Logout),
+            Some(("opencode auth logout", None))
+        );
+        assert_eq!(
+            super::provider_terminal_action_spec(Agent::CodexChat, super::Action::Login),
+            None
+        );
     }
 }

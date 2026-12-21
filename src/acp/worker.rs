@@ -151,6 +151,35 @@ impl Client {
             .detached
             .recv_timeout(deadline.saturating_duration_since(Instant::now()));
     }
+
+    #[cfg(test)]
+    pub(crate) fn test_client() -> (Self, TestInbox) {
+        let (requests, inbox) = async_channel::unbounded();
+        let (_ack, detached) = mpsc::channel();
+        (
+            Self {
+                id: Uuid::new_v4(),
+                requests,
+                detached,
+            },
+            TestInbox(inbox),
+        )
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct TestInbox(async_channel::Receiver<Request>);
+
+#[cfg(test)]
+impl TestInbox {
+    pub(crate) fn try_recv_input(&self) -> Option<Input> {
+        while let Ok(request) = self.0.try_recv() {
+            if let Request::Send(input, _) = request {
+                return Some(input);
+            }
+        }
+        None
+    }
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime> {

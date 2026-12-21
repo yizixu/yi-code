@@ -47,6 +47,89 @@ fn area_accent(area: Area, surfaces: &Surfaces) -> Hsla {
     }
 }
 
+const BRANCH_MENU_MAX_HEIGHT: f32 = 320.;
+const BRANCH_MENU_MIN_WIDTH: f32 = 220.;
+const BRANCH_MENU_MAX_WIDTH: f32 = 360.;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BranchMenuSections {
+    local: Vec<String>,
+    remote: Vec<crate::git::RemoteBranch>,
+}
+
+fn branch_menu_sections(
+    local_branches: &[String],
+    remote_branches: &[crate::git::RemoteBranch],
+) -> BranchMenuSections {
+    let local_set: HashSet<&str> = local_branches.iter().map(String::as_str).collect();
+    let mut seen_remote: HashSet<&str> = HashSet::new();
+    let remote = remote_branches
+        .iter()
+        .filter(|rb| {
+            !local_set.contains(rb.name.as_str()) && seen_remote.insert(rb.full_name.as_str())
+        })
+        .cloned()
+        .collect();
+    BranchMenuSections {
+        local: local_branches.to_vec(),
+        remote,
+    }
+}
+
+fn populate_review_branch_menu(
+    mut menu: PopupMenu,
+    current: &str,
+    sections: &BranchMenuSections,
+    on_local: impl Fn(String, &mut Window, &mut App) + Clone + 'static,
+    on_remote: impl Fn(String, &mut Window, &mut App) + Clone + 'static,
+    on_new: impl Fn(&mut Window, &mut App) + 'static,
+) -> PopupMenu {
+    menu = menu
+        .check_side(Side::Right)
+        .scrollable(true)
+        .min_w(px(BRANCH_MENU_MIN_WIDTH))
+        .max_w(px(BRANCH_MENU_MAX_WIDTH))
+        .max_h(px(BRANCH_MENU_MAX_HEIGHT));
+    if !sections.local.is_empty() {
+        menu = menu.label("本地分支");
+        for branch in &sections.local {
+            let is_current = branch == current;
+            let mut item = PopupMenuItem::new(branch.clone())
+                .icon(Asset::GitBranch)
+                .checked(is_current);
+            if !is_current {
+                let target = branch.clone();
+                let on_local = on_local.clone();
+                item = item.on_click(move |_, w, cx| on_local(target.clone(), w, cx));
+            }
+            menu = menu.item(item);
+        }
+    }
+    if !sections.remote.is_empty() {
+        if !sections.local.is_empty() {
+            menu = menu.separator();
+        }
+        menu = menu.label("远程分支");
+        for remote in &sections.remote {
+            let target = remote.full_name.clone();
+            let on_remote = on_remote.clone();
+            menu = menu.item(
+                PopupMenuItem::new(remote.full_name.clone())
+                    .icon(Asset::Globe)
+                    .on_click(move |_, w, cx| on_remote(target.clone(), w, cx)),
+            );
+        }
+    }
+    if !sections.local.is_empty() || !sections.remote.is_empty() {
+        menu = menu.separator();
+    }
+    menu.item(
+        PopupMenuItem::new("新建分支…")
+            .icon(Asset::Plus)
+            .on_click(move |_, w, cx| on_new(w, cx)),
+    )
+}
+
 impl Workspace {
     fn toggle_review_check(&mut self, file: Change, shift: bool, cx: &mut Context<Self>) {
         if shift
@@ -417,7 +500,7 @@ impl Workspace {
     ) -> impl IntoElement {
         let wid = wid.to_owned();
         let weak = cx.weak_entity();
-        let branches = self.view.branches.clone();
+        let sections = branch_menu_sections(&self.view.branches, &self.view.remote_branches);
         let current = self.view.branch.clone();
         let branch_label = if current.is_empty() {
             "分支".to_owned()
@@ -446,42 +529,48 @@ impl Workspace {
                     .child(div().max_w(px(96.)).truncate().child(branch_label))
                     .child(Icon::new(Asset::ChevronDown).with_size(px(11.))),
             )
-            .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
-                for branch in &branches {
-                    let is_current = branch == &current;
-                    let target = branch.clone();
-                    let wid = wid.clone();
-                    let weak = weak.clone();
-                    let mut item = PopupMenuItem::new(branch.clone()).checked(is_current);
-                    if !is_current {
-                        item = item.on_click(move |_, w, cx| {
-                            let _ = weak.update(cx, |s, cx| {
-                                s.click(
-                                    Click::Run(Command::CheckoutBranch(
-                                        wid.clone(),
-                                        target.clone(),
-                                        false,
-                                    )),
-                                    w,
-                                    cx,
-                                )
-                            });
-                        });
-                    }
-                    menu = menu.item(item);
-                }
-                if !branches.is_empty() {
-                    menu = menu.separator();
-                }
+            .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, _| {
+                let wid_local = wid.clone();
+                let weak_local = weak.clone();
+                let wid_remote = wid.clone();
+                let weak_remote = weak.clone();
                 let wid_new = wid.clone();
                 let weak_new = weak.clone();
-                menu.item(PopupMenuItem::new("新建分支…").icon(Asset::Plus).on_click(
-                    move |_, w, cx| {
+                populate_review_branch_menu(
+                    menu,
+                    &current,
+                    &sections,
+                    move |target, w, cx| {
+                        let _ = weak_local.update(cx, |s, cx| {
+                            s.click(
+                                Click::Run(Command::CheckoutBranch(
+                                    wid_local.clone(),
+                                    target,
+                                    false,
+                                )),
+                                w,
+                                cx,
+                            )
+                        });
+                    },
+                    move |target, w, cx| {
+                        let _ = weak_remote.update(cx, |s, cx| {
+                            s.click(
+                                Click::Run(Command::CheckoutRemoteBranch(
+                                    wid_remote.clone(),
+                                    target,
+                                )),
+                                w,
+                                cx,
+                            )
+                        });
+                    },
+                    move |w, cx| {
                         let _ = weak_new.update(cx, |s, cx| {
                             s.click(Click::Form(Form::NewBranch(wid_new.clone())), w, cx)
                         });
                     },
-                ))
+                )
             })
     }
 
@@ -608,6 +697,7 @@ impl Workspace {
         let v = &self.view;
         let has_staged = v.files.iter().any(|f| f.area == Area::Staged);
         let has_unstaged = v.files.iter().any(|f| f.area != Area::Staged);
+        let can_undo_commit = v.can_undo_commit;
         let workspace_id = workspace_id.map(str::to_owned);
         let selected_file = v.file.clone();
         let weak = cx.weak_entity();
@@ -701,17 +791,34 @@ impl Workspace {
                     }
                 }
                 if let Some(wid) = &workspace_id {
-                    let wid = wid.clone();
-                    let weak = weak.clone();
+                    let wid_commit = wid.clone();
+                    let weak_commit = weak.clone();
                     menu = menu.separator().item(
                         PopupMenuItem::new("提交")
                             .icon(Asset::GitCommitHorizontal)
                             .on_click(move |_, w, cx| {
-                                let _ = weak.update(cx, |s, cx| {
-                                    s.submit_review_commit(wid.clone(), w, cx);
+                                let _ = weak_commit.update(cx, |s, cx| {
+                                    s.submit_review_commit(wid_commit.clone(), w, cx);
                                 });
                             }),
                     );
+                    if can_undo_commit {
+                        let wid_undo = wid.clone();
+                        let weak_undo = weak.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new("撤销最近一次提交")
+                                .icon(Asset::Undo2)
+                                .on_click(move |_, w, cx| {
+                                    let _ = weak_undo.update(cx, |s, cx| {
+                                        s.click(
+                                            Click::Run(Command::UndoCommit(wid_undo.clone())),
+                                            w,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        );
+                    }
                 }
                 let weak_refresh = weak.clone();
                 menu.item(
@@ -750,18 +857,19 @@ impl Workspace {
             ));
         }
         let active_area = self.active_review_area();
-        let groups: Vec<(Area, Vec<(usize, &Change)>)> = [Area::Staged, Area::Working, Area::Untracked]
-            .into_iter()
-            .filter_map(|area| {
-                let items: Vec<(usize, &Change)> = v
-                    .files
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, f)| f.area == area)
-                    .collect();
-                (!items.is_empty()).then_some((area, items))
-            })
-            .collect();
+        let groups: Vec<(Area, Vec<(usize, &Change)>)> =
+            [Area::Staged, Area::Working, Area::Untracked]
+                .into_iter()
+                .filter_map(|area| {
+                    let items: Vec<(usize, &Change)> = v
+                        .files
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, f)| f.area == area)
+                        .collect();
+                    (!items.is_empty()).then_some((area, items))
+                })
+                .collect();
         let active_group = groups
             .iter()
             .find(|(area, _)| *area == active_area)
@@ -827,7 +935,11 @@ impl Workspace {
                                 row()
                                     .gap_1()
                                     .child(
-                                        div().size(px(6.)).rounded_full().flex_shrink_0().bg(accent),
+                                        div()
+                                            .size(px(6.))
+                                            .rounded_full()
+                                            .flex_shrink_0()
+                                            .bg(accent),
                                     )
                                     .child(
                                         div()
@@ -869,26 +981,27 @@ impl Workspace {
             let row_count = items.len();
             let item_indices: Vec<usize> = items.iter().map(|(i, _)| *i).collect();
             let wid = workspace_id.map(str::to_owned);
-            let file_list = uniform_list(
-                "git-files",
-                row_count,
-                cx.processor(move |s, range: std::ops::Range<usize>, _, cx| {
-                    let surfaces = Surfaces::for_mode(s.settings.appearance.frosted_glass, cx);
-                    range
-                        .filter_map(|slot| {
-                            let file_index = *item_indices.get(slot)?;
-                            let file = s.view.files.get(file_index)?;
-                            Some(div().w_full().h(px(34.)).px_1().py(px(1.)).child(
-                                s.review_file(file_index, file, wid.as_deref(), &surfaces, cx),
-                            ))
-                        })
-                        .collect()
-                }),
-            )
-            .track_scroll(&self.panels.file_scroll)
-            .size_full()
-            .min_h_0()
-            .min_w_0();
+            let file_list =
+                uniform_list(
+                    "git-files",
+                    row_count,
+                    cx.processor(move |s, range: std::ops::Range<usize>, _, cx| {
+                        let surfaces = Surfaces::for_mode(s.settings.appearance.frosted_glass, cx);
+                        range
+                            .filter_map(|slot| {
+                                let file_index = *item_indices.get(slot)?;
+                                let file = s.view.files.get(file_index)?;
+                                Some(div().w_full().h(px(34.)).px_1().py(px(1.)).child(
+                                    s.review_file(file_index, file, wid.as_deref(), &surfaces, cx),
+                                ))
+                            })
+                            .collect()
+                    }),
+                )
+                .track_scroll(&self.panels.file_scroll)
+                .size_full()
+                .min_h_0()
+                .min_w_0();
             let list_body = div()
                 .relative()
                 .w_full()
@@ -1240,7 +1353,17 @@ impl Workspace {
             .pb(px(if compact { 10. } else { 14. }))
             .gap(px(if compact { 6. } else { 8. }))
             .when(!v.head.is_empty(), |d| {
-                d.child(self.review_commit_history(surfaces, cx))
+                d.child(
+                    row()
+                        .w_full()
+                        .min_w_0()
+                        .items_center()
+                        .gap_1p5()
+                        .child(self.review_commit_history(surfaces, cx))
+                        .when(v.can_undo_commit, |r| {
+                            r.child(self.review_undo_commit_button(&wid, surfaces, cx))
+                        }),
+                )
             })
             .child(
                 col()
@@ -1328,6 +1451,63 @@ impl Workspace {
             )
     }
 
+    fn review_undo_commit_button(
+        &self,
+        wid: &str,
+        surfaces: &Surfaces,
+        cx: &Context<Self>,
+    ) -> Button {
+        let wid = wid.to_owned();
+        let undoing = matches!(self.pending_command, Some(PendingCommand::GitUndoCommit));
+        let disabled = self.is_processing() || self.tx.is_none();
+        Button::new("review-undo-commit")
+            .ghost()
+            .xsmall()
+            .flex_shrink_0()
+            .h(px(24.))
+            .px_2()
+            .rounded(px(7.))
+            .bg(surfaces.over)
+            .border_1()
+            .border_color(surfaces.line)
+            .disabled(disabled)
+            .tooltip(if undoing {
+                "正在撤销最近一次提交…"
+            } else {
+                "撤销最近一次未推送的提交（保留改动到暂存区并回填提交说明）"
+            })
+            .accessibility_label(if undoing {
+                "正在撤销提交"
+            } else {
+                "撤销提交"
+            })
+            .child(
+                row()
+                    .gap_1()
+                    .text_xs()
+                    .text_color(if undoing {
+                        cx.theme().ring
+                    } else {
+                        surfaces.soft
+                    })
+                    .child(if undoing {
+                        Spinner::new()
+                            .xsmall()
+                            .color(cx.theme().ring)
+                            .into_any_element()
+                    } else {
+                        Icon::new(Asset::Undo2)
+                            .with_size(px(12.))
+                            .text_color(surfaces.soft)
+                            .into_any_element()
+                    })
+                    .child(if undoing { "撤销中…" } else { "撤销提交" }),
+            )
+            .on_click(cx.listener(move |s, _, w, cx| {
+                s.click(Click::Run(Command::UndoCommit(wid.clone())), w, cx);
+            }))
+    }
+
     fn review_commit_history(&self, surfaces: &Surfaces, cx: &Context<Self>) -> Popover {
         let v = &self.view;
         let commits = v.commits.clone();
@@ -1344,11 +1524,13 @@ impl Workspace {
             .border_1()
             .border_color(line)
             .shadow(shadow)
+            .trigger_style(StyleRefinement::default().flex_1().min_w_0())
             .trigger(
                 Button::new("review-head")
                     .ghost()
                     .xsmall()
                     .w_full()
+                    .min_w_0()
                     .h(px(24.))
                     .px_1()
                     .rounded(px(6.))
@@ -1460,6 +1642,150 @@ impl Workspace {
             })
     }
 
+    fn show_review_file_menu(
+        &mut self,
+        file: Change,
+        workspace_id: Option<String>,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(work_dir) = self.view.work_dir.as_ref() else {
+            return;
+        };
+        if file.path.is_empty() {
+            return;
+        }
+        let full_path: Arc<std::path::Path> = work_dir.join(file.path.replace('/', "\\")).into();
+        let metadata = std::fs::metadata(&full_path).ok();
+        let is_file = metadata.as_ref().is_some_and(|m| m.is_file());
+        let is_dir = metadata.as_ref().is_some_and(|m| m.is_dir());
+        let is_staged = file.area == Area::Staged;
+        let busy = self.is_processing() || self.tx.is_none();
+        let workspace = cx.weak_entity();
+
+        self.show_menu_at(position, window, cx, move |mut menu| {
+            let mut has_leading = false;
+            if is_file {
+                let preview_ws = workspace.clone();
+                let preview_path = full_path.clone();
+                menu = menu.item(
+                    PopupMenuItem::new("预览文件")
+                        .icon(IconName::FileText)
+                        .on_click(move |_, window, cx| {
+                            let _ = preview_ws.update(cx, |s, cx| {
+                                s.click(Click::SideTab(SideTab::Files), window, cx);
+                                if let Some(tree) = &s.panels.files {
+                                    tree.update(cx, |tree, cx| {
+                                        tree.open_preview(preview_path.clone(), None, cx);
+                                    });
+                                }
+                            });
+                        }),
+                );
+                has_leading = true;
+            }
+            if let Some(wid) = workspace_id {
+                let stage_ws = workspace.clone();
+                let stage_wid = wid.clone();
+                let stage_file = file.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(if is_staged {
+                        "取消暂存"
+                    } else {
+                        "暂存此文件"
+                    })
+                    .icon(if is_staged { Asset::Minus } else { Asset::Plus })
+                    .disabled(busy)
+                    .on_click(move |_, window, cx| {
+                        let _ = stage_ws.update(cx, |s, cx| {
+                            s.click(
+                                Click::Run(Command::Stage(stage_wid.clone(), stage_file.clone())),
+                                window,
+                                cx,
+                            );
+                        });
+                    }),
+                );
+                if !is_staged {
+                    let discard_ws = workspace.clone();
+                    let discard_file = file.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new("丢弃改动")
+                            .icon(Asset::Undo2)
+                            .disabled(busy)
+                            .on_click(move |_, window, cx| {
+                                let _ = discard_ws.update(cx, |s, cx| {
+                                    s.click(
+                                        Click::Form(Form::DiscardFiles(
+                                            wid.clone(),
+                                            vec![discard_file.clone()],
+                                        )),
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }),
+                    );
+                }
+                has_leading = true;
+            }
+            if has_leading {
+                menu = menu.separator();
+            }
+
+            if is_file {
+                file_tree::file_menu(menu, &full_path)
+            } else if is_dir {
+                file_tree::folder_menu(menu, &full_path, None, None)
+            } else {
+                let copy_path = dunce::simplified(&full_path).display().to_string();
+                let mut menu = menu.item(
+                    PopupMenuItem::new("复制路径")
+                        .icon(Asset::Link)
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_path.clone()));
+                            notices::push_global_notice(
+                                notices::NoticeLevel::Success,
+                                "已复制路径到剪贴板",
+                                cx,
+                            );
+                        }),
+                );
+                if let Some(parent) = full_path
+                    .parent()
+                    .filter(|parent| parent.exists())
+                    .map(std::path::Path::to_path_buf)
+                {
+                    menu = menu.separator().item(
+                        PopupMenuItem::new("打开所在文件夹")
+                            .icon(Asset::FolderOpen)
+                            .on_click(move |_, window, cx| {
+                                let parent = parent.clone();
+                                let task = cx
+                                    .background_executor()
+                                    .spawn(async move { crate::file_preview::open_default(&parent) });
+                                window
+                                    .spawn(cx, async move |cx| {
+                                        if let Err(err) = task.await {
+                                            let _ = cx.update(|_, cx| {
+                                                notices::push_global_notice(
+                                                    notices::NoticeLevel::Error,
+                                                    format!("打开所在文件夹失败（{err:#}）"),
+                                                    cx,
+                                                );
+                                            });
+                                        }
+                                    })
+                                    .detach();
+                            }),
+                    );
+                }
+                menu
+            }
+        });
+    }
+
     fn review_file(
         &self,
         index: usize,
@@ -1471,6 +1797,8 @@ impl Workspace {
         let selected = self.view.file.as_ref() == Some(file);
         let checked = self.review_selected.contains(file);
         let file_for_check = file.clone();
+        let file_for_menu = file.clone();
+        let wid_for_menu = workspace_id.map(str::to_owned);
         let hover_bg = surfaces.over;
         let row_group = SharedString::from(format!("review-file-row-{index}"));
         row()
@@ -1495,6 +1823,19 @@ impl Workspace {
             })
             .when(!selected && checked, |d| d.bg(surfaces.tint.opacity(0.55)))
             .when(!selected && !checked, |d| d.hover(move |s| s.bg(hover_bg)))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |s, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    s.show_review_file_menu(
+                        file_for_menu.clone(),
+                        wid_for_menu.clone(),
+                        event.position,
+                        window,
+                        cx,
+                    );
+                }),
+            )
             .child(
                 div()
                     .id(("file-check", index))
@@ -1508,6 +1849,7 @@ impl Workspace {
                     .tooltip(|w, cx| {
                         Tooltip::new("勾选以批量操作（按住 Shift 可连选）").build(w, cx)
                     })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |s, event: &ClickEvent, _, cx| {
                         cx.stop_propagation();
                         s.toggle_review_check(file_for_check.clone(), event.modifiers().shift, cx);
@@ -1820,7 +2162,9 @@ impl Workspace {
                     .with_size(px(14.))
                     .text_color(surfaces.sub),
             )
-            .child(
+            .child({
+                let header_file = file.clone();
+                let header_wid = v.library.workspace().map(|w| w.id.clone());
                 div()
                     .id("review-path")
                     .flex_1()
@@ -1832,8 +2176,21 @@ impl Workspace {
                         let path = file.path.clone();
                         move |w, cx| Tooltip::new(path.clone()).build(w, cx)
                     })
-                    .child(file.path.clone()),
-            )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |s, event: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            s.show_review_file_menu(
+                                header_file.clone(),
+                                header_wid.clone(),
+                                event.position,
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
+                    .child(file.path.clone())
+            })
             .when_some(v.library.workspace(), |d, workspace| {
                 d.when(file.area != Area::Staged, |d| {
                     let wid = workspace.id.clone();
@@ -2286,5 +2643,169 @@ fn patch_content(patch: &str) -> (&str, bool) {
     match patch.rsplit_once('\n') {
         Some((content, crate::git::DIFF_LIMIT_NOTICE)) => (content, true),
         _ => (patch, false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        BRANCH_MENU_MAX_HEIGHT, PopupMenu, branch_menu_sections, populate_review_branch_menu,
+    };
+
+    fn remote(full: &str) -> crate::git::RemoteBranch {
+        let (remote, name) = full.split_once('/').unwrap();
+        crate::git::RemoteBranch {
+            full_name: full.to_owned(),
+            remote: remote.to_owned(),
+            name: name.to_owned(),
+        }
+    }
+
+    #[test]
+    fn branch_menu_sections_deduplicates_local_and_preserves_untracked_remotes() {
+        let local = vec!["dev-scene4.6".to_owned(), "dev-scene4.7".to_owned()];
+        let remotes = vec![
+            remote("origin/dev-scene4.6"),
+            remote("origin/fyjl-scene4.6"),
+            remote("upstream/fyjl-scene4.6"),
+            remote("origin/dev-scene4.7"),
+            remote("origin/fyjl-scene4.6"),
+        ];
+
+        let sections = branch_menu_sections(&local, &remotes);
+        assert_eq!(sections.local, local);
+        assert_eq!(
+            sections.remote,
+            vec![
+                remote("origin/fyjl-scene4.6"),
+                remote("upstream/fyjl-scene4.6"),
+            ]
+        );
+    }
+
+    #[gpui::test]
+    fn review_branch_menu_caps_height_and_renders_remote_branches(cx: &mut gpui::TestAppContext) {
+        use gpui::{Context, Entity, IntoElement, ParentElement, Render, Styled, Window, div};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        cx.update(|cx| {
+            gpui::init(cx);
+            crate::ui::init(cx);
+        });
+
+        let local = vec!["dev-scene4.6".to_owned(), "dev-scene4.7".to_owned()];
+        let mut remotes = vec![remote("origin/dev-scene4.6")];
+        for i in 0..30 {
+            remotes.push(remote(&format!("origin/fyjl-scene4.{i}")));
+        }
+        let sections = branch_menu_sections(&local, &remotes);
+        assert_eq!(sections.remote.len(), 30);
+
+        let menu_height = Rc::new(RefCell::new(0.0_f32));
+        let tracked_height = menu_height.clone();
+
+        struct MenuHarness {
+            menu: Entity<PopupMenu>,
+            height: Rc<RefCell<f32>>,
+        }
+
+        impl Render for MenuHarness {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let height = self.height.clone();
+                div().relative().size_full().child(
+                    div().relative().child(self.menu.clone()).child(
+                        gpui::canvas(
+                            move |bounds, _, _| {
+                                *height.borrow_mut() = f32::from(bounds.size.height);
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0()
+                        .size_full(),
+                    ),
+                )
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let menu = PopupMenu::build(window, cx, |menu, _, _| {
+                populate_review_branch_menu(
+                    menu,
+                    "dev-scene4.6",
+                    &sections,
+                    |_, _, _| {},
+                    |_, _, _| {},
+                    |_, _| {},
+                )
+            });
+            MenuHarness {
+                menu,
+                height: tracked_height,
+            }
+        });
+        cx.run_until_parked();
+
+        let rendered_height = *menu_height.borrow();
+        assert!(
+            rendered_height > 0.0 && rendered_height <= BRANCH_MENU_MAX_HEIGHT + 24.0,
+            "expected scrollable menu height to stay bounded near {BRANCH_MENU_MAX_HEIGHT}, got {rendered_height}"
+        );
+    }
+
+    #[gpui::test]
+    fn review_file_context_menu_opens_for_existing_video_and_deleted_files(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::{Area, Change, Workspace};
+        use gpui::{point, px};
+
+        cx.update(|cx| {
+            gpui::init(cx);
+            crate::ui::init(cx);
+        });
+        let root = tempfile::tempdir().unwrap();
+        let artifacts = root.path().join("artifacts");
+        std::fs::create_dir(&artifacts).unwrap();
+        std::fs::write(
+            artifacts.join("seam-60.mp4"),
+            b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom",
+        )
+        .unwrap();
+        let unavailable_dir = root.path().join("no-backend");
+        std::fs::write(&unavailable_dir, []).unwrap();
+
+        let (workspace, cx) = cx.add_window_view(|w, cx| {
+            let mut workspace = Workspace::new(unavailable_dir, w, cx);
+            workspace.error = None;
+            workspace.view.work_dir = Some(root.path().to_path_buf());
+            workspace
+        });
+
+        for file in [
+            Change {
+                path: "artifacts/seam-60.mp4".into(),
+                area: Area::Staged,
+                status: 'A',
+            },
+            Change {
+                path: "artifacts/removed.txt".into(),
+                area: Area::Working,
+                status: 'D',
+            },
+        ] {
+            workspace.update_in(cx, |ws, window, cx| {
+                ws.context_menu = None;
+                ws.show_review_file_menu(
+                    file,
+                    Some("ws-1".into()),
+                    point(px(40.), px(40.)),
+                    window,
+                    cx,
+                );
+                assert!(ws.context_menu.is_some());
+            });
+        }
     }
 }

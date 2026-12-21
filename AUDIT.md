@@ -133,3 +133,68 @@
 - 安装验证覆盖临时目录的本地 ZIP。早期探测使用的临时设置可能触发过默认的公开版本检查，未核实请求是否到达。正式回归指定本地更新通道。真实发布包下载和用户安装目录的覆盖更新尚未实测。
 - Windows 系统横幅是否在屏幕上弹出、扬声器实际听感仍待人工确认。外部编辑器验收覆盖启动路径和参数，真实编辑器界面和注册表 `App Paths` 探测尚未实测。
 - 需要输入密码及内置预览不支持的加密 PDF 需使用外部阅读器。首轮发送后的记忆变更不会自动刷新到后续消息。
+
+## 2026-12-20 后续功能审核
+
+本轮以上一次已记录的 `2815a3c` 为审核起点，覆盖之后的提交 `4c239f6`、`1048367`、`08293bb`、`01914ed` 以及当前工作区未提交的新增功能。重点检查了定时任务、Pi 供应商、Skills、浏览器面板、Mermaid 渲染、Office/PDF/视频预览、会话缓存、协助卡片、CLI/MCP 扩展和发布网站。当前工作区还有其他并行修改，审核保留这些改动，没有执行重置、清理或提交。
+
+### 新发现的问题
+
+| 编号 | 优先级 | 模块与位置 | 触发条件 | 影响 |
+| --- | --- | --- | --- | --- |
+| P1-6 | P1 | 定时任务默认工作区 `src/ui/schedules.rs:887` | 托管会话通过 CLI 或 MCP 创建 `schedule save --agent`、`--bot` 时省略 `workspace` | `default_schedule_workspace` 无论调用者实际所在工作区都返回 `scratch`。任务会在错误工作区创建新会话或运行 Bot，造成代码目录、会话记录和任务结果归属错误。 |
+| P1-7 | P1 | 内置浏览器 `src/ui/browser_pane/native.rs:751`、`src/ui/browser_pane.rs:91` | 打开网页、`file://` 文件或内网地址后使用浏览器面板 | 生产窗口启用脚本和开发者工具，允许任意网页脚本运行并可打开本地文件、私有地址和内网服务。当前没有站点权限确认、导航隔离或开发者工具的发布版开关。浏览器页面若被恶意内容控制，用户在工作台中的浏览数据和本地开发服务暴露面会扩大。 |
+| P2-11 | P2 | 定时任务复用会话 `src/ui/schedules.rs:565`、`src/ui/schedules.rs:582` | 定时任务勾选复用固定会话，之后修改任务模型或 Bot 默认配置 | Agent 目标只比较智能体，Bot 目标只比较 Bot ID。复用时不会核对模型和 Bot 配置是否变化，也不会重新应用新的模型参数，任务可能继续使用旧配置。 |
+| P2-12 | P2 | Office 预览 `src/file_preview/office.rs:113`、`src/file_preview/office.rs:127` | 打开很大的 docx、xlsx 或 pptx | Office 预览直接 `fs::read` 整个文件，没有与图片、SVG 和文本相同的文件大小上限。压缩包解压、字体加载和页面栅格化可能一次占用大量内存并阻塞预览线程，超大或恶意文档可导致明显卡顿或进程内存压力。 |
+| P2-13 | P2 | 质量门禁 | 执行 `cargo clippy --locked --all-targets -j 3 -- -D warnings` | 当前工作区无法通过严格 Clippy。共报告 24 个二进制目标问题和 26 个测试目标问题，包含本轮新增的 `pi_models.rs` 未使用构造器、Office/PDF 复杂度、浏览器与图表实现警告、缓存参数过多以及既有模块警告。发布前无法把严格警告当作通过条件。 |
+| P3-5 | P3 | 定时任务回归 | 新增 `src/schedule.rs` 和 `src/ui/schedules.rs` 未发现与完整调度生命周期对应的专项测试 | 解析器和存储单元逻辑有覆盖，但未覆盖工作台启动补跑、休眠跳过、模型配置失败、目标删除、复用会话配置变化、群聊权限和重启后的执行记录。当前 CLI/MCP 定时任务专项未完成真实隔离桌面验收。 |
+
+### 已确认的验证结果
+
+- `cargo check --locked --bins --message-format short -j 3` 通过，只有 `src/pi_models.rs` 的未使用 `new` 警告。
+- `cargo check --locked --all-targets --message-format short -j 3` 通过，只有 `src/pi_models.rs` 和 `src/workspace.rs` 的未使用代码警告。
+- `cargo test --locked -j 3 --quiet -- --test-threads=2` 通过，库测试 15 项、工作台测试 283 项，其中 281 项通过、2 项因真实外部服务条件忽略。
+- `cargo clippy --locked --all-targets -j 3 -- -D warnings` 未通过。该结果包含新增功能警告和既有警告，不能作为发布通过。
+- `cargo fmt --check` 未通过。当前工作区已有 Git 专项测试格式差异和其他并行编辑差异，未执行全仓格式化。
+- `git -c core.safecrlf=false diff --check` 未通过，`src/ui/acp_chat/transcript.rs` 新增文本含两处行尾空格。
+- 当前仅完成静态审查和本地编译/单测，没有重新运行定时任务、Pi 中转站、内置浏览器、Office/PDF/视频、完整 MCP 和发布安装的隔离端到端流程。
+
+### 后续新增功能覆盖
+
+- 协助卡片、原生子代理卡片、消息缓存、技能安装与卸载、CLI/MCP 扩展、群聊和异步回传沿用前轮实现，源码入口和持久化路径已复查。
+- Pi 供应商保存逻辑使用临时文件原子替换，API Key 支持环境变量解析，模型列表使用系统 `curl.exe`。本轮没有执行真实中转站请求，API Key、Google/Anthropic 特定接口和异常响应仍待隔离联测。
+- Skills 只允许用户技能目录包含单个 `SKILL.md`，拒绝链接、硬链接、附件和路径穿越。内置技能不能覆盖或卸载，静态审查未发现路径越界。
+- Mermaid 代码当前使用 `mermaid-rs-renderer 0.3.1` 的实际 Graph 字段，普通二进制和全量目标检查已通过。图表渲染性能、超大图和各类 Mermaid 语法未进行桌面验收。
+- Office 文档已经有 docx、xlsx、pptx 的解析和渲染单测，未覆盖超大文件、损坏压缩包、复杂字体、宏文档和恶意压缩比场景。
+- 浏览器标注流程有消息解析、截图裁切和坐标换算单测，未覆盖恶意网页、导航到本地文件、多个 WebView 并发、WebView2 运行时缺失及发布版权限策略。
+- 发布网站使用局域网 IP 白名单、签名清单和更新包 SHA-256。未执行 Inno Setup 实机安装、官网服务访问控制、升级中断恢复和真实用户 PATH 环境验证。
+
+### 本轮结论
+
+新增功能的普通二进制和全量测试目标已经恢复可编译，核心单元测试通过。定时任务默认工作区和浏览器安全策略属于需要修复的功能与安全问题，Office 文件大小限制和复用会话配置属于发布前应处理的问题。严格 Clippy、格式检查和端到端验收仍未通过，当前不应把本轮新增功能视为完整发布状态。
+
+## 2026-12-20 审核修复
+
+本轮使用 Antigravity / Gemini Neon（`gemini-4-neon`）协助处理 P1-6、P1-7、P2-11 和 P2-12。主线程复核了共享工作树中的实现、测试和安全边界，没有提交或推送。
+
+| 编号 | 修复结果 |
+| --- | --- |
+| P1-6 | 托管 CLI/MCP 调度省略工作区时，按 `sender` 所属工作区解析 Agent 和 Bot 目标。普通用户与未知调用者继续使用 `scratch`。空白工作区参数按省略处理。 |
+| P1-7 | 统一 URL 分区和导航来源校验。发布版关闭 WebView2 开发者工具及其入口，保留页面标注所需脚本和 WebMessage，关闭 Host Objects 与密码自动保存。仅允许本机 HTML 文件预览，拦截危险协议、UNC 文件、跨区域跳转、未经用户操作的新窗口和非标注标签的网页注入。 |
+| P2-11 | 定时任务复用会话时核对工作区、Agent/Bot 身份和归属，并在发送前同步模型、思考程度、速度和完全访问配置。配置变化会进入现有 ACP 配置队列，等待切换完成后发送任务。 |
+| P2-12 | Office 预览继续限制 64 MiB，并从无界 `fs::read` 改为 `take(limit + 1)` 的有界读取，覆盖文件元数据与读取期间增长两种超限情况。 |
+
+### 修复验证
+
+- `cargo check --locked --all-targets --message-format short -j 3` 通过。仅有本轮之前的 `pi_models.rs` 未使用构造器和 `workspace.rs` 未使用枚举变体警告。
+- `cargo test --locked --bin yi-code -j 3 -- schedules::tests browser_pane:: office::tests scheduled_reused_session_config -- --test-threads=2` 通过，19 项通过。
+- `cargo test --locked -j 3 --quiet -- --test-threads=2` 在隔离 Git 配置下通过，库测试 17 项通过，主程序测试 288 项通过，2 项因真实外部服务条件忽略。
+- `cargo check --locked --release --bins --message-format short -j 3` 通过。
+- 受影响文件的 Rustfmt 检查和差异空白检查通过。仓库仍有其他并行改动在 `src/ui/acp_chat/transcript.rs` 留下两处行尾空格，未在本轮修改。
+
+### 仍未覆盖
+
+- 尚未在真实 WebView2 Release 窗口中执行页面标注、F12 隐藏、跨区域 302 重定向和 `window.open` 的桌面端到端验收。
+- 尚未使用真实 ACP/Codex 供应商执行定时任务复用和运行时配置热切换。
+- 尚未用超过 64 MiB 的真实 Office 文档进行桌面打开和内存压力测试。
+- 严格全目标 Clippy 仍会被本轮之前的多个模块警告阻断，其中包含既有的复杂度、生命周期、排序和未使用代码警告。它不作为本轮四项修复的通过条件。

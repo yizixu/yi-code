@@ -4,6 +4,7 @@ use gpui::{
     assets::IconName as Asset,
     component::popover::{Popover, PopoverState},
 };
+use terminal_pane::ScriptTerminalState;
 
 pub(super) struct ScriptEditorState {
     pub name: Entity<InputState>,
@@ -14,15 +15,15 @@ pub(super) struct ScriptEditorState {
 impl ScriptEditorState {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
         let name = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("例如：编译 Release、运行测试、启动服务")
+            InputState::new(window, cx).placeholder("例如：编译 Release、运行测试、启动服务")
         });
         let command = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("例如：cargo build --release --locked")
                 .auto_grow(3, 10)
         });
-        let description = cx.new(|cx| InputState::new(window, cx).placeholder("简短说明脚本用途（可选）"));
+        let description =
+            cx.new(|cx| InputState::new(window, cx).placeholder("简短说明脚本用途（可选）"));
         Self {
             name,
             command,
@@ -209,18 +210,30 @@ impl Workspace {
         surfaces: &Surfaces,
         cx: &Context<Self>,
     ) -> Div {
-        let count = self
-            .view
-            .library
-            .projects
-            .get(project)
-            .map_or(0, |p| p.scripts.len());
+        let project_ref = self.view.library.projects.get(project);
+        let count = project_ref.map_or(0, |p| p.scripts.len());
+        let dir = project_ref
+            .and_then(|p| {
+                p.workspaces
+                    .iter()
+                    .find(|w| w.id == workspace_id)
+                    .map(|w| w.directory(p).to_path_buf())
+            })
+            .or_else(|| self.view.work_dir.clone());
+        let running_count = self.running_script_count(dir.as_deref());
         let pending = self.is_processing();
         let popover_bg = cx.theme().popover;
         let line = surfaces.line;
         let shadow = Surfaces::pane_shadow(cx);
         let weak_content = cx.weak_entity();
         let ws_id = workspace_id.to_owned();
+        let label = if running_count > 0 {
+            format!("项目脚本（{count} · {running_count} 个运行中）")
+        } else if count > 0 {
+            format!("项目脚本（{count}）")
+        } else {
+            "项目脚本".into()
+        };
 
         let trigger = Button::new("workspace-scripts")
             .ghost()
@@ -229,23 +242,15 @@ impl Workspace {
             .flex_shrink_0()
             .rounded(px(8.))
             .icon(Asset::ScrollText)
-            .accessibility_label(if count > 0 {
-                format!("项目脚本（{count}）")
-            } else {
-                "项目脚本".into()
-            })
-            .tooltip(if count > 0 {
-                format!("项目脚本（{count}）")
-            } else {
-                "项目脚本".into()
-            })
+            .accessibility_label(label.clone())
+            .tooltip(label)
             .disabled(pending);
 
         let popover = Popover::new("workspace-scripts-popover")
             .anchor(Anchor::TopRight)
             .offset(px(6.))
             .p_0()
-            .w(px(380.))
+            .w(px(412.))
             .bg(popover_bg)
             .rounded(px(14.))
             .border_1()
@@ -270,7 +275,21 @@ impl Workspace {
                 }
             });
 
-        div().relative().flex_shrink_0().child(popover)
+        div()
+            .relative()
+            .flex_shrink_0()
+            .child(popover)
+            .when(running_count > 0, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top(px(4.))
+                        .right(px(4.))
+                        .size(px(6.))
+                        .rounded_full()
+                        .bg(surfaces.positive),
+                )
+            })
     }
 
     fn scripts_popover_panel(
@@ -284,9 +303,8 @@ impl Workspace {
     ) -> Div {
         let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
         let project_ref = self.view.library.projects.get(project);
-        let scripts: Vec<ProjectScript> = project_ref
-            .map(|p| p.scripts.clone())
-            .unwrap_or_default();
+        let scripts: Vec<ProjectScript> =
+            project_ref.map(|p| p.scripts.clone()).unwrap_or_default();
         let dir = project_ref
             .and_then(|p| {
                 p.workspaces
@@ -386,10 +404,7 @@ impl Workspace {
                         .text_color(cx.theme().foreground)
                         .child("暂无项目脚本"),
                 )
-                .child(
-                    hint("保存常用构建、测试或启动命令，一键在工作区终端运行", cx)
-                        .text_center(),
-                )
+                .child(hint("保存常用构建、测试或启动命令，一键在工作区终端运行", cx).text_center())
                 .child(
                     div().pt_1().child(
                         Button::new("scripts-empty-add")
@@ -431,6 +446,19 @@ impl Workspace {
                 let cmd_tip = script.command.clone();
                 let desc = script.description.clone();
                 let run_dir = dir.clone();
+                let term_state = self.script_terminal_state(dir.as_deref(), script_id);
+                let is_running = matches!(term_state, Some(ScriptTerminalState::Busy(_)));
+                let run_tooltip = match term_state {
+                    Some(ScriptTerminalState::Busy(_)) => "新开终端运行",
+                    Some(ScriptTerminalState::Idle(_)) => "复用已有终端运行",
+                    Some(ScriptTerminalState::Exited(_)) => "在原终端重新运行",
+                    None => "在终端中运行",
+                };
+                let run_icon_color = if is_running {
+                    surfaces.soft
+                } else {
+                    cx.theme().ring
+                };
 
                 let row_card = row()
                     .w_full()
@@ -440,7 +468,11 @@ impl Workspace {
                     .rounded(px(10.))
                     .bg(surfaces.card.opacity(0.65))
                     .border_1()
-                    .border_color(surfaces.line)
+                    .border_color(if is_running {
+                        surfaces.positive.opacity(0.32)
+                    } else {
+                        surfaces.line
+                    })
                     .hover(|s| s.bg(surfaces.over.opacity(0.85)))
                     .child(
                         col()
@@ -448,12 +480,29 @@ impl Workspace {
                             .min_w_0()
                             .gap_0p5()
                             .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(cx.theme().foreground)
-                                    .truncate()
-                                    .child(script.name.clone()),
+                                row()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .when(is_running, |r| {
+                                        r.child(
+                                            div()
+                                                .size(px(7.))
+                                                .rounded_full()
+                                                .flex_shrink_0()
+                                                .bg(surfaces.positive),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(cx.theme().foreground)
+                                            .truncate()
+                                            .child(script.name.clone()),
+                                    ),
                             )
                             .when(!desc.is_empty(), |c| {
                                 c.child(
@@ -471,7 +520,9 @@ impl Workspace {
                                     .font_family(mono_font(cx))
                                     .text_color(surfaces.sub)
                                     .truncate()
-                                    .tooltip(move |w, cx| Tooltip::new(cmd_tip.clone()).build(w, cx))
+                                    .tooltip(move |w, cx| {
+                                        Tooltip::new(cmd_tip.clone()).build(w, cx)
+                                    })
                                     .child(cmd_preview),
                             ),
                     )
@@ -479,6 +530,84 @@ impl Workspace {
                         row()
                             .flex_shrink_0()
                             .gap_0p5()
+                            .when(is_running, |r| {
+                                let focus_dir = run_dir.clone();
+                                let restart_dir = run_dir.clone();
+                                let restart_name = script_name.clone();
+                                let restart_cmd = script_cmd.clone();
+                                let weak_focus = weak.clone();
+                                let popover_focus = popover.clone();
+                                let weak_restart = weak.clone();
+                                let popover_restart = popover.clone();
+                                r.child(
+                                    Button::new(SharedString::from(format!(
+                                        "script-focus-{script_id}"
+                                    )))
+                                    .ghost()
+                                    .xsmall()
+                                    .size(px(26.))
+                                    .rounded(px(7.))
+                                    .disabled(busy || focus_dir.is_none())
+                                    .when(!busy && focus_dir.is_some(), |b| b.cursor_pointer())
+                                    .tooltip("切到运行中的终端")
+                                    .accessibility_label(format!("定位脚本终端 {}", script_name))
+                                    .child(
+                                        Icon::new(Asset::Terminal)
+                                            .with_size(px(13.))
+                                            .text_color(surfaces.positive),
+                                    )
+                                    .on_click(
+                                        move |_, window, cx| {
+                                            let _ = popover_focus
+                                                .update(cx, |state, cx| state.dismiss(window, cx));
+                                            if let Some(dir) = focus_dir.clone() {
+                                                let _ = weak_focus.update(cx, |s, cx| {
+                                                    s.focus_script_terminal(
+                                                        dir, script_id, window, cx,
+                                                    );
+                                                });
+                                            }
+                                        },
+                                    ),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "script-restart-{script_id}"
+                                    )))
+                                    .ghost()
+                                    .xsmall()
+                                    .size(px(26.))
+                                    .rounded(px(7.))
+                                    .disabled(busy || restart_dir.is_none())
+                                    .when(!busy && restart_dir.is_some(), |b| b.cursor_pointer())
+                                    .tooltip("停止当前进程并在原终端重新运行")
+                                    .accessibility_label(format!("重启脚本 {}", script_name))
+                                    .child(
+                                        Icon::new(Asset::RefreshCw)
+                                            .with_size(px(13.))
+                                            .text_color(cx.theme().ring),
+                                    )
+                                    .on_click(
+                                        move |_, window, cx| {
+                                            let _ = popover_restart
+                                                .update(cx, |state, cx| state.dismiss(window, cx));
+                                            if let Some(dir) = restart_dir.clone() {
+                                                let _ = weak_restart.update(cx, |s, cx| {
+                                                    s.restart_script_terminal(
+                                                        dir,
+                                                        script_id,
+                                                        restart_name.clone(),
+                                                        restart_cmd.clone(),
+                                                        true,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            }
+                                        },
+                                    ),
+                                )
+                            })
                             .child(
                                 Button::new(SharedString::from(format!("script-run-{script_id}")))
                                     .ghost()
@@ -487,12 +616,12 @@ impl Workspace {
                                     .rounded(px(7.))
                                     .disabled(busy || run_dir.is_none())
                                     .when(!busy && run_dir.is_some(), |b| b.cursor_pointer())
-                                    .tooltip("在终端中运行")
+                                    .tooltip(run_tooltip)
                                     .accessibility_label(format!("运行脚本 {}", script_name))
                                     .child(
                                         Icon::new(Asset::Play)
                                             .with_size(px(13.))
-                                            .text_color(cx.theme().ring),
+                                            .text_color(run_icon_color),
                                     )
                                     .on_click({
                                         let weak = weak.clone();
@@ -500,13 +629,13 @@ impl Workspace {
                                         let run_name = script_name.clone();
                                         let run_cmd = script_cmd.clone();
                                         move |_, window, cx| {
-                                            let _ = popover.update(cx, |state, cx| {
-                                                state.dismiss(window, cx)
-                                            });
+                                            let _ = popover
+                                                .update(cx, |state, cx| state.dismiss(window, cx));
                                             if let Some(dir) = run_dir.clone() {
                                                 let _ = weak.update(cx, |s, cx| {
                                                     s.run_script_in_terminal(
                                                         dir,
+                                                        Some(script_id),
                                                         run_name.clone(),
                                                         run_cmd.clone(),
                                                         true,
@@ -537,9 +666,8 @@ impl Workspace {
                                         let weak = weak.clone();
                                         let popover = popover.clone();
                                         move |_, window, cx| {
-                                            let _ = popover.update(cx, |state, cx| {
-                                                state.dismiss(window, cx)
-                                            });
+                                            let _ = popover
+                                                .update(cx, |state, cx| state.dismiss(window, cx));
                                             let _ = weak.update(cx, |s, cx| {
                                                 s.click(
                                                     Click::Form(Form::ScriptEditor(

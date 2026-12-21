@@ -180,6 +180,15 @@ impl Workspace {
                             | cli::Session::BatchClose { .. }
                     } | cli::Command::Bot {
                         action: cli::Bot::Run { .. }
+                    } | cli::Command::Group {
+                        action: cli::Group::Create { .. }
+                            | cli::Group::Add { .. }
+                            | cli::Group::Remove { .. }
+                            | cli::Group::Rename { .. }
+                            | cli::Group::Host { .. }
+                            | cli::Group::Send { .. }
+                    } | cli::Command::Schedule {
+                        action: cli::Schedule::Run { .. }
                     }
                 );
                 while this
@@ -407,6 +416,11 @@ impl Workspace {
             Request::Session { action } => return self.handle_cli_session(action, sender, w, cx),
             Request::Group { action } => return self.handle_cli_group(action, sender, w, cx),
             Request::Bot { action } => return self.handle_cli_bot(action, sender),
+            Request::Schedule { action } => {
+                return Ok(Outcome::Now(
+                    self.handle_cli_schedule_action(action, sender, w, cx)?,
+                ));
+            }
             Request::Memory { action } => return self.handle_cli_memory(action, sender, cx),
             Request::Script { action } => return self.handle_cli_script(action, sender, w, cx),
             Request::Git { action } => return self.handle_cli_git(action, sender, cx),
@@ -651,12 +665,17 @@ impl Workspace {
                 archived,
                 side_chat,
                 parent,
+                since,
             } => {
                 if let Some(id) = &workspace {
                     self.cli_workspace(id)?;
                 }
+                let cutoff = since
+                    .as_deref()
+                    .map(|raw| cli::parse_since_cutoff(raw, chrono::Local::now()))
+                    .transpose()?;
                 let parent = parent.as_deref();
-                let sessions = library
+                let mut rows = library
                     .workspaces()
                     .filter(|(_, w)| workspace.as_ref().is_none_or(|id| &w.id == id))
                     .flat_map(|(_, workspace)| {
@@ -669,9 +688,21 @@ impl Workspace {
                             .filter(move |task| {
                                 parent.is_none_or(|id| task.helper_for.as_deref() == Some(id))
                             })
-                            .map(|task| self.cli_session(task, &workspace.id, cx))
+                            .filter_map(|task| {
+                                let updated_at = self.session_updated_at(task);
+                                if let Some(cutoff) = cutoff
+                                    && !updated_at.is_some_and(|time| time >= cutoff)
+                                {
+                                    return None;
+                                }
+                                Some((updated_at, self.cli_session(task, &workspace.id, cx)))
+                            })
                     })
                     .collect::<Vec<_>>();
+                if cutoff.is_some() {
+                    rows.sort_by(|(a, _), (b, _)| b.cmp(a));
+                }
+                let sessions = rows.into_iter().map(|(_, value)| value).collect::<Vec<_>>();
                 return Ok(Outcome::Now(json!(sessions)));
             }
             S::New {
@@ -767,24 +798,63 @@ impl Workspace {
         );
         let (_, workspace, session) = library.session_workspace(&id).context("找不到指定会话")?;
         if session.archived && matches!(action, S::Read { .. } | S::Wait { .. }) {
-            ensure!(session.helper_for.is_some(), "会话已归档");
-            let root = self.ui_state_dir.clone();
-            return Ok(Outcome::Background(cx.background_executor().spawn(
-                async move {
-                    let mut saved = HelperResult::load(&root, &id)?;
-                    match action {
-                        S::Wait { message, .. } => saved
-                            .replies
-                            .remove(&message)
-                            .with_context(|| format!("此会话中找不到消息 {message}")),
-                        S::Read { limit, .. } => {
-                            let start = saved.messages.len().saturating_sub(limit.clamp(1, 100));
-                            Ok(Value::Array(saved.messages.split_off(start)))
-                        }
-                        _ => unreachable!(),
+            match action {
+                S::Wait { message, .. } => {
+                    ensure!(session.helper_for.is_some(), "会话已归档");
+                    let root = self.ui_state_dir.clone();
+                    return Ok(Outcome::Background(cx.background_executor().spawn(
+                        async move {
+                            let mut saved = HelperResult::load(&root, &id)?;
+                            saved
+                                .replies
+                                .remove(&message)
+                                .with_context(|| format!("此会话中找不到消息 {message}"))
+                        },
+                    )));
+                }
+                S::Read { limit, since, .. } => {
+                    let cutoff = since
+                        .as_deref()
+                        .map(|raw| cli::parse_since_cutoff(raw, chrono::Local::now()))
+                        .transpose()?;
+                    if session.helper_for.is_some() {
+                        let root = self.ui_state_dir.clone();
+                        return Ok(Outcome::Background(cx.background_executor().spawn(
+                            async move {
+                                let saved = HelperResult::load(&root, &id)?;
+                                Ok(Value::Array(acp_chat::cli::filter_saved_messages(
+                                    saved.messages,
+                                    limit,
+                                    cutoff,
+                                )))
+                            },
+                        )));
                     }
-                },
-            )));
+                    let cache_dir = self.chats.session_cache_dir();
+                    let flush_rx = self.chats.session_cache_flush_handle();
+                    let expected_session = session.acp.as_ref().map(|saved| saved.id.clone());
+                    return Ok(Outcome::Background(cx.background_executor().spawn(
+                        async move {
+                            if let Some(rx) = flush_rx {
+                                let _ = rx.recv_timeout(Duration::from_secs(2));
+                            }
+                            if let Some(dir) = cache_dir
+                                && let Some(messages) = Chats::read_cached_messages(
+                                    &dir,
+                                    &id,
+                                    expected_session.as_ref(),
+                                    limit,
+                                    cutoff,
+                                )
+                            {
+                                return Ok(messages);
+                            }
+                            anyhow::bail!("会话已归档")
+                        },
+                    )));
+                }
+                _ => unreachable!(),
+            }
         }
         match &action {
             S::Show { .. } => {
@@ -794,7 +864,38 @@ impl Workspace {
                     cx,
                 )));
             }
-            S::Read { limit, .. } => return Ok(Outcome::Now(self.chats.cli_read(&id, *limit)?)),
+            S::Read { limit, since, .. } => {
+                let cutoff = since
+                    .as_deref()
+                    .map(|raw| cli::parse_since_cutoff(raw, chrono::Local::now()))
+                    .transpose()?;
+                if let Some(messages) = self.chats.cli_read_loaded(&id, *limit, cutoff)? {
+                    return Ok(Outcome::Now(messages));
+                }
+                let limit = *limit;
+                let cache_dir = self.chats.session_cache_dir();
+                let flush_rx = self.chats.session_cache_flush_handle();
+                let expected_session = session.acp.as_ref().map(|saved| saved.id.clone());
+                return Ok(Outcome::Background(cx.background_executor().spawn(
+                    async move {
+                        if let Some(rx) = flush_rx {
+                            let _ = rx.recv_timeout(Duration::from_secs(2));
+                        }
+                        if let Some(dir) = cache_dir
+                            && let Some(messages) = Chats::read_cached_messages(
+                                &dir,
+                                &id,
+                                expected_session.as_ref(),
+                                limit,
+                                cutoff,
+                            )
+                        {
+                            return Ok(messages);
+                        }
+                        anyhow::bail!("会话历史尚未加载且无本地缓存，请先执行 session connect")
+                    },
+                )));
+            }
             S::Wait { message, .. } => {
                 return Ok(Outcome::Now(self.chats.cli_reply_status(&id, *message)?));
             }
@@ -1067,8 +1168,10 @@ impl Workspace {
                     "脚本说明不能超过 200 个字符"
                 );
                 ensure!(
-                    !project.scripts.iter().any(|s| s.id != updated.id
-                        && s.name.eq_ignore_ascii_case(&updated.name)),
+                    !project
+                        .scripts
+                        .iter()
+                        .any(|s| s.id != updated.id && s.name.eq_ignore_ascii_case(&updated.name)),
                     "该项目下已存在同名脚本「{}」",
                     updated.name
                 );
@@ -1122,6 +1225,7 @@ impl Workspace {
                 let should_activate = activate || sender.is_none();
                 let tab_id = self.run_script_in_terminal(
                     canonical,
+                    Some(found.id),
                     found.name.clone(),
                     found.command.clone(),
                     should_activate,

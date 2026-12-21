@@ -4,10 +4,10 @@ Windows x64 本地开发工作台，使用 Rust 2024 和 GPUI/gpui-kit。每个�
 
 ## 启动
 
-双击 `D:\code\yi-code\yi-code.exe`，或在 PowerShell 运行以下命令。
+从局域网官网下载 `yi-code-Setup-<版本>.exe`，免管理员权限安装到 `%LOCALAPPDATA%\Programs\yi-code` 后，可从开始菜单、桌面快捷方式启动工作台，并在任意终端直接执行 `yi` 命令。开发工作区也可在 PowerShell 直接运行构建产物：
 
 ```powershell
-& 'D:\code\yi-code\yi-code.exe'
+& 'D:\code\yi-code\target\release\yi-code.exe'
 ```
 
 运行环境需要支持 ConPTY 的 Windows 10 1809 或更新版本。侧栏终端使用系统自带的 Windows PowerShell。Git 项目需要在 PATH 中提供 `git.exe`。Codex 支持 PATH 中的 `codex.exe`，以及 Windows npm 安装的 `codex.cmd`、官方 JS 入口和 `node.exe`。实测 Codex CLI 0.174.0。登录、信任目录和审批沿用 Codex 自身设置。
@@ -40,7 +40,7 @@ $botId = (.\yi.exe bot save --name '摘要' --agent codex --text '整理项目�
 
 `session new`、`bot run` 和对应 MCP 工具的回执会返回 `side_chat` 和 `helper_for`。后者是直接发起协助的父会话 ID，普通会话为 `null`。`yi session list --parent <会话ID> --archived` 精确查找该会话发起的协助，可叠加 `--workspace` 和 `--side-chat`。MCP 的 `yi_session_list` 使用 `parent` 参数。
 
-`session list` 和 `session show` 都会返回待发消息数 `queue_count`、待审批数 `pending_approvals`、待回答数 `pending_questions` 以及是否有文字或附件草稿 `has_draft`。`draft` 表示尚未正式创建的临时会话。
+`session list` 和 `session show` 都会返回待发消息数 `queue_count`、待审批数 `pending_approvals`、待回答数 `pending_questions`、是否有文字或附件草稿 `has_draft` 以及最近活跃时间 `updated_at`（RFC3339）。`session list --since <时间>`（如 `7d`、`24h`、`2026-12-14` 或 RFC3339）筛选该时间之后活跃的会话并按活跃时间倒序排列；`session read` 支持直接读取离线会话的本地磁盘缓存，也支持 `--since` 按消息时间筛选。`draft` 表示尚未正式创建的临时会话。
 
 后台协助会话在最后一轮成功且队列清空后自动归档。正在查看时会等你切走，有草稿、待审批、待回答或本轮失败、取消时会保留会话。界面、普通终端和 `--activate` 创建的会话均由你手动归档。执行 `yi session archive <ID1> [ID2 ...]` 可一次归档多个会话。回执 `archived` 列出实际归档的会话 ID，`skipped` 逐项给出跳过的 `id` 和 `reason`，包括运行中、有待办、重复或找不到的会话。
 
@@ -108,7 +108,7 @@ yi-code 在支持恢复时将会话 ID 和规范化工作树路径随会话保�
 左侧「对话」是独立的临时聊天入口。「项目」列出本地项目和各自的工作区。点击项目名展开或收起工作区列表，可同时展开多个项目。点击工作区后，该工作区的会话出现在聊天区顶部的标签栏。
 
 1. 选择 **添加项目** 并指定本地文件夹，然后为项目创建工作区。普通目录的工作区用于会话分组。Git 项目的工作区可使用项目目录、绑定已有工作树，或从当前 HEAD 创建新工作树，进入工作区后可使用审查面板。
-2. 在右侧活动栏点击 **文件**、**终端** 或 **协作** 切换面板，Git 项目还可选择 **审查**。协作图标的角标显示运行中和待处理的会话总数。
+2. 在右侧活动栏点击 **文件**、**终端**、**协作** 或 **浏览器**（**Ctrl+5** / `yi panel open browser`）切换面板，Git 项目还可选择 **审查**。协作图标的角标显示运行中和待处理的会话总数。嵌入式浏览器基于 Windows WebView2，支持多标签页、按工作区独立记忆标签（独立对话与群聊共用全局一组）、书签与本地开发端口快捷入口、页面缩放、DevTools（**F12**）、持久化登录态、页内实时标注并一键带入会话框（**Ctrl+Shift+X**，支持元素吸附 `V` / 区域框选 `R` / 自由涂鸦 `D` / 擦除 `E` 与实时样式微调），以及从聊天链接和文件面板本地 `.html` 文件直接预览。
 3. 在终端运行 `Get-Location` 可以查看当前目录。初始目录为当前工作区目录。可以在 Git 项目的终端中修改文件，再切到 **审查** 查看差异。
 4. 同一工作树的会话共用右侧栏。切换会话时会保留标签、选中的审查文件、侧栏宽度和展开状态。切到其他工作树再返回，会恢复该工作树在当前窗口的布局和提交说明草稿。切换或关闭终端标签时 PowerShell 会继续运行，再次选择 **终端** 可接回原进程。输入 `exit` 后，点击 **重新打开** 可启动新的 PowerShell。
 5. 在工作区的 **审查** 面板 中选择未暂存或未跟踪文件，点击 **暂存文件**。同一文件可以同时出现在 **已暂存** 和 **未暂存** 两组，分别查看将要提交的版本和后续编辑。在已暂存组点击 **取消暂存** 会保留磁盘上的内容。
@@ -133,7 +133,8 @@ CLI 示例为 `yi bot save --name 秘书 --agent codex --text "整理待办" --m
 | 工作台 `workspace` | `yi_status`、`yi_catalog`、`yi_provider_models` |
 | 会话 `session` | `yi_session_list`、`yi_session_create`、`yi_session_send`、`yi_session_batch_close`、`yi_session_read`、`yi_session_wait` |
 | Bot `bot` | `yi_bot_list`、`yi_bot_run` |
-| 群聊 `group` | `yi_group_list`、`yi_group_show`、`yi_group_read`、`yi_group_send` |
+| 群聊 `group` | `yi_group_list`、`yi_group_create`、`yi_group_add`、`yi_group_show`、`yi_group_read`、`yi_group_send` |
+| 定时任务 `schedule` | `yi_schedule_list`、`yi_schedule_show`、`yi_schedule_save`、`yi_schedule_toggle`、`yi_schedule_run`、`yi_schedule_delete` |
 | 记忆 `memory` | `yi_memory_search`、`yi_memory_write` |
 
 工作台内置 `yi-code`（工作台操作）、`yi-orchestration`（多智能体协作）和 `yi-code-review`（代码审查）。启用技能后，模型可以用 `yi_skill_list` 查询摘要，按需用 `yi_skill_read` 读取正文。支持技能扩展的 MCP 客户端可用 `skills/list`、`skills/get` 和 `resources/read`。工具返回结构化结果，列表放在 `items`，执行失败时返回 `isError`。
@@ -198,7 +199,7 @@ $groupId = (.\yi.exe group create $workspaceId --name '复核组' --agent codex 
 .\yi.exe group read $groupId --limit 10 --json
 ```
 
-`group show` 列出成员的 `slug`。`group send --to` 和 `group stop --member` 使用该标识指定成员。`group send` 返回 `round_id`，对应 `group read` 中的轮次 `id`。托管会话只能通过群聊命令访问自己所在的群，成员和群资料由用户在界面或普通终端中管理。
+`group show` 列出成员的 `slug`。`group send --to` 和 `group stop --member` 使用该标识指定成员。`group send` 返回 `round_id`，对应 `group read` 中的轮次 `id`。普通托管会话可创建群聊、添加和配置成员（不可切换权限模式）、收发群消息；群成员会话仍仅能访问自己所在的群。删除群聊、草稿、提醒标记与审批仍由用户在界面或普通终端中执行。
 
 在普通终端中，可以用以下命令操作已有群聊。`<成员>` 取自 `group show` 返回的 `members[].slug`。
 
@@ -215,6 +216,25 @@ $groupId = (.\yi.exe group create $workspaceId --name '复核组' --agent codex 
 
 `group wait <群ID> <轮次ID> [--timeout 秒数]` 默认等待 300 秒，`--timeout 0` 只查询一次。等待用户发起的轮次时，`replies` 返回本轮回复，`related` 包含后续点名和主持人汇总。`state` 为 `awaiting_approval` 或 `awaiting_answer` 时，先通过 `group status` 定位成员并在窗口处理，再用原 ID 继续等待。超时返回最近的进度和 `timed_out: true`。最终状态为 `completed`、`failed`、`cancelled` 或 `interrupted`。
 
+## 定时任务
+
+点击左侧活动栏顶部的 **定时任务**（时钟图标）切换到专属定时任务侧边栏。工作台运行期间会按计划自动触发任务，任务定义与最近 30 条执行记录原子保存在数据目录的 `schedules.json` 中。
+
+- **独立边栏与会话隔离**：定时任务默认**不绑定工作区（独立运行）**，也可按需绑定具体项目工作区；触发出来的会话统一归属在左侧定时任务条目下展开查看，不会占用项目工作区标签栏、「对话」或 Bot 话题列表。绑定工作区后，打开触发会话仍可使用该工作区的文件、审查和终端面板。
+- **五种触发计划**：一次性（指定日期时间，执行后自动暂停）、固定间隔（1 至 10080 分钟）、每天（`HH:MM`）、每周（指定星期几与 `HH:MM`）和标准 5 字段 Cron 表达式（`分 时 日 月 周`，如 `0 9 * * 1-5`）。编辑器会实时预览下一次触发时间。
+- **四种执行目标**：智能体（可选绑定工作区、模型及“复用固定会话”）、全局 Bot（可选绑定工作区，留空提示词默认沿用 Bot 人设提示词，可选复用会话）、向已有会话发消息、向群聊发消息。
+- **防风暴与补跑**：默认跳过关窗/休眠期间错过的历史槽位，避免重启瞬间重复触发；勾选“错过计划时下次打开补跑一次”后，仅补跑一次并推进到下一次计划时间。
+- **执行记录与通知**：点击定时任务查看详情与最近执行记录，点击展开的触发会话或通知中心提醒可直接跳转进入对应会话或群聊。
+
+```powershell
+.\yi.exe schedule save --name '工作日晨报' --cron '0 9 * * 1-5' --agent codex --workspace $workspaceId --text '总结昨日提交与待办' --json
+.\yi.exe schedule list --json
+.\yi.exe schedule run $scheduleId --json
+.\yi.exe schedule disable $scheduleId --json
+.\yi.exe schedule enable $scheduleId --json
+.\yi.exe schedule delete $scheduleId --confirm --json
+```
+
 ## 记忆和更新
 
 记忆面板支持新增、修改、移动、删除和从历史恢复条目。每份记忆上限为 200 行。`yi memory targets --json` 列出可选目标，`yi memory list --target global --json` 查看全局记忆。当前项目用 `project`，指定项目用 `project:KEY`，当前 Bot 用 `self`，指定 Bot 用其 UUID。项目下的工作区共享项目记忆。
@@ -222,6 +242,19 @@ $groupId = (.\yi.exe group create $workspaceId --name '复核组' --agent codex 
 新会话在发送首条消息时读取全局、当前项目和关联 Bot 的记忆。打开会话后、首次发送前的增删改都会生效。后续消息沿用本轮连接已注入的内容。会话详情可查看注入预览和实际发送的提示词。
 
 在设置的 **软件更新** 中选择渠道。稳定渠道检查 GitHub Releases 正式版，测试渠道包含预发布版，本地渠道检查指定目录中的更新清单、`yi-code*.zip` 或配套的 `yi-code.exe` 和 `yi.exe`。工作台会自动检查更新，也可以点击 **检查更新**。确认 **立即更新并重启** 后安装配套程序。
+
+### 局域网官网与发布
+
+在 Windows x64 发布机上使用 Node.js 24 和 Rust 工具链。首次发布时将下方 IP 换成发布机的固定局域网 IPv4，随后启动服务。官网和更新清单共用 TCP 8080。
+
+```powershell
+node website/publish.mjs 10.2.126.135 '本次更新说明'
+node website/serve.mjs
+```
+
+首次发布会在 `%LOCALAPPDATA%\yi-code\publisher\ed25519.pem` 生成签名私钥，请单独备份。发布脚本将官网地址和公钥编入工作台，调用 Inno Setup 生成普通用户安装包 `yi-code-Setup-<版本>.exe` 以及应用内升级所用的完整 ZIP 更新包到 `.local\website`，最后原子替换 Ed25519 签名清单 `update.json`。后续发布时提高 `Cargo.toml` 中的正式版本号，再运行第一条命令。网站和客户端读取同一份 `update.json`。
+
+访问 `http://10.2.126.135:8080/` 下载并运行 `yi-code-Setup-<版本>.exe`，默认安装到 `%LOCALAPPDATA%\Programs\yi-code`（包含 `yi-code.exe` 和 `yi.exe`），写入开始菜单、桌面快捷方式、系统应用列表与当前用户 `PATH`，用户数据独立保存在 `%LOCALAPPDATA%\yi-code\data`（卸载时默认保留，明确选择清理时才会删除）。安装版默认使用 **官网** 渠道，启动时及每隔 30 分钟自动检查更新，确认安装后校验 Ed25519 签名和 ZIP 包 SHA-256 并重启工作台。
 
 ## 快捷键与数据目录
 
@@ -233,7 +266,7 @@ $groupId = (.\yi.exe group create $workspaceId --name '复核组' --agent codex 
 | F6 / Ctrl+L | 聚焦终端网格 / 在聊天模式聚焦消息输入框 |
 | Enter / Esc | 终端内交给当前程序；表单中确认或取消 |
 
-项目、工作区和会话存放在可执行文件同目录的 `data\library`。新建的工作树位于 `data\library\worktrees`，其 Git 分支及工作树元数据属于用户选中的仓库。`YI_CODE_DATA_DIR` 可指定独立数据目录。应用对状态文件加锁并原子替换。
+项目、工作区和会话默认存放在 `%LOCALAPPDATA%\yi-code\data\library`（若可执行文件同级已存在旧版 `data` 目录，则优先沿用）。新建的工作树位于数据目录下的 `library\worktrees`，其 Git 分支及工作树元数据属于用户选中的仓库。`YI_CODE_DATA_DIR` 或 `yi --data-dir` 可指定独立数据目录。应用对状态文件加锁并原子替换。
 
 ## 终端与 Git 的边界
 

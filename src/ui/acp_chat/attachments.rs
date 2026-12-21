@@ -1,6 +1,6 @@
 use super::composer::{decode_base64, encode_base64};
 use super::*;
-use crate::attachment::{Attachments, FileAttachment, ImageAttachment};
+use crate::attachment::{Attachments, ContextAttachment, FileAttachment, ImageAttachment};
 use anyhow::{Context as _, Result, anyhow, ensure};
 use gpui::{ClipboardEntry, ClipboardItem, ImageFormat as GpuiImageFormat, RenderImage};
 use image::{
@@ -38,17 +38,45 @@ pub(in crate::ui) struct ImagePreviewItem {
 pub(in crate::ui) struct ImagePreview {
     pub(in crate::ui) items: Vec<ImagePreviewItem>,
     pub(in crate::ui) index: usize,
+    pub(in crate::ui) zoom: file_preview::ZoomPan,
+    pub(in crate::ui) wheel: file_preview::WheelPager,
+    pub(in crate::ui) pan_drag: Option<(Point<Pixels>, (f32, f32))>,
+    pub(in crate::ui) stage_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+    pub(in crate::ui) base_size: std::rc::Rc<std::cell::Cell<(f32, f32)>>,
+    pub(in crate::ui) focus: Option<FocusHandle>,
+}
+
+impl ImagePreview {
+    pub(in crate::ui) fn new(items: Vec<ImagePreviewItem>, index: usize) -> Self {
+        Self {
+            items,
+            index,
+            zoom: file_preview::ZoomPan::default(),
+            wheel: file_preview::WheelPager::default(),
+            pan_drag: None,
+            stage_bounds: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
+            base_size: std::rc::Rc::new(std::cell::Cell::new((0.0, 0.0))),
+            focus: None,
+        }
+    }
+
+    pub(in crate::ui) fn reset_view(&mut self) {
+        self.zoom.reset();
+        self.pan_drag = None;
+    }
 }
 
 pub(super) enum DraftKind {
     Image(ImageAttachment, Arc<RenderImage>),
     File(FileAttachment, Option<TempDir>),
+    Context(ContextAttachment),
 }
 
 pub(super) enum AttachmentSource {
     File(PathBuf),
     EncodedImage(Vec<u8>, ImageFormat),
     Bitmap(Vec<u8>),
+    Context(ContextAttachment),
 }
 
 impl DraftAttachment {
@@ -72,6 +100,12 @@ impl DraftAttachment {
                     .into_iter()
                     .map(|file| Self::new(DraftKind::File(file, None))),
             )
+            .chain(
+                attachments
+                    .contexts
+                    .into_iter()
+                    .map(|ctx| Self::new(DraftKind::Context(ctx))),
+            )
             .collect()
     }
 }
@@ -86,6 +120,7 @@ pub(super) fn payload(drafts: &[DraftAttachment]) -> (Attachments, Vec<Arc<Rende
                 previews.push(preview.clone());
             }
             DraftKind::File(file, _) => attachments.files.push(file.clone()),
+            DraftKind::Context(ctx) => attachments.contexts.push(ctx.clone()),
         }
     }
     (attachments, previews)
@@ -231,6 +266,7 @@ pub(super) fn prepare(
             AttachmentSource::Bitmap(bytes) => decode_bitmap(&bytes)
                 .and_then(|image| prepare_image(paste_name(), image))
                 .context("无法解码剪贴板位图"),
+            AttachmentSource::Context(ctx) => Ok(DraftKind::Context(ctx)),
         };
         match result {
             Ok(draft) => drafts.push(DraftAttachment::new(draft)),
@@ -433,13 +469,103 @@ fn decode_bitmap(bytes: &[u8]) -> Result<DynamicImage> {
 
 impl Workspace {
     pub(super) fn attachment_target(&self) -> Option<(String, Uuid)> {
-        let task = task(&self.view)?;
+        self.attachment_target_for(ChatSurface::Main)
+    }
+
+    pub(super) fn attachment_target_for(&self, surface: ChatSurface) -> Option<(String, Uuid)> {
+        let task = self.chat_surface_task(surface)?;
         let chat = self.chats.tasks.get(&task.slug)?;
         (self.form.is_none()
             && !self.is_processing()
             && self.settings.can_use_provider(task.agent)
-            && chat.phase.accepts_input())
+            && chat.phase.accepts_draft())
         .then(|| (task.slug.clone(), chat.generation))
+    }
+
+    pub(in crate::ui) fn insert_browser_selection_into_composer(
+        &mut self,
+        context: ContextAttachment,
+        comment: String,
+        screenshot_png: Option<Vec<u8>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> std::result::Result<&'static str, &'static str> {
+        let full_text = browser_pane::merge_composer_text(&context.content, &comment);
+        if let Some(group_id) = self.view.library.active_group() {
+            let existing = self.groups.input.read(cx).value().to_string();
+            let merged = browser_pane::merge_composer_text(&existing, &full_text);
+            self.groups.input.update(cx, |input, cx| {
+                input.set_value(merged.clone(), window, cx);
+                input.focus(window, cx);
+            });
+            if merged.trim().is_empty() {
+                self.ui_state.group_drafts.remove(&group_id);
+            } else {
+                self.ui_state.group_drafts.insert(group_id, merged);
+            }
+            self.schedule_ui_state_save(cx);
+            if let Some(bytes) = screenshot_png {
+                cx.write_to_clipboard(ClipboardItem::new_image(&gpui::Image::from_bytes(
+                    GpuiImageFormat::Png,
+                    bytes,
+                )));
+                return Ok("已带入群聊输入框（选区截图已复制到剪贴板）");
+            }
+            return Ok("已将浏览器选区说明带入群聊输入框");
+        }
+
+        if task(&self.view).is_some() {
+            if let Some((slug, generation)) = self.attachment_target() {
+                if !comment.trim().is_empty() {
+                    let existing = self.chats.input.read(cx).value().to_string();
+                    let merged = browser_pane::merge_composer_text(&existing, &comment);
+                    self.chats.input.update(cx, |input, cx| {
+                        input.set_value(merged, window, cx);
+                        input.focus(window, cx);
+                    });
+                    self.persist_active_draft(cx);
+                } else {
+                    self.chats.input.update(cx, |input, cx| {
+                        input.focus(window, cx);
+                    });
+                }
+                let has_image = screenshot_png.is_some();
+                let mut sources = Vec::with_capacity(2);
+                if let Some(bytes) = screenshot_png {
+                    sources.push(AttachmentSource::EncodedImage(bytes, ImageFormat::Png));
+                }
+                sources.push(AttachmentSource::Context(context));
+                self.import_chat_attachments(
+                    slug,
+                    generation,
+                    std::future::ready(Ok(sources)),
+                    cx,
+                );
+                return Ok(if has_image {
+                    "已将网页标注与截图带入会话框"
+                } else {
+                    "已将网页标注带入会话框"
+                });
+            }
+
+            let existing = self.chats.input.read(cx).value().to_string();
+            let merged = browser_pane::merge_composer_text(&existing, &full_text);
+            self.chats.input.update(cx, |input, cx| {
+                input.set_value(merged, window, cx);
+                input.focus(window, cx);
+            });
+            self.persist_active_draft(cx);
+            if let Some(bytes) = screenshot_png {
+                cx.write_to_clipboard(ClipboardItem::new_image(&gpui::Image::from_bytes(
+                    GpuiImageFormat::Png,
+                    bytes,
+                )));
+                return Ok("已将网页标注带入会话框（选区截图已复制到剪贴板）");
+            }
+            return Ok("已将网页标注带入会话框");
+        }
+
+        Err("请先打开或新建一个会话后再带入")
     }
 
     pub(super) fn choose_chat_attachments(
@@ -469,8 +595,12 @@ impl Workspace {
         );
     }
 
-    pub(super) fn paste_chat_attachments(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some((slug, generation)) = self.attachment_target() else {
+    pub(super) fn paste_chat_attachments_for(
+        &mut self,
+        surface: ChatSurface,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((slug, generation)) = self.attachment_target_for(surface) else {
             return false;
         };
         let clipboard = cx.read_from_clipboard();
@@ -545,6 +675,7 @@ impl Workspace {
         let name = match &draft.kind {
             DraftKind::Image(image, _) => &image.name,
             DraftKind::File(file, _) => &file.name,
+            DraftKind::Context(ctx) => &ctx.label,
         };
         let remove_label = format!("移除附件 · {name}");
         match &draft.kind {
@@ -576,6 +707,7 @@ impl Workspace {
                             .shadow_xs()
                             .cursor_pointer()
                             .hover(|s| s.border_color(theme.ring))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |s, _, w, cx| {
                                 let Some(chat) = s.chats.tasks.get(&preview_slug) else {
                                     return;
@@ -596,10 +728,10 @@ impl Workspace {
                                 }
                                 if !items.is_empty() {
                                     s.click(
-                                        Click::OpenImagePreview(ImagePreview {
+                                        Click::OpenImagePreview(ImagePreview::new(
                                             items,
-                                            index: active_index,
-                                        }),
+                                            active_index,
+                                        )),
                                         w,
                                         cx,
                                     );
@@ -638,6 +770,7 @@ impl Workspace {
                                     .text_color(theme.danger_foreground)
                             })
                             .tooltip(|w, cx| Tooltip::new("移除附件").build(w, cx))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |s, _, _, cx| {
                                 cx.stop_propagation();
                                 if let Some(chat) = s.chats.tasks.get_mut(&remove_slug) {
@@ -709,6 +842,77 @@ impl Workspace {
                             .text_color(theme.muted_foreground)
                             .hover(|s| s.bg(surfaces.over).text_color(theme.foreground))
                             .tooltip(|w, cx| Tooltip::new("移除附件").build(w, cx))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                cx.stop_propagation();
+                                if let Some(chat) = s.chats.tasks.get_mut(&remove_slug) {
+                                    chat.draft_attachments
+                                        .retain(|attachment| attachment.id != id);
+                                    chat.attachment_error = None;
+                                    cx.notify();
+                                }
+                            }))
+                            .child(Icon::new(gpui::assets::IconName::X).with_size(px(11.))),
+                    )
+                    .into_any_element()
+            }
+            DraftKind::Context(ctx) => {
+                let tip = ctx.content.clone();
+                let label = ctx.label.clone();
+                let remove_slug = slug.clone();
+                div()
+                    .id(SharedString::from(format!("draft-attachment-{id}")))
+                    .role(Role::Group)
+                    .aria_label(label.clone())
+                    .flex()
+                    .items_center()
+                    .flex_shrink_0()
+                    .h(px(36.))
+                    .pl_1p5()
+                    .pr_1p5()
+                    .gap_2()
+                    .rounded(px(11.))
+                    .border_1()
+                    .border_color(surfaces.accent_edge)
+                    .bg(surfaces.card)
+                    .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                    .child(
+                        row()
+                            .size(px(24.))
+                            .rounded(px(7.))
+                            .flex_shrink_0()
+                            .justify_center()
+                            .bg(theme.primary.opacity(0.12))
+                            .child(
+                                Icon::new(IconName::Globe)
+                                    .with_size(px(13.))
+                                    .text_color(theme.primary),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .whitespace_nowrap()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.foreground)
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("remove-attachment-{id}")))
+                            .role(Role::Button)
+                            .aria_label(remove_label)
+                            .size(px(20.))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .text_color(theme.muted_foreground)
+                            .hover(|s| s.bg(surfaces.over).text_color(theme.foreground))
+                            .tooltip(|w, cx| Tooltip::new("移除标注引用").build(w, cx))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |s, _, _, cx| {
                                 cx.stop_propagation();
                                 if let Some(chat) = s.chats.tasks.get_mut(&remove_slug) {
@@ -762,7 +966,31 @@ impl Workspace {
         let fit_scale = (avail_w / logical_w).min(avail_h / logical_h).min(1.0);
         let draw_w = (logical_w * fit_scale).max(1.0);
         let draw_h = (logical_h * fit_scale).max(1.0);
+        preview.base_size.set((draw_w, draw_h));
+        let stage_local = Bounds::new(point(px(0.), px(0.)), size(px(stage_w), px(stage_h)));
+        let img_rect = preview
+            .zoom
+            .rect_for_base(stage_local, draw_w, draw_h)
+            .unwrap_or_else(|| {
+                Bounds::new(
+                    point(px((stage_w - draw_w) * 0.5), px((stage_h - draw_h) * 0.5)),
+                    size(px(draw_w), px(draw_h)),
+                )
+            });
+        let stage_bounds_cell = preview.stage_bounds.clone();
+        let zoom_percent = preview.zoom.percent();
+        let can_zoom_in = preview.zoom.can_zoom_in();
+        let can_zoom_out = preview.zoom.can_zoom_out();
+        let is_zoomed = preview.zoom.is_zoomed();
+        let can_pan = preview.zoom.scale > 1.0;
+        let is_grabbing = preview.pan_drag.is_some();
+        let modal_focus = preview.focus.clone();
         let title_tip = current.title.clone();
+        let reset_tip = if total > 1 {
+            "重置缩放 (Ctrl+0) · Ctrl+滚轮缩放，滚轮切换上一张/下一张"
+        } else {
+            "重置缩放 (Ctrl+0) · Ctrl+滚轮缩放，放大后可拖拽平移"
+        };
 
         Some(
             div()
@@ -775,6 +1003,63 @@ impl Workspace {
                 .p_5()
                 .bg(backdrop)
                 .occlude()
+                .on_scroll(cx.listener(|s, event: &ScrollEvent, w, cx| {
+                    cx.stop_propagation();
+                    let primary = event.modifiers.control || event.modifiers.platform;
+                    if primary {
+                        if let Some(factor) = file_preview::wheel_zoom_factor(event.delta)
+                            && let Some(preview) = &mut s.image_preview
+                        {
+                            let bounds = preview.stage_bounds.get();
+                            let (base_w, base_h) = preview.base_size.get();
+                            if preview.zoom.zoom_at(
+                                factor,
+                                Some(event.position),
+                                bounds,
+                                base_w,
+                                base_h,
+                            ) {
+                                cx.notify();
+                            }
+                        }
+                        return;
+                    }
+                    let Some(preview) = &mut s.image_preview else {
+                        return;
+                    };
+                    if preview.items.len() > 1 {
+                        let step = preview.wheel.feed(
+                            event.delta,
+                            event.touch_phase,
+                            std::time::Instant::now(),
+                        );
+                        if step != 0 {
+                            s.click(Click::StepImagePreview(step), w, cx);
+                        }
+                    } else if preview.zoom.scale > 1.0 {
+                        let (dx, dy) = match event.delta {
+                            ScrollDelta::Lines(lines) => (lines.x * 40.0, lines.y * 40.0),
+                            ScrollDelta::Pixels(pixels) => {
+                                (f32::from(pixels.x), f32::from(pixels.y))
+                            }
+                        };
+                        let (px_x, px_y) = if event.modifiers.shift {
+                            (if dy != 0.0 { dy } else { dx }, 0.0)
+                        } else {
+                            (dx, dy)
+                        };
+                        let bounds = preview.stage_bounds.get();
+                        let (base_w, base_h) = preview.base_size.get();
+                        if preview.zoom.set_pan_clamped(
+                            (preview.zoom.pan.0 + px_x, preview.zoom.pan.1 + px_y),
+                            bounds,
+                            base_w,
+                            base_h,
+                        ) {
+                            cx.notify();
+                        }
+                    }
+                }))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|s, _, w, cx| {
@@ -786,6 +1071,7 @@ impl Workspace {
                         .id("image-preview-card")
                         .role(Role::Dialog)
                         .aria_label(format!("大图预览 · {}", current.title))
+                        .when_some(modal_focus, |d, focus| d.track_focus(&focus))
                         .w(px(modal_w))
                         .h(px(modal_h))
                         .rounded(px(18.))
@@ -794,6 +1080,79 @@ impl Workspace {
                         .border_color(surfaces.edge)
                         .shadow(Surfaces::pane_shadow(cx))
                         .overflow_hidden()
+                        .on_key_down(cx.listener(|s, event: &KeyDownEvent, w, cx| {
+                            let k = &event.keystroke;
+                            let primary = k.modifiers.control || k.modifiers.platform;
+                            let no_alt = !k.modifiers.alt;
+                            let Some(preview) = &mut s.image_preview else {
+                                return;
+                            };
+                            let bounds = preview.stage_bounds.get();
+                            let (base_w, base_h) = preview.base_size.get();
+                            if no_alt && (k.key == "=" || k.key == "+") {
+                                if preview.zoom.zoom_at(
+                                    file_preview::ZOOM_STEP_FACTOR,
+                                    None,
+                                    bounds,
+                                    base_w,
+                                    base_h,
+                                ) {
+                                    cx.notify();
+                                }
+                                cx.stop_propagation();
+                            } else if no_alt && k.key == "-" {
+                                if preview.zoom.zoom_at(
+                                    1.0 / file_preview::ZOOM_STEP_FACTOR,
+                                    None,
+                                    bounds,
+                                    base_w,
+                                    base_h,
+                                ) {
+                                    cx.notify();
+                                }
+                                cx.stop_propagation();
+                            } else if no_alt && k.key == "0" {
+                                if preview.zoom.is_zoomed() || preview.pan_drag.is_some() {
+                                    preview.reset_view();
+                                    cx.notify();
+                                }
+                                cx.stop_propagation();
+                            } else if !primary && no_alt {
+                                if preview.zoom.scale > 1.0 {
+                                    let step = 72.0;
+                                    let delta = match k.key.as_str() {
+                                        "up" => Some((0.0, step)),
+                                        "down" => Some((0.0, -step)),
+                                        "left" => Some((step, 0.0)),
+                                        "right" => Some((-step, 0.0)),
+                                        _ => None,
+                                    };
+                                    if let Some((dx, dy)) = delta {
+                                        if preview.zoom.set_pan_clamped(
+                                            (preview.zoom.pan.0 + dx, preview.zoom.pan.1 + dy),
+                                            bounds,
+                                            base_w,
+                                            base_h,
+                                        ) {
+                                            cx.notify();
+                                        }
+                                        cx.stop_propagation();
+                                    }
+                                } else if preview.items.len() > 1 {
+                                    match k.key.as_str() {
+                                        "left" => {
+                                            s.click(Click::StepImagePreview(-1), w, cx);
+                                            cx.stop_propagation();
+                                        }
+                                        "right" => {
+                                            s.click(Click::StepImagePreview(1), w, cx);
+                                            cx.stop_propagation();
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
                             row()
@@ -841,6 +1200,96 @@ impl Workspace {
                                         .flex_shrink_0()
                                         .gap_1p5()
                                         .items_center()
+                                        .child(
+                                            row()
+                                                .p(px(2.))
+                                                .gap_0p5()
+                                                .items_center()
+                                                .rounded_full()
+                                                .bg(surfaces.over)
+                                                .border_1()
+                                                .border_color(surfaces.line)
+                                                .child(
+                                                    Button::new("image-preview-zoom-out")
+                                                        .ghost()
+                                                        .icon(gpui::assets::IconName::Minus)
+                                                        .size(px(24.))
+                                                        .rounded_full()
+                                                        .disabled(!can_zoom_out)
+                                                        .accessibility_label("缩小")
+                                                        .tooltip("缩小 (Ctrl+- / Ctrl+滚轮)")
+                                                        .on_click(cx.listener(|s, _, _, cx| {
+                                                            if let Some(preview) =
+                                                                &mut s.image_preview
+                                                            {
+                                                                let bounds =
+                                                                    preview.stage_bounds.get();
+                                                                let (bw, bh) =
+                                                                    preview.base_size.get();
+                                                                if preview.zoom.zoom_at(
+                                                                    1.0 / file_preview::ZOOM_STEP_FACTOR,
+                                                                    None,
+                                                                    bounds,
+                                                                    bw,
+                                                                    bh,
+                                                                ) {
+                                                                    cx.notify();
+                                                                }
+                                                            }
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new("image-preview-zoom-reset")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .h(px(24.))
+                                                        .px_1p5()
+                                                        .rounded_full()
+                                                        .disabled(!is_zoomed)
+                                                        .label(format!("{zoom_percent}%"))
+                                                        .accessibility_label("重置缩放")
+                                                        .tooltip(reset_tip)
+                                                        .on_click(cx.listener(|s, _, _, cx| {
+                                                            if let Some(preview) =
+                                                                &mut s.image_preview
+                                                                && (preview.zoom.is_zoomed()
+                                                                    || preview.pan_drag.is_some())
+                                                            {
+                                                                preview.reset_view();
+                                                                cx.notify();
+                                                            }
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new("image-preview-zoom-in")
+                                                        .ghost()
+                                                        .icon(gpui::assets::IconName::Plus)
+                                                        .size(px(24.))
+                                                        .rounded_full()
+                                                        .disabled(!can_zoom_in)
+                                                        .accessibility_label("放大")
+                                                        .tooltip("放大 (Ctrl++ / Ctrl+滚轮)")
+                                                        .on_click(cx.listener(|s, _, _, cx| {
+                                                            if let Some(preview) =
+                                                                &mut s.image_preview
+                                                            {
+                                                                let bounds =
+                                                                    preview.stage_bounds.get();
+                                                                let (bw, bh) =
+                                                                    preview.base_size.get();
+                                                                if preview.zoom.zoom_at(
+                                                                    file_preview::ZOOM_STEP_FACTOR,
+                                                                    None,
+                                                                    bounds,
+                                                                    bw,
+                                                                    bh,
+                                                                ) {
+                                                                    cx.notify();
+                                                                }
+                                                            }
+                                                        })),
+                                                ),
+                                        )
                                         .when(total > 1, |d| {
                                             d.child(
                                                 row()
@@ -858,7 +1307,7 @@ impl Workspace {
                                                             .size(px(24.))
                                                             .rounded_full()
                                                             .accessibility_label("上一张")
-                                                            .tooltip("上一张")
+                                                            .tooltip("上一张（滚轮向上）")
                                                             .on_click(cx.listener(
                                                                 |s, _, w, cx| {
                                                                     s.click(
@@ -886,7 +1335,7 @@ impl Workspace {
                                                             .size(px(24.))
                                                             .rounded_full()
                                                             .accessibility_label("下一张")
-                                                            .tooltip("下一张")
+                                                            .tooltip("下一张（滚轮向下）")
                                                             .on_click(cx.listener(
                                                                 |s, _, w, cx| {
                                                                     s.click(
@@ -915,17 +1364,102 @@ impl Workspace {
                         )
                         .child(
                             div()
+                                .id("image-preview-stage")
+                                .relative()
                                 .w(px(stage_w))
                                 .h(px(stage_h))
                                 .rounded_b(px(17.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
+                                .overflow_hidden()
                                 .bg(stage_bg)
+                                .when(is_grabbing, |d| d.cursor_grabbing())
+                                .when(!is_grabbing && can_pan, |d| d.cursor_grab())
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|s, event: &MouseDownEvent, w, cx| {
+                                        cx.stop_propagation();
+                                        let Some(preview) = &mut s.image_preview else {
+                                            return;
+                                        };
+                                        if let Some(focus) = &preview.focus {
+                                            focus.focus(w, cx);
+                                        }
+                                        if event.click_count >= 2 {
+                                            let bounds = preview.stage_bounds.get();
+                                            let (bw, bh) = preview.base_size.get();
+                                            if preview.zoom.is_zoomed() {
+                                                preview.reset_view();
+                                            } else {
+                                                preview.zoom.zoom_at(
+                                                    2.0,
+                                                    Some(event.position),
+                                                    bounds,
+                                                    bw,
+                                                    bh,
+                                                );
+                                            }
+                                            cx.notify();
+                                            return;
+                                        }
+                                        if preview.zoom.scale > 1.0 {
+                                            preview.pan_drag =
+                                                Some((event.position, preview.zoom.pan));
+                                            cx.notify();
+                                        }
+                                    }),
+                                )
+                                .on_mouse_move(cx.listener(|s, event: &MouseMoveEvent, _, cx| {
+                                    let Some(preview) = &mut s.image_preview else {
+                                        return;
+                                    };
+                                    let Some((start_pos, start_pan)) = preview.pan_drag else {
+                                        return;
+                                    };
+                                    if event.pressed_button != Some(MouseButton::Left) {
+                                        preview.pan_drag = None;
+                                        cx.notify();
+                                        return;
+                                    }
+                                    let dx = f32::from(event.position.x - start_pos.x);
+                                    let dy = f32::from(event.position.y - start_pos.y);
+                                    let bounds = preview.stage_bounds.get();
+                                    let (bw, bh) = preview.base_size.get();
+                                    if preview.zoom.set_pan_clamped(
+                                        (start_pan.0 + dx, start_pan.1 + dy),
+                                        bounds,
+                                        bw,
+                                        bh,
+                                    ) {
+                                        cx.notify();
+                                    }
+                                }))
+                                .on_mouse_up(
+                                    MouseButton::Left,
+                                    cx.listener(|s, _, _, cx| {
+                                        if let Some(preview) = &mut s.image_preview
+                                            && preview.pan_drag.take().is_some()
+                                        {
+                                            cx.notify();
+                                        }
+                                    }),
+                                )
+                                .child(
+                                    gpui::canvas(
+                                        move |bounds, _, _| {
+                                            stage_bounds_cell.set(bounds);
+                                        },
+                                        |_, _, _, _| {},
+                                    )
+                                    .absolute()
+                                    .inset_0()
+                                    .size_full(),
+                                )
                                 .child(
                                     img(current.image.clone())
-                                        .w(px(draw_w))
-                                        .h(px(draw_h))
+                                        .absolute()
+                                        .left(img_rect.origin.x)
+                                        .top(img_rect.origin.y)
+                                        .w(img_rect.size.width)
+                                        .h(img_rect.size.height)
                                         .rounded(px(10.))
                                         .object_fit(ObjectFit::Contain)
                                         .with_animation(
@@ -1109,6 +1643,91 @@ mod tests {
             assert!(matches!(&image.kind, DraftKind::Image(image, _) if image.width == 12 && image.height == 8));
             assert!(matches!(&file.kind, DraftKind::File(file, _) if file.name == "报告.txt"));
             assert_eq!(workspace.chats.input.read(cx).value(), "普通文本");
+        });
+    }
+
+    #[gpui::test]
+    fn pastes_images_while_new_session_is_loading(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            gpui::init(cx);
+            crate::ui::init(cx);
+        });
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Store::open(root.path().join("library")).unwrap();
+        store.new_session(0, 0, Agent::AntigravityChat).unwrap();
+        let slug = store.library.session().unwrap().slug.clone();
+        let unavailable_dir = root.path().join("no-backend");
+        std::fs::write(&unavailable_dir, []).unwrap();
+        let (workspace, cx) = cx.add_window_view(|w, cx| {
+            let mut workspace = Workspace::new(unavailable_dir, w, cx);
+            workspace.error = None;
+            workspace.view.library = store.library.clone();
+            workspace.view.work_dir = store.library.directory().map(Path::to_path_buf);
+            workspace.chats.attachment_dir = root.path().join("attachments");
+            workspace.chats.tasks.entry(slug.clone()).or_default().phase = Phase::Offline;
+            workspace
+        });
+
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.attachment_target().is_none());
+        });
+
+        let make_png = |w, h| {
+            let mut png = Cursor::new(Vec::new());
+            DynamicImage::new_rgb8(w, h)
+                .write_to(&mut png, ImageFormat::Png)
+                .unwrap();
+            png.into_inner()
+        };
+
+        for (phase, (w_px, h_px)) in [
+            (Phase::Connecting, (10, 6)),
+            (Phase::LoadingConfig, (14, 8)),
+            (Phase::Saving, (16, 10)),
+            (Phase::SwitchingModel, (18, 12)),
+            (Phase::SwitchingMode, (20, 14)),
+            (Phase::RestoringMode, (22, 16)),
+        ] {
+            workspace.update(cx, |workspace, cx| {
+                workspace.chats.tasks.get_mut(&slug).unwrap().phase = phase;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let bytes = make_png(w_px, h_px);
+            cx.update(|w, cx| {
+                let input = workspace.read(cx).chats.input.clone();
+                input.focus_handle(cx).focus(w, cx);
+                cx.write_to_clipboard(ClipboardItem::new_image(&gpui::Image::from_bytes(
+                    GpuiImageFormat::Png,
+                    bytes,
+                )));
+            });
+            cx.run_until_parked();
+            cx.simulate_keystrokes("ctrl-v");
+            cx.run_until_parked();
+        }
+
+        workspace.update(cx, |workspace, _| {
+            workspace.chats.reset_preserving_drafts(&slug);
+            let chat = workspace.chats.tasks.get_mut(&slug).unwrap();
+            assert_eq!(chat.phase, Phase::Offline);
+            chat.phase = Phase::Connecting;
+        });
+
+        workspace.read_with(cx, |workspace, _| {
+            let drafts = &workspace.chats.tasks[&slug].draft_attachments;
+            assert_eq!(drafts.len(), 6);
+            let sizes: Vec<(u32, u32)> = drafts
+                .iter()
+                .map(|draft| match &draft.kind {
+                    DraftKind::Image(image, _) => (image.width, image.height),
+                    _ => panic!("expected pasted image"),
+                })
+                .collect();
+            assert_eq!(
+                sizes,
+                vec![(10, 6), (14, 8), (16, 10), (18, 12), (20, 14), (22, 16)]
+            );
         });
     }
 }

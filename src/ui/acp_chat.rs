@@ -17,10 +17,16 @@ use agent_client_protocol::v1::schema::{
 };
 use gpui::{
     base::motion::{Transition, transition},
-    component::menu::{DropdownMenu, PopupMenuItem},
+    component::{
+        menu::{DropdownMenu, PopupMenuItem},
+        popover::{Popover, PopoverState},
+        scroll::ScrollableElement,
+        skeleton::Skeleton,
+        spinner::Spinner,
+    },
 };
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     time::{Duration, Instant},
 };
 use uuid::Uuid;
@@ -53,15 +59,36 @@ const REGENERATE_PROMPT_PREFIX: &str =
     "请针对我上一条请求重新生成一次回复（尝试更清晰或不同的实现方案）：\n\n";
 const REGENERATE_DISPLAY_PREFIX: &str = "↻ 重新生成\n\n";
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum ChatSurface {
+    #[default]
+    Main,
+    Side,
+}
+
+impl ChatSurface {
+    fn is_compact(self) -> bool {
+        self == Self::Side
+    }
+
+    fn id(self, base: &'static str) -> SharedString {
+        match self {
+            Self::Main => SharedString::from(base),
+            Self::Side => SharedString::from(format!("{base}-side")),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) enum ChatAction {
     Open(String),
     Send(String, Uuid),
+    Steer(String, Uuid, bool),
     AddAttachments(String, Uuid),
-    TriggerMention,
-    Queued(Uuid, Uuid, QueuedAction),
-    ReorderQueued(Uuid, Uuid, Uuid),
-    ResumeQueue(Uuid),
+    TriggerMention(String),
+    Queued(String, Uuid, Uuid, QueuedAction),
+    ReorderQueued(String, Uuid, Uuid, Uuid),
+    ResumeQueue(String, Uuid),
     SetConfig(String, Uuid, SessionConfigId, SessionConfigValueId),
     Cancel(String, Uuid),
     Decide(String, Uuid, Uuid, PermissionOptionId),
@@ -69,9 +96,9 @@ pub(super) enum ChatAction {
     SelectAnswer(String, Uuid, Uuid, usize, usize),
     SubmitAnswer(String, Uuid, Uuid, bool),
     ScrollToBottom(String),
-    ToggleActivity(Uuid, usize, bool),
-    ToggleThought(Uuid, usize),
-    ToggleTool(Uuid, ToolCallId),
+    ToggleActivity(String, Uuid, usize, bool),
+    ToggleThought(String, Uuid, usize),
+    ToggleTool(String, Uuid, ToolCallId),
     SearchStep(isize),
     CloseSearch,
     ExportMarkdown(String),
@@ -181,7 +208,10 @@ pub(super) fn select_next_unread<T: Ord>(
             workspace.name.clone()
         };
         for session in &workspace.sessions {
-            if session.archived || Some(session.slug.as_str()) == active_slug {
+            if session.archived
+                || (!project.scratch && session.closed)
+                || Some(session.slug.as_str()) == active_slug
+            {
                 continue;
             }
             let Some(completed_at) = unread_at(session) else {
@@ -215,6 +245,13 @@ fn composer_placeholder(send_key: SendKey) -> String {
     }
 }
 
+fn side_composer_placeholder(send_key: SendKey) -> String {
+    match send_key {
+        SendKey::Enter => "给协作会话发消息，@ 引用，/ 命令".into(),
+        SendKey::ControlEnter => "给协作会话发消息（Ctrl+Enter 发送）".into(),
+    }
+}
+
 impl Phase {
     fn is_opening(&self) -> bool {
         matches!(self, Self::Connecting | Self::LoadingConfig | Self::Saving)
@@ -226,6 +263,10 @@ impl Phase {
 
     fn accepts_input(&self) -> bool {
         *self == Self::Idle || self.is_running()
+    }
+
+    pub(super) fn accepts_draft(&self) -> bool {
+        *self != Self::Offline
     }
 }
 
@@ -267,6 +308,12 @@ impl SelectConfig {
                 }
                 _ => return None,
             };
+            if category == SessionConfigOptionCategory::Model
+                && select.current_value.0.is_empty()
+                && choices.is_empty()
+            {
+                return None;
+            }
             Some(Arc::new(Self {
                 id: option.id.clone(),
                 category: category.clone(),
@@ -277,7 +324,7 @@ impl SelectConfig {
     }
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum ReadingState {
     #[default]
     Following,
@@ -290,6 +337,14 @@ struct ActiveTurn {
     started_at: Instant,
     finished: Option<ReplyTiming>,
     messages: Vec<Uuid>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ScheduledSessionConfig {
+    pub(super) model: Option<String>,
+    pub(super) effort: settings::DefaultThoughtLevel,
+    pub(super) fast: Option<bool>,
+    pub(super) full_access: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -313,7 +368,18 @@ impl DefaultConfigStep {
     fn selection(&self, chat: &Chat) -> Option<(SessionConfigId, SessionConfigValueId)> {
         let (slot, value) = match self {
             Self::Model(target) => {
-                let slot = chat.models.as_ref()?;
+                let Some(slot) = chat.models.as_ref() else {
+                    if !chat.supports_fallback_model() {
+                        return None;
+                    }
+                    let target = target.trim();
+                    return (!target.is_empty()).then(|| {
+                        (
+                            SessionConfigId::new("model"),
+                            SessionConfigValueId::new(target),
+                        )
+                    });
+                };
                 let choice = slot
                     .choices
                     .iter()
@@ -359,6 +425,168 @@ impl SelectConfig {
     }
 }
 
+fn configured_default_model_for<'a>(
+    library: &'a Library,
+    defaults: &'a settings::ChatDefaults,
+    task: &Conversation,
+) -> Option<&'a str> {
+    task.bot_id
+        .and_then(|id| library.global_bot(id))
+        .filter(|bot| bot.agent == task.agent)
+        .and_then(|b| b.defaults.model.as_deref())
+        .or_else(|| defaults.default_model(task.agent))
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+}
+
+fn resolve_known_model_value(
+    known_models: &BTreeMap<String, Vec<state_store::CachedModelChoice>>,
+    agent: Agent,
+    target: &str,
+) -> String {
+    let trimmed = target.trim();
+    known_models
+        .get(settings::provider_config_key(agent))
+        .and_then(|models| {
+            models
+                .iter()
+                .find(|m| m.value.eq_ignore_ascii_case(trimmed))
+                .or_else(|| models.iter().find(|m| m.name.eq_ignore_ascii_case(trimmed)))
+                .map(|m| m.value.clone())
+        })
+        .unwrap_or_else(|| trimmed.to_owned())
+}
+
+fn cached_model_config_id(
+    provider_configs: &HashMap<Agent, serde_json::Value>,
+    agent: Agent,
+) -> SessionConfigId {
+    provider_configs
+        .get(&agent)
+        .and_then(|value| value.as_array())
+        .and_then(|items| {
+            items.iter().find_map(|item| {
+                (item.get("category").and_then(serde_json::Value::as_str) == Some("model"))
+                    .then(|| item.get("key").and_then(serde_json::Value::as_str))
+                    .flatten()
+                    .filter(|key| !key.is_empty())
+                    .map(SessionConfigId::new)
+            })
+        })
+        .unwrap_or_else(|| SessionConfigId::new("model"))
+}
+
+fn fallback_model_config_for(
+    library: &Library,
+    defaults: &settings::ChatDefaults,
+    known_models: &BTreeMap<String, Vec<state_store::CachedModelChoice>>,
+    provider_configs: &HashMap<Agent, serde_json::Value>,
+    task: &Conversation,
+    chat: &Chat,
+) -> Option<Arc<SelectConfig>> {
+    if chat.models.is_some()
+        || matches!(
+            chat.phase,
+            Phase::Offline | Phase::Connecting | Phase::LoadingConfig
+        )
+    {
+        return None;
+    }
+    let configured = chat
+        .fallback_model
+        .as_ref()
+        .map(|v| v.0.as_ref())
+        .or_else(|| configured_default_model_for(library, defaults, task))
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if configured.is_none() && !chat.supports_fallback_model() {
+        return None;
+    }
+    let mut choices: Vec<SessionConfigSelectOption> = known_models
+        .get(settings::provider_config_key(task.agent))
+        .into_iter()
+        .flatten()
+        .map(|choice| SessionConfigSelectOption::new(choice.value.clone(), choice.name.clone()))
+        .collect();
+    let current = if let Some(target) = configured {
+        if let Some(matched) = choices
+            .iter()
+            .find(|c| c.value.0.eq_ignore_ascii_case(target))
+            .or_else(|| choices.iter().find(|c| c.name.eq_ignore_ascii_case(target)))
+        {
+            matched.value.clone()
+        } else {
+            let value = SessionConfigValueId::new(target.to_owned());
+            choices.insert(
+                0,
+                SessionConfigSelectOption::new(target.to_owned(), target.to_owned()),
+            );
+            value
+        }
+    } else {
+        if choices.is_empty() {
+            return None;
+        }
+        SessionConfigValueId::new("")
+    };
+    Some(Arc::new(SelectConfig {
+        id: cached_model_config_id(provider_configs, task.agent),
+        category: SessionConfigOptionCategory::Model,
+        current,
+        choices,
+    }))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ModelSelectorTriggerState {
+    label: String,
+    loading: bool,
+    can_open: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn model_selector_trigger_state(
+    display_agent: Agent,
+    phase: &Phase,
+    showing_cache: bool,
+    switching_provider: bool,
+    switching_model: bool,
+    current_model_name: Option<&str>,
+    can_switch_provider: bool,
+    has_selectable_models: bool,
+) -> ModelSelectorTriggerState {
+    let is_connecting =
+        switching_provider || matches!(phase, Phase::Connecting | Phase::LoadingConfig);
+    let loading = is_connecting || switching_model;
+    let label = if switching_provider {
+        format!("切换至 {}…", display_agent.name())
+    } else if matches!(phase, Phase::Connecting) && showing_cache {
+        "正在恢复会话…".to_owned()
+    } else if matches!(phase, Phase::Connecting) {
+        format!("连接 {}…", display_agent.name())
+    } else if matches!(phase, Phase::LoadingConfig) {
+        format!("加载 {} 模型…", display_agent.name())
+    } else if switching_model {
+        current_model_name
+            .map(str::to_owned)
+            .unwrap_or_else(|| "切换模型中…".to_owned())
+    } else if let Some(name) = current_model_name {
+        name.to_owned()
+    } else if can_switch_provider {
+        display_agent.name().to_owned()
+    } else if matches!(phase, Phase::Offline) {
+        "连接后选择模型".to_owned()
+    } else {
+        "运行时默认模型".to_owned()
+    };
+    let can_open = can_switch_provider || has_selectable_models;
+    ModelSelectorTriggerState {
+        label,
+        loading,
+        can_open,
+    }
+}
+
 #[derive(Default)]
 struct Chat {
     generation: Uuid,
@@ -366,6 +594,7 @@ struct Chat {
     session: Option<acp::SavedSession>,
     restore: Option<acp::Restore>,
     models: Option<Arc<SelectConfig>>,
+    fallback_model: Option<SessionConfigValueId>,
     thoughts: Option<Arc<SelectConfig>>,
     speeds: Option<Arc<SelectConfig>>,
     modes: Option<Arc<SelectConfig>>,
@@ -452,6 +681,28 @@ impl Chat {
         }
     }
 
+    fn supports_fallback_model(&self) -> bool {
+        self.modes.is_some()
+            || self.thoughts.is_some()
+            || self.speeds.is_some()
+            || self.restore != Some(acp::Restore::Unavailable)
+    }
+
+    fn enqueue_missing_model_default(&mut self, model: &str) {
+        let model = model.trim();
+        if model.is_empty()
+            || self.models.is_some()
+            || self
+                .pending_defaults
+                .iter()
+                .any(|step| matches!(step, DefaultConfigStep::Model(_)))
+        {
+            return;
+        }
+        self.pending_defaults
+            .push_back(DefaultConfigStep::Model(model.to_owned()));
+    }
+
     fn enqueue_defaults(
         &mut self,
         agent: Agent,
@@ -489,6 +740,48 @@ impl Chat {
         if !has_saved_mode && (bot.is_some() || defaults.default_full_access) {
             self.pending_defaults
                 .push_back(DefaultConfigStep::FullAccess);
+        }
+    }
+
+    fn enqueue_scheduled_config(
+        &mut self,
+        agent: Agent,
+        config: ScheduledSessionConfig,
+        known_models: &BTreeMap<String, Vec<state_store::CachedModelChoice>>,
+    ) {
+        self.pending_defaults.clear();
+        self.defaults_enqueued = true;
+        if let Some(model) = config
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+        {
+            let target = if self.models.is_none() {
+                resolve_known_model_value(known_models, agent, model)
+            } else {
+                model.to_owned()
+            };
+            self.pending_defaults
+                .push_back(DefaultConfigStep::Model(target));
+        }
+        if config.effort != settings::DefaultThoughtLevel::Auto {
+            self.pending_defaults
+                .push_back(DefaultConfigStep::ThoughtLevel(config.effort));
+        }
+        if let Some(fast) = config.fast {
+            self.pending_defaults
+                .push_back(DefaultConfigStep::Fast(fast));
+        }
+        if config.full_access {
+            let already_full_access = self.modes.as_ref().is_some_and(|slot| {
+                settings::match_full_access_choice(&slot.choices)
+                    .is_some_and(|value| slot.current == value)
+            });
+            if !already_full_access {
+                self.pending_defaults
+                    .push_back(DefaultConfigStep::FullAccess);
+            }
         }
     }
 
@@ -691,6 +984,45 @@ impl Chat {
         self.queue_error.is_none()
     }
 
+    fn send_steer(
+        &mut self,
+        id: Uuid,
+        text: String,
+        attachments: Attachments,
+        previews: Vec<Arc<RenderImage>>,
+    ) -> bool {
+        let entry = self.entries.len();
+        let display = attachments.prompt_text(&text).into_owned();
+        let images = attachments.images.clone();
+        let posted = acp::worker::Posted {
+            display: display.clone(),
+            notification: false,
+            images: Vec::new(),
+            message: Some(id),
+            group: None,
+            steer: Some(entry),
+            at: chrono::Utc::now(),
+        };
+        let sent = self.send_recorded(
+            acp::Input::Steer {
+                entry,
+                text,
+                attachments,
+            },
+            Some(posted),
+        );
+        if sent {
+            if let Some(turn) = &mut self.active_turn {
+                turn.messages.push(id);
+                self.message_replies.start(id, Some(entry));
+            }
+            self.add_user_message(display, previews, images, Some(SteerStatus::Pending));
+            self.error = None;
+            self.follow_reply();
+        }
+        sent
+    }
+
     fn send_queued(
         &mut self,
         queues: &mut MessageQueues,
@@ -718,40 +1050,12 @@ impl Chat {
             .filter_map(attachments::render_image)
             .collect();
         let sent = if steer {
-            let entry = self.entries.len();
-            let posted = acp::worker::Posted {
-                display: message.attachments.prompt_text(&message.text).into_owned(),
-                notification: false,
-                images: Vec::new(),
-                message: Some(message.id),
-                group: None,
-                steer: Some(entry),
-                at: chrono::Utc::now(),
-            };
-            let sent = self.send_recorded(
-                acp::Input::Steer {
-                    entry,
-                    text: message.text.clone(),
-                    attachments: message.attachments.clone(),
-                },
-                Some(posted),
-            );
-            if sent {
-                if let Some(turn) = &mut self.active_turn {
-                    turn.messages.push(message.id);
-                    self.message_replies.start(message.id, Some(entry));
-                }
-                let text = message.attachments.prompt_text(&message.text).into_owned();
-                self.add_user_message(
-                    text,
-                    previews,
-                    message.attachments.images.clone(),
-                    Some(SteerStatus::Pending),
-                );
-                self.error = None;
-                self.follow_reply();
-            }
-            sent
+            self.send_steer(
+                message.id,
+                message.text.clone(),
+                message.attachments.clone(),
+                previews,
+            )
         } else {
             self.start_prompt(
                 message.text.clone(),
@@ -876,6 +1180,9 @@ impl Chat {
 
     fn apply_config(&mut self, config: Vec<SessionConfigOption>) {
         self.models = SelectConfig::from_category(&config, SessionConfigOptionCategory::Model);
+        if self.models.is_some() {
+            self.fallback_model = None;
+        }
         self.thoughts =
             SelectConfig::from_category(&config, SessionConfigOptionCategory::ThoughtLevel);
         self.speeds = SelectConfig::from_category(&config, SessionConfigOptionCategory::Speed);
@@ -910,6 +1217,7 @@ impl Chat {
         self.interrupt_tools("连接已断开，结果待核对");
         self.connection = None;
         self.models = None;
+        self.fallback_model = None;
         self.thoughts = None;
         self.speeds = None;
         self.modes = None;
@@ -940,143 +1248,52 @@ impl Chat {
                 should_save_cache: false,
             };
         };
-        let same_session = self.cache_session.as_ref() == Some(&session.id);
         if staging.entries.is_empty() && restore != acp::Restore::Load {
-            if same_session {
-                self.usage.merge(staging.usage);
-                if !staging.plan.plans.is_empty() && staging.plan.plans != self.plan.plans {
-                    let prev_revision = self.plan.revision;
-                    self.plan = staging.plan;
-                    self.plan.revision = self.plan.revision.max(prev_revision).wrapping_add(1);
+            if let Some(agent) = agent {
+                if agent != Agent::CodexChat {
+                    staging.reply_keys = ReplyKeys::antigravity();
                 }
-                if let Some(agent) = agent {
-                    if agent != Agent::CodexChat {
-                        self.reply_keys = ReplyKeys::antigravity();
-                    }
-                    if let Some(dir) = reply_timing_dir {
-                        match ReplyTimings::load(dir, slug, &session.id) {
-                            Ok(timings) => self.attach_reply_timings_preserving(timings),
-                            Err(error) => self.timing_error = Some(format!("{error:#}")),
-                        }
+                if let Some(dir) = reply_timing_dir {
+                    match ReplyTimings::load(dir, slug, &session.id) {
+                        Ok(timings) => staging.reply_timings = Some(timings),
+                        Err(error) => staging.timing_error = Some(format!("{error:#}")),
                     }
                 }
-                self.showing_cache = false;
-                return ReconcileOutcome {
-                    transcript_replaced: false,
-                    should_save_cache: false,
-                };
             }
-            self.entries.clear();
-            self.tools.clear();
-            self.subagent_states.clear();
-            self.subagent_poll = None;
-            self.subagent_poll_generation = Uuid::nil();
-            self.subagent_poll_count = 0;
-            self.turn_timings.clear();
-            self.activity_expanded.clear();
-            self.plan = staging.plan;
-            self.usage = staging.usage;
-            self.fork_context = None;
-            self.last_activity_at = None;
-            self.reading = ReadingState::Following;
-            self.transcript = Transcript::default();
-            self.showing_cache = false;
-            self.cache_session = None;
-            return ReconcileOutcome {
-                transcript_replaced: true,
-                should_save_cache: true,
-            };
-        }
-
-        staging.extract_fork_context_from_history(library, slug);
-        if restore == acp::Restore::Load
-            && let Some(agent) = agent
-        {
-            if agent != Agent::CodexChat {
-                staging.mark_acp_history_replies();
-                staging.reply_keys = ReplyKeys::antigravity();
-            }
-            if let Some(dir) = reply_timing_dir {
-                match ReplyTimings::load(dir, slug, &session.id) {
-                    Ok(timings) => staging.restore_reply_timings(timings),
-                    Err(error) => staging.timing_error = Some(format!("{error:#}")),
-                }
-            }
-        }
-        if same_session && cache::same_transcript(self, &staging) {
-            // Upgrade tools in place with full live payloads (preserving user expansion)
-            // while keeping visible entries, Transcript layout cache, and scroll position.
-            for (id, prev_tool) in &self.tools {
-                if prev_tool.expanded
-                    && let Some(live_tool) = staging.tools.get_mut(id)
-                {
-                    live_tool.expanded = true;
-                }
-            }
-            self.tools = staging.tools;
-            self.subagent_poll = None;
-            self.subagent_poll_generation = Uuid::nil();
-            self.subagent_poll_count = 0;
-            self.reply_timings = staging.reply_timings;
-            self.reply_keys = staging.reply_keys;
-            self.timing_error = staging.timing_error;
-            if staging.last_activity_at.is_some() {
-                self.last_activity_at = staging.last_activity_at;
-            }
-            let mut meta_changed = false;
-            if staging.usage != acp::ContextUsage::default() && staging.usage != self.usage {
-                self.usage.merge(staging.usage);
-                meta_changed = true;
-            }
-            if staging.plan.plans != self.plan.plans {
-                let prev_revision = self.plan.revision;
-                self.plan = staging.plan;
-                self.plan.revision = self.plan.revision.max(prev_revision).wrapping_add(1);
-                meta_changed = true;
-            } else if staging.plan.anchor_entry.is_some()
-                && self.plan.anchor_entry != staging.plan.anchor_entry
+        } else {
+            staging.extract_fork_context_from_history(library, slug);
+            if restore == acp::Restore::Load
+                && let Some(agent) = agent
             {
-                self.plan.anchor_entry = staging.plan.anchor_entry;
-                meta_changed = true;
+                if agent != Agent::CodexChat {
+                    staging.mark_acp_history_replies();
+                    staging.reply_keys = ReplyKeys::antigravity();
+                }
+                if let Some(dir) = reply_timing_dir {
+                    match ReplyTimings::load(dir, slug, &session.id) {
+                        Ok(timings) => staging.restore_reply_timings(timings),
+                        Err(error) => staging.timing_error = Some(format!("{error:#}")),
+                    }
+                }
             }
-            self.showing_cache = false;
-            return ReconcileOutcome {
-                transcript_replaced: false,
-                should_save_cache: meta_changed,
-            };
         }
-
-        cache::preserve_ui_state(self, &mut staging);
-        if same_session && staging.usage == acp::ContextUsage::default() {
-            staging.usage = self.usage.clone();
-        }
-        self.entries = staging.entries;
-        self.tools = staging.tools;
-        self.subagent_states.clear();
-        self.subagent_poll = None;
-        self.subagent_poll_generation = Uuid::nil();
-        self.subagent_poll_count = 0;
-        self.turn_timings = staging.turn_timings;
-        self.activity_expanded = staging.activity_expanded;
-        self.plan = staging.plan;
-        self.usage = staging.usage;
-        self.fork_context = staging.fork_context;
-        self.fork_expanded = staging.fork_expanded;
-        self.reply_timings = staging.reply_timings;
-        self.reply_keys = staging.reply_keys;
-        self.timing_error = staging.timing_error;
-        self.last_activity_at = staging.last_activity_at;
-        self.reading = ReadingState::Following;
-        self.transcript = Transcript::default();
-        self.showing_cache = false;
-        self.cache_session = Some(session.id.clone());
-        ReconcileOutcome {
-            transcript_replaced: true,
-            should_save_cache: true,
-        }
+        let buffer = replay::ReplayBuffer {
+            entries: staging.entries,
+            tools: staging.tools,
+            turn_timings: staging.turn_timings,
+            plan: staging.plan,
+            usage: staging.usage,
+            fork_context: staging.fork_context,
+            last_activity_at: staging.last_activity_at,
+            reply_keys: staging.reply_keys,
+            reply_timings: staging.reply_timings,
+            timing_error: staging.timing_error,
+        };
+        self.reconcile_replay_buffer(slug, session, restore, library, buffer)
     }
 
-    /// Reconciles a background-prepared `ReplayBuffer` into `self` on the UI thread with O(1) moves.
+    /// Reconciles a background-prepared `ReplayBuffer` into `self` on the UI thread while
+    /// preserving the user's scroll position, parsed Markdown cache, and UI expansion toggles.
     fn reconcile_replay_buffer(
         &mut self,
         slug: &str,
@@ -1159,7 +1376,34 @@ impl Chat {
             };
         }
 
-        if same_session && cache::same_transcript_buffer(self, &buffer) {
+        // Tier 1 & Tier 2: identical structure OR identical prefix with newly appended tail.
+        // Patch metadata, images, and full live tool payloads in-place without rebuilding
+        // `Transcript` or resetting the user's scroll position.
+        let prefix_len = self.entries.len();
+        let can_patch_in_place = same_session
+            && prefix_len > 0
+            && buffer.entries.len() >= prefix_len
+            && cache::same_structure_entries(&self.entries, &buffer.entries[..prefix_len]);
+        if can_patch_in_place {
+            let appended = buffer.entries.len() > prefix_len;
+            let tail_has_agent_reply = appended
+                && buffer.entries[prefix_len..].iter().any(|entry| {
+                    matches!(
+                        entry,
+                        Entry::Message(RoleInChat::Agent, _, text, _) if !text.trim().is_empty()
+                    )
+                });
+            let patch = cache::patch_matching_prefix(
+                &mut self.entries,
+                &self.tools,
+                &mut self.turn_timings,
+                &mut buffer.entries[..prefix_len],
+                &buffer.tools,
+                buffer.turn_timings,
+            );
+            if appended {
+                self.entries.extend(buffer.entries.drain(prefix_len..));
+            }
             for (id, prev_tool) in &self.tools {
                 if prev_tool.expanded
                     && let Some(live_tool) = buffer.tools.get_mut(id)
@@ -1177,7 +1421,17 @@ impl Chat {
             if buffer.last_activity_at.is_some() {
                 self.last_activity_at = buffer.last_activity_at;
             }
-            let mut meta_changed = false;
+            let mut remeasure_rows: HashSet<usize> = patch
+                .remeasure_entries
+                .into_iter()
+                .filter_map(|idx| self.transcript.row_for_entry(idx))
+                .collect();
+            let mut meta_changed = patch.meaningful_change || appended;
+            if buffer.fork_context != self.fork_context {
+                self.fork_context = buffer.fork_context;
+                remeasure_rows.insert(0);
+                meta_changed = true;
+            }
             if buffer.usage != acp::ContextUsage::default() && buffer.usage != self.usage {
                 self.usage.merge(buffer.usage);
                 meta_changed = true;
@@ -1193,12 +1447,31 @@ impl Chat {
                 self.plan.anchor_entry = buffer.plan.anchor_entry;
                 meta_changed = true;
             }
+            if !remeasure_rows.is_empty() {
+                self.transcript.remeasure_rows(remeasure_rows);
+            }
+            if tail_has_agent_reply && self.reading == ReadingState::History {
+                self.reading = ReadingState::UnreadReply;
+            }
             self.showing_cache = false;
             return ReconcileOutcome {
                 transcript_replaced: false,
                 should_save_cache: meta_changed,
             };
         }
+
+        // Tier 3: true mid-history divergence. Preserve the user's scrolled reading position
+        // by re-anchoring to the matching entry in the reconciled transcript.
+        let prev_reading = self.reading;
+        let prev_anchor = (prev_reading != ReadingState::Following).then(|| {
+            let scroll = self.transcript.list.logical_scroll_top();
+            self.transcript
+                .entry_index_for_row(scroll.item_ix)
+                .and_then(|entry_idx| {
+                    let entry = self.entries.get(entry_idx)?;
+                    Some((entry_idx, cache::capture_anchor(entry), scroll.offset_in_item))
+                })
+        }).flatten();
 
         let mut next_activity_expanded = HashMap::new();
         let next_fork_expanded = cache::preserve_ui_state_parts(
@@ -1226,10 +1499,30 @@ impl Chat {
         self.reply_keys = buffer.reply_keys;
         self.timing_error = buffer.timing_error;
         self.last_activity_at = buffer.last_activity_at;
-        self.reading = ReadingState::Following;
         self.transcript = Transcript::default();
         self.showing_cache = false;
         self.cache_session = Some(session.id.clone());
+        if let Some((prev_entry_idx, anchor, offset_in_item)) = prev_anchor {
+            self.transcript.sync_with_plan(
+                &self.entries,
+                false,
+                self.plan.is_visible(),
+                self.plan.anchor_entry,
+                self.plan.revision,
+            );
+            if let Some(mapped_entry) =
+                cache::find_anchor_entry(&self.entries, prev_entry_idx, &anchor)
+                && let Some(mapped_row) = self.transcript.row_for_entry(mapped_entry)
+            {
+                self.reading = prev_reading;
+                self.transcript
+                    .restore_scroll_anchor(mapped_row, offset_in_item);
+            } else {
+                self.reading = ReadingState::Following;
+            }
+        } else {
+            self.reading = ReadingState::Following;
+        }
         ReconcileOutcome {
             transcript_replaced: true,
             should_save_cache: true,
@@ -1399,6 +1692,7 @@ impl Chat {
 
 pub(super) struct Chats {
     pub input: Entity<TextareaState>,
+    pub side_input: Entity<TextareaState>,
     tasks: HashMap<String, Chat>,
     failed_cli_creations: VecDeque<cli::FailedCliCreation>,
     callback_retry: bool,
@@ -1408,6 +1702,7 @@ pub(super) struct Chats {
     attachment_dir: PathBuf,
     provider_configs: HashMap<Agent, serde_json::Value>,
     popup: PopupState,
+    popup_surface: ChatSurface,
     popup_scroll: UniformListScrollHandle,
     file_index_dir: Option<PathBuf>,
     file_index: Vec<WorkspaceEntry>,
@@ -1417,6 +1712,7 @@ pub(super) struct Chats {
     instruction_files_dir: Option<PathBuf>,
     instruction_files: Vec<String>,
     pub(super) search_open: bool,
+    pub(super) model_popover_open: Option<String>,
     search_input: Entity<InputState>,
     search_matches: Vec<usize>,
     search_cursor: usize,
@@ -1426,6 +1722,12 @@ pub(super) struct Chats {
 impl Chats {
     pub(super) fn has_open_popup(&self) -> bool {
         self.popup.is_open()
+    }
+
+    pub(super) fn close_popup_for(&mut self, surface: ChatSurface) {
+        if self.popup_surface == surface {
+            self.popup.close();
+        }
     }
 
     pub(super) fn provider_busy(&self, library: &Library, agent: Agent) -> bool {
@@ -1455,7 +1757,11 @@ impl Chats {
         }
     }
 
-    pub(super) fn save_session_cache(&self, slug: &str, fallback_session: Option<&acp::SavedSession>) {
+    pub(super) fn save_session_cache(
+        &self,
+        slug: &str,
+        fallback_session: Option<&acp::SavedSession>,
+    ) {
         if let (Some(writer), Some(chat)) = (&self.session_cache, self.tasks.get(slug)) {
             writer.save_chat(slug, chat, fallback_session);
         }
@@ -1465,6 +1771,22 @@ impl Chats {
         if let Some(writer) = &self.session_cache {
             writer.flush(Duration::from_secs(2));
         }
+    }
+
+    pub(super) fn session_cache_dir(&self) -> Option<PathBuf> {
+        self.session_cache
+            .as_ref()
+            .map(|writer| writer.dir().to_path_buf())
+    }
+
+    pub(super) fn session_cache_path(&self) -> Option<&std::path::Path> {
+        self.session_cache.as_ref().map(cache::CacheWriter::dir)
+    }
+
+    pub(super) fn session_cache_flush_handle(&self) -> Option<std::sync::mpsc::Receiver<()>> {
+        self.session_cache
+            .as_ref()
+            .and_then(cache::CacheWriter::flush_handle)
     }
 
     pub(super) fn clear_auth_errors(&mut self, library: &Library, agent: Agent) {
@@ -1548,18 +1870,21 @@ impl Chats {
         cx.subscribe_in(&input, w, |s, _, event, w, cx| {
             match event {
                 InputEvent::Change => {
-                    s.sync_composer_popup(w, cx);
+                    s.sync_composer_popup_for(ChatSurface::Main, w, cx);
                     s.persist_active_draft(cx);
                 }
                 InputEvent::PressEnter {
                     shift: false,
                     secondary: false,
                 } => {
-                    if s.chats.popup.is_open() && s.confirm_composer_popup(w, cx) {
+                    if s.chats.popup.is_open()
+                        && s.chats.popup_surface == ChatSurface::Main
+                        && s.confirm_composer_popup(w, cx)
+                    {
                         return;
                     }
                     if s.settings.general.send_key == SendKey::Enter {
-                        s.send_chat_input(w, cx);
+                        s.send_chat_input_for(ChatSurface::Main, w, cx);
                     }
                 }
                 _ => {}
@@ -1569,6 +1894,48 @@ impl Chats {
         .detach();
         cx.observe(&input, |s, input, cx| {
             if s.view.library.active_group().is_none()
+                && s.chats.popup_surface == ChatSurface::Main
+                && let Some(trigger) = &s.chats.popup.trigger
+                && input.read(cx).selected_range() != (trigger.range.end..trigger.range.end)
+            {
+                s.chats.popup.close();
+                cx.notify();
+            }
+        })
+        .detach();
+        let side_input = cx.new(|cx| {
+            TextareaState::new(w, cx)
+                .auto_grow(1, 5)
+                .submit_on_enter(send_key == SendKey::Enter)
+                .placeholder(side_composer_placeholder(send_key))
+        });
+        cx.subscribe_in(&side_input, w, |s, _, event, w, cx| {
+            match event {
+                InputEvent::Change => {
+                    s.sync_composer_popup_for(ChatSurface::Side, w, cx);
+                    s.persist_side_draft(cx);
+                }
+                InputEvent::PressEnter {
+                    shift: false,
+                    secondary: false,
+                } => {
+                    if s.chats.popup.is_open()
+                        && s.chats.popup_surface == ChatSurface::Side
+                        && s.confirm_composer_popup(w, cx)
+                    {
+                        return;
+                    }
+                    if s.settings.general.send_key == SendKey::Enter {
+                        s.send_chat_input_for(ChatSurface::Side, w, cx);
+                    }
+                }
+                _ => {}
+            }
+            cx.notify();
+        })
+        .detach();
+        cx.observe(&side_input, |s, input, cx| {
+            if s.chats.popup_surface == ChatSurface::Side
                 && let Some(trigger) = &s.chats.popup.trigger
                 && input.read(cx).selected_range() != (trigger.range.end..trigger.range.end)
             {
@@ -1579,10 +1946,20 @@ impl Chats {
         .detach();
         let diagram_notifier = crate::ui::diagram::notifier(cx);
         cx.observe(&diagram_notifier, |s, _, cx| {
+            let mut changed = false;
             if let Some(slug) = task(&s.view).map(|t| t.slug.clone())
                 && let Some(chat) = s.chats.tasks.get_mut(&slug)
             {
                 chat.transcript.remeasure_diagram_rows(&chat.entries);
+                changed = true;
+            }
+            if let Some(slug) = s.active_side_chat_session().map(|t| t.slug.clone())
+                && let Some(chat) = s.chats.tasks.get_mut(&slug)
+            {
+                chat.transcript.remeasure_diagram_rows(&chat.entries);
+                changed = true;
+            }
+            if changed {
                 cx.notify();
             }
         })
@@ -1604,6 +1981,7 @@ impl Chats {
         .detach();
         Self {
             input,
+            side_input,
             tasks: HashMap::new(),
             failed_cli_creations: VecDeque::new(),
             callback_retry: false,
@@ -1613,6 +1991,7 @@ impl Chats {
             attachment_dir,
             provider_configs: HashMap::new(),
             popup: PopupState::default(),
+            popup_surface: ChatSurface::Main,
             popup_scroll: UniformListScrollHandle::default(),
             file_index_dir: None,
             file_index: Vec::new(),
@@ -1622,6 +2001,7 @@ impl Chats {
             instruction_files_dir: None,
             instruction_files: Vec::new(),
             search_open: false,
+            model_popover_open: None,
             search_input,
             search_matches: Vec::new(),
             search_cursor: 0,
@@ -1681,6 +2061,10 @@ impl Chats {
         self.input.update(cx, |input, cx| {
             input.set_submit_on_enter(send_key == SendKey::Enter, cx);
             input.set_placeholder(composer_placeholder(send_key), w, cx);
+        });
+        self.side_input.update(cx, |input, cx| {
+            input.set_submit_on_enter(send_key == SendKey::Enter, cx);
+            input.set_placeholder(side_composer_placeholder(send_key), w, cx);
         });
     }
 
@@ -1847,8 +2231,34 @@ impl Chats {
         }
     }
 
+    pub(super) fn apply_scheduled_config(
+        &mut self,
+        slug: &str,
+        agent: Agent,
+        config: ScheduledSessionConfig,
+        known_models: &BTreeMap<String, Vec<state_store::CachedModelChoice>>,
+    ) {
+        let chat = self.tasks.entry(slug.to_owned()).or_default();
+        chat.enqueue_scheduled_config(agent, config, known_models);
+        if chat.phase == Phase::Idle {
+            chat.drive_defaults();
+        }
+    }
+
     pub fn archive(&mut self, slug: &str) {
         self.tasks.remove(slug);
+    }
+
+    pub fn reset_preserving_drafts(&mut self, slug: &str) {
+        let Some(mut old) = self.tasks.remove(slug) else {
+            return;
+        };
+        if old.draft_attachments.is_empty() {
+            return;
+        }
+        let mut next = Chat::default();
+        next.draft_attachments = std::mem::take(&mut old.draft_attachments);
+        self.tasks.insert(slug.to_owned(), next);
     }
 
     pub fn clear_helper_finished(&mut self, slug: &str) {
@@ -1884,12 +2294,374 @@ impl Chats {
 }
 
 impl Workspace {
-    fn send_chat_input(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if let Some(task) = task(&self.view)
+    pub(super) fn active_side_chat_session(&self) -> Option<&Conversation> {
+        let slug = self.panels.active_side_chat.as_deref()?;
+        self.view
+            .library
+            .workspace()?
+            .sessions
+            .iter()
+            .find(|session| session.slug == slug && !session.archived && session.side_chat)
+    }
+
+    pub(super) fn chat_surface_task(&self, surface: ChatSurface) -> Option<&Conversation> {
+        match surface {
+            ChatSurface::Main => task(&self.view),
+            ChatSurface::Side => self.active_side_chat_session(),
+        }
+    }
+
+    pub(super) fn chat_surface_input(&self, surface: ChatSurface) -> &Entity<TextareaState> {
+        match surface {
+            ChatSurface::Main => &self.chats.input,
+            ChatSurface::Side => &self.chats.side_input,
+        }
+    }
+
+    pub(super) fn surface_for_slug(&self, slug: &str) -> Option<ChatSurface> {
+        if self
+            .active_side_chat_session()
+            .is_some_and(|session| session.slug == slug)
+        {
+            Some(ChatSurface::Side)
+        } else if task(&self.view).is_some_and(|session| session.slug == slug) {
+            Some(ChatSurface::Main)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn is_side_chat_visible(&self, slug: &str) -> bool {
+        self.panels.open
+            && self.active_side_tab() == Some(SideTab::SideChat)
+            && self
+                .active_side_chat_session()
+                .is_some_and(|session| session.slug == slug)
+    }
+
+    pub(super) fn is_session_visible(&self, slug: &str) -> bool {
+        if self.is_side_chat_visible(slug) {
+            return true;
+        }
+        if let Some(id) = self.view.library.active_group() {
+            self.chats
+                .tasks
+                .get(slug)
+                .is_some_and(|chat| chat.group_turn.is_some())
+                && self
+                    .view
+                    .library
+                    .member_group(slug)
+                    .is_some_and(|g| g.id == id)
+        } else {
+            task(&self.view).is_some_and(|session| session.slug == slug)
+        }
+    }
+
+    pub(super) fn persist_side_draft(&mut self, cx: &mut Context<Self>) {
+        let Some(slug) = self.panels.active_side_chat.clone() else {
+            return;
+        };
+        let text = self.chats.side_input.read(cx).value().to_string();
+        self.chats.tasks.entry(slug.clone()).or_default().draft = text.clone();
+        if self.ui_state.set_draft(&slug, &text) {
+            self.schedule_ui_state_save(cx);
+        }
+    }
+
+    pub(super) fn set_side_input_text(
+        &mut self,
+        text: &str,
+        focus: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.chats.side_input.update(cx, |input, cx| {
+            references::restore(input, text, w, cx);
+            if focus {
+                input.focus(w, cx);
+            }
+        });
+        self.persist_side_draft(cx);
+    }
+
+    pub(super) fn prefill_side_chat_draft(
+        &mut self,
+        slug: &str,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.chats.tasks.entry(slug.to_owned()).or_default().draft = text.to_owned();
+        if self.ui_state.set_draft(slug, text) {
+            self.schedule_ui_state_save(cx);
+        }
+    }
+
+    pub(super) fn clear_prefilled_side_chat_draft(&mut self, slug: &str, cx: &mut Context<Self>) {
+        self.chats.tasks.remove(slug);
+        if self.ui_state.set_draft(slug, "") {
+            self.schedule_ui_state_save(cx);
+        }
+    }
+
+    pub(super) fn save_side_chat_draft(&mut self, cx: &mut Context<Self>) {
+        if let Some(slug) = self.panels.active_side_chat.clone() {
+            let text = self.chats.side_input.read(cx).value().to_string();
+            self.chats.tasks.entry(slug.clone()).or_default().draft = text.clone();
+            if self.ui_state.set_draft(&slug, &text) {
+                self.schedule_ui_state_save(cx);
+            }
+        }
+    }
+
+    pub(super) fn sync_active_side_chat(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let valid_slug = self.active_side_chat_session().map(|s| s.slug.clone());
+        if valid_slug.is_none() {
+            if self.panels.active_side_chat.take().is_some() {
+                self.chats
+                    .side_input
+                    .update(cx, |input, cx| input.set_value("", w, cx));
+                if self.chats.popup_surface == ChatSurface::Side {
+                    self.chats.popup.close();
+                }
+            }
+            return;
+        }
+        let slug = valid_slug.unwrap();
+        let next_acp = self
+            .active_side_chat_session()
+            .and_then(|s| s.acp.clone());
+        let should_hydrate = next_acp.is_some()
+            && !self.ui_state.background_sessions.contains_key(&slug)
+            && self
+                .chats
+                .tasks
+                .get(&slug)
+                .is_none_or(|chat| chat.phase == Phase::Offline && chat.entries.is_empty());
+        if should_hydrate && let Some(saved) = &next_acp {
+            self.hydrate_cached_chat(&slug, saved, cx);
+        }
+        let draft = self
+            .chats
+            .tasks
+            .entry(slug.clone())
+            .or_default()
+            .draft
+            .clone();
+        self.chats
+            .side_input
+            .update(cx, |input, cx| references::restore(input, &draft, w, cx));
+        if self.panels.open && self.active_side_tab() == Some(SideTab::SideChat) {
+            if self.form.is_none() {
+                if let Some(chat) = self.chats.tasks.get_mut(&slug) {
+                    chat.unread_completed_at = None;
+                }
+                if !self.settings.open {
+                    self.notices.mark_read_for_session(&slug);
+                    crate::notify::clear_session_toasts(&slug);
+                }
+            }
+            if !self.cli_host && self.view.work_dir.is_some() {
+                self.open_chat(&slug, w, cx);
+            }
+        }
+    }
+
+    pub(super) fn open_side_chat_session(
+        &mut self,
+        slug: &str,
+        focus_input: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((project, workspace, session)) = self.view.library.session_workspace(slug) else {
+            return;
+        };
+        if session.archived || !session.side_chat {
+            return;
+        }
+        let same_workspace = self
+            .view
+            .library
+            .workspace()
+            .is_some_and(|active| active.id == workspace.id);
+        if !same_workspace {
+            let _ = project;
+            self.click(Click::Run(Command::SelectSession(slug.to_owned())), w, cx);
+            return;
+        }
+        let changing = self.panels.active_side_chat.as_deref() != Some(slug);
+        if changing {
+            self.save_side_chat_draft(cx);
+            self.panels.active_side_chat = Some(slug.to_owned());
+            if self.chats.popup_surface == ChatSurface::Side {
+                self.chats.popup.close();
+            }
+        }
+        self.panels.select(SideTab::SideChat);
+        self.set_right_open(true, w, cx);
+        let next_acp = self
+            .active_side_chat_session()
+            .and_then(|s| s.acp.clone());
+        let should_hydrate = next_acp.is_some()
+            && !self.ui_state.background_sessions.contains_key(slug)
+            && self
+                .chats
+                .tasks
+                .get(slug)
+                .is_none_or(|chat| chat.phase == Phase::Offline && chat.entries.is_empty());
+        if should_hydrate && let Some(saved) = &next_acp {
+            self.hydrate_cached_chat(slug, saved, cx);
+        }
+        let draft = {
+            let chat = self.chats.tasks.entry(slug.to_owned()).or_default();
+            if self.form.is_none() {
+                chat.unread_completed_at = None;
+                if !self.settings.open {
+                    self.notices.mark_read_for_session(slug);
+                    crate::notify::clear_session_toasts(slug);
+                }
+            }
+            chat.draft.clone()
+        };
+        if changing {
+            self.chats
+                .side_input
+                .update(cx, |input, cx| references::restore(input, &draft, w, cx));
+        }
+        if !self.cli_host && self.view.work_dir.is_some() {
+            self.open_chat(slug, w, cx);
+        }
+        if focus_input && !self.settings.open && self.form.is_none() {
+            self.chats.side_input.focus_handle(cx).focus(w, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn close_side_chat_session(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.panels.active_side_chat.is_none() {
+            return;
+        }
+        self.save_side_chat_draft(cx);
+        self.panels.active_side_chat = None;
+        self.chats
+            .side_input
+            .update(cx, |input, cx| input.set_value("", w, cx));
+        if self.chats.popup_surface == ChatSurface::Side {
+            self.chats.popup.close();
+        }
+        self.archive_finished_helpers(cx);
+        cx.notify();
+    }
+
+    pub(super) fn open_session_target(
+        &mut self,
+        slug: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((_, workspace, session)) = self.view.library.session_workspace(&slug)
+            && !session.archived
+            && session.side_chat
+            && self
+                .view
+                .library
+                .workspace()
+                .is_some_and(|active| active.id == workspace.id)
+        {
+            self.open_side_chat_session(&slug, false, w, cx);
+            return;
+        }
+        self.click(Click::Run(Command::SelectSession(slug)), w, cx);
+    }
+
+    fn send_chat_input_for(&mut self, surface: ChatSurface, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(task) = self.chat_surface_task(surface)
             && let Some(chat) = self.chats.tasks.get(&task.slug)
         {
             self.click(
                 Click::Chat(ChatAction::Send(task.slug.clone(), chat.generation)),
+                w,
+                cx,
+            );
+        }
+    }
+
+    fn ctrl_enter_chat_input_for(
+        &mut self,
+        surface: ChatSurface,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(task) = self.chat_surface_task(surface) else {
+            return;
+        };
+        let Some(chat) = self.chats.tasks.get(&task.slug) else {
+            return;
+        };
+        let has_payload = !self
+            .chat_surface_input(surface)
+            .read(cx)
+            .value()
+            .trim()
+            .is_empty()
+            || !chat.draft_attachments.is_empty();
+        let steer_input = has_payload
+            && self.settings.general.send_key == SendKey::Enter
+            && chat.can_steer()
+            && !task.draft;
+        let steer_queued = !has_payload
+            && chat.can_steer()
+            && !task.draft
+            && self
+                .chats
+                .queues
+                .as_ref()
+                .ok()
+                .and_then(|q| q.get(&task.slug))
+                .is_some_and(|queue| queue.iter().any(|m| !m.notification));
+        let action = if steer_input {
+            ChatAction::Steer(task.slug.clone(), chat.generation, true)
+        } else if steer_queued {
+            ChatAction::Steer(task.slug.clone(), chat.generation, false)
+        } else {
+            ChatAction::Send(task.slug.clone(), chat.generation)
+        };
+        self.click(Click::Chat(action), w, cx);
+    }
+
+    pub(super) fn steer_queued_chat(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.form.is_some() || self.image_preview.is_some() {
+            return;
+        }
+        let surface = if self.chats.side_input.focus_handle(cx).is_focused(w)
+            && self.active_side_chat_session().is_some()
+        {
+            ChatSurface::Side
+        } else if self.view.library.active_group().is_some() {
+            return;
+        } else {
+            ChatSurface::Main
+        };
+        let Some(task) = self.chat_surface_task(surface) else {
+            return;
+        };
+        let Some(chat) = self.chats.tasks.get(&task.slug) else {
+            return;
+        };
+        if !chat.can_steer() || task.draft {
+            return;
+        }
+        let has_queued = self
+            .chats
+            .queues
+            .as_ref()
+            .ok()
+            .and_then(|q| q.get(&task.slug))
+            .is_some_and(|queue| queue.iter().any(|m| !m.notification));
+        if has_queued {
+            self.click(
+                Click::Chat(ChatAction::Steer(task.slug.clone(), chat.generation, false)),
                 w,
                 cx,
             );
@@ -2054,7 +2826,33 @@ impl Workspace {
     }
 
     pub(super) fn stop_active_chat(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let side_focused = self.chats.side_input.focus_handle(cx).is_focused(w);
+        if side_focused
+            && let Some(task) = self.active_side_chat_session()
+            && let Some(chat) = self.chats.tasks.get(&task.slug)
+            && chat.phase == Phase::Prompting
+        {
+            self.click(
+                Click::Chat(ChatAction::Cancel(task.slug.clone(), chat.generation)),
+                w,
+                cx,
+            );
+            return;
+        }
         if let Some(task) = task(&self.view)
+            && let Some(chat) = self.chats.tasks.get(&task.slug)
+            && chat.phase == Phase::Prompting
+        {
+            self.click(
+                Click::Chat(ChatAction::Cancel(task.slug.clone(), chat.generation)),
+                w,
+                cx,
+            );
+            return;
+        }
+        if self.panels.open
+            && self.active_side_tab() == Some(SideTab::SideChat)
+            && let Some(task) = self.active_side_chat_session()
             && let Some(chat) = self.chats.tasks.get(&task.slug)
             && chat.phase == Phase::Prompting
         {
@@ -2093,9 +2891,7 @@ impl Workspace {
                     .tasks
                     .get(next)
                     .is_none_or(|chat| chat.phase == Phase::Offline && chat.entries.is_empty());
-            if should_hydrate
-                && let Some(saved) = &next_acp
-            {
+            if should_hydrate && let Some(saved) = &next_acp {
                 self.hydrate_cached_chat(next, saved, cx);
             }
             let chat = self.chats.tasks.entry(next.clone()).or_default();
@@ -2142,11 +2938,7 @@ impl Workspace {
         })
     }
 
-    fn bind_transcript_scroll(
-        slug: &str,
-        transcript: &Transcript,
-        cx: &mut Context<Self>,
-    ) {
+    fn bind_transcript_scroll(slug: &str, transcript: &Transcript, cx: &mut Context<Self>) {
         let scroll_slug = slug.to_owned();
         transcript.list.set_scroll_handler(cx.listener(
             move |s, event: &ListScrollEvent, _, cx| {
@@ -2237,15 +3029,67 @@ impl Workspace {
         };
         let reply_timing_dir = self.chats.reply_timing_dir.clone();
         let has_images = cache::has_user_images(reply_timing_dir.as_deref(), slug);
-        if file_len <= cache::SYNC_LOAD_MAX_BYTES && !has_images {
+        if file_len <= cache::SYNC_LOAD_MAX_BYTES {
+            // Hydrate JSON synchronously on Frame 0 so text renders instantly with zero
+            // spinner flash; decode persisted user PNGs asynchronously in the background
+            // and patch only those rows in-place.
             let Some(cached) = cache::load_hydrated(&cache_dir, None, slug, &saved.id) else {
                 return false;
             };
             self.apply_hydrated_cache(slug, cached, cx);
+            if has_images
+                && let Some(timing_dir) = reply_timing_dir
+                && let Some(chat) = self.chats.tasks.get(slug)
+            {
+                let requests = cache::extract_user_image_requests(&chat.entries);
+                if !requests.is_empty() {
+                    let slug_owned = slug.to_owned();
+                    let session_id = saved.id.clone();
+                    cx.spawn(async move |this, cx| {
+                        let slug_for_io = slug_owned.clone();
+                        let sid_for_io = session_id.clone();
+                        let loaded = cx
+                            .background_executor()
+                            .spawn(async move {
+                                cache::load_user_images(
+                                    &timing_dir,
+                                    &slug_for_io,
+                                    &sid_for_io,
+                                    requests,
+                                )
+                            })
+                            .await;
+                        if loaded.is_empty() {
+                            return;
+                        }
+                        let _ = this.update(cx, |s, cx| {
+                            let Some(chat) = s.chats.tasks.get_mut(&slug_owned) else {
+                                return;
+                            };
+                            let same_session = chat.cache_session.as_ref() == Some(&session_id)
+                                || chat.session.as_ref().map(|s| &s.id) == Some(&session_id);
+                            if !same_session {
+                                return;
+                            }
+                            let updated =
+                                cache::apply_loaded_user_images(&mut chat.entries, loaded);
+                            if !updated.is_empty() {
+                                let rows: HashSet<usize> = updated
+                                    .into_iter()
+                                    .filter_map(|idx| chat.transcript.row_for_entry(idx))
+                                    .collect();
+                                chat.transcript.remeasure_rows(rows);
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                }
+            }
             return true;
         }
-        // Oversized cache file or persisted user images: read, parse, and decode PNGs
-        // off the UI thread so loading animations stay smooth.
+        // Oversized cache file: read, parse, and decode PNGs off the UI thread so loading
+        // animations stay smooth.
         let already_loading = self
             .chats
             .tasks
@@ -2469,6 +3313,7 @@ impl Workspace {
         chat.reply_timings = None;
         chat.timing_error = None;
         chat.pending_defaults.clear();
+        chat.fallback_model = None;
         chat.applying_default = false;
         chat.defaults_enqueued = false;
         chat.replay_staging = None;
@@ -2761,13 +3606,6 @@ impl Workspace {
             self.export_chat_to_file(target, w, cx);
             return;
         }
-        let Some(task) = task(&self.view) else {
-            return;
-        };
-        if self.form.is_none() {
-            let slug = task.slug.clone();
-            self.notices.mark_read_for_session(&slug);
-        }
         if self.form.is_some()
             || (self.pending_command.is_some()
                 && !matches!(
@@ -2831,7 +3669,7 @@ impl Workspace {
         }
         if let ChatAction::OpenForkOrigin(origin_slug) = action {
             if notices::session_is_navigable(&self.view.library, &origin_slug) {
-                self.run(Command::SelectSession(origin_slug), cx);
+                self.open_session_target(origin_slug, w, cx);
             }
             return;
         }
@@ -2843,14 +3681,52 @@ impl Workspace {
             self.fork_from_message(&target, generation, index, cx);
             return;
         }
+        let target_slug = match &action {
+            ChatAction::Open(s)
+            | ChatAction::Send(s, _)
+            | ChatAction::Steer(s, ..)
+            | ChatAction::AddAttachments(s, _)
+            | ChatAction::TriggerMention(s)
+            | ChatAction::Queued(s, ..)
+            | ChatAction::ReorderQueued(s, ..)
+            | ChatAction::ResumeQueue(s, _)
+            | ChatAction::SetConfig(s, ..)
+            | ChatAction::Cancel(s, _)
+            | ChatAction::Decide(s, ..)
+            | ChatAction::SelectQuestionTab(s, ..)
+            | ChatAction::SelectAnswer(s, ..)
+            | ChatAction::SubmitAnswer(s, ..)
+            | ChatAction::ScrollToBottom(s)
+            | ChatAction::ToggleActivity(s, ..)
+            | ChatAction::ToggleThought(s, ..)
+            | ChatAction::ToggleTool(s, ..) => s.clone(),
+            _ => return,
+        };
+        let Some((_, _, task)) = self
+            .view
+            .library
+            .session_workspace(&target_slug)
+            .filter(|(_, _, t)| !t.archived)
+        else {
+            return;
+        };
         let slug = task.slug.clone();
+        let surface = self.surface_for_slug(&slug).unwrap_or(ChatSurface::Main);
+        let input = self.chat_surface_input(surface).clone();
+        if self.form.is_none() {
+            self.notices.mark_read_for_session(&slug);
+        }
         let provider_available = self.settings.can_use_provider(task.agent);
-        if let ChatAction::Open(target) = &action {
-            if *target == slug {
-                self.open_chat(&slug, w, cx);
-            }
+        if matches!(action, ChatAction::Open(_)) {
+            self.open_chat(&slug, w, cx);
             return;
         }
+        let task_draft = task.draft;
+        let task_name = task.name.clone();
+        let task_can_configure = task.can_configure();
+        let task_agent = task.agent;
+        let task_bot_id = task.bot_id;
+        let task_snapshot = task.clone();
         let chat = self.chats.tasks.entry(slug.clone()).or_default();
         match action {
             ChatAction::SetConfig(target, generation, id, value)
@@ -2859,6 +3735,7 @@ impl Workspace {
                     && generation == chat.generation
                     && chat.phase == Phase::Idle =>
             {
+                let mut fallback_selection = false;
                 let selected = [
                     chat.models.as_ref(),
                     chat.thoughts.as_ref(),
@@ -2872,7 +3749,23 @@ impl Workspace {
                         && m.current != value
                         && m.choices.iter().any(|option| option.value == value)
                 })
-                .map(|m| m.category.clone());
+                .map(|m| m.category.clone())
+                .or_else(|| {
+                    let fallback = fallback_model_config_for(
+                        &self.view.library,
+                        &self.settings.chat_defaults,
+                        &self.ui_state.known_models,
+                        &self.chats.provider_configs,
+                        &task_snapshot,
+                        chat,
+                    )?;
+                    (fallback.id == id
+                        && fallback.choices.iter().any(|option| option.value == value))
+                    .then(|| {
+                        fallback_selection = true;
+                        fallback.category.clone()
+                    })
+                });
                 if let Some(category) = selected
                     && chat.send(acp::Input::SetConfig(
                         id.clone(),
@@ -2880,6 +3773,9 @@ impl Workspace {
                         category.clone(),
                     ))
                 {
+                    if fallback_selection {
+                        chat.fallback_model = Some(value.clone());
+                    }
                     chat.phase = if category == SessionConfigOptionCategory::Mode {
                         chat.requested_mode = Some(PermissionMode { id, value });
                         Phase::SwitchingMode
@@ -2889,6 +3785,39 @@ impl Workspace {
                     chat.error = None;
                 }
             }
+            ChatAction::Steer(target, generation, from_input)
+                if provider_available
+                    && target == slug
+                    && generation == chat.generation
+                    && chat.can_steer()
+                    && !task_draft
+                    && chat.attachment_import.is_none() =>
+            {
+                if from_input {
+                    let text = input.read(cx).value().to_string();
+                    let has_attachments = !chat.draft_attachments.is_empty();
+                    if text.trim().is_empty() && !has_attachments {
+                        return;
+                    }
+                    self.chats.popup.close();
+                    let (attachments, previews) = attachments::payload(&chat.draft_attachments);
+                    if chat.send_steer(Uuid::new_v4(), text, attachments, previews) {
+                        attachments::keep(std::mem::take(&mut chat.draft_attachments));
+                        chat.attachment_error = None;
+                        input.update(cx, |i, cx| i.set_value("", w, cx));
+                        if self.ui_state.set_draft(&slug, "") {
+                            self.ui_state_save_task = None;
+                            let _ = self.ui_state.save(&self.ui_state_dir);
+                        }
+                    }
+                } else if let Ok(queues) = &mut self.chats.queues
+                    && let Some(index) = queues
+                        .get(&slug)
+                        .and_then(|queue| queue.iter().position(|message| !message.notification))
+                {
+                    chat.send_queued(queues, &slug, index, true);
+                }
+            }
             ChatAction::Send(target, generation)
                 if provider_available
                     && target == slug
@@ -2896,7 +3825,7 @@ impl Workspace {
                     && chat.phase.accepts_input()
                     && chat.attachment_import.is_none() =>
             {
-                let text = self.chats.input.read(cx).value().to_string();
+                let text = input.read(cx).value().to_string();
                 let has_attachments = !chat.draft_attachments.is_empty();
                 if text.trim().is_empty() && !has_attachments {
                     return;
@@ -2905,7 +3834,7 @@ impl Workspace {
                 let (attachments, previews) = attachments::payload(&chat.draft_attachments);
                 let queue = self.chats.queues.as_ref().ok().and_then(|q| q.get(&slug));
                 if chat.phase.is_running() || queue.is_some() {
-                    if task.draft {
+                    if task_draft {
                         return;
                     }
                     let mut next = queue.cloned().unwrap_or_default();
@@ -2920,7 +3849,7 @@ impl Workspace {
                             if chat.save_queue(queues, &slug, next) {
                                 attachments::keep(std::mem::take(&mut chat.draft_attachments));
                                 chat.attachment_error = None;
-                                self.chats.input.update(cx, |i, cx| i.set_value("", w, cx));
+                                input.update(cx, |i, cx| i.set_value("", w, cx));
                                 if self.ui_state.set_draft(&slug, "") {
                                     self.ui_state_save_task = None;
                                     let _ = self.ui_state.save(&self.ui_state_dir);
@@ -2931,10 +3860,22 @@ impl Workspace {
                     }
                     return;
                 }
-                let current_name = task.name.clone();
-                let is_draft = task.can_configure();
+                let current_name = task_name;
+                let is_draft = task_can_configure;
                 let was_empty = chat.entries.is_empty();
-                let attachment_title = attachments.files.first().map(|file| file.name.clone());
+                let attachment_title = attachments
+                    .files
+                    .first()
+                    .map(|file| file.name.clone())
+                    .or_else(|| {
+                        attachments.contexts.first().map(|ctx| {
+                            if ctx.summary.trim().is_empty() {
+                                ctx.label.clone()
+                            } else {
+                                ctx.summary.clone()
+                            }
+                        })
+                    });
                 let fork_seed = chat.pending_fork.take();
                 let display = attachments.prompt_text(&text).into_owned();
                 let wire_text = if let Some(fork) = &fork_seed {
@@ -2974,7 +3915,7 @@ impl Workspace {
                         })
                         .detach();
                     }
-                    self.chats.input.update(cx, |i, cx| i.set_value("", w, cx));
+                    input.update(cx, |i, cx| i.set_value("", w, cx));
                     if self.ui_state.set_draft(&slug, "") {
                         self.ui_state_save_task = None;
                         let _ = self.ui_state.save(&self.ui_state_dir);
@@ -3001,8 +3942,8 @@ impl Workspace {
                     } else {
                         None
                     };
-                    if is_draft && task.bot_id.is_none() {
-                        self.agent = task.agent;
+                    if is_draft && task_bot_id.is_none() {
+                        self.agent = task_agent;
                     }
                     if (is_draft || next_title.is_some())
                         && let Some(tx) = &self.tx
@@ -3017,15 +3958,17 @@ impl Workspace {
                 if provider_available
                     && target == slug
                     && generation == chat.generation
-                    && chat.phase.accepts_input()
+                    && chat.phase.accepts_draft()
                     && chat.attachment_import.is_none() =>
             {
                 self.choose_chat_attachments(slug, generation, cx);
                 return;
             }
-            ChatAction::TriggerMention if provider_available && chat.phase.accepts_input() => {
+            ChatAction::TriggerMention(target)
+                if provider_available && target == slug && chat.phase.accepts_input() =>
+            {
                 self.chats.popup.dismissed = None;
-                self.chats.input.update(cx, |input, cx| {
+                input.update(cx, |input, cx| {
                     input.focus(w, cx);
                     let current = input.value();
                     let before = &current[..input.selected_range().start];
@@ -3034,12 +3977,13 @@ impl Workspace {
                         input.replace_text_in_range(None, trigger, w, cx);
                     }
                 });
-                self.sync_composer_popup(w, cx);
+                self.sync_composer_popup_for(surface, w, cx);
                 cx.notify();
                 return;
             }
-            ChatAction::ReorderQueued(generation, from_id, to_id)
-                if generation == chat.generation
+            ChatAction::ReorderQueued(target, generation, from_id, to_id)
+                if target == slug
+                    && generation == chat.generation
                     && from_id != to_id
                     && let Ok(queues) = &mut self.chats.queues
                     && let Some(mut next) = queues.get(&slug).cloned()
@@ -3053,8 +3997,9 @@ impl Workspace {
                 cx.notify();
                 return;
             }
-            ChatAction::Queued(generation, id, action)
-                if generation == chat.generation
+            ChatAction::Queued(target, generation, id, action)
+                if target == slug
+                    && generation == chat.generation
                     && let Ok(queues) = &mut self.chats.queues
                     && let Some(mut next) = queues.get(&slug).cloned()
                     && let Some(index) = next.iter().position(|message| message.id == id) =>
@@ -3069,18 +4014,22 @@ impl Workspace {
                         chat.save_queue(queues, &slug, next);
                     }
                     QueuedAction::Edit
-                        if self.chats.input.read(cx).value().is_empty()
+                        if input.read(cx).value().is_empty()
                             && chat.draft_attachments.is_empty()
                             && chat.attachment_import.is_none()
                             && chat.phase.accepts_input() =>
                     {
                         if chat.save_queue(queues, &slug, next) {
                             chat.draft_attachments = DraftAttachment::restored(message.attachments);
-                            self.chats.input.update(cx, |i, cx| {
+                            input.update(cx, |i, cx| {
                                 references::restore(i, &message.text, w, cx);
                             });
-                            self.persist_active_draft(cx);
-                            self.chats.input.focus_handle(cx).focus(w, cx);
+                            if surface == ChatSurface::Side {
+                                self.persist_side_draft(cx);
+                            } else {
+                                self.persist_active_draft(cx);
+                            }
+                            input.focus_handle(cx).focus(w, cx);
                             self.drive_notifications(w, cx);
                             return;
                         }
@@ -3093,8 +4042,9 @@ impl Workspace {
                     _ => {}
                 }
             }
-            ChatAction::ResumeQueue(generation)
+            ChatAction::ResumeQueue(target, generation)
                 if provider_available
+                    && target == slug
                     && generation == chat.generation
                     && chat.phase == Phase::Idle
                     && let Ok(queues) = &mut self.chats.queues =>
@@ -3172,17 +4122,21 @@ impl Workspace {
                     }
                 }
             }
-            ChatAction::ToggleActivity(generation, first, open)
-                if chat.generation == generation =>
+            ChatAction::ToggleActivity(target, generation, first, open)
+                if target == slug && chat.generation == generation =>
             {
                 chat.activity_expanded.insert(first, open);
             }
-            ChatAction::ToggleThought(generation, index) if chat.generation == generation => {
+            ChatAction::ToggleThought(target, generation, index)
+                if target == slug && chat.generation == generation =>
+            {
                 if let Some(Entry::Thought { expanded, .. }) = chat.entries.get_mut(index) {
                     *expanded = !*expanded;
                 }
             }
-            ChatAction::ToggleTool(generation, id) if chat.generation == generation => {
+            ChatAction::ToggleTool(target, generation, id)
+                if target == slug && chat.generation == generation =>
+            {
                 if let Some(tool) = chat.tools.get_mut(&id) {
                     tool.expanded = !tool.expanded;
                 }
@@ -3203,6 +4157,7 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let selected = self.is_session_visible(slug);
         let Some(chat) = self
             .chats
             .tasks
@@ -3210,16 +4165,6 @@ impl Workspace {
             .filter(|chat| chat.generation == generation)
         else {
             return;
-        };
-        let selected = if let Some(id) = self.view.library.active_group() {
-            chat.group_turn.is_some()
-                && self
-                    .view
-                    .library
-                    .member_group(slug)
-                    .is_some_and(|g| g.id == id)
-        } else {
-            task(&self.view).is_some_and(|task| task.slug == slug)
         };
         let conversation = self.view.library.sessions().find(|task| task.slug == slug);
         let agent = conversation.map(|task| task.agent);
@@ -3352,6 +4297,29 @@ impl Workspace {
                         bot,
                         saved_mode.is_some(),
                     );
+                    if chat.models.is_none() {
+                        for step in &mut chat.pending_defaults {
+                            if let DefaultConfigStep::Model(target) = step {
+                                *target = resolve_known_model_value(
+                                    &self.ui_state.known_models,
+                                    agent,
+                                    target,
+                                );
+                            }
+                        }
+                    }
+                } else if chat.models.is_none()
+                    && chat.supports_fallback_model()
+                    && let Some(task) = task
+                    && let Some(model) = configured_default_model_for(
+                        &self.view.library,
+                        &self.settings.chat_defaults,
+                        task,
+                    )
+                {
+                    let resolved =
+                        resolve_known_model_value(&self.ui_state.known_models, task.agent, model);
+                    chat.enqueue_missing_model_default(&resolved);
                 }
                 if restore == acp::Restore::Unavailable
                     || task.and_then(|task| task.acp.as_ref()) == Some(&session)
@@ -3434,7 +4402,11 @@ impl Workspace {
                 if let Some(Entry::Message(RoleInChat::User, _, _, Some(timing))) =
                     chat.entries.get_mut(entry)
                 {
-                    timing.steer = result.is_err().then_some(SteerStatus::Unconfirmed);
+                    timing.steer = Some(if result.is_ok() {
+                        SteerStatus::Confirmed
+                    } else {
+                        SteerStatus::Unconfirmed
+                    });
                 }
                 if let Err(error) = result {
                     chat.error = Some(format!("插话未确认 · {error}"));
@@ -3563,7 +4535,11 @@ impl Workspace {
                     && let Ok(queues) = &mut self.chats.queues
                     && !queues.notification_first(slug)
                 {
-                    chat.send_queued(queues, slug, 0, false);
+                    if chat.drive_defaults() {
+                        chat.send_on_connect = true;
+                    } else {
+                        chat.send_queued(queues, slug, 0, false);
+                    }
                 }
             }
             acp::Event::End(_) => {}
@@ -3670,6 +4646,7 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        crate::notify::clear_session_toasts(&slug);
         if !notices::session_is_navigable(&self.view.library, &slug) {
             self.notices.mark_read_for_session(&slug);
             cx.notify();
@@ -3686,6 +4663,22 @@ impl Workspace {
         }
         if let Some(group_id) = self.view.library.member_group(&slug).map(|g| g.id) {
             self.run(Command::SelectGroup(Some(group_id)), cx);
+            return;
+        }
+        if let Some((_, workspace, session)) = self.view.library.session_workspace(&slug)
+            && !session.archived
+            && session.side_chat
+        {
+            if self
+                .view
+                .library
+                .workspace()
+                .is_some_and(|active| active.id == workspace.id)
+            {
+                self.open_side_chat_session(&slug, true, w, cx);
+            } else {
+                self.click(Click::Run(Command::SelectSession(slug)), w, cx);
+            }
             return;
         }
         if task(&self.view).is_some_and(|t| t.slug == slug) {
@@ -3760,7 +4753,7 @@ impl Workspace {
             ),
         };
         if !window.is_window_active() {
-            crate::notify::send_windows_toast(&format!("yi-code · {title}"), &body);
+            crate::notify::send_windows_toast(title, &body, Some(slug));
         }
         self.push_notice_with(
             level,
@@ -3779,6 +4772,27 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        self.render_chat_surface(
+            task,
+            ChatSurface::Main,
+            show_floating_details,
+            transcript_width,
+            window,
+            cx,
+        )
+    }
+
+    pub(super) fn render_chat_surface(
+        &self,
+        task: &Conversation,
+        surface: ChatSurface,
+        show_floating_details: bool,
+        transcript_width: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let compact = surface.is_compact();
+        let input_entity = self.chat_surface_input(surface);
         let chat = self.chats.tasks.get(&task.slug);
         let queue = self
             .chats
@@ -3797,7 +4811,7 @@ impl Workspace {
         };
         let send_ready = *phase == Phase::Idle && !busy && provider_available;
         let input_enabled = !busy && provider_available && phase.accepts_input();
-        let can_type = !busy && provider_available && (phase.accepts_input() || phase.is_opening());
+        let can_type = !busy && provider_available && phase.accepts_draft();
         let saved = task.acp.as_ref().or_else(|| {
             chat.and_then(|chat| {
                 chat.session
@@ -3806,24 +4820,39 @@ impl Workspace {
             })
         });
         let mut transcript = col()
-            .id("acp-transcript")
+            .id(surface.id("acp-transcript"))
             .role(Role::Log)
-            .aria_label("聊天记录")
+            .aria_label(if compact { "协作聊天记录" } else { "聊天记录" })
             .relative()
             .flex_1()
             .min_h_0()
             .gap_2()
-            .items_center();
+            .items_center()
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|s, event, w, cx| s.show_chat_selection_menu(event, w, cx)),
+            );
         let visible_chat = chat.filter(|chat| {
-            !phase.is_opening() || *phase == Phase::LoadingConfig || chat.showing_cache
+            !phase.is_opening()
+                || matches!(phase, Phase::LoadingConfig | Phase::Saving)
+                || chat.showing_cache
         });
         if let Some(chat) = visible_chat {
             let slug = task.slug.clone();
             let list_state = chat.transcript.list.clone();
+            let item_count = list_state.item_count();
             let scroll_slug = slug.clone();
             let render_row = cx.processor(move |s, index, window, cx| {
-                s.transcript_row(&slug, &s.chats.tasks[&slug], index, window, cx)
-                    .into_any_element()
+                s.transcript_row_for(
+                    &slug,
+                    &s.chats.tasks[&slug],
+                    index,
+                    item_count,
+                    surface,
+                    window,
+                    cx,
+                )
+                .into_any_element()
             });
             transcript = transcript
                 .on_scroll(cx.listener(move |s, event: &ScrollEvent, _, cx| {
@@ -3845,25 +4874,50 @@ impl Workspace {
                     cx.notify();
                 }))
                 .child(
+                    // Keep padding on the first/last rows instead of on `list(...)`:
+                    // gpui's `ListState::max_scroll_offset()` omits list padding while
+                    // `set_offset_from_scrollbar()` includes it, leaving a dead zone at the bottom.
                     list(chat.transcript.list.clone(), render_row)
                         .w(px(transcript_width))
                         .flex_shrink_0()
                         .flex_1()
-                        .min_h_0()
-                        .pt_4()
-                        .pb_3(),
-                );
+                        .min_h_0(),
+                )
+                .vertical_scrollbar(&chat.transcript.list);
         }
         let empty_entries = visible_chat.is_none_or(|chat| chat.transcript.list.item_count() == 0);
         let restoring =
             empty_entries && saved.is_some() && (*phase == Phase::Offline || phase.is_opening());
-        let landing = empty_entries && !restoring;
-        let exiting_landing = chat.is_some_and(|chat| chat.exiting_landing);
+        let landing = !compact && empty_entries && !restoring;
+        let exiting_landing = !compact && chat.is_some_and(|chat| chat.exiting_landing);
+        let switching_provider_target = match self.pending_command.as_ref() {
+            Some(PendingCommand::ConfigureSession(slug, target)) if slug == &task.slug => {
+                Some(*target)
+            }
+            _ => None,
+        };
         let can_configure = task.can_configure()
             && empty_entries
             && !busy
             && queue.is_none()
-            && matches!(phase, Phase::Idle | Phase::Connecting | Phase::Offline)
+            && matches!(
+                phase,
+                Phase::Idle | Phase::Connecting | Phase::LoadingConfig | Phase::Offline
+            )
+            && (*phase != Phase::Offline || saved.is_none());
+        let can_switch_provider = task.can_configure()
+            && empty_entries
+            && queue.is_none()
+            && self.form.is_none()
+            && (!self.is_processing() || switching_provider_target.is_some())
+            && matches!(
+                phase,
+                Phase::Idle
+                    | Phase::Connecting
+                    | Phase::LoadingConfig
+                    | Phase::SwitchingModel
+                    | Phase::Offline
+            )
             && (*phase != Phase::Offline || saved.is_none());
         if restoring {
             if phase.is_opening() {
@@ -3875,17 +4929,32 @@ impl Workspace {
             } else {
                 transcript = transcript
                     .justify_center()
-                    .child(agent_icon(task.agent, cx).with_size(px(30.)))
+                    .child(agent_icon(task.agent, cx).with_size(px(if compact { 24. } else { 30. })))
                     .child(heading("恢复已保存的会话"))
                     .child(hint("从原工作目录恢复已保存的会话。", cx));
             }
+        } else if compact && empty_entries {
+            transcript = transcript.justify_center().px_4().gap_2().child(
+                col()
+                    .items_center()
+                    .gap_1p5()
+                    .child(agent_icon(task.agent, cx).with_size(px(24.)))
+                    .child(hint(
+                        if phase.is_opening() {
+                            "正在连接协作会话…"
+                        } else {
+                            "暂无消息记录，可在下方继续协作"
+                        },
+                        cx,
+                    )),
+            );
         }
         let send_button = if *phase == Phase::Offline {
             if !provider_available {
                 hint(provider_notice, cx).into_any_element()
             } else if self.view.work_dir.is_some() {
                 self.button(
-                    "chat-open",
+                    surface.id("chat-open"),
                     if saved.is_some() {
                         "恢复原会话"
                     } else {
@@ -3896,16 +4965,18 @@ impl Workspace {
                     cx,
                 )
                 .primary()
+                .when(compact, |b| b.small())
                 .into_any_element()
             } else {
                 self.button(
-                    "chat-retry-worktree",
+                    surface.id("chat-retry-worktree"),
                     "刷新工作区",
                     Click::Run(Command::Refresh),
                     busy,
                     cx,
                 )
                 .primary()
+                .when(compact, |b| b.small())
                 .into_any_element()
             }
         } else {
@@ -3913,7 +4984,7 @@ impl Workspace {
             let generation = chat.generation;
             let running = phase.is_running();
             let enqueue = running || queue.is_some();
-            let has_text = !self.chats.input.read(cx).value().trim().is_empty();
+            let has_text = !input_entity.read(cx).value().trim().is_empty();
             let has_payload = has_text || !chat.draft_attachments.is_empty();
             let stop = ChatAction::Cancel(task.slug.clone(), generation);
             let send_key = self.settings.general.send_key.label();
@@ -3941,7 +5012,11 @@ impl Workspace {
                     if enqueue && task.draft {
                         "正在保存会话".into()
                     } else if enqueue {
-                        format!("加入队列（{send_key}）")
+                        if chat.can_steer() && self.settings.general.send_key == SendKey::Enter {
+                            format!("加入队列（{send_key}）· Ctrl+Enter 插话")
+                        } else {
+                            format!("加入队列（{send_key}）")
+                        }
                     } else {
                         format!("发送消息（{send_key}）")
                     },
@@ -3952,12 +5027,12 @@ impl Workspace {
                         || (enqueue && task.draft),
                 )
             };
-            let primary = Button::new("chat-action")
+            let primary = Button::new(surface.id("chat-action"))
                 .primary()
                 .icon(icon)
-                .w(px(48.))
-                .h(px(34.))
-                .rounded(px(10.))
+                .w(px(if compact { 38. } else { 48. }))
+                .h(px(if compact { 30. } else { 34. }))
+                .rounded(px(if compact { 8. } else { 10. }))
                 .accessibility_label(label)
                 .tooltip(tooltip)
                 .disabled(disabled)
@@ -3968,11 +5043,11 @@ impl Workspace {
                 .gap_1()
                 .when(running && has_payload, |d| {
                     d.child(
-                        Button::new("chat-stop")
+                        Button::new(surface.id("chat-stop"))
                             .ghost()
                             .icon(gpui::assets::IconName::Pause)
-                            .size(px(32.))
-                            .rounded(px(9.))
+                            .size(px(if compact { 28. } else { 32. }))
+                            .rounded(px(8.))
                             .accessibility_label("取消本轮")
                             .tooltip(stop_tooltip)
                             .disabled(busy || *phase == Phase::Cancelling)
@@ -3986,29 +5061,30 @@ impl Workspace {
         };
         let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
         let popup_panel = if *phase != Phase::Offline && input_enabled {
-            self.render_composer_popup(cx)
+            self.render_composer_popup_for(surface, cx)
         } else {
             None
         };
         let composer = col()
-            .id("chat-composer")
+            .id(surface.id("chat-composer"))
             .flex_shrink_0()
-            .px_3p5()
-            .pt_3()
-            .pb_2p5()
-            .gap_2()
-            .rounded(px(18.))
+            .when(compact, |d| {
+                d.px_2p5().pt_2().pb_2().gap_1p5().rounded(px(14.))
+            })
+            .when(!compact, |d| {
+                d.px_3p5().pt_3().pb_2p5().gap_2().rounded(px(18.))
+            })
             .bg(surfaces.composer)
             .border_1()
-            .border_color(if self.chats.input.focus_handle(cx).is_focused(window) {
+            .border_color(if input_entity.focus_handle(cx).is_focused(window) {
                 cx.theme().ring
             } else {
                 surfaces.accent_edge
             })
             .shadow(Surfaces::pane_shadow(cx))
-            .when(input_enabled, |d| {
-                d.on_drop(cx.listener(|s, paths: &ExternalPaths, _, cx| {
-                    if let Some((slug, generation)) = s.attachment_target() {
+            .when(can_type, |d| {
+                d.on_drop(cx.listener(move |s, paths: &ExternalPaths, _, cx| {
+                    if let Some((slug, generation)) = s.attachment_target_for(surface) {
                         let sources = paths
                             .paths()
                             .iter()
@@ -4030,7 +5106,7 @@ impl Workspace {
                     let clear_slug = task.slug.clone();
                     d.child(
                         row()
-                            .id("fork-context-banner")
+                            .id(surface.id("fork-context-banner"))
                             .w_full()
                             .px_2p5()
                             .py_1p5()
@@ -4047,7 +5123,7 @@ impl Workspace {
                             )
                             .child(
                                 div()
-                                    .id("fork-context-banner-text")
+                                    .id(surface.id("fork-context-banner-text"))
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
@@ -4066,7 +5142,7 @@ impl Workspace {
                                     )),
                             )
                             .child(
-                                Button::new("clear-fork-seed")
+                                Button::new(surface.id("clear-fork-seed"))
                                     .ghost()
                                     .xsmall()
                                     .size(px(20.))
@@ -4091,7 +5167,7 @@ impl Workspace {
                 d.when(!chat.draft_attachments.is_empty(), |d| {
                     d.child(
                         row()
-                            .id("draft-attachments")
+                            .id(surface.id("draft-attachments"))
                             .role(Role::Group)
                             .aria_label("待发附件")
                             .flex_wrap()
@@ -4113,27 +5189,47 @@ impl Workspace {
             })
             .when(*phase != Phase::Offline, |d| {
                 d.child(
-                    self.composer_input(cx)
+                    self.composer_input_for(surface, cx)
                         .capture_action(cx.listener(
-                            |s, _: &gpui::component::input::Paste, _, cx| {
-                                if s.paste_chat_attachments(cx) {
+                            move |s, _: &gpui::component::input::Paste, _, cx| {
+                                if s.paste_chat_attachments_for(surface, cx) {
                                     cx.stop_propagation();
                                 }
                             },
                         ))
                         .child(
-                            Textarea::new(&self.chats.input)
-                                .token(|token, _, _| {
+                            Textarea::new(input_entity)
+                                .token(move |token, _, _| {
                                     let text = token.token().text().clone();
-                                    div()
-                                        .id(("chat-reference", token.range().start))
-                                        .tooltip(move |w, cx| {
-                                            Tooltip::new(text.clone()).build(w, cx)
-                                        })
-                                        .child(gpui::component::input::InputToken::new(token))
+                                    let trailing_gap = if text.ends_with(char::is_whitespace) {
+                                        px(8.)
+                                    } else {
+                                        px(0.)
+                                    };
+                                    let max_pill_width =
+                                        (token.available_width() - trailing_gap).max(px(1.));
+                                    div().pr(trailing_gap).child(
+                                        div()
+                                            .id((
+                                                if compact {
+                                                    "side-chat-reference"
+                                                } else {
+                                                    "chat-reference"
+                                                },
+                                                token.range().start,
+                                            ))
+                                            .tooltip(move |w, cx| {
+                                                Tooltip::new(text.clone()).build(w, cx)
+                                            })
+                                            .child(
+                                                gpui::component::input::InputToken::new(token)
+                                                    .px_2()
+                                                    .max_w(max_pill_width),
+                                            ),
+                                    )
                                 })
                                 .appearance(false)
-                                .aria_label("聊天消息")
+                                .aria_label(if compact { "协作消息" } else { "聊天消息" })
                                 .disabled(!can_type),
                         ),
                 )
@@ -4143,47 +5239,67 @@ impl Workspace {
             })
             .child(
                 row()
-                    .gap_2()
+                    .gap_1p5()
+                    .items_end()
                     .child(
                         row()
                             .flex_1()
                             .min_w_0()
+                            .min_h(px(if compact { 30. } else { 34. }))
                             .flex_wrap()
+                            .content_center()
                             .gap_1()
                             .when_some(chat.filter(|_| *phase != Phase::Offline), |d, chat| {
                                 let action =
                                     ChatAction::AddAttachments(task.slug.clone(), chat.generation);
+                                let mention_slug = task.slug.clone();
                                 d.child(
-                                    Button::new("chat-add-attachments")
+                                    Button::new(surface.id("chat-add-attachments"))
                                         .ghost()
                                         .icon(gpui::assets::IconName::Paperclip)
-                                        .size(px(30.))
-                                        .rounded(px(9.))
+                                        .size(px(if compact { 26. } else { 30. }))
+                                        .rounded(px(8.))
                                         .accessibility_label("添加附件")
                                         .tooltip("添加附件 · 支持多选、拖入、Ctrl+V")
                                         .disabled(
-                                            !input_enabled || chat.attachment_import.is_some(),
+                                            !can_type || chat.attachment_import.is_some(),
                                         )
                                         .on_click(cx.listener(move |s, _, w, cx| {
                                             s.click(Click::Chat(action.clone()), w, cx)
                                         })),
                                 )
                                 .child(
-                                    Button::new("chat-trigger-mention")
+                                    Button::new(surface.id("chat-trigger-mention"))
                                         .ghost()
                                         .icon(gpui::assets::IconName::AtSign)
-                                        .size(px(30.))
-                                        .rounded(px(9.))
+                                        .size(px(if compact { 26. } else { 30. }))
+                                        .rounded(px(8.))
                                         .accessibility_label("引用工作台数据")
                                         .tooltip("引用会话、模型、文件等（@）")
                                         .disabled(!input_enabled)
-                                        .on_click(cx.listener(|s, _, w, cx| {
-                                            s.click(Click::Chat(ChatAction::TriggerMention), w, cx)
+                                        .on_click(cx.listener(move |s, _, w, cx| {
+                                            s.click(
+                                                Click::Chat(ChatAction::TriggerMention(
+                                                    mention_slug.clone(),
+                                                )),
+                                                w,
+                                                cx,
+                                            )
                                         })),
                                 )
-                                .child(div().w(px(1.)).h(px(16.)).mx_1().bg(surfaces.line))
+                                .when(!compact, |d| {
+                                    d.child(div().w(px(1.)).h(px(16.)).mx_1().bg(surfaces.line))
+                                })
                             })
-                            .child(self.model_selector(task, chat, send_ready, cx))
+                            .child(self.model_selector(
+                                task,
+                                chat,
+                                send_ready,
+                                can_switch_provider,
+                                switching_provider_target,
+                                compact,
+                                cx,
+                            ))
                             .when(
                                 chat.is_some_and(|c| c.showing_cache && c.phase.is_opening()),
                                 |d| {
@@ -4198,17 +5314,33 @@ impl Workspace {
                                 },
                             )
                             .when_some(
-                                self.thought_selector(task, chat, send_ready, cx),
+                                self.thought_selector(task, chat, send_ready, compact, cx),
                                 |d, el| d.child(el),
                             )
-                            .when_some(self.speed_selector(task, chat, send_ready, cx), |d, el| {
-                                d.child(el)
+                            .when_some(
+                                self.speed_selector(task, chat, send_ready, compact, cx),
+                                |d, el| d.child(el),
+                            )
+                            .when(compact, |d| {
+                                d.when_some(
+                                    self.mode_selector(task, chat, send_ready, true, cx),
+                                    |d, el| d.child(el),
+                                )
                             }),
                     )
-                    .when_some(self.mode_selector(task, chat, send_ready, cx), |d, el| {
-                        d.child(el)
-                    })
-                    .child(send_button),
+                    .child(
+                        row()
+                            .flex_shrink_0()
+                            .min_h(px(if compact { 30. } else { 34. }))
+                            .gap_1p5()
+                            .when(!compact, |d| {
+                                d.when_some(
+                                    self.mode_selector(task, chat, send_ready, false, cx),
+                                    |d, el| d.child(el),
+                                )
+                            })
+                            .child(send_button),
+                    ),
             );
         let dock_spring = SpringAnimation::new(SpringConfig::new(220.0, 28.0, 1.0))
             .to(if landing { 1.0_f32 } else { 0.0_f32 })
@@ -4217,14 +5349,17 @@ impl Workspace {
             .to(if landing { 1.0_f32 } else { 0.0_f32 })
             .with_epsilon(0.001);
         let viewport_h = f32::from(window.viewport_size().height);
-        let bottom_lift = (viewport_h - 360.0).max(0.0) * 0.50;
+        let bottom_lift = if compact {
+            0.0
+        } else {
+            (viewport_h - 360.0).max(0.0) * 0.50
+        };
         let active_bot_present = task
             .bot_id
             .and_then(|id| self.view.library.global_bot(id))
             .is_some();
         let hero_h = 108.0_f32
             + if active_bot_present { 26.0 } else { 0.0 }
-            + if can_configure { 46.0 } else { 0.0 }
             + if can_configure && !self.view.library.global_bots.is_empty() {
                 46.0
             } else {
@@ -4238,17 +5373,32 @@ impl Workspace {
             .min_h_0()
             .min_w_0()
             .overflow_hidden()
-            .when_some(self.view.library.member_group(&task.slug),|d,group| {
-                d.child(row().px_3().py_1().child(self.button("return-to-group",format!("返回群聊 · {}",group.name),Click::Run(Command::SelectGroup(Some(group.id))),busy,cx).small().ghost()))
-            })
-            .when_some(self.collaboration_origin(task, cx), |d, link| d.child(link))
-            .when(self.chats.search_open, |d| {
-                d.child(self.render_chat_search_bar(window, cx))
+            .when(!compact, |d| {
+                d.when_some(self.view.library.member_group(&task.slug), |d, group| {
+                    d.child(
+                        row().px_3().py_1().child(
+                            self.button(
+                                "return-to-group",
+                                format!("返回群聊 · {}", group.name),
+                                Click::Run(Command::SelectGroup(Some(group.id))),
+                                busy,
+                                cx,
+                            )
+                            .small()
+                            .ghost(),
+                        ),
+                    )
+                })
+                .when_some(self.collaboration_origin(task, cx), |d, link| d.child(link))
+                .when(self.chats.search_open, |d| {
+                    d.child(self.render_chat_search_bar(window, cx))
+                })
             })
             .child(transcript_viewport(
                 transcript,
                 visible_chat,
                 task,
+                surface,
                 window,
                 cx,
             ))
@@ -4278,7 +5428,7 @@ impl Workspace {
                         .child(
                             col()
                                 .flex_1()
-                                .min_w(px(220.))
+                                .min_w(px(if compact { 160. } else { 220. }))
                                 .gap_1()
                                 .child(error_message("acp-error", error, cx))
                                 .when(logging_in, |c| c.child(hint(wait_hint, cx).text_xs())),
@@ -4288,7 +5438,7 @@ impl Workspace {
                                 .gap_2()
                                 .flex_shrink_0()
                                 .child(
-                                    Button::new("chat-auth-login")
+                                    Button::new(surface.id("chat-auth-login"))
                                         .small()
                                         .primary()
                                         .rounded(px(8.))
@@ -4310,7 +5460,7 @@ impl Workspace {
                                         })),
                                 )
                                 .child(
-                                    Button::new("chat-auth-settings")
+                                    Button::new(surface.id("chat-auth-settings"))
                                         .small()
                                         .ghost()
                                         .rounded(px(8.))
@@ -4321,10 +5471,10 @@ impl Workspace {
                                         })),
                                 ),
                         );
-                    d.child(chat_column().py_2().child(banner))
+                    d.child(chat_column_for(surface).py_2().child(banner))
                 } else {
                     d.child(
-                        chat_column()
+                        chat_column_for(surface)
                             .py_2()
                             .child(error_message("acp-error", error, cx)),
                     )
@@ -4334,7 +5484,7 @@ impl Workspace {
                 chat.and_then(|chat| chat.queue_error.as_ref()),
                 |d, error| {
                     d.child(
-                        chat_column()
+                        chat_column_for(surface)
                             .py_2()
                             .child(error_message("queue-error", error, cx)),
                     )
@@ -4343,7 +5493,7 @@ impl Workspace {
             .when_some(
                 chat.and_then(|chat| chat.timing_error.as_ref()),
                 |d, error| {
-                    d.child(chat_column().py_2().child(error_message(
+                    d.child(chat_column_for(surface).py_2().child(error_message(
                         "reply-timing-error",
                         error,
                         cx,
@@ -4359,24 +5509,6 @@ impl Workspace {
                     .library
                     .session_workspace(&task.slug)
                     .is_some_and(|(project, _, _)| !project.scratch);
-                let agent_capsule = segment_group(cx).flex_wrap().justify_center().children(
-                    Agent::ALL
-                        .into_iter()
-                        .enumerate()
-                        .filter(|(_, agent)| self.settings.provider_enabled(*agent))
-                        .map(|(i, a)| {
-                            self.segment_pill(
-                                ("chat-agent", i),
-                                a.name(),
-                                agent_icon(a, cx),
-                                task.agent == a,
-                                !can_configure || !self.settings.can_use_provider(a),
-                                Some(format!("使用 {} 对话", a.name())),
-                                Click::ConfigureSession(task.slug.clone(), a),
-                                cx,
-                            )
-                        }),
-                );
                 let bot_capsule =
                     (can_configure && !self.view.library.global_bots.is_empty()).then(|| {
                         let pills = self
@@ -4476,16 +5608,6 @@ impl Workspace {
                     .when_some(hero_subtitle, |col, sub| {
                         col.child(hint(sub, cx).text_xs().text_center())
                     })
-                    .when(can_configure, |col| {
-                        col.child(
-                            row()
-                                .mt_1()
-                                .gap_2p5()
-                                .flex_wrap()
-                                .justify_center()
-                                .child(agent_capsule),
-                        )
-                    })
                     .children(bot_capsule);
                 d.child(
                     div()
@@ -4514,25 +5636,36 @@ impl Workspace {
                 )
             })
             .child(
-                self.composer_panels(task, chat, cx)
+                self.composer_panels(task, chat, surface, cx)
                     .when_some(chat.zip(queue), |d, (chat, queue)| {
                         d.child(
-                            self.message_queue(chat, queue, busy, provider_available, window, cx)
-                                .flex_shrink_0(),
+                            self.message_queue(
+                                &task.slug,
+                                surface,
+                                chat,
+                                queue,
+                                busy,
+                                provider_available,
+                                window,
+                                cx,
+                            )
+                            .flex_shrink_0(),
                         )
                     })
                     .when_some(popup_panel, |d, panel| d.child(panel))
                     .child(composer),
             )
-            .child(div().w_full().flex_shrink_0().with_spring(
-                SharedString::from(format!("composer-dock-{}", task.slug)),
-                dock_spring,
-                move |el, p| {
-                    let t = p.clamp(0.0, 1.0);
-                    el.h(px((bottom_lift * t).max(0.0)))
-                },
-            ))
-            .when(show_floating_details, |d| {
+            .when(!compact, |d| {
+                d.child(div().w_full().flex_shrink_0().with_spring(
+                    SharedString::from(format!("composer-dock-{}", task.slug)),
+                    dock_spring,
+                    move |el, p| {
+                        let t = p.clamp(0.0, 1.0);
+                        el.h(px((bottom_lift * t).max(0.0)))
+                    },
+                ))
+            })
+            .when(!compact && show_floating_details, |d| {
                 d.child(
                     div()
                         .absolute()
@@ -4600,8 +5733,18 @@ impl Workspace {
             })
     }
 
-    fn composer_panels(&self, task: &Conversation, chat: Option<&Chat>, cx: &Context<Self>) -> Div {
-        let column = chat_column().pb_3().gap_2().min_h_0();
+    fn composer_panels(
+        &self,
+        task: &Conversation,
+        chat: Option<&Chat>,
+        surface: ChatSurface,
+        cx: &Context<Self>,
+    ) -> Div {
+        let column = chat_column_for(surface)
+            .when(surface.is_compact(), |d| d.pb_2p5())
+            .when(!surface.is_compact(), |d| d.pb_3())
+            .gap_2()
+            .min_h_0();
         let Some(chat) = chat else { return column };
         if chat.permissions.is_empty() {
             return column.when_some(chat.questions.front(), |d, card| {
@@ -4628,63 +5771,674 @@ impl Workspace {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn model_selector(
         &self,
         task: &Conversation,
         chat: Option<&Chat>,
         enabled: bool,
+        can_switch_provider: bool,
+        switching_provider_target: Option<Agent>,
+        compact: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let models = chat.and_then(|chat| chat.models.as_ref());
-        let name = models.map(|m| m.current_name());
-        let label = name.unwrap_or_else(|| match chat.map(|c| (&c.phase, c.showing_cache)) {
-            Some((Phase::Connecting, true)) => "正在恢复会话…",
-            None | Some((Phase::Offline | Phase::Connecting, _)) => "连接后选择模型",
-            Some((Phase::LoadingConfig, _)) => "正在加载会话配置…",
-            _ => "运行时默认模型",
-        });
-        let button = Button::new(SharedString::from(format!("chat-model-{}", task.slug)))
+        let display_agent = switching_provider_target.unwrap_or(task.agent);
+        let phase = chat.map_or(&Phase::Offline, |chat| &chat.phase);
+        let is_connecting = switching_provider_target.is_some()
+            || matches!(phase, Phase::Connecting | Phase::LoadingConfig);
+        let is_switching_model =
+            matches!(phase, Phase::SwitchingModel) || chat.is_some_and(|c| c.applying_default);
+        let runtime_models = (!is_connecting)
+            .then(|| chat.and_then(|chat| chat.models.as_ref()))
+            .flatten();
+        let fallback_models = if !is_connecting && runtime_models.is_none() {
+            chat.and_then(|chat| {
+                fallback_model_config_for(
+                    &self.view.library,
+                    &self.settings.chat_defaults,
+                    &self.ui_state.known_models,
+                    &self.chats.provider_configs,
+                    task,
+                    chat,
+                )
+            })
+        } else {
+            None
+        };
+        let models = runtime_models.or(fallback_models.as_ref());
+        let name = models
+            .map(|m| m.current_name())
+            .filter(|name| !name.is_empty());
+        let trigger_state = model_selector_trigger_state(
+            display_agent,
+            phase,
+            chat.is_some_and(|c| c.showing_cache),
+            switching_provider_target.is_some(),
+            is_switching_model,
+            name,
+            can_switch_provider,
+            enabled && models.is_some_and(|m| !m.choices.is_empty()),
+        );
+        let tooltip = if can_switch_provider {
+            format!(
+                "{} · {}（点击切换供应商或模型）",
+                display_agent.name(),
+                trigger_state.label
+            )
+        } else {
+            format!("{} · {}", display_agent.name(), trigger_state.label)
+        };
+        let trigger = Button::new(SharedString::from(format!("chat-model-{}", task.slug)))
+            .debug_selector(|| "chat-model-trigger".into())
             .small()
             .ghost()
-            .icon(agent_icon(task.agent, cx).with_size(px(15.)))
-            .child(div().max_w(px(180.)).truncate().child(label.to_owned()))
-            .accessibility_label(format!("选择模型 · {label}"))
-            .tooltip(format!("模型 · {label}"))
+            .icon(agent_icon(display_agent, cx).with_size(px(15.)))
+            .child(
+                row()
+                    .items_center()
+                    .gap_1p5()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .max_w(px(if compact { 112. } else { 180. }))
+                            .truncate()
+                            .child(trigger_state.label.clone()),
+                    )
+                    .when(trigger_state.loading, |r| {
+                        r.child(Spinner::new().xsmall().color(cx.theme().ring))
+                    }),
+            )
+            .accessibility_label(format!("选择模型 · {}", trigger_state.label))
+            .tooltip(tooltip)
             .dropdown_caret(true);
-        let Some((chat, models)) = chat
-            .zip(models)
-            .filter(|(_, m)| enabled && !m.choices.is_empty())
-        else {
-            return button.disabled(true).into_any_element();
-        };
-        let models = models.clone();
+
+        if !trigger_state.can_open {
+            return trigger.disabled(true).into_any_element();
+        }
+
         let slug = task.slug.clone();
-        let generation = chat.generation;
-        let workspace = cx.weak_entity();
-        button
-            .dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, _, _| {
-                menu = menu.scrollable(true).max_h(px(280.));
-                for choice in &models.choices {
-                    let action = ChatAction::SetConfig(
-                        slug.clone(),
-                        generation,
-                        models.id.clone(),
-                        choice.value.clone(),
-                    );
-                    let workspace = workspace.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(choice.name.clone())
-                            .checked(choice.value == models.current)
-                            .on_click(move |_, w, cx| {
-                                let _ = workspace.update(cx, |s, cx| {
-                                    s.click(Click::Chat(action.clone()), w, cx)
-                                });
-                            }),
-                    );
+        let slug_open = task.slug.clone();
+        let default_open = self.chats.model_popover_open.as_deref() == Some(task.slug.as_str());
+        let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
+        let popover_bg = cx.theme().popover;
+        let line = surfaces.line;
+        let shadow = Surfaces::pane_shadow(cx);
+        let weak_open = cx.weak_entity();
+        let weak_content = cx.weak_entity();
+
+        Popover::new(SharedString::from(format!(
+            "chat-model-popover-{}",
+            task.slug
+        )))
+        .anchor(if compact {
+            Anchor::BottomRight
+        } else {
+            Anchor::BottomLeft
+        })
+        .offset(px(6.))
+        .default_open(default_open)
+        .p_0()
+        .w(px(if compact { 286. } else { 344. }))
+        .bg(popover_bg)
+        .rounded(px(14.))
+        .border_1()
+        .border_color(line)
+        .shadow(shadow)
+        .trigger(trigger)
+        .on_open_change(move |open, _, cx| {
+            let open = *open;
+            let slug_open = slug_open.clone();
+            let _ = weak_open.update(cx, |s, _| {
+                if open {
+                    s.chats.model_popover_open = Some(slug_open);
+                } else if s.chats.model_popover_open.as_deref() == Some(slug_open.as_str()) {
+                    s.chats.model_popover_open = None;
                 }
-                menu
+            });
+        })
+        .content(move |_, window, cx| {
+            let popover = cx.weak_entity();
+            let Some(workspace) = weak_content.upgrade() else {
+                return div().into_any_element();
+            };
+            let max_body_h = (f32::from(window.viewport_size().height) - 220.).clamp(150., 280.);
+            workspace
+                .read(cx)
+                .render_model_popover(&slug, weak_content.clone(), popover, max_body_h, cx)
+                .into_any_element()
+        })
+        .into_any_element()
+    }
+
+    fn render_model_popover(
+        &self,
+        slug: &str,
+        weak: WeakEntity<Self>,
+        popover: WeakEntity<PopoverState>,
+        max_body_h: f32,
+        cx: &App,
+    ) -> Div {
+        let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
+        let Some((_, _, task)) = self.view.library.session_workspace(slug) else {
+            return col().p_3().child(hint("会话不可用", cx).text_xs());
+        };
+        let chat = self.chats.tasks.get(slug);
+        let phase = chat.map_or(&Phase::Offline, |chat| &chat.phase);
+        let switching_provider_target = match self.pending_command.as_ref() {
+            Some(PendingCommand::ConfigureSession(target_slug, target)) if target_slug == slug => {
+                Some(*target)
+            }
+            _ => None,
+        };
+        let display_agent = switching_provider_target.unwrap_or(task.agent);
+        let empty_entries = chat.is_none_or(|chat| chat.transcript.list.item_count() == 0);
+        let queue = self
+            .chats
+            .queues
+            .as_ref()
+            .ok()
+            .and_then(|q| q.get(slug));
+        let saved = task.acp.as_ref().or_else(|| {
+            chat.and_then(|chat| {
+                chat.session
+                    .as_ref()
+                    .filter(|_| chat.restore != Some(acp::Restore::Unavailable))
             })
-            .into_any_element()
+        });
+        let can_switch_provider = task.can_configure()
+            && empty_entries
+            && queue.is_none()
+            && self.form.is_none()
+            && (!self.is_processing() || switching_provider_target.is_some())
+            && matches!(
+                phase,
+                Phase::Idle
+                    | Phase::Connecting
+                    | Phase::LoadingConfig
+                    | Phase::SwitchingModel
+                    | Phase::Offline
+            )
+            && (*phase != Phase::Offline || saved.is_none());
+        let is_connecting = switching_provider_target.is_some()
+            || matches!(phase, Phase::Connecting | Phase::LoadingConfig);
+        let is_switching_model =
+            matches!(phase, Phase::SwitchingModel) || chat.is_some_and(|c| c.applying_default);
+        let provider_available = self.settings.can_use_provider(display_agent);
+
+        let runtime_models = (!is_connecting)
+            .then(|| chat.and_then(|chat| chat.models.as_ref()))
+            .flatten();
+        let fallback_models = if !is_connecting && runtime_models.is_none() {
+            chat.and_then(|chat| {
+                fallback_model_config_for(
+                    &self.view.library,
+                    &self.settings.chat_defaults,
+                    &self.ui_state.known_models,
+                    &self.chats.provider_configs,
+                    task,
+                    chat,
+                )
+            })
+        } else {
+            None
+        };
+        let models = runtime_models.or(fallback_models.as_ref());
+        let can_select_model = *phase == Phase::Idle
+            && !self.is_processing()
+            && self.form.is_none()
+            && provider_available
+            && !is_switching_model;
+
+        let slug_owned = slug.to_owned();
+        let header = if can_switch_provider {
+            let status_badge: Option<AnyElement> = if is_connecting {
+                Some(
+                    row()
+                        .gap_1p5()
+                        .items_center()
+                        .child(Spinner::new().xsmall().color(cx.theme().ring))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().ring)
+                                .child(if switching_provider_target.is_some() {
+                                    "切换中…"
+                                } else {
+                                    "连接中…"
+                                }),
+                        )
+                        .into_any_element(),
+                )
+            } else if is_switching_model {
+                Some(
+                    row()
+                        .gap_1p5()
+                        .items_center()
+                        .child(Spinner::new().xsmall().color(cx.theme().ring))
+                        .child(div().text_xs().text_color(cx.theme().ring).child("切换中…"))
+                        .into_any_element(),
+                )
+            } else if chat.and_then(|c| c.error.as_ref()).is_some() {
+                Some(
+                    div()
+                        .text_xs()
+                        .text_color(surfaces.negative)
+                        .child("连接异常")
+                        .into_any_element(),
+                )
+            } else {
+                models.map(|m| {
+                    div()
+                        .text_xs()
+                        .text_color(surfaces.soft)
+                        .child(format!("{} 个模型", m.choices.len()))
+                        .into_any_element()
+                })
+            };
+
+            let provider_pills = Agent::ALL
+                .into_iter()
+                .enumerate()
+                .filter(|(_, agent)| self.settings.provider_enabled(*agent))
+                .map(|(i, agent)| {
+                    let selected = display_agent == agent;
+                    let available = self.settings.can_use_provider(agent);
+                    let loading_this = selected && is_connecting;
+                    let clickable = available && !selected && self.pending_command.is_none();
+                    let weak_click = weak.clone();
+                    let slug_click = slug_owned.clone();
+                    let tip = if !available {
+                        format!("{} 正在管理中，暂不可切换", agent.name())
+                    } else if selected {
+                        format!("当前供应商：{}", agent.name())
+                    } else {
+                        format!("切换到 {}", agent.name())
+                    };
+                    div()
+                        .id(("model-popover-provider", i))
+                        .debug_selector(move || format!("model-popover-provider-{i}"))
+                        .role(Role::Button)
+                        .aria_label(format!("切换到 {}", agent.name()))
+                        .h(px(28.))
+                        .px_2p5()
+                        .rounded(px(8.))
+                        .border_1()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .text_xs()
+                        .when(selected, |d| {
+                            d.bg(cx.theme().ring.opacity(0.14))
+                                .border_color(cx.theme().ring.opacity(0.32))
+                                .text_color(cx.theme().foreground)
+                                .font_weight(FontWeight::SEMIBOLD)
+                        })
+                        .when(!selected, |d| {
+                            d.bg(surfaces.content)
+                                .border_color(surfaces.line)
+                                .text_color(surfaces.soft)
+                                .when(clickable, |d| {
+                                    d.cursor_pointer().hover(|s| {
+                                        s.border_color(surfaces.accent_edge)
+                                            .bg(surfaces.tint)
+                                            .text_color(cx.theme().foreground)
+                                    })
+                                })
+                        })
+                        .when(!available, |d| d.opacity(0.5))
+                        .child(agent_icon(agent, cx).with_size(px(14.)))
+                        .child(agent.name())
+                        .when(loading_this, |d| {
+                            d.child(Spinner::new().xsmall().color(cx.theme().ring))
+                        })
+                        .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                        .when(clickable, |d| {
+                            d.on_click(move |_, w, cx| {
+                                let _ = weak_click.update(cx, |s, cx| {
+                                    s.click(
+                                        Click::ConfigureSession(slug_click.clone(), agent),
+                                        w,
+                                        cx,
+                                    );
+                                });
+                            })
+                        })
+                });
+
+            col()
+                .w_full()
+                .px_3()
+                .pt_3()
+                .pb_2p5()
+                .gap_2()
+                .border_b_1()
+                .border_color(surfaces.line)
+                .child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(surfaces.soft)
+                                .child("供应商"),
+                        )
+                        .children(status_badge),
+                )
+                .child(row().w_full().flex_wrap().gap_1p5().children(provider_pills))
+        } else {
+            row()
+                .w_full()
+                .px_3()
+                .py_2p5()
+                .justify_between()
+                .items_center()
+                .border_b_1()
+                .border_color(surfaces.line)
+                .child(
+                    row()
+                        .items_center()
+                        .gap_1p5()
+                        .child(agent_icon(display_agent, cx).with_size(px(14.)))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(cx.theme().foreground)
+                                .child(display_agent.name()),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(surfaces.soft)
+                        .child("会话已绑定供应商"),
+                )
+        };
+
+        let body = if is_connecting {
+            let loading_text = if switching_provider_target.is_some() {
+                format!("正在切换至 {}…", display_agent.name())
+            } else if matches!(phase, Phase::LoadingConfig) {
+                format!("正在加载 {} 可用模型…", display_agent.name())
+            } else {
+                format!("正在连接 {} 并获取模型列表…", display_agent.name())
+            };
+            let cached_preview = self
+                .ui_state
+                .known_models
+                .get(settings::provider_config_key(display_agent))
+                .filter(|list| !list.is_empty());
+            let default_for_agent = self.settings.chat_defaults.default_model(display_agent);
+
+            let preview = if let Some(cached) = cached_preview {
+                let rows = cached.iter().map(|choice| {
+                    let is_default = default_for_agent
+                        .is_some_and(|v| v.eq_ignore_ascii_case(&choice.value));
+                    row()
+                        .w_full()
+                        .min_h(px(30.))
+                        .px_2p5()
+                        .py_1()
+                        .rounded(px(8.))
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_sm()
+                                .text_color(surfaces.soft)
+                                .child(choice.name.clone()),
+                        )
+                        .when(is_default, |r| {
+                            r.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(surfaces.soft)
+                                    .flex_shrink_0()
+                                    .child("默认"),
+                            )
+                        })
+                });
+                scroll_edges::VerticalScroll::new(
+                    col()
+                        .id("model-popover-preview-list")
+                        .w_full()
+                        .gap_0p5()
+                        .opacity(0.6)
+                        .children(rows),
+                )
+                .max_h(px((max_body_h - 38.).clamp(110., 220.)))
+                .into_any_element()
+            } else {
+                col()
+                    .w_full()
+                    .gap_1p5()
+                    .px_1()
+                    .py_1()
+                    .children([0.62_f32, 0.48, 0.72, 0.42].into_iter().map(|ratio| {
+                        row()
+                            .w_full()
+                            .h(px(30.))
+                            .px_2()
+                            .items_center()
+                            .child(
+                                Skeleton::new()
+                                    .w(relative(ratio))
+                                    .h(px(12.))
+                                    .rounded_md(),
+                            )
+                    }))
+                    .into_any_element()
+            };
+
+            col()
+                .w_full()
+                .p_2()
+                .gap_1p5()
+                .child(
+                    row()
+                        .w_full()
+                        .px_2()
+                        .py_1()
+                        .gap_2()
+                        .items_center()
+                        .child(Spinner::new().xsmall().color(cx.theme().ring))
+                        .child(hint(loading_text, cx).text_xs()),
+                )
+                .child(preview)
+        } else if let Some((chat, models)) = chat.zip(models).filter(|(_, m)| !m.choices.is_empty())
+        {
+            let generation = chat.generation;
+            let model_id = models.id.clone();
+            let current = models.current.clone();
+            let rows = models.choices.iter().enumerate().map(|(idx, choice)| {
+                let selected = choice.value == current;
+                let value = choice.value.clone();
+                let name = choice.name.clone();
+                let weak_click = weak.clone();
+                let pop_click = popover.clone();
+                let slug_click = slug_owned.clone();
+                let model_id_click = model_id.clone();
+                div()
+                    .id(("model-popover-choice", idx))
+                    .role(Role::MenuItem)
+                    .aria_label(name.clone())
+                    .w_full()
+                    .min_h(px(32.))
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded(px(8.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .when(selected, |d| {
+                        d.bg(cx.theme().ring.opacity(0.11))
+                            .text_color(cx.theme().foreground)
+                            .font_weight(FontWeight::MEDIUM)
+                    })
+                    .when(!selected, |d| d.text_color(cx.theme().foreground))
+                    .when(can_select_model, |d| {
+                        d.cursor_pointer()
+                            .hover(|s| s.bg(surfaces.tint))
+                            .on_click(move |_, w, cx| {
+                                let _ = pop_click.update(cx, |st, cx| st.dismiss(w, cx));
+                                if !selected {
+                                    let action = ChatAction::SetConfig(
+                                        slug_click.clone(),
+                                        generation,
+                                        model_id_click.clone(),
+                                        value.clone(),
+                                    );
+                                    let _ = weak_click.update(cx, |s, cx| {
+                                        s.click(Click::Chat(action.clone()), w, cx);
+                                    });
+                                }
+                            })
+                    })
+                    .when(!can_select_model, |d| d.opacity(0.55))
+                    .child(div().flex_1().min_w_0().truncate().text_sm().child(name))
+                    .when(selected, |d| {
+                        d.child(
+                            Icon::new(gpui::assets::IconName::Check)
+                                .xsmall()
+                                .text_color(cx.theme().ring)
+                                .flex_shrink_0(),
+                        )
+                    })
+            });
+            col()
+                .w_full()
+                .p_2()
+                .gap_1()
+                .when(is_switching_model, |c| {
+                    c.child(
+                        row()
+                            .w_full()
+                            .px_2()
+                            .py_1()
+                            .gap_2()
+                            .items_center()
+                            .child(Spinner::new().xsmall().color(cx.theme().ring))
+                            .child(hint("正在切换模型…", cx).text_xs()),
+                    )
+                })
+                .child(
+                    scroll_edges::VerticalScroll::new(
+                        col()
+                            .id("model-popover-choices")
+                            .w_full()
+                            .gap_0p5()
+                            .children(rows),
+                    )
+                    .max_h(px(max_body_h)),
+                )
+        } else if let Some(error) = chat.and_then(|c| c.error.as_ref()) {
+            let auth_err = is_auth_error(error);
+            let weak_retry = weak.clone();
+            let slug_retry = slug_owned.clone();
+            let weak_settings = weak.clone();
+            let pop_settings = popover.clone();
+            col()
+                .w_full()
+                .p_3()
+                .gap_2p5()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(surfaces.negative)
+                        .child(error.clone()),
+                )
+                .child(
+                    row()
+                        .gap_2()
+                        .items_center()
+                        .when(provider_available && self.view.work_dir.is_some(), |r| {
+                            r.child(
+                                Button::new("model-popover-retry")
+                                    .small()
+                                    .ghost()
+                                    .icon(gpui::assets::IconName::RotateCcw)
+                                    .label("重试连接")
+                                    .on_click(move |_, w, cx| {
+                                        let _ = weak_retry.update(cx, |s, cx| {
+                                            s.click(
+                                                Click::Chat(ChatAction::Open(slug_retry.clone())),
+                                                w,
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            )
+                        })
+                        .when(auth_err, |r| {
+                            r.child(
+                                Button::new("model-popover-open-providers")
+                                    .small()
+                                    .primary()
+                                    .label("前往登录")
+                                    .on_click(move |_, w, cx| {
+                                        let _ = pop_settings.update(cx, |st, cx| st.dismiss(w, cx));
+                                        let _ = weak_settings.update(cx, |s, cx| {
+                                            s.open_providers_settings(w, cx);
+                                        });
+                                    }),
+                            )
+                        }),
+                )
+        } else if *phase == Phase::Offline {
+            let weak_open = weak.clone();
+            let slug_open = slug_owned.clone();
+            col()
+                .w_full()
+                .p_3()
+                .gap_2()
+                .child(
+                    hint(
+                        format!("{} 尚未连接，连接后即可选择模型。", display_agent.name()),
+                        cx,
+                    )
+                    .text_xs(),
+                )
+                .when(provider_available && self.view.work_dir.is_some(), |c| {
+                    c.child(
+                        row().child(
+                            Button::new("model-popover-connect")
+                                .small()
+                                .primary()
+                                .label("立即连接")
+                                .on_click(move |_, w, cx| {
+                                    let _ = weak_open.update(cx, |s, cx| {
+                                        s.click(
+                                            Click::Chat(ChatAction::Open(slug_open.clone())),
+                                            w,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        ),
+                    )
+                })
+        } else {
+            col().w_full().p_3().child(
+                hint("当前供应商暂无可切换模型，将使用运行时默认模型。", cx).text_xs(),
+            )
+        };
+
+        col()
+            .debug_selector(|| "model-popover-content".into())
+            .w_full()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(header)
+            .child(body)
     }
 
     fn thought_selector(
@@ -4692,6 +6446,7 @@ impl Workspace {
         task: &Conversation,
         chat: Option<&Chat>,
         enabled: bool,
+        compact: bool,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
         let chat = chat?;
@@ -4718,28 +6473,35 @@ impl Workspace {
         let workspace = cx.weak_entity();
         Some(
             button
-                .dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, _, _| {
-                    menu = menu.scrollable(true).max_h(px(220.));
-                    for choice in &thoughts.choices {
-                        let action = ChatAction::SetConfig(
-                            slug.clone(),
-                            generation,
-                            thoughts.id.clone(),
-                            choice.value.clone(),
-                        );
-                        let workspace = workspace.clone();
-                        menu = menu.item(
-                            PopupMenuItem::new(choice.name.clone())
-                                .checked(choice.value == thoughts.current)
-                                .on_click(move |_, w, cx| {
-                                    let _ = workspace.update(cx, |s, cx| {
-                                        s.click(Click::Chat(action.clone()), w, cx)
-                                    });
-                                }),
-                        );
-                    }
-                    menu
-                })
+                .dropdown_menu_with_anchor(
+                    if compact {
+                        Anchor::BottomRight
+                    } else {
+                        Anchor::BottomLeft
+                    },
+                    move |mut menu, _, _| {
+                        menu = menu.scrollable(true).max_h(px(220.));
+                        for choice in &thoughts.choices {
+                            let action = ChatAction::SetConfig(
+                                slug.clone(),
+                                generation,
+                                thoughts.id.clone(),
+                                choice.value.clone(),
+                            );
+                            let workspace = workspace.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(choice.name.clone())
+                                    .checked(choice.value == thoughts.current)
+                                    .on_click(move |_, w, cx| {
+                                        let _ = workspace.update(cx, |s, cx| {
+                                            s.click(Click::Chat(action.clone()), w, cx)
+                                        });
+                                    }),
+                            );
+                        }
+                        menu
+                    },
+                )
                 .into_any_element(),
         )
     }
@@ -4749,6 +6511,7 @@ impl Workspace {
         task: &Conversation,
         chat: Option<&Chat>,
         enabled: bool,
+        compact: bool,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
         let chat = chat?;
@@ -4777,28 +6540,35 @@ impl Workspace {
         let workspace = cx.weak_entity();
         Some(
             button
-                .dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, _, _| {
-                    menu = menu.scrollable(true).max_h(px(220.));
-                    for choice in &speeds.choices {
-                        let action = ChatAction::SetConfig(
-                            slug.clone(),
-                            generation,
-                            speeds.id.clone(),
-                            choice.value.clone(),
-                        );
-                        let workspace = workspace.clone();
-                        menu = menu.item(
-                            PopupMenuItem::new(choice.name.clone())
-                                .checked(choice.value == speeds.current)
-                                .on_click(move |_, w, cx| {
-                                    let _ = workspace.update(cx, |s, cx| {
-                                        s.click(Click::Chat(action.clone()), w, cx)
-                                    });
-                                }),
-                        );
-                    }
-                    menu
-                })
+                .dropdown_menu_with_anchor(
+                    if compact {
+                        Anchor::BottomRight
+                    } else {
+                        Anchor::BottomLeft
+                    },
+                    move |mut menu, _, _| {
+                        menu = menu.scrollable(true).max_h(px(220.));
+                        for choice in &speeds.choices {
+                            let action = ChatAction::SetConfig(
+                                slug.clone(),
+                                generation,
+                                speeds.id.clone(),
+                                choice.value.clone(),
+                            );
+                            let workspace = workspace.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(choice.name.clone())
+                                    .checked(choice.value == speeds.current)
+                                    .on_click(move |_, w, cx| {
+                                        let _ = workspace.update(cx, |s, cx| {
+                                            s.click(Click::Chat(action.clone()), w, cx)
+                                        });
+                                    }),
+                            );
+                        }
+                        menu
+                    },
+                )
                 .into_any_element(),
         )
     }
@@ -4808,6 +6578,7 @@ impl Workspace {
         task: &Conversation,
         chat: Option<&Chat>,
         enabled: bool,
+        compact: bool,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
         let chat = chat?;
@@ -4829,7 +6600,12 @@ impl Workspace {
             .small()
             .ghost()
             .icon(icon)
-            .child(div().max_w(px(104.)).truncate().child(name.to_owned()))
+            .child(
+                div()
+                    .max_w(px(if compact { 84. } else { 104. }))
+                    .truncate()
+                    .child(name.to_owned()),
+            )
             .accessibility_label(format!("权限模式 · {name}"))
             .tooltip(tooltip.to_owned())
             .dropdown_caret(true);
@@ -4842,7 +6618,13 @@ impl Workspace {
         let workspace = cx.weak_entity();
         Some(
             button
-                .dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, _, _| {
+                .dropdown_menu_with_anchor(
+                    if compact {
+                        Anchor::BottomRight
+                    } else {
+                        Anchor::BottomLeft
+                    },
+                    move |mut menu, _, _| {
                     menu = menu
                         .check_side(Side::Right)
                         .scrollable(true)
@@ -5051,7 +6833,18 @@ fn user_message_bubble(surfaces: &Surfaces) -> Div {
 pub(super) const CHAT_COLUMN_MAX_WIDTH: f32 = 820.;
 
 pub(super) fn chat_column() -> Div {
-    col().w_full().max_w(px(CHAT_COLUMN_MAX_WIDTH)).mx_auto().px_5()
+    chat_column_for(ChatSurface::Main)
+}
+
+pub(super) fn chat_column_for(surface: ChatSurface) -> Div {
+    match surface {
+        ChatSurface::Main => col()
+            .w_full()
+            .max_w(px(CHAT_COLUMN_MAX_WIDTH))
+            .mx_auto()
+            .px_5(),
+        ChatSurface::Side => col().w_full().min_w_0().px_3(),
+    }
 }
 
 fn composer_panel(surfaces: &Surfaces) -> Div {
@@ -5127,6 +6920,7 @@ fn transcript_viewport(
     transcript: Stateful<Div>,
     chat: Option<&Chat>,
     task: &Conversation,
+    surface: ChatSurface,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> Div {
@@ -5151,19 +6945,19 @@ fn transcript_viewport(
     }
     let slug = task.slug.clone();
     let action = Click::Chat(ChatAction::ScrollToBottom(slug.clone()));
-    let surface = Surfaces::new(cx).floating;
-    let button = Button::new("chat-scroll-to-bottom")
+    let surface_color = Surfaces::new(cx).floating;
+    let button = Button::new(surface.id("chat-scroll-to-bottom"))
         .custom(
             ButtonCustomVariant::new(cx)
-                .color(surface)
-                .hover(surface.blend(cx.theme().secondary_hover))
-                .active(surface.blend(cx.theme().button_active)),
+                .color(surface_color)
+                .hover(surface_color.blend(cx.theme().secondary_hover))
+                .active(surface_color.blend(cx.theme().button_active)),
         )
         .icon(Icon::new(IconName::ArrowDown).opacity(visibility))
         .size(px(ACTION_HEIGHT))
         .rounded(cx.theme().radius_full())
         // The custom variant blends its default fill with transparency.
-        .bg(surface)
+        .bg(surface_color)
         .border_1()
         .border_color(cx.theme().border)
         .disabled(!show)
@@ -5194,9 +6988,9 @@ fn transcript_viewport(
                     chat.is_some_and(|chat| chat.reading == ReadingState::UnreadReply),
                     |d| {
                         d.child(
-                            label("chat-unread", "有新消息")
+                            label(surface.id("chat-unread"), "有新消息")
                                 .rounded_full()
-                                .bg(surface)
+                                .bg(surface_color)
                                 .px_2()
                                 .py_0p5()
                                 .text_xs()
@@ -5360,10 +7154,59 @@ pub(super) fn segment_group(cx: &App) -> Div {
         .border_color(cx.theme().foreground.opacity(0.08))
 }
 
+pub(super) fn segment_pill_item(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    icon: Option<Icon>,
+    selected: bool,
+    disabled: bool,
+    aria: impl Into<SharedString>,
+    cx: &App,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(aria)
+        .h(px(26.))
+        .px_3()
+        .rounded_full()
+        .border_1()
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .text_size(rems(0.78125))
+        .when(selected, |d| {
+            d.bg(cx.theme().ring.opacity(0.15))
+                .border_color(cx.theme().ring.opacity(0.19))
+                .text_color(cx.theme().foreground)
+                .font_weight(FontWeight::SEMIBOLD)
+        })
+        .when(!selected, |d| {
+            d.border_color(transparent_black())
+                .text_color(cx.theme().muted_foreground)
+                .when(!disabled, |d| {
+                    d.cursor_pointer()
+                        .hover(|s| {
+                            s.bg(cx.theme().secondary_hover)
+                                .text_color(cx.theme().foreground)
+                        })
+                        .active(|s| s.bg(cx.theme().button_active))
+                })
+        })
+        .when(disabled, |d| d.opacity(0.55))
+        .when_some(icon, |d, icon| d.child(icon.xsmall()))
+        .child(label.into())
+}
+
 impl Workspace {
     fn composer_input(&self, cx: &Context<Self>) -> Div {
+        self.composer_input_for(ChatSurface::Main, cx)
+    }
+
+    fn composer_input_for(&self, surface: ChatSurface, cx: &Context<Self>) -> Div {
+        let popup_active = self.chats.popup.is_open() && self.chats.popup_surface == surface;
         div()
-            .key_context(if self.chats.popup.is_open() {
+            .key_context(if popup_active {
                 "YiChatInput YiChatPopup"
             } else {
                 "YiChatInput"
@@ -5376,14 +7219,17 @@ impl Workspace {
                 }
             }))
             .on_action(cx.listener(|s, _: &PopupDismiss, _, cx| s.dismiss_composer_popup(cx)))
-            .on_action(cx.listener(|s, _: &SendChat, w, cx| {
-                if s.confirm_composer_popup(w, cx) {
+            .on_action(cx.listener(move |s, _: &SendChat, w, cx| {
+                if s.chats.popup.is_open()
+                    && s.chats.popup_surface == surface
+                    && s.confirm_composer_popup(w, cx)
+                {
                     return;
                 }
-                if s.view.library.active_group().is_some() {
+                if surface == ChatSurface::Main && s.view.library.active_group().is_some() {
                     s.send_group_input(w, cx);
                 } else {
-                    s.send_chat_input(w, cx);
+                    s.ctrl_enter_chat_input_for(surface, w, cx);
                 }
             }))
     }
@@ -5392,13 +7238,14 @@ impl Workspace {
         if !self.chats.popup.is_open() {
             return;
         }
-        if self.view.library.active_group().is_some() {
+        let surface = self.chats.popup_surface;
+        if surface == ChatSurface::Main && self.view.library.active_group().is_some() {
             self.chats.popup.close();
             cx.notify();
             return;
         }
         let (text, cursor) = {
-            let input = self.chats.input.read(cx);
+            let input = self.chat_surface_input(surface).read(cx);
             (input.value().to_string(), input.cursor())
         };
         self.chats.popup.dismiss(&text, cursor);
@@ -5453,22 +7300,40 @@ impl Workspace {
         true
     }
 
-    fn sync_composer_popup(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let accepts_input = task(&self.view)
+    fn sync_composer_popup_for(
+        &mut self,
+        surface: ChatSurface,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let accepts_input = self
+            .chat_surface_task(surface)
             .and_then(|task| self.chats.tasks.get(&task.slug))
             .is_some_and(|chat| chat.phase.accepts_input());
         if !accepts_input {
-            self.chats.popup.close();
+            if self.chats.popup_surface == surface {
+                self.chats.popup.close();
+            }
             return;
         }
-        if self.chats.input.update(cx, |input, cx| {
+        let input = self.chat_surface_input(surface).clone();
+        if input.update(cx, |input, cx| {
             !input.selected_range().is_empty() || input.marked_text_range(w, cx).is_some()
         }) {
-            self.chats.popup.close();
+            if self.chats.popup_surface == surface {
+                self.chats.popup.close();
+            }
             return;
         }
-        let input = self.chats.input.read(cx);
-        self.chats.popup.sync(&input.value(), input.cursor());
+        if self.chats.popup_surface != surface {
+            self.chats.popup.close();
+            self.chats.popup_surface = surface;
+        }
+        let (value, cursor) = {
+            let input = input.read(cx);
+            (input.value(), input.cursor())
+        };
+        self.chats.popup.sync(&value, cursor);
         if self.chats.popup.is_open() {
             self.chats
                 .popup_scroll
@@ -5521,7 +7386,9 @@ impl Workspace {
         let Some(trigger) = &self.chats.popup.trigger else {
             return Default::default();
         };
-        if let Some(id) = self.view.library.active_group()
+        let surface = self.chats.popup_surface;
+        if surface == ChatSurface::Main
+            && let Some(id) = self.view.library.active_group()
             && let Some((_, group)) = self.view.library.group(id)
         {
             return ready(groups::mention_items(
@@ -5542,7 +7409,7 @@ impl Workspace {
                 .map(|c| c.matches.clone())
                 .unwrap_or_default();
         }
-        let Some(task) = task(&self.view) else {
+        let Some(task) = self.chat_surface_task(surface) else {
             return Default::default();
         };
         if trigger.kind == composer::TriggerKind::Slash {
@@ -5613,6 +7480,7 @@ impl Workspace {
         let attachments = Attachments {
             images: details.map_or_else(Vec::new, |details| details.image_attachments.clone()),
             files: Vec::new(),
+            contexts: Vec::new(),
         };
         let has_queue = self
             .chats
@@ -5760,13 +7628,15 @@ impl Workspace {
         let Some(trigger) = self.chats.popup.trigger.clone() else {
             return;
         };
+        let surface = self.chats.popup_surface;
+        let input_entity = self.chat_surface_input(surface).clone();
         if !matches!(item.action, PopupAction::Insert(_))
             || trigger.kind != composer::TriggerKind::Mention
         {
             self.chats.popup.close();
         }
         if !matches!(item.action, PopupAction::GroupMention(_)) {
-            let input = self.chats.input.read(cx);
+            let input = input_entity.read(cx);
             if composer::detect_trigger(&input.value(), input.cursor()).as_ref() != Some(&trigger) {
                 return;
             }
@@ -5774,7 +7644,7 @@ impl Workspace {
         match item.action {
             PopupAction::GroupMention(name) => self.apply_group_mention(trigger, &name, w, cx),
             PopupAction::Reference(text) => {
-                let result = self.chats.input.update(cx, |input, cx| {
+                let result = input_entity.update(cx, |input, cx| {
                     input.focus(w, cx);
                     input.replace_range_with_token(trigger.range, references::token(&text), w, cx)
                 });
@@ -5787,14 +7657,14 @@ impl Workspace {
                 }
             }
             PopupAction::Insert(replacement) => {
-                self.chats.input.update(cx, |input, cx| {
+                input_entity.update(cx, |input, cx| {
                     input.focus(w, cx);
                     input.set_selected_range(trigger.range, cx);
                     input.replace_text_in_range(None, &replacement, w, cx);
                 });
             }
             PopupAction::Local(cmd) => {
-                self.chats.input.update(cx, |input, cx| {
+                input_entity.update(cx, |input, cx| {
                     input.set_selected_range(trigger.range, cx);
                     input.replace_text_in_range(None, "", w, cx);
                 });
@@ -5810,10 +7680,8 @@ impl Workspace {
                         }
                     }
                     LocalCommand::ClearInput => {
-                        self.chats
-                            .input
-                            .update(cx, |input, cx| input.set_value("", w, cx));
-                        if let Some(slug) = task(&self.view).map(|t| t.slug.clone())
+                        input_entity.update(cx, |input, cx| input.set_value("", w, cx));
+                        if let Some(slug) = self.chat_surface_task(surface).map(|t| t.slug.clone())
                             && let Some(chat) = self.chats.tasks.get_mut(&slug)
                         {
                             chat.draft_attachments.clear();
@@ -5839,8 +7707,19 @@ impl Workspace {
     }
 
     fn render_composer_popup(&self, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        self.render_composer_popup_for(ChatSurface::Main, cx)
+    }
+
+    fn render_composer_popup_for(
+        &self,
+        surface: ChatSurface,
+        cx: &Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        if self.chats.popup_surface != surface {
+            return None;
+        }
         let trigger = self.chats.popup.trigger.as_ref()?;
-        let in_group = self.view.library.active_group().is_some();
+        let in_group = surface == ChatSurface::Main && self.view.library.active_group().is_some();
         let title = if in_group {
             "群聊成员"
         } else {
@@ -5869,7 +7748,7 @@ impl Workspace {
                 || self.settings.codex_models_probing);
         Some(
             composer_panel(&surfaces)
-                .id("composer-trigger-popup")
+                .id(surface.id("composer-trigger-popup"))
                 .role(Role::List)
                 .aria_label(title)
                 .flex_shrink_0()
@@ -5877,19 +7756,21 @@ impl Workspace {
                     panel_header(icon, cx.theme().ring)
                         .child(
                             label(
-                                "composer-trigger-title",
+                                surface.id("composer-trigger-title"),
                                 title.trim_start_matches(['@', '#', '/']).trim_start(),
                             )
                             .flex_1()
                             .min_w_0()
                             .truncate(),
                         )
-                        .child(
-                            hint("↑↓ 选择 · Enter/Tab 确认 · Esc 关闭", cx)
-                                .min_w_0()
-                                .truncate()
-                                .font_weight(FontWeight::NORMAL),
-                        ),
+                        .when(!surface.is_compact(), |d| {
+                            d.child(
+                                hint("↑↓ 选择 · Enter/Tab 确认 · Esc 关闭", cx)
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_weight(FontWeight::NORMAL),
+                            )
+                        }),
                 )
                 .child(if items.is_empty() {
                     div()
@@ -5906,7 +7787,7 @@ impl Workspace {
                 } else {
                     let height = (items.len() * 32).min(230) as f32;
                     uniform_list(
-                        "composer-trigger-list",
+                        surface.id("composer-trigger-list"),
                         items.len(),
                         cx.processor(move |ws, range: std::ops::Range<usize>, _, cx| {
                             range
@@ -6298,6 +8179,12 @@ mod unread_tests {
         assert_eq!(cross.slug, "r-early");
         assert_eq!(cross.workspace_name, "会话恢复");
         assert_eq!(cross.session_name, "历史回放");
+
+        // Closing a project session excludes it from next-unread until reopened.
+        store.close_session("r-early")?;
+        let next_after_close =
+            select_next_unread(&store.library, |s| timestamps.get(&s.slug).copied()).unwrap();
+        assert_eq!(next_after_close.slug, "r-later");
         Ok(())
     }
 
@@ -6420,6 +8307,199 @@ mod unread_tests {
                 .iter()
                 .any(|s| matches!(s, DefaultConfigStep::FullAccess))
         );
+    }
+
+    #[test]
+    fn fallback_model_shows_configured_default_and_allows_manual_switch_when_runtime_omits_models()
+    {
+        use super::*;
+        use crate::store::BotDefaults;
+
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Store::open(root.path().join("library")).unwrap();
+        let bot_id = Uuid::new_v4();
+        store
+            .save_global_bot(Bot {
+                id: bot_id,
+                name: "秘书".into(),
+                agent: Agent::AntigravityChat,
+                prompt: "协助整理日常事务".into(),
+                defaults: BotDefaults {
+                    model: Some("gemini-4-neon".into()),
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        let global_bot_id = Uuid::new_v4();
+        store
+            .save_global_bot(Bot {
+                id: global_bot_id,
+                name: "专利".into(),
+                agent: Agent::AntigravityChat,
+                prompt: "协助专利审查".into(),
+                defaults: BotDefaults::default(),
+            })
+            .unwrap();
+
+        let mut defaults = settings::ChatDefaults::default();
+        defaults.set_default_model(Agent::AntigravityChat, Some("gemini-4-carbon".into()));
+
+        let mut known_models = BTreeMap::new();
+        known_models.insert(
+            "antigravity".to_owned(),
+            vec![
+                state_store::CachedModelChoice {
+                    value: "gemini-4-neon".into(),
+                    name: "Gemini 4 Neon".into(),
+                    supports_fast: Some(false),
+                },
+                state_store::CachedModelChoice {
+                    value: "gemini-4-carbon".into(),
+                    name: "Gemini 4 Carbon".into(),
+                    supports_fast: Some(false),
+                },
+            ],
+        );
+        let provider_configs = HashMap::new();
+
+        let workspace_id = store.library.scratch_workspace().unwrap().id.clone();
+        store
+            .run_global_bot(
+                &workspace_id,
+                bot_id,
+                "bot-secretary".into(),
+                SessionLaunch::Active,
+            )
+            .unwrap();
+        store
+            .run_global_bot(
+                &workspace_id,
+                global_bot_id,
+                "bot-patent".into(),
+                SessionLaunch::Active,
+            )
+            .unwrap();
+        let bot_task = store
+            .library
+            .sessions()
+            .find(|s| s.slug == "bot-secretary")
+            .unwrap()
+            .clone();
+        let global_bot_task = store
+            .library
+            .sessions()
+            .find(|s| s.slug == "bot-patent")
+            .unwrap()
+            .clone();
+        let mut chat = Chat {
+            phase: Phase::Idle,
+            restore: Some(acp::Restore::Load),
+            modes: Some(Arc::new(SelectConfig {
+                id: SessionConfigId::new("mode"),
+                category: SessionConfigOptionCategory::Mode,
+                current: SessionConfigValueId::new("full-access"),
+                choices: vec![SessionConfigSelectOption::new("full-access", "Full access")],
+            })),
+            ..Chat::default()
+        };
+
+        // Bot default overrides global default and resolves display name from known_models.
+        let fallback = fallback_model_config_for(
+            &store.library,
+            &defaults,
+            &known_models,
+            &provider_configs,
+            &bot_task,
+            &chat,
+        )
+        .expect("fallback model config should exist");
+        assert_eq!(fallback.id.0.as_ref(), "model");
+        assert_eq!(fallback.current.0.as_ref(), "gemini-4-neon");
+        assert_eq!(fallback.current_name(), "Gemini 4 Neon");
+        assert_eq!(fallback.choices.len(), 2);
+
+        // Bot without explicit model inherits global default model.
+        let inherited = fallback_model_config_for(
+            &store.library,
+            &defaults,
+            &known_models,
+            &provider_configs,
+            &global_bot_task,
+            &chat,
+        )
+        .expect("inherited fallback model config should exist");
+        assert_eq!(inherited.current.0.as_ref(), "gemini-4-carbon");
+        assert_eq!(inherited.current_name(), "Gemini 4 Carbon");
+
+        // Manual fallback selection overrides default until runtime reports live models.
+        chat.fallback_model = Some(SessionConfigValueId::new("gemini-4-carbon"));
+        let manual = fallback_model_config_for(
+            &store.library,
+            &defaults,
+            &known_models,
+            &provider_configs,
+            &bot_task,
+            &chat,
+        )
+        .expect("manual fallback model should exist");
+        assert_eq!(manual.current.0.as_ref(), "gemini-4-carbon");
+
+        // DefaultConfigStep::Model still produces a SetConfig call when runtime omits models.
+        let step = DefaultConfigStep::Model("gemini-4-neon".into());
+        assert_eq!(
+            step.selection(&chat),
+            Some((
+                SessionConfigId::new("model"),
+                SessionConfigValueId::new("gemini-4-neon"),
+            ))
+        );
+
+        // Once live runtime models arrive, fallback_model is cleared and fallback is unused.
+        chat.apply_config(vec![
+            SessionConfigOption::select(
+                "model",
+                "Model",
+                "gemini-4-neon",
+                vec![SessionConfigSelectOption::new(
+                    "gemini-4-neon",
+                    "Gemini 4 Neon",
+                )],
+            )
+            .category(SessionConfigOptionCategory::Model),
+        ]);
+        assert!(chat.fallback_model.is_none());
+        assert!(
+            fallback_model_config_for(
+                &store.library,
+                &defaults,
+                &known_models,
+                &provider_configs,
+                &bot_task,
+                &chat,
+            )
+            .is_none()
+        );
+
+        // A configless non-restorable runtime with no configured default stays disabled.
+        let mut plain_task = bot_task.clone();
+        plain_task.bot_id = None;
+        let unsupported_chat = Chat {
+            phase: Phase::Idle,
+            restore: Some(acp::Restore::Unavailable),
+            ..Chat::default()
+        };
+        assert!(
+            fallback_model_config_for(
+                &store.library,
+                &settings::ChatDefaults::default(),
+                &known_models,
+                &provider_configs,
+                &plain_task,
+                &unsupported_chat,
+            )
+            .is_none()
+        );
+        assert!(step.selection(&unsupported_chat).is_none());
     }
 
     #[test]
@@ -6940,7 +9020,10 @@ mod unread_tests {
         let mut prev_top = workspace.read_with(cx, |ws, _| {
             ws.chats.tasks[&slug].transcript.list.logical_scroll_top()
         });
-        assert_eq!(prev_top.item_ix, 3, "should start pinned inside the last reply");
+        assert_eq!(
+            prev_top.item_ix, 3,
+            "should start pinned inside the last reply"
+        );
 
         for _ in 0..400 {
             cx.simulate_event(gpui::ScrollEvent {
@@ -6968,7 +9051,10 @@ mod unread_tests {
         }
         let _ = prev_top;
 
-        assert!(saw_row0, "should reach row 0 when scrolling upward to the top");
+        assert!(
+            saw_row0,
+            "should reach row 0 when scrolling upward to the top"
+        );
         assert!(
             !row1_offsets.is_empty(),
             "scrolling upward skipped row 1 completely!"
@@ -6992,5 +9078,580 @@ mod unread_tests {
                 pair[1]
             );
         }
+    }
+
+    #[gpui::test]
+    fn dragging_chat_scrollbar_to_bottom_reveals_entire_last_row(cx: &mut gpui::TestAppContext) {
+        use super::{ActiveTurn, Phase, RoleInChat, Workspace};
+        use gpui::px;
+        use std::{path::Path, time::Instant};
+
+        cx.update(|cx| {
+            gpui::init(cx);
+            crate::ui::init(cx);
+        });
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Store::open(root.path().join("library")).unwrap();
+        store.new_session(0, 0, Agent::AntigravityChat).unwrap();
+        let slug = store.library.session().unwrap().slug.clone();
+        store.commit_draft(&slug, None).unwrap();
+        let unavailable_dir = root.path().join("no-backend");
+        std::fs::write(&unavailable_dir, []).unwrap();
+
+        let (workspace, cx) = cx.add_window_view(|w, cx| {
+            let mut workspace = Workspace::new(unavailable_dir, w, cx);
+            workspace.error = None;
+            workspace.view.library = store.library.clone();
+            workspace.view.work_dir = store.library.directory().map(Path::to_path_buf);
+            let chat = workspace.chats.tasks.entry(slug.clone()).or_default();
+            chat.phase = Phase::Prompting;
+            for i in 0..8 {
+                chat.message(RoleInChat::User, None, format!("第 {i} 轮提问内容"));
+                chat.message(
+                    RoleInChat::Agent,
+                    None,
+                    format!(
+                        "第 {i} 轮回复：工作站当前等到每个节拍才开始解码和绘制，\
+                         两个从控进程收到授权后各自换帧。接下来会持续重复跑几轮对照。\n\n\
+                         补充说明第 {i} 段，用于撑开聊天列表高度，确保出现明显的纵向滚动条。"
+                    ),
+                );
+            }
+            chat.message(RoleInChat::User, None, "继续观察最新一轮状态".into());
+            chat.active_turn = Some(ActiveTurn {
+                first_entry: chat.entries.len(),
+                started_at: Instant::now(),
+                finished: None,
+                messages: Vec::new(),
+            });
+            chat.transcript.sync(&chat.entries, true);
+            workspace
+        });
+
+        for _ in 0..4 {
+            cx.run_until_parked();
+            cx.update(|w, cx| w.draw(cx).clear(cx));
+        }
+
+        // Scroll upward so the chat leaves tail-follow mode and the trailing thinking row scrolls off.
+        let viewport = workspace.read_with(cx, |ws, _| {
+            ws.chats.tasks[&slug].transcript.list.viewport_bounds()
+        });
+        for _ in 0..6 {
+            cx.simulate_event(gpui::ScrollEvent {
+                position: viewport.center(),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(120.))),
+                touch_phase: gpui::TouchPhase::Moved,
+                ..Default::default()
+            });
+            cx.run_until_parked();
+            cx.update(|w, cx| w.draw(cx).clear(cx));
+        }
+
+        let (following_after_up, max_offset, last_ix) = workspace.read_with(cx, |ws, _| {
+            let list = &ws.chats.tasks[&slug].transcript.list;
+            (
+                list.is_following_tail(),
+                list.max_offset_for_scrollbar(),
+                list.item_count() - 1,
+            )
+        });
+        assert!(!following_after_up, "scrolling up should detach from tail");
+        assert!(
+            max_offset.y > px(50.),
+            "transcript should be tall enough to scroll (max_y={:?})",
+            max_offset.y
+        );
+
+        // Drag the scrollbar thumb all the way to the bottom, exactly as Scrollbar does.
+        workspace.update(cx, |ws, cx| {
+            let list = &ws.chats.tasks[&slug].transcript.list;
+            list.scrollbar_drag_started();
+            list.set_offset_from_scrollbar(gpui::point(px(0.), -list.max_offset_for_scrollbar().y));
+            list.scrollbar_drag_ended();
+            cx.notify();
+        });
+        for _ in 0..3 {
+            cx.run_until_parked();
+            cx.update(|w, cx| w.draw(cx).clear(cx));
+        }
+
+        let (following_at_bottom, viewport_after, last_bounds) = workspace.read_with(cx, |ws, _| {
+            let list = &ws.chats.tasks[&slug].transcript.list;
+            (
+                list.is_following_tail(),
+                list.viewport_bounds(),
+                list.bounds_for_item(last_ix),
+            )
+        });
+        assert!(
+            following_at_bottom,
+            "dragging scrollbar to max_offset should re-engage tail following"
+        );
+        let last_bounds = last_bounds.expect("trailing thinking row should be painted in viewport");
+        assert!(
+            last_bounds.bottom() <= viewport_after.bottom() + px(0.5),
+            "last row should be fully visible without needing wheel scroll (last_bottom={:?}, viewport_bottom={:?})",
+            last_bounds.bottom(),
+            viewport_after.bottom()
+        );
+    }
+
+    #[gpui::test]
+    fn ctrl_enter_steers_from_input_and_queue(cx: &mut gpui::TestAppContext) {
+        use super::{ActiveTurn, Entry, Phase, RoleInChat, SteerStatus, Workspace};
+        use crate::{acp, ui::settings::SendKey};
+        use gpui::Focusable;
+        use std::{path::Path, time::Instant};
+
+        cx.update(|cx| {
+            gpui::init(cx);
+            crate::ui::init(cx);
+        });
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Store::open(root.path().join("library")).unwrap();
+        store.new_session(0, 0, Agent::AntigravityChat).unwrap();
+        let slug = store.library.session().unwrap().slug.clone();
+        store.commit_draft(&slug, None).unwrap();
+        let unavailable_dir = root.path().join("no-backend");
+        std::fs::write(&unavailable_dir, []).unwrap();
+
+        let (client, inbox) = acp::worker::Client::test_client();
+        let queues = store.open_message_queues().unwrap();
+        let (workspace, cx) = cx.add_window_view(|w, cx| {
+            let mut workspace = Workspace::new(unavailable_dir, w, cx);
+            workspace.error = None;
+            workspace.view.library = store.library.clone();
+            workspace.view.work_dir = store.library.directory().map(Path::to_path_buf);
+            workspace.chats.queues = Ok(queues);
+            let chat = workspace.chats.tasks.entry(slug.clone()).or_default();
+            chat.phase = Phase::Prompting;
+            chat.connection = Some(client);
+            chat.entries.push(Entry::Message(
+                RoleInChat::User,
+                None,
+                "初始提问".into(),
+                None,
+            ));
+            chat.active_turn = Some(ActiveTurn {
+                first_entry: 1,
+                started_at: Instant::now(),
+                finished: None,
+                messages: Vec::new(),
+            });
+            workspace
+        });
+
+        // Focus chat input.
+        cx.update(|w, cx| {
+            let input = workspace.read(cx).chats.input.clone();
+            input.focus_handle(cx).focus(w, cx);
+        });
+        cx.run_until_parked();
+
+        // 1. SendKey::Enter + non-empty input + Ctrl+Enter -> steer directly.
+        cx.simulate_input("直接插话");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-enter");
+        cx.run_until_parked();
+        assert!(matches!(
+            inbox.try_recv_input(),
+            Some(acp::Input::Steer { text, .. }) if text == "直接插话"
+        ));
+        workspace.read_with(cx, |ws, cx| {
+            assert!(ws.chats.input.read(cx).value().is_empty());
+            assert!(ws.chats.queues.as_ref().unwrap().get(&slug).is_none());
+            assert!(matches!(
+                ws.chats.tasks[&slug].entries.last(),
+                Some(Entry::Message(RoleInChat::User, _, text, Some(d)))
+                    if text == "直接插话" && d.steer == Some(SteerStatus::Pending)
+            ));
+        });
+
+        // 2. SendKey::Enter + non-empty input + Enter -> enqueue; then Ctrl+Enter on empty input -> steer queued.
+        cx.simulate_input("先排队再插话");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(inbox.try_recv_input().is_none());
+        workspace.read_with(cx, |ws, cx| {
+            assert!(ws.chats.input.read(cx).value().is_empty());
+            let q = ws.chats.queues.as_ref().unwrap().get(&slug).unwrap();
+            assert_eq!(q.len(), 1);
+            assert_eq!(q[0].text.trim(), "先排队再插话");
+        });
+        cx.simulate_keystrokes("ctrl-enter");
+        cx.run_until_parked();
+        assert!(matches!(
+            inbox.try_recv_input(),
+            Some(acp::Input::Steer { text, .. }) if text.trim() == "先排队再插话"
+        ));
+        workspace.read_with(cx, |ws, _| {
+            assert!(ws.chats.queues.as_ref().unwrap().get(&slug).is_none());
+        });
+
+        // 3. SendKey::ControlEnter + non-empty input + Ctrl+Enter -> enqueue (does not steer);
+        //    then Ctrl+Enter on empty input -> steer queued.
+        cx.update(|w, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.settings.general.send_key = SendKey::ControlEnter;
+                ws.chats.set_send_key(SendKey::ControlEnter, w, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.simulate_input("控制键模式先排队");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-enter");
+        cx.run_until_parked();
+        assert!(inbox.try_recv_input().is_none());
+        workspace.read_with(cx, |ws, _| {
+            let q = ws.chats.queues.as_ref().unwrap().get(&slug).unwrap();
+            assert_eq!(q.len(), 1);
+            assert_eq!(q[0].text.trim(), "控制键模式先排队");
+        });
+        cx.simulate_keystrokes("ctrl-enter");
+        cx.run_until_parked();
+        assert!(matches!(
+            inbox.try_recv_input(),
+            Some(acp::Input::Steer { text, .. }) if text.trim() == "控制键模式先排队"
+        ));
+
+        // 4. Focus outside input (workspace) + queued message + Ctrl+Enter -> steer queued.
+        cx.update(|w, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.settings.general.send_key = SendKey::Enter;
+                ws.chats.set_send_key(SendKey::Enter, w, cx);
+                ws.chats.input.focus_handle(cx).focus(w, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.simulate_input("失焦后插话");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            let focus = workspace.read(cx).focus.clone();
+            focus.focus(w, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-enter");
+        cx.run_until_parked();
+        assert!(matches!(
+            inbox.try_recv_input(),
+            Some(acp::Input::Steer { text, .. }) if text.trim() == "失焦后插话"
+        ));
+    }
+
+    #[::core::prelude::v1::test]
+    fn scheduled_reused_session_config_syncs_changed_model_thought_speed_and_permission() {
+        use super::*;
+        let mut chat = Chat {
+            phase: Phase::Idle,
+            models: Some(Arc::new(SelectConfig {
+                id: SessionConfigId::new("model"),
+                category: SessionConfigOptionCategory::Model,
+                current: SessionConfigValueId::new("old-model"),
+                choices: vec![
+                    SessionConfigSelectOption::new("old-model", "Old Model"),
+                    SessionConfigSelectOption::new("new-model", "New Model"),
+                ],
+            })),
+            thoughts: Some(Arc::new(SelectConfig {
+                id: SessionConfigId::new("thought"),
+                category: SessionConfigOptionCategory::ThoughtLevel,
+                current: SessionConfigValueId::new("low"),
+                choices: vec![
+                    SessionConfigSelectOption::new("low", "Low"),
+                    SessionConfigSelectOption::new("high", "High"),
+                ],
+            })),
+            speeds: Some(Arc::new(SelectConfig {
+                id: SessionConfigId::new("speed"),
+                category: SessionConfigOptionCategory::Speed,
+                current: SessionConfigValueId::new("normal"),
+                choices: vec![
+                    SessionConfigSelectOption::new("normal", "Normal"),
+                    SessionConfigSelectOption::new("fast", "Fast"),
+                ],
+            })),
+            modes: Some(Arc::new(SelectConfig {
+                id: SessionConfigId::new("mode"),
+                category: SessionConfigOptionCategory::Mode,
+                current: SessionConfigValueId::new("ask"),
+                choices: vec![
+                    SessionConfigSelectOption::new("ask", "Ask"),
+                    SessionConfigSelectOption::new("full_access", "Full Access"),
+                ],
+            })),
+            ..Chat::default()
+        };
+
+        let known = BTreeMap::new();
+        chat.enqueue_scheduled_config(
+            Agent::CodexChat,
+            ScheduledSessionConfig {
+                model: Some("new-model".into()),
+                effort: settings::DefaultThoughtLevel::High,
+                fast: Some(true),
+                full_access: true,
+            },
+            &known,
+        );
+        assert!(chat.defaults_enqueued);
+        assert!(matches!(
+            chat.pending_defaults.make_contiguous(),
+            [
+                DefaultConfigStep::Model(m),
+                DefaultConfigStep::ThoughtLevel(settings::DefaultThoughtLevel::High),
+                DefaultConfigStep::Fast(true),
+                DefaultConfigStep::FullAccess,
+            ] if m == "new-model"
+        ));
+
+        // When session already matches full access, FullAccess is not needlessly re-enqueued
+        chat.modes = Some(Arc::new(SelectConfig {
+            id: SessionConfigId::new("mode"),
+            category: SessionConfigOptionCategory::Mode,
+            current: SessionConfigValueId::new("full_access"),
+            choices: vec![
+                SessionConfigSelectOption::new("ask", "Ask"),
+                SessionConfigSelectOption::new("full_access", "Full Access"),
+            ],
+        }));
+        chat.enqueue_scheduled_config(
+            Agent::CodexChat,
+            ScheduledSessionConfig {
+                model: Some("old-model".into()),
+                effort: settings::DefaultThoughtLevel::Low,
+                fast: Some(false),
+                full_access: true,
+            },
+            &known,
+        );
+        assert!(
+            !chat
+                .pending_defaults
+                .iter()
+                .any(|s| matches!(s, DefaultConfigStep::FullAccess))
+        );
+        // All remaining steps match current values -> drive_defaults is a clean no-op
+        assert!(!chat.drive_defaults());
+        assert!(chat.pending_defaults.is_empty());
+        assert_eq!(chat.phase, Phase::Idle);
+    }
+
+    #[test]
+    fn model_selector_trigger_stays_openable_and_shows_loading_during_provider_switch() {
+        let switching = super::model_selector_trigger_state(
+            Agent::CodexChat,
+            &super::Phase::Idle,
+            false,
+            true,
+            false,
+            Some("DeepSeek V4.1 Flash"),
+            true,
+            false,
+        );
+        assert!(switching.loading);
+        assert!(switching.can_open);
+        assert_eq!(switching.label, "切换至 Codex…");
+
+        let connecting = super::model_selector_trigger_state(
+            Agent::CodexChat,
+            &super::Phase::Connecting,
+            false,
+            false,
+            false,
+            None,
+            true,
+            false,
+        );
+        assert!(connecting.loading);
+        assert!(connecting.can_open);
+        assert_eq!(connecting.label, "连接 Codex…");
+
+        let loading_cfg = super::model_selector_trigger_state(
+            Agent::PiChat,
+            &super::Phase::LoadingConfig,
+            false,
+            false,
+            false,
+            None,
+            true,
+            false,
+        );
+        assert!(loading_cfg.loading);
+        assert!(loading_cfg.can_open);
+        assert_eq!(loading_cfg.label, "加载 Pi 模型…");
+
+        let switching_model = super::model_selector_trigger_state(
+            Agent::PiChat,
+            &super::Phase::SwitchingModel,
+            false,
+            false,
+            true,
+            Some("DeepSeek V4.1 Flash"),
+            true,
+            false,
+        );
+        assert!(switching_model.loading);
+        assert!(switching_model.can_open);
+        assert_eq!(switching_model.label, "DeepSeek V4.1 Flash");
+
+        // Active non-draft session without selectable models cannot open
+        let locked_offline = super::model_selector_trigger_state(
+            Agent::CodexChat,
+            &super::Phase::Offline,
+            false,
+            false,
+            false,
+            None,
+            false,
+            false,
+        );
+        assert!(!locked_offline.loading);
+        assert!(!locked_offline.can_open);
+        assert_eq!(locked_offline.label, "连接后选择模型");
+
+        // Active non-draft session with ready models can open without loading indicator
+        let ready = super::model_selector_trigger_state(
+            Agent::AntigravityChat,
+            &super::Phase::Idle,
+            false,
+            false,
+            false,
+            Some("Gemini 4 Neon"),
+            false,
+            true,
+        );
+        assert!(!ready.loading);
+        assert!(ready.can_open);
+        assert_eq!(ready.label, "Gemini 4 Neon");
+    }
+
+    #[gpui::test]
+    fn switching_provider_in_model_popover_keeps_popover_open(cx: &mut gpui::TestAppContext) {
+        use super::{PendingCommand, Phase, Workspace};
+        use crate::workspace::Command;
+
+        cx.update(|cx| {
+            gpui::init(cx);
+            crate::ui::init(cx);
+        });
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Store::open(root.path().join("library")).unwrap();
+        store.new_session(0, 0, Agent::AntigravityChat).unwrap();
+        let slug = store.library.session().unwrap().slug.clone();
+        let unavailable_dir = root.path().join("no-backend");
+        std::fs::write(&unavailable_dir, []).unwrap();
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<Command>();
+
+        let (workspace, cx) = cx.add_window_view(|w, cx| {
+            let mut ws = Workspace::new(unavailable_dir, w, cx);
+            ws.error = None;
+            ws.tx = Some(cmd_tx);
+            ws.view.library = store.library.clone();
+            ws.view.work_dir = store.library.directory().map(std::path::Path::to_path_buf);
+            ws.chats.tasks.entry(slug.clone()).or_default().phase = Phase::Idle;
+            ws
+        });
+        for _ in 0..3 {
+            cx.run_until_parked();
+            cx.update(|w, cx| w.draw(cx).clear(cx));
+        }
+
+        let trigger_bounds = cx
+            .debug_bounds("chat-model-trigger")
+            .expect("model selector trigger should be painted");
+        cx.simulate_click(trigger_bounds.center(), Default::default());
+        for _ in 0..3 {
+            cx.run_until_parked();
+            cx.update(|w, cx| w.draw(cx).clear(cx));
+        }
+        assert!(
+            cx.debug_bounds("model-popover-content").is_some(),
+            "model popover should open after clicking trigger"
+        );
+        workspace.read_with(cx, |ws, _| {
+            assert_eq!(ws.chats.model_popover_open.as_deref(), Some(slug.as_str()));
+        });
+
+        // Clicking Codex pill inside the popover dispatches ConfigureSession without closing popover.
+        let codex_pill = cx
+            .debug_bounds("model-popover-provider-1")
+            .expect("Codex provider pill should be visible inside popover");
+        cx.simulate_mouse_move(codex_pill.center(), None, Default::default());
+        cx.simulate_click(codex_pill.center(), Default::default());
+        for _ in 0..3 {
+            cx.run_until_parked();
+            cx.update(|w, cx| w.draw(cx).clear(cx));
+        }
+        assert!(
+            matches!(
+                cmd_rx.try_recv(),
+                Ok(Command::ConfigureSession(ref s, Agent::CodexChat)) if s == &slug
+            ),
+            "clicking Codex pill should dispatch Command::ConfigureSession"
+        );
+        workspace.read_with(cx, |ws, _| {
+            assert!(matches!(
+                ws.pending_command,
+                Some(PendingCommand::ConfigureSession(ref s, Agent::CodexChat)) if s == &slug
+            ));
+            assert_eq!(
+                ws.chats.model_popover_open.as_deref(),
+                Some(slug.as_str()),
+                "clicking provider pill must NOT close the model popover"
+            );
+        });
+        assert!(
+            cx.debug_bounds("model-popover-content").is_some(),
+            "model popover must remain visible while ConfigureSession is in flight"
+        );
+
+        // Simulate backend finishing ConfigureSession -> reset_preserving_drafts -> Connecting -> Idle.
+        store.configure_session(&slug, Agent::CodexChat).unwrap();
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.pending_command = None;
+                ws.view.library = store.library.clone();
+                ws.chats.reset_preserving_drafts(&slug);
+                ws.chats.tasks.entry(slug.clone()).or_default().phase = Phase::Connecting;
+                cx.notify();
+            });
+        });
+        for _ in 0..3 {
+            cx.run_until_parked();
+            cx.update(|w, cx| w.draw(cx).clear(cx));
+        }
+        assert!(
+            cx.debug_bounds("model-popover-content").is_some(),
+            "model popover must stay open while new provider is connecting"
+        );
+
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.chats.tasks.entry(slug.clone()).or_default().phase = Phase::Idle;
+                cx.notify();
+            });
+        });
+        for _ in 0..3 {
+            cx.run_until_parked();
+            cx.update(|w, cx| w.draw(cx).clear(cx));
+        }
+        assert!(
+            cx.debug_bounds("model-popover-content").is_some(),
+            "model popover must stay open once new provider finishes connecting"
+        );
+
+        cx.simulate_keystrokes("escape");
+        for _ in 0..3 {
+            cx.run_until_parked();
+            cx.update(|w, cx| w.draw(cx).clear(cx));
+        }
+        assert!(
+            cx.debug_bounds("model-popover-content").is_none(),
+            "Escape should still dismiss the popover"
+        );
     }
 }

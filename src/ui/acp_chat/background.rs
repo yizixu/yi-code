@@ -61,6 +61,26 @@ impl Workspace {
         Ok(())
     }
 
+    pub(in crate::ui) fn shutdown_chats_for_exit(&mut self) {
+        let _ = self.save_callback_results();
+        for (slug, chat) in &self.chats.tasks {
+            if !chat.showing_cache && !chat.phase.is_opening() && !chat.entries.is_empty() {
+                let saved = self
+                    .view
+                    .library
+                    .sessions()
+                    .find(|task| task.slug == *slug)
+                    .and_then(|task| task.acp.as_ref());
+                self.chats.save_session_cache(slug, saved);
+            }
+        }
+        for chat in self.chats.tasks.values_mut() {
+            chat.connection = None;
+        }
+        self.ui_state.background_sessions.clear();
+        self.chats.flush_session_cache();
+    }
+
     pub(super) fn deliver_chat(
         &mut self,
         slug: &str,
@@ -101,7 +121,11 @@ impl Workspace {
                     if let Some(Entry::Message(RoleInChat::User, _, _, Some(details))) =
                         chat.entries.get_mut(index)
                     {
-                        details.steer = result.is_err().then_some(SteerStatus::Unconfirmed);
+                        details.steer = Some(if result.is_ok() {
+                            SteerStatus::Confirmed
+                        } else {
+                            SteerStatus::Unconfirmed
+                        });
                     }
                 }
                 Record::Posted(post) => chat.restore_post(post, true),
@@ -204,6 +228,20 @@ impl Workspace {
                 chat.notification_turn = None;
                 if !chat.entries.is_empty() {
                     chat.unread_completed_at = Some(chrono::Local::now());
+                }
+                if chat.models.is_none()
+                    && chat.supports_fallback_model()
+                    && let Some(task) = self.view.library.sessions().find(|task| task.slug == slug)
+                    && let Some(model) = configured_default_model_for(
+                        &self.view.library,
+                        &self.settings.chat_defaults,
+                        task,
+                    )
+                {
+                    let resolved =
+                        resolve_known_model_value(&self.ui_state.known_models, task.agent, model);
+                    chat.enqueue_missing_model_default(&resolved);
+                    chat.drive_defaults();
                 }
             }
             Record::Detached => return,

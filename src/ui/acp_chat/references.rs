@@ -25,7 +25,11 @@ const AGENT: Category = Category(
     "Antigravity、Codex、OpenCode、CodeBuddy",
 );
 const FILE: Category = Category("文件", IconName::File, "当前工作区的文件和目录");
-const TERMINAL: Category = Category("终端", IconName::SquareTerminal, "所有工作区已打开的终端标签页");
+const TERMINAL: Category = Category(
+    "终端",
+    IconName::SquareTerminal,
+    "所有工作区已打开的终端标签页",
+);
 const BOT: Category = Category("Bot", IconName::Bot, "全局 Bot");
 const GROUP: Category = Category("群聊", IconName::MessageSquare, "所有项目的群聊");
 const PROJECT: Category = Category("项目", IconName::Folder, "项目名称和路径");
@@ -412,9 +416,7 @@ impl Catalog {
         let area_for = |dir: &std::path::Path| -> Option<(&str, &str)> {
             areas
                 .iter()
-                .find(|(raw, canonical, _, _)| {
-                    raw == dir || canonical.as_deref() == Some(dir)
-                })
+                .find(|(raw, canonical, _, _)| raw == dir || canonical.as_deref() == Some(dir))
                 .map(|(_, _, origin, id)| (origin.as_str(), id.as_str()))
         };
 
@@ -425,11 +427,15 @@ impl Catalog {
             b_current.cmp(&a_current).then_with(|| {
                 let a_pos = areas
                     .iter()
-                    .position(|(raw, canonical, _, _)| raw == *a || canonical.as_deref() == Some(a.as_path()))
+                    .position(|(raw, canonical, _, _)| {
+                        raw == *a || canonical.as_deref() == Some(a.as_path())
+                    })
                     .unwrap_or(usize::MAX);
                 let b_pos = areas
                     .iter()
-                    .position(|(raw, canonical, _, _)| raw == *b || canonical.as_deref() == Some(b.as_path()))
+                    .position(|(raw, canonical, _, _)| {
+                        raw == *b || canonical.as_deref() == Some(b.as_path())
+                    })
                     .unwrap_or(usize::MAX);
                 a_pos.cmp(&b_pos).then_with(|| a.cmp(b))
             })
@@ -1027,7 +1033,14 @@ mod tests {
         let input = workspace.read_with(cx, |ws, _| ws.chats.input.clone());
         cx.simulate_input("请看@");
         cx.run_until_parked();
-        workspace.read_with(cx, |ws, _| assert!(ws.chats.popup.references.is_none()));
+        workspace.read_with(cx, |ws, _| assert!(!ws.chats.popup.is_open()));
+        cx.simulate_keystrokes("backspace");
+        cx.simulate_input(" @");
+        cx.run_until_parked();
+        workspace.read_with(cx, |ws, _| {
+            assert!(ws.chats.popup.is_open());
+            assert!(ws.chats.popup.references.is_none());
+        });
         cx.simulate_keystrokes("tab");
         cx.simulate_input("复核");
         cx.run_until_parked();
@@ -1147,6 +1160,8 @@ mod tests {
                 crate::ui::terminal_pane::TerminalTab {
                     id: uuid::Uuid::new_v4(),
                     title: "dev-server".into(),
+                    script_id: None,
+                    last_script_dispatched: None,
                     session: crate::stream::Session::mock_for_test(
                         dev_worker,
                         "PowerShell 7",
@@ -1154,12 +1169,15 @@ mod tests {
                             screen: None,
                             status: crate::stream::Status::Running,
                             busy: true,
+                            ..Default::default()
                         },
                     ),
                 },
                 crate::ui::terminal_pane::TerminalTab {
                     id: uuid::Uuid::new_v4(),
                     title: "PowerShell 7".into(),
+                    script_id: None,
+                    last_script_dispatched: None,
                     session: crate::stream::Session::mock_for_test(
                         idle_worker,
                         "PowerShell 7",
@@ -1167,6 +1185,7 @@ mod tests {
                             screen: None,
                             status: crate::stream::Status::Running,
                             busy: false,
+                            ..Default::default()
                         },
                     ),
                 },
