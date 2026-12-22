@@ -5,6 +5,11 @@ const directoryUrl = `${origin}/v1/workspaces`;
 const workspaceUrl = `${directoryUrl}/workspace`;
 const directory = { projects: [{ name: "yi-code", workspaces: [{ id: "workspace", name: "移动端" }] }] };
 const session = { id: "chat-0123456789abcdef0123456789abcdef", name: "构建检查", agent: "Codex", status: "ready" };
+const providers = [
+  { agent: "pi", name: "Pi", model: [], effort: [], speed: [] },
+  { agent: "codex", name: "Codex", model: [{ value: "auto/sol", title: "Sol · routing group" }],
+    effort: [{ value: "high", title: "高" }], speed: [{ value: "priority", title: "快速" }] },
+];
 
 test("鉴权失败后重新连接，创建会话并轮询到回复，断开时清除令牌", async () => {
   const workspace = { id: "workspace", name: "移动端", project: "yi-code", sessions: [] as typeof session[] };
@@ -16,6 +21,7 @@ test("鉴权失败后重新连接，创建会话并轮询到回复，断开时�
         ? { body: directory }
         : { status: 401, body: { error: "令牌已失效" } },
       [`GET ${workspaceUrl}`]: () => ({ body: workspace }),
+      [`GET ${origin}/v1/providers`]: { body: providers },
       [`POST ${workspaceUrl}/sessions`]: (request) => {
         if (!request.body) throw new Error("缺少首条消息");
         workspace.sessions.push(session);
@@ -39,16 +45,57 @@ test("鉴权失败后重新连接，创建会话并轮询到回复，断开时�
   await app.waitFor("项目与工作区");
   await app.press("label:移动端");
   await app.waitFor("还没有会话");
-  await app.press("label:新建 Codex 会话");
+  await app.press("label:新建会话");
+  await app.waitFor("Codex");
+  await app.type("id:session-name", "构建检查");
+  for (const [label, title] of [["模型", "Sol · routing group"], ["思考强度", "高"], ["速度", "快速"]]) {
+    await app.press(`label:${label}`);
+    await app.waitFor(title);
+    await app.press(title);
+  }
   await app.type("id:message-input", "检查构建");
   await app.press("label:创建并发送");
   await app.waitFor("检查构建");
   await app.waitFor("构建成功");
+  const created = app.requests().find((request) => request.method === "POST");
+  expect(JSON.parse(created!.body!)).toEqual({ agent: "codex", name: "构建检查", model: "auto/sol", effort: "high", speed: "priority", text: "检查构建" });
   await app.press("label:返回会话列表");
   await app.waitFor(session.name);
   await app.press("label:断开连接");
   await app.waitFor("id:access-token");
   expect(app.value("id:access-token")).toBe("");
+});
+
+test("加载选项失败可重试，切换智能体清除旧模型，允许创建空会话", async () => {
+  let loads = 0;
+  const app = await open("./main.tsx", {
+    network: {
+      [`GET ${directoryUrl}`]: { body: directory },
+      [`GET ${workspaceUrl}`]: { body: { id: "workspace", name: "移动端", project: "yi-code", sessions: [] } },
+      [`GET ${origin}/v1/providers`]: () => ++loads === 1 ? { status: 503, body: { error: "读取选项失败" } } : { body: providers },
+      [`POST ${workspaceUrl}/sessions`]: { status: 201, body: { id: session.id } },
+      [`GET ${workspaceUrl}/sessions/${session.id}`]: { body: { ...session, agent: "Pi", messages: [] } },
+    },
+  });
+  await app.type("id:workspace-address", origin);
+  await app.type("id:access-token", "valid");
+  await app.press("label:连接工作台");
+  await app.waitFor("移动端");
+  await app.press("label:移动端");
+  await app.waitFor("还没有会话");
+  await app.press("label:新建会话");
+  await app.waitFor("读取选项失败");
+  expect(app.enabled("label:创建会话")).toBe(false);
+  await app.press("label:刷新选项");
+  await app.waitFor("Codex");
+  await app.press("label:模型");
+  await app.press("Sol · routing group");
+  await app.press("label:智能体");
+  await app.press("Pi");
+  expect(app.shows("label:模型")).toBe(false);
+  await app.press("label:创建会话");
+  await app.waitFor("还没有消息");
+  expect(JSON.parse(app.requests().find((request) => request.method === "POST")!.body!)).toEqual({ agent: "pi" });
 });
 
 test("续聊发送失败保留原文，手动重试成功才清空草稿", async () => {
@@ -198,7 +245,7 @@ test("项目分组搜索、工作区加载重试、当前标记和目录刷新",
   expect(app.shows("桌面端")).toBe(false);
   await app.press("label:移动端");
   await app.waitFor("加载失败 · 工作区暂不可用");
-  expect(app.enabled("label:新建 Codex 会话")).toBe(false);
+  expect(app.enabled("label:新建会话")).toBe(false);
   await app.press("label:刷新工作区");
   await app.waitFor("还没有会话");
   await app.press("label:切换工作区");
@@ -266,6 +313,7 @@ test("跨工作区隔离新建和续聊草稿，迟到的创建结果不会进�
     network: {
       [`GET ${directoryUrl}`]: { body: { projects: [{ name: "yi-code", workspaces: [first, other] }] } },
       [`GET ${workspaceUrl}`]: { body: first },
+      [`GET ${origin}/v1/providers`]: { body: providers },
       [`GET ${otherUrl}`]: { body: other },
       [`GET ${workspaceUrl}/sessions/${session.id}`]: { body: { ...session, messages: [{ role: "assistant", text: "第一工作区消息", truncated: false }] } },
       [`GET ${otherUrl}/sessions/${session.id}`]: { body: { ...session, messages: [{ role: "assistant", text: "第二工作区消息", truncated: false }] } },
@@ -283,14 +331,15 @@ test("跨工作区隔离新建和续聊草稿，迟到的创建结果不会进�
   await app.waitFor("第一工作区消息");
   await app.type("id:message-input", "第一工作区续聊草稿");
   await app.press("label:返回会话列表");
-  await app.press("label:新建 Codex 会话");
+  await app.press("label:新建会话");
+  await app.waitFor("Codex");
   await app.type("id:message-input", "第一工作区首条消息");
   await app.press("label:创建并发送");
   await app.press("label:返回会话列表");
   await app.press("label:切换工作区");
   await app.press("label:第二工作区");
   await app.waitFor(session.name);
-  await app.press("label:新建 Codex 会话");
+  await app.press("label:新建会话");
   expect(app.value("id:message-input")).toBe("");
   await app.type("id:message-input", "第二工作区首条草稿");
   await app.wait(4500);

@@ -2,8 +2,8 @@ import {
   Canvas, cleanup, effect, keyboardFrame, List, platform, safeArea, Scroll, signal, Text, untracked, View,
   type InputRef, type JSX, type ListRef, type ViewStyle,
 } from "nsh";
-import { Button, Input, NavPage } from "nsh/base";
-import type { Conversation, Project, Session, Workspace, WorkspaceEntry } from "./api";
+import { Button, Input, NavPage, Select } from "nsh/base";
+import type { Choice, Client, Conversation, Project, Provider, Session, SessionOptions, Workspace, WorkspaceEntry } from "./api";
 import { color, field, layout, type } from "./styles";
 
 const statusBar = { foreground: "dark" } as const;
@@ -11,6 +11,7 @@ const statusBar = { foreground: "dark" } as const;
 const paths = {
   back: [[[14.5, 5], [7.5, 12], [14.5, 19]]],
   next: [[[9.5, 6], [15.5, 12], [9.5, 18]]],
+  down: [[[6, 9], [12, 15], [18, 9]]],
   new: [[[5, 12], [19, 12]], [[12, 5], [12, 19]]],
   send: [[[12, 19], [12, 5]], [[5.5, 11.5], [12, 5], [18.5, 11.5]]],
   latest: [[[12, 4], [12, 17]], [[6, 11], [12, 17], [18, 11]], [[5, 21], [19, 21]]],
@@ -407,7 +408,6 @@ export function WorkspaceScreen(props: {
           <View style={layout.column}>
             <EmptyState icon="chat"
               title={props.workspace ? "还没有会话" : props.error ? "暂时无法加载工作区" : "正在加载工作区…"}
-              description={props.workspace ? "新建 Codex 会话，从第一条消息开始。" : undefined}
             />
           </View>
         )}
@@ -437,7 +437,7 @@ export function WorkspaceScreen(props: {
       </List>
       <View style={layout.dock}>
         <View style={{ ...layout.column, paddingTop: 10, paddingBottom: 10 + safeArea().bottom }}>
-          <Action label="新建 Codex 会话" icon="new" primary disabled={!props.workspace} onPress={props.onNew} />
+          <Action label="新建会话" icon="new" primary disabled={!props.workspace} onPress={props.onNew} />
         </View>
       </View>
     </Screen>
@@ -452,11 +452,16 @@ type ComposerProps = {
   onSend: () => void;
 };
 
-function Composer(props: ComposerProps & { creating?: boolean }) {
+function Composer(props: ComposerProps & { creating?: boolean; disabled?: boolean }) {
   const inputHeight = signal(48);
   const composing = signal(false);
-  const canSend = () => !props.sending() && !composing() && !!props.draft().trim();
+  const canSend = () => !props.disabled && !props.sending() && !composing() && (props.creating || !!props.draft().trim());
   const send = () => { if (canSend()) props.onSend(); };
+  const label = () => {
+    if (!props.creating) return props.sending() ? "正在发送…" : "发送消息";
+    if (props.sending()) return "正在创建…";
+    return props.draft().trim() ? "创建并发送" : "创建会话";
+  };
 
   return (
     <View style={layout.dock}>
@@ -472,14 +477,14 @@ function Composer(props: ComposerProps & { creating?: boolean }) {
             onCompositionChange={({ composing: active }) => composing.set(active)}
             multiline
             submitBehavior={platform.desktop ? "submit" : "newline"}
-            placeholder={props.creating ? "输入第一条消息" : "输入消息"}
+            placeholder={props.creating ? "首条消息（选填）" : "输入消息"}
             onContentSizeChange={({ size }) => inputHeight.set(Math.min(120, Math.max(48, Math.ceil(size.height) + 22)))}
             style={{ ...field, minHeight: 48, height: props.draft() ? inputHeight() : 48, flex: 1, minWidth: 0, lineHeight: 22, paddingVertical: 10 }}
             focusStyle={layout.focus}
           />
           <Action
-            label={props.sending() ? (props.creating ? "正在创建…" : "正在发送…") : (props.creating ? "创建并发送" : "发送消息")}
-            icon="send"
+            label={label()}
+            icon={props.creating && !props.draft().trim() ? "new" : "send"}
             iconOnly={!props.creating}
             primary
             disabled={!canSend()}
@@ -512,16 +517,110 @@ function RoomHeader(props: { title: string; subtitle: string; status?: string; o
   );
 }
 
-export function NewSessionScreen(props: ComposerProps & { workspaceName: string; onBack: () => void }) {
+function SessionSelect(props: {
+  label: string; items: Choice[]; value?: string; disabled: boolean; onChange: (value: string) => void;
+}) {
+  const title = () => props.items.find((item) => item.value === props.value)?.title;
   return (
-    <Screen title="新建 Codex 会话" avoidKeyboard>
-      <RoomHeader title="新建 Codex 会话" subtitle={props.workspaceName} onBack={props.onBack} />
-      <Scroll style={layout.flex} contentStyle={{ flexGrow: 1, justifyContent: "center" }} keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag">
-        <View style={layout.column}>
-          <EmptyState icon="brand" title="交给 Codex 一项任务" description="描述要改的代码、要查的问题，或想验证的想法。" />
+    <Select
+      accessibilityLabel={props.label}
+      items={props.items}
+      value={props.value ?? ""}
+      disabled={props.disabled}
+      onChange={({ value }) => props.onChange(value ?? "")}
+      searchable={props.items.length > 8}
+      searchPlaceholder={`搜索${props.label}`}
+      searchStyle={field}
+      popupStyle={{ ...layout.card, padding: 8 }}
+      backdropStyle={{ backgroundColor: "#151E2E55" }}
+      itemStyle={{ ...type.body, minHeight: 46, paddingHorizontal: 12, paddingVertical: 11, borderRadius: 10 }}
+      itemClass="focus:bg-blue-50 selected:text-blue-700 selected:font-semibold"
+      trigger={
+        <View style={{ ...layout.row, paddingHorizontal: 14, paddingVertical: 14, minHeight: 56, gap: 12 }}>
+          <Text style={type.label}>{props.label}</Text>
+          <Text style={{ ...type.body, flex: 1, textAlign: "right", color: props.value ? color.blue : color.secondary }}>{title()}</Text>
+          <Icon name="down" size={17} tint={color.secondary} />
+        </View>
+      }
+    />
+  );
+}
+
+const parameters = [ ["model", "模型"], ["effort", "思考强度"], ["speed", "速度"] ] as const;
+
+export function NewSessionScreen(props: Omit<ComposerProps, "onSend"> & {
+  workspaceName: string; providers: Client["providers"]; initial?: SessionOptions;
+  onChange: (options: SessionOptions) => void; onSend: (options: SessionOptions) => void; onBack: () => void;
+}) {
+  const providers = signal<Provider[]>([]);
+  const loading = signal(false);
+  const error = signal("");
+  const options = signal<SessionOptions>(props.initial ?? { agent: "" });
+  const selected = () => providers().find((item) => item.agent === options().agent);
+  let disposed = false;
+  cleanup(() => { disposed = true; });
+
+  function update(next: SessionOptions) {
+    options.set(next);
+    props.onChange(next);
+  }
+
+  async function load() {
+    if (loading()) return;
+    loading.set(true);
+    error.set("");
+    try {
+      const entries = await props.providers();
+      if (disposed) return;
+      providers.set(entries);
+      if (!entries.length) throw new Error("请先在桌面工作台启用智能体。");
+      const previous = options();
+      const agent = selected() ?? entries.find((item) => item.agent === "codex") ?? entries[0];
+      const next: SessionOptions = { agent: agent.agent, name: previous.name };
+      for (const [key] of parameters) {
+        if (agent.agent === previous.agent && agent[key].some((item) => item.value === previous[key])) next[key] = previous[key];
+      }
+      update(next);
+    } catch (reason) {
+      if (!disposed) error.set(reason instanceof Error ? reason.message : "无法加载智能体。");
+    } finally {
+      if (!disposed) loading.set(false);
+    }
+  }
+  void load();
+
+  return (
+    <Screen title="新建会话" avoidKeyboard>
+      <RoomHeader title="新建会话" subtitle={props.workspaceName} onBack={props.onBack} />
+      <Scroll style={layout.flex} keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag">
+        <View style={{ ...layout.column, gap: 10, paddingVertical: 22 }}>
+          <Text style={type.label}>会话名称</Text>
+          <Input testID="session-name" accessibilityLabel="会话名称" placeholder="新会话（选填）" style={field} focusStyle={layout.focus}
+            value={options().name ?? ""} maxLength={80} disabled={props.sending()}
+            onChange={({ value }) => update({ ...options(), name: value || undefined })} />
+          <View style={{ ...layout.row, justifyContent: "space-between", marginTop: 8 }}>
+            <Text style={type.label}>会话配置</Text>
+            <Action label={loading() ? "加载中…" : "刷新选项"} icon="refresh" disabled={loading() || props.sending()} onPress={() => { void load(); }} />
+          </View>
+          {error() ? <Notice message={error()} /> : null}
+          {selected() ? (
+            <View style={layout.card}>
+              <SessionSelect label="智能体" items={providers().map((item) => ({ value: item.agent, title: item.name }))}
+                value={options().agent} disabled={loading() || props.sending()}
+                onChange={(agent) => { if (agent && agent !== options().agent) update({ agent, name: options().name }); }} />
+              {parameters.map(([key, label]) => selected()?.[key].length ? (
+                <View style={{ borderTopWidth: 1, borderColor: color.line }}>
+                  <SessionSelect label={label} value={options()[key]} disabled={loading() || props.sending()}
+                    items={[{ value: "", title: "工作台默认" }, ...selected()![key]]}
+                    onChange={(value) => update({ ...options(), [key]: value || undefined })} />
+                </View>
+              ) : null)}
+            </View>
+          ) : null}
+          {selected() && !selected()!.model.length ? <Text style={type.muted}>工作台暂未提供模型列表，将使用默认模型。</Text> : null}
         </View>
       </Scroll>
-      <Composer {...props} creating />
+      <Composer {...props} creating onSend={() => props.onSend(options())} disabled={!selected() || loading() || !!error()} />
     </Screen>
   );
 }

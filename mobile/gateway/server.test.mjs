@@ -52,6 +52,19 @@ async function setup(t, override, scope = { workspace }) {
     let result = await override?.(command, calls.length);
     if (result === undefined) {
       switch (command.slice(0, 2).join(' ')) {
+        case 'provider models':
+          result = [
+            { agent: 'codex', name: 'Codex', enabled: true, available: true, config: null },
+            { agent: 'disabled', name: '停用', enabled: false, available: true },
+            { agent: 'missing', name: '不可用', enabled: true, available: false },
+            { agent: 'pi', name: 'Pi', enabled: true, available: true, config: [
+              { category: 'model', options: [{ value: 'vendor/test', label: '测试模型' }] },
+              { category: 'thought_level', options: [{ value: 'high', label: '高' }] },
+              { category: 'speed', options: [{ value: 'priority', label: '快速' }] },
+              { category: 'mode', options: [{ value: 'full-access', label: '权限' }] },
+            ] },
+          ];
+          break;
         case 'project list':
           result = [{ name: '工作台', workspace_ids: [workspace] }, { name: '外区项目', workspace_ids: [foreign.workspace_id] }];
           break;
@@ -95,8 +108,8 @@ async function setup(t, override, scope = { workspace }) {
   };
 }
 
-function post(text) {
-  return { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text }) };
+function post(text, options) {
+  return { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text, ...options }) };
 }
 
 async function expectError(response, status, message) {
@@ -195,7 +208,7 @@ test('并发打开工作区互不影响，分叉和计划会话可读，写入�
   }
   await expectError(await api(`${otherSessions}/${id}/messages`, post('跨区')), 404);
   assert.equal((await api(`${otherSessions}/${foreignId}/messages`, post('发送'))).status, 200);
-  assert.equal((await api(otherSessions, post('创建'))).status, 201);
+  assert.equal((await api(otherSessions, post('创建', { agent: 'codex' }))).status, 201);
   const writes = calls.filter(([, action]) => action === 'new' || action === 'send');
   assert.deepEqual(writes.map(call => call.slice(0, 3)), [['session', 'send', foreignId], ['session', 'new', other]]);
 });
@@ -262,17 +275,40 @@ test('未加载历史时只连接一次，每次详情请求重新获取状态',
   assert.deepEqual(calls.map((command) => command[1]), ['list', 'read', 'connect', 'read', 'read', 'list', 'read']);
 });
 
+test('智能体目录限定可用项，空会话使用指定配置，拒绝越权及过期选项', async (t) => {
+  const { api, calls, files, base } = await setup(t, ([, action]) => {
+    if (action === 'new') return { session_id: newId, workspace_id: workspace };
+  });
+  await expectError(await fetch(`${base}/v1/providers`), 401);
+  assert.deepEqual(await (await api('/v1/providers')).json(), [
+    { agent: 'codex', name: 'Codex', model: [], effort: [], speed: [] },
+    { agent: 'pi', name: 'Pi', model: [{ value: 'vendor/test', title: '测试模型' }],
+      effort: [{ value: 'high', title: '高' }], speed: [{ value: 'priority', title: '快速' }] },
+  ]);
+  const options = { agent: 'pi', model: 'vendor/test', name: '--help', effort: 'high', speed: 'priority' };
+  for (const invalid of [{ permission: 'full-access' }, { agent: 'disabled' }, { speed: 'other' }, { model: 'test' },
+    { agent: 'codex' }, { name: '长'.repeat(81) }, { effort: null }, { text: ' ' }]) {
+    await expectError(await api(sessionsPath, post(undefined, { ...options, ...invalid })), 400);
+  }
+  assert.equal((await api(sessionsPath, post(undefined, options))).status, 201);
+  assert.deepEqual(calls.filter(([, action]) => action === 'new'), [[
+    'session', 'new', workspace, '--standalone', '--agent=pi', '--name=--help', '--model=vendor/test', '--effort=high', '--speed=priority',
+  ]]);
+  assert.deepEqual(files, []);
+});
+
 test('创建固定工作区的 Codex 会话和发送只通过临时文件传文本', async (t) => {
   const { api, calls, files } = await setup(t);
   const text = '\uFEFF第一行\n--help & 中文 🔒\n';
-  const created = await api(sessionsPath, post(text));
+  const created = await api(sessionsPath, post(text, { agent: 'codex' }));
   assert.equal(created.status, 201);
   assert.deepEqual(await created.json(), { id: newId });
   const sent = await api(`${sessionsPath}/${id}/messages`, post(text));
   assert.equal(sent.status, 200);
   assert.deepEqual(await sent.json(), { state: 'submitted' });
   assert.deepEqual(calls, [
-    ['session', 'new', workspace, '--agent', 'codex', '--file', files[0].path],
+    ['provider', 'models'],
+    ['session', 'new', workspace, '--standalone', '--agent=codex', '--file', files[0].path],
     ['session', 'list', '--workspace', workspace],
     ['session', 'send', id, '--file', files[1].path],
   ]);
@@ -287,7 +323,7 @@ test('CLI 出错时会清理文件，返回中文错误且隐藏底层详情', a
     if (operation === 'new') rejectCli('供应商当前不可用');
     if (operation === 'send') rejectCli('含有内部路径和消息内容的工作台错误');
   });
-  await expectError(await api(sessionsPath, post('测试')), 503, '会话供应商暂不可用');
+  await expectError(await api(sessionsPath, post('测试', { agent: 'codex' })), 503, '会话供应商暂不可用');
   await expectError(await api(`${sessionsPath}/${id}/messages`, post('测试')), 502, '工作台未能完成操作');
   assert.equal(files.length, 2);
   for (const file of files) await assert.rejects(access(dirname(file.path)), { code: 'ENOENT' });

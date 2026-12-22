@@ -2,7 +2,7 @@
 
 Windows x64 本地开发工作台，使用 Rust 2024 和 GPUI/gpui-kit。每个项目可创建多个工作区，会话在所属工作区的目录中运行。Git 工作区可绑定独立工作树。Codex、Antigravity、OpenCode 和 CodeBuddy 通过本机子进程运行，侧栏通过 Windows ConPTY 运行 PowerShell。
 
-在 **设置 → 移动端设备连接** 生成配对二维码、查看授权范围和撤销授权。手机通过 HTTPS 配对后，可按项目搜索和切换工作区，查看会话、发送消息和新建 Codex 会话。Android、iOS 和鸿蒙共用 NSH 界面。[移动端连接与构建](mobile/README.md)
+在 **设置 → 移动端设备连接** 生成配对二维码、查看授权范围和撤销授权。手机通过 HTTPS 配对后，可按项目搜索和切换工作区，查看会话、发送消息，新建会话时可选择智能体、模型、思考强度和速度。Android、iOS 和鸿蒙共用 NSH 界面。[移动端连接与构建](mobile/README.md)
 
 ## 启动
 

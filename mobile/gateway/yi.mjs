@@ -11,6 +11,8 @@ const scratchGroup = '未关联项目';
 const messageLimit = 60;
 const historyNotLoaded = '会话历史尚未加载，请先执行 session connect';
 const historyLoading = '会话正在连接或加载历史';
+const parameters = { model: 'model', effort: 'thought_level', speed: 'speed' };
+const creationFields = new Set(['agent', 'name', 'text', ...Object.keys(parameters)]);
 
 export class GatewayError extends Error {
   constructor(status, message) {
@@ -156,6 +158,26 @@ export function createYiClient(options) {
     return { projects: groups };
   }
 
+  async function providers() {
+    const entries = await invoke(['provider', 'models']);
+    if (!Array.isArray(entries)) throw invalidResponse();
+    return entries.filter(entry => entry?.enabled && entry.available).map(({ agent, name, config }) => {
+      if (typeof agent !== 'string' || typeof name !== 'string' || (config != null && !Array.isArray(config))) {
+        throw invalidResponse();
+      }
+      const provider = { agent, name };
+      for (const [field, category] of Object.entries(parameters)) {
+        const options = config?.find(item => item.category === category)?.options ?? [];
+        if (!Array.isArray(options)) throw invalidResponse();
+        provider[field] = options.map(({ value, label }) => {
+          if (typeof value !== 'string' || !value || typeof label !== 'string') throw invalidResponse();
+          return { value, title: label };
+        });
+      }
+      return provider;
+    });
+  }
+
   async function listSessions(workspace) {
     checkWorkspace(workspace);
     const sessions = await invoke(['session', 'list', '--workspace', workspace]);
@@ -200,6 +222,7 @@ export function createYiClient(options) {
 
   return {
     listWorkspaces,
+    providers,
     async getWorkspace(workspace) {
       checkWorkspace(workspace);
       const { projects } = await listWorkspaces();
@@ -217,13 +240,33 @@ export function createYiClient(options) {
       const messages = await readMessages(id);
       return { ...session, messages };
     },
-    async newSession(workspace, text) {
+    async newSession(workspace, payload) {
       checkWorkspace(workspace);
-      const receipt = await withMessageFile(text, (file) =>
-        invoke(['session', 'new', workspace, '--agent', 'codex', '--file', file]));
+      if (!payload?.agent || Object.entries(payload).some(([key, value]) =>
+        !creationFields.has(key) || typeof value !== 'string' || !value.trim() || !value.isWellFormed())) {
+        throw new GatewayError(400, '请指定智能体并检查会话参数');
+      }
+      const { agent, name, text } = payload;
+      if (name && ([...name.trim()].length > 80 || /[\r\n\0]/u.test(name))) {
+        throw new GatewayError(400, '会话名称须为 1 至 80 个字符的单行文本');
+      }
+      const provider = (await providers()).find(entry => entry.agent === agent);
+      if (!provider) throw new GatewayError(400, '智能体已不可用，请刷新后重新选择');
+      const args = ['session', 'new', workspace, '--standalone', `--agent=${agent}`];
+      if (name) args.push(`--name=${name.trim()}`);
+      for (const field of Object.keys(parameters)) {
+        if (payload[field] === undefined) continue;
+        if (!provider[field].some(option => option.value === payload[field])) {
+          throw new GatewayError(400, '模型或参数已不可用，请刷新后重新选择');
+        }
+        args.push(`--${field}=${payload[field]}`);
+      }
+      const receipt = text
+        ? await withMessageFile(text, file => invoke([...args, '--file', file]))
+        : await invoke(args);
       const id = receipt?.session_id;
       if (typeof id !== 'string' || !id.startsWith('chat-') || !sessionIdPattern.test(id) ||
-          receipt.workspace_id !== workspace || typeof receipt.message_id !== 'string') {
+          receipt.workspace_id !== workspace || (text && typeof receipt.message_id !== 'string')) {
         throw invalidResponse();
       }
       return { id };

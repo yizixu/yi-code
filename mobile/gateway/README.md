@@ -40,13 +40,16 @@ node gateway/bridge.mjs --yi $yi --all-workspaces --ssh gcp --origin https://dev
 | 方法和路径 | 请求体 | 状态和响应体 |
 | --- | --- | --- |
 | `POST /v1/pair` | `{code}` | `200` `{token}`，过期或重复兑换返回 `401` |
+| `GET /v1/providers` | 无 | `200` `[{agent,name,model,effort,speed}]`，三个参数各为 `[{value,title}]` |
 | `GET /v1/workspaces` | 无 | `200` `{projects:[{name,workspaces:[{id,name}]}]}` |
 | `GET /v1/workspaces/:wid` | 无 | `200` `{id,name,project,sessions:[{id,name,agent,status}]}` |
 | `GET /v1/workspaces/:wid/sessions/:id` | 无 | `200` `{id,name,agent,status,messages:[{role,text,truncated}]}` |
-| `POST /v1/workspaces/:wid/sessions` | `{text}` | `201` `{id}` |
+| `POST /v1/workspaces/:wid/sessions` | `{agent,name?,model?,effort?,speed?,text?}` | `201` `{id}` |
 | `POST /v1/workspaces/:wid/sessions/:id/messages` | `{text}` | `200` `{state}` |
 
-目录使用工作台的项目显示名和工作区顺序，独立对话单列在「未关联项目」。`:wid` 取自目录中的工作区 ID。会话列表排除归档会话，详情和发送都按指定工作区的最新会话列表核验 ID。`status`、`agent` 和发送回执的 `state` 沿用 CLI 的字符串。新建接口在指定工作区创建 Codex 会话并递交首条消息。
+目录使用工作台的项目显示名和工作区顺序，独立对话单列在「未关联项目」。`:wid` 取自目录中的工作区 ID。会话列表排除归档会话，详情和发送都按指定工作区的最新会话列表核验 ID。`status`、`agent` 和发送回执的 `state` 沿用 CLI 的字符串。
+
+创建时传入 `/v1/providers` 返回的 `agent` 和各参数的 `value`。网关使用 `yi provider models` 重新核对选项，以 `yi session new --standalone` 创建独立会话。省略 `text` 时创建空会话，省略模型参数时使用工作台默认值。会话名称最多 80 个字符。
 
 详情按时间顺序返回最近 60 条用户与助手消息，`role` 为 `user` 或 `assistant`。`truncated` 标记 CLI 是否截断了该条消息。历史尚未加载时，网关会后台连接会话并短暂等待。详情中的 `status` 取自本次请求核验归属时的列表，后续请求会重新获取。
 

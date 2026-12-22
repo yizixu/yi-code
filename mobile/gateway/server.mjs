@@ -78,8 +78,9 @@ export function createGateway({ client, token, pairing, tls }) {
       }
 
       const directory = request.url === directoryRoute;
+      const providers = request.url === '/v1/providers';
       const [, workspace, sessions, session, messages] = workspaceRoute.exec(request.url) ?? [];
-      if (!exchange && !directory && !workspace) throw new GatewayError(404, '找不到接口');
+      if (!exchange && !directory && !providers && !workspace) throw new GatewayError(404, '找不到接口');
       if (session && !sessionIdPattern.test(session)) throw new GatewayError(404, '找不到指定会话');
       const method = exchange || messages || (sessions && !session) ? 'POST' : 'GET';
       const length = Number(request.headers['content-length'] ?? 0);
@@ -117,15 +118,19 @@ export function createGateway({ client, token, pairing, tls }) {
           throw new GatewayError(400, '请扫描工作台配对二维码');
         }
         sendJson(response, 200, { token: pairing.redeem(payload.code) });
+      } else if (providers) {
+        sendJson(response, 200, await client.providers());
       } else if (directory) {
         sendJson(response, 200, await client.listWorkspaces());
       } else if (method === 'GET') {
         const result = session ? await client.getSession(workspace, session) : await client.getWorkspace(workspace);
         sendJson(response, 200, result);
-      } else {
+      } else if (session) {
         const text = await readText(request, response);
-        const result = session ? await client.sendMessage(workspace, session, text) : await client.newSession(workspace, text);
-        sendJson(response, session ? 200 : 201, result);
+        sendJson(response, 200, await client.sendMessage(workspace, session, text));
+      } else {
+        const payload = await readPayload(request, response);
+        sendJson(response, 201, await client.newSession(workspace, payload));
       }
     } catch (error) {
       if (response.destroyed) return;

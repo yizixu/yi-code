@@ -1,6 +1,6 @@
 import { cleanup, Clipboard, effect, host, Keyboard, mount, platform, signal, untracked, UrlScheme } from "nsh";
 import { createNavStack, NavStack } from "nsh/base";
-import { connect, pair, type Project, type WorkspaceEntry, type Workspace, type Session, type Conversation, type Client } from "./api";
+import { connect, pair, type Project, type WorkspaceEntry, type Workspace, type Session, type Conversation, type Client, type SessionOptions } from "./api";
 import { ConnectionScreen, DirectoryScreen, NewSessionScreen, SessionScreen, WorkspaceScreen } from "./screens";
 
 function createWorkspaceRoute(entry: WorkspaceEntry) {
@@ -24,6 +24,7 @@ function createDraft() {
     sending: signal(false),
     error: signal(""),
     receipt: signal<{ state: string } | null>(null),
+    options: undefined as SessionOptions | undefined,
   };
 }
 
@@ -173,18 +174,21 @@ function App() {
     }
   }
 
-  async function submit(route: Extract<Route, { page: "new" | "session" }>, draft: Draft) {
+  async function submit(route: Extract<Route, { page: "new" | "session" }>, draft: Draft, options?: SessionOptions) {
     const current = connection;
     const wid = route.workspace.entry.id;
     const original = draft.text();
-    if (!current || !isTop(route) || draft.sending() || !original.trim()) return;
+    if (!current || !isTop(route) || draft.sending()) return;
+    if (route.page === "session" && !original.trim()) return;
 
     draft.sending.set(true);
     draft.error.set("");
     try {
       if (route.page === "new") {
-        const { id } = await current.client.create(wid, original);
+        if (!options) return;
+        const { id } = await current.client.create(wid, { ...options, name: options.name?.trim() || undefined }, original);
         if (connection !== current) return;
+        draft.options = undefined;
         if (draft.text() === original) draft.text.set("");
         if (isTop(route)) {
           if (draft.text()) {
@@ -291,10 +295,17 @@ function App() {
           setDraft: (text: string) => draft.text.set(text),
           sending: draft.sending,
           error: draft.error,
-          onSend: () => { void submit(route, draft); },
+          onSend: (options?: SessionOptions) => { void submit(route, draft, options); },
         };
         if (route.page === "new") {
-          return <NewSessionScreen {...composer} workspaceName={route.workspace.data()?.name ?? route.workspace.entry.name} onBack={() => goBack(route)} />;
+          return <NewSessionScreen
+            {...composer}
+            workspaceName={route.workspace.data()?.name ?? route.workspace.entry.name}
+            providers={current.client.providers}
+            initial={draft.options}
+            onChange={(options) => { draft.options = options; }}
+            onBack={() => goBack(route)}
+          />;
         }
 
         return (

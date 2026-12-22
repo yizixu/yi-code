@@ -22,12 +22,16 @@ type Message = {
 };
 
 export type Conversation = Session & { messages: Message[] };
+export type Choice = { value: string; title: string };
+export type Provider = { agent: string; name: string; model: Choice[]; effort: Choice[]; speed: Choice[] };
+export type SessionOptions = { agent: string; name?: string; model?: string; effort?: string; speed?: string };
 
 export type Client = {
   projects(): Promise<Project[]>;
   workspace(wid: string): Promise<Workspace>;
   read(wid: string, id: string): Promise<Conversation>;
-  create(wid: string, text: string): Promise<{ id: string }>;
+  providers(): Promise<Provider[]>;
+  create(wid: string, options: SessionOptions, text: string): Promise<{ id: string }>;
   send(wid: string, id: string, text: string): Promise<{ state: string }>;
 };
 
@@ -88,6 +92,12 @@ function isSession(value: unknown): value is Session {
     && typeof value.agent === "string" && typeof value.status === "string";
 }
 
+function isProvider(value: unknown): value is Provider {
+  return isRecord(value) && typeof value.agent === "string" && !!value.agent && typeof value.name === "string"
+    && [value.model, value.effort, value.speed].every((options) => Array.isArray(options)
+      && options.every((item) => isRecord(item) && typeof item.value === "string" && typeof item.title === "string"));
+}
+
 function isMessage(value: unknown): value is Message {
   return isRecord(value) && (value.role === "user" || value.role === "assistant")
     && typeof value.text === "string" && typeof value.truncated === "boolean";
@@ -131,7 +141,7 @@ export function connect(address: string, token: string): Client {
     throw new Error("请输入有效的访问令牌。");
   }
 
-  async function request(path: string, payload?: { text: string }): Promise<unknown> {
+  async function request(path: string, payload?: Record<string, string | undefined>, timeout = REQUEST_TIMEOUT_MS): Promise<unknown> {
     const headers: Record<string, string> = {
       Accept: "application/json",
       Authorization: `Bearer ${token}`,
@@ -139,7 +149,7 @@ export function connect(address: string, token: string): Client {
     if (payload) headers["Content-Type"] = "application/json";
 
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    const timer = setTimeout(() => controller.abort(), timeout);
     let response: Response;
     let body: string;
     try {
@@ -204,8 +214,14 @@ export function connect(address: string, token: string): Client {
       }
       return { id: data.id, name: data.name, agent: data.agent, status: data.status, messages };
     },
-    async create(wid, text) {
-      const data = await request(`${workspacePath(wid)}/sessions`, { text });
+    async providers() {
+      const data = await request("/v1/providers", undefined, 75_000);
+      if (!Array.isArray(data) || !data.every(isProvider)) throw new Error("工作台返回的智能体选项无效。");
+      return data;
+    },
+    async create(wid, options, text) {
+      // 指定模型时 CLI 会先连接供应商并等待配置完成。
+      const data = await request(`${workspacePath(wid)}/sessions`, { ...options, text: text.trim() ? text : undefined }, 150_000);
       if (!isRecord(data) || typeof data.id !== "string") {
         throw new Error("服务器返回的会话 ID 格式无效。");
       }
