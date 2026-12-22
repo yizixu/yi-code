@@ -12,6 +12,7 @@ const paths = {
   back: [[[14.5, 5], [7.5, 12], [14.5, 19]]],
   next: [[[9.5, 6], [15.5, 12], [9.5, 18]]],
   down: [[[6, 9], [12, 15], [18, 9]]],
+  search: [[[15.5, 15.5], [20, 20]]],
   new: [[[5, 12], [19, 12]], [[12, 5], [12, 19]]],
   send: [[[12, 19], [12, 5]], [[5.5, 11.5], [12, 5], [18.5, 11.5]]],
   latest: [[[12, 4], [12, 17]], [[6, 11], [12, 17], [18, 11]], [[5, 21], [19, 21]]],
@@ -58,6 +59,9 @@ function Icon(props: { name: IconName; size?: number; tint?: string }) {
           ctx.arc(12, 12, 8, -0.46, -2.92, true);
           ctx.moveTo(4.5, 15.5);
           ctx.arc(12, 12, 8, 2.68, 0.22, true);
+        } else if (props.name === "search") {
+          ctx.moveTo(17.5, 10.5);
+          ctx.arc(10.5, 10.5, 7, 0, Math.PI * 2);
         } else if (props.name === "info") {
           ctx.moveTo(21.2, 12);
           ctx.arc(12, 12, 9.2, 0, Math.PI * 2);
@@ -283,6 +287,20 @@ function agentName(agent: string) {
   return agent.toLowerCase() === "codex" ? "Codex" : agent.trim() || "助手";
 }
 
+function SearchField(props: { id: string; label: string; value: string; onChange: (value: string) => void }) {
+  return (
+    <View style={{ justifyContent: "center" }}>
+      <Input testID={props.id} accessibilityLabel={props.label} placeholder={props.label}
+        value={props.value} onChange={({ value }) => props.onChange(value)} returnKeyType="search" autoCorrect={false}
+        style={{ ...field, minHeight: 44, paddingVertical: 10, paddingLeft: 40, backgroundColor: color.page, borderColor: color.page }}
+        focusStyle={{ ...layout.focus, backgroundColor: color.white }} />
+      <View style={{ position: "absolute", left: 12, pointerEvents: "none" }}>
+        <Icon name="search" tint={color.secondary} />
+      </View>
+    </View>
+  );
+}
+
 export function DirectoryScreen(props: {
   projects: Project[] | null;
   currentId: string | null;
@@ -307,23 +325,13 @@ export function DirectoryScreen(props: {
   return (
     <Screen title="项目与工作区" avoidKeyboard>
       <View style={layout.header}>
-        <View style={{ ...layout.column, ...layout.row, minHeight: 58, gap: 6, paddingVertical: 4 }}>
+        <View style={{ ...layout.column, ...layout.row, minHeight: 60, paddingRight: 6 }}>
           <Text role="header" style={{ ...type.heading, flex: 1 }}>项目与工作区</Text>
           <Action label={props.refreshing ? "正在刷新" : "刷新目录"} icon="refresh" iconOnly disabled={props.refreshing} onPress={props.onRefresh} />
           <Action label="断开连接" icon="leave" iconOnly onPress={props.onDisconnect} />
         </View>
         <View style={{ ...layout.column, gap: 8, paddingBottom: 12 }}>
-          <Input
-            testID="workspace-search"
-            accessibilityLabel="搜索项目或工作区"
-            placeholder="搜索项目或工作区"
-            value={query()}
-            onChange={({ value }) => query.set(value)}
-            returnKeyType="search"
-            autoCorrect={false}
-            focusStyle={layout.focus}
-            style={field}
-          />
+          <SearchField id="workspace-search" label="搜索项目或工作区" value={query()} onChange={(value) => query.set(value)} />
           {props.error ? <Notice message={`加载失败 · ${props.error}`} /> : null}
         </View>
       </View>
@@ -400,22 +408,21 @@ export function WorkspaceScreen(props: {
   return (
     <Screen title="工作区" avoidKeyboard>
       <View style={layout.header}>
-        <View style={{ ...layout.column, ...layout.row, minHeight: 58, gap: 4, paddingHorizontal: 12, paddingVertical: 4 }}>
-          <Action label="切换工作区" icon="back" onPress={props.onBack} style={{ gap: 2, paddingHorizontal: 4 }} />
-          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-            <Text role="header" style={{ ...type.heading, numberOfLines: 1 }}>{props.workspace?.name ?? props.name}</Text>
-            <Text style={{ ...type.small, numberOfLines: 1 }}>
-              {props.workspace ? `${props.workspace.project} · ${props.workspace.sessions.length} 个会话` : "工作区"}
-            </Text>
+        <View style={{ ...layout.column, ...layout.row, minHeight: 64, paddingRight: 6, paddingVertical: 6 }}>
+          <View style={{ flex: 1, minWidth: 0, gap: 2, marginRight: 8 }}>
+            <Text role="header" style={{ ...type.heading, lineHeight: 23, numberOfLines: 2 }}>{props.workspace?.name ?? props.name}</Text>
+            <View style={{ ...layout.row, gap: 4 }}>
+              <Text style={{ ...type.small, flexShrink: 1, numberOfLines: 1 }}>{props.workspace?.project ?? "工作区"}</Text>
+              {props.workspace && <Text style={type.small}>{`· ${props.workspace.sessions.length} 个会话`}</Text>}
+            </View>
           </View>
+          <Action label="切换工作区" onPress={props.onBack} style={{ paddingHorizontal: 8, minHeight: 44, backgroundColor: color.blueWash }} />
           <Action label={props.refreshing ? "正在刷新" : "刷新工作区"} icon="refresh" iconOnly disabled={props.refreshing} onPress={props.onRefresh} />
           <Action label="断开连接" icon="leave" iconOnly onPress={props.onDisconnect} />
         </View>
         {hasSessions() || query() || filter() !== "全部" ? (
           <View style={{ ...layout.column, gap: 6, paddingBottom: 6 }}>
-            <Input testID="session-search" accessibilityLabel="搜索会话或智能体" placeholder="搜索会话或智能体"
-              value={query()} onChange={({ value }) => query.set(value)} returnKeyType="search" autoCorrect={false}
-              style={{ ...field, minHeight: 44, paddingVertical: 9 }} focusStyle={layout.focus} />
+            <SearchField id="session-search" label="搜索会话或智能体" value={query()} onChange={(value) => query.set(value)} />
             <View style={{ ...layout.row, gap: 4 }}>
               {filters.map((label) => (
                 <Button accessibilityLabel={label} selected={filter() === label} onPress={() => filter.set(label)}
@@ -457,7 +464,7 @@ export function WorkspaceScreen(props: {
             <Button
               onPress={() => props.onOpen(session().id)}
               accessibilityLabel={`${session().name || "未命名会话"}，${agentName(session().agent)}，${statuses.get(session().status) ?? "状态未知"}`}
-              style={{ ...layout.card, ...layout.row, gap: 11, minHeight: 72, paddingHorizontal: 12, paddingVertical: 10, borderRadius: 14 }}
+              style={{ ...layout.card, ...layout.row, gap: 11, minHeight: 72, paddingHorizontal: 12, paddingVertical: 10 }}
               activeStyle={{ backgroundColor: color.blueWash }}
               focusVisibleStyle={layout.focus}
             >
@@ -476,7 +483,7 @@ export function WorkspaceScreen(props: {
         )}
       </List>
       <View style={layout.dock}>
-        <View style={{ ...layout.column, paddingTop: 10, paddingBottom: 10 + safeArea().bottom }}>
+        <View style={{ ...layout.column, paddingTop: 10, paddingBottom: 10 + (keyboardFrame().height > 0 ? 0 : safeArea().bottom) }}>
           <Action label="新建会话" icon="new" primary disabled={!props.workspace} onPress={props.onNew} />
         </View>
       </View>
@@ -493,7 +500,8 @@ type ComposerProps = {
 };
 
 function Composer(props: ComposerProps & { creating?: boolean; disabled?: boolean }) {
-  const inputHeight = signal(48);
+  const textHeight = signal(field.lineHeight);
+  const insets = 2 * (field.paddingVertical + field.borderWidth);
   const composing = signal(false);
   const canSend = () => !props.disabled && !props.sending() && !composing() && (props.creating || !!props.draft().trim());
   const send = () => { if (canSend()) props.onSend(); };
@@ -518,14 +526,15 @@ function Composer(props: ComposerProps & { creating?: boolean; disabled?: boolea
             multiline
             submitBehavior={platform.desktop ? "submit" : "newline"}
             placeholder={props.creating ? "首条消息（选填）" : "输入消息"}
-            onContentSizeChange={({ size }) => inputHeight.set(Math.min(120, Math.max(48, Math.ceil(size.height) + 22)))}
-            style={{ ...field, minHeight: 48, height: props.draft() ? inputHeight() : 48, flex: 1, minWidth: 0, lineHeight: 22, paddingVertical: 10 }}
+            onContentSizeChange={({ size }) => textHeight.set(Math.min(field.lineHeight * 5, Math.ceil(size.height)))}
+            style={{ ...field, height: props.draft() ? textHeight() + insets : field.minHeight, flex: 1, minWidth: 0 }}
             focusStyle={layout.focus}
           />
           <Action
             label={label()}
-            icon={props.creating && !props.draft().trim() ? "new" : "send"}
+            icon={props.creating ? undefined : "send"}
             iconOnly={!props.creating}
+            style={props.creating ? { width: 100, paddingHorizontal: 8 } : undefined}
             primary
             disabled={!canSend()}
             busy={props.sending()}
@@ -543,10 +552,10 @@ function RoomHeader(props: {
 }) {
   return (
     <View style={layout.header}>
-      <View style={{ ...layout.column, ...layout.row, minHeight: 60, gap: 7, paddingHorizontal: 12, paddingVertical: 6 }}>
+      <View style={{ ...layout.column, ...layout.row, minHeight: 60, gap: 4, paddingHorizontal: 6, paddingVertical: 6 }}>
         <Action label="返回会话列表" icon="back" iconOnly onPress={props.onBack} />
         <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
-          <Text role="header" style={{ ...type.heading, numberOfLines: 2 }}>{props.title}</Text>
+          <Text role="header" style={{ ...type.heading, fontSize: 17, lineHeight: 23, numberOfLines: 2 }}>{props.title}</Text>
           <View style={{ ...layout.row, flexWrap: "wrap", gap: 8 }}>
             <Text style={{ ...type.small, flexShrink: 1, numberOfLines: 1 }}>{props.subtitle}</Text>
             {props.status ? <Status value={props.status} /> : null}
@@ -554,7 +563,7 @@ function RoomHeader(props: {
         </View>
         {props.onTasks && (
           <Action label={props.queued ? `待发 ${props.queued}` : "任务"} onPress={props.onTasks}
-            style={{ backgroundColor: color.blueWash, paddingHorizontal: 10, minHeight: 40 }} />
+            style={{ backgroundColor: color.blueWash, paddingHorizontal: 10, minHeight: 44 }} />
         )}
         {props.onRefresh && (
           <Action label={props.busy ? "正在刷新" : "刷新会话"} icon="refresh" iconOnly disabled={props.busy} onPress={props.onRefresh} />
@@ -567,12 +576,13 @@ function RoomHeader(props: {
 function SessionSelect(props: {
   label: string; items: Choice[]; value?: string; disabled: boolean; onChange: (value: string) => void;
 }) {
-  const title = () => props.items.find((item) => item.value === props.value)?.title;
+  const value = () => props.value ?? "";
+  const title = () => props.items.find((item) => item.value === value())?.title;
   return (
     <Select
       accessibilityLabel={props.label}
       items={props.items}
-      value={props.value ?? ""}
+      value={value()}
       disabled={props.disabled}
       onChange={({ value }) => props.onChange(value ?? "")}
       searchable={props.items.length > 8}
@@ -640,14 +650,14 @@ export function NewSessionScreen(props: Omit<ComposerProps, "onSend"> & {
     <Screen title="新建会话" avoidKeyboard>
       <RoomHeader title="新建会话" subtitle={props.workspaceName} onBack={props.onBack} />
       <Scroll style={layout.flex} keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag">
-        <View style={{ ...layout.column, gap: 10, paddingVertical: 22 }}>
+        <View style={{ ...layout.column, gap: 8, paddingVertical: 16 }}>
           <Text style={type.label}>会话名称</Text>
           <Input testID="session-name" accessibilityLabel="会话名称" placeholder="新会话（选填）" style={field} focusStyle={layout.focus}
             value={options().name ?? ""} maxLength={80} disabled={props.sending()}
             onChange={({ value }) => update({ ...options(), name: value || undefined })} />
-          <View style={{ ...layout.row, justifyContent: "space-between", marginTop: 8 }}>
+          <View style={{ ...layout.row, justifyContent: "space-between", marginTop: 4 }}>
             <Text style={type.label}>会话配置</Text>
-            <Action label={loading() ? "加载中…" : "刷新选项"} icon="refresh" disabled={loading() || props.sending()} onPress={() => { void load(); }} />
+            <Action label={loading() ? "加载中…" : "刷新选项"} icon="refresh" style={{ paddingHorizontal: 4, gap: 4 }} disabled={loading() || props.sending()} onPress={() => { void load(); }} />
           </View>
           {error() ? <Notice message={error()} /> : null}
           {selected() ? (
@@ -698,14 +708,14 @@ function MessageRow(props: { message: Message; assistant: string }) {
   }
 
   return (
-    <View style={{ ...layout.column, paddingTop: 4, paddingBottom: 14 }}>
+    <View style={{ ...layout.column, paddingTop: 4, paddingBottom: 10 }}>
       <View style={{
-        alignSelf: user() ? "flex-end" : "stretch", width: user() ? "90%" : undefined,
-        gap: 7, padding: 13, borderRadius: 15, backgroundColor: user() ? color.blueWash : color.white,
+        alignSelf: user() ? "flex-end" : "stretch", maxWidth: user() ? "90%" : undefined, minWidth: 110,
+        paddingHorizontal: 14, paddingTop: 2, paddingBottom: 12, borderRadius: 14, backgroundColor: user() ? color.blueWash : color.white,
         borderWidth: user() ? 0 : 1, borderColor: color.line,
       }}>
-        <View style={{ ...layout.row, justifyContent: "space-between", gap: 6, marginVertical: -7 }}>
-          <Text class="select-none" style={{ ...type.small, flex: 1, numberOfLines: 1, fontWeight: 700, color: user() ? color.blue : color.ink }}>
+        <View style={{ ...layout.row, justifyContent: "space-between", gap: 6 }}>
+          <Text class="select-none" style={{ ...type.small, flexShrink: 1, numberOfLines: 1, fontWeight: 700, color: user() ? color.blue : color.ink }}>
             {user() ? "你" : props.assistant}
           </Text>
           <Button accessibilityLabel={user() ? "复制消息" : "复制回复"} onPress={() => { void copy(props.message.text, "已复制"); }}

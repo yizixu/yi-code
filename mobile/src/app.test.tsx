@@ -49,6 +49,7 @@ test("鉴权失败后重新连接，创建会话并轮询到回复，断开时�
   await app.waitFor("还没有会话");
   await app.press("label:新建会话");
   await app.waitFor("Codex");
+  expect(app.shows("工作台默认")).toBe(true);
   await app.type("id:session-name", "构建检查");
   for (const [label, title] of [["模型", "Sol · routing group"], ["思考强度", "高"], ["速度", "快速"]]) {
     await app.press(`label:${label}`);
