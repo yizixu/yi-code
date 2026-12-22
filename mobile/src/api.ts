@@ -103,7 +103,9 @@ function isMessage(value: unknown): value is Message {
     && typeof value.text === "string" && typeof value.truncated === "boolean";
 }
 
-export async function pair(link: string): Promise<Client> {
+export type Credentials = { origin: string; token: string };
+
+export async function pair(link: string): Promise<Credentials> {
   // The fragment is never part of an HTTP request. Only the code goes in the POST body.
   const match = /^https:\/\/([^/?#]+)\/#pair=([A-Za-z0-9_-]{43})$/.exec(link);
   if (!match || match[0] !== link) throw new Error("配对链接无效，请扫描或粘贴完整的 HTTPS 配对链接。");
@@ -132,11 +134,12 @@ export async function pair(link: string): Promise<Client> {
   if (!isRecord(data) || typeof data.token !== "string" || data.token.length !== 43 || !PAIR_SECRET.test(data.token)) {
     throw new Error("服务器返回的配对令牌无效，请重新配对。");
   }
-  return connect(origin, data.token);
+  return { origin, token: data.token };
 }
 
-export function connect(address: string, token: string): Client {
-  const origin = parseOrigin(address);
+export function connect(credentials: Credentials, onUnauthorized: () => void): Client {
+  const origin = parseOrigin(credentials.origin);
+  const token = credentials.token;
   if (typeof token !== "string" || !/^[A-Za-z0-9._~+/-]+=*$/.test(token)) {
     throw new Error("请输入有效的访问令牌。");
   }
@@ -183,6 +186,7 @@ export function connect(address: string, token: string): Client {
       if (response.ok) throw new Error("服务器返回的内容不是有效的 JSON。");
     }
     if (!response.ok) {
+      if (response.status === 401) onUnauthorized();
       const message = isRecord(data) && typeof data.error === "string" && data.error.trim();
       throw new Error(message || `请求失败（HTTP ${response.status}）。`);
     }

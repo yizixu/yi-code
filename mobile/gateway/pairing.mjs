@@ -1,5 +1,5 @@
-import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import QRCode from 'qrcode';
 import { GatewayError } from './yi.mjs';
@@ -8,9 +8,39 @@ const secret = () => randomBytes(32).toString('base64url');
 const codeLifetime = 120_000;
 const accessLifetime = 8 * 60 * 60 * 1000;
 
-export function createPairing(now = Date.now) {
+const digest = token => createHash('sha256').update(token).digest('hex');
+
+function readDevices(file, origin, workspace, time) {
+  try {
+    const saved = JSON.parse(readFileSync(file, 'utf8'));
+    if (saved?.origin !== origin || saved?.workspace !== workspace || !Array.isArray(saved.devices)) return new Map();
+    return new Map(saved.devices.filter(entry => Array.isArray(entry) && entry.length === 2 &&
+      typeof entry[0] === 'string' && /^[a-f0-9]{64}$/.test(entry[0]) &&
+      Number.isSafeInteger(entry[1]) && entry[1] > time && entry[1] <= time + accessLifetime));
+  } catch (error) {
+    if (error.code === 'ENOENT' || error instanceof SyntaxError) return new Map();
+    throw error;
+  }
+}
+
+export function createPairing({ file, origin, workspace = null, now = Date.now } = {}) {
   let pending;
-  const devices = new Map();
+  let devices = file ? readDevices(file, origin, workspace, now()) : new Map();
+
+  function commit(next) {
+    if (file) {
+      const temp = `${file}.${process.pid}.tmp`;
+      try {
+        const data = JSON.stringify({ origin, workspace, devices: [...next] });
+        writeFileSync(temp, data, { mode: 0o600, flush: true });
+        renameSync(temp, file);
+      } catch (error) {
+        rmSync(temp, { force: true });
+        throw error;
+      }
+    }
+    devices = next;
+  }
 
   function expire() {
     const time = now();
@@ -23,7 +53,7 @@ export function createPairing(now = Date.now) {
   function issueToken() {
     expire();
     const token = secret();
-    devices.set(token, now() + accessLifetime);
+    commit(new Map(devices).set(digest(token), now() + accessLifetime));
     return token;
   }
 
@@ -45,14 +75,14 @@ export function createPairing(now = Date.now) {
     issueToken,
     accepts(token) {
       expire();
-      return devices.has(token);
+      return devices.has(digest(token));
     },
     status() {
       expire();
       return { expires: pending?.expires ?? 0, active: devices.size };
     },
     revoke() {
-      devices.clear();
+      commit(new Map());
       pending = undefined;
     },
   };
@@ -75,20 +105,20 @@ export function createPairingPage(pairing, origin, workspace, online = () => tru
       return res.writeHead(403).end();
     }
     const result = { origin, workspace, online: online() };
-    if (req.url === '/generate') {
-      const { code, expires } = pairing.generate();
-      try {
+    try {
+      if (req.url === '/generate') {
+        const { code, expires } = pairing.generate();
         result.image = await QRCode.toDataURL(`${origin}/#pair=${code}`, { width: 480, margin: 4 });
         result.expires = expires;
-      } catch {
-        return res.writeHead(500).end();
+      } else if (req.url === '/token') {
+        result.token = pairing.issueToken();
+      } else if (req.url === '/revoke') {
+        pairing.revoke();
+      } else if (req.url !== '/status') {
+        return res.writeHead(404).end();
       }
-    } else if (req.url === '/token') {
-      result.token = pairing.issueToken();
-    } else if (req.url === '/revoke') {
-      pairing.revoke();
-    } else if (req.url !== '/status') {
-      return res.writeHead(404).end();
+    } catch {
+      return res.writeHead(500).end();
     }
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ ...pairing.status(), ...result }));

@@ -1,6 +1,6 @@
-import { cleanup, Clipboard, effect, host, Keyboard, mount, platform, signal, untracked, UrlScheme } from "nsh";
+import { cleanup, Clipboard, effect, host, Keyboard, mount, platform, signal, Storage, untracked, UrlScheme } from "nsh";
 import { createNavStack, NavStack } from "nsh/base";
-import { connect, pair, type Project, type WorkspaceEntry, type Workspace, type Session, type Conversation, type Client, type SessionOptions } from "./api";
+import { connect, pair, type Credentials, type Project, type WorkspaceEntry, type Workspace, type Session, type Conversation, type Client, type SessionOptions } from "./api";
 import { ConnectionScreen, DirectoryScreen, NewSessionScreen, SessionScreen, WorkspaceScreen } from "./screens";
 
 function createWorkspaceRoute(entry: WorkspaceEntry) {
@@ -29,7 +29,8 @@ function createDraft() {
 }
 
 type Draft = ReturnType<typeof createDraft>;
-type Connection = { client: Client; drafts: Map<string, Map<string | null, Draft>> };
+type Connection = { client: Client; drafts: Map<string, Map<string | null, Draft>>; saved: string };
+const accessKey = "workbenchAccess";
 
 function App() {
   const nav = createNavStack<Route>([{ page: "connect" }]);
@@ -49,21 +50,35 @@ function App() {
     connection = null;
   });
 
-  async function openConnection(getClient: () => Client | null | Promise<Client | null>, paired = false) {
+  type Access = Credentials & { restored?: boolean };
+  async function openConnection(getCredentials: () => Access | null | Promise<Access | null>, manual = false) {
     if (connecting()) return;
     connecting.set(true);
     connectionError.set("");
     try {
-      const client = await getClient();
-      if (!client || disposed) return;
-      // 手填令牌需先验证；配对已兑换成功，可以在目录中重试加载。
-      const initial = paired ? null : await client.projects();
+      const credentials = await getCredentials();
+      if (!credentials || disposed) return;
+      const client = connect(credentials, () => {
+        if (connection?.client === client) disconnect("访问授权已过期或已撤销，请重新配对。");
+      });
+      // 手填令牌先验证。扫码和恢复连接时允许在目录中重试网络错误。
+      const initial = manual ? await client.projects() : null;
       if (disposed) return;
-      connection = { client, drafts: new Map() };
+      const { origin, token } = credentials;
+      const saved = JSON.stringify({ origin, token });
+      if (!credentials.restored && /^https:\/\//i.test(origin)) {
+        try {
+          await Storage.setItem(accessKey, saved);
+        } catch {
+          throw new Error("本机无法保存访问令牌，请允许应用存储后重新连接。");
+        }
+      }
+      if (disposed) return;
+      connection = { client, drafts: new Map(), saved };
       projects.set(initial);
       Keyboard.dismiss();
       nav.replace({ page: "directory" });
-      if (paired) void refreshProjects();
+      if (!manual) void refreshProjects();
     } catch (error) {
       if (!disposed) connectionError.set(errorMessage(error, "无法连接工作台。"));
     } finally {
@@ -81,7 +96,7 @@ function App() {
         }
       }
       return pair(link.trim());
-    }, true);
+    });
   }
 
   function scanPair() {
@@ -90,32 +105,55 @@ function App() {
       if (link === null) return null;
       if (typeof link !== "string") throw new Error("扫码结果无效，请重新扫码。");
       return pair(link);
-    }, true);
+    });
   }
 
-  if (host.available()) {
-    void openConnection(async () => {
+  void openConnection(async () => {
+    if (host.available()) {
       const initial = await host.call("pair.startup") as { link: string | null; canScan: boolean; startupError: boolean };
       canScan.set(initial.canScan === true);
       if (initial.startupError) throw new Error("无法清除地址中的配对链接，请重新打开页面。");
-      if (typeof initial.link !== "string") return null;
-      if (platform.os === "web") {
+      if (typeof initial.link === "string" && platform.os === "web") {
         // The player was initialized before createHost, so synchronize its own history too.
         const url = new URL(initial.link);
         url.hash = "";
         UrlScheme.setUrl(url.href);
       }
-      return pair(initial.link);
-    }, true);
-  }
+      if (typeof initial.link === "string") return pair(initial.link);
+    }
+    const saved = await Storage.getItem(accessKey);
+    if (!saved) return null;
+    try {
+      const { origin, token } = JSON.parse(saved);
+      if (typeof origin === "string" && /^https:\/\//i.test(origin) && typeof token === "string") {
+        return { origin, token, restored: true };
+      }
+    } catch {
+      // 损坏的记录与缺失字段按同一方式清除。
+    }
+    await Storage.removeItem(accessKey);
+    return null;
+  });
 
-  function disconnect() {
+  function disconnect(message = "") {
+    const current = connection;
     connection = null;
+    connectionError.set(message);
+    if (current) void forgetAccess(current.saved);
     projects.set(null);
     selectedId.set(null);
     directoryError.set("");
     directoryRefreshing.set(false);
     nav.setRoutes([{ page: "connect" }]);
+  }
+
+  async function forgetAccess(saved: string) {
+    // 其他标签页可能已完成下一次配对。
+    try {
+      if (await Storage.getItem(accessKey) === saved) await Storage.removeItem(accessKey);
+    } catch {
+      if (!disposed && !connection) connectionError.set("无法清除本机令牌，请在电脑端撤销授权。");
+    }
   }
 
   async function refreshProjects() {
@@ -261,14 +299,14 @@ function App() {
         if (route.page === "connect") {
           return <ConnectionScreen
             pending={connecting()} error={connectionError()} canScan={canScan()}
-            onConnect={(address, token) => openConnection(() => connect(address.trim(), token.trim()))}
+            onConnect={(address, token) => openConnection(() => ({ origin: address.trim(), token: token.trim() }), true)}
             onPastePair={pastePair} onScan={scanPair}
           />;
         }
         if (route.page === "directory") {
           return <DirectoryScreen
             projects={projects()} currentId={selectedId()} refreshing={directoryRefreshing()} error={directoryError()}
-            onRefresh={() => { void refreshProjects(); }} onDisconnect={disconnect}
+            onRefresh={() => { void refreshProjects(); }} onDisconnect={() => disconnect()}
             onOpen={(entry) => { if (isTop(route)) openWorkspace(entry); }}
           />;
         }
@@ -281,7 +319,7 @@ function App() {
               error={route.error()}
               onRefresh={() => { void refreshWorkspace(route); }}
               onBack={() => goBack(route)}
-              onDisconnect={disconnect}
+              onDisconnect={() => disconnect()}
               onOpen={(id) => { if (isTop(route)) nav.push({ page: "session", workspace: route, id }); }}
               onNew={() => { if (isTop(route)) nav.push({ page: "new", workspace: route }); }}
             />

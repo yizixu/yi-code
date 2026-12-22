@@ -39,10 +39,12 @@ test("鉴权失败后重新连接，创建会话并轮询到回复，断开时�
   await app.type("id:access-token", "expired");
   await app.press("label:连接工作台");
   await app.waitFor("令牌已失效");
+  expect(app.storage()).toEqual({});
   await app.clear("id:access-token");
   await app.type("id:access-token", "valid");
   await app.press("label:连接工作台");
   await app.waitFor("项目与工作区");
+  expect(app.storage()).toEqual({ workbenchAccess: JSON.stringify({ origin, token: "valid" }) });
   await app.press("label:移动端");
   await app.waitFor("还没有会话");
   await app.press("label:新建会话");
@@ -63,6 +65,7 @@ test("鉴权失败后重新连接，创建会话并轮询到回复，断开时�
   await app.waitFor(session.name);
   await app.press("label:断开连接");
   await app.waitFor("id:access-token");
+  expect(app.storage()).toEqual({});
   expect(app.value("id:access-token")).toBe("");
 });
 

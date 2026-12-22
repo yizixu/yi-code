@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import { createGateway } from './server.mjs';
@@ -18,10 +19,16 @@ if (!options.yi || !/^[a-z0-9][\w.-]*$/i.test(options.ssh) ||
   throw new Error('请指定 (--all-workspaces | --workspace ID) --yi 路径 --origin https://主机:端口 [--ssh 主机别名]');
 }
 
+// CLI 与授权文件必须使用同一个工作台数据目录。
+process.env.YI_CODE_DATA_DIR ||= join(process.env.LOCALAPPDATA, 'yi-code', 'data');
 const client = createYiClient(options);
 const { projects } = await client.listWorkspaces();
 const scope = options.workspace ? `${projects[0].name} / ${projects[0].workspaces[0].name}` : '全部项目和工作区（含独立对话）';
-const pairing = createPairing();
+const pairing = createPairing({
+  file: join(process.env.YI_CODE_DATA_DIR, 'mobile-authorizations.json'),
+  origin: options.origin,
+  workspace: options.workspace,
+});
 const gateway = createGateway({ client, pairing });
 let connected = false;
 const page = createPairingPage(pairing, options.origin, scope, () => connected);
@@ -35,7 +42,6 @@ let tunnel;
 let stopping = false;
 function stop() {
   stopping = true;
-  pairing.revoke();
   tunnel?.kill();
   gateway.close();
   page.close();

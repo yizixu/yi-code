@@ -235,7 +235,7 @@ export function ConnectionScreen(props: {
             <Action label={props.pending ? "正在连接…" : "连接工作台"} primary disabled={!canConnect()} busy={props.pending} onPress={submit} />
             <View style={{ ...layout.row, gap: 6, justifyContent: "center" }}>
               <Icon name="lock" size={16} tint={color.secondary} />
-              <Text style={type.small}>访问令牌仅保存在本次连接的内存中</Text>
+              <Text style={type.small}>本机记住 HTTPS 连接，断开连接时清除令牌。</Text>
             </View>
           </View>
         </View>

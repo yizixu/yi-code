@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import { createPairing, createPairingPage } from './pairing.mjs';
 import { createGateway } from './server.mjs';
@@ -13,7 +16,7 @@ async function listen(t, server) {
 
 test('二维码轮换、到期、并发兑换和访问撤销', async t => {
   let now = Date.now();
-  const pairing = createPairing(() => now);
+  const pairing = createPairing({ now: () => now });
   const client = { listWorkspaces: async () => ({ projects: [] }) };
   const base = await listen(t, createGateway({ client, pairing }));
   const exchange = code => fetch(`${base}/v1/pair`, {
@@ -46,6 +49,56 @@ test('二维码轮换、到期、并发兑换和访问撤销', async t => {
   assert.equal(await visit(manual), 401);
   assert.equal((await exchange(unused.code)).status, 401);
   assert.equal((await fetch(`${base}/generate`, { method: 'POST' })).status, 401);
+});
+
+function authorizationFile(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'yi-pairing-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return join(dir, 'mobile-authorizations.json');
+}
+
+test('重启恢复扫码和手动授权，保留原到期时间、授权范围及撤销结果', t => {
+  let now = Date.now();
+  const file = authorizationFile(t);
+  const options = { file, origin: 'https://desktop.test', workspace: 'one', now: () => now };
+  const first = createPairing(options);
+  const token = first.redeem(first.generate().code);
+  now += 1000;
+  const manual = first.issueToken();
+  const { code } = first.generate();
+  const saved = readFileSync(file, 'utf8');
+  for (const value of [token, manual, code]) assert.ok(!saved.includes(value));
+  assert.equal(createPairing({ ...options, workspace: undefined }).accepts(token), false);
+  assert.equal(createPairing({ ...options, origin: 'https://other.test' }).accepts(token), false);
+  now += 3600_000;
+  const restarted = createPairing(options);
+  assert.deepEqual(restarted.status(), { active: 2, expires: 0 });
+  assert.throws(() => restarted.redeem(code), { status: 401 });
+  assert.ok(restarted.accepts(token));
+  now += 7 * 3600_000 - 1000;
+  assert.equal(restarted.accepts(token), false);
+  assert.deepEqual(createPairing(options).status(), { active: 1, expires: 0 });
+  assert.ok(restarted.accepts(manual));
+  restarted.revoke();
+  assert.equal(createPairing(options).accepts(manual), false);
+  writeFileSync(file, '{');
+  assert.equal(createPairing(options).status().active, 0);
+});
+
+test('授权文件写入失败时不签发新令牌，也不报告撤销成功', async t => {
+  const file = authorizationFile(t);
+  const origin = 'https://desktop.test';
+  const pairing = createPairing({ file, origin });
+  const issued = pairing.issueToken();
+  const base = await listen(t, createPairingPage(pairing, origin, '测试'));
+  rmSync(file);
+  mkdirSync(file);
+  for (const path of ['/token', '/revoke']) {
+    const response = await fetch(base + path, { method: 'POST', headers: { Origin: base, 'X-Yi-Local': '1' } });
+    assert.equal(response.status, 500);
+    assert.equal(pairing.status().active, 1);
+    assert.ok(pairing.accepts(issued));
+  }
 });
 
 test('电脑端配对操作仅允许本机同源请求', async t => {
