@@ -1,4 +1,4 @@
-import { cleanup, Clipboard, effect, host, Keyboard, mount, platform, signal, Storage, untracked, UrlScheme } from "nsh";
+import { cleanup, Clipboard, effect, host, Keyboard, lifecycle, mount, platform, signal, Storage, untracked, UrlScheme } from "nsh";
 import { createNavStack, NavStack } from "nsh/base";
 import { connect, pair, type Credentials, type Project, type WorkspaceEntry, type Workspace, type Session, type Conversation, type Client, type SessionOptions } from "./api";
 import { ConnectionScreen, DirectoryScreen, NewSessionScreen, SessionScreen, WorkspaceScreen } from "./screens";
@@ -174,9 +174,7 @@ function App() {
 
   function openWorkspace(entry: WorkspaceEntry) {
     Keyboard.dismiss();
-    const route = createWorkspaceRoute(entry);
-    nav.push(route);
-    void refreshWorkspace(route);
+    nav.push(createWorkspaceRoute(entry));
   }
 
   async function refreshWorkspace(route: WorkspaceRoute, afterCreate = false) {
@@ -284,13 +282,13 @@ function App() {
     nav.pop();
   }
 
-  let previousPage: Route["page"] = "connect";
   effect(() => {
     const top = nav.routes().at(-1);
-    if (top?.page === "workspace" && (previousPage === "session" || previousPage === "new")) {
-      untracked(() => { void refreshWorkspace(top); });
-    }
-    if (top) previousPage = top.page;
+    if (top?.page !== "workspace" || lifecycle() !== "active") return;
+    const refresh = () => { void refreshWorkspace(top); };
+    untracked(refresh);
+    const timer = setInterval(refresh, 15_000);
+    cleanup(() => clearInterval(timer));
   });
 
   return (
@@ -320,8 +318,16 @@ function App() {
               onRefresh={() => { void refreshWorkspace(route); }}
               onBack={() => goBack(route)}
               onDisconnect={() => disconnect()}
-              onOpen={(id) => { if (isTop(route)) nav.push({ page: "session", workspace: route, id }); }}
-              onNew={() => { if (isTop(route)) nav.push({ page: "new", workspace: route }); }}
+            onOpen={(id) => {
+              if (!isTop(route)) return;
+              Keyboard.dismiss();
+              nav.push({ page: "session", workspace: route, id });
+            }}
+            onNew={() => {
+              if (!isTop(route)) return;
+              Keyboard.dismiss();
+              nav.push({ page: "new", workspace: route });
+            }}
             />
           );
         }
@@ -352,7 +358,7 @@ function App() {
             id={route.id}
             summary={route.workspace.data()?.sessions.find((item) => item.id === route.id)}
             receipt={draft.receipt}
-            active={() => connection === current && isTop(route)}
+            active={() => connection === current && isTop(route) && lifecycle() === "active"}
             read={() => current.client.read(wid, route.id)}
             onRead={(conversation) => updateSession(route.workspace, conversation)}
             onBack={() => goBack(route)}

@@ -1,8 +1,8 @@
 import {
-  Canvas, cleanup, effect, keyboardFrame, List, platform, safeArea, Scroll, signal, Text, untracked, View,
+  Canvas, cleanup, Clipboard, effect, keyboardFrame, List, platform, safeArea, Scroll, signal, Text, untracked, View,
   type InputRef, type JSX, type ListRef, type ViewStyle,
 } from "nsh";
-import { Button, Input, NavPage, Select } from "nsh/base";
+import { Button, Input, NavPage, Select, TextView } from "nsh/base";
 import type { Choice, Client, Conversation, Project, Provider, Session, SessionOptions, Workspace, WorkspaceEntry } from "./api";
 import { color, field, layout, type } from "./styles";
 
@@ -250,13 +250,29 @@ const statuses = new Map<string, string>([
   ["ready", "就绪"], ["offline", "未连接"], ["failed", "失败"], ["archived", "已归档"],
 ]);
 
-const highlightedStatuses = new Set(["awaiting_approval", "awaiting_answer", "running", "connecting", "queued", "submitted", "unread"]);
+const filters = ["全部", "进行中", "待处理", "未读"] as const;
+type SessionFilter = typeof filters[number];
+
+function statusGroup(status: string): SessionFilter | undefined {
+  switch (status) {
+    case "running": case "connecting": case "queued": case "submitted": return "进行中";
+    case "awaiting_approval": case "awaiting_answer": case "failed": return "待处理";
+    case "unread": return "未读";
+  }
+}
+
+function statusColor(status: string) {
+  if (status === "failed") return "#B13232";
+  const group = statusGroup(status);
+  if (group === "待处理") return "#A15707";
+  return group ? color.blue : color.secondary;
+}
 
 function Status(props: { value: string }) {
   return (
     <View style={{ ...layout.row, gap: 5, alignSelf: "flex-start", flexShrink: 0 }}>
-      <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: highlightedStatuses.has(props.value) ? color.blue : color.secondary }} />
-      <Text style={{ ...type.small, color: highlightedStatuses.has(props.value) ? color.blue : color.secondary }}>
+      <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: statusColor(props.value) }} />
+      <Text style={{ ...type.small, color: statusColor(props.value) }}>
         {statuses.get(props.value) ?? "状态未知"}
       </Text>
     </View>
@@ -368,50 +384,73 @@ export function WorkspaceScreen(props: {
   onOpen: (id: string) => void;
   onNew: () => void;
 }) {
+  const query = signal("");
+  const filter = signal<SessionFilter>("全部");
+  const hasSessions = () => !!props.workspace?.sessions.length;
+  const emptyTitle = () => {
+    if (!props.workspace) return props.error ? "暂时无法加载工作区" : "正在加载工作区…";
+    return hasSessions() ? "没有匹配的会话" : "还没有会话";
+  };
+  const filtered = () => {
+    const term = query().trim().toLowerCase();
+    return (props.workspace?.sessions ?? []).filter((session) =>
+      (filter() === "全部" || statusGroup(session.status) === filter()) &&
+      (!term || session.name.toLowerCase().includes(term) || session.agent.toLowerCase().includes(term)));
+  };
   return (
-    <Screen title="工作区">
+    <Screen title="工作区" avoidKeyboard>
       <View style={layout.header}>
         <View style={{ ...layout.column, ...layout.row, minHeight: 58, gap: 4, paddingHorizontal: 12, paddingVertical: 4 }}>
-          <Action label="切换工作区" icon="back" onPress={props.onBack} style={{ backgroundColor: color.blueWash, paddingHorizontal: 12 }} />
-          <View style={{ flex: 1 }} />
+          <Action label="切换工作区" icon="back" onPress={props.onBack} style={{ gap: 2, paddingHorizontal: 4 }} />
+          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+            <Text role="header" style={{ ...type.heading, numberOfLines: 1 }}>{props.workspace?.name ?? props.name}</Text>
+            <Text style={{ ...type.small, numberOfLines: 1 }}>
+              {props.workspace ? `${props.workspace.project} · ${props.workspace.sessions.length} 个会话` : "工作区"}
+            </Text>
+          </View>
           <Action label={props.refreshing ? "正在刷新" : "刷新工作区"} icon="refresh" iconOnly disabled={props.refreshing} onPress={props.onRefresh} />
           <Action label="断开连接" icon="leave" iconOnly onPress={props.onDisconnect} />
         </View>
+        {hasSessions() || query() || filter() !== "全部" ? (
+          <View style={{ ...layout.column, gap: 6, paddingBottom: 6 }}>
+            <Input testID="session-search" accessibilityLabel="搜索会话或智能体" placeholder="搜索会话或智能体"
+              value={query()} onChange={({ value }) => query.set(value)} returnKeyType="search" autoCorrect={false}
+              style={{ ...field, minHeight: 44, paddingVertical: 9 }} focusStyle={layout.focus} />
+            <View style={{ ...layout.row, gap: 4 }}>
+              {filters.map((label) => (
+                <Button accessibilityLabel={label} selected={filter() === label} onPress={() => filter.set(label)}
+                  style={{ ...layout.center, minHeight: 44, flex: 1, borderRadius: 10,
+                    backgroundColor: filter() === label ? color.blueWash : color.white }}
+                  activeStyle={{ backgroundColor: color.blueWash }}>
+                  <Text style={{ ...type.label, fontSize: 14, color: filter() === label ? color.blue : color.secondary }}>{label}</Text>
+                </Button>
+              ))}
+            </View>
+          </View>
+        ) : null}
+        {props.error ? <View style={{ ...layout.column, paddingBottom: 8 }}>
+          <Notice message={`${props.workspace ? "刷新失败" : "加载失败"} · ${props.error}`} />
+        </View> : null}
       </View>
       <List
         style={layout.flex}
-        each={props.workspace?.sessions ?? []}
+        each={filtered()}
         keyExtractor={(session) => session.id}
         estimatedItemSize={82}
-        header={() => (
-          <View style={{ ...layout.column, gap: 14, paddingTop: 20, paddingBottom: 10 }}>
-            <View style={{ ...layout.card, gap: 14, padding: 16 }}>
-              <View style={{ ...layout.row, gap: 9 }}>
-                <Tile icon="folder" size={34} iconSize={18} />
-                <Text style={type.muted}>工作区</Text>
-              </View>
-              <View style={{ gap: 4 }}>
-                <Text role="header" style={type.title}>{props.workspace?.name ?? props.name}</Text>
-                {props.workspace?.project && props.workspace.project !== props.workspace.name ? (
-                  <Text style={type.muted}>{props.workspace.project}</Text>
-                ) : null}
-              </View>
-            </View>
-            {props.error ? <Notice message={`${props.workspace ? "刷新失败" : "加载失败"} · ${props.error}`} /> : null}
-            {props.workspace ? <View style={{ ...layout.row, justifyContent: "space-between", gap: 12, paddingTop: 5 }}>
-              <Text role="header" style={type.heading}>会话</Text>
-              <Text style={type.small}>{`${props.workspace.sessions.length} 个会话`}</Text>
-            </View> : null}
-          </View>
-        )}
+        keyboardShouldPersistTaps="handled"
+        keyboardDismissMode="on-drag"
         empty={() => (
           <View style={layout.column}>
-            <EmptyState icon="chat"
-              title={props.workspace ? "还没有会话" : props.error ? "暂时无法加载工作区" : "正在加载工作区…"}
-            />
+            <EmptyState icon="chat" title={emptyTitle()} />
+            {hasSessions() ? (
+              <Action label="清除筛选" onPress={() => {
+                query.set("");
+                filter.set("全部");
+              }} />
+            ) : null}
           </View>
         )}
-        contentStyle={{ paddingBottom: 12 }}
+        contentStyle={{ paddingVertical: 12 }}
       >
         {(session) => (
           <View style={{ ...layout.column, paddingBottom: 8 }}>
@@ -629,6 +668,27 @@ type Message = Conversation["messages"][number];
 
 function MessageRow(props: { message: Message; assistant: string }) {
   const user = () => props.message.role === "user";
+  const feedback = signal("");
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let disposed = false;
+  cleanup(() => {
+    disposed = true;
+    clearTimeout(timer);
+  });
+
+  async function copy(text: string, success: string) {
+    let message = success;
+    try {
+      await Clipboard.writeText(text);
+    } catch {
+      message = "复制失败";
+    }
+    if (disposed) return;
+    clearTimeout(timer);
+    feedback.set(message);
+    timer = setTimeout(() => feedback.set(""), 1800);
+  }
+
   return (
     <View style={{ ...layout.column, paddingTop: 4, paddingBottom: 14 }}>
       <View style={{
@@ -636,10 +696,33 @@ function MessageRow(props: { message: Message; assistant: string }) {
         gap: 7, padding: 13, borderRadius: 15, backgroundColor: user() ? color.blueWash : color.white,
         borderWidth: user() ? 0 : 1, borderColor: color.line,
       }}>
-        <Text class="select-none" style={{ ...type.small, fontWeight: 700, color: user() ? color.blue : color.ink }}>
-          {user() ? "你" : props.assistant}
-        </Text>
-        <Text style={{ ...type.body, color: color.ink }}>{props.message.text}</Text>
+        <View style={{ ...layout.row, justifyContent: "space-between", gap: 6, marginVertical: -7 }}>
+          <Text class="select-none" style={{ ...type.small, flex: 1, numberOfLines: 1, fontWeight: 700, color: user() ? color.blue : color.ink }}>
+            {user() ? "你" : props.assistant}
+          </Text>
+          <Button accessibilityLabel={user() ? "复制消息" : "复制回复"} onPress={() => { void copy(props.message.text, "已复制"); }}
+            style={{ ...layout.center, minHeight: 40, minWidth: 44, marginRight: -7, paddingHorizontal: 7, borderRadius: 8 }}
+            activeStyle={{ backgroundColor: color.neutral }}>
+            <Text class="select-none" style={type.small}>{feedback() || "复制"}</Text>
+          </Button>
+        </View>
+        {user() ? <Text style={{ ...type.body, color: color.ink }}>{props.message.text}</Text> : (
+          <TextView markdown={props.message.text} selectable
+            options={{ images: false, html: false, preserveLineBreaks: true }}
+            codeBlockActions={[{ id: "copy", label: "复制代码" }]}
+            onLinkPress={({ url }) => { void copy(url, "链接已复制"); }}
+            styles={{
+              root: { ...type.body, gap: 10, minWidth: 0, color: color.ink },
+              heading1: { fontSize: 20, lineHeight: 27 },
+              heading2: { fontSize: 18, lineHeight: 25 },
+              heading3: { fontSize: 16, lineHeight: 23 },
+              codeBlock: { backgroundColor: color.page, borderColor: color.line },
+              codeBlockScroll: { marginRight: 36 },
+              codeBlockCode: { fontSize: 13, lineHeight: 20, color: color.ink },
+              link: { color: color.blue },
+            }}
+          />
+        )}
         {props.message.truncated && <Text class="select-none" style={type.small}>内容已由工作台截断</Text>}
       </View>
     </View>
@@ -756,6 +839,10 @@ export function SessionScreen(props: ComposerProps & {
       {readError() ? (
         <View style={{ ...layout.column, paddingTop: 10 }}>
           <Notice message={`加载失败 · ${readError()}`} />
+        </View>
+      ) : status() === "awaiting_approval" || status() === "awaiting_answer" ? (
+        <View style={{ ...layout.column, paddingTop: 10 }}>
+          <Notice message={status() === "awaiting_approval" ? "请在电脑端确认待审批操作。" : "请在电脑端回答智能体的提问。"} />
         </View>
       ) : null}
       <View style={layout.flex}>

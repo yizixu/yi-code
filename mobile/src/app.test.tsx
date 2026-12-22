@@ -262,6 +262,90 @@ test("项目分组搜索、工作区加载重试、当前标记和目录刷新",
   await app.waitFor("还没有项目");
 });
 
+test("会话状态和关键词组合筛选，前台更新列表，后台与详情页暂停列表刷新", async () => {
+  const sessions = [
+    { ...session, status: "running" },
+    { ...session, id: "approve", name: "发布检查", status: "awaiting_approval" },
+    { ...session, id: "answer", name: "确认方案", agent: "Pi", status: "awaiting_answer" },
+    { ...session, id: "failed", name: "安装失败", status: "failed" },
+    { ...session, id: "news", name: "审核结果", status: "unread" },
+  ];
+  let loads = 0;
+  const app = await open("./main.tsx", {
+    width: 320, height: 640, clock: {},
+    storage: { workbenchAccess: JSON.stringify({ origin, token: "valid" }) },
+    network: {
+      [`GET ${directoryUrl}`]: { body: directory },
+      [`GET ${workspaceUrl}`]: () => {
+        loads++;
+        return { body: { id: "workspace", name: "移动端", project: "yi-code", sessions } };
+      },
+      [`GET ${workspaceUrl}/sessions/answer`]: { body: { ...sessions[2], messages: [] } },
+    },
+  });
+  await app.waitFor("移动端");
+  await app.press("label:移动端");
+  await app.waitFor("id:session-search");
+  await app.press("label:进行中");
+  expect(app.shows("构建检查")).toBe(true);
+  expect(app.shows("确认方案")).toBe(false);
+  sessions[0].status = "ready";
+  await app.wait(15100);
+  await app.waitFor("没有匹配的会话");
+  expect(loads).toBe(2);
+  await app.setLifecycle("background");
+  await app.wait(32000);
+  expect(loads).toBe(2);
+  await app.setLifecycle("active");
+  await app.waitUntil(() => loads === 3);
+  await app.press("label:待处理");
+  for (const title of ["发布检查", "确认方案", "安装失败"]) expect(app.shows(title)).toBe(true);
+  await app.type("id:session-search", "pi");
+  expect(app.shows("发布检查")).toBe(false);
+  await app.press("确认方案");
+  await app.waitFor("请在电脑端回答智能体的提问。");
+  await app.wait(16000);
+  expect(loads).toBe(3);
+  await app.press("label:返回会话列表");
+  expect(app.value("id:session-search")).toBe("pi");
+  await app.press("label:未读");
+  await app.press("label:清除筛选");
+  await app.type("id:session-search", "审核");
+  await app.waitFor("审核结果");
+  expect(app.shows("确认方案")).toBe(false);
+});
+
+test("助手回复渲染 Markdown，复制保留原文，后台暂停会话轮询", async () => {
+  const text = "## 验证报告\n\n**通过**\n\n```js\nconst value = 7;\n```\n\n[查看详情](https://example.com/report)";
+  let reads = 0;
+  const app = await open("./main.tsx", {
+    clock: {},
+    storage: { workbenchAccess: JSON.stringify({ origin, token: "valid" }) },
+    network: {
+      [`GET ${directoryUrl}`]: { body: directory },
+      [`GET ${workspaceUrl}`]: { body: { id: "workspace", name: "移动端", project: "yi-code", sessions: [session] } },
+      [`GET ${workspaceUrl}/sessions/${session.id}`]: () => {
+        reads++;
+        return { body: { ...session, messages: [{ role: "assistant", text, truncated: false }] } };
+      },
+    },
+  });
+  await app.waitFor("移动端");
+  await app.press("label:移动端");
+  await app.press(session.name);
+  await app.waitFor("验证报告");
+  await app.press("label:复制回复");
+  await app.waitFor("已复制");
+  expect(app.clipboard()).toBe(text);
+  await app.press("label:复制代码");
+  expect(app.clipboard()?.trim()).toBe("const value = 7;");
+  await app.setLifecycle("background");
+  await app.wait(10000);
+  expect(reads).toBe(1);
+  await app.setLifecycle("active");
+  await app.waitUntil(() => reads === 2);
+});
+
 test("配对后首次目录加载失败可以直接重试", async () => {
   let reads = 0;
   const app = await open("./main.tsx", {
