@@ -1,0 +1,4 @@
+/.nsh/
+/src/.nsh/
+/target/
+/gateway/node_modules/

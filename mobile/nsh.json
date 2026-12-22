@@ -1,0 +1,26 @@
+{
+  "name": "yi-code",
+  "id": "io.github.yizixu.yicode",
+  "version": "0.1.0",
+  "build": 1,
+  "nsh": "=0.9.0",
+  "entry": "src/main.tsx",
+  "icon": "icon.png",
+  "capabilities": {
+    "network": { "hosts": ["*"] },
+    "clipboard": true,
+    "statusBar": true,
+    "host": ["pair.startup", "pair.scan"]
+  },
+  "web": {
+    "host": "./host.js"
+  },
+  "android": {
+    "targetSdk": 36
+  },
+  "ios": {
+    "infoPlist": {
+      "NSLocalNetworkUsageDescription": "用于连接你选择的局域网 yi-code 工作台，发送会话消息并接收回复。"
+    }
+  }
+}

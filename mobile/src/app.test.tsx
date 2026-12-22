@@ -1,0 +1,315 @@
+import { expect, open, test } from "nsh/test";
+
+const origin = "https://desktop.test";
+const directoryUrl = `${origin}/v1/workspaces`;
+const workspaceUrl = `${directoryUrl}/workspace`;
+const directory = { projects: [{ name: "yi-code", workspaces: [{ id: "workspace", name: "移动端" }] }] };
+const session = { id: "chat-0123456789abcdef0123456789abcdef", name: "构建检查", agent: "Codex", status: "ready" };
+
+test("鉴权失败后重新连接，创建会话并轮询到回复，断开时清除令牌", async () => {
+  const workspace = { id: "workspace", name: "移动端", project: "yi-code", sessions: [] as typeof session[] };
+  const messages: { role: string; text: string; truncated: boolean }[] = [];
+  let reads = 0;
+  const app = await open("./main.tsx", {
+    network: {
+      [`GET ${directoryUrl}`]: (request) => request.headers.authorization === "Bearer valid"
+        ? { body: directory }
+        : { status: 401, body: { error: "令牌已失效" } },
+      [`GET ${workspaceUrl}`]: () => ({ body: workspace }),
+      [`POST ${workspaceUrl}/sessions`]: (request) => {
+        if (!request.body) throw new Error("缺少首条消息");
+        workspace.sessions.push(session);
+        messages.push({ role: "user", text: JSON.parse(request.body).text, truncated: false });
+        return { status: 201, body: { id: session.id } };
+      },
+      [`GET ${workspaceUrl}/sessions/${session.id}`]: () => {
+        if (++reads === 2) messages.push({ role: "assistant", text: "构建成功", truncated: false });
+        return { body: { ...session, messages } };
+      },
+    },
+  });
+
+  await app.type("id:workspace-address", origin);
+  await app.type("id:access-token", "expired");
+  await app.press("label:连接工作台");
+  await app.waitFor("令牌已失效");
+  await app.clear("id:access-token");
+  await app.type("id:access-token", "valid");
+  await app.press("label:连接工作台");
+  await app.waitFor("项目与工作区");
+  await app.press("label:移动端");
+  await app.waitFor("还没有会话");
+  await app.press("label:新建 Codex 会话");
+  await app.type("id:message-input", "检查构建");
+  await app.press("label:创建并发送");
+  await app.waitFor("检查构建");
+  await app.waitFor("构建成功");
+  await app.press("label:返回会话列表");
+  await app.waitFor(session.name);
+  await app.press("label:断开连接");
+  await app.waitFor("id:access-token");
+  expect(app.value("id:access-token")).toBe("");
+});
+
+test("续聊发送失败保留原文，手动重试成功才清空草稿", async () => {
+  let attempts = 0;
+  const app = await open("./main.tsx", {
+    network: {
+      [`GET ${directoryUrl}`]: { body: directory },
+      [`GET ${workspaceUrl}`]: { body: { id: "workspace", name: "移动端", project: "yi-code", sessions: [session] } },
+      [`GET ${workspaceUrl}/sessions/${session.id}`]: { body: { ...session, messages: [] } },
+      [`POST ${workspaceUrl}/sessions/${session.id}/messages`]: () => ++attempts === 1
+        ? { status: 503, body: { error: "工作台正忙" } }
+        : { body: { state: "submitted" } },
+    },
+  });
+  await app.type("id:workspace-address", origin);
+  await app.type("id:access-token", "valid");
+  await app.press("label:连接工作台");
+  await app.waitFor("项目与工作区");
+  await app.press("label:移动端");
+  await app.waitFor(session.name);
+  await app.press(session.name);
+  await app.type("id:message-input", "继续验证");
+  await app.press("label:发送消息");
+  await app.waitFor("发送失败 · 工作台正忙");
+  expect(app.value("id:message-input")).toBe("继续验证");
+  await app.press("label:发送消息");
+  await app.waitUntil(() => app.value("id:message-input") === "");
+  expect(attempts).toBe(2);
+});
+
+const pairCode = "a".repeat(43);
+const pairToken = "b".repeat(43);
+const pairLink = `${origin}/#pair=${pairCode}`;
+const pairedDirectory = { projects: [{ name: "yi-code", workspaces: [{ id: "workspace", name: "已配对工作区" }] }] };
+
+test("粘贴配对链接兑换令牌并自动连接，断开后清除连接", async () => {
+  const app = await open("./main.tsx", {
+    clipboard: pairLink,
+    network: {
+      [`POST ${origin}/v1/pair`]: (request) => {
+        expect(request.headers["content-type"]).toBe("application/json");
+        expect(request.headers.authorization).toBe(undefined);
+        expect(JSON.parse(request.body!)).toEqual({ code: pairCode });
+        return { body: { token: pairToken } };
+      },
+      [`GET ${directoryUrl}`]: (request) => {
+        expect(request.headers.authorization).toBe(`Bearer ${pairToken}`);
+        return { body: pairedDirectory };
+      },
+    },
+  });
+  await app.press("label:粘贴配对链接");
+  await app.waitFor("已配对工作区");
+  expect(app.requests().map((request) => request.url)).toEqual([`${origin}/v1/pair`, directoryUrl]);
+  await app.press("label:断开连接");
+  await app.waitFor("id:access-token");
+  expect(app.value("id:access-token")).toBe("");
+  expect(app.value("id:workspace-address")).toBe("");
+});
+
+test("工作台地址框输入完整配对链接后自动连接", async () => {
+  const app = await open("./main.tsx", {
+    network: {
+      [`POST ${origin}/v1/pair`]: { body: { token: pairToken } },
+      [`GET ${directoryUrl}`]: { body: pairedDirectory },
+    },
+  });
+  await app.type("id:workspace-address", pairLink);
+  await app.waitFor("已配对工作区");
+  expect(app.requests().length).toBe(2);
+});
+
+test("配对拒绝 HTTP、路径、查询参数、用户信息及无效的一次性码", async () => {
+  for (const link of [
+    `http://localhost/#pair=${pairCode}`,
+    `${origin}/other#pair=${pairCode}`,
+    `${origin}/?x=1#pair=${pairCode}`,
+    `https://user@desktop.test/#pair=${pairCode}`,
+    `${origin}/#pair=${pairCode}=`,
+  ]) {
+    const app = await open("./main.tsx", { clipboard: link, network: {} });
+    await app.press("label:粘贴配对链接");
+    await app.waitFor(link.includes("user@")
+      ? "请输入有效的服务器地址，只填写协议、主机和可选端口。"
+      : "配对链接无效，请扫描或粘贴完整的 HTTPS 配对链接。");
+    expect(app.requests().length).toBe(0);
+  }
+});
+
+test("配对拒绝重定向及无效令牌，失败后仍可手动连接", async () => {
+  for (const response of [
+    { status: 307, headers: { location: "https://other.test/v1/pair" } },
+    { status: 401, body: { error: "配对码已使用" } },
+    { body: { token: "bad" } },
+  ]) {
+    const app = await open("./main.tsx", {
+      clipboard: pairLink,
+      network: {
+        [`POST ${origin}/v1/pair`]: response,
+        [`GET ${directoryUrl}`]: { body: pairedDirectory },
+      },
+    });
+    await app.press("label:粘贴配对链接");
+    await app.waitFor(response.status ? "配对失败，请获取新的二维码或配对链接后重试。" : "服务器返回的配对令牌无效，请重新配对。");
+    expect(app.requests().map((request) => request.url)).toEqual([`${origin}/v1/pair`]);
+    await app.type("id:workspace-address", origin);
+    await app.type("id:access-token", "valid");
+    await app.press("label:连接工作台");
+    await app.waitFor("已配对工作区");
+  }
+});
+
+test("项目分组搜索、工作区加载重试、当前标记和目录刷新", async () => {
+  const projects = { projects: [
+    { name: "yi-code", workspaces: [{ id: "workspace", name: "移动端" }, { id: "desktop", name: "桌面端" }] },
+    { name: "空项目", workspaces: [] },
+    { name: "临时项目", workspaces: [{ id: "scratch", name: "临时工作区" }] },
+  ] };
+  let directoryReads = 0;
+  let workspaceReads = 0;
+  const app = await open("./main.tsx", {
+    network: {
+      [`GET ${directoryUrl}`]: () => {
+        directoryReads++;
+        if (directoryReads === 2) return { status: 503, body: { error: "目录暂不可用" } };
+        return { body: directoryReads === 1 ? projects : { projects: [] } };
+      },
+      [`GET ${workspaceUrl}`]: () => ++workspaceReads === 1
+        ? { status: 503, body: { error: "工作区暂不可用" } }
+        : { body: { id: "workspace", name: "移动端", project: "yi-code", sessions: [] } },
+    },
+  });
+  await app.type("id:workspace-address", origin);
+  await app.type("id:access-token", "valid");
+  await app.press("label:连接工作台");
+  await app.waitFor("项目与工作区");
+  await app.waitFor("暂无工作区");
+  await app.type("id:workspace-search", "YI-CODE");
+  await app.waitFor("桌面端");
+  expect(app.shows("空项目")).toBe(false);
+  await app.clear("id:workspace-search");
+  await app.type("id:workspace-search", "不存在");
+  await app.waitFor("没有匹配的项目或工作区");
+  await app.clear("id:workspace-search");
+  await app.type("id:workspace-search", "移动端");
+  await app.waitFor("移动端");
+  expect(app.shows("桌面端")).toBe(false);
+  await app.press("label:移动端");
+  await app.waitFor("加载失败 · 工作区暂不可用");
+  expect(app.enabled("label:新建 Codex 会话")).toBe(false);
+  await app.press("label:刷新工作区");
+  await app.waitFor("还没有会话");
+  await app.press("label:切换工作区");
+  await app.waitFor("当前工作区");
+  expect(app.value("id:workspace-search")).toBe("移动端");
+  await app.press("label:刷新目录");
+  await app.waitFor("加载失败 · 目录暂不可用");
+  expect(app.shows("移动端")).toBe(true);
+  await app.clear("id:workspace-search");
+  await app.press("label:刷新目录");
+  await app.waitFor("还没有项目");
+});
+
+test("配对后首次目录加载失败可以直接重试", async () => {
+  let reads = 0;
+  const app = await open("./main.tsx", {
+    clipboard: pairLink,
+    network: {
+      [`POST ${origin}/v1/pair`]: { body: { token: pairToken } },
+      [`GET ${directoryUrl}`]: () => ++reads === 1
+        ? { status: 503, body: { error: "目录加载失败" } }
+        : { body: pairedDirectory },
+    },
+  });
+  await app.press("label:粘贴配对链接");
+  await app.waitFor("加载失败 · 目录加载失败");
+  await app.press("label:刷新目录");
+  await app.waitFor("已配对工作区");
+  expect(app.requests().map((request) => request.url)).toEqual([`${origin}/v1/pair`, directoryUrl, directoryUrl]);
+});
+
+test("切区后迟到的工作区响应无效，返回目录保留当前标记", async () => {
+  const other = { id: "other", name: "第二工作区", project: "yi-code", sessions: [] };
+  const app = await open("./main.tsx", {
+    clock: {},
+    network: {
+      [`GET ${directoryUrl}`]: { body: { projects: [{ name: "yi-code", workspaces: [directory.projects[0].workspaces[0], other] }] } },
+      [`GET ${workspaceUrl}`]: { delay: 4000, body: { id: "workspace", name: "移动端", project: "yi-code", sessions: [session] } },
+      [`GET ${directoryUrl}/other`]: { body: other },
+    },
+  });
+  await app.type("id:workspace-address", origin);
+  await app.type("id:access-token", "valid");
+  await app.press("label:连接工作台");
+  await app.waitFor("移动端");
+  await app.press("label:移动端");
+  await app.waitFor("正在加载工作区…");
+  await app.back();
+  await app.press("label:第二工作区");
+  await app.waitFor("还没有会话");
+  await app.wait(4500);
+  expect(app.shows(session.name)).toBe(false);
+  await app.press("label:切换工作区");
+  await app.waitFor("label:第二工作区，当前工作区");
+  expect(app.shows("label:移动端，当前工作区")).toBe(false);
+});
+
+test("跨工作区隔离新建和续聊草稿，迟到的创建结果不会进入另一区的会话", async () => {
+  const wid = "other/二";
+  const otherUrl = `${directoryUrl}/${encodeURIComponent(wid)}`;
+  const other = { id: wid, name: "第二工作区", project: "yi-code", sessions: [session] };
+  const first = { id: "workspace", name: "移动端", project: "yi-code", sessions: [session] };
+  const app = await open("./main.tsx", {
+    clock: {},
+    network: {
+      [`GET ${directoryUrl}`]: { body: { projects: [{ name: "yi-code", workspaces: [first, other] }] } },
+      [`GET ${workspaceUrl}`]: { body: first },
+      [`GET ${otherUrl}`]: { body: other },
+      [`GET ${workspaceUrl}/sessions/${session.id}`]: { body: { ...session, messages: [{ role: "assistant", text: "第一工作区消息", truncated: false }] } },
+      [`GET ${otherUrl}/sessions/${session.id}`]: { body: { ...session, messages: [{ role: "assistant", text: "第二工作区消息", truncated: false }] } },
+      [`POST ${workspaceUrl}/sessions`]: { delay: 4000, status: 201, body: { id: "created-first" } },
+      [`POST ${otherUrl}/sessions/${session.id}/messages`]: { body: { state: "submitted" } },
+    },
+  });
+  await app.type("id:workspace-address", origin);
+  await app.type("id:access-token", "valid");
+  await app.press("label:连接工作台");
+  await app.waitFor("移动端");
+  await app.press("label:移动端");
+  await app.waitFor(session.name);
+  await app.press(session.name);
+  await app.waitFor("第一工作区消息");
+  await app.type("id:message-input", "第一工作区续聊草稿");
+  await app.press("label:返回会话列表");
+  await app.press("label:新建 Codex 会话");
+  await app.type("id:message-input", "第一工作区首条消息");
+  await app.press("label:创建并发送");
+  await app.press("label:返回会话列表");
+  await app.press("label:切换工作区");
+  await app.press("label:第二工作区");
+  await app.waitFor(session.name);
+  await app.press("label:新建 Codex 会话");
+  expect(app.value("id:message-input")).toBe("");
+  await app.type("id:message-input", "第二工作区首条草稿");
+  await app.wait(4500);
+  expect(app.value("id:message-input")).toBe("第二工作区首条草稿");
+  expect(app.shows("label:创建并发送")).toBe(true);
+  await app.press("label:返回会话列表");
+  await app.press(session.name);
+  await app.waitFor("第二工作区消息");
+  expect(app.value("id:message-input")).toBe("");
+  await app.type("id:message-input", "发送到第二工作区");
+  await app.press("label:发送消息");
+  await app.waitUntil(() => app.value("id:message-input") === "");
+  await app.press("label:返回会话列表");
+  await app.press("label:切换工作区");
+  await app.press("label:移动端");
+  await app.waitFor(session.name);
+  await app.press(session.name);
+  await app.waitFor("第一工作区消息");
+  expect(app.value("id:message-input")).toBe("第一工作区续聊草稿");
+  const posts = app.requests().filter((request) => request.method === "POST");
+  expect(posts.map((request) => request.url)).toEqual([`${workspaceUrl}/sessions`, `${otherUrl}/sessions/${session.id}/messages`]);
+});

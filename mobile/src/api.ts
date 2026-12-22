@@ -1,0 +1,222 @@
+export type Session = {
+  id: string;
+  name: string;
+  agent: string;
+  status: string;
+};
+
+export type Workspace = {
+  id: string;
+  name: string;
+  project: string;
+  sessions: Session[];
+};
+
+export type WorkspaceEntry = Pick<Workspace, "id" | "name">;
+export type Project = { name: string; workspaces: WorkspaceEntry[] };
+
+type Message = {
+  role: "user" | "assistant";
+  text: string;
+  truncated: boolean;
+};
+
+export type Conversation = Session & { messages: Message[] };
+
+export type Client = {
+  projects(): Promise<Project[]>;
+  workspace(wid: string): Promise<Workspace>;
+  read(wid: string, id: string): Promise<Conversation>;
+  create(wid: string, text: string): Promise<{ id: string }>;
+  send(wid: string, id: string, text: string): Promise<{ state: string }>;
+};
+
+const REQUEST_TIMEOUT_MS = 15_000;
+const PAIR_SECRET = /^[A-Za-z0-9_-]{43}$/;
+
+function parseOrigin(address: string): string {
+  const invalidAddress = "请输入有效的服务器地址，只填写协议、主机和可选端口。";
+  if (typeof address !== "string") throw new Error(invalidAddress);
+  const match = /^https?:\/\/(\[[0-9a-f:.]+\]|[a-z0-9.-]+)(?::[0-9]{1,5})?\/?$/i.exec(address);
+  if (!match) throw new Error(invalidAddress);
+
+  let url: URL;
+  try {
+    url = new URL(address);
+  } catch {
+    throw new Error(invalidAddress);
+  }
+
+  const host = match[1].toLowerCase();
+  // URL 会把缩写、八进制和十六进制 IPv4 转成普通点分十进制。
+  if (!host.startsWith("[") && (host !== url.hostname || /^\.|\.\.|\.$/.test(host))) {
+    throw new Error(invalidAddress);
+  }
+  const loopback = host === "localhost" || url.hostname === "[::1]" || /^127\.(?:\d+\.){2}\d+$/.test(host);
+  if (url.protocol !== "https:" && !loopback) {
+    throw new Error("服务器地址必须使用 HTTPS，本机回环测试可使用 HTTP。");
+  }
+  return url.origin;
+}
+
+function workspacePath(wid: string): string {
+  if (!wid || wid === "." || wid === "..") throw new Error("无效的工作区 ID。");
+  return `/v1/workspaces/${encodeURIComponent(wid)}`;
+}
+
+function sessionPath(wid: string, id: string): string {
+  // URL 解析时会消去点路径段，不能用作会话 ID。
+  if (!id || id === "." || id === "..") throw new Error("无效的会话 ID。");
+  return `${workspacePath(wid)}/sessions/${encodeURIComponent(id)}`;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isWorkspaceEntry(value: unknown): value is WorkspaceEntry {
+  return isRecord(value) && typeof value.id === "string" && typeof value.name === "string";
+}
+
+function isProject(value: unknown): value is Project {
+  return isRecord(value) && typeof value.name === "string"
+    && Array.isArray(value.workspaces) && value.workspaces.every(isWorkspaceEntry);
+}
+
+function isSession(value: unknown): value is Session {
+  return isRecord(value) && typeof value.id === "string" && typeof value.name === "string"
+    && typeof value.agent === "string" && typeof value.status === "string";
+}
+
+function isMessage(value: unknown): value is Message {
+  return isRecord(value) && (value.role === "user" || value.role === "assistant")
+    && typeof value.text === "string" && typeof value.truncated === "boolean";
+}
+
+export async function pair(link: string): Promise<Client> {
+  // The fragment is never part of an HTTP request. Only the code goes in the POST body.
+  const match = /^https:\/\/([^/?#]+)\/#pair=([A-Za-z0-9_-]{43})$/.exec(link);
+  if (!match || match[0] !== link) throw new Error("配对链接无效，请扫描或粘贴完整的 HTTPS 配对链接。");
+  const origin = parseOrigin(`https://${match[1]}`);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  let data: unknown;
+  try {
+    const response = await fetch(`${origin}/v1/pair`, {
+      method: "POST",
+      headers: { Accept: "application/json", "Content-Type": "application/json" },
+      body: JSON.stringify({ code: match[2] }),
+      redirect: "error",
+      credentials: "omit",
+      cache: "no-store",
+      signal: controller.signal,
+    });
+    if (!response.ok) throw new Error("pair rejected");
+    data = await response.json();
+  } catch {
+    // A failed or timed out exchange may already have consumed the one-time code.
+    throw new Error("配对失败，请获取新的二维码或配对链接后重试。");
+  } finally {
+    clearTimeout(timer);
+  }
+  if (!isRecord(data) || typeof data.token !== "string" || data.token.length !== 43 || !PAIR_SECRET.test(data.token)) {
+    throw new Error("服务器返回的配对令牌无效，请重新配对。");
+  }
+  return connect(origin, data.token);
+}
+
+export function connect(address: string, token: string): Client {
+  const origin = parseOrigin(address);
+  if (typeof token !== "string" || !/^[A-Za-z0-9._~+/-]+=*$/.test(token)) {
+    throw new Error("请输入有效的访问令牌。");
+  }
+
+  async function request(path: string, payload?: { text: string }): Promise<unknown> {
+    const headers: Record<string, string> = {
+      Accept: "application/json",
+      Authorization: `Bearer ${token}`,
+    };
+    if (payload) headers["Content-Type"] = "application/json";
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    let response: Response;
+    let body: string;
+    try {
+      response = await fetch(`${origin}${path}`, {
+        method: payload ? "POST" : "GET",
+        headers,
+        body: payload ? JSON.stringify(payload) : undefined,
+        redirect: "error",
+        credentials: "omit",
+        cache: "no-store",
+        signal: controller.signal,
+      });
+      body = await response.text();
+    } catch (error) {
+      if (controller.signal.aborted) {
+        throw new Error(payload ? "请求超时，提交结果未知，请先刷新确认。" : "请求超时，请稍后重试。");
+      }
+      if (error instanceof Error && "code" in error && error.code === "ERR_ACCESS_DENIED") {
+        throw new Error("应用的网络权限未放行此服务器。");
+      }
+      if (payload) throw new Error("网络请求失败，提交结果未知，请先刷新确认。");
+      throw new Error("无法连接服务器或读取响应，请检查网络和服务器地址。");
+    } finally {
+      clearTimeout(timer);
+    }
+
+    let data: unknown;
+    try {
+      data = JSON.parse(body);
+    } catch {
+      if (response.ok) throw new Error("服务器返回的内容不是有效的 JSON。");
+    }
+    if (!response.ok) {
+      const message = isRecord(data) && typeof data.error === "string" && data.error.trim();
+      throw new Error(message || `请求失败（HTTP ${response.status}）。`);
+    }
+    return data;
+  }
+
+  return {
+    async projects() {
+      const data = await request("/v1/workspaces");
+      if (!isRecord(data) || !Array.isArray(data.projects) || !data.projects.every(isProject)) {
+        throw new Error("服务器返回的项目与工作区目录格式无效。");
+      }
+      return data.projects;
+    },
+    async workspace(wid) {
+      const data = await request(workspacePath(wid));
+      if (!isRecord(data) || typeof data.id !== "string" || typeof data.name !== "string"
+        || typeof data.project !== "string" || !Array.isArray(data.sessions) || !data.sessions.every(isSession)) {
+        throw new Error("服务器返回的工作区数据格式无效。");
+      }
+      if (data.id !== wid) throw new Error("工作台返回了不同的工作区。");
+      return { id: data.id, name: data.name, project: data.project, sessions: data.sessions };
+    },
+    async read(wid, id) {
+      const data = await request(sessionPath(wid, id));
+      const messages = isRecord(data) ? data.messages : undefined;
+      if (!isSession(data) || !Array.isArray(messages) || !messages.every(isMessage)) {
+        throw new Error("服务器返回的会话数据格式无效。");
+      }
+      return { id: data.id, name: data.name, agent: data.agent, status: data.status, messages };
+    },
+    async create(wid, text) {
+      const data = await request(`${workspacePath(wid)}/sessions`, { text });
+      if (!isRecord(data) || typeof data.id !== "string") {
+        throw new Error("服务器返回的会话 ID 格式无效。");
+      }
+      return { id: data.id };
+    },
+    async send(wid, id, text) {
+      const data = await request(`${sessionPath(wid, id)}/messages`, { text });
+      if (!isRecord(data) || typeof data.state !== "string") {
+        throw new Error("服务器返回的消息状态格式无效。");
+      }
+      return { state: data.state };
+    },
+  };
+}

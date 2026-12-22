@@ -13,6 +13,7 @@ use gpui::component::{
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, io::Write, path::Path};
 
+mod mobile;
 mod pi_relays;
 mod providers;
 mod updates;
@@ -27,6 +28,7 @@ enum Page {
     Appearance,
     Notifications,
     Providers,
+    Mobile,
     Shortcuts,
     About,
 }
@@ -844,6 +846,7 @@ impl Workspace {
                                     (Page::Appearance, "外观", IconName::Palette),
                                     (Page::Notifications, "通知", IconName::Bell),
                                     (Page::Providers, "供应商", IconName::Cable),
+                                    (Page::Mobile, "移动端设备连接", IconName::Smartphone),
                                     (Page::Shortcuts, "快捷键", IconName::Keyboard),
                                     (Page::About, "关于", IconName::Info),
                                 ]
@@ -939,6 +942,7 @@ impl Workspace {
                                             Page::Appearance => self.appearance_options(cx),
                                             Page::Notifications => self.notification_options(cx),
                                             Page::Providers => self.provider_options(window, cx),
+                                            Page::Mobile => mobile::page(window, cx),
                                             Page::Shortcuts => self.shortcuts_options(cx),
                                             Page::About => self.about(cx),
                                         }),

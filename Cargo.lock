@@ -9920,6 +9920,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
+ "ureq",
  "url",
  "uuid",
  "webview2-com",

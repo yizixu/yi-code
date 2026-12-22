@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>yi-code · 手机配对</title>
+<style>
+  * { box-sizing: border-box }
+  body { margin: 0; background: #f5f7fb; color: #142035; font: 15px/1.6 system-ui, sans-serif }
+  main { max-width: 440px; margin: 5vh auto; padding: 24px; text-align: center }
+  b { font-size: 20px; letter-spacing: -.6px }
+  b::before { content: '/'; color: #145fe8; margin-right: 8px; font-size: 26px }
+  h1 { font-size: 27px; margin: 20px 0 4px }
+  p { color: #526178; margin: 6px 0 14px; overflow-wrap: anywhere }
+  img { width: 270px; max-width: 100%; background: white; border-radius: 18px }
+  button { cursor: pointer; color: #155ac9; background: transparent; font: inherit; border: 0; padding: 9px 12px; border-radius: 10px }
+  #generate { background: #145fe8; color: white; min-width: 180px }
+  button:hover { filter: brightness(.85) }
+  details { text-align: left; margin-top: 24px; padding: 14px 0; border-block: 1px solid #dce2ec }
+  summary { cursor: pointer }
+  code { display: block; user-select: all; overflow-wrap: anywhere; color: #142035 }
+  footer { margin-top: 14px; font-size: 13px; color: #526178 }
+</style>
+<main>
+  <b>yi-code</b>
+  <h1>扫码连接工作台</h1>
+  <p id="workspace"></p>
+  <p>授权后可查看会话、新建会话和发送消息。</p>
+  <img id="qr" alt="一次性配对二维码" hidden>
+  <p id="notice" role="status">正在生成二维码…</p>
+  <button id="generate">刷新二维码</button>
+  <details>
+    <summary>手动输入地址和令牌</summary>
+    <p>工作台地址<code id="address"></code></p>
+    <button id="manual">生成访问令牌</button>
+    <code id="token"></code>
+  </details>
+  <footer>令牌有效期 8 小时 · <span id="active"></span><button id="revoke">撤销全部授权</button></footer>
+</main>
+<script>
+  const element = id => document.getElementById(id);
+  let expires = 0;
+  let busy = false;
+  async function update(action) {
+    if (busy) return;
+    busy = true;
+    try {
+      const response = await fetch('/' + action, { method: 'POST', headers: { 'X-Yi-Local': '1' } });
+      if (!response.ok) throw new Error();
+      const data = await response.json();
+      element('workspace').textContent = data.workspace + (data.online ? ' · 请用手机相机或 yi-code 扫码' : ' · 正在连接云端，请稍候');
+      element('address').textContent = data.origin;
+      element('active').textContent = data.active + ' 个有效令牌';
+      if (data.image) {
+        expires = data.expires;
+        element('qr').src = data.image;
+      }
+      if (data.token) element('token').textContent = data.token;
+      if (action === 'revoke') {
+        element('token').textContent = '';
+        element('notice').textContent = '全部授权已撤销';
+      } else if (expires) {
+        const seconds = Math.ceil((expires - Date.now()) / 1000);
+        if (seconds <= 0) element('notice').textContent = '二维码已过期，请刷新';
+        else if (data.expires !== expires) element('notice').textContent = '二维码已使用或已更新';
+        else element('notice').textContent = `仅可使用一次，${seconds} 秒后过期`;
+      }
+      element('qr').hidden = !data.online;
+      if (data.expires !== expires || expires <= Date.now()) {
+        expires = 0;
+        element('qr').hidden = true;
+        element('qr').removeAttribute('src');
+      }
+    } catch {
+      element('notice').textContent = '本机网关不可用，请重新启动网关并刷新页面';
+      element('qr').hidden = true;
+      element('token').textContent = '';
+    } finally {
+      busy = false;
+    }
+  }
+  element('generate').onclick = () => update('generate');
+  element('manual').onclick = () => update('token');
+  element('revoke').onclick = () => update('revoke');
+  update('generate');
+  setInterval(() => { if (!document.hidden) update('status'); }, 1000);
+</script>
+</html>

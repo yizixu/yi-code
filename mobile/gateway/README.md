@@ -1,0 +1,42 @@
+# yi-code 移动端网关
+
+网关通过 `yi.exe` 连接正在运行的 Windows 工作台。[手机配对步骤](../README.md#扫码连接工作台)
+
+## SSH 桥接网关
+
+云端 HTTPS 站点的根目录提供 `nsh package --target web -o .nsh/out/web` 生成的 `mobile/.nsh/out/web/yi-code/`。反向代理将 `/v1/*` 原样转发到云主机的 `127.0.0.1:18787`，保留 Authorization，禁止缓存。云主机需要 Bash 和允许反向转发的 SSH 服务。电脑使用 Node.js 22+ 和 OpenSSH，事先确认 `ssh gcp` 可以免交互登录自己的云主机。以下命令在 `mobile/` 运行，示例地址替换为实际公网 HTTPS 源。
+
+```powershell
+npm ci --prefix gateway
+$yi = "$env:LOCALAPPDATA\Programs\yi-code\yi.exe"
+node gateway/bridge.mjs --yi $yi --all-workspaces --ssh gcp --origin https://dev.example.com:8443
+```
+
+`--all-workspaces` 开放工作台的全部项目、工作区和独立对话，包含运行期间新增的工作区。若只授权一个工作区，用 `& $yi workspace list --json` 获取 ID，将 `--all-workspaces` 换成 `--workspace '工作区ID'`。两种模式都允许查看、新建会话和发送消息。
+
+电脑上的 `127.0.0.1:8787` 提供业务接口，SSH 将云端回环端口转发到这里。`127.0.0.1:8788` 单独提供本机二维码和授权管理。SSH 隧道断线会自动重连。重启网关后需重新扫码。工作台使用自定义数据目录时，先在启动终端设置同一个 `YI_CODE_DATA_DIR`。
+
+## HTTP 接口
+
+二维码是 `https://主机:端口/#pair=一次性码`，片段由客户端读取并清除。桥接网关的配对接口只校验一次性码，其余业务请求使用 `Authorization: Bearer <令牌>`。ArkWeb 可以先发送跨域 `OPTIONS` 预检。POST 使用 `Content-Type: application/json`，请求体上限为 64 KiB。错误响应使用 HTTP 4xx 或 5xx，响应体为 `{"error":"中文错误说明"}`。
+
+| 方法和路径 | 请求体 | 状态和响应体 |
+| --- | --- | --- |
+| `POST /v1/pair` | `{code}` | `200` `{token}`，过期或重复兑换返回 `401` |
+| `GET /v1/workspaces` | 无 | `200` `{projects:[{name,workspaces:[{id,name}]}]}` |
+| `GET /v1/workspaces/:wid` | 无 | `200` `{id,name,project,sessions:[{id,name,agent,status}]}` |
+| `GET /v1/workspaces/:wid/sessions/:id` | 无 | `200` `{id,name,agent,status,messages:[{role,text,truncated}]}` |
+| `POST /v1/workspaces/:wid/sessions` | `{text}` | `201` `{id}` |
+| `POST /v1/workspaces/:wid/sessions/:id/messages` | `{text}` | `200` `{state}` |
+
+目录使用工作台的项目显示名和工作区顺序，独立对话单列在「未关联项目」。`:wid` 取自目录中的工作区 ID。会话列表排除归档会话，详情和发送都按指定工作区的最新会话列表核验 ID。`status`、`agent` 和发送回执的 `state` 沿用 CLI 的字符串。新建接口在指定工作区创建 Codex 会话并递交首条消息。
+
+详情按时间顺序返回最近 60 条用户与助手消息，`role` 为 `user` 或 `assistant`。`truncated` 标记 CLI 是否截断了该条消息。历史尚未加载时，网关会后台连接会话并短暂等待。详情中的 `status` 取自本次请求核验归属时的列表，后续请求会重新获取。
+
+## 测试
+
+```powershell
+node --test mobile/gateway/*.test.mjs
+```
+
+测试覆盖鉴权、ArkWeb 预检、工作区隔离、历史加载、请求体限制、新建和发送。测试使用 CLI 替身，发送流程会检查消息只通过临时文件交给 CLI 以及文件已清理。

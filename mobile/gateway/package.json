@@ -1,0 +1,7 @@
+{
+  "name": "yi-code-mobile-gateway",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "dependencies": { "qrcode": "1.5.4" }
+}

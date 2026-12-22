@@ -1,0 +1,10 @@
+/.hvigor/
+/.idea/
+/.nsh-sync/
+/AppScope/resources/base/media/app_icon.png
+/build/
+/entry/build/
+/entry/src/main/resources/rawfile/nsh-web/
+local.properties
+oh_modules/
+node_modules/

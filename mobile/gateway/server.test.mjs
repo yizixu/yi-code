@@ -1,0 +1,337 @@
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { access, readFile } from 'node:fs/promises';
+import { request } from 'node:http';
+import { dirname } from 'node:path';
+import { test } from 'node:test';
+import { createGateway, parseOptions } from './server.mjs';
+import { createYiClient } from './yi.mjs';
+
+const workspace = 'test-workspace';
+const areaPath = `/v1/workspaces/${workspace}`;
+const sessionsPath = `${areaPath}/sessions`;
+const id = `chat-${'1'.repeat(32)}`;
+const foreignId = `chat-${'2'.repeat(32)}`;
+const archivedId = `chat-${'3'.repeat(32)}`;
+const newId = `chat-${'4'.repeat(32)}`;
+const missingId = `chat-${'5'.repeat(32)}`;
+const botId = `bot-${'6'.repeat(32)}`;
+const token = 'A'.repeat(43);
+const authorization = `Bearer ${token}`;
+const info = { id: workspace, name: '移动端', project: 'D:\\code\\yi-code', directory: '不返回此字段' };
+const own = { id, name: '本区会话', agent: 'Codex', status: 'awaiting_answer', workspace_id: workspace };
+const bot = { ...own, id: botId, name: '本区 Bot', agent: 'OpenCode', status: 'ready' };
+const foreign = { ...own, id: foreignId, name: '外区会话', workspace_id: 'other-workspace' };
+const archived = { ...own, id: archivedId, status: 'archived' };
+
+function rejectCli(error) {
+  throw Object.assign(new Error('应忽略的子进程错误详情'), {
+    code: 1,
+    stdout: JSON.stringify({ ok: false, error }),
+  });
+}
+
+async function setup(t, override, scope = { workspace }) {
+  const calls = [];
+  const files = [];
+  const client = createYiClient({ yi: 'test-yi.exe', ...scope, async run(exe, args, options) {
+    assert.equal(exe, 'test-yi.exe');
+    assert.equal(args[0], '--json');
+    assert.equal(options.shell, false);
+    assert.equal(options.windowsHide, true);
+    assert.ok(Object.keys(options.env).every((name) => !/^YI_CODE_(SESSION|WORKSPACE)_ID$/i.test(name)));
+    const command = args.slice(1);
+    calls.push(command);
+    const fileIndex = command.indexOf('--file');
+    if (fileIndex !== -1) {
+      const path = command[fileIndex + 1];
+      const text = (await readFile(path, 'utf8')).replace(/^\uFEFF/u, '');
+      files.push({ path, text });
+    }
+
+    let result = await override?.(command, calls.length);
+    if (result === undefined) {
+      switch (command.slice(0, 2).join(' ')) {
+        case 'project list':
+          result = [{ name: '工作台', workspace_ids: [workspace] }, { name: '外区项目', workspace_ids: [foreign.workspace_id] }];
+          break;
+        case 'workspace list':
+          result = [info, { id: foreign.workspace_id, name: '开发' }];
+          break;
+        case 'session list':
+          result = [own, bot, foreign, archived];
+          break;
+        case 'session read':
+          result = [{ role: 'assistant', text: '你好', truncated: false }];
+          break;
+        case 'session connect':
+          result = { accepted: true };
+          break;
+        case 'session new':
+          result = { session_id: newId, workspace_id: workspace, message_id: 'message-1', state: 'queued' };
+          break;
+        case 'session send':
+          result = { session_id: id, state: 'submitted', message_id: 'message-2' };
+          break;
+        default:
+          throw new Error('测试收到了未知命令');
+      }
+    }
+    return { stdout: JSON.stringify({ ok: true, result }) };
+  } });
+  const server = createGateway({ client, token });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  return {
+    calls, files, base,
+    api(path, options) {
+      return fetch(base + path, {
+        ...options,
+        headers: { Authorization: authorization, ...options?.headers },
+      });
+    },
+  };
+}
+
+function post(text) {
+  return { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text }) };
+}
+
+async function expectError(response, status, message) {
+  assert.equal(response.status, status);
+  const payload = await response.json();
+  assert.deepEqual(Object.keys(payload), ['error']);
+  assert.match(payload.error, /[\p{Script=Han}]/u);
+  if (message) assert.equal(payload.error, message);
+}
+
+test('只有有效令牌能调用业务接口，ArkWeb 可匿名预检', async (t) => {
+  const { api, base, calls } = await setup(t);
+  for (const value of [undefined, 'Basic abc', `Bearer ${'B'.repeat(43)}`, `Bearer ${token}extra`]) {
+    const headers = value ? { Authorization: value } : {};
+    const response = await fetch(`${base}/v1/workspaces`, { headers });
+    assert.equal(response.headers.get('www-authenticate'), 'Bearer');
+    await expectError(response, 401);
+  }
+  const preflight = await fetch(`${base}${sessionsPath}/${id}/messages`, {
+    method: 'OPTIONS',
+    headers: {
+      Origin: 'null',
+      'Access-Control-Request-Method': 'POST',
+      'Access-Control-Request-Headers': 'authorization, content-type',
+      'Access-Control-Request-Private-Network': 'true',
+    },
+  });
+  assert.equal(preflight.status, 204);
+  assert.equal(preflight.headers.get('access-control-allow-origin'), '*');
+  assert.equal(preflight.headers.get('access-control-allow-methods'), 'POST');
+  assert.equal(preflight.headers.get('access-control-allow-headers'), 'Authorization, Content-Type');
+  assert.equal(preflight.headers.get('access-control-allow-private-network'), 'true');
+  await expectError(await api(areaPath, { method: 'DELETE' }), 405);
+  await expectError(await api('/v1/terminal', post('命令')), 404);
+  assert.deepEqual(calls, []);
+});
+
+test('单区授权隐藏其他项目并拦截跨区读写', async (t) => {
+  const { api, calls, files } = await setup(t);
+  const result = await api('/v1/workspaces');
+  assert.deepEqual(await result.json(), {
+    projects: [{ name: '工作台', workspaces: [{ id: workspace, name: info.name }] }],
+  });
+  const other = `/v1/workspaces/${foreign.workspace_id}`;
+  await expectError(await api(other), 404);
+  await expectError(await api(`${other}/sessions/${foreignId}`), 404);
+  await expectError(await api(`${other}/sessions/${foreignId}/messages`, post('越区')), 404);
+  await expectError(await api(`${other}/sessions`, post('越区')), 404);
+  assert.deepEqual(calls, [['project', 'list'], ['workspace', 'list']]);
+  assert.deepEqual(files, []);
+});
+
+test('全部授权按桌面顺序列出同名项目、空项目和独立对话，刷新同步增删', async (t) => {
+  const other = { id: foreign.workspace_id, name: '开发' };
+  const scratch = { id: 'scratch', name: '对话' };
+  const entries = [info, other, { ...scratch, scratch: true }];
+  const { api } = await setup(t, ([resource]) => {
+    if (resource === 'project') return [
+      { name: 'yi-code', workspace_ids: [other.id], path: '不返回此字段' },
+      { name: 'yi-code', workspace_ids: [workspace] },
+      { name: '新项目', workspace_ids: [] },
+    ];
+    if (resource === 'workspace') return entries;
+  }, { 'all-workspaces': true });
+  const directory = async () => (await api('/v1/workspaces')).json();
+  assert.deepEqual(await directory(), { projects: [
+    { name: 'yi-code', workspaces: [other] },
+    { name: 'yi-code', workspaces: [{ id: workspace, name: info.name }] },
+    { name: '新项目', workspaces: [] },
+    { name: '未关联项目', workspaces: [scratch] },
+  ] });
+  entries.splice(1, 1);
+  assert.deepEqual((await directory()).projects[0].workspaces, []);
+});
+
+test('并发打开工作区互不影响，分叉和计划会话可读，写入按路径核验归属', async (t) => {
+  const other = foreign.workspace_id;
+  const otherArea = `/v1/workspaces/${other}`;
+  const otherSessions = `${otherArea}/sessions`;
+  const fork = { ...foreign, id: `fork-${'8'.repeat(32)}` };
+  const scheduled = { ...foreign, id: `sched-${'9'.repeat(32)}` };
+  const { api, calls } = await setup(t, ([resource, action, target]) => {
+    if (resource !== 'session') return;
+    if (action === 'list') return [own, foreign, fork, scheduled];
+    if (action === 'new') return { session_id: newId, workspace_id: target, message_id: 'msg' };
+    if (action === 'send') return { session_id: target, state: 'queued' };
+  }, { 'all-workspaces': true });
+  for (const alias of ['--help', '%2F', 'a?b', 'a/other']) {
+    await expectError(await api(`/v1/workspaces/${alias}/sessions`, post('测试')), 404);
+  }
+  assert.deepEqual(calls, []);
+  const results = await Promise.all([areaPath, otherArea].map(async path => (await api(path)).json()));
+  assert.deepEqual(results.map(area => area.sessions.map(s => s.id)), [[id], [foreignId, fork.id, scheduled.id]]);
+  for (const entry of [fork, scheduled]) {
+    assert.equal((await api(`${otherSessions}/${entry.id}`)).status, 200);
+  }
+  await expectError(await api(`${otherSessions}/${id}/messages`, post('跨区')), 404);
+  assert.equal((await api(`${otherSessions}/${foreignId}/messages`, post('发送'))).status, 200);
+  assert.equal((await api(otherSessions, post('创建'))).status, 201);
+  const writes = calls.filter(([, action]) => action === 'new' || action === 'send');
+  assert.deepEqual(writes.map(call => call.slice(0, 3)), [['session', 'send', foreignId], ['session', 'new', other]]);
+});
+
+test('工作区列表只返回固定工作区的未归档会话和约定字段', async (t) => {
+  const { api, calls } = await setup(t);
+  const response = await api(areaPath, { headers: { Origin: 'null' } });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('access-control-allow-origin'), '*');
+  assert.equal(response.headers.get('cache-control'), 'no-store');
+  assert.deepEqual(await response.json(), {
+    id: workspace, name: info.name, project: '工作台',
+    sessions: [
+      { id, name: own.name, agent: own.agent, status: own.status },
+      { id: botId, name: bot.name, agent: bot.agent, status: bot.status },
+    ],
+  });
+  assert.deepEqual(calls, [['project', 'list'], ['workspace', 'list'], ['session', 'list', '--workspace', workspace]]);
+});
+
+test('详情和发送拒绝外区、归档、未知与非工作台会话 ID', async (t) => {
+  const { api, calls, files } = await setup(t);
+  for (const badId of [foreignId, archivedId, missingId]) {
+    await expectError(await api(`${sessionsPath}/${badId}`), 404, '找不到指定会话');
+    await expectError(await api(`${sessionsPath}/${badId}/messages`, post('不能泄露')), 404, '找不到指定会话');
+  }
+  for (const alias of ['550e8400-e29b-41d4-a716-446655440000', '--help', '%2F', `${id}?workspace=other`]) {
+    await expectError(await api(`${sessionsPath}/${alias}`), 404);
+  }
+  assert.deepEqual(calls, Array.from({ length: 6 }, () => ['session', 'list', '--workspace', workspace]));
+  assert.deepEqual(files, []);
+});
+
+test('已有历史直接读取，保留最近 60 条用户和助手消息及 CLI 状态', async (t) => {
+  const history = Array.from({ length: 65 }, (_, index) => ({
+    role: index % 2 ? 'assistant' : 'user', text: `第 ${index} 条`, truncated: index === 64,
+  }));
+  const { api, calls } = await setup(t, ([, operation]) => {
+    if (operation === 'read') return [...history, { role: 'tool', text: '内部消息' }];
+  });
+  const response = await api(`${sessionsPath}/${id}`);
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), {
+    id, name: own.name, agent: own.agent, status: own.status, messages: history.slice(-60),
+  });
+  assert.deepEqual(calls, [
+    ['session', 'list', '--workspace', workspace], ['session', 'read', id, '--limit', '60'],
+  ]);
+});
+
+test('未加载历史时只连接一次，每次详情请求重新获取状态', async (t) => {
+  const { api, calls } = await setup(t, ([, operation], count) => {
+    if (operation === 'read' && count === 2) rejectCli('会话历史尚未加载，请先执行 session connect');
+    if (operation === 'read' && count === 4) rejectCli('会话正在连接或加载历史');
+    if (operation === 'list' && count > 1) return [{ ...own, status: 'ready' }];
+  });
+  const response = await api(`${sessionsPath}/${id}`);
+  assert.equal(response.status, 200);
+  const result = await response.json();
+  assert.equal(result.status, own.status);
+  assert.deepEqual(result.messages, [{ role: 'assistant', text: '你好', truncated: false }]);
+  const next = await api(`${sessionsPath}/${id}`);
+  assert.equal((await next.json()).status, 'ready');
+  assert.deepEqual(calls.map((command) => command[1]), ['list', 'read', 'connect', 'read', 'read', 'list', 'read']);
+});
+
+test('创建固定工作区的 Codex 会话和发送只通过临时文件传文本', async (t) => {
+  const { api, calls, files } = await setup(t);
+  const text = '\uFEFF第一行\n--help & 中文 🔒\n';
+  const created = await api(sessionsPath, post(text));
+  assert.equal(created.status, 201);
+  assert.deepEqual(await created.json(), { id: newId });
+  const sent = await api(`${sessionsPath}/${id}/messages`, post(text));
+  assert.equal(sent.status, 200);
+  assert.deepEqual(await sent.json(), { state: 'submitted' });
+  assert.deepEqual(calls, [
+    ['session', 'new', workspace, '--agent', 'codex', '--file', files[0].path],
+    ['session', 'list', '--workspace', workspace],
+    ['session', 'send', id, '--file', files[1].path],
+  ]);
+  for (const file of files) {
+    assert.equal(file.text, text);
+    await assert.rejects(access(dirname(file.path)), { code: 'ENOENT' });
+  }
+});
+
+test('CLI 出错时会清理文件，返回中文错误且隐藏底层详情', async (t) => {
+  const { api, files } = await setup(t, ([, operation]) => {
+    if (operation === 'new') rejectCli('供应商当前不可用');
+    if (operation === 'send') rejectCli('含有内部路径和消息内容的工作台错误');
+  });
+  await expectError(await api(sessionsPath, post('测试')), 503, '会话供应商暂不可用');
+  await expectError(await api(`${sessionsPath}/${id}/messages`, post('测试')), 502, '工作台未能完成操作');
+  assert.equal(files.length, 2);
+  for (const file of files) await assert.rejects(access(dirname(file.path)), { code: 'ENOENT' });
+});
+
+test('验证 UTF-8 JSON、禁止额外字段并限制定长和分块请求体', async (t) => {
+  const { api, base, calls } = await setup(t);
+  const headers = { 'Content-Type': 'application/json' };
+  for (const body of ['{', 'null', '[]', '{"text":"  "}', '{"text":1}', '{"text":"测试","command":"status"}',
+    '{"text":"\\ud800"}', Buffer.from([0xff])]) {
+    await expectError(await api(sessionsPath, { method: 'POST', headers, body }), 400);
+  }
+  await expectError(await api(sessionsPath, { method: 'POST', body: '测试' }), 415);
+  await expectError(await api(sessionsPath, post('中'.repeat(22_000))), 413);
+
+  const oversized = await new Promise((resolve, reject) => {
+    const req = request(`${base}${sessionsPath}`, { method: 'POST', headers: { ...headers, Authorization: authorization } },
+      (response) => {
+        let body = '';
+        response.setEncoding('utf8').on('data', (chunk) => { body += chunk; });
+        response.on('end', () => resolve({ status: response.statusCode, body }));
+      });
+    req.on('error', reject);
+    req.write('x'.repeat(32 * 1024));
+    req.end('x'.repeat(32 * 1024 + 1));
+  });
+  assert.equal(oversized.status, 413);
+  assert.deepEqual(JSON.parse(oversized.body), { error: '请求体超过 64 KiB' });
+  assert.deepEqual(calls, []);
+});
+
+test('启动默认回环，其他监听地址要求一对 TLS 参数', () => {
+  const args = ['--workspace', workspace, '--yi', 'yi.exe'];
+  assert.throws(() => parseOptions(['--yi', 'yi.exe']), /--all-workspaces/);
+  assert.throws(() => parseOptions([...args, '--all-workspaces']), /--all-workspaces/);
+  assert.equal(parseOptions(['--all-workspaces', '--yi', 'yi.exe'])['all-workspaces'], true);
+  assert.equal(parseOptions(args).host, '127.0.0.1');
+  assert.equal(parseOptions(args).port, 8787);
+  assert.equal(parseOptions([...args, '--host', 'localhost']).host, '127.0.0.1');
+  assert.equal(parseOptions([...args, '--host', '::1']).host, '::1');
+  for (const host of ['0.0.0.0', '::', '192.168.1.8', 'mobile.example.test']) {
+    assert.throws(() => parseOptions([...args, '--host', host]), /非回环地址必须使用 HTTPS/u);
+  }
+  assert.throws(() => parseOptions([...args, '--cert', 'cert.pem']), /同时指定 --cert 和 --key/u);
+  const tls = parseOptions([...args, '--host', '0.0.0.0', '--cert', 'cert.pem', '--key', 'key.pem', '--port', '9443']);
+  assert.deepEqual([tls.host, tls.port, tls.cert, tls.key], ['0.0.0.0', 9443, 'cert.pem', 'key.pem']);
+});

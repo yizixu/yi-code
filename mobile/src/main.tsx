@@ -1,0 +1,321 @@
+import { cleanup, Clipboard, effect, host, Keyboard, mount, platform, signal, untracked, UrlScheme } from "nsh";
+import { createNavStack, NavStack } from "nsh/base";
+import { connect, pair, type Project, type WorkspaceEntry, type Workspace, type Session, type Conversation, type Client } from "./api";
+import { ConnectionScreen, DirectoryScreen, NewSessionScreen, SessionScreen, WorkspaceScreen } from "./screens";
+
+function createWorkspaceRoute(entry: WorkspaceEntry) {
+  return {
+    page: "workspace" as const,
+    entry,
+    data: signal<Workspace | null>(null),
+    refreshing: signal(false),
+    error: signal(""),
+    refreshAgain: false,
+  };
+}
+
+type WorkspaceRoute = ReturnType<typeof createWorkspaceRoute>;
+type Route = { page: "connect" } | { page: "directory" } | WorkspaceRoute
+  | { page: "new"; workspace: WorkspaceRoute } | { page: "session"; workspace: WorkspaceRoute; id: string };
+
+function createDraft() {
+  return {
+    text: signal(""),
+    sending: signal(false),
+    error: signal(""),
+    receipt: signal<{ state: string } | null>(null),
+  };
+}
+
+type Draft = ReturnType<typeof createDraft>;
+type Connection = { client: Client; drafts: Map<string, Map<string | null, Draft>> };
+
+function App() {
+  const nav = createNavStack<Route>([{ page: "connect" }]);
+  const projects = signal<Project[] | null>(null);
+  const selectedId = signal<string | null>(null);
+  const connecting = signal(false);
+  const connectionError = signal("");
+  const canScan = signal(false);
+  const directoryRefreshing = signal(false);
+  const directoryError = signal("");
+  let connection: Connection | null = null;
+  let disposed = false;
+
+  const isTop = (route: Route) => nav.routes().at(-1) === route;
+  cleanup(() => {
+    disposed = true;
+    connection = null;
+  });
+
+  async function openConnection(getClient: () => Client | null | Promise<Client | null>, paired = false) {
+    if (connecting()) return;
+    connecting.set(true);
+    connectionError.set("");
+    try {
+      const client = await getClient();
+      if (!client || disposed) return;
+      // 手填令牌需先验证；配对已兑换成功，可以在目录中重试加载。
+      const initial = paired ? null : await client.projects();
+      if (disposed) return;
+      connection = { client, drafts: new Map() };
+      projects.set(initial);
+      Keyboard.dismiss();
+      nav.replace({ page: "directory" });
+      if (paired) void refreshProjects();
+    } catch (error) {
+      if (!disposed) connectionError.set(errorMessage(error, "无法连接工作台。"));
+    } finally {
+      if (!disposed) connecting.set(false);
+    }
+  }
+
+  function pastePair(link?: string) {
+    return openConnection(async () => {
+      if (link === undefined) {
+        try {
+          link = await Clipboard.readText();
+        } catch {
+          throw new Error("无法读取剪贴板，请将配对链接粘贴到工作台地址框。");
+        }
+      }
+      return pair(link.trim());
+    }, true);
+  }
+
+  function scanPair() {
+    return openConnection(async () => {
+      const link = await host.call("pair.scan", null, { timeout: 0 });
+      if (link === null) return null;
+      if (typeof link !== "string") throw new Error("扫码结果无效，请重新扫码。");
+      return pair(link);
+    }, true);
+  }
+
+  if (host.available()) {
+    void openConnection(async () => {
+      const initial = await host.call("pair.startup") as { link: string | null; canScan: boolean; startupError: boolean };
+      canScan.set(initial.canScan === true);
+      if (initial.startupError) throw new Error("无法清除地址中的配对链接，请重新打开页面。");
+      if (typeof initial.link !== "string") return null;
+      if (platform.os === "web") {
+        // The player was initialized before createHost, so synchronize its own history too.
+        const url = new URL(initial.link);
+        url.hash = "";
+        UrlScheme.setUrl(url.href);
+      }
+      return pair(initial.link);
+    }, true);
+  }
+
+  function disconnect() {
+    connection = null;
+    projects.set(null);
+    selectedId.set(null);
+    directoryError.set("");
+    directoryRefreshing.set(false);
+    nav.setRoutes([{ page: "connect" }]);
+  }
+
+  async function refreshProjects() {
+    const current = connection;
+    if (!current || directoryRefreshing()) return;
+    directoryRefreshing.set(true);
+    try {
+      const updated = await current.client.projects();
+      if (connection !== current) return;
+      projects.set(updated);
+      directoryError.set("");
+    } catch (error) {
+      if (connection === current) directoryError.set(errorMessage(error, "无法加载项目与工作区。"));
+    } finally {
+      if (connection === current) directoryRefreshing.set(false);
+    }
+  }
+
+  function openWorkspace(entry: WorkspaceEntry) {
+    Keyboard.dismiss();
+    const route = createWorkspaceRoute(entry);
+    nav.push(route);
+    void refreshWorkspace(route);
+  }
+
+  async function refreshWorkspace(route: WorkspaceRoute, afterCreate = false) {
+    const current = connection;
+    const active = () => connection === current && nav.routes().includes(route);
+    if (!current || !active()) return;
+    if (route.refreshing()) {
+      if (afterCreate) route.refreshAgain = true;
+      return;
+    }
+
+    route.refreshing.set(true);
+    try {
+      const updated = await current.client.workspace(route.entry.id);
+      if (!active()) return;
+      if (!route.refreshAgain) {
+        route.data.set(updated);
+        selectedId.set(updated.id);
+        route.error.set("");
+      }
+    } catch (error) {
+      if (active() && !route.refreshAgain) {
+        route.error.set(errorMessage(error, "无法刷新工作区。"));
+      }
+    } finally {
+      if (active()) {
+        route.refreshing.set(false);
+        if (route.refreshAgain) {
+          route.refreshAgain = false;
+          void refreshWorkspace(route);
+        }
+      }
+    }
+  }
+
+  async function submit(route: Extract<Route, { page: "new" | "session" }>, draft: Draft) {
+    const current = connection;
+    const wid = route.workspace.entry.id;
+    const original = draft.text();
+    if (!current || !isTop(route) || draft.sending() || !original.trim()) return;
+
+    draft.sending.set(true);
+    draft.error.set("");
+    try {
+      if (route.page === "new") {
+        const { id } = await current.client.create(wid, original);
+        if (connection !== current) return;
+        if (draft.text() === original) draft.text.set("");
+        if (isTop(route)) {
+          if (draft.text()) {
+            getDraft(current, wid, id).text.set(draft.text());
+            draft.text.set("");
+          }
+          Keyboard.dismiss();
+          nav.replace({ page: "session", workspace: route.workspace, id });
+        }
+        const visible = nav.routes().find((item): item is WorkspaceRoute => item.page === "workspace" && item.entry.id === wid);
+        if (visible) void refreshWorkspace(visible, true);
+      } else {
+        const receipt = await current.client.send(wid, route.id, original);
+        if (connection !== current) return;
+        if (draft.text() === original) draft.text.set("");
+        draft.receipt.set(receipt);
+      }
+    } catch (error) {
+      if (connection === current) {
+        draft.error.set(errorMessage(error, route.page === "new" ? "无法创建会话。" : "无法发送消息。"));
+      }
+    } finally {
+      if (connection === current) draft.sending.set(false);
+    }
+  }
+
+  function getDraft(current: Connection, wid: string, id: string | null): Draft {
+    let drafts = current.drafts.get(wid);
+    if (!drafts) {
+      drafts = new Map();
+      current.drafts.set(wid, drafts);
+    }
+    const existing = drafts.get(id);
+    if (existing) return existing;
+    const draft = createDraft();
+    drafts.set(id, draft);
+    return draft;
+  }
+
+  function updateSession(route: WorkspaceRoute, conversation: Conversation) {
+    route.data.update((current) => {
+      if (!current) return current;
+      const { id, name, agent, status } = conversation;
+      const summary: Session = { id, name, agent, status };
+      const session = current.sessions.find((item) => item.id === id);
+      if (!session) return { ...current, sessions: [summary, ...current.sessions] };
+      if (session.name === name && session.agent === agent && session.status === status) return current;
+      return { ...current, sessions: current.sessions.map((item) => item.id === id ? summary : item) };
+    });
+  }
+
+  function goBack(route: Route) {
+    if (!isTop(route)) return;
+    Keyboard.dismiss();
+    nav.pop();
+  }
+
+  let previousPage: Route["page"] = "connect";
+  effect(() => {
+    const top = nav.routes().at(-1);
+    if (top?.page === "workspace" && (previousPage === "session" || previousPage === "new")) {
+      untracked(() => { void refreshWorkspace(top); });
+    }
+    if (top) previousPage = top.page;
+  });
+
+  return (
+    <NavStack state={nav} style={{ flex: 1 }}>
+      {(route) => {
+        if (route.page === "connect") {
+          return <ConnectionScreen
+            pending={connecting()} error={connectionError()} canScan={canScan()}
+            onConnect={(address, token) => openConnection(() => connect(address.trim(), token.trim()))}
+            onPastePair={pastePair} onScan={scanPair}
+          />;
+        }
+        if (route.page === "directory") {
+          return <DirectoryScreen
+            projects={projects()} currentId={selectedId()} refreshing={directoryRefreshing()} error={directoryError()}
+            onRefresh={() => { void refreshProjects(); }} onDisconnect={disconnect}
+            onOpen={(entry) => { if (isTop(route)) openWorkspace(entry); }}
+          />;
+        }
+        if (route.page === "workspace") {
+          return (
+            <WorkspaceScreen
+              name={route.entry.name}
+              workspace={route.data()}
+              refreshing={route.refreshing()}
+              error={route.error()}
+              onRefresh={() => { void refreshWorkspace(route); }}
+              onBack={() => goBack(route)}
+              onDisconnect={disconnect}
+              onOpen={(id) => { if (isTop(route)) nav.push({ page: "session", workspace: route, id }); }}
+              onNew={() => { if (isTop(route)) nav.push({ page: "new", workspace: route }); }}
+            />
+          );
+        }
+        const current = connection!;
+        const wid = route.workspace.entry.id;
+        const draft = getDraft(current, wid, route.page === "new" ? null : route.id);
+        const composer = {
+          draft: draft.text,
+          setDraft: (text: string) => draft.text.set(text),
+          sending: draft.sending,
+          error: draft.error,
+          onSend: () => { void submit(route, draft); },
+        };
+        if (route.page === "new") {
+          return <NewSessionScreen {...composer} workspaceName={route.workspace.data()?.name ?? route.workspace.entry.name} onBack={() => goBack(route)} />;
+        }
+
+        return (
+          <SessionScreen
+            {...composer}
+            id={route.id}
+            summary={route.workspace.data()?.sessions.find((item) => item.id === route.id)}
+            receipt={draft.receipt}
+            active={() => connection === current && isTop(route)}
+            read={() => current.client.read(wid, route.id)}
+            onRead={(conversation) => updateSession(route.workspace, conversation)}
+            onBack={() => goBack(route)}
+          />
+        );
+      }}
+    </NavStack>
+  );
+}
+
+function errorMessage(error: unknown, fallback: string) {
+  return error instanceof Error && error.message.trim() ? error.message : fallback;
+}
+
+mount(App);

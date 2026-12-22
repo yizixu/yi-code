@@ -1,0 +1,239 @@
+import { execFile } from 'node:child_process';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { promisify } from 'node:util';
+
+export const sessionIdPattern = /^[a-z]+-[0-9a-f]{32}$/u;
+const workspaceIdPattern = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/u;
+const scratchGroup = '未关联项目';
+const messageLimit = 60;
+const historyNotLoaded = '会话历史尚未加载，请先执行 session connect';
+const historyLoading = '会话正在连接或加载历史';
+
+export class GatewayError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+class CliRejection extends Error {}
+
+function invalidResponse() {
+  return new GatewayError(502, '工作台返回了无效数据');
+}
+
+function translateError(error) {
+  if (!(error instanceof CliRejection)) return error;
+  if (error.message === '找不到指定工作区') {
+    return new GatewayError(404, '找不到指定工作区');
+  }
+  if (error.message.startsWith('找不到指定会话') ||
+      ['会话已归档', '请先恢复已归档的会话'].includes(error.message)) {
+    return new GatewayError(404, '找不到指定会话');
+  }
+  if (error.message === '供应商当前不可用') {
+    return new GatewayError(503, '会话供应商暂不可用');
+  }
+  if (error.message === '工作台正在处理另一项操作，请稍后查询状态') {
+    return new GatewayError(503, '工作台正忙，请稍后重试');
+  }
+  return new GatewayError(502, '工作台未能完成操作');
+}
+
+function sessionSummary(session) {
+  if (![session?.id, session?.name, session?.agent, session?.status]
+    .every((value) => typeof value === 'string') || !sessionIdPattern.test(session.id)) {
+    throw invalidResponse();
+  }
+  const { id, name, agent, status } = session;
+  return { id, name, agent, status };
+}
+
+async function withMessageFile(text, action) {
+  const directory = await mkdtemp(join(tmpdir(), 'yi-mobile-'));
+  try {
+    const file = join(directory, 'message.txt');
+    // yi.exe 会移除任务文件开头的一个 BOM，保留消息自身可能包含的 BOM。
+    await writeFile(file, `\uFEFF${text}`, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    return await action(file);
+  } finally {
+    await rm(directory, { recursive: true, force: true, maxRetries: 3 });
+  }
+}
+
+export function validateScope(options) {
+  const all = options['all-workspaces'] === true;
+  const single = options.workspace !== undefined;
+  if (all === single || (single && !workspaceIdPattern.test(options.workspace))) {
+    throw new GatewayError(400, '请指定 --all-workspaces 或 --workspace ID，二者只能选一个');
+  }
+}
+
+export function createYiClient(options) {
+  validateScope(options);
+  const { yi, workspace: restrictedId, run = promisify(execFile) } = options;
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
+    !['YI_CODE_SESSION_ID', 'YI_CODE_WORKSPACE_ID'].includes(name.toUpperCase())));
+
+  function checkWorkspace(id) {
+    if (!workspaceIdPattern.test(id) || (restrictedId && id !== restrictedId)) {
+      throw new GatewayError(404, '找不到指定工作区');
+    }
+  }
+
+  async function call(args, timeout = 70_000) {
+    let stdout;
+    let rejected = false;
+    try {
+      ({ stdout } = await run(yi, ['--json', ...args], {
+        env,
+        encoding: 'utf8',
+        maxBuffer: 16 * 1024 * 1024,
+        shell: false,
+        timeout,
+        windowsHide: true,
+      }));
+    } catch (error) {
+      if (error.killed) throw new GatewayError(504, '等待工作台响应超时');
+      if (!Number.isInteger(error.code)) {
+        throw new GatewayError(502, '无法调用 yi.exe，请检查工作台和启动路径');
+      }
+      stdout = error.stdout;
+      rejected = true;
+    }
+
+    let reply;
+    try {
+      reply = JSON.parse(stdout);
+    } catch {
+      throw invalidResponse();
+    }
+    if (rejected && reply?.ok === false && typeof reply.error === 'string') {
+      throw new CliRejection(reply.error);
+    }
+    if (rejected || reply?.ok !== true || !Object.hasOwn(reply, 'result')) {
+      throw invalidResponse();
+    }
+    return reply.result;
+  }
+
+  async function invoke(args, timeout) {
+    try {
+      return await call(args, timeout);
+    } catch (error) {
+      throw translateError(error);
+    }
+  }
+
+  async function listWorkspaces() {
+    const [projects, workspaces] = await Promise.all([
+      invoke(['project', 'list']), invoke(['workspace', 'list']),
+    ]);
+    if (!Array.isArray(projects) || !Array.isArray(workspaces)) throw invalidResponse();
+    const byId = new Map();
+    const scratch = [];
+    for (const item of workspaces) {
+      if (restrictedId && item?.id !== restrictedId) continue;
+      if (typeof item?.id !== 'string' || !workspaceIdPattern.test(item.id) || typeof item.name !== 'string') {
+        throw invalidResponse();
+      }
+      const summary = { id: item.id, name: item.name };
+      if (item.scratch) scratch.push(summary);
+      else byId.set(item.id, summary);
+    }
+    const groups = [];
+    for (const project of projects) {
+      if (typeof project?.name !== 'string' || !Array.isArray(project.workspace_ids)) throw invalidResponse();
+      // 项目名可以重复，按工作台的 ID 和顺序关联，跳过两次查询间已删除的工作区。
+      const entries = project.workspace_ids.map((id) => byId.get(id)).filter(Boolean);
+      if (!restrictedId || entries.length) groups.push({ name: project.name, workspaces: entries });
+    }
+    if (scratch.length) groups.push({ name: scratchGroup, workspaces: scratch });
+    if (restrictedId && !groups.length) throw new GatewayError(404, '找不到指定工作区');
+    return { projects: groups };
+  }
+
+  async function listSessions(workspace) {
+    checkWorkspace(workspace);
+    const sessions = await invoke(['session', 'list', '--workspace', workspace]);
+    if (!Array.isArray(sessions)) throw invalidResponse();
+    return sessions.filter((session) => session?.workspace_id === workspace && session.status !== 'archived');
+  }
+
+  async function ownedSession(workspace, id) {
+    if (!sessionIdPattern.test(id)) throw new GatewayError(404, '找不到指定会话');
+    const session = (await listSessions(workspace)).find((entry) => entry.id === id);
+    if (!session) throw new GatewayError(404, '找不到指定会话');
+    return sessionSummary(session);
+  }
+
+  async function readMessages(id) {
+    const deadline = performance.now() + 10_000;
+    let connected = false;
+    while (performance.now() < deadline) {
+      const remaining = () => Math.max(1, Math.ceil(deadline - performance.now()));
+      try {
+        const messages = await call(['session', 'read', id, '--limit', String(messageLimit)], remaining());
+        if (!Array.isArray(messages)) throw invalidResponse();
+        return messages.filter((message) => ['user', 'assistant'].includes(message?.role))
+          .slice(-messageLimit).map(({ role, text, truncated }) => {
+            if (typeof text !== 'string' || typeof truncated !== 'boolean') throw invalidResponse();
+            return { role, text, truncated };
+          });
+      } catch (error) {
+        if (!(error instanceof CliRejection)) throw error;
+        if (error.message === historyNotLoaded && !connected) {
+          const result = await invoke(['session', 'connect', id], remaining());
+          if (result?.accepted !== true) throw invalidResponse();
+          connected = true;
+        } else if (error.message !== historyLoading && error.message !== historyNotLoaded) {
+          throw translateError(error);
+        }
+      }
+      await delay(Math.min(250, remaining()));
+    }
+    throw new GatewayError(503, '会话历史仍在加载，请稍后重试');
+  }
+
+  return {
+    listWorkspaces,
+    async getWorkspace(workspace) {
+      checkWorkspace(workspace);
+      const { projects } = await listWorkspaces();
+      for (const project of projects) {
+        const info = project.workspaces.find((entry) => entry.id === workspace);
+        if (info) {
+          const sessions = (await listSessions(workspace)).map(sessionSummary);
+          return { ...info, project: project.name, sessions };
+        }
+      }
+      throw new GatewayError(404, '找不到指定工作区');
+    },
+    async getSession(workspace, id) {
+      const session = await ownedSession(workspace, id);
+      const messages = await readMessages(id);
+      return { ...session, messages };
+    },
+    async newSession(workspace, text) {
+      checkWorkspace(workspace);
+      const receipt = await withMessageFile(text, (file) =>
+        invoke(['session', 'new', workspace, '--agent', 'codex', '--file', file]));
+      const id = receipt?.session_id;
+      if (typeof id !== 'string' || !id.startsWith('chat-') || !sessionIdPattern.test(id) ||
+          receipt.workspace_id !== workspace || typeof receipt.message_id !== 'string') {
+        throw invalidResponse();
+      }
+      return { id };
+    },
+    async sendMessage(workspace, id, text) {
+      await ownedSession(workspace, id);
+      const receipt = await withMessageFile(text, (file) =>
+        invoke(['session', 'send', id, '--file', file]));
+      if (receipt?.session_id !== id || typeof receipt.state !== 'string') throw invalidResponse();
+      return { state: receipt.state };
+    },
+  };
+}
