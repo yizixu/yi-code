@@ -4,10 +4,27 @@
 
 ## SSH 桥接网关
 
-云端 HTTPS 站点的根目录提供 `nsh package --target web -o .nsh/out/web` 生成的 `mobile/.nsh/out/web/yi-code/`。反向代理将 `/v1/*` 原样转发到云主机的 `127.0.0.1:18787`，保留 Authorization，禁止缓存。云主机需要 Bash 和允许反向转发的 SSH 服务。电脑使用 Node.js 22+ 和 OpenSSH，事先确认 `ssh gcp` 可以免交互登录自己的云主机。以下命令在 `mobile/` 运行，示例地址替换为实际公网 HTTPS 源。
+云端 HTTPS 站点的根目录提供 `nsh package --target web -o .nsh/out/web` 生成的 `mobile/.nsh/out/web/yi-code/`。反向代理将 `/v1/*` 原样转发到云主机的 `127.0.0.1:18787`，保留 Authorization，禁止缓存。云主机需要 Bash 和允许反向转发的 SSH 服务。电脑使用 Node.js 22+ 和 OpenSSH，事先确认 `ssh gcp` 可以免交互登录自己的云主机。在 `mobile/` 运行 `npm ci --prefix gateway` 安装依赖。
+
+### 随工作台启动
+
+在工作台数据目录（默认 `%LOCALAPPDATA%\yi-code\data`）创建 `mobile-gateway.json`，将示例路径、HTTPS 地址和 SSH 别名换成本机实际值。`workspaces` 填具体工作区 ID，填 `*` 则允许配对设备访问全部项目、工作区和独立对话。
+
+```json
+{
+  "node": "C:/Program Files/nodejs/node.exe",
+  "bridge": "D:/code/yi-code/mobile/gateway/bridge.mjs",
+  "origin": "https://dev.example.com:8443",
+  "ssh": "gcp",
+  "workspaces": "*"
+}
+```
+
+重启桌面工作台后，网关随工作台启动。网关异常退出会自动重试，工作台退出会关闭它启动的网关和 SSH 隧道。移除配置文件并重启工作台即可关闭自动启动。
+
+### 手动启动
 
 ```powershell
-npm ci --prefix gateway
 $yi = "$env:LOCALAPPDATA\Programs\yi-code\yi.exe"
 node gateway/bridge.mjs --yi $yi --all-workspaces --ssh gcp --origin https://dev.example.com:8443
 ```

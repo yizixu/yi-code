@@ -11,6 +11,7 @@ mod editors;
 mod file_preview;
 mod git;
 mod memory;
+mod mobile_gateway;
 mod notify;
 mod pi_chat;
 mod pi_models;

@@ -169,6 +169,9 @@ impl Workspace {
                 return;
             }
         };
+        if !self.cli_host {
+            crate::mobile_gateway::start(&dir, cx);
+        }
         self.cli_dir = Some(dir);
         cx.spawn_in(w, async move |this, cx| {
             while let Ok(request) = rx.recv().await {

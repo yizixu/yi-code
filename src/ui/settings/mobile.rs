@@ -198,16 +198,21 @@ impl Render for MobilePage {
                 .bg(Surfaces::new(cx).card)
         };
         let Some(gateway) = &self.gateway else {
-            let status = if self.busy {
-                "正在检查本机网关…"
+            let (status, detail) = if self.busy {
+                ("正在检查本机网关…", String::new())
+            } else if let Some(state) = cx.try_global::<crate::mobile_gateway::Status>() {
+                (state.title, state.detail.clone())
             } else {
-                "本机网关未连接"
+                (
+                    "本机网关未连接",
+                    "在工作台数据目录配置 mobile-gateway.json，重启工作台后即可自动连接。".into(),
+                )
             };
             return page
                 .child(
                     card().child(option_row_with_hint(
                         status,
-                        "请在这台电脑上启动移动端桥接网关，启动后会自动连接。",
+                        detail,
                         Button::new("mobile-retry")
                             .outline()
                             .label("重新检测")
