@@ -243,7 +243,7 @@ impl Workspace {
                 self.collaboration_task(slug, message, result.as_ref())
             })
             .collect();
-        let mut card = composer_panel(surfaces).child(collaboration_header(&tasks, surfaces, cx));
+        let mut card = composer_panel(surfaces, cx).child(collaboration_header(&tasks, surfaces, cx));
         for (i, task) in tasks.iter().enumerate() {
             card = card.child(task.render(("helper", i), tasks.len() == 1, false, surfaces, cx));
         }
@@ -329,7 +329,7 @@ impl Workspace {
                     })),
             );
         Some(
-            composer_panel(&surfaces)
+            composer_panel(&surfaces, cx)
                 .id("live-collaborations")
                 .role(Role::Group)
                 .aria_label(format!("协作任务 · {done} / {total}"))
@@ -420,7 +420,8 @@ impl Workspace {
                         })),
                 )
             });
-        let mut card = composer_panel(&surfaces).child(collaboration_header(&tasks, &surfaces, cx));
+        let mut card =
+            composer_panel(&surfaces, cx).child(collaboration_header(&tasks, &surfaces, cx));
         for (i, task) in tasks.iter().enumerate() {
             card =
                 card.child(task.render(("result", i), tasks.len() == 1, expanded, &surfaces, cx));

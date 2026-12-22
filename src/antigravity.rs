@@ -35,45 +35,103 @@ pub fn installed() -> Result<Installed> {
     )
 }
 
-pub fn install() -> Result<()> {
-    #[derive(Deserialize)]
-    struct Manifest {
-        url: String,
-        sha512: String,
-    }
+#[derive(Deserialize)]
+struct Manifest {
+    version: String,
+    url: String,
+    sha512: String,
+}
 
+fn manifest_url() -> Result<String> {
     let platform = match std::env::consts::ARCH {
         "x86_64" => "windows_amd64",
         "aarch64" => "windows_arm64",
         _ => anyhow::bail!("Antigravity CLI 不支持此处理器架构"),
     };
-    let manifest: Manifest = serde_json::from_slice(&crate::command::run(
-        download()?.arg(format!(
-            "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/{platform}.json"
-        )),
-        None,
-        &[0],
-    )?)?;
-    let bin = installation_dir(&local_app_data()?, true)?;
-    let staged = tempfile::Builder::new().suffix(".exe").tempfile_in(&bin)?;
+    Ok(format!(
+        "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/{platform}.json"
+    ))
+}
+
+fn fetch_manifest() -> Result<Manifest> {
+    let url = manifest_url()?;
+    let mut cmd = download_with_timeout("20")?;
+    cmd.arg(url);
+    serde_json::from_slice(&crate::command::run(&mut cmd, None, &[0])?)
+        .context("无法解析 Antigravity CLI 版本清单")
+}
+
+pub fn latest_version() -> Result<String> {
+    let manifest = fetch_manifest()?;
+    let version = manifest.version.trim().trim_start_matches(['v', 'V']);
+    ensure!(!version.is_empty(), "Antigravity CLI 清单缺少版本号");
+    Ok(version.to_owned())
+}
+
+fn sha512_file(path: &Path) -> Result<String> {
+    let mut hash = Sha512::new();
+    std::io::copy(&mut File::open(path)?, &mut hash)?;
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+fn download_verified(bin: &Path, manifest: &Manifest) -> Result<tempfile::NamedTempFile> {
+    let staged = tempfile::Builder::new().suffix(".exe").tempfile_in(bin)?;
     crate::command::run(
         download()?
             .arg("--output")
             .arg(staged.path())
             .arg("--")
-            .arg(manifest.url),
+            .arg(&manifest.url),
         None,
         &[0],
     )?;
-    let mut hash = Sha512::new();
-    std::io::copy(&mut File::open(staged.path())?, &mut hash)?;
     ensure!(
-        format!("{:x}", hash.finalize()).eq_ignore_ascii_case(&manifest.sha512),
+        sha512_file(staged.path())?.eq_ignore_ascii_case(&manifest.sha512),
         "Antigravity CLI 校验和不匹配"
     );
     verify_signature(staged.path(), staged.as_file())?;
+    Ok(staged)
+}
+
+fn replace_file_with_retry(mut staged: tempfile::NamedTempFile, target: &Path) -> Result<()> {
+    for attempt in 0..5 {
+        match staged.persist(target) {
+            Ok(_) => return Ok(()),
+            Err(err) if attempt < 4 => {
+                staged = err.file;
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            Err(err) => {
+                return Err(err.error)
+                    .context("无法更新 Antigravity CLI，可关闭正在使用它的程序后重试");
+            }
+        }
+    }
+    unreachable!()
+}
+
+pub fn install() -> Result<()> {
+    let manifest = fetch_manifest()?;
+    let bin = installation_dir(&local_app_data()?, true)?;
+    let staged = download_verified(&bin, &manifest)?;
     staged.persist_noclobber(bin.join("agy.exe"))?;
     Ok(())
+}
+
+pub fn update() -> Result<()> {
+    let manifest = fetch_manifest()?;
+    let bin = installation_dir(&local_app_data()?, true)?;
+    let target = bin.join("agy.exe");
+    if let Ok(verified) = installed() {
+        let already_latest = sha512_file(&verified.path)
+            .is_ok_and(|digest| digest.eq_ignore_ascii_case(&manifest.sha512));
+        drop(verified);
+        if already_latest {
+            return Ok(());
+        }
+    }
+    let staged = download_verified(&bin, &manifest)?;
+    replace_file_with_retry(staged, &target)
 }
 
 pub fn uninstall() -> Result<()> {
@@ -84,6 +142,10 @@ pub fn uninstall() -> Result<()> {
 }
 
 fn download() -> Result<std::process::Command> {
+    download_with_timeout("900")
+}
+
+fn download_with_timeout(max_time_secs: &str) -> Result<std::process::Command> {
     let system = std::env::var_os("SystemRoot").context("无法定位 Windows 系统目录")?;
     let mut command = crate::command::command(&PathBuf::from(system).join("System32/curl.exe"));
     command.args([
@@ -95,7 +157,7 @@ fn download() -> Result<std::process::Command> {
         "--connect-timeout",
         "15",
         "--max-time",
-        "900",
+        max_time_secs,
         "--fail",
         "--silent",
         "--show-error",

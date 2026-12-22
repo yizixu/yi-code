@@ -67,12 +67,26 @@ impl Workspace {
             let path = file_in_workspace(&dir, &path)?;
             match action {
                 F::List { .. } => {
-                    let mut entries = std::fs::read_dir(&path)?.collect::<std::io::Result<Vec<_>>>()?;
-                    entries.sort_by_key(|entry| entry.file_name());
+                    let mut entries = std::fs::read_dir(&path)?
+                        .collect::<std::io::Result<Vec<_>>>()?
+                        .into_iter()
+                        .map(|entry| {
+                            let name = entry.file_name().to_string_lossy().into_owned();
+                            let sort_key = super::file_tree::file_name_sort_key(&name);
+                            (sort_key, name, entry)
+                        })
+                        .collect::<Vec<_>>();
+                    entries.sort_unstable_by(|(a_key, a_name, _), (b_key, b_name, _)| {
+                        a_key.cmp(b_key).then_with(|| a_name.cmp(b_name))
+                    });
                     let truncated = entries.len() > 2_000;
-                    let values = entries.into_iter().take(2_000).map(|entry| {
-                        Ok(json!({"name": entry.file_name().to_string_lossy(), "directory": entry.file_type()?.is_dir()}))
-                    }).collect::<Result<Vec<_>>>()?;
+                    let values = entries
+                        .into_iter()
+                        .take(2_000)
+                        .map(|(_, name, entry)| {
+                            Ok(json!({"name": name, "directory": entry.file_type()?.is_dir()}))
+                        })
+                        .collect::<Result<Vec<_>>>()?;
                     Ok(json!({"entries": values, "truncated": truncated}))
                 }
                 F::Read { .. } => Ok(match file_preview::read(&path)? {

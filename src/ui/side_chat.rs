@@ -406,7 +406,7 @@ impl Workspace {
         let origin_jump = origin
             .filter(|parent| !parent.archived && Some(parent.slug.as_str()) != current_main)
             .map(|parent| (parent.slug.clone(), parent.name.clone()));
-        let title_max_w = (width - if origin_jump.is_some() { 256. } else { 226. }).max(64.);
+        let title_max_w = (width - if origin_jump.is_some() { 284. } else { 254. }).max(64.);
 
         let siblings = self.workspace_active_side_chats();
         let mut other_pending = false;
@@ -652,10 +652,10 @@ impl Workspace {
             .flex_shrink_0()
             .w_full()
             .min_w_0()
-            .h(px(44.))
+            .h(STRIP_HEIGHT)
             .border_b_1()
             .border_color(surfaces.line)
-            .px_2p5()
+            .px_3()
             .gap_1p5()
             .items_center()
             .child(
@@ -734,14 +734,21 @@ impl Workspace {
                             );
                         })),
                     )
-                    .child(more_menu),
+                    .child(more_menu)
+                    .child(self.panel_expand_button(
+                        "side-chat-detail-expand",
+                        26.,
+                        7.,
+                        &surfaces,
+                        cx,
+                    )),
             );
 
         col()
             .flex_1()
             .min_h_0()
             .min_w_0()
-            .bg(surfaces.content)
+            .overflow_hidden()
             .child(header)
             .child(self.render_chat_surface(
                 session,
@@ -936,13 +943,13 @@ impl Workspace {
                                             .child("协作"),
                                     ),
                             )
-                            .when(active_count > 0, |r| {
-                                let running = active_count.saturating_sub(pending_count);
-                                r.child(
-                                    row()
-                                        .gap_1()
-                                        .items_center()
-                                        .when(pending_count > 0, |r| {
+                            .child(
+                                row()
+                                    .gap_1()
+                                    .items_center()
+                                    .when(active_count > 0, |r| {
+                                        let running = active_count.saturating_sub(pending_count);
+                                        r.when(pending_count > 0, |r| {
                                             r.child(
                                                 div()
                                                     .px_1p5()
@@ -955,21 +962,31 @@ impl Workspace {
                                                     .child(format!("{pending_count} 待处理")),
                                             )
                                         })
-                                        .when(running > 0, |r| {
-                                            r.child(
-                                                div()
-                                                    .px_1p5()
-                                                    .py(px(1.))
-                                                    .rounded_full()
-                                                    .bg(cx.theme().ring.opacity(0.13))
-                                                    .text_size(px(11.))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(cx.theme().ring)
-                                                    .child(format!("{running} 运行中")),
-                                            )
-                                        }),
-                                )
-                            }),
+                                        .when(
+                                            running > 0,
+                                            |r| {
+                                                r.child(
+                                                    div()
+                                                        .px_1p5()
+                                                        .py(px(1.))
+                                                        .rounded_full()
+                                                        .bg(cx.theme().ring.opacity(0.13))
+                                                        .text_size(px(11.))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(cx.theme().ring)
+                                                        .child(format!("{running} 运行中")),
+                                                )
+                                            },
+                                        )
+                                    })
+                                    .child(self.panel_expand_button(
+                                        "side-chat-list-expand",
+                                        26.,
+                                        7.,
+                                        &surfaces,
+                                        cx,
+                                    )),
+                            ),
                     )
                     .child(
                         row()
@@ -1446,17 +1463,20 @@ mod tests {
         });
 
         workspace.update_in(cx, |ws, w, cx| {
+            let surfaces = Surfaces::for_mode(ws.settings.appearance.frosted_glass, cx);
             ws.chats
                 .input
                 .update(cx, |input, cx| input.set_value("主区草稿", w, cx));
             // Open collaboration list view first and render a frame
             ws.panels.select(SideTab::SideChat);
             ws.set_right_open(true, w, cx);
+            assert_eq!(ws.right_sidebar_bg(&surfaces), surfaces.sidebar);
         });
         cx.run_until_parked();
         cx.update(|w, cx| w.draw(cx).clear(cx));
 
         workspace.update_in(cx, |ws, w, cx| {
+            let surfaces = Surfaces::for_mode(ws.settings.appearance.frosted_glass, cx);
             ws.open_side_chat_session("collab-a", false, w, cx);
             assert_eq!(
                 ws.view.library.session().map(|s| s.slug.as_str()),
@@ -1465,6 +1485,7 @@ mod tests {
             assert!(ws.panels.open);
             assert_eq!(ws.active_side_tab(), Some(SideTab::SideChat));
             assert_eq!(ws.panels.active_side_chat.as_deref(), Some("collab-a"));
+            assert_eq!(ws.right_sidebar_bg(&surfaces), surfaces.content);
             assert_eq!(ws.chats.input.read(cx).value(), "主区草稿");
 
             ws.chats
@@ -1476,8 +1497,10 @@ mod tests {
         cx.update(|w, cx| w.draw(cx).clear(cx));
 
         workspace.update_in(cx, |ws, w, cx| {
+            let surfaces = Surfaces::for_mode(ws.settings.appearance.frosted_glass, cx);
             ws.open_side_chat_session("collab-b", false, w, cx);
             assert_eq!(ws.panels.active_side_chat.as_deref(), Some("collab-b"));
+            assert_eq!(ws.right_sidebar_bg(&surfaces), surfaces.content);
             assert_eq!(ws.chats.side_input.read(cx).value(), "");
 
             ws.open_side_chat_session("collab-a", false, w, cx);
@@ -1486,6 +1509,7 @@ mod tests {
 
             ws.close_side_chat_session(w, cx);
             assert!(ws.panels.active_side_chat.is_none());
+            assert_eq!(ws.right_sidebar_bg(&surfaces), surfaces.sidebar);
             assert_eq!(ws.chats.side_input.read(cx).value(), "");
             assert_eq!(ws.chats.input.read(cx).value(), "主区草稿");
         });

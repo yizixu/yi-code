@@ -57,13 +57,18 @@ impl Groups {
                     s.schedule_ui_state_save(cx);
                 }
                 InputEvent::PressEnter {
-                    shift: false,
+                    shift,
                     secondary: false,
                 } => {
-                    if !s.confirm_composer_popup(w, cx)
-                        && s.settings.general.send_key == SendKey::Enter
-                    {
+                    if !*shift && s.confirm_composer_popup(w, cx) {
+                        return;
+                    }
+                    if !*shift && s.settings.general.send_key == SendKey::Enter {
                         s.send_group_input(w, cx);
+                    } else {
+                        input.update(cx, |input, cx| {
+                            composer::continue_markdown_list_on_enter(input, w, cx);
+                        });
                     }
                 }
                 InputEvent::Blur => s.chats.popup.close(),

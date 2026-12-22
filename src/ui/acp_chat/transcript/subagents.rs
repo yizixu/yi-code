@@ -449,7 +449,7 @@ impl<'a> Activity<'a> {
         can_preview_file: bool,
         cx: &Context<Workspace>,
     ) -> Div {
-        let mut card = composer_panel(surfaces).child(
+        let mut card = composer_panel(surfaces, cx).child(
             panel_header(gpui::assets::IconName::GitFork, cx.theme().ring)
                 .child(label("native-agent-title", "原生子代理"))
                 .when(self.agents.len() > 1, |header| {

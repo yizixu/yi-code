@@ -167,7 +167,7 @@ impl Workspace {
             })
             .children(rows);
 
-        composer_panel(&Surfaces::for_mode(frosted, cx))
+        composer_panel(&Surfaces::for_mode(frosted, cx), cx)
             .id(surface.id("queued-messages"))
             .role(Role::Group)
             .aria_label("待发消息")

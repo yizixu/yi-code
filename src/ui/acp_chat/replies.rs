@@ -31,6 +31,160 @@ impl From<StopReason> for ReplyOutcome {
     }
 }
 
+pub(super) fn turn_outcome(reason: StopReason, entries: &[Entry]) -> ReplyOutcome {
+    if reason == StopReason::EndTurn
+        && let Some(error) = detect_network_interruption(entries)
+    {
+        return ReplyOutcome::Failed(error);
+    }
+    ReplyOutcome::from(reason)
+}
+
+pub(super) fn detect_network_interruption(entries: &[Entry]) -> Option<String> {
+    let text = entries.iter().rev().find_map(|entry| match entry {
+        Entry::Message(RoleInChat::Agent, _, text, _) if !text.trim().is_empty() => {
+            Some(text.as_str())
+        }
+        _ => None,
+    })?;
+    detect_network_interruption_text(text)
+}
+
+fn strip_warning_prefix(line: &str) -> Option<&str> {
+    let rest = line
+        .strip_prefix('⚠')
+        .or_else(|| line.strip_prefix('❌'))
+        .or_else(|| line.strip_prefix('✖'))
+        .or_else(|| line.strip_prefix('❗'))?;
+    let rest = rest.strip_prefix('\u{fe0f}').unwrap_or(rest).trim();
+    (!rest.is_empty()).then_some(rest)
+}
+
+fn is_network_interruption_message(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    const ENGLISH_PATTERNS: &[&str] = &[
+        "network issue",
+        "network error",
+        "connecting to the server",
+        "connection reset",
+        "connection closed",
+        "connection lost",
+        "connection refused",
+        "connection timed out",
+        "connection error",
+        "connection aborted",
+        "connection interrupted",
+        "connection terminated",
+        "connection dropped",
+        "failed to connect",
+        "unable to connect",
+        "could not connect",
+        "cannot connect",
+        "socket hang up",
+        "broken pipe",
+        "unexpected eof",
+        "econnreset",
+        "etimedout",
+        "econnrefused",
+        "enotfound",
+        "eai_again",
+        "ehostunreach",
+        "enetunreach",
+        "fetch failed",
+        "request timed out",
+        "response timed out",
+        "gateway timeout",
+        "bad gateway",
+        "service unavailable",
+        "stream disconnected",
+        "stream interrupted",
+        "stream closed",
+        "stream error",
+        "upstream connect",
+        "tls handshake",
+        "ssl handshake",
+        "server unreachable",
+        "server disconnected",
+        "lost connection",
+    ];
+    if ENGLISH_PATTERNS
+        .iter()
+        .any(|pattern| lower.contains(pattern))
+    {
+        return true;
+    }
+    const ZH_SUBJECTS: &[&str] = &["网络", "连接", "服务器", "请求", "流式"];
+    const ZH_FAILURES: &[&str] = &[
+        "中断",
+        "断开",
+        "超时",
+        "失败",
+        "异常",
+        "错误",
+        "重置",
+        "不可用",
+        "无法连接",
+    ];
+    ZH_SUBJECTS.iter().any(|s| text.contains(s)) && ZH_FAILURES.iter().any(|f| text.contains(f))
+}
+
+fn has_standalone_error_prefix(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    const PREFIXES: &[&str] = &[
+        "there was a network issue",
+        "network issue",
+        "network error",
+        "connection error",
+        "connection reset",
+        "connection lost",
+        "connection closed",
+        "failed to connect",
+        "request failed",
+        "api error",
+        "error:",
+        "fetch failed",
+        "stream disconnected",
+        "网络连接",
+        "网络异常",
+        "网络中断",
+        "连接已断开",
+        "请求超时",
+    ];
+    PREFIXES.iter().any(|prefix| lower.starts_with(prefix))
+}
+
+fn detect_network_interruption_text(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let last_line = trimmed
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    if let Some(body) = strip_warning_prefix(last_line)
+        && body.chars().count() <= 300
+        && !body.contains("```")
+        && is_network_interruption_message(body)
+    {
+        return Some(body.to_owned());
+    }
+    let non_empty_lines = trimmed
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .count();
+    if non_empty_lines <= 2
+        && trimmed.chars().count() <= 240
+        && !trimmed.contains("```")
+        && has_standalone_error_prefix(trimmed)
+        && is_network_interruption_message(trimmed)
+    {
+        return Some(trimmed.to_owned());
+    }
+    None
+}
+
 struct TurnReply {
     outcome: ReplyOutcome,
     replies: Vec<String>,
@@ -179,5 +333,69 @@ impl MessageReplies {
             body["truncated"] = json!(result.truncated);
         }
         Some(body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Entry, ReplyOutcome, RoleInChat, StopReason, turn_outcome};
+
+    fn agent_entry(text: &str) -> Entry {
+        Entry::Message(RoleInChat::Agent, None, text.to_owned(), None)
+    }
+
+    #[test]
+    fn detects_warning_prefixed_network_interruption_on_end_turn() {
+        let entries = vec![agent_entry(
+            "⚠ There was a network issue connecting to the server, please try again.",
+        )];
+        let outcome = turn_outcome(StopReason::EndTurn, &entries);
+        assert!(matches!(
+            outcome,
+            ReplyOutcome::Failed(msg)
+                if msg == "There was a network issue connecting to the server, please try again."
+        ));
+
+        let with_prefix_text = vec![agent_entry(
+            "我先排查一下配置文件。\n\n⚠️ Connection reset by peer, please try again.",
+        )];
+        assert!(matches!(
+            turn_outcome(StopReason::EndTurn, &with_prefix_text),
+            ReplyOutcome::Failed(_)
+        ));
+    }
+
+    #[test]
+    fn detects_standalone_network_error_without_warning_symbol() {
+        let entries = vec![agent_entry("Error: fetch failed (ECONNRESET)")];
+        assert!(matches!(
+            turn_outcome(StopReason::EndTurn, &entries),
+            ReplyOutcome::Failed(_)
+        ));
+
+        let zh_entries = vec![agent_entry("网络连接中断，请稍后重试。")];
+        assert!(matches!(
+            turn_outcome(StopReason::EndTurn, &zh_entries),
+            ReplyOutcome::Failed(_)
+        ));
+    }
+
+    #[test]
+    fn ignores_normal_replies_discussing_network_errors() {
+        for text in [
+            "你遇到的报错是 There was a network issue connecting to the server，原因通常是代理断开了。",
+            "⚠ 注意：修改配置后需要重启生效。",
+            "修复已完成，现在出现 network error 也能正确处理。",
+            "```text\n⚠ There was a network issue connecting to the server\n```",
+        ] {
+            let entries = vec![agent_entry(text)];
+            assert!(
+                matches!(
+                    turn_outcome(StopReason::EndTurn, &entries),
+                    ReplyOutcome::Completed
+                ),
+                "unexpectedly flagged normal reply: {text}"
+            );
+        }
     }
 }

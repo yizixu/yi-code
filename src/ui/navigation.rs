@@ -370,7 +370,12 @@ fn matches_query(haystack: &str, query: &str) -> bool {
 
 impl Workspace {
     fn select_nav_section(&mut self, section: NavSection, cx: &mut Context<Self>) {
-        if self.ui_state.active_nav == section {
+        if self.is_right_sidebar_expanded() {
+            self.panels.expanded = false;
+            self.ui_state.active_nav = section;
+            self.left_sidebar_open = true;
+            self.schedule_ui_state_save(cx);
+        } else if self.ui_state.active_nav == section {
             self.left_sidebar_open = !self.left_sidebar_open;
         } else {
             self.ui_state.active_nav = section;
@@ -530,14 +535,18 @@ impl Workspace {
                         })),
                 )
                 .when_some(dot_color, |d, color| {
+                    let slot = match section {
+                        NavSection::Projects => 0usize,
+                        NavSection::Conversations => 1,
+                        NavSection::BotsAndGroups => 2,
+                        NavSection::Schedules => 3,
+                    };
                     d.child(
                         div()
                             .absolute()
                             .top(px(5.))
                             .right(px(5.))
-                            .size(px(6.))
-                            .rounded_full()
-                            .bg(color),
+                            .child(effects::pulse_beacon(("left-nav-beacon", slot), color, 6.)),
                     )
                 })
         };
@@ -666,66 +675,49 @@ impl Workspace {
             });
 
         let archived_active = matches!(self.form, Some(Form::AllArchives));
-        let archived_dot = (archived_total > 0 && !archived_active).then(|| cx.theme().ring);
-        let archived_btn = div()
-            .relative()
-            .flex_shrink_0()
+        let archived_btn = Button::new("sidebar-archived")
+            .ghost()
+            .size(px(34.))
+            .px_0()
+            .rounded(px(10.))
+            .disabled(busy || !ready)
+            .when(!busy && ready, |b| b.cursor_pointer())
+            .border_1()
+            .border_color(if archived_active {
+                surfaces.accent_edge
+            } else {
+                transparent_black()
+            })
+            .when(archived_active, |b| b.bg(surfaces.tint))
+            .accessibility_label(if archived_total > 0 {
+                format!("已归档（{archived_total}）")
+            } else {
+                "已归档".into()
+            })
+            .tooltip(if archived_total > 0 {
+                format!("已归档会话（{archived_total}）")
+            } else {
+                "已归档会话".into()
+            })
             .child(
-                Button::new("sidebar-archived")
-                    .ghost()
-                    .size(px(34.))
-                    .px_0()
-                    .rounded(px(10.))
-                    .disabled(busy || !ready)
-                    .when(!busy && ready, |b| b.cursor_pointer())
-                    .border_1()
-                    .border_color(if archived_active {
-                        surfaces.accent_edge
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(if archived_active {
+                        cx.theme().ring
                     } else {
-                        transparent_black()
+                        surfaces.soft
                     })
-                    .when(archived_active, |b| b.bg(surfaces.tint))
-                    .accessibility_label(if archived_total > 0 {
-                        format!("已归档（{archived_total}）")
-                    } else {
-                        "已归档".into()
-                    })
-                    .tooltip(if archived_total > 0 {
-                        format!("已归档会话（{archived_total}）")
-                    } else {
-                        "已归档会话".into()
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_color(if archived_active {
-                                cx.theme().ring
-                            } else {
-                                surfaces.soft
-                            })
-                            .child(Icon::new(Asset::Archive).with_size(px(17.))),
-                    )
-                    .on_click(cx.listener(|s, _, w, cx| {
-                        if matches!(s.form, Some(Form::AllArchives)) {
-                            s.click(Click::Cancel, w, cx);
-                        } else {
-                            s.click(Click::Form(Form::AllArchives), w, cx);
-                        }
-                    })),
+                    .child(Icon::new(Asset::Archive).with_size(px(17.))),
             )
-            .when_some(archived_dot, |d, color| {
-                d.child(
-                    div()
-                        .absolute()
-                        .top(px(5.))
-                        .right(px(5.))
-                        .size(px(6.))
-                        .rounded_full()
-                        .bg(color),
-                )
-            });
+            .on_click(cx.listener(|s, _, w, cx| {
+                if matches!(s.form, Some(Form::AllArchives)) {
+                    s.click(Click::Cancel, w, cx);
+                } else {
+                    s.click(Click::Form(Form::AllArchives), w, cx);
+                }
+            }));
 
         let dark = cx.theme().is_dark();
         let theme_label = if dark {
@@ -1258,6 +1250,8 @@ impl Workspace {
             shortcut_row("切换审查（Git 变更）面板", &[&["Ctrl", "2"]]),
             shortcut_row("切换终端面板", &[&["Ctrl", "3"]]),
             shortcut_row("切换协作面板", &[&["Ctrl", "4"]]),
+            shortcut_row("切换浏览器面板", &[&["Ctrl", "5"]]),
+            shortcut_row("右侧面板铺满 / 还原应用宽度", &[&["Ctrl", "Shift", "M"]]),
             shortcut_row("打开并聚焦终端", &[&["F6"]]),
             shortcut_row("终端粘贴文本", &[&["Ctrl", "V"], &["Shift", "Ins"]]),
         ];

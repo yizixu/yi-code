@@ -9,6 +9,7 @@ use std::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AlertKind {
     Completed,
+    Failed,
     Mention,
     Approval,
     Question,
@@ -46,7 +47,7 @@ pub fn play_sound(kind: AlertKind) {
         const MB_ICONEXCLAMATION: u32 = 0x0000_0030;
         let tone = match kind {
             AlertKind::Completed | AlertKind::Mention => MB_OK,
-            AlertKind::Approval | AlertKind::Question => MB_ICONEXCLAMATION,
+            AlertKind::Approval | AlertKind::Question | AlertKind::Failed => MB_ICONEXCLAMATION,
         };
         // SAFETY: Win32 MessageBeep is thread-safe and takes a plain flag value.
         unsafe {

@@ -98,6 +98,9 @@ pub(super) struct Transcript {
     plan_revision: u64,
     indexed_entries: usize,
     markdown: Rc<RefCell<MarkdownCache>>,
+    /// Entries appended during a live turn, keyed by entry index, used to
+    /// play a one-off entrance animation for their row.
+    fresh: HashMap<usize, std::time::Instant>,
 }
 
 impl Default for Transcript {
@@ -129,6 +132,7 @@ impl Default for Transcript {
             plan_revision: 0,
             indexed_entries: 0,
             markdown,
+            fresh: HashMap::new(),
         }
     }
 }
@@ -198,6 +202,24 @@ impl Transcript {
             self.list.splice(first..first, self.rows.len() - first);
             self.list.remeasure_items(first..self.rows.len());
         }
+    }
+
+    pub(super) fn indexed_entries(&self) -> usize {
+        self.indexed_entries
+    }
+
+    /// Records `range` as appended just now so their rows can animate in.
+    pub(super) fn mark_fresh(&mut self, range: std::ops::Range<usize>) {
+        let now = std::time::Instant::now();
+        self.fresh
+            .retain(|_, at| now.saturating_duration_since(*at) < effects::FRESH_TTL);
+        for index in range {
+            self.fresh.entry(index).or_insert(now);
+        }
+    }
+
+    fn fresh_at(&self, entry: usize) -> Option<std::time::Instant> {
+        self.fresh.get(&entry).copied()
     }
 
     pub(super) fn toggle_card(&mut self, id: Uuid) {
@@ -417,6 +439,13 @@ impl Transcript {
             if row < count {
                 self.list.remeasure_items(row..row + 1);
             }
+        }
+    }
+
+    pub(super) fn remeasure_tail(&self) {
+        let count = self.list.item_count();
+        if count > 0 {
+            self.list.remeasure_items((count - 1)..count);
         }
     }
 
@@ -1209,23 +1238,31 @@ impl Workspace {
             })
         };
         let is_last = row_index + 1 == item_count;
+        let content = content.when(search_match == Some(true), |d| {
+            d.rounded(px(12.))
+                .border_1()
+                .border_color(cx.theme().ring.opacity(0.45))
+                .bg(cx.theme().ring.opacity(0.04))
+        });
+        // Rows appended during a live turn (and the live thinking row) ease in.
+        let content = match current {
+            Some(TranscriptRow::Entries(range)) => effects::enter_rise(
+                content,
+                ("transcript-enter", range.start),
+                chat.transcript.fresh_at(range.start),
+            )
+            .into_any_element(),
+            None => effects::rise_in(content, "transcript-thinking-enter").into_any_element(),
+            _ => content.into_any_element(),
+        };
         div()
             .id(SharedString::from(format!("transcript-row-{slug}-{row_index}")))
             .w_full()
-            .when(row_index == 0, |d| {
-                if surface.is_compact() {
-                    d.pt_3()
-                } else {
-                    d.pt_4()
-                }
+            .when(row_index == 0, |d| d.pt_4())
+            .when(is_last, |d| {
+                d.pb(px(self.chats.dock_height(surface) + 12.))
             })
-            .when(is_last, |d| d.pb_3())
-            .child(content.when(search_match == Some(true), |d| {
-                d.rounded(px(12.))
-                    .border_1()
-                    .border_color(cx.theme().ring.opacity(0.45))
-                    .bg(cx.theme().ring.opacity(0.04))
-            }))
+            .child(content)
     }
 
     fn fork_history_card(
@@ -1473,7 +1510,7 @@ impl Workspace {
                                                                 entry_index: idx,
                                                                 slot: MarkdownSlot::ForkTurn,
                                                             },
-                                                            &turn.body,
+                                                            &delimit_bare_urls(&turn.body),
                                                             None,
                                                             false,
                                                             cx,
@@ -1916,13 +1953,16 @@ impl Workspace {
             })
             .when_some(
                 timing.and_then(|timing| {
-                    timing.ended_at.map(|ended_at| {
-                        format!(
-                            "{} {}",
-                            if is_user { "发送于" } else { "完成于" },
-                            ended_at.format("%H:%M:%S")
-                        )
-                    })
+                    let prefix = if is_user {
+                        "发送于"
+                    } else if turn_interrupted(&chat.entries, &chat.tools, row_end) {
+                        "中断于"
+                    } else {
+                        "完成于"
+                    };
+                    timing
+                        .ended_at
+                        .map(|ended_at| format!("{prefix} {}", ended_at.format("%H:%M:%S")))
                 }),
                 |d, label| d.child(hint(label, cx)),
             );
@@ -1983,6 +2023,10 @@ impl Workspace {
         let mut failed = 0;
         let mut interrupted = 0;
         let mut active_tools = 0;
+        let in_active_turn = chat
+            .active_turn
+            .as_ref()
+            .is_some_and(|turn| first >= turn.first_entry);
         let mut subagents = subagents::Activity::default();
         let mut helpers = Vec::new();
         for entry in entries {
@@ -1998,15 +2042,18 @@ impl Workspace {
                         {
                             helpers.push(receipt);
                         }
-                        interrupted += usize::from(tool.interrupted.is_some());
+                        let unfinished = tool.interrupted.is_none()
+                            && matches!(
+                                tool.status,
+                                ToolCallStatus::Pending | ToolCallStatus::InProgress
+                            );
+                        if unfinished && !in_active_turn {
+                            interrupted += 1;
+                        } else {
+                            interrupted += usize::from(tool.interrupted.is_some());
+                            active_tools += usize::from(unfinished);
+                        }
                         failed += usize::from(tool.status == ToolCallStatus::Failed);
-                        active_tools += usize::from(
-                            tool.interrupted.is_none()
-                                && matches!(
-                                    tool.status,
-                                    ToolCallStatus::Pending | ToolCallStatus::InProgress
-                                ),
-                        );
                     }
                 }
                 Entry::Message(..) => {
@@ -2014,8 +2061,7 @@ impl Workspace {
                 }
             }
         }
-        let is_live_tail =
-            chat.active_turn.is_some() && first + entries.len() == chat.entries.len();
+        let is_live_tail = in_active_turn && first + entries.len() == chat.entries.len();
         let subagent_actions = subagents.actions;
         let mut title = match (thoughts, tools - subagent_actions) {
             (0, 0) => String::new(),
@@ -2043,6 +2089,11 @@ impl Workspace {
             Icon::new(gpui::assets::IconName::CircleAlert)
                 .with_size(px(15.))
                 .text_color(surfaces.negative)
+                .into_any_element()
+        } else if interrupted > 0 {
+            Icon::new(gpui::assets::IconName::CircleAlert)
+                .with_size(px(15.))
+                .text_color(surfaces.warning)
                 .into_any_element()
         } else {
             Icon::new(gpui::assets::IconName::CircleCheck)
@@ -2253,6 +2304,7 @@ impl Workspace {
         let show_toggle = clipped || expanded;
         let progress = activity_progress(key.clone(), expanded, window, cx);
         let visible_height = preview_height + (full_height - preview_height).max(px(0.)) * progress;
+        let thought_source = delimit_bare_urls(&text);
         let thought_md = self.markdown_state_with_search(
             &chat.transcript,
             row_index,
@@ -2260,7 +2312,7 @@ impl Workspace {
                 entry_index: index,
                 slot: MarkdownSlot::Thought,
             },
-            &text,
+            &thought_source,
             search_match,
             false,
             cx,
@@ -3310,6 +3362,21 @@ pub(super) fn turn_timing_key(entries: &[Entry], prompt_index: usize) -> Option<
     target
 }
 
+fn turn_interrupted(entries: &[Entry], tools: &HashMap<ToolCallId, Tool>, row_end: usize) -> bool {
+    let end = row_end.min(entries.len());
+    let start = turn_prompt_index(entries, end).map_or(0, |user_index| user_index + 1);
+    let slice = &entries[start..end];
+    if super::replies::detect_network_interruption(slice).is_some() {
+        return true;
+    }
+    slice.iter().any(|entry| match entry {
+        Entry::Tools { ids } => ids
+            .iter()
+            .any(|id| tools.get(id).is_some_and(|tool| tool.interrupted.is_some())),
+        _ => false,
+    })
+}
+
 fn turn_agent_text(entries: &[Entry], row_end: usize) -> String {
     let end = row_end.min(entries.len());
     let start = turn_prompt_index(entries, end).map_or(0, |user_index| user_index + 1);
@@ -3382,9 +3449,14 @@ fn render_thinking_footer(chat: &Chat, turn: &ActiveTurn, cx: &App) -> Stateful<
             row()
                 .items_center()
                 .gap_1p5()
-                .child(
-                    label("chat-thinking-label", chat.turn_status(turn)).text_color(surfaces.sub),
-                )
+                .child(effects::breathe(
+                    div().child(
+                        label("chat-thinking-label", chat.turn_status(turn))
+                            .text_color(surfaces.sub),
+                    ),
+                    "chat-thinking-breathe",
+                    0.6,
+                ))
                 .child(div().text_color(surfaces.mut_fg.opacity(0.65)).child("·"))
                 .child(
                     label("chat-thinking-elapsed", elapsed)
@@ -3425,7 +3497,7 @@ fn format_replayed_user_prompt(body: &mut String) {
 
 pub(super) fn format_chat_markdown(text: &str) -> std::borrow::Cow<'_, str> {
     if !text.contains('\n') && !text.contains('\r') {
-        return std::borrow::Cow::Borrowed(text);
+        return delimit_bare_urls(text);
     }
 
     let normalized_nl = if text.contains('\r') {
@@ -3442,8 +3514,127 @@ pub(super) fn format_chat_markdown(text: &str) -> std::borrow::Cow<'_, str> {
     };
     let lines = &raw_lines[..count];
 
-    // Track fenced code blocks & display-math blocks per line so their newlines stay raw.
-    let mut in_raw_block = vec![false; count];
+    let in_raw_block = raw_block_mask(lines);
+
+    // Preserve explicit single line breaks inside chat prose as Markdown hard breaks,
+    // and delimit bare URLs before adjacent non-ASCII text so GFM autolinks don't over-consume.
+    let mut changed = matches!(normalized_nl, std::borrow::Cow::Owned(_));
+    let mut out = String::with_capacity(text.len() + count * 2);
+    for i in 0..count {
+        let cur = lines[i];
+        if !in_raw_block[i] && !is_link_ref_def(cur) {
+            match delimit_bare_urls_in_line(cur, is_table_line(cur)) {
+                std::borrow::Cow::Borrowed(s) => out.push_str(s),
+                std::borrow::Cow::Owned(s) => {
+                    out.push_str(&s);
+                    changed = true;
+                }
+            }
+        } else {
+            out.push_str(cur);
+        }
+        if i + 1 < count {
+            let next = lines[i + 1];
+            if !in_raw_block[i] && !in_raw_block[i + 1] && should_insert_hard_break(cur, next) {
+                out.push_str("  ");
+                changed = true;
+            }
+            out.push('\n');
+        }
+    }
+    if trailing_newline {
+        out.push('\n');
+    }
+
+    if changed {
+        std::borrow::Cow::Owned(out)
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
+/// Wrap bare `http://`, `https://`, and `www.` URLs when followed by non-ASCII
+/// characters without intervening whitespace so GFM autolink literals do not
+/// swallow trailing CJK punctuation or prose into the link target.
+pub(super) fn delimit_bare_urls(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.is_ascii() || !has_url_marker(text) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    if !text.contains('\n') && !text.contains('\r') {
+        if is_link_ref_def(text) {
+            return std::borrow::Cow::Borrowed(text);
+        }
+        return delimit_bare_urls_in_line(text, is_table_line(text));
+    }
+
+    let mut fence: Option<(u8, usize)> = None;
+    let mut in_math = false;
+    let mut out: Option<String> = None;
+    let mut copied_up_to = 0usize;
+    let mut pos = 0usize;
+
+    while pos < text.len() {
+        let line_end = text[pos..]
+            .find('\n')
+            .map(|rel| pos + rel)
+            .unwrap_or(text.len());
+        let content_end = if line_end > pos && text.as_bytes()[line_end - 1] == b'\r' {
+            line_end - 1
+        } else {
+            line_end
+        };
+        let line = &text[pos..content_end];
+
+        let is_raw = if let Some((ch, min_len)) = fence {
+            if is_fence_closer(line, ch, min_len) {
+                fence = None;
+            }
+            true
+        } else if in_math {
+            if line.trim() == "$$" {
+                in_math = false;
+            }
+            true
+        } else if let Some(opened) = fence_opener(line) {
+            fence = Some(opened);
+            true
+        } else if line.trim() == "$$" {
+            in_math = true;
+            true
+        } else {
+            false
+        };
+
+        if !is_raw
+            && !is_link_ref_def(line)
+            && let std::borrow::Cow::Owned(rewritten) =
+                delimit_bare_urls_in_line(line, is_table_line(line))
+        {
+            let buf = out.get_or_insert_with(|| String::with_capacity(text.len() + 16));
+            buf.push_str(&text[copied_up_to..pos]);
+            buf.push_str(&rewritten);
+            copied_up_to = content_end;
+        }
+
+        pos = if line_end < text.len() {
+            line_end + 1
+        } else {
+            text.len()
+        };
+    }
+
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&text[copied_up_to..]);
+            std::borrow::Cow::Owned(buf)
+        }
+        None => std::borrow::Cow::Borrowed(text),
+    }
+}
+
+fn raw_block_mask(lines: &[&str]) -> Vec<bool> {
+    // Track fenced code blocks & display-math blocks per line so their content stays raw.
+    let mut in_raw_block = vec![false; lines.len()];
     let mut fence: Option<(u8, usize)> = None;
     let mut in_math = false;
     for (i, &line) in lines.iter().enumerate() {
@@ -3469,31 +3660,496 @@ pub(super) fn format_chat_markdown(text: &str) -> std::borrow::Cow<'_, str> {
             in_math = true;
         }
     }
+    in_raw_block
+}
 
-    // Preserve explicit single line breaks inside chat prose as Markdown hard breaks.
-    let mut changed = matches!(normalized_nl, std::borrow::Cow::Owned(_));
-    let mut out = String::with_capacity(text.len() + count * 2);
-    for i in 0..count {
-        let cur = lines[i];
-        out.push_str(cur);
-        if i + 1 < count {
-            let next = lines[i + 1];
-            if !in_raw_block[i] && !in_raw_block[i + 1] && should_insert_hard_break(cur, next) {
-                out.push_str("  ");
-                changed = true;
+#[derive(Clone, Copy)]
+enum BareUrlKind {
+    Protocol { prefix_len: usize },
+    Www,
+}
+
+fn has_url_marker(text: &str) -> bool {
+    if text.contains("://") {
+        return true;
+    }
+    text.as_bytes().windows(4).any(|w| {
+        w[3] == b'.'
+            && w[0].eq_ignore_ascii_case(&b'w')
+            && w[1].eq_ignore_ascii_case(&b'w')
+            && w[2].eq_ignore_ascii_case(&b'w')
+    })
+}
+
+fn delimit_bare_urls_in_line(line: &str, in_table: bool) -> std::borrow::Cow<'_, str> {
+    if line.is_ascii() || !has_url_marker(line) {
+        return std::borrow::Cow::Borrowed(line);
+    }
+
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut out: Option<String> = None;
+    let mut copied_up_to = 0usize;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if i + 1 < bytes.len() && bytes[i + 1].is_ascii_punctuation() => {
+                i += 2;
+                continue;
             }
-            out.push('\n');
+            b'`' => {
+                let ticks = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+                if let Some(close_end) = find_closing_backticks(bytes, i + ticks, ticks) {
+                    i = close_end;
+                } else {
+                    i += ticks;
+                }
+                continue;
+            }
+            b'$' => {
+                if let Some(close_end) = find_inline_math_end(line, i) {
+                    i = close_end;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            b'<' => {
+                if let Some(close_end) = find_angle_construct_end(bytes, i) {
+                    i = close_end;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            b'[' => {
+                if let Some(close_end) = find_markdown_link_end(bytes, i) {
+                    i = close_end;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            _ => {}
+        }
+
+        if let Some(kind) = match_bare_url_prefix(bytes, i) {
+            let mut ascii_end = i;
+            while ascii_end < bytes.len() && is_bare_url_ascii_byte(bytes[ascii_end], in_table) {
+                ascii_end += 1;
+            }
+            let trimmed = trim_bare_url_tail(&line[i..ascii_end]);
+            let url_end = i + trimmed.len();
+            let valid = match kind {
+                BareUrlKind::Protocol { prefix_len } => {
+                    is_valid_bare_protocol_url(trimmed, prefix_len)
+                }
+                BareUrlKind::Www => is_valid_bare_www_url(trimmed),
+            };
+            if valid {
+                if gfm_tail_has_non_ascii(&line[url_end..], in_table) {
+                    let buf = out.get_or_insert_with(|| String::with_capacity(line.len() + 8));
+                    buf.push_str(&line[copied_up_to..i]);
+                    match kind {
+                        BareUrlKind::Protocol { .. } => {
+                            buf.push('<');
+                            buf.push_str(trimmed);
+                            buf.push('>');
+                        }
+                        BareUrlKind::Www => {
+                            buf.push('[');
+                            for ch in trimmed.chars() {
+                                if matches!(ch, '[' | ']') {
+                                    buf.push('\\');
+                                }
+                                buf.push(ch);
+                            }
+                            buf.push_str("](<http://");
+                            buf.push_str(trimmed);
+                            buf.push_str(">)");
+                        }
+                    }
+                    copied_up_to = url_end;
+                    i = url_end;
+                } else {
+                    i = ascii_end.max(i + 1);
+                }
+                continue;
+            }
+        }
+
+        i += line[i..].chars().next().map_or(1, char::len_utf8);
+    }
+
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&line[copied_up_to..]);
+            std::borrow::Cow::Owned(buf)
+        }
+        None => std::borrow::Cow::Borrowed(line),
+    }
+}
+
+fn find_closing_backticks(bytes: &[u8], mut i: usize, ticks: usize) -> Option<usize> {
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let run = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            if run == ticks {
+                return Some(i + run);
+            }
+            i += run;
+        } else {
+            i += 1;
         }
     }
-    if trailing_newline {
-        out.push('\n');
+    None
+}
+
+fn find_inline_math_end(line: &str, start: usize) -> Option<usize> {
+    let bytes = line.as_bytes();
+    if bytes.get(start) != Some(&b'$') {
+        return None;
+    }
+    if bytes.get(start + 1) == Some(&b'$') {
+        let mut j = start + 2;
+        while j + 1 < bytes.len() {
+            if bytes[j] == b'\\' {
+                j += 2;
+                continue;
+            }
+            if bytes[j] == b'$' && bytes[j + 1] == b'$' {
+                return (j > start + 2).then_some(j + 2);
+            }
+            j += 1;
+        }
+        return None;
+    }
+    let first_inner = line.get(start + 1..)?.chars().next()?;
+    if first_inner.is_whitespace() {
+        return None;
+    }
+    let mut j = start + 1;
+    while j < bytes.len() {
+        if bytes[j] == b'\\' && j + 1 < bytes.len() {
+            j += 2;
+            continue;
+        }
+        if bytes[j] == b'$' {
+            let body = &line[start + 1..j];
+            if !body.is_empty()
+                && body.trim() == body
+                && !bytes.get(j + 1).is_some_and(u8::is_ascii_digit)
+            {
+                return Some(j + 1);
+            }
+            return None;
+        }
+        j += 1;
+    }
+    None
+}
+
+fn find_angle_construct_end(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'<') {
+        return None;
+    }
+    let rest = &bytes[start..];
+    if rest.starts_with(b"<!--") {
+        let end = rest[4..].windows(3).position(|w| w == b"-->")?;
+        return Some(start + 4 + end + 3);
+    }
+    if rest.starts_with(b"<?") {
+        let end = rest[2..].windows(2).position(|w| w == b"?>")?;
+        return Some(start + 2 + end + 2);
     }
 
-    if changed {
-        std::borrow::Cow::Owned(out)
-    } else {
-        std::borrow::Cow::Borrowed(text)
+    // CommonMark autolink `<scheme:...>` or `<email@domain>`: no whitespace or `<` before `>`.
+    if let Some(gt) = rest[1..].iter().position(|&b| b == b'>') {
+        let inner = &rest[1..1 + gt];
+        let is_autolink_chars = !inner.is_empty()
+            && inner
+                .iter()
+                .all(|&b| !matches!(b, 0x00..=0x20 | b'<' | 0x7F));
+        if is_autolink_chars {
+            let has_scheme = inner.iter().position(|&b| b == b':').is_some_and(|colon| {
+                (2..=32).contains(&colon)
+                    && inner[0].is_ascii_alphabetic()
+                    && inner[1..colon]
+                        .iter()
+                        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+            });
+            let has_email = inner.contains(&b'@');
+            if has_scheme || has_email {
+                return Some(start + 1 + gt + 1);
+            }
+        }
     }
+
+    // HTML tag `<tag ...>`, `</tag>`, or declaration `<!...>`.
+    let mut name_start = start + 1;
+    let is_decl = bytes.get(name_start) == Some(&b'!');
+    if bytes.get(name_start) == Some(&b'/') || is_decl {
+        name_start += 1;
+    }
+    if !bytes
+        .get(name_start)
+        .is_some_and(u8::is_ascii_alphabetic)
+    {
+        return None;
+    }
+    let mut j = name_start + 1;
+    while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'-') {
+        j += 1;
+    }
+    if !matches!(bytes.get(j), Some(b'>' | b'/' | b' ' | b'\t')) {
+        return None;
+    }
+    let mut quote: Option<u8> = None;
+    while j < bytes.len() {
+        let b = bytes[j];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if matches!(b, b'"' | b'\'') {
+            quote = Some(b);
+        } else if b == b'>' {
+            return Some(j + 1);
+        }
+        j += 1;
+    }
+    None
+}
+
+fn find_markdown_link_end(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'[') {
+        return None;
+    }
+    let mut j = start + 1;
+    let mut depth = 1usize;
+    while j < bytes.len() && depth > 0 {
+        match bytes[j] {
+            b'\\' if j + 1 < bytes.len() && bytes[j + 1].is_ascii_punctuation() => {
+                j += 2;
+            }
+            b'`' => {
+                let ticks = bytes[j..].iter().take_while(|&&b| b == b'`').count();
+                if let Some(close_end) = find_closing_backticks(bytes, j + ticks, ticks) {
+                    j = close_end;
+                } else {
+                    j += ticks;
+                }
+            }
+            b'<' => {
+                if let Some(close_end) = find_angle_construct_end(bytes, j) {
+                    j = close_end;
+                } else {
+                    j += 1;
+                }
+            }
+            b'[' => {
+                depth += 1;
+                j += 1;
+            }
+            b']' => {
+                depth -= 1;
+                j += 1;
+            }
+            _ => j += 1,
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+
+    match bytes.get(j) {
+        Some(&b'(') => {
+            let mut k = j + 1;
+            let mut paren_depth = 1usize;
+            let mut quote: Option<u8> = None;
+            while k < bytes.len() && paren_depth > 0 {
+                let b = bytes[k];
+                if b == b'\\' && k + 1 < bytes.len() && bytes[k + 1].is_ascii_punctuation() {
+                    k += 2;
+                    continue;
+                }
+                if let Some(q) = quote {
+                    if b == q {
+                        quote = None;
+                    }
+                    k += 1;
+                    continue;
+                }
+                match b {
+                    b'"' | b'\'' => {
+                        quote = Some(b);
+                        k += 1;
+                    }
+                    b'<' => {
+                        if let Some(rel_gt) = bytes[k + 1..].iter().position(|&c| c == b'>') {
+                            k += 1 + rel_gt + 1;
+                        } else {
+                            k += 1;
+                        }
+                    }
+                    b'(' => {
+                        paren_depth += 1;
+                        k += 1;
+                    }
+                    b')' => {
+                        paren_depth -= 1;
+                        k += 1;
+                    }
+                    _ => k += 1,
+                }
+            }
+            (paren_depth == 0).then_some(k)
+        }
+        Some(&b'[') => {
+            let mut k = j + 1;
+            while k < bytes.len() {
+                if bytes[k] == b'\\' && k + 1 < bytes.len() && bytes[k + 1].is_ascii_punctuation() {
+                    k += 2;
+                    continue;
+                }
+                if bytes[k] == b'[' {
+                    return None;
+                }
+                if bytes[k] == b']' {
+                    return Some(k + 1);
+                }
+                k += 1;
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn match_bare_url_prefix(bytes: &[u8], start: usize) -> Option<BareUrlKind> {
+    let prev = start.checked_sub(1).map(|p| bytes[p]);
+    let rest = &bytes[start..];
+
+    if rest.len() >= 8
+        && rest[..8].eq_ignore_ascii_case(b"https://")
+        && !prev.is_some_and(|b| b.is_ascii_alphabetic())
+    {
+        return Some(BareUrlKind::Protocol { prefix_len: 8 });
+    }
+    if rest.len() >= 7
+        && rest[..7].eq_ignore_ascii_case(b"http://")
+        && !prev.is_some_and(|b| b.is_ascii_alphabetic())
+    {
+        return Some(BareUrlKind::Protocol { prefix_len: 7 });
+    }
+    if rest.len() >= 4
+        && rest[..4].eq_ignore_ascii_case(b"www.")
+        && matches!(
+            prev,
+            None | Some(b'\t' | b'\n' | b' ' | b'(' | b'*' | b'_' | b'[' | b']' | b'~')
+        )
+    {
+        return Some(BareUrlKind::Www);
+    }
+    None
+}
+
+fn is_bare_url_ascii_byte(b: u8, in_table: bool) -> bool {
+    (0x21..=0x7E).contains(&b)
+        && !matches!(b, b'<' | b'>' | b'"' | b'`' | b'\\')
+        && (!in_table || b != b'|')
+}
+
+fn trim_bare_url_tail(mut url: &str) -> &str {
+    loop {
+        let before = url.len();
+        let bytes = url.as_bytes();
+        if let Some(&last) = bytes.last() {
+            match last {
+                b'!' | b'"' | b'\'' | b'*' | b',' | b'.' | b':' | b';' | b'?' | b'_' | b'~' => {
+                    if last == b';'
+                        && let Some(amp) = url.rfind('&')
+                        && amp + 1 < url.len() - 1
+                        && url[amp + 1..url.len() - 1]
+                            .bytes()
+                            .all(|b| b.is_ascii_alphabetic())
+                    {
+                        url = &url[..amp];
+                    } else {
+                        url = &url[..url.len() - 1];
+                    }
+                }
+                b')' => {
+                    let opens = bytes.iter().filter(|&&b| b == b'(').count();
+                    let closes = bytes.iter().filter(|&&b| b == b')').count();
+                    if closes > opens {
+                        url = &url[..url.len() - 1];
+                    }
+                }
+                b']' => {
+                    let opens = bytes.iter().filter(|&&b| b == b'[').count();
+                    let closes = bytes.iter().filter(|&&b| b == b']').count();
+                    if closes > opens {
+                        url = &url[..url.len() - 1];
+                    }
+                }
+                _ => {}
+            }
+        }
+        if url.len() == before {
+            break;
+        }
+    }
+    url
+}
+
+fn is_valid_bare_protocol_url(url: &str, prefix_len: usize) -> bool {
+    let Some(after) = url.get(prefix_len..) else {
+        return false;
+    };
+    if !after
+        .as_bytes()
+        .first()
+        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'[')
+    {
+        return false;
+    }
+    url::Url::parse(url).ok().is_some_and(|parsed| {
+        matches!(parsed.scheme(), "http" | "https") && parsed.host().is_some()
+    })
+}
+
+fn is_valid_bare_www_url(url: &str) -> bool {
+    let Some(after) = url.get(4..) else {
+        return false;
+    };
+    if !after
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphanumeric)
+    {
+        return false;
+    }
+    let host_part = after.split(['/', '?', '#']).next().unwrap_or(after);
+    if !host_part.contains('.') {
+        return false;
+    }
+    let candidate = format!("http://{url}");
+    url::Url::parse(&candidate)
+        .ok()
+        .is_some_and(|parsed| parsed.host().is_some())
+}
+
+fn gfm_tail_has_non_ascii(tail: &str, in_table: bool) -> bool {
+    for ch in tail.chars() {
+        if ch.is_whitespace() || ch == '<' || (in_table && ch == '|') {
+            return false;
+        }
+        if !ch.is_ascii() {
+            return true;
+        }
+    }
+    false
 }
 
 fn fence_opener(line: &str) -> Option<(u8, usize)> {
@@ -4504,6 +5160,131 @@ mod tests {
         // Code fences, math blocks, and tables are left completely untouched.
         let fenced = "```rust\nlet a = 1;\nlet b = 2;\n```\n\n| A | B |\n| - | - |\n| 1 | 2 |";
         assert_eq!(super::format_chat_markdown(fenced), fenced);
+    }
+
+    #[test]
+    fn format_chat_markdown_delimits_bare_urls_before_non_ascii_text() {
+        let input = "太丑了，材质参考https://github.com/RMvdesi/obsidian-prism，高度不要太高";
+        let formatted = super::format_chat_markdown(input);
+        assert_eq!(
+            formatted,
+            "太丑了，材质参考<https://github.com/RMvdesi/obsidian-prism>，高度不要太高"
+        );
+
+        // Verify the actual GPUI Markdown AST preserves plain text and exact link bounds.
+        let blocks = gpui::base::text::editor_host::parse_markdown(
+            &formatted,
+            std::sync::Arc::new(crate::ui::math::extensions()),
+        )
+        .expect("markdown parse should succeed");
+        let [gpui::base::text::editor_host::BlockNode::Paragraph(paragraph)] = blocks.as_slice()
+        else {
+            panic!("expected single paragraph");
+        };
+        let mut rendered = String::new();
+        let mut links = Vec::new();
+        for node in paragraph.children() {
+            let base = rendered.len();
+            rendered.push_str(node.text());
+            for (range, mark) in node.mark_runs() {
+                if let Some(link) = &mark.link {
+                    links.push((
+                        rendered[base + range.start..base + range.end].to_owned(),
+                        link.url.to_string(),
+                    ));
+                }
+            }
+        }
+        assert_eq!(rendered, input);
+        assert_eq!(
+            links,
+            vec![(
+                "https://github.com/RMvdesi/obsidian-prism".to_owned(),
+                "https://github.com/RMvdesi/obsidian-prism".to_owned(),
+            )]
+        );
+
+        // Direct CJK after URL (no punctuation), balanced parens, quotes, multiple URLs,
+        // localhost, IPv6, percent-encoded CJK, and `www.` autolinks.
+        for (raw, expected) in [
+            (
+                "参考https://github.com/RMvdesi/obsidian-prism高度不要太高",
+                "参考<https://github.com/RMvdesi/obsidian-prism>高度不要太高",
+            ),
+            (
+                "(https://en.wikipedia.org/wiki/Rust_(programming_language))的文档",
+                "(<https://en.wikipedia.org/wiki/Rust_(programming_language)>)的文档",
+            ),
+            (
+                "参考https://example.com/a.然后看https://example.com/b。",
+                "参考<https://example.com/a>.然后看<https://example.com/b>。",
+            ),
+            (
+                "看\"https://example.com/a\"和'https://example.com/b'。",
+                "看\"<https://example.com/a>\"和'<https://example.com/b>'。",
+            ),
+            (
+                "本地http://localhost:8787/api，以及http://[::1]:8080/health，测试",
+                "本地<http://localhost:8787/api>，以及<http://[::1]:8080/health>，测试",
+            ),
+            (
+                "中文编码https://zh.wikipedia.org/wiki/%E4%B8%AD%E6%96%87，说明",
+                "中文编码<https://zh.wikipedia.org/wiki/%E4%B8%AD%E6%96%87>，说明",
+            ),
+            (
+                "详情见 www.github.com/RMvdesi/obsidian-prism，高度不要太高",
+                "详情见 [www.github.com/RMvdesi/obsidian-prism](<http://www.github.com/RMvdesi/obsidian-prism>)，高度不要太高",
+            ),
+            (
+                "花了$5，参考https://example.com/a，共$10",
+                "花了$5，参考<https://example.com/a>，共$10",
+            ),
+            (
+                "条件a<b，参考https://example.com/a，c>d",
+                "条件a<b，参考<https://example.com/a>，c>d",
+            ),
+            (
+                "[参考https://github.com/RMvdesi/obsidian-prism，看看]",
+                "[参考<https://github.com/RMvdesi/obsidian-prism>，看看]",
+            ),
+            (
+                "| 参考https://example.com/a，说明 | 备注 |",
+                "| 参考<https://example.com/a>，说明 | 备注 |",
+            ),
+            (
+                "第一行https://example.com/a，说明\n第二行https://example.com/b。",
+                "第一行<https://example.com/a>，说明  \n第二行<https://example.com/b>。",
+            ),
+        ] {
+            assert_eq!(super::format_chat_markdown(raw), expected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn delimit_bare_urls_preserves_code_links_html_math_and_ascii_prose() {
+        for unchanged in [
+            "See https://github.com/RMvdesi/obsidian-prism for details.",
+            "材质参考 https://github.com/RMvdesi/obsidian-prism 高度不要太高",
+            "代码`https://github.com/RMvdesi/obsidian-prism，原样`说明",
+            "```text\nhttps://github.com/RMvdesi/obsidian-prism，原样\n```",
+            "$$\nhttps://example.com/a，原样\n$$",
+            "公式$\\text{https://example.com/a}$，说明",
+            "[参考](https://github.com/RMvdesi/obsidian-prism)，高度不要太高",
+            "[https://example.com/a，标题](https://example.com/a)",
+            "[![徽章](https://example.com/a.svg)](https://example.com/b)，说明",
+            "<https://github.com/RMvdesi/obsidian-prism>，高度不要太高",
+            "<https://zh.wikipedia.org/wiki/中文>，说明",
+            "<a href=\"https://example.com/a\">中文链接</a>",
+            "[ref]: https://example.com/a \"中文\"",
+            "输入https://或者http://开头",
+        ] {
+            let result = super::delimit_bare_urls(unchanged);
+            assert!(
+                matches!(result, std::borrow::Cow::Borrowed(_)),
+                "expected unchanged borrowed output for: {unchanged}, got: {result}"
+            );
+            assert_eq!(result, unchanged);
+        }
     }
 
     #[test]

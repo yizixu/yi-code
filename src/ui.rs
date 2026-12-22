@@ -26,12 +26,14 @@ use std::{collections::HashSet, path::PathBuf, sync::Arc, time::Duration};
 use uuid::Uuid;
 
 mod acp_chat;
+mod ambient_floor;
 mod appearance;
 mod bots;
 mod browser_pane;
 mod cli_commands;
 mod diagram;
 mod drag_sort;
+mod effects;
 mod file_preview;
 mod file_tree;
 mod group_editor;
@@ -74,33 +76,18 @@ const LEFT_SIDEBAR_MIN: f32 = 216.;
 const LEFT_SIDEBAR_MAX: f32 = 360.;
 const RIGHT_SIDEBAR_MIN: f32 = 280.;
 const SIDEBAR_HANDLE: f32 = 10.;
-const CENTER_MIN: f32 = 320.;
+const CENTER_MIN: f32 = 420.;
+const RIGHT_SIDEBAR_RATIO_MIN: f32 = 0.15;
+const RIGHT_SIDEBAR_RATIO_MAX: f32 = 0.72;
+const LEGACY_RIGHT_SIDEBAR_MAX_SHARE: f32 = 0.55;
 const SIDEBAR_SPRING: Spring = Spring::new(Duration::from_millis(331)).with_epsilon(0.001);
 const ACTION_HEIGHT: f32 = 36.;
 
-fn stable_transcript_width(
-    center_width: f32,
-    target_center_width: f32,
-    animating: bool,
-    last_width: Option<f32>,
-) -> f32 {
-    let current = center_width
+fn transcript_width_for_center(center_width: f32) -> f32 {
+    center_width
         .min(acp_chat::CHAT_COLUMN_MAX_WIDTH)
         .floor()
-        .max(1.);
-    let target = target_center_width
-        .min(acp_chat::CHAT_COLUMN_MAX_WIDTH)
-        .floor()
-        .max(1.);
-    if animating {
-        last_width
-            .unwrap_or(current)
-            .min(target)
-            .min(current)
-            .max(1.)
-    } else {
-        current
-    }
+        .max(1.)
 }
 
 fn mono_font(cx: &App) -> SharedString {
@@ -150,6 +137,7 @@ gpui::actions!(
         BrowserBack,
         BrowserForward,
         ToggleLeftSidebar,
+        ToggleRightSidebarExpand,
         OpenSettings,
         CancelForm,
         CloseSettings,
@@ -165,6 +153,11 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-n", NewSession, Some("YiWorkspace")),
         KeyBinding::new("ctrl-k", FocusSearch, Some("YiWorkspace")),
         KeyBinding::new("ctrl-b", ToggleLeftSidebar, Some("YiWorkspace")),
+        KeyBinding::new(
+            "ctrl-shift-m",
+            ToggleRightSidebarExpand,
+            Some("YiWorkspace"),
+        ),
         KeyBinding::new("ctrl-,", OpenSettings, Some("YiWorkspace")),
         KeyBinding::new("ctrl-,", CloseSettings, Some("YiSettings")),
         KeyBinding::new("ctrl-1", OpenFilesPanel, Some("YiWorkspace")),
@@ -311,6 +304,7 @@ enum Click {
     SelectFile(crate::git::Change),
     ToggleLeftSidebar,
     ToggleSidebar,
+    ToggleRightSidebarExpand,
     ToggleTheme,
     ToggleDiffModal,
     OpenImagePreview(acp_chat::ImagePreview),
@@ -371,6 +365,7 @@ struct SidebarResize {
     start_x: Pixels,
     start_width: f32,
     preview_width: Option<f32>,
+    preview_ratio: Option<f32>,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -412,7 +407,6 @@ pub struct Workspace {
     memory_panel: MemoryPanelState,
     last_editor: Option<crate::editors::EditorKind>,
     detected_editors: Vec<crate::editors::DetectedEditor>,
-    last_transcript_width: Option<f32>,
     ui_state_dir: PathBuf,
     ui_state: UiState,
     ui_state_save_task: Option<Task<()>>,
@@ -591,7 +585,6 @@ impl Workspace {
             memory_panel: MemoryPanelState::new(window, cx),
             last_editor,
             detected_editors: Vec::new(),
-            last_transcript_width: None,
             ui_state_dir: dir.clone(),
             ui_state,
             ui_state_save_task: None,
@@ -1574,6 +1567,7 @@ impl Workspace {
                     }
                 } else {
                     self.form_backdrop = None;
+                    self.panels.expanded = false;
                 }
                 self.form = Some(f);
                 self.error = None;
@@ -1810,6 +1804,7 @@ impl Workspace {
                 if self.pending_command.is_some() || self.tx.is_none() {
                     return;
                 }
+                self.panels.expanded = false;
                 let Some(agent) = std::iter::once(self.agent)
                     .chain(Agent::ALL)
                     .find(|agent| self.settings.can_use_provider(*agent))
@@ -1909,7 +1904,12 @@ impl Workspace {
                 }
             }
             Click::ToggleLeftSidebar => {
-                self.left_sidebar_open = !self.left_sidebar_open;
+                if self.is_right_sidebar_expanded() {
+                    self.panels.expanded = false;
+                    self.left_sidebar_open = true;
+                } else {
+                    self.left_sidebar_open = !self.left_sidebar_open;
+                }
                 if !self.left_sidebar_open {
                     self.finish_sidebar_resize();
                     if self.left_resize_focus.is_focused(w) {
@@ -1925,6 +1925,29 @@ impl Workspace {
                 self.set_right_open(opening, w, cx);
                 if opening {
                     self.activate_side_tab(w, cx, true);
+                }
+            }
+            Click::ToggleRightSidebarExpand => {
+                if self.is_right_sidebar_expanded() {
+                    self.panels.expanded = false;
+                } else {
+                    let Some(tab) = self.active_side_tab() else {
+                        return;
+                    };
+                    self.finish_sidebar_resize();
+                    if !self.panels.open {
+                        self.panels.select(tab);
+                        self.set_right_open(true, w, cx);
+                        self.activate_side_tab(w, cx, true);
+                    }
+                    self.panels.expanded = true;
+                    if self.sidebar_search.focus_handle(cx).is_focused(w)
+                        || self.chats.input.focus_handle(cx).is_focused(w)
+                        || self.chats.search_input.focus_handle(cx).is_focused(w)
+                        || self.groups.input.focus_handle(cx).is_focused(w)
+                    {
+                        self.focus.focus(w, cx);
+                    }
                 }
             }
             Click::ToggleTheme => {
@@ -2034,6 +2057,7 @@ impl Workspace {
             files.update(cx, |tree, cx| tree.pause_all_media(cx));
         }
         if !open {
+            self.panels.expanded = false;
             self.cancel_browser_annotation(w, cx);
             self.browser.hide_all_native();
         }
@@ -2117,8 +2141,43 @@ impl Workspace {
             Some(SideTab::Files) => {
                 self.focus.focus(w, cx);
                 if let Some(root) = &self.view.work_dir {
+                    let expanded = self.is_right_sidebar_expanded();
                     let files = self.panels.files.get_or_insert_with(|| {
-                        cx.new(|cx| file_tree::FileTree::new(root.clone(), cx))
+                        let tree = cx.new(|cx| {
+                            let mut tree = file_tree::FileTree::new(root.clone(), cx);
+                            tree.panel_expanded = expanded;
+                            tree
+                        });
+                        cx.subscribe_in(&tree, w, |s, _, event, w, cx| match event {
+                            file_tree::FileTreeEvent::ToggleExpand => {
+                                s.click(Click::ToggleRightSidebarExpand, w, cx);
+                            }
+                            file_tree::FileTreeEvent::AnnotateSelection {
+                                preview,
+                                context,
+                                comment,
+                                screenshot_png,
+                            } => {
+                                match s.insert_context_annotation_into_composer(
+                                    context.clone(),
+                                    comment.clone(),
+                                    screenshot_png.clone(),
+                                    w,
+                                    cx,
+                                ) {
+                                    Ok(message) => {
+                                        let _ = preview
+                                            .update(cx, |p, cx| p.finish_annotation(w, cx));
+                                        s.push_notice(notices::NoticeLevel::Success, message, cx);
+                                    }
+                                    Err(reason) => {
+                                        s.push_notice(notices::NoticeLevel::Warning, reason, cx);
+                                    }
+                                }
+                            }
+                        })
+                        .detach();
+                        tree
                     });
                     files.update(cx, |tree, _| tree.request_tab_reveal());
                 }
@@ -4342,14 +4401,73 @@ impl Workspace {
             )
     }
 
+    /// Inner horizontal span available across the workspace panes, independent of
+    /// left-sidebar open/closed state so toggling the left sidebar does not jitter
+    /// or reflow the right sidebar.
+    fn right_sidebar_span(viewport: f32) -> f32 {
+        (viewport - 2. * PANEL_GAP - 2. * ACTIVITY_BAR_RESERVE - SIDEBAR_HANDLE).max(1.)
+    }
+
+    fn right_sidebar_ratio_for(width: f32, viewport: f32) -> f32 {
+        (width / Self::right_sidebar_span(viewport))
+            .clamp(RIGHT_SIDEBAR_RATIO_MIN, RIGHT_SIDEBAR_RATIO_MAX)
+    }
+
+    fn right_sidebar_split_space(viewport: f32, left_reserved: f32) -> f32 {
+        (viewport - 2. * PANEL_GAP - left_reserved - ACTIVITY_BAR_RESERVE - SIDEBAR_HANDLE).max(0.)
+    }
+
     fn right_sidebar_max(viewport: f32, left_reserved: f32) -> f32 {
-        (viewport
-            - 2. * PANEL_GAP
-            - left_reserved
-            - ACTIVITY_BAR_RESERVE
-            - SIDEBAR_HANDLE
-            - CENTER_MIN)
+        (Self::right_sidebar_split_space(viewport, left_reserved) - CENTER_MIN)
             .max(RIGHT_SIDEBAR_MIN)
+    }
+
+    fn resolve_right_sidebar_width(
+        preview_width: Option<f32>,
+        saved_ratio: Option<f32>,
+        legacy_px: Option<f32>,
+        viewport: f32,
+        left_reserved: f32,
+    ) -> f32 {
+        let max = Self::right_sidebar_max(viewport, left_reserved);
+        let default_w = (viewport * 0.32).clamp(352.0, 440.0);
+        let desired = preview_width
+            .or_else(|| {
+                if let Some(ratio) = saved_ratio.filter(|r| r.is_finite() && *r > 0.) {
+                    let ratio = ratio.clamp(RIGHT_SIDEBAR_RATIO_MIN, RIGHT_SIDEBAR_RATIO_MAX);
+                    return Some((Self::right_sidebar_span(viewport) * ratio).round());
+                }
+                legacy_px.filter(|w| w.is_finite() && *w > 0.).map(|w| {
+                    let split = Self::right_sidebar_split_space(viewport, left_reserved);
+                    w.min((split * LEGACY_RIGHT_SIDEBAR_MAX_SHARE).max(RIGHT_SIDEBAR_MIN))
+                })
+            })
+            .unwrap_or(default_w);
+        desired.clamp(RIGHT_SIDEBAR_MIN, max)
+    }
+
+    fn right_sidebar_width(
+        &self,
+        work_dir: Option<&PathBuf>,
+        viewport: f32,
+        left_reserved: f32,
+    ) -> f32 {
+        let widths = &self.settings.sidebar_widths;
+        let saved_ratio = match work_dir {
+            Some(dir) => widths.right_ratios.get(dir).copied(),
+            None => widths.right_global_ratio,
+        };
+        let legacy_px = match work_dir {
+            Some(dir) => widths.right.get(dir).copied(),
+            None => widths.right_global,
+        };
+        Self::resolve_right_sidebar_width(
+            self.sidebar_preview_width(SidebarSide::Right),
+            saved_ratio,
+            legacy_px,
+            viewport,
+            left_reserved,
+        )
     }
 
     fn sidebar_preview_width(&self, side: SidebarSide) -> Option<f32> {
@@ -4381,12 +4499,48 @@ impl Workspace {
         }
     }
 
+    fn set_right_sidebar_ratio(&mut self, ratio: Option<f32>) {
+        let ratio = ratio
+            .filter(|r| r.is_finite() && *r > 0.)
+            .map(|r| r.clamp(RIGHT_SIDEBAR_RATIO_MIN, RIGHT_SIDEBAR_RATIO_MAX));
+        let widths = &mut self.settings.sidebar_widths;
+        let changed = match &self.view.work_dir {
+            Some(dir) => {
+                let legacy_removed = widths.right.remove(dir).is_some();
+                let ratio_changed = if let Some(ratio) = ratio {
+                    widths.right_ratios.insert(dir.clone(), ratio) != Some(ratio)
+                } else {
+                    widths.right_ratios.remove(dir).is_some()
+                };
+                legacy_removed || ratio_changed
+            }
+            None => {
+                let legacy_removed = widths.right_global.take().is_some();
+                let ratio_changed =
+                    std::mem::replace(&mut widths.right_global_ratio, ratio) != ratio;
+                legacy_removed || ratio_changed
+            }
+        };
+        if changed && self.tx.is_some() {
+            self.settings.save_sidebar_widths();
+        }
+    }
+
     fn finish_sidebar_resize(&mut self) -> bool {
         let Some(drag) = self.sidebar_resize.take() else {
             return false;
         };
-        if let Some(width) = drag.preview_width {
-            self.set_sidebar_width(drag.side, Some(width));
+        match drag.side {
+            SidebarSide::Left => {
+                if let Some(width) = drag.preview_width {
+                    self.set_sidebar_width(SidebarSide::Left, Some(width));
+                }
+            }
+            SidebarSide::Right => {
+                if let Some(ratio) = drag.preview_ratio {
+                    self.set_right_sidebar_ratio(Some(ratio));
+                }
+            }
         }
         true
     }
@@ -4419,13 +4573,17 @@ impl Workspace {
                     }
                     if event.click_count >= 2 {
                         s.sidebar_resize = None;
-                        s.set_sidebar_width(side, None);
+                        match side {
+                            SidebarSide::Left => s.set_sidebar_width(SidebarSide::Left, None),
+                            SidebarSide::Right => s.set_right_sidebar_ratio(None),
+                        }
                     } else {
                         s.sidebar_resize = Some(SidebarResize {
                             side,
                             start_x: event.position.x,
                             start_width: width,
                             preview_width: None,
+                            preview_ratio: None,
                         });
                     }
                     cx.stop_propagation();
@@ -4533,36 +4691,44 @@ impl Render for Workspace {
             .map(|(_, g)| g);
         let chat = acp_chat::task(v);
         let in_group = v.library.selected_group().is_some();
+        let right_expanded = self.is_right_sidebar_expanded();
+        if let Some(files) = &self.panels.files {
+            files.update(cx, |tree, cx| {
+                if tree.panel_expanded != right_expanded {
+                    tree.panel_expanded = right_expanded;
+                    cx.notify();
+                }
+            });
+        }
         let right_mounted = self.panels.open || right_progress > 0.;
         let left_width = self.left_sidebar_width(viewport_w, right_mounted);
         let left_full_extent = left_width + SIDEBAR_HANDLE;
-        let left_extent = left_full_extent * left_progress;
+        let left_extent = if right_expanded {
+            0.
+        } else {
+            left_full_extent * left_progress
+        };
         let brand_min = ACTIVITY_BAR_RESERVE + 150.;
         let brand_open = ACTIVITY_BAR_RESERVE + left_full_extent;
-        let brand_width = brand_min + (brand_open - brand_min) * left_progress;
+        let brand_width = if right_expanded {
+            brand_min
+        } else {
+            brand_min + (brand_open - brand_min) * left_progress
+        };
         let left_reserved = ACTIVITY_BAR_RESERVE
-            + if self.left_sidebar_open || left_progress > 0. {
+            + if !right_expanded && (self.left_sidebar_open || left_progress > 0.) {
                 left_full_extent
             } else {
                 0.
             };
         let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
-        let default_drawer_w = (viewport_w * 0.32).clamp(352.0, 440.0);
-        let drawer_w = self
-            .sidebar_preview_width(SidebarSide::Right)
-            .or_else(|| match &v.work_dir {
-                Some(dir) => self.settings.sidebar_widths.right.get(dir).copied(),
-                None => self.settings.sidebar_widths.right_global,
-            })
-            .unwrap_or(default_drawer_w)
-            .clamp(
-                RIGHT_SIDEBAR_MIN,
-                Self::right_sidebar_max(viewport_w, left_reserved),
-            );
+        let full_drawer_w =
+            (viewport_w - 2. * PANEL_GAP - 2. * ACTIVITY_BAR_RESERVE).max(RIGHT_SIDEBAR_MIN);
+        let drawer_w = self.right_sidebar_width(v.work_dir.as_ref(), viewport_w, left_reserved);
         let right_extent = (drawer_w + SIDEBAR_HANDLE) * right_progress;
         let center_width =
             (viewport_w - 2. * PANEL_GAP - 2. * ACTIVITY_BAR_RESERVE - left_extent - right_extent)
-                .max(CENTER_MIN);
+                .max(240.);
         let left_animating = left_progress > 0. && left_progress < 1.;
         let right_animating = right_progress > 0. && right_progress < 1.;
         let sidebar_animating = left_animating || right_animating;
@@ -4573,17 +4739,8 @@ impl Render for Workspace {
             0.
         };
         let target_left_reserved = ACTIVITY_BAR_RESERVE + target_left_extent;
-        let target_drawer_w = self
-            .sidebar_preview_width(SidebarSide::Right)
-            .or_else(|| match &v.work_dir {
-                Some(dir) => self.settings.sidebar_widths.right.get(dir).copied(),
-                None => self.settings.sidebar_widths.right_global,
-            })
-            .unwrap_or(default_drawer_w)
-            .clamp(
-                RIGHT_SIDEBAR_MIN,
-                Self::right_sidebar_max(viewport_w, target_left_reserved),
-            );
+        let target_drawer_w =
+            self.right_sidebar_width(v.work_dir.as_ref(), viewport_w, target_left_reserved);
         let target_right_extent = if self.panels.open {
             target_drawer_w + SIDEBAR_HANDLE
         } else {
@@ -4594,14 +4751,8 @@ impl Render for Workspace {
             - 2. * ACTIVITY_BAR_RESERVE
             - target_left_extent
             - target_right_extent)
-            .max(CENTER_MIN);
-        let transcript_width = stable_transcript_width(
-            (center_width - 2.).max(1.),
-            (target_center_width - 2.).max(1.),
-            sidebar_animating,
-            self.last_transcript_width,
-        );
-        self.last_transcript_width = Some(transcript_width);
+            .max(240.);
+        let transcript_width = transcript_width_for_center((center_width - 2.).max(1.));
         let in_inline_view = matches!(
             self.form
                 .as_ref()
@@ -4645,10 +4796,13 @@ impl Render for Workspace {
                 }
                 let viewport = f32::from(window.viewport_size().width);
                 let delta = f32::from(event.position.x - drag.start_x);
-                let width = match drag.side {
-                    SidebarSide::Left => (drag.start_width + delta).clamp(
-                        LEFT_SIDEBAR_MIN,
-                        Self::left_sidebar_max(viewport, s.panels.open),
+                let (width, preview_ratio) = match drag.side {
+                    SidebarSide::Left => (
+                        (drag.start_width + delta).clamp(
+                            LEFT_SIDEBAR_MIN,
+                            Self::left_sidebar_max(viewport, s.panels.open),
+                        ),
+                        None,
                     ),
                     SidebarSide::Right => {
                         let left = ACTIVITY_BAR_RESERVE
@@ -4657,12 +4811,18 @@ impl Render for Workspace {
                             } else {
                                 0.
                             };
-                        (drag.start_width - delta)
-                            .clamp(RIGHT_SIDEBAR_MIN, Self::right_sidebar_max(viewport, left))
+                        let clamped = (drag.start_width - delta)
+                            .clamp(RIGHT_SIDEBAR_MIN, Self::right_sidebar_max(viewport, left));
+                        (
+                            clamped,
+                            (clamped != drag.start_width)
+                                .then(|| Self::right_sidebar_ratio_for(clamped, viewport)),
+                        )
                     }
                 };
                 s.sidebar_resize = Some(SidebarResize {
                     preview_width: (width != drag.start_width).then_some(width),
+                    preview_ratio,
                     ..drag
                 });
                 cx.notify();
@@ -4696,6 +4856,14 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|s, _: &ToggleLeftSidebar, w, cx| {
                 s.click(Click::ToggleLeftSidebar, w, cx);
+            }))
+            .on_action(cx.listener(|s, _: &ToggleRightSidebarExpand, w, cx| {
+                if !s.settings.open
+                    && !s.form.as_ref().is_some_and(Form::is_modal)
+                    && !s.is_processing()
+                {
+                    s.click(Click::ToggleRightSidebarExpand, w, cx);
+                }
             }))
             .on_action(cx.listener(|s, _: &OpenSettings, w, cx| {
                 if s.tx.is_some() {
@@ -4769,6 +4937,7 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|s, _: &FindInChat, w, cx| {
                 if s.form.is_none() && acp_chat::task(&s.view).is_some() {
+                    s.panels.expanded = false;
                     s.open_chat_search(w, cx);
                 }
             }))
@@ -4787,13 +4956,17 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|s, _: &FocusInput, w, cx| {
                 if s.form.is_none() && s.view.library.active_group().is_some() {
+                    s.panels.expanded = false;
                     s.groups.input.focus_handle(cx).focus(w, cx);
+                    cx.notify();
                 } else if s.form.is_none() && acp_chat::task(&s.view).is_some() {
+                    s.panels.expanded = false;
                     s.chats.input.focus_handle(cx).focus(w, cx);
                     cx.notify();
                 }
             }))
             .on_action(cx.listener(|s, _: &FocusSearch, w, cx| {
+                s.panels.expanded = false;
                 s.left_sidebar_open = true;
                 s.sidebar_search.focus_handle(cx).focus(w, cx);
                 cx.notify();
@@ -4815,7 +4988,7 @@ impl Render for Workspace {
                             .pr(px(ACTIVITY_BAR_GAP))
                             .child(self.activity_bar(cx)),
                     )
-                    .when(left_progress > 0., |d| {
+                    .when(!right_expanded && left_progress > 0., |d| {
                         d.child(
                             div()
                                 .flex()
@@ -4846,116 +5019,142 @@ impl Render for Workspace {
                             .flex_1()
                             .min_w_0()
                             .min_h_0()
-                            .child(
-                                col()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .min_h_0()
-                                    .rounded(PANE_RADIUS)
-                                    .border_1()
-                                    .border_color(surfaces.edge)
-                                    .shadow(Surfaces::pane_shadow(cx))
-                                    .overflow_hidden()
-                                    .bg(surfaces.content)
-                                    .when_some(project_workspace, |d, workspace| {
-                                        d.child(self.session_tabs(
-                                            workspace,
-                                            center_width,
-                                            target_center_width,
-                                            sidebar_animating,
-                                            window,
-                                            cx,
-                                        ))
-                                    })
-                                    .when(standalone_unread_strip, |d| {
-                                        d.child(self.standalone_session_strip(center_width, cx))
-                                    })
-                                    .child(
-                                        col()
-                                            .relative()
-                                            .flex_1()
-                                            .min_h_0()
-                                            .when_some(
-                                                self.form
-                                                    .as_ref()
-                                                    .filter(|f| !f.is_modal())
-                                                    .or(self.form_backdrop.as_ref()),
-                                                |d, form| {
-                                                    if matches!(form, Form::Schedules) {
-                                                        d.child(
-                                                            col()
-                                                                .flex_1()
-                                                                .min_h_0()
-                                                                .items_center()
-                                                                .px_6()
-                                                                .py_5()
-                                                                .child(
-                                                                    col()
-                                                                        .w_full()
-                                                                        .max_w(px(820.))
-                                                                        .flex_1()
-                                                                        .min_h_0()
-                                                                        .child(
-                                                                            self.schedules_view(
-                                                                                window, cx,
-                                                                            ),
-                                                                        ),
-                                                                ),
-                                                        )
-                                                    } else {
-                                                        d.child(
-                                                            scroll_edges::VerticalScroll::new(
+                            .when(!right_expanded, |d| {
+                                d.child(
+                                    col()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .min_h_0()
+                                        .rounded(PANE_RADIUS)
+                                        .border_1()
+                                        .border_color(surfaces.edge)
+                                        .shadow(Surfaces::pane_shadow(cx))
+                                        .overflow_hidden()
+                                        .bg(surfaces.content)
+                                        .when_some(project_workspace, |d, workspace| {
+                                            d.child(self.session_tabs(
+                                                workspace,
+                                                center_width,
+                                                target_center_width,
+                                                sidebar_animating,
+                                                window,
+                                                cx,
+                                            ))
+                                        })
+                                        .when(standalone_unread_strip, |d| {
+                                            d.child(self.standalone_session_strip(center_width, cx))
+                                        })
+                                        .child(
+                                            col()
+                                                .relative()
+                                                .flex_1()
+                                                .min_h_0()
+                                                .when_some(
+                                                    self.form
+                                                        .as_ref()
+                                                        .filter(|f| !f.is_modal())
+                                                        .or(self.form_backdrop.as_ref()),
+                                                    |d, form| {
+                                                        if matches!(form, Form::Schedules) {
+                                                            d.child(
                                                                 col()
-                                                                    .id("form-scroll")
+                                                                    .flex_1()
+                                                                    .min_h_0()
                                                                     .items_center()
-                                                                    .p_4()
+                                                                    .px_6()
+                                                                    .py_5()
                                                                     .child(
-                                                                        div()
+                                                                        col()
                                                                             .w_full()
-                                                                            .max_w(px(620.))
+                                                                            .max_w(px(820.))
+                                                                            .flex_1()
+                                                                            .min_h_0()
                                                                             .child(
-                                                                                self.form_panel(
-                                                                                    form, window,
-                                                                                    cx,
+                                                                                self.schedules_view(
+                                                                                    window, cx,
                                                                                 ),
                                                                             ),
                                                                     ),
                                                             )
-                                                            .flex_1(),
-                                                        )
-                                                    }
-                                                },
-                                            )
-                                            .when(
-                                                self.form
-                                                    .as_ref()
-                                                    .filter(|f| !f.is_modal())
-                                                    .or(self.form_backdrop.as_ref())
-                                                    .is_none(),
-                                                |d| {
-                                                    let show_floating_details = project_workspace
-                                                        .is_none()
-                                                        && !standalone_unread_strip;
-                                                    let main = if let Some(group) = group {
-                                                        self.render_group(group, window, cx)
-                                                    } else if let Some(chat) = chat {
-                                                        self.render_chat(
-                                                            chat,
-                                                            show_floating_details,
-                                                            transcript_width,
-                                                            window,
-                                                            cx,
-                                                        )
-                                                    } else {
-                                                        self.empty_workspace(cx)
-                                                    };
-                                                    d.child(main)
-                                                },
-                                            )
-                                            .children(self.notification_toast(&surfaces, cx)),
-                                    ),
-                            )
-                            .when(right_progress > 0., |d| {
+                                                        } else {
+                                                            d.child(
+                                                                scroll_edges::VerticalScroll::new(
+                                                                    col()
+                                                                        .id("form-scroll")
+                                                                        .items_center()
+                                                                        .p_4()
+                                                                        .child(
+                                                                            div()
+                                                                                .w_full()
+                                                                                .max_w(px(620.))
+                                                                                .child(
+                                                                                    self.form_panel(
+                                                                                        form,
+                                                                                        window, cx,
+                                                                                    ),
+                                                                                ),
+                                                                        ),
+                                                                )
+                                                                .flex_1(),
+                                                            )
+                                                        }
+                                                    },
+                                                )
+                                                .when(
+                                                    self.form
+                                                        .as_ref()
+                                                        .filter(|f| !f.is_modal())
+                                                        .or(self.form_backdrop.as_ref())
+                                                        .is_none(),
+                                                    |d| {
+                                                        let show_floating_details =
+                                                            project_workspace.is_none()
+                                                                && !standalone_unread_strip;
+                                                        let main = if let Some(group) = group {
+                                                            self.render_group(group, window, cx)
+                                                        } else if let Some(chat) = chat {
+                                                            self.render_chat(
+                                                                chat,
+                                                                show_floating_details,
+                                                                transcript_width,
+                                                                window,
+                                                                cx,
+                                                            )
+                                                        } else {
+                                                            self.empty_workspace(cx)
+                                                        };
+                                                        d.child(main)
+                                                    },
+                                                )
+                                                .children(self.notification_toast(&surfaces, cx)),
+                                        ),
+                                )
+                            })
+                            .when(right_expanded, |d| {
+                                d.child(
+                                    col()
+                                        .relative()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .h_full()
+                                        .opacity(right_progress)
+                                        .rounded(PANE_RADIUS)
+                                        .border_1()
+                                        .border_color(surfaces.edge)
+                                        .shadow(Surfaces::pane_shadow(cx))
+                                        .overflow_hidden()
+                                        .bg(self.right_sidebar_bg(&surfaces))
+                                        .child(self.right_sidebar(
+                                            full_drawer_w,
+                                            f32::from(window.viewport_size().height),
+                                            browser_surface_allowed,
+                                            window,
+                                            cx,
+                                        ))
+                                        .children(self.notification_toast(&surfaces, cx)),
+                                )
+                            })
+                            .when(!right_expanded && right_mounted, |d| {
                                 d.child(
                                     div()
                                         .flex()
@@ -4985,7 +5184,7 @@ impl Render for Workspace {
                                                         .border_color(surfaces.edge)
                                                         .shadow(Surfaces::pane_shadow(cx))
                                                         .overflow_hidden()
-                                                        .bg(surfaces.sidebar)
+                                                        .bg(self.right_sidebar_bg(&surfaces))
                                                         .child(self.right_sidebar(
                                                             drawer_w,
                                                             f32::from(
@@ -5192,40 +5391,37 @@ mod tooltip_tests {
     }
 
     #[test]
-    fn stable_transcript_width_avoids_per_frame_layout_thrash_during_sidebar_animation() {
-        use super::stable_transcript_width;
+    fn transcript_width_tracks_center_width_smoothly_and_caps_at_column_max() {
+        use super::transcript_width_for_center;
 
-        // Wide window: both start and target >= 820px stay pinned at 820px every frame.
-        let mut last = Some(820.);
+        // Wide window: stays pinned at CHAT_COLUMN_MAX_WIDTH (820px) every frame.
         for center in [1080.3, 1125.7, 1210.4, 1336.0] {
-            let w = stable_transcript_width(center, 1336.0, true, last);
-            assert_eq!(w, 820.0);
-            last = Some(w);
+            assert_eq!(transcript_width_for_center(center), 820.0);
         }
 
-        // Narrow window collapsing sidebar (604 -> 870): stays at 604 during animation, updates once when settled.
-        let mut last = Some(604.);
-        for center in [612.4, 660.2, 740.8, 855.1] {
-            let w = stable_transcript_width(center, 870.0, true, last);
-            assert_eq!(w, 604.0);
-            last = Some(w);
+        // Collapsing sidebar (604 -> 870): smoothly tracks width each frame and caps at 820px.
+        let expected_expand = [
+            (612.4, 612.0),
+            (660.2, 660.0),
+            (740.8, 740.0),
+            (855.1, 820.0),
+            (870.0, 820.0),
+        ];
+        for (center, expected) in expected_expand {
+            assert_eq!(transcript_width_for_center(center), expected);
         }
-        assert_eq!(stable_transcript_width(870.0, 870.0, false, last), 820.0);
 
-        // Narrow window expanding sidebar (870 -> 604): snaps once to 604 on frame 1 and holds constant.
-        let mut last = Some(820.);
-        for center in [855.9, 780.3, 690.1, 610.5] {
-            let w = stable_transcript_width(center, 604.0, true, last);
-            assert_eq!(w, 604.0);
-            last = Some(w);
+        // Expanding sidebar (870 -> 604): smoothly narrows each frame once below 820px.
+        let expected_narrow = [
+            (855.9, 820.0),
+            (780.3, 780.0),
+            (690.1, 690.0),
+            (610.5, 610.0),
+            (604.0, 604.0),
+        ];
+        for (center, expected) in expected_narrow {
+            assert_eq!(transcript_width_for_center(center), expected);
         }
-        assert_eq!(stable_transcript_width(604.0, 604.0, false, last), 604.0);
-
-        // Mid-flight reversal (expanding to 604 then reversing to 870 at center=700): holds 604 without clipping.
-        assert_eq!(
-            stable_transcript_width(700.0, 870.0, true, Some(604.0)),
-            604.0
-        );
     }
 
     #[test]
@@ -5413,5 +5609,61 @@ mod tooltip_tests {
         let saved = UiState::load(&data_dir);
         assert!(saved.background_sessions.is_empty());
         assert!(saved.background_terminals.is_empty());
+    }
+
+    #[::core::prelude::v1::test]
+    fn right_sidebar_ratio_scales_across_maximize_and_restore_without_crushing_chat() {
+        use super::*;
+        let left_reserved = ACTIVITY_BAR_RESERVE + LEFT_SIDEBAR_WIDTH + SIDEBAR_HANDLE;
+
+        // Maximized at 1920px: user drags right sidebar to 750px.
+        let ratio = Workspace::right_sidebar_ratio_for(750., 1920.);
+        let maximized_w =
+            Workspace::resolve_right_sidebar_width(None, Some(ratio), None, 1920., left_reserved);
+        assert_eq!(maximized_w, 750.);
+
+        // Restored to 1280px: scales proportionally and keeps chat >= CENTER_MIN (420px).
+        let restored_w =
+            Workspace::resolve_right_sidebar_width(None, Some(ratio), None, 1280., left_reserved);
+        let restored_split = Workspace::right_sidebar_split_space(1280., left_reserved);
+        assert!(restored_w < maximized_w);
+        assert!(restored_split - restored_w >= CENTER_MIN);
+
+        // Restored to default 1180px: chat still stays >= CENTER_MIN.
+        let compact_w =
+            Workspace::resolve_right_sidebar_width(None, Some(ratio), None, 1180., left_reserved);
+        let compact_split = Workspace::right_sidebar_split_space(1180., left_reserved);
+        assert!(compact_split - compact_w >= CENTER_MIN);
+
+        // Maximized again: restores exact 750px width.
+        let remaximized_w =
+            Workspace::resolve_right_sidebar_width(None, Some(ratio), None, 1920., left_reserved);
+        assert_eq!(remaximized_w, 750.);
+    }
+
+    #[::core::prelude::v1::test]
+    fn right_sidebar_ratio_does_not_jitter_when_toggling_left_sidebar() {
+        use super::*;
+        let ratio = Workspace::right_sidebar_ratio_for(600., 1920.);
+        let with_left = ACTIVITY_BAR_RESERVE + LEFT_SIDEBAR_WIDTH + SIDEBAR_HANDLE;
+        let without_left = ACTIVITY_BAR_RESERVE;
+
+        let w_open =
+            Workspace::resolve_right_sidebar_width(None, Some(ratio), None, 1920., with_left);
+        let w_closed =
+            Workspace::resolve_right_sidebar_width(None, Some(ratio), None, 1920., without_left);
+        assert_eq!(w_open, 600.);
+        assert_eq!(w_closed, 600.);
+    }
+
+    #[::core::prelude::v1::test]
+    fn legacy_pixel_right_sidebar_width_yields_on_restore() {
+        use super::*;
+        let left_reserved = ACTIVITY_BAR_RESERVE + LEFT_SIDEBAR_WIDTH + SIDEBAR_HANDLE;
+        let restored_w =
+            Workspace::resolve_right_sidebar_width(None, None, Some(900.), 1280., left_reserved);
+        let restored_split = Workspace::right_sidebar_split_space(1280., left_reserved);
+        assert!(restored_split - restored_w >= CENTER_MIN);
+        assert!(restored_w <= (restored_split * LEGACY_RIGHT_SIDEBAR_MAX_SHARE).ceil());
     }
 }

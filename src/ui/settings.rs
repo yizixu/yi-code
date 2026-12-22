@@ -108,9 +108,14 @@ impl Default for General {
 #[derive(Clone, Deserialize, Serialize)]
 pub(super) struct SidebarWidths {
     pub left: f32,
+    #[serde(default)]
     pub right: BTreeMap<PathBuf, f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub right_global: Option<f32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub right_ratios: BTreeMap<PathBuf, f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right_global_ratio: Option<f32>,
 }
 
 impl Default for SidebarWidths {
@@ -119,6 +124,8 @@ impl Default for SidebarWidths {
             left: LEFT_SIDEBAR_WIDTH,
             right: BTreeMap::new(),
             right_global: None,
+            right_ratios: BTreeMap::new(),
+            right_global_ratio: None,
         }
     }
 }
@@ -528,12 +535,14 @@ impl Workspace {
                 "left_sidebar_width" | "right_sidebar_width" => {
                     let width = from_value::<Option<f32>>(value)?;
                     let viewport = f32::from(w.viewport_size().width);
-                    let (side, min, max) = if key == "left_sidebar_width" {
-                        (
+                    let previous = self.settings.sidebar_widths.clone();
+                    self.settings.error = None;
+                    if key == "left_sidebar_width" {
+                        let max = Self::left_sidebar_max(viewport, self.panels.open);
+                        self.set_sidebar_width(
                             SidebarSide::Left,
-                            LEFT_SIDEBAR_MIN,
-                            Self::left_sidebar_max(viewport, self.panels.open),
-                        )
+                            width.map(|width| width.clamp(LEFT_SIDEBAR_MIN, max)),
+                        );
                     } else {
                         ensure!(self.view.work_dir.is_some(), "请先选中工作区");
                         let left = ACTIVITY_BAR_RESERVE
@@ -542,15 +551,13 @@ impl Workspace {
                             } else {
                                 0.
                             };
-                        (
-                            SidebarSide::Right,
-                            RIGHT_SIDEBAR_MIN,
-                            Self::right_sidebar_max(viewport, left),
-                        )
-                    };
-                    let previous = self.settings.sidebar_widths.clone();
-                    self.settings.error = None;
-                    self.set_sidebar_width(side, width.map(|width| width.clamp(min, max)));
+                        let max = Self::right_sidebar_max(viewport, left);
+                        let ratio = width.map(|width| {
+                            let clamped = width.clamp(RIGHT_SIDEBAR_MIN, max);
+                            Self::right_sidebar_ratio_for(clamped, viewport)
+                        });
+                        self.set_right_sidebar_ratio(ratio);
+                    }
                     if self.settings.error.is_some() {
                         self.settings.sidebar_widths = previous;
                     }
@@ -883,8 +890,10 @@ impl Workspace {
                                                 .gap_2()
                                                 .child(div().flex_1().child(name))
                                                 .when(
-                                                    page == Page::About
-                                                        && self.has_available_update(),
+                                                    (page == Page::About
+                                                        && self.has_available_update())
+                                                        || (page == Page::Providers
+                                                            && self.has_provider_update()),
                                                     |r| {
                                                         r.child(
                                                             div()

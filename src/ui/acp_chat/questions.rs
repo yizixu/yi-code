@@ -158,6 +158,10 @@ impl QuestionCard {
             .enumerate()
         {
             state.error = match state.answer(field, cx) {
+                Ok(_) if !state.is_answered(field, cx) => {
+                    first_error.get_or_insert(index);
+                    Some(state.missing_answer_error(field).to_owned())
+                }
                 Ok(values) => {
                     content.extend(values);
                     None
@@ -180,6 +184,10 @@ impl QuestionCard {
 
 fn clamp_active_index(index: usize, count: usize) -> Option<usize> {
     (count > 0).then(|| index.min(count - 1))
+}
+
+fn can_submit_question(answered_count: usize, total: usize) -> bool {
+    answered_count == total
 }
 
 fn tab_label_fallback(label: &str, index: usize) -> String {
@@ -230,9 +238,14 @@ impl FieldState {
         }
     }
 
-    fn is_ready(&self, field: &QuestionField, cx: &App) -> bool {
-        self.answer(field, cx).is_ok()
+    fn missing_answer_error(&self, field: &QuestionField) -> &'static str {
+        if self.input.is_some() && !matches!(field.kind, FieldKind::Choice { .. }) {
+            "请输入答案"
+        } else {
+            "请选择答案"
+        }
     }
+
     fn answer(
         &self,
         field: &QuestionField,
@@ -369,14 +382,7 @@ impl FieldState {
                 .collect(),
         };
         if entries.is_empty() && field.required {
-            return Err(
-                if self.input.is_some() && !matches!(field.kind, FieldKind::Choice { .. }) {
-                    "请输入答案"
-                } else {
-                    "请选择答案"
-                }
-                .into(),
-            );
+            return Err(self.missing_answer_error(field).into());
         }
         Ok(entries)
     }
@@ -437,12 +443,7 @@ impl Workspace {
             .zip(&card.fields)
             .filter(|(field, state)| state.is_answered(field, cx))
             .count();
-        let all_ready = card
-            .question
-            .fields
-            .iter()
-            .zip(&card.fields)
-            .all(|(field, state)| state.is_ready(field, cx));
+        let can_submit = can_submit_question(answered_count, total);
         let hover_bg = surfaces.over;
         let hover_fg = theme.foreground;
 
@@ -653,23 +654,20 @@ impl Workspace {
                 self.is_processing(),
                 cx,
             );
-            let next_btn = if all_ready {
+            let next_btn = if can_submit {
                 next_btn.ghost()
             } else {
                 next_btn.primary()
             };
-            let submit_btn = self.button(
-                "submit-answer",
-                "提交答案",
-                answer(false),
-                self.is_processing(),
-                cx,
-            );
-            let submit_btn = if !has_next || all_ready {
-                submit_btn.primary()
-            } else {
-                submit_btn.outline()
-            };
+            let submit_btn = self
+                .button(
+                    "submit-answer",
+                    "提交答案",
+                    answer(false),
+                    self.is_processing(),
+                    cx,
+                )
+                .primary();
             panel_footer()
                 .child(
                     hint(
@@ -708,7 +706,7 @@ impl Workspace {
                     )
                 })
                 .when(has_next, |d| d.child(next_btn))
-                .child(submit_btn)
+                .when(can_submit, |d| d.child(submit_btn))
         } else {
             panel_footer()
                 .justify_end()
@@ -722,19 +720,23 @@ impl Workspace {
                     )
                     .ghost(),
                 )
-                .child(
-                    self.button(
-                        "submit-answer",
-                        "提交答案",
-                        answer(false),
-                        self.is_processing(),
-                        cx,
+                .when(can_submit, |d| {
+                    d.child(
+                        self.button(
+                            "submit-answer",
+                            "提交答案",
+                            answer(false),
+                            self.is_processing(),
+                            cx,
+                        )
+                        .primary(),
                     )
-                    .primary(),
-                )
+                })
         };
 
-        composer_panel(&surfaces)
+        let dark = cx.theme().is_dark();
+        let base_border = composer_glass_border(&surfaces, theme.ring, 0., dark);
+        let card_panel = composer_panel(&surfaces, cx)
             .id(SharedString::from(format!("question-{}", card.token)))
             .role(Role::Group)
             .aria_label(title.clone())
@@ -776,7 +778,19 @@ impl Workspace {
                 .track_scroll(&card.scroll)
                 .scrollbar(),
             )
-            .child(footer)
+            .child(footer);
+
+        effects::rise_in(
+            div().w_full().min_h_0().child(effects::attention_card(
+                card_panel,
+                SharedString::from(format!("question-glow-{}", card.token)),
+                base_border,
+                theme.ring,
+                Surfaces::pane_shadow(cx),
+                dark,
+            )),
+            SharedString::from(format!("question-enter-{}", card.token)),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -914,7 +928,7 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::{clamp_active_index, tab_label_fallback};
+    use super::{can_submit_question, clamp_active_index, tab_label_fallback};
 
     #[test]
     fn clamp_active_index_bounds() {
@@ -922,6 +936,16 @@ mod tests {
         assert_eq!(clamp_active_index(0, 3), Some(0));
         assert_eq!(clamp_active_index(2, 3), Some(2));
         assert_eq!(clamp_active_index(5, 3), Some(2));
+    }
+
+    #[test]
+    fn can_submit_only_when_all_questions_answered() {
+        assert!(can_submit_question(0, 0));
+        assert!(!can_submit_question(0, 1));
+        assert!(can_submit_question(1, 1));
+        assert!(!can_submit_question(0, 2));
+        assert!(!can_submit_question(1, 2));
+        assert!(can_submit_question(2, 2));
     }
 
     #[test]

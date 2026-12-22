@@ -65,7 +65,7 @@ pub enum Command {
     GitPush(String),
     #[cfg_attr(not(test), allow(dead_code))]
     Review(String),
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)]
     Commit(git::Review, String),
     QuickCommit(String, String),
     UndoCommit(String),

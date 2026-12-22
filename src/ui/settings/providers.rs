@@ -1,6 +1,6 @@
 use super::*;
 use crate::providers::{self, Action, Installation, Status};
-use gpui::component::{progress::Progress, skeleton::Skeleton};
+use gpui::component::{progress::Progress, skeleton::Skeleton, spinner::Spinner};
 use providers::ResetCredit;
 use std::{cell::RefCell, rc::Rc, time::Instant};
 use terminal_pane::TerminalTarget;
@@ -87,8 +87,8 @@ fn provider_setup_command_spec(
             Some("在终端中输入 /login 完成认证"),
         )),
         (Agent::PiChat, true) => Some((
-            "npm i -g @mariozechner/pi-coding-agent",
-            "npm i -g @mariozechner/pi-coding-agent",
+            "npm i -g @earendil-works/pi-coding-agent",
+            "npm i -g @earendil-works/pi-coding-agent",
             None,
         )),
         (Agent::PiChat, false) => Some((
@@ -106,6 +106,7 @@ const QUOTA_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(180)
 const QUOTA_PREWARM_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
 const QUOTA_ACTIVITY_DEBOUNCE: std::time::Duration = std::time::Duration::from_secs(3);
 const QUOTA_ACTIVITY_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(45);
+const VERSION_CHECK_TTL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
 fn format_quota_percent(remaining: f32) -> String {
     if remaining > 0. && remaining < 1. {
@@ -222,6 +223,9 @@ fn apply_probe_status(
     let transient_failure = action.is_none() && is_transient_quota_failure(agent, &next);
 
     if transient_failure && had_quota {
+        if let (Some(existing), Some(version)) = (card.status.as_mut(), next.version) {
+            existing.version = Some(version);
+        }
         card.stale = true;
         card.refresh_failed = true;
         card.checked_at = None;
@@ -550,6 +554,12 @@ pub(super) struct ProviderCard {
     activity_refresh_gen: u64,
     action: Option<Action>,
     feedback: Option<Result<String, String>>,
+    latest_version: Option<String>,
+    version_checking: bool,
+    version_checked_at: Option<std::time::Instant>,
+    version_checked_local: Option<chrono::DateTime<chrono::Local>>,
+    version_error: Option<String>,
+    version_check_gen: u64,
 }
 
 impl ProviderCard {
@@ -561,6 +571,50 @@ impl ProviderCard {
         self.status
             .as_ref()
             .is_some_and(|info| info.signed_in == Some(true) && !info.groups.is_empty())
+    }
+
+    fn current_version(&self) -> Option<&str> {
+        self.status.as_ref().and_then(|s| s.version.as_deref())
+    }
+
+    fn is_installed(&self) -> bool {
+        self.status
+            .as_ref()
+            .is_some_and(|s| s.installation != Installation::Missing)
+    }
+
+    fn is_managed(&self) -> bool {
+        self.status
+            .as_ref()
+            .is_some_and(|s| s.installation == Installation::Managed)
+    }
+
+    fn has_update(&self) -> bool {
+        self.is_installed()
+            && matches!(
+                (self.current_version(), self.latest_version.as_deref()),
+                (Some(current), Some(latest)) if providers::is_newer_version(latest, current)
+            )
+    }
+
+    fn can_one_click_update(&self) -> bool {
+        self.has_update() && self.is_managed()
+    }
+
+    fn version_check_stale(&self) -> bool {
+        self.latest_version.is_none()
+            || self
+                .version_checked_at
+                .is_none_or(|checked| checked.elapsed() >= VERSION_CHECK_TTL)
+    }
+
+    fn clear_version_check(&mut self) {
+        self.latest_version = None;
+        self.version_checking = false;
+        self.version_checked_at = None;
+        self.version_checked_local = None;
+        self.version_error = None;
+        self.version_check_gen = self.version_check_gen.wrapping_add(1);
     }
 }
 
@@ -632,12 +686,18 @@ impl Workspace {
             P::Models { .. } => unreachable!("已处理的供应商模型查询"),
             P::Refresh => {
                 self.refresh_providers(cx);
+                self.check_all_provider_versions(true, cx);
                 Ok(json!({"accepted": true}))
             }
             P::List => Ok(json!(Agent::ALL.map(|agent| {
                 let card = &self.settings.provider_cards[agent as usize];
                 json!({"agent": agent.name(), "enabled": self.settings.provider_enabled(agent),
                     "installation": card.status.as_ref().map(|status| match status.installation { Installation::Missing => "missing", Installation::Managed => "managed", Installation::External => "external" }),
+                    "version": card.current_version(),
+                    "latest_version": card.latest_version.as_deref(),
+                    "has_update": card.has_update(),
+                    "version_checking": card.version_checking,
+                    "version_error": card.version_error.as_deref(),
                     "signed_in": card.status.as_ref().and_then(|status| status.signed_in),
                     "busy": card.checking || card.action.is_some(),
                     "error": card.feedback.as_ref().and_then(|result| result.as_ref().err()),
@@ -656,7 +716,13 @@ impl Workspace {
                 let card = &self.settings.provider_cards[agent as usize];
                 ensure!(!card.checking && card.action.is_none(), "供应商正在处理中");
                 ensure!(!self.chats.provider_busy(&self.view.library, agent), "有会话正在使用此供应商");
-                let operation = match operation { Op::Install => Action::Install, Op::Uninstall => Action::Uninstall, Op::Login => Action::Login, Op::Logout => Action::Logout };
+                let operation = match operation {
+                    Op::Install => Action::Install,
+                    Op::Update => Action::Update,
+                    Op::Uninstall => Action::Uninstall,
+                    Op::Login => Action::Login,
+                    Op::Logout => Action::Logout,
+                };
                 self.request_provider_action(agent, operation, w, cx);
                 Ok(json!({"accepted": true}))
             }
@@ -760,9 +826,112 @@ impl Workspace {
         }
     }
 
+    pub(super) fn has_provider_update(&self) -> bool {
+        Agent::ALL
+            .into_iter()
+            .any(|agent| self.settings.provider_cards[agent as usize].has_update())
+    }
+
     pub(super) fn refresh_providers(&mut self, cx: &mut Context<Self>) {
         for agent in Agent::ALL {
             self.run_provider_action(agent, None, cx);
+        }
+    }
+
+    pub(super) fn check_provider_version(
+        &mut self,
+        agent: Agent,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if cfg!(test) {
+            return;
+        }
+        let card = &mut self.settings.provider_cards[agent as usize];
+        if card.version_checking || card.action.is_some() {
+            return;
+        }
+        if !force && !card.version_check_stale() {
+            return;
+        }
+        if card
+            .status
+            .as_ref()
+            .is_some_and(|status| status.installation == Installation::Missing)
+        {
+            return;
+        }
+        card.version_checking = true;
+        card.version_error = None;
+        card.version_check_gen = card.version_check_gen.wrapping_add(1);
+        let generation = card.version_check_gen;
+        cx.notify();
+
+        let task = cx.background_executor().spawn(async move {
+            let local = providers::local_version(agent);
+            let latest = providers::check_latest_version(agent);
+            (local, latest)
+        });
+        cx.spawn(async move |this, cx| {
+            let (local, outcome) = task.await;
+            let _ = this.update(cx, |s, cx| {
+                let card = &mut s.settings.provider_cards[agent as usize];
+                if card.version_check_gen != generation {
+                    return;
+                }
+                card.version_checking = false;
+                if card
+                    .status
+                    .as_ref()
+                    .is_some_and(|status| status.installation == Installation::Missing)
+                {
+                    card.clear_version_check();
+                    cx.notify();
+                    return;
+                }
+                if let (Some(status), Some(ver)) = (card.status.as_mut(), local) {
+                    status.version = Some(ver);
+                }
+                match outcome {
+                    Ok(latest) => {
+                        card.latest_version = Some(latest);
+                        card.version_checked_at = Some(std::time::Instant::now());
+                        card.version_checked_local = Some(chrono::Local::now());
+                        card.version_error = None;
+                    }
+                    Err(error) => {
+                        card.version_error = Some(format!("{error:#}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn check_all_provider_versions(&mut self, force: bool, cx: &mut Context<Self>) {
+        for agent in Agent::ALL {
+            let card = &self.settings.provider_cards[agent as usize];
+            if card
+                .status
+                .as_ref()
+                .is_none_or(|status| status.installation != Installation::Missing)
+            {
+                self.check_provider_version(agent, force, cx);
+            }
+        }
+    }
+
+    fn update_all_providers(&mut self, cx: &mut Context<Self>) {
+        let targets: Vec<Agent> = Agent::ALL
+            .into_iter()
+            .filter(|&agent| {
+                let card = &self.settings.provider_cards[agent as usize];
+                card.can_one_click_update() && !card.checking && card.action.is_none()
+            })
+            .collect();
+        for agent in targets {
+            self.run_provider_action(agent, Some(Action::Update), cx);
         }
     }
 
@@ -1518,17 +1687,24 @@ impl Workspace {
         if card.checking || card.action.is_some() {
             return;
         }
+        let previous_version = card.current_version().map(str::to_owned);
         if let Some(action) = action {
             if self.chats.provider_busy(&self.view.library, agent) {
                 card.feedback = Some(Err("有会话正在使用此供应商，请结束本轮后重试。".into()));
                 cx.notify();
                 return;
             }
-            if matches!(action, Action::Login | Action::Logout | Action::Uninstall) {
+            if matches!(
+                action,
+                Action::Login | Action::Logout | Action::Uninstall | Action::Update
+            ) {
                 self.chats.release_provider(&self.view.library, agent);
             }
             card.action = Some(action);
             card.feedback = None;
+            if matches!(action, Action::Update | Action::Install | Action::Uninstall) {
+                card.version_error = None;
+            }
         } else {
             card.checking = true;
         }
@@ -1542,28 +1718,76 @@ impl Workspace {
                 let card = &mut s.settings.provider_cards[agent as usize];
                 card.checking = false;
                 card.action = None;
+                let mut action_succeeded = false;
                 if let Some((action, result)) = action.zip(result) {
-                    card.feedback = result
-                        .and_then(|()| {
-                            let confirmed = match action {
-                                Action::Install => status.installation != Installation::Missing,
-                                Action::Uninstall => status.installation == Installation::Missing,
-                                Action::Login => {
-                                    !agent.supports_quota() || status.signed_in == Some(true)
-                                }
-                                Action::Logout => {
-                                    !agent.supports_quota() || status.signed_in == Some(false)
-                                }
-                            };
-                            anyhow::ensure!(confirmed, "CLI 返回后未能确认状态已更新");
-                            Ok(
-                                (action != Action::Login)
-                                    .then(|| format!("{}完成", action.label())),
-                            )
-                        })
+                    let outcome = result.and_then(|()| {
+                        let confirmed = match action {
+                            Action::Install | Action::Update => {
+                                status.installation != Installation::Missing
+                            }
+                            Action::Uninstall => status.installation == Installation::Missing,
+                            Action::Login => {
+                                !agent.supports_quota() || status.signed_in == Some(true)
+                            }
+                            Action::Logout => {
+                                !agent.supports_quota() || status.signed_in == Some(false)
+                            }
+                        };
+                        anyhow::ensure!(confirmed, "CLI 返回后未能确认状态已更新");
+                        let msg = match action {
+                            Action::Login => None,
+                            Action::Update => Some(
+                                match (previous_version.as_deref(), status.version.as_deref()) {
+                                    (Some(old), Some(new))
+                                        if providers::is_newer_version(new, old) =>
+                                    {
+                                        format!(
+                                            "已从 {} 更新至 {}",
+                                            providers::format_version_tag(old),
+                                            providers::format_version_tag(new)
+                                        )
+                                    }
+                                    (_, Some(new)) => {
+                                        format!(
+                                            "已是最新版本 {}",
+                                            providers::format_version_tag(new)
+                                        )
+                                    }
+                                    _ => "更新完成".into(),
+                                },
+                            ),
+                            _ => Some(format!("{}完成", action.label())),
+                        };
+                        Ok(msg)
+                    });
+                    action_succeeded = outcome.is_ok();
+                    card.feedback = outcome
                         .map_err(|error| format!("{}失败 · {error:#}", action.label()))
                         .transpose();
                 }
+                if status.installation == Installation::Missing {
+                    card.clear_version_check();
+                } else if matches!(action, Some(Action::Install | Action::Update))
+                    && action_succeeded
+                    && let Some(ver) = status.version.as_deref()
+                {
+                    if card
+                        .latest_version
+                        .as_deref()
+                        .is_none_or(|lat| !providers::is_newer_version(lat, ver))
+                    {
+                        card.latest_version = Some(ver.to_owned());
+                        card.version_checked_at = Some(std::time::Instant::now());
+                        card.version_checked_local = Some(chrono::Local::now());
+                        card.version_error = None;
+                    }
+                }
+                let should_check_version = action.is_none()
+                    && s.settings.open
+                    && s.settings.page == Page::Providers
+                    && status.installation != Installation::Missing
+                    && card.version_check_stale()
+                    && !card.version_checking;
                 let login_succeeded = action == Some(Action::Login)
                     && status.signed_in == Some(true)
                     && card.feedback.as_ref().is_none_or(Result::is_ok);
@@ -1615,6 +1839,9 @@ impl Workspace {
                         None => {}
                     }
                 }
+                if should_check_version {
+                    s.check_provider_version(agent, false, cx);
+                }
                 cx.notify();
             });
         })
@@ -1627,7 +1854,16 @@ impl Workspace {
             .settings
             .provider_cards
             .iter()
-            .any(|card| card.checking);
+            .any(|card| card.checking || card.version_checking);
+        let updatable_count = Agent::ALL
+            .into_iter()
+            .filter(|&agent| self.settings.provider_cards[agent as usize].can_one_click_update())
+            .count();
+        let any_updating = self
+            .settings
+            .provider_cards
+            .iter()
+            .any(|card| card.action == Some(Action::Update));
         let selected = self.settings.selected_provider;
         let surfaces = Surfaces::new(cx);
 
@@ -1641,22 +1877,54 @@ impl Workspace {
                     .justify_between()
                     .items_center()
                     .gap_3()
-                    .child(col().gap_0p5().child(heading("供应商")).child(
-                        hint("管理本地 CLI 供应商、账号额度与 Pi 中转站自定义模型。", cx).text_xs(),
-                    ))
                     .child(
-                        Button::new("refresh-providers")
-                            .small()
-                            .ghost()
-                            .icon(IconName::RefreshCw)
-                            .loading(checking)
-                            .disabled(checking)
-                            .label("刷新全部")
-                            .accessibility_label("刷新全部供应商状态")
-                            .on_click(cx.listener(|s, _, _, cx| {
-                                s.reload_pi_relays();
-                                s.refresh_providers(cx);
-                            })),
+                        col().gap_0p5().child(heading("供应商")).child(
+                            hint(
+                                "管理本地 CLI 供应商、版本更新、账号额度与 Pi 中转站自定义模型。",
+                                cx,
+                            )
+                            .text_xs(),
+                        ),
+                    )
+                    .child(
+                        row()
+                            .gap_2()
+                            .items_center()
+                            .when(updatable_count > 0, |r| {
+                                r.child(
+                                    Button::new("update-all-providers")
+                                        .small()
+                                        .primary()
+                                        .rounded(px(8.))
+                                        .icon(gpui::assets::IconName::Sparkles)
+                                        .loading(any_updating)
+                                        .disabled(any_updating)
+                                        .label(if any_updating {
+                                            "正在更新…".to_owned()
+                                        } else {
+                                            format!("一键更新全部 ({updatable_count})")
+                                        })
+                                        .accessibility_label("一键更新全部可更新供应商")
+                                        .on_click(cx.listener(|s, _, _, cx| {
+                                            s.update_all_providers(cx);
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new("refresh-providers")
+                                    .small()
+                                    .ghost()
+                                    .icon(IconName::RefreshCw)
+                                    .loading(checking)
+                                    .disabled(checking)
+                                    .label("刷新全部")
+                                    .accessibility_label("刷新全部供应商状态与版本")
+                                    .on_click(cx.listener(|s, _, _, cx| {
+                                        s.reload_pi_relays();
+                                        s.refresh_providers(cx);
+                                        s.check_all_provider_versions(true, cx);
+                                    })),
+                            ),
                     ),
             )
             .when_some(self.settings.error.as_ref(), |d, err| {
@@ -1693,16 +1961,39 @@ impl Workspace {
         let enabled = self.settings.provider_enabled(agent);
         let active = self.settings.selected_provider == agent;
 
+        let has_update = card.has_update();
+        let current_ver = card.current_version().map(providers::format_version_tag);
+        let latest_ver = card
+            .latest_version
+            .as_deref()
+            .map(providers::format_version_tag);
         let (dot_color, status_text): (Hsla, String) = if let Some(action) = card.action {
             (cx.theme().ring, format!("正在{}…", action.label()))
         } else if installation.is_none() && card.checking {
             (surfaces.soft, "检测中…".into())
         } else if installation == Some(Installation::Missing) {
             (surfaces.soft, "未安装".into())
+        } else if has_update
+            && let (Some(cur), Some(lat)) = (current_ver.as_deref(), latest_ver.as_deref())
+        {
+            let color = match signed_in {
+                Some(true) => cx.theme().success,
+                Some(false) => cx.theme().warning,
+                None => cx.theme().ring,
+            };
+            (color, format!("{cur} → {lat}"))
         } else if signed_in == Some(true) {
-            (cx.theme().success, "已就绪".into())
+            let label = match current_ver.as_deref() {
+                Some(ver) => format!("已就绪 · {ver}"),
+                None => "已就绪".into(),
+            };
+            (cx.theme().success, label)
         } else if signed_in == Some(false) {
-            (cx.theme().warning, "未登录".into())
+            let label = match current_ver.as_deref() {
+                Some(ver) => format!("未登录 · {ver}"),
+                None => "未登录".into(),
+            };
+            (cx.theme().warning, label)
         } else {
             (surfaces.soft, "待检测".into())
         };
@@ -1778,7 +2069,23 @@ impl Workspace {
                                                 .child("已停用"),
                                         )
                                     })
-                                    .when(enabled && pi_relay_count > 0, |r| {
+                                    .when(enabled && has_update, |r| {
+                                        r.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(px(10.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(cx.theme().ring)
+                                                .bg(surfaces.tint)
+                                                .border_1()
+                                                .border_color(surfaces.accent_edge)
+                                                .rounded(px(5.))
+                                                .px_1p5()
+                                                .py(px(1.))
+                                                .child("可更新"),
+                                        )
+                                    })
+                                    .when(enabled && !has_update && pi_relay_count > 0, |r| {
                                         r.child(
                                             div()
                                                 .flex_shrink_0()
@@ -1859,6 +2166,24 @@ impl Workspace {
                         });
                     })
                 };
+                let weak_check = weak.clone();
+                let mut menu =
+                    menu.item(PopupMenuItem::new("检测更新").on_click(move |_, _, cx| {
+                        let _ = weak_check.update(cx, |s, cx| {
+                            s.check_provider_version(agent, true, cx);
+                        });
+                    }));
+                if installation == Some(Installation::Managed) {
+                    let weak_update = weak.clone();
+                    menu = menu.item(PopupMenuItem::new("更新到最新").on_click(
+                        move |_, window, cx| {
+                            let _ = weak_update.update(cx, |s, cx| {
+                                s.request_provider_action(agent, Action::Update, window, cx)
+                            });
+                        },
+                    ));
+                }
+                menu = menu.separator();
                 let menu = if matches!(agent, Agent::PiChat | Agent::OpenCodeChat)
                     && signed_in == Some(true)
                 {
@@ -1926,6 +2251,236 @@ impl Workspace {
             Agent::PiChat => "RPC · pi",
         };
         let disabled = card.checking || card.action.is_some();
+        let current_version_tag = card.current_version().map(providers::format_version_tag);
+        let latest_version_tag = card
+            .latest_version
+            .as_deref()
+            .map(providers::format_version_tag);
+        let has_update = card.has_update();
+        let can_one_click_update = card.can_one_click_update();
+        let is_installed = installation.is_some_and(|kind| kind != Installation::Missing);
+        let is_updating = card.action == Some(Action::Update);
+
+        let version_strip: Option<Div> = if !is_installed {
+            None
+        } else if is_updating {
+            Some(
+                row()
+                    .w_full()
+                    .border_t_1()
+                    .border_color(surfaces.line)
+                    .pt_3()
+                    .gap_2()
+                    .items_center()
+                    .child(Spinner::new().xsmall().color(cx.theme().ring))
+                    .child(div().text_xs().text_color(surfaces.sub).child(format!(
+                        "正在将 {} CLI 更新至最新版本，请稍候…",
+                        agent.name()
+                    ))),
+            )
+        } else if has_update {
+            let version_arrow = match (
+                current_version_tag.as_deref(),
+                latest_version_tag.as_deref(),
+            ) {
+                (Some(cur), Some(lat)) => format!("{cur} → {lat}"),
+                (_, Some(lat)) => lat.to_owned(),
+                _ => "最新版本".to_owned(),
+            };
+            let external_note = (installation == Some(Installation::External))
+                .then_some("外部安装，请通过原安装渠道更新");
+            Some(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap_3()
+                    .px_3()
+                    .py_2p5()
+                    .rounded(px(10.))
+                    .bg(surfaces.tint)
+                    .border_1()
+                    .border_color(surfaces.accent_edge)
+                    .child(
+                        row()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Icon::new(gpui::assets::IconName::Sparkles)
+                                    .with_size(px(14.))
+                                    .text_color(cx.theme().ring)
+                                    .flex_shrink_0(),
+                            )
+                            .child(
+                                col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(cx.theme().foreground)
+                                            .truncate()
+                                            .child(format!("发现新版本  {version_arrow}")),
+                                    )
+                                    .when_some(external_note, |c, note| {
+                                        c.child(
+                                            div().text_xs().text_color(surfaces.sub).child(note),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .gap_1p5()
+                            .items_center()
+                            .flex_shrink_0()
+                            .child(
+                                Button::new(("provider-recheck-version", agent as usize))
+                                    .ghost()
+                                    .small()
+                                    .rounded(px(8.))
+                                    .icon(IconName::RefreshCw)
+                                    .loading(card.version_checking)
+                                    .disabled(disabled || card.version_checking)
+                                    .tooltip("重新检测最新版本")
+                                    .accessibility_label(format!("重新检测 {} 版本", agent.name()))
+                                    .on_click(cx.listener(move |s, _, _, cx| {
+                                        s.check_provider_version(agent, true, cx);
+                                    })),
+                            )
+                            .when(can_one_click_update, |r| {
+                                r.child(
+                                    Button::new(("provider-one-click-update", agent as usize))
+                                        .primary()
+                                        .small()
+                                        .rounded(px(8.))
+                                        .label("一键更新")
+                                        .accessibility_label(format!("一键更新 {}", agent.name()))
+                                        .disabled(disabled)
+                                        .on_click(cx.listener(move |s, _, w, cx| {
+                                            s.request_provider_action(agent, Action::Update, w, cx);
+                                        })),
+                                )
+                            }),
+                    ),
+            )
+        } else {
+            let checked_suffix = card
+                .version_checked_local
+                .map(|t| format!(" · {}", t.format("%H:%M:%S")))
+                .unwrap_or_default();
+            let left = if card.version_checking {
+                row()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap_2()
+                    .child(Spinner::new().xsmall().color(cx.theme().ring))
+                    .child(div().text_xs().text_color(surfaces.sub).truncate().child(
+                        match current_version_tag.as_deref() {
+                            Some(ver) => format!("当前版本 {ver} · 正在检测最新版本…"),
+                            None => "正在检测最新版本…".to_owned(),
+                        },
+                    ))
+            } else if let Some(err) = card.version_error.as_ref() {
+                let err_tip = err.clone();
+                row()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        Icon::new(gpui::assets::IconName::TriangleAlert)
+                            .with_size(px(13.))
+                            .text_color(surfaces.warning)
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        div()
+                            .id(("provider-version-err", agent as usize))
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(surfaces.warning)
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(err_tip.clone()).build(window, cx)
+                            })
+                            .child(format!("版本检测失败 · {err}")),
+                    )
+            } else if let Some(latest) = latest_version_tag.as_deref() {
+                row()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        Icon::new(gpui::assets::IconName::CircleCheck)
+                            .with_size(px(13.))
+                            .text_color(surfaces.positive_badge_fg)
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(surfaces.soft)
+                            .child(match current_version_tag.as_deref() {
+                                Some(cur) => format!("当前已是最新（{cur}）{checked_suffix}"),
+                                None => format!("最新版本 {latest}{checked_suffix}"),
+                            }),
+                    )
+            } else {
+                row().flex_1().min_w_0().items_center().child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(surfaces.soft)
+                        .child(match current_version_tag.as_deref() {
+                            Some(cur) => format!("当前版本 {cur} · 尚未检测远程更新"),
+                            None => "未能读取当前 CLI 版本".to_owned(),
+                        }),
+                )
+            };
+
+            Some(
+                row()
+                    .w_full()
+                    .border_t_1()
+                    .border_color(surfaces.line)
+                    .pt_2p5()
+                    .justify_between()
+                    .items_center()
+                    .gap_3()
+                    .child(left)
+                    .child(
+                        Button::new(("provider-check-version", agent as usize))
+                            .outline()
+                            .small()
+                            .rounded(px(8.))
+                            .icon(IconName::RefreshCw)
+                            .loading(card.version_checking)
+                            .disabled(disabled || card.version_checking)
+                            .label(if card.version_checking {
+                                "检测中…"
+                            } else {
+                                "检测更新"
+                            })
+                            .accessibility_label(format!("检测 {} 最新版本", agent.name()))
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                s.check_provider_version(agent, true, cx);
+                            })),
+                    ),
+            )
+        };
 
         let hero = col()
             .w_full()
@@ -1970,6 +2525,18 @@ impl Workspace {
                                             .py_0p5()
                                             .child(protocol_tag),
                                     )
+                                    .when_some(current_version_tag.clone(), |row, version| {
+                                        row.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(surfaces.soft)
+                                                .bg(surfaces.over)
+                                                .rounded(px(6.))
+                                                .px_2()
+                                                .py_0p5()
+                                                .child(version),
+                                        )
+                                    })
                                     .when_some(
                                         status.and_then(|info| info.plan.as_ref()),
                                         |row, plan| {
@@ -2049,12 +2616,13 @@ impl Workspace {
                                     .loading(card.checking)
                                     .disabled(disabled)
                                     .accessibility_label(format!("刷新 {} 状态", agent.name()))
-                                    .tooltip("刷新当前供应商状态")
+                                    .tooltip("刷新当前供应商状态与版本")
                                     .on_click(cx.listener(move |s, _, _, cx| {
                                         if agent == Agent::PiChat {
                                             s.reload_pi_relays();
                                         }
                                         s.run_provider_action(agent, None, cx);
+                                        s.check_provider_version(agent, true, cx);
                                     })),
                             )
                             .child(
@@ -2065,41 +2633,42 @@ impl Workspace {
                                         s.toggle_provider(agent, *on, cx)
                                     })),
                             )
-                            .when(
-                                installation.is_some_and(|kind| kind != Installation::Missing),
-                                |row| {
-                                    row.child(Self::provider_menu(
-                                        agent,
-                                        installation,
-                                        signed_in,
-                                        disabled,
-                                        cx,
-                                    ))
-                                },
-                            ),
+                            .when(is_installed, |row| {
+                                row.child(Self::provider_menu(
+                                    agent,
+                                    installation,
+                                    signed_in,
+                                    disabled,
+                                    cx,
+                                ))
+                            }),
                     ),
             )
-            .when_some(card.action, |d, action| {
-                d.child(
-                    div()
-                        .border_t_1()
-                        .border_color(surfaces.line)
-                        .pt_2p5()
-                        .child(hint(
-                            if action == Action::Login {
-                                if agent.supports_quota() {
-                                    "请在供应商打开的浏览器中完成登录。".into()
+            .children(version_strip)
+            .when_some(
+                card.action.filter(|action| *action != Action::Update),
+                |d, action| {
+                    d.child(
+                        div()
+                            .border_t_1()
+                            .border_color(surfaces.line)
+                            .pt_2p5()
+                            .child(hint(
+                                if action == Action::Login {
+                                    if agent.supports_quota() {
+                                        "请在供应商打开的浏览器中完成登录。".into()
+                                    } else {
+                                        "请在弹出的终端窗口中完成登录配置，认证成功后将自动关闭终端并刷新状态。"
+                                            .into()
+                                    }
                                 } else {
-                                    "请在弹出的终端窗口中完成登录配置，认证成功后将自动关闭终端并刷新状态。"
-                                        .into()
-                                }
-                            } else {
-                                format!("正在{}…", action.label())
-                            },
-                            cx,
-                        )),
-                )
-            })
+                                    format!("正在{}…", action.label())
+                                },
+                                cx,
+                            )),
+                    )
+                },
+            )
             .when_some(card.feedback.as_ref(), |d, result| match result {
                 Ok(message) => d.child(hint(message.clone(), cx)),
                 Err(error) => d.child(error_message(
@@ -2638,6 +3207,7 @@ mod tests {
     fn sample_quota_status(remaining: f32) -> Status {
         Status {
             installation: Installation::Managed,
+            version: Some("0.179.0".into()),
             signed_in: Some(true),
             identity: Some(providers::Identity::Email("user@example.com".into())),
             plan: Some("ChatGPT Plus".into()),
@@ -2676,6 +3246,7 @@ mod tests {
         // Probe timeout / empty groups must NOT wipe out the valid quota.
         let timeout_status = Status {
             installation: Installation::Managed,
+            version: Some("0.180.0".into()),
             signed_in: None,
             identity: None,
             plan: None,
@@ -2693,6 +3264,7 @@ mod tests {
         assert!(card.refresh_failed);
         assert!(card.checked_at.is_none());
         assert_eq!(card.updated_at, Some(utc0));
+        assert_eq!(card.current_version(), Some("0.180.0"));
         assert_eq!(
             card.status.as_ref().unwrap().groups[0].windows[0].remaining,
             80.
@@ -2736,6 +3308,7 @@ mod tests {
 
         let signed_out = Status {
             installation: Installation::Managed,
+            version: Some("1.6.1".into()),
             signed_in: Some(false),
             identity: None,
             plan: None,
@@ -2809,6 +3382,14 @@ mod tests {
             Some(("codebuddy  →  /login", "codebuddy"))
         );
         assert_eq!(
+            super::provider_setup_command_spec(Agent::PiChat, true),
+            Some((
+                "npm i -g @earendil-works/pi-coding-agent",
+                "npm i -g @earendil-works/pi-coding-agent",
+                None
+            ))
+        );
+        assert_eq!(
             super::provider_setup_command_spec(Agent::PiChat, false).map(|(d, c, _)| (d, c)),
             Some(("pi  →  /login", "pi"))
         );
@@ -2829,5 +3410,44 @@ mod tests {
             super::provider_terminal_action_spec(Agent::CodexChat, super::Action::Login),
             None
         );
+    }
+
+    #[test]
+    fn provider_card_detects_managed_and_external_updates() {
+        let mut card = ProviderCard {
+            status: Some(Status {
+                installation: Installation::Managed,
+                version: Some("2.191.1".into()),
+                signed_in: Some(true),
+                identity: None,
+                plan: None,
+                groups: Vec::new(),
+                credits: None,
+                reset_credits: 0,
+                resets: Vec::new(),
+            }),
+            latest_version: Some("2.191.3".into()),
+            ..Default::default()
+        };
+        assert!(card.has_update());
+        assert!(card.can_one_click_update());
+
+        // External installation detects updates but does not claim one-click managed update.
+        card.status.as_mut().unwrap().installation = Installation::External;
+        assert!(card.has_update());
+        assert!(!card.can_one_click_update());
+
+        // Equal or older remote version is not an update.
+        card.status.as_mut().unwrap().installation = Installation::Managed;
+        card.latest_version = Some("2.191.1".into());
+        assert!(!card.has_update());
+        assert!(!card.can_one_click_update());
+
+        // Clearing version state resets update flags.
+        card.latest_version = Some("2.192.0".into());
+        assert!(card.has_update());
+        card.clear_version_check();
+        assert!(!card.has_update());
+        assert!(card.latest_version.is_none());
     }
 }

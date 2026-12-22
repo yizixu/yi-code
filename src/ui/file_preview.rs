@@ -1,7 +1,10 @@
 use super::*;
-use crate::file_preview::{
-    self, Content, OfficePreview, PageTextLayer, PdfPreview, PresentationPreview,
-    SpreadsheetPreview, TextSpan, VideoPreview, WordPreview,
+use crate::{
+    attachment::ContextAttachment,
+    file_preview::{
+        self, Content, OfficePreview, PageTextLayer, PdfPreview, PresentationPreview,
+        SpreadsheetPreview, TextSpan, VideoPreview, WordPreview,
+    },
 };
 use gpui::{
     assets::IconName as Asset,
@@ -11,8 +14,10 @@ use gpui::{
         text::{TextView, TextViewState, TextViewStyle},
     },
 };
+use image::{ImageEncoder, RgbaImage, codecs::png::PngEncoder};
 use std::{
     cell::Cell,
+    io::Cursor,
     path::Path,
     rc::Rc,
     time::{Duration, Instant},
@@ -320,6 +325,7 @@ pub(super) struct FilePreview {
     save_error: Option<String>,
     markdown: Option<Entity<TextViewState>>,
     office_markdown: Option<Entity<TextViewState>>,
+    office_markdown_sub: Option<Subscription>,
     show_markdown_source: bool,
     show_office_text: bool,
     line: Option<u32>,
@@ -333,6 +339,14 @@ pub(super) struct FilePreview {
     viewport_bounds: Rc<Cell<Bounds<Pixels>>>,
     page_bounds: Rc<Cell<Bounds<Pixels>>>,
     text_selection: Option<PageTextSelection>,
+    office_text_quote: Option<String>,
+    selecting_text: bool,
+    annotation_open: bool,
+    annotation_needs_focus: bool,
+    annotation_submitting: bool,
+    annotation_input: Option<Entity<TextareaState>>,
+    annotation_input_sub: Option<Subscription>,
+    annotation_task: Option<Task<()>>,
     zoom: ZoomPan,
     pan_drag: Option<(MouseButton, Point<Pixels>, (f32, f32))>,
 }
@@ -340,6 +354,14 @@ pub(super) struct FilePreview {
 pub(super) struct OpenPreview(pub PathBuf);
 
 impl EventEmitter<OpenPreview> for FilePreview {}
+
+pub(super) struct AnnotateSelection {
+    pub(super) context: ContextAttachment,
+    pub(super) comment: String,
+    pub(super) screenshot_png: Option<Vec<u8>>,
+}
+
+impl EventEmitter<AnnotateSelection> for FilePreview {}
 
 impl FilePreview {
     pub(super) fn new(path: Arc<Path>, line: Option<u32>, cx: &mut Context<Self>) -> Self {
@@ -355,6 +377,7 @@ impl FilePreview {
             save_error: None,
             markdown: None,
             office_markdown: None,
+            office_markdown_sub: None,
             show_markdown_source: line.is_some(),
             show_office_text: false,
             line,
@@ -368,6 +391,14 @@ impl FilePreview {
             viewport_bounds: Rc::new(Cell::new(Bounds::default())),
             page_bounds: Rc::new(Cell::new(Bounds::default())),
             text_selection: None,
+            office_text_quote: None,
+            selecting_text: false,
+            annotation_open: false,
+            annotation_needs_focus: false,
+            annotation_submitting: false,
+            annotation_input: None,
+            annotation_input_sub: None,
+            annotation_task: None,
             zoom: ZoomPan::default(),
             pan_drag: None,
         };
@@ -559,7 +590,7 @@ impl FilePreview {
                     .on_click(move |_, _, cx| {
                         preview.update(cx, |view, cx| {
                             view.show_office_text = !view.show_office_text;
-                            view.text_selection = None;
+                            view.reset_annotation_state();
                             cx.notify();
                         });
                     }),
@@ -914,7 +945,8 @@ impl FilePreview {
                 view.save_error = None;
                 view.markdown = None;
                 view.office_markdown = None;
-                view.text_selection = None;
+                view.office_markdown_sub = None;
+                view.reset_annotation_state();
                 view.zoom.pan = (0.0, 0.0);
                 view.pan_drag = None;
                 view.page_bounds.set(Bounds::default());
@@ -929,11 +961,128 @@ impl FilePreview {
         cx.notify();
     }
 
+    fn reset_annotation_state(&mut self) {
+        self.text_selection = None;
+        self.office_text_quote = None;
+        self.selecting_text = false;
+        self.annotation_open = false;
+        self.annotation_needs_focus = false;
+        self.annotation_submitting = false;
+        self.annotation_task = None;
+    }
+
+    pub(super) fn finish_annotation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_annotation_state();
+        if let Some(input) = &self.annotation_input {
+            input.update(cx, |i, cx| i.set_value("", window, cx));
+        }
+        if let Some(md) = &self.office_markdown {
+            md.update(cx, |state, cx| state.clear_selection(cx));
+        }
+        cx.notify();
+    }
+
+    fn dismiss_office_annotation(
+        &mut self,
+        clear_selection: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.annotation_open = false;
+        self.annotation_needs_focus = false;
+        self.annotation_submitting = false;
+        self.annotation_task = None;
+        if clear_selection {
+            self.text_selection = None;
+            self.office_text_quote = None;
+            self.selecting_text = false;
+            if let Some(input) = &self.annotation_input {
+                input.update(cx, |i, cx| i.set_value("", window, cx));
+            }
+            if let Some(md) = &self.office_markdown {
+                md.update(cx, |state, cx| state.clear_selection(cx));
+            }
+        }
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn open_office_annotation(
+        &mut self,
+        reset_comment: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.current_annotation_selected_text().is_none() {
+            return;
+        }
+        self.annotation_open = true;
+        self.annotation_needs_focus = true;
+        self.annotation_submitting = false;
+        self.annotation_task = None;
+        if reset_comment
+            && let Some(input) = &self.annotation_input
+        {
+            input.update(cx, |i, cx| i.set_value("", window, cx));
+        }
+        cx.notify();
+    }
+
+    fn ensure_annotation_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<TextareaState> {
+        if let Some(input) = &self.annotation_input {
+            return input.clone();
+        }
+        let input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 4)
+                .submit_on_enter(true)
+                .placeholder("描述修改意见或标注说明…")
+        });
+        let sub = cx.subscribe_in(&input, window, |view, _, event: &InputEvent, window, cx| {
+            match event {
+                InputEvent::PressEnter { shift: false, .. } => {
+                    view.submit_office_annotation(window, cx);
+                }
+                InputEvent::Change => {
+                    cx.notify();
+                }
+                _ => {}
+            }
+        });
+        self.annotation_input = Some(input.clone());
+        self.annotation_input_sub = Some(sub);
+        input
+    }
+
     fn current_office_text_layer(&self) -> Option<&Arc<PageTextLayer>> {
         match &self.content {
             Some(Ok(Content::Office(office))) => office.text_layer(),
             _ => None,
         }
+    }
+
+    fn current_office_image(&self) -> Option<Arc<RenderImage>> {
+        match &self.content {
+            Some(Ok(Content::Office(OfficePreview::Word(word)))) => Some(word.pdf.image.clone()),
+            Some(Ok(Content::Office(OfficePreview::Presentation(deck)))) => {
+                Some(deck.image.clone())
+            }
+            Some(Ok(Content::Office(OfficePreview::Spreadsheet(sheet)))) => sheet.image.clone(),
+            _ => None,
+        }
+    }
+
+    fn current_office_selection_rects(&self) -> Vec<(f32, f32, f32, f32)> {
+        let Some(sel) = self.text_selection.filter(|sel| !sel.is_empty()) else {
+            return Vec::new();
+        };
+        self.current_office_text_layer()
+            .map(|layer| selection_rects(layer, sel))
+            .unwrap_or_default()
     }
 
     fn selected_office_text(&self) -> Option<String> {
@@ -946,8 +1095,76 @@ impl FilePreview {
         (!text.is_empty()).then_some(text)
     }
 
+    fn current_annotation_selected_text(&self) -> Option<String> {
+        if self.show_office_text {
+            self.office_text_quote
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        } else {
+            self.selected_office_text()
+        }
+    }
+
+    fn office_location_info(&self) -> Option<OfficeAnnotationLocation> {
+        let Some(Ok(Content::Office(office))) = &self.content else {
+            return None;
+        };
+        let file_name = self
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "文档".to_owned());
+        if self.show_office_text {
+            let kind = match office {
+                OfficePreview::Word(_) => "Word",
+                OfficePreview::Spreadsheet(_) => "Excel",
+                OfficePreview::Presentation(_) => "PPT",
+            };
+            return Some(OfficeAnnotationLocation {
+                badge: format!("{kind} · 文本视图"),
+                location: "文本视图".to_owned(),
+                summary: format!("{file_name} · 文本视图"),
+            });
+        }
+        match office {
+            OfficePreview::Word(word) => Some(OfficeAnnotationLocation {
+                badge: format!("Word · 第 {} 页", word.pdf.index + 1),
+                location: format!("第 {} 页 / 共 {} 页", word.pdf.index + 1, word.pdf.count),
+                summary: format!("{file_name} · 第 {} 页", word.pdf.index + 1),
+            }),
+            OfficePreview::Spreadsheet(sheet) => {
+                let sheet_name = sheet
+                    .sheets
+                    .get(sheet.active)
+                    .map(|s| s.name.as_str())
+                    .unwrap_or("工作表");
+                let location = if sheet.sheets.len() > 1 {
+                    format!(
+                        "工作表「{sheet_name}」（第 {}/{} 个）",
+                        sheet.active + 1,
+                        sheet.sheets.len()
+                    )
+                } else {
+                    format!("工作表「{sheet_name}」")
+                };
+                Some(OfficeAnnotationLocation {
+                    badge: format!("Excel · {sheet_name}"),
+                    location,
+                    summary: format!("{file_name} · {sheet_name}"),
+                })
+            }
+            OfficePreview::Presentation(deck) => Some(OfficeAnnotationLocation {
+                badge: format!("PPT · 第 {} 张", deck.index + 1),
+                location: format!("第 {} 张幻灯片 / 共 {} 张", deck.index + 1, deck.count),
+                summary: format!("{file_name} · 第 {} 张", deck.index + 1),
+            }),
+        }
+    }
+
     fn copy_selected_office_text(&self, cx: &mut Context<Self>) -> bool {
-        let Some(text) = self.selected_office_text() else {
+        let Some(text) = self.current_annotation_selected_text() else {
             return false;
         };
         cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -957,6 +1174,80 @@ impl FilePreview {
             cx,
         );
         true
+    }
+
+    fn submit_office_annotation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.annotation_submitting {
+            return;
+        }
+        let Some(selected_text) = self.current_annotation_selected_text() else {
+            return;
+        };
+        let Some(loc) = self.office_location_info() else {
+            return;
+        };
+        let comment = self
+            .annotation_input
+            .as_ref()
+            .map(|input| input.read(cx).value().trim().to_owned())
+            .unwrap_or_default();
+        let context = build_office_annotation_context(&self.path, &loc, &selected_text);
+
+        if !self.show_office_text
+            && let Some(image) = self.current_office_image()
+        {
+            let rects = self.current_office_selection_rects();
+            if !rects.is_empty() {
+                let highlight_rgba = hsla_to_rgba_u8(cx.theme().ring, 0.28);
+                self.annotation_submitting = true;
+                cx.notify();
+                let crop_task = cx
+                    .background_executor()
+                    .spawn(async move { crop_office_selection_png(&image, &rects, highlight_rgba) });
+                self.annotation_task = Some(cx.spawn_in(window, async move |this, cx| {
+                    let screenshot_png = crop_task.await;
+                    let _ = this.update(cx, |view, cx| {
+                        view.annotation_submitting = false;
+                        view.annotation_task = None;
+                        cx.emit(AnnotateSelection {
+                            context,
+                            comment,
+                            screenshot_png,
+                        });
+                        cx.notify();
+                    });
+                }));
+                return;
+            }
+        }
+
+        cx.emit(AnnotateSelection {
+            context,
+            comment,
+            screenshot_png: None,
+        });
+    }
+
+    fn capture_office_text_view_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.office_markdown.clone() else {
+            return;
+        };
+        let weak = cx.weak_entity();
+        window.defer(cx, move |window, cx| {
+            let selected = state.read(cx).selected_text();
+            let trimmed = selected.trim().to_owned();
+            if trimmed.is_empty() {
+                return;
+            }
+            let _ = weak.update(cx, |view, cx| {
+                if !view.show_office_text {
+                    return;
+                }
+                let changed = view.office_text_quote.as_deref() != Some(trimmed.as_str());
+                view.office_text_quote = Some(trimmed);
+                view.open_office_annotation(changed, window, cx);
+            });
+        });
     }
 
     fn select_all_office_text(&mut self, cx: &mut Context<Self>) -> bool {
@@ -1035,7 +1326,7 @@ impl FilePreview {
     fn handle_office_key_down(
         &mut self,
         event: &KeyDownEvent,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.handle_zoom_key_down(event, cx) {
@@ -1049,11 +1340,12 @@ impl FilePreview {
             }
         } else if primary && k.key.eq_ignore_ascii_case("a") {
             if self.select_all_office_text(cx) {
+                self.open_office_annotation(true, window, cx);
                 cx.stop_propagation();
             }
         } else if k.key == "escape" {
-            if self.text_selection.take().is_some() {
-                cx.notify();
+            if self.annotation_open || self.text_selection.is_some() {
+                self.dismiss_office_annotation(true, window, cx);
                 cx.stop_propagation();
             } else if self.reset_zoom(cx) {
                 cx.stop_propagation();
@@ -1132,22 +1424,272 @@ impl FilePreview {
             .child(self.zoom_controls(false, cx))
     }
 
-    fn copy_selection_button(&self, cx: &Context<Self>) -> Option<Button> {
-        self.selected_office_text()?;
+    fn office_selection_buttons(&self, cx: &Context<Self>) -> Vec<Button> {
+        if self.selected_office_text().is_none() {
+            return Vec::new();
+        }
+        let annotating = self.annotation_open;
+        let theme = cx.theme();
+        let annotate_btn = Button::new("office-annotate-selection")
+            .ghost()
+            .xsmall()
+            .h(px(24.))
+            .px_2()
+            .rounded(px(6.))
+            .when(annotating, |b| {
+                b.bg(theme.primary.opacity(0.14))
+                    .text_color(theme.ring)
+            })
+            .icon(Asset::MessageSquare)
+            .label("标注带入")
+            .tooltip("对选中文字添加标注说明并带入会话框")
+            .accessibility_label("标注选中文字并带入会话框")
+            .on_click(cx.listener(|view, _, window, cx| {
+                view.open_office_annotation(false, window, cx);
+            }));
+        let copy_btn = Button::new("office-copy-selection")
+            .ghost()
+            .xsmall()
+            .h(px(24.))
+            .px_2()
+            .rounded(px(6.))
+            .icon(Asset::Copy)
+            .label("复制选中")
+            .tooltip("复制选中文本 (Ctrl+C)")
+            .accessibility_label("复制选中文本")
+            .on_click(cx.listener(|view, _, _, cx| {
+                view.copy_selected_office_text(cx);
+            }));
+        vec![annotate_btn, copy_btn]
+    }
+
+    fn render_office_annotation_popover(
+        &self,
+        floating_near_selection: bool,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.annotation_open || self.selecting_text {
+            return None;
+        }
+        let selected_text = self.current_annotation_selected_text()?;
+        let loc = self.office_location_info()?;
+        let input = self.annotation_input.as_ref()?.clone();
+        let theme = cx.theme();
+        let excerpt = compact_selection_excerpt(&selected_text, 48);
+        let submitting = self.annotation_submitting;
+
+        let card = col()
+            .id("office-annotation-popover")
+            .role(Role::Dialog)
+            .aria_label("文档文字标注")
+            .w_full()
+            .rounded(px(12.))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.popover)
+            .shadow_lg()
+            .overflow_hidden()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                let k = &event.keystroke;
+                if k.key == "escape" {
+                    view.dismiss_office_annotation(true, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                let primary = k.modifiers.control || k.modifiers.platform;
+                if primary
+                    && !k.modifiers.alt
+                    && !k.modifiers.shift
+                    && k.key.eq_ignore_ascii_case("c")
+                    && view
+                        .annotation_input
+                        .as_ref()
+                        .is_none_or(|i| i.read(cx).value().is_empty())
+                {
+                    if view.copy_selected_office_text(cx) {
+                        cx.stop_propagation();
+                    }
+                }
+            }))
+            .child(
+                row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_2p5()
+                    .py_1p5()
+                    .bg(theme.secondary.opacity(0.55))
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(
+                        row()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                Icon::new(IconName::FileText)
+                                    .with_size(px(12.))
+                                    .flex_shrink_0()
+                                    .text_color(theme.ring),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.ring)
+                                    .child(loc.badge),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(11.))
+                                    .text_color(theme.muted_foreground)
+                                    .child(format!("「{excerpt}」")),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap_0p5()
+                            .child(
+                                Button::new("office-annotation-copy")
+                                    .ghost()
+                                    .xsmall()
+                                    .size(px(22.))
+                                    .rounded(px(6.))
+                                    .icon(Icon::new(Asset::Copy).with_size(px(12.)))
+                                    .tooltip("复制选中文字 (Ctrl+C)")
+                                    .accessibility_label("复制选中文字")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.copy_selected_office_text(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("office-annotation-close")
+                                    .ghost()
+                                    .xsmall()
+                                    .size(px(22.))
+                                    .rounded(px(6.))
+                                    .icon(Icon::new(Asset::X).with_size(px(12.)))
+                                    .tooltip("关闭标注 (Esc)")
+                                    .accessibility_label("关闭标注")
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.dismiss_office_annotation(true, window, cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                row()
+                    .items_end()
+                    .gap_2()
+                    .px_2()
+                    .py_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(theme.input)
+                            .bg(theme.background)
+                            .px_2()
+                            .py_1()
+                            .child(
+                                Textarea::new(&input)
+                                    .appearance(false)
+                                    .aria_label("标注说明"),
+                            ),
+                    )
+                    .child(
+                        Button::new("office-annotation-submit")
+                            .primary()
+                            .small()
+                            .h(px(30.))
+                            .px_3()
+                            .flex_shrink_0()
+                            .rounded(px(8.))
+                            .disabled(submitting)
+                            .label(if submitting { "带入中…" } else { "带入" })
+                            .tooltip("带入会话框 (Enter)，Shift+Enter 换行")
+                            .accessibility_label("将文档标注带入会话框")
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.submit_office_annotation(window, cx);
+                            })),
+                    ),
+            );
+
+        if floating_near_selection {
+            let vp = self.viewport_bounds.get();
+            let page = self.page_bounds.get();
+            let vp_w = f32::from(vp.size.width);
+            let vp_h = f32::from(vp.size.height);
+            let page_w = f32::from(page.size.width);
+            let page_h = f32::from(page.size.height);
+            let rects = self.current_office_selection_rects();
+            if vp_w > 1.0 && vp_h > 1.0 && page_w > 1.0 && page_h > 1.0 && !rects.is_empty() {
+                const STAGE_INSET: f32 = 12.0;
+                const EST_POPOVER_H: f32 = 104.0;
+                let stage_w = vp_w + STAGE_INSET * 2.0;
+                let stage_h = vp_h + STAGE_INSET * 2.0;
+                let pop_w = (stage_w - 16.0).clamp(240.0, 360.0);
+                let mut min_x = f32::INFINITY;
+                let mut min_y = f32::INFINITY;
+                let mut max_x = f32::NEG_INFINITY;
+                let mut max_y = f32::NEG_INFINITY;
+                for &(x0, y0, x1, y1) in &rects {
+                    min_x = min_x.min(x0);
+                    min_y = min_y.min(y0);
+                    max_x = max_x.max(x1);
+                    max_y = max_y.max(y1);
+                }
+                let off_x = f32::from(page.origin.x - vp.origin.x) + STAGE_INSET;
+                let off_y = f32::from(page.origin.y - vp.origin.y) + STAGE_INSET;
+                let sel_rect = (
+                    (off_x + min_x * page_w).clamp(0.0, stage_w),
+                    (off_y + min_y * page_h).clamp(0.0, stage_h),
+                    (off_x + max_x * page_w).clamp(0.0, stage_w),
+                    (off_y + max_y * page_h).clamp(0.0, stage_h),
+                );
+                let (left, top) = compute_annotation_popover_position(
+                    stage_w,
+                    stage_h,
+                    sel_rect,
+                    pop_w,
+                    EST_POPOVER_H,
+                );
+                return Some(
+                    div()
+                        .absolute()
+                        .left(px(left))
+                        .top(px(top))
+                        .w(px(pop_w))
+                        .child(card)
+                        .into_any_element(),
+                );
+            }
+        }
+
         Some(
-            Button::new("office-copy-selection")
-                .ghost()
-                .xsmall()
-                .h(px(24.))
-                .px_2()
-                .rounded(px(6.))
-                .icon(Asset::Copy)
-                .label("复制选中")
-                .tooltip("复制选中文本 (Ctrl+C)")
-                .accessibility_label("复制选中文本")
-                .on_click(cx.listener(|view, _, _, cx| {
-                    view.copy_selected_office_text(cx);
-                })),
+            div()
+                .absolute()
+                .left_3()
+                .right_3()
+                .bottom_3()
+                .flex()
+                .justify_center()
+                .child(div().w_full().max_w(px(380.)).child(card))
+                .into_any_element(),
         )
     }
 
@@ -1261,6 +1803,10 @@ impl FilePreview {
                         return;
                     }
                     let rect = view.page_bounds.get();
+                    view.selecting_text = false;
+                    view.annotation_open = false;
+                    view.annotation_submitting = false;
+                    view.annotation_task = None;
                     let Some((nx, ny)) = point_in_image_normalized(rect, event.position, false)
                     else {
                         if view.text_selection.take().is_some() {
@@ -1269,7 +1815,9 @@ impl FilePreview {
                         return;
                     };
                     if event.click_count >= 3 {
-                        view.select_all_office_text(cx);
+                        if view.select_all_office_text(cx) {
+                            view.open_office_annotation(true, window, cx);
+                        }
                         return;
                     }
                     let Some(layer) = view.current_office_text_layer().cloned() else {
@@ -1293,11 +1841,13 @@ impl FilePreview {
                                 char_idx: span_len,
                             },
                         });
+                        view.open_office_annotation(true, window, cx);
                     } else {
                         view.text_selection = Some(PageTextSelection {
                             anchor: pos,
                             focus: pos,
                         });
+                        view.selecting_text = true;
                     }
                     cx.notify();
                 }),
@@ -1322,7 +1872,7 @@ impl FilePreview {
                     }
                 }),
             )
-            .on_mouse_move(cx.listener(move |view, event: &MouseMoveEvent, _, cx| {
+            .on_mouse_move(cx.listener(move |view, event: &MouseMoveEvent, window, cx| {
                 if let Some((btn, start_pos, start_pan)) = view.pan_drag {
                     if event.pressed_button == Some(btn) {
                         let dx = f32::from(event.position.x - start_pos.x);
@@ -1342,7 +1892,16 @@ impl FilePreview {
                     view.pan_drag = None;
                     cx.notify();
                 }
-                if !selectable || event.pressed_button != Some(MouseButton::Left) {
+                if !selectable || !view.selecting_text {
+                    return;
+                }
+                if event.pressed_button != Some(MouseButton::Left) {
+                    view.selecting_text = false;
+                    if view.selected_office_text().is_some() {
+                        view.open_office_annotation(true, window, cx);
+                    } else if view.text_selection.take().is_some() {
+                        cx.notify();
+                    }
                     return;
                 }
                 let Some(mut sel) = view.text_selection else {
@@ -1365,9 +1924,33 @@ impl FilePreview {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|view, _, _, cx| {
+                cx.listener(|view, _, window, cx| {
                     if view.pan_drag.take().is_some() {
                         cx.notify();
+                    }
+                    if view.selecting_text {
+                        view.selecting_text = false;
+                        if view.selected_office_text().is_some() {
+                            view.open_office_annotation(true, window, cx);
+                        } else if view.text_selection.take().is_some() {
+                            cx.notify();
+                        }
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|view, _, window, cx| {
+                    if view.pan_drag.take().is_some() {
+                        cx.notify();
+                    }
+                    if view.selecting_text {
+                        view.selecting_text = false;
+                        if view.selected_office_text().is_some() {
+                            view.open_office_annotation(true, window, cx);
+                        } else if view.text_selection.take().is_some() {
+                            cx.notify();
+                        }
                     }
                 }),
             )
@@ -1402,7 +1985,7 @@ impl FilePreview {
         on_prev: impl Fn(&mut Self, &mut Context<Self>) + 'static,
         on_next: impl Fn(&mut Self, &mut Context<Self>) + 'static,
         selectable: bool,
-        extra: Option<Button>,
+        extra: Vec<Button>,
         cx: &Context<Self>,
     ) -> Div {
         let prev_btn = Button::new(SharedString::from(format!("{id_prefix}-previous")))
@@ -1462,7 +2045,7 @@ impl FilePreview {
                 }
             },
             false,
-            None,
+            Vec::new(),
             cx,
         )
     }
@@ -1504,7 +2087,7 @@ impl FilePreview {
                 }
             },
             true,
-            self.copy_selection_button(cx),
+            self.office_selection_buttons(cx),
             cx,
         )
     }
@@ -1546,7 +2129,7 @@ impl FilePreview {
                 }
             },
             true,
-            self.copy_selection_button(cx),
+            self.office_selection_buttons(cx),
             cx,
         )
     }
@@ -1617,7 +2200,7 @@ impl FilePreview {
                     .children(tabs),
             )
             .child(self.zoom_controls(true, cx))
-            .children(self.copy_selection_button(cx))
+            .children(self.office_selection_buttons(cx))
     }
 
     fn render_video(&self, video: &VideoPreview, cx: &Context<Self>) -> Div {
@@ -1658,7 +2241,7 @@ impl FilePreview {
             .min_w_0()
             .m_3()
             .rounded(px(10.))
-            .bg(hsla(0., 0., 0.05, 1.))
+            .bg(theme.secondary)
             .border_1()
             .border_color(theme.border)
             .overflow_hidden()
@@ -1896,6 +2479,15 @@ impl FilePreview {
 
 impl Render for FilePreview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.annotation_open {
+            let input = self.ensure_annotation_input(window, cx);
+            if self.annotation_needs_focus {
+                self.annotation_needs_focus = false;
+                window.defer(cx, move |window, cx| {
+                    input.update(cx, |i, cx| i.focus(window, cx));
+                });
+            }
+        }
         let content = col().flex_1().min_h_0().min_w_0().overflow_hidden();
         match &self.content {
             None => content.child(status("正在读取文件…", cx)),
@@ -2032,31 +2624,117 @@ impl Render for FilePreview {
                 if md.trim().is_empty() {
                     content.child(status("未提取到可显示的文本内容", cx))
                 } else {
-                    let state = self
-                        .office_markdown
-                        .get_or_insert_with(|| cx.new(|cx| TextViewState::markdown(&md, cx)))
-                        .clone();
-                    content.child(self.markdown(&state, cx))
+                    let state = if let Some(existing) = &self.office_markdown {
+                        existing.clone()
+                    } else {
+                        let created = cx.new(|cx| TextViewState::markdown(&md, cx));
+                        let sub = cx.observe(&created, |view, state, cx| {
+                            if !view.show_office_text {
+                                return;
+                            }
+                            let s = state.read(cx);
+                            if s.is_selecting() {
+                                return;
+                            }
+                            let selected = s.selected_text();
+                            let trimmed = selected.trim();
+                            if !trimmed.is_empty()
+                                && view.office_text_quote.as_deref() != Some(trimmed)
+                            {
+                                view.office_text_quote = Some(trimmed.to_owned());
+                                view.annotation_open = true;
+                                cx.notify();
+                            }
+                        });
+                        self.office_markdown = Some(created.clone());
+                        self.office_markdown_sub = Some(sub);
+                        created
+                    };
+                    let popover = self.render_office_annotation_popover(false, cx);
+                    let stage = col()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_h_0()
+                                .min_w_0()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|view, _, _, cx| {
+                                        if view.office_text_quote.take().is_some()
+                                            || view.annotation_open
+                                        {
+                                            view.annotation_open = false;
+                                            cx.notify();
+                                        }
+                                    }),
+                                )
+                                .on_mouse_up(
+                                    MouseButton::Left,
+                                    cx.listener(|view, _, window, cx| {
+                                        view.capture_office_text_view_selection(window, cx);
+                                    }),
+                                )
+                                .on_mouse_up_out(
+                                    MouseButton::Left,
+                                    cx.listener(|view, _, window, cx| {
+                                        view.capture_office_text_view_selection(window, cx);
+                                    }),
+                                )
+                                .child(self.markdown(&state, cx)),
+                        )
+                        .children(popover);
+                    content.child(stage)
                 }
             }
-            Some(Ok(Content::Office(OfficePreview::Word(word)))) => content
-                .track_focus(&self.focus)
-                .on_key_down(cx.listener(Self::handle_office_key_down))
-                .on_scroll(cx.listener(Self::handle_preview_wheel))
-                .child(self.zoomable_image(
-                    "Word 页面",
-                    &word.pdf.image,
-                    word.text_layer(),
-                    true,
-                    cx,
-                ))
-                .child(self.word_pager(word, cx)),
-            Some(Ok(Content::Office(OfficePreview::Presentation(deck)))) => content
-                .track_focus(&self.focus)
-                .on_key_down(cx.listener(Self::handle_office_key_down))
-                .on_scroll(cx.listener(Self::handle_preview_wheel))
-                .child(self.zoomable_image("幻灯片", &deck.image, Some(&deck.text_layer), true, cx))
-                .child(self.presentation_pager(deck, cx)),
+            Some(Ok(Content::Office(OfficePreview::Word(word)))) => {
+                let stage = col()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(self.zoomable_image(
+                        "Word 页面",
+                        &word.pdf.image,
+                        word.text_layer(),
+                        true,
+                        cx,
+                    ))
+                    .children(self.render_office_annotation_popover(true, cx));
+                content
+                    .track_focus(&self.focus)
+                    .on_key_down(cx.listener(Self::handle_office_key_down))
+                    .on_scroll(cx.listener(Self::handle_preview_wheel))
+                    .child(stage)
+                    .child(self.word_pager(word, cx))
+            }
+            Some(Ok(Content::Office(OfficePreview::Presentation(deck)))) => {
+                let stage = col()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(self.zoomable_image(
+                        "幻灯片",
+                        &deck.image,
+                        Some(&deck.text_layer),
+                        true,
+                        cx,
+                    ))
+                    .children(self.render_office_annotation_popover(true, cx));
+                content
+                    .track_focus(&self.focus)
+                    .on_key_down(cx.listener(Self::handle_office_key_down))
+                    .on_scroll(cx.listener(Self::handle_preview_wheel))
+                    .child(stage)
+                    .child(self.presentation_pager(deck, cx))
+            }
             Some(Ok(Content::Office(OfficePreview::Spreadsheet(sheet)))) => {
                 let body = match &sheet.image {
                     Some(image) => {
@@ -2065,10 +2743,18 @@ impl Render for FilePreview {
                     None => status("此工作表为空", cx).id("xlsx-empty-sheet"),
                 }
                 .on_scroll(cx.listener(Self::handle_preview_wheel));
+                let stage = col()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(body)
+                    .children(self.render_office_annotation_popover(true, cx));
                 content
                     .track_focus(&self.focus)
                     .on_key_down(cx.listener(Self::handle_office_key_down))
-                    .child(body)
+                    .child(stage)
                     .when(sheet.truncated, |d| {
                         d.child(div().px_3().py_1().child(hint(
                             "表格较大，仅预览前部区域；完整内容请用默认应用打开",
@@ -2326,6 +3012,288 @@ fn preview_language(path: &Path) -> String {
             .extension()
             .map_or(name, |ext| ext.to_string_lossy().to_ascii_lowercase()),
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OfficeAnnotationLocation {
+    badge: String,
+    location: String,
+    summary: String,
+}
+
+const MAX_OFFICE_ANNOTATION_QUOTE_CHARS: usize = 8_000;
+
+fn compact_selection_excerpt(text: &str, max_chars: usize) -> String {
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = normalized.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+fn format_office_annotation_reference(path: &Path, location: &str, selected_text: &str) -> String {
+    let display_path = dunce::simplified(path);
+    let file_name = display_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| display_path.display().to_string());
+    let trimmed = selected_text.trim();
+    let total_chars = trimmed.chars().count();
+    let quote_body = if total_chars > MAX_OFFICE_ANNOTATION_QUOTE_CHARS {
+        let truncated: String = trimmed
+            .chars()
+            .take(MAX_OFFICE_ANNOTATION_QUOTE_CHARS)
+            .collect();
+        format!("{truncated}…（共 {total_chars} 字，已截断）")
+    } else {
+        trimmed.to_owned()
+    };
+
+    let mut lines = vec![format!(
+        "文档标注：「{file_name}」({})",
+        display_path.display()
+    )];
+    if !location.trim().is_empty() {
+        lines.push(format!("位置：{}", location.trim()));
+    }
+    if !quote_body.is_empty() {
+        lines.push("选中文字：".to_owned());
+        for line in quote_body.lines() {
+            if line.is_empty() {
+                lines.push(">".to_owned());
+            } else {
+                lines.push(format!("> {line}"));
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+fn build_office_annotation_context(
+    path: &Path,
+    loc: &OfficeAnnotationLocation,
+    selected_text: &str,
+) -> ContextAttachment {
+    ContextAttachment {
+        label: "文档标注".to_owned(),
+        summary: loc.summary.clone(),
+        content: format_office_annotation_reference(path, &loc.location, selected_text),
+    }
+}
+
+fn hsla_to_rgba_u8(color: Hsla, alpha_override: f32) -> [u8; 4] {
+    let rgba = color.to_rgb();
+    [
+        (rgba.r.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (rgba.g.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (rgba.b.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (alpha_override.clamp(0.0, 1.0) * 255.0).round() as u8,
+    ]
+}
+
+fn crop_office_selection_png(
+    image: &RenderImage,
+    highlight_rects: &[(f32, f32, f32, f32)],
+    highlight_rgba: [u8; 4],
+) -> Option<Vec<u8>> {
+    if highlight_rects.is_empty() {
+        return None;
+    }
+    let sz = image.size(0);
+    let img_w = u32::try_from(sz.width.0).ok()?;
+    let img_h = u32::try_from(sz.height.0).ok()?;
+    if img_w == 0 || img_h == 0 {
+        return None;
+    }
+    let bgra = image.as_bytes(0)?;
+    if bgra.len() < (img_w as usize) * (img_h as usize) * 4 {
+        return None;
+    }
+
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for &(x0, y0, x1, y1) in highlight_rects {
+        if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
+            continue;
+        }
+        let lx = x0.min(x1).clamp(0.0, 1.0);
+        let rx = x0.max(x1).clamp(0.0, 1.0);
+        let ty = y0.min(y1).clamp(0.0, 1.0);
+        let by = y0.max(y1).clamp(0.0, 1.0);
+        if rx <= lx || by <= ty {
+            continue;
+        }
+        min_x = min_x.min(lx);
+        min_y = min_y.min(ty);
+        max_x = max_x.max(rx);
+        max_y = max_y.max(by);
+    }
+    if !min_x.is_finite() || !min_y.is_finite() || max_x <= min_x || max_y <= min_y {
+        return None;
+    }
+
+    let fw = img_w as f32;
+    let fh = img_h as f32;
+    let pad_x = (fw * 0.04).clamp(32.0, 96.0);
+    let pad_y = (fh * 0.035).clamp(28.0, 84.0);
+    let mut x0 = (min_x * fw - pad_x).floor();
+    let mut y0 = (min_y * fh - pad_y).floor();
+    let mut x1 = (max_x * fw + pad_x).ceil();
+    let mut y1 = (max_y * fh + pad_y).ceil();
+
+    let min_crop_w = 240.0_f32.min(fw);
+    let min_crop_h = 100.0_f32.min(fh);
+    if x1 - x0 < min_crop_w {
+        let extra = (min_crop_w - (x1 - x0)) * 0.5;
+        x0 -= extra;
+        x1 += extra;
+    }
+    if y1 - y0 < min_crop_h {
+        let extra = (min_crop_h - (y1 - y0)) * 0.5;
+        y0 -= extra;
+        y1 += extra;
+    }
+    if x0 < 0.0 {
+        x1 = (x1 - x0).min(fw);
+        x0 = 0.0;
+    }
+    if y0 < 0.0 {
+        y1 = (y1 - y0).min(fh);
+        y0 = 0.0;
+    }
+    if x1 > fw {
+        x0 = (x0 - (x1 - fw)).max(0.0);
+        x1 = fw;
+    }
+    if y1 > fh {
+        y0 = (y0 - (y1 - fh)).max(0.0);
+        y1 = fh;
+    }
+
+    let cx0 = (x0.floor().max(0.0) as u32).min(img_w);
+    let cy0 = (y0.floor().max(0.0) as u32).min(img_h);
+    let cx1 = (x1.ceil().max(0.0) as u32).min(img_w);
+    let cy1 = (y1.ceil().max(0.0) as u32).min(img_h);
+    if cx1 <= cx0 || cy1 <= cy0 {
+        return None;
+    }
+
+    let crop_w = cx1 - cx0;
+    let crop_h = cy1 - cy0;
+    let mut rgba = RgbaImage::new(crop_w, crop_h);
+    let raw: &mut [u8] = rgba.as_mut();
+    let stride = img_w as usize * 4;
+    for row_idx in 0..crop_h as usize {
+        let src_row = (cy0 as usize + row_idx) * stride + cx0 as usize * 4;
+        let dst_row = row_idx * crop_w as usize * 4;
+        for col_idx in 0..crop_w as usize {
+            let s = src_row + col_idx * 4;
+            let d = dst_row + col_idx * 4;
+            // RenderImage stores pixels in BGRA order; convert to RGBA for PNG.
+            raw[d] = bgra[s + 2];
+            raw[d + 1] = bgra[s + 1];
+            raw[d + 2] = bgra[s];
+            raw[d + 3] = bgra[s + 3];
+        }
+    }
+
+    let [hr, hg, hb, ha] = highlight_rgba;
+    if ha > 0 {
+        let alpha = f32::from(ha) / 255.0;
+        let inv = 1.0 - alpha;
+        for &(rx0, ry0, rx1, ry1) in highlight_rects {
+            if !rx0.is_finite() || !ry0.is_finite() || !rx1.is_finite() || !ry1.is_finite() {
+                continue;
+            }
+            let px0 = ((rx0.min(rx1).clamp(0.0, 1.0) * fw).floor() as u32)
+                .clamp(cx0, cx1)
+                - cx0;
+            let py0 = ((ry0.min(ry1).clamp(0.0, 1.0) * fh).floor() as u32)
+                .clamp(cy0, cy1)
+                - cy0;
+            let px1 = ((rx0.max(rx1).clamp(0.0, 1.0) * fw).ceil() as u32)
+                .clamp(cx0, cx1)
+                - cx0;
+            let py1 = ((ry0.max(ry1).clamp(0.0, 1.0) * fh).ceil() as u32)
+                .clamp(cy0, cy1)
+                - cy0;
+            for py in py0..py1 {
+                let row_base = py as usize * crop_w as usize * 4;
+                for px in px0..px1 {
+                    let idx = row_base + px as usize * 4;
+                    raw[idx] = (f32::from(raw[idx]) * inv + f32::from(hr) * alpha).round() as u8;
+                    raw[idx + 1] =
+                        (f32::from(raw[idx + 1]) * inv + f32::from(hg) * alpha).round() as u8;
+                    raw[idx + 2] =
+                        (f32::from(raw[idx + 2]) * inv + f32::from(hb) * alpha).round() as u8;
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let encoder = PngEncoder::new(Cursor::new(&mut out));
+    encoder
+        .write_image(
+            rgba.as_raw(),
+            crop_w,
+            crop_h,
+            image::ExtendedColorType::Rgba8,
+        )
+        .ok()?;
+    Some(out)
+}
+
+fn compute_annotation_popover_position(
+    stage_w: f32,
+    stage_h: f32,
+    sel_rect: (f32, f32, f32, f32),
+    pop_w: f32,
+    pop_h: f32,
+) -> (f32, f32) {
+    const MARGIN: f32 = 8.0;
+    const GAP: f32 = 10.0;
+    let (sl, st, sr, sb) = sel_rect;
+    let max_left = (stage_w - pop_w - MARGIN).max(MARGIN);
+    let max_top = (stage_h - pop_h - MARGIN).max(MARGIN);
+
+    let candidates = [
+        // Below selection (preferred for text lines)
+        (sl, sb + GAP),
+        // Above selection
+        (sl, st - pop_h - GAP),
+        // Right of selection
+        (sr + GAP, st),
+        // Left of selection
+        (sl - pop_w - GAP, st),
+    ];
+
+    let overflow = |(left, top): (f32, f32)| -> f32 {
+        (MARGIN - left).max(0.0)
+            + (MARGIN - top).max(0.0)
+            + (left + pop_w - (stage_w - MARGIN)).max(0.0)
+            + (top + pop_h - (stage_h - MARGIN)).max(0.0)
+    };
+
+    let mut best = candidates[0];
+    let mut best_score = overflow(best);
+    for cand in &candidates[1..] {
+        let score = overflow(*cand);
+        if score + 0.5 < best_score {
+            best = *cand;
+            best_score = score;
+        }
+    }
+
+    (
+        best.0.clamp(MARGIN, max_left),
+        best.1.clamp(MARGIN, max_top),
+    )
 }
 
 fn status(label: &'static str, cx: &App) -> Div {
@@ -2588,5 +3556,112 @@ mod tests {
             ),
             -1
         );
+    }
+
+    #[test]
+    fn office_annotation_context_formats_location_and_multiline_quote() {
+        use super::{
+            OfficeAnnotationLocation, build_office_annotation_context, compact_selection_excerpt,
+        };
+        use std::path::Path;
+
+        let path = Path::new(r"D:\docs\需求方案.docx");
+        let loc = OfficeAnnotationLocation {
+            badge: "Word · 第 2 页".into(),
+            location: "第 2 页 / 共 5 页".into(),
+            summary: "需求方案.docx · 第 2 页".into(),
+        };
+        let ctx = build_office_annotation_context(path, &loc, "第一行内容\n\n第二行内容");
+        assert_eq!(ctx.label, "文档标注");
+        assert_eq!(ctx.summary, "需求方案.docx · 第 2 页");
+        assert!(ctx.content.contains("文档标注：「需求方案.docx」"));
+        assert!(ctx.content.contains("位置：第 2 页 / 共 5 页"));
+        assert!(
+            ctx.content
+                .contains("选中文字：\n> 第一行内容\n>\n> 第二行内容"),
+            "unexpected content:\n{}",
+            ctx.content
+        );
+
+        assert_eq!(
+            compact_selection_excerpt("  第一行\n  第二行  ", 20),
+            "第一行 第二行"
+        );
+        assert_eq!(compact_selection_excerpt("一二三四五六", 4), "一二三四…");
+    }
+
+    #[test]
+    fn crop_office_selection_png_converts_bgra_crops_with_padding_and_highlights() {
+        use super::crop_office_selection_png;
+        use gpui::RenderImage;
+        use image::{Frame, Rgba, RgbaImage};
+
+        // Create a 400x300 BGRA RenderImage filled with solid RGB(240, 200, 100) => BGRA(100, 200, 240, 255).
+        let mut bgra = RgbaImage::new(400, 300);
+        for p in bgra.pixels_mut() {
+            *p = Rgba([100, 200, 240, 255]);
+        }
+        let render_img = RenderImage::new([Frame::new(bgra)]);
+
+        // Empty rects returns None.
+        assert!(crop_office_selection_png(&render_img, &[], [100, 100, 255, 80]).is_none());
+
+        // Select a center region [0.4..0.6] x [0.4..0.5] => pixels (160..240, 120..150).
+        let png = crop_office_selection_png(&render_img, &[(0.4, 0.4, 0.6, 0.5)], [0, 0, 255, 128])
+            .expect("cropped png");
+        let decoded = image::load_from_memory(&png).unwrap().to_rgba8();
+        assert!(
+            decoded.width() >= 240 && decoded.width() <= 400,
+            "width={}",
+            decoded.width()
+        );
+        assert!(
+            decoded.height() >= 100 && decoded.height() <= 300,
+            "height={}",
+            decoded.height()
+        );
+        // Corner pixel outside the highlighted text rect should keep original RGBA(240, 200, 100, 255).
+        assert_eq!(*decoded.get_pixel(0, 0), Rgba([240, 200, 100, 255]));
+        // Center pixel inside the highlighted text rect should be blended toward blue (R drops, B rises).
+        let mid = *decoded.get_pixel(decoded.width() / 2, decoded.height() / 2);
+        assert!(mid[0] < 160 && mid[2] > 160, "mid pixel = {mid:?}");
+    }
+
+    #[test]
+    fn annotation_popover_positions_below_above_and_clamps_inside_stage() {
+        use super::compute_annotation_popover_position;
+
+        // Selection near top-left: fits below selection.
+        let (x, y) = compute_annotation_popover_position(
+            500.0,
+            600.0,
+            (40.0, 50.0, 200.0, 80.0),
+            300.0,
+            100.0,
+        );
+        assert!((x - 40.0).abs() < 0.01);
+        assert!((y - 90.0).abs() < 0.01);
+
+        // Selection near bottom: flips above selection.
+        let (x, y) = compute_annotation_popover_position(
+            500.0,
+            600.0,
+            (40.0, 520.0, 200.0, 550.0),
+            300.0,
+            100.0,
+        );
+        assert!((x - 40.0).abs() < 0.01);
+        assert!((y - 410.0).abs() < 0.01);
+
+        // Full-page selection (Ctrl+A): clamped cleanly inside stage bounds.
+        let (x, y) = compute_annotation_popover_position(
+            360.0,
+            400.0,
+            (0.0, 0.0, 360.0, 400.0),
+            320.0,
+            100.0,
+        );
+        assert!(x >= 8.0 && x + 320.0 <= 352.0);
+        assert!(y >= 8.0 && y + 100.0 <= 392.0);
     }
 }

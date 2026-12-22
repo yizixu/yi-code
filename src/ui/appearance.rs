@@ -345,9 +345,9 @@ impl Surfaces {
             accent_edge: accent.opacity(if dark { 0.25 } else { 0.24 }),
             inset: glass(0xebecf7ba, 0x0b0e1f78),
             composer: if dark {
-                Hsla::from(rgba(0xdce3ff12)).blend(accent.opacity(0.06))
+                Hsla::from(rgba(0x181c33d8)).blend(accent.opacity(0.04))
             } else {
-                Hsla::from(rgba(0xffffffa8)).blend(accent.opacity(0.03))
+                Hsla::from(rgba(0xffffffdc)).blend(accent.opacity(0.02))
             },
             card: if dark {
                 rgba(0x1b1f38c8).into()

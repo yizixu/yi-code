@@ -1655,7 +1655,16 @@ impl Workspace {
             BrowserShortcut::ZoomOut => self.adjust_browser_zoom(-1, cx),
             BrowserShortcut::ZoomReset => self.adjust_browser_zoom(0, cx),
             BrowserShortcut::ToggleLeftSidebar => self.click(Click::ToggleLeftSidebar, window, cx),
+            BrowserShortcut::ToggleRightSidebarExpand => {
+                if !self.settings.open
+                    && !self.form.as_ref().is_some_and(Form::is_modal)
+                    && !self.is_processing()
+                {
+                    self.click(Click::ToggleRightSidebarExpand, window, cx);
+                }
+            }
             BrowserShortcut::FocusSearch => {
+                self.panels.expanded = false;
                 self.left_sidebar_open = true;
                 self.sidebar_search.focus_handle(cx).focus(window, cx);
                 cx.notify();
@@ -2477,25 +2486,14 @@ impl Workspace {
             .flex_1()
             .min_h_0()
             .min_w_0()
-            .px(px(SIDE_PANEL_INSET))
-            .pt(px(10.))
-            .pb_3()
-            .child(
-                col()
-                    .flex_1()
-                    .min_h_0()
-                    .min_w_0()
-                    .rounded(px(12.))
-                    .border_1()
-                    .border_color(surfaces.line)
-                    .overflow_hidden()
-                    .bg(cx.theme().background)
-                    .child(tab_bar)
-                    .child(toolbar)
-                    .children(bookmarks_bar)
-                    .child(viewport)
-                    .child(status_bar),
-            )
+            .rounded(PANE_RADIUS - px(1.))
+            .overflow_hidden()
+            .bg(cx.theme().background)
+            .child(tab_bar)
+            .child(toolbar)
+            .children(bookmarks_bar)
+            .child(viewport)
+            .child(status_bar)
     }
 
     fn browser_tab_bar(
@@ -2552,22 +2550,22 @@ impl Workspace {
                 icon: drag_sort::GhostIcon::Asset(icon),
                 icon_color: Some(cx.theme().ring),
                 size: None,
-                max_height: Some(px(26.)),
-                radius: px(7.),
+                max_height: Some(px(32.)),
+                radius: px(10.),
                 compact: true,
                 frosted,
             };
 
             let tab_el = row()
                 .id(SharedString::from(format!("browser-tab-{id}")))
-                .h(px(26.))
-                .max_w(px(164.))
-                .px_2()
+                .h(px(32.))
+                .max_w(px(176.))
+                .px_2p5()
                 .gap_1p5()
                 .flex_shrink_0()
-                .rounded(px(7.))
+                .rounded(px(10.))
                 .border_1()
-                .text_xs()
+                .text_size(rems(0.8125))
                 .cursor_pointer()
                 .when(selected, |d| {
                     d.bg(surfaces.tint)
@@ -2625,7 +2623,7 @@ impl Workspace {
                         .into_any_element()
                 } else {
                     Icon::new(icon)
-                        .with_size(px(12.))
+                        .with_size(px(14.))
                         .flex_shrink_0()
                         .text_color(icon_color)
                         .into_any_element()
@@ -2635,12 +2633,12 @@ impl Workspace {
                     Button::new(SharedString::from(format!("close-browser-tab-{id}")))
                         .ghost()
                         .xsmall()
-                        .size(px(16.))
+                        .size(px(18.))
                         .flex_shrink_0()
                         .rounded(px(4.))
                         .icon(
                             Icon::new(IconName::Close)
-                                .with_size(px(10.))
+                                .with_size(px(11.))
                                 .text_color(surfaces.mut_fg),
                         )
                         .tooltip("关闭标签（Ctrl+W）")
@@ -2653,7 +2651,7 @@ impl Workspace {
             tab_els.push(drag_sort::wrap_animated_tab(
                 tab_el,
                 motion,
-                px(7.),
+                px(10.),
                 false,
                 cx,
             ));
@@ -2668,14 +2666,16 @@ impl Workspace {
         let tab_scroll = self.browser.tab_scroll.clone();
 
         row()
-            .h(px(36.))
+            .h(STRIP_HEIGHT)
+            .w_full()
+            .min_w_0()
             .flex_shrink_0()
-            .gap_1()
-            .px_2()
-            .rounded_t(px(11.))
+            .gap_1p5()
+            .px_3()
+            .rounded_t(PANE_RADIUS - px(1.))
             .bg(cx.theme().secondary)
             .border_b_1()
-            .border_color(cx.theme().border)
+            .border_color(surfaces.line)
             .on_children_prepainted(cx.processor(move |s, _, window, cx| {
                 let viewport_px =
                     f32::from(s.browser.tab_scroll.bounds().size.width).round() as i32;
@@ -2775,17 +2775,18 @@ impl Workspace {
             .child(
                 Button::new("new-browser-tab")
                     .ghost()
-                    .xsmall()
-                    .size(px(24.))
+                    .small()
+                    .size(px(30.))
                     .flex_shrink_0()
-                    .rounded(px(6.))
-                    .icon(Icon::new(Asset::Plus).with_size(px(14.)))
+                    .rounded(px(8.))
+                    .icon(Asset::Plus)
                     .tooltip("新建标签页（Ctrl+T）")
                     .accessibility_label("新建标签页")
                     .on_click(cx.listener(|s, _, w, cx| {
                         s.new_browser_tab(None, w, cx);
                     })),
             )
+            .child(self.panel_expand_button("browser-panel-expand", 30., 8., surfaces, cx))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2826,7 +2827,7 @@ impl Workspace {
         row()
             .h(px(38.))
             .flex_shrink_0()
-            .px_2()
+            .px_3()
             .gap_1()
             .bg(cx.theme().secondary.opacity(0.65))
             .border_b_1()
@@ -3120,7 +3121,7 @@ impl Workspace {
                 row()
                     .id("browser-bookmarks-strip")
                     .size_full()
-                    .px_2()
+                    .px_3()
                     .gap_1()
                     .overflow_x_scroll()
                     .track_scroll(&self.browser.bookmarks_scroll)
@@ -3596,8 +3597,9 @@ impl Workspace {
         row()
             .h(px(26.))
             .flex_shrink_0()
-            .px_2()
+            .px_3()
             .gap_1()
+            .rounded_b(PANE_RADIUS - px(1.))
             .bg(cx.theme().secondary)
             .border_t_1()
             .border_color(cx.theme().border)

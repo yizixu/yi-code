@@ -112,6 +112,7 @@ struct GroupSidebarStatus {
 fn summarize_group_sidebar_status(
     approval: bool,
     question: bool,
+    failed: bool,
     running: usize,
     queued: usize,
     unread_completed: bool,
@@ -140,6 +141,11 @@ fn summarize_group_sidebar_status(
         GroupSidebarStatus {
             icon: Some(SessionStatus::Queued),
             badge: Some("排队中".to_owned()),
+        }
+    } else if failed {
+        GroupSidebarStatus {
+            icon: Some(SessionStatus::Failed),
+            badge: Some("回复异常".to_owned()),
         }
     } else if unread_completed {
         GroupSidebarStatus {
@@ -324,6 +330,7 @@ impl Workspace {
             let selected = self.view.library.selected_group() == Some(group_id);
             let mut approval = false;
             let mut question = false;
+            let mut failed = false;
             let mut running = 0usize;
             let mut queued = 0usize;
             let mut unread_completed = false;
@@ -334,6 +341,9 @@ impl Workspace {
                     }
                     if !chat.questions.is_empty() {
                         question = true;
+                    }
+                    if chat.error.is_some() || chat.queue_error.is_some() {
+                        failed = true;
                     }
                     if !selected && chat.unread_completed_at.is_some() {
                         unread_completed = true;
@@ -348,6 +358,7 @@ impl Workspace {
             let sidebar_status = summarize_group_sidebar_status(
                 approval,
                 question,
+                failed,
                 running,
                 queued,
                 unread_completed,
@@ -380,6 +391,7 @@ impl Workspace {
             };
             let right_badge_color = match sidebar_status.icon {
                 Some(SessionStatus::Approval | SessionStatus::Question) => surfaces.warning,
+                Some(SessionStatus::Failed) => surfaces.negative,
                 Some(SessionStatus::Running) => cx.theme().ring,
                 _ => surfaces.sub,
             };
@@ -1435,22 +1447,42 @@ impl Workspace {
                         .on_click(cx.listener(|s, _, w, cx| s.send_group_input(w, cx))),
                 )
         };
+        let group_dark = cx.theme().is_dark();
+        let group_ring = cx.theme().ring;
+        let group_focus = if self.groups.input.focus_handle(cx).is_focused(window) {
+            1.0_f32
+        } else {
+            0.0_f32
+        };
+        let group_radius = px(18.);
         col()
             .id("group-composer")
+            .relative()
             .flex_shrink_0()
             .px_3p5()
             .pt_3()
             .pb_2p5()
             .gap_2()
-            .rounded(px(18.))
-            .bg(surfaces.composer)
+            .rounded(group_radius)
+            .bg(composer_surface_bg(&surfaces, group_dark))
             .border_1()
-            .border_color(if self.groups.input.focus_handle(cx).is_focused(window) {
-                cx.theme().ring
-            } else {
-                surfaces.accent_edge
-            })
-            .shadow(Surfaces::pane_shadow(cx))
+            .border_color(composer_glass_border(
+                &surfaces,
+                group_ring,
+                group_focus,
+                group_dark,
+            ))
+            .shadow(effects::composer_glass_shadows(
+                Surfaces::pane_shadow(cx),
+                group_focus,
+                group_dark,
+            ))
+            .child(effects::glass_rim(
+                group_ring,
+                group_radius,
+                group_focus,
+                group_dark,
+            ))
             .child(
                 self.composer_input(cx)
                     .capture_action(cx.listener(
@@ -1581,25 +1613,28 @@ mod tests {
 
     #[test]
     fn sidebar_status_prioritizes_pending_running_queued_and_unread() {
-        let s = summarize_group_sidebar_status(true, true, 2, 1, true);
+        let s = summarize_group_sidebar_status(true, true, true, 2, 1, true);
         assert!(s.icon == Some(SessionStatus::Approval) && s.badge.as_deref() == Some("待审批"));
 
-        let s = summarize_group_sidebar_status(false, true, 1, 0, false);
+        let s = summarize_group_sidebar_status(false, true, true, 1, 0, false);
         assert!(s.icon == Some(SessionStatus::Question) && s.badge.as_deref() == Some("待回答"));
 
-        let s = summarize_group_sidebar_status(false, false, 1, 0, false);
+        let s = summarize_group_sidebar_status(false, false, true, 1, 0, false);
         assert!(s.icon == Some(SessionStatus::Running) && s.badge.as_deref() == Some("回复中"));
 
-        let s = summarize_group_sidebar_status(false, false, 1, 1, false);
+        let s = summarize_group_sidebar_status(false, false, false, 1, 1, false);
         assert!(s.icon == Some(SessionStatus::Running) && s.badge.as_deref() == Some("1 回复中"));
 
-        let s = summarize_group_sidebar_status(false, false, 0, 1, false);
+        let s = summarize_group_sidebar_status(false, false, false, 0, 1, false);
         assert!(s.icon == Some(SessionStatus::Queued) && s.badge.as_deref() == Some("排队中"));
 
-        let s = summarize_group_sidebar_status(false, false, 0, 0, true);
+        let s = summarize_group_sidebar_status(false, false, true, 0, 0, true);
+        assert!(s.icon == Some(SessionStatus::Failed) && s.badge.as_deref() == Some("回复异常"));
+
+        let s = summarize_group_sidebar_status(false, false, false, 0, 0, true);
         assert!(s.icon == Some(SessionStatus::Unread) && s.badge.is_none());
 
-        let s = summarize_group_sidebar_status(false, false, 0, 0, false);
+        let s = summarize_group_sidebar_status(false, false, false, 0, 0, false);
         assert!(s.icon.is_none() && s.badge.is_none());
     }
 

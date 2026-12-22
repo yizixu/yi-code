@@ -24,6 +24,20 @@ impl BotEditor {
             TextareaState::new(window, cx)
                 .placeholder("例如：你是我的私人工作秘书，擅长整理周报、追踪待办和润色邮件。回答精炼直接，重要事项先给结论。")
         });
+        cx.subscribe_in(&prompt, window, |_, input, event: &InputEvent, w, cx| {
+            if matches!(
+                event,
+                InputEvent::PressEnter {
+                    secondary: false,
+                    ..
+                }
+            ) {
+                input.update(cx, |input, cx| {
+                    super::acp_chat::composer::continue_markdown_list_on_enter(input, w, cx);
+                });
+            }
+        })
+        .detach();
         let model =
             cx.new(|cx| InputState::new(window, cx).placeholder("留空跟随全局设置，或输入模型 ID"));
         cx.observe(&model, |_, _, cx| cx.notify()).detach();

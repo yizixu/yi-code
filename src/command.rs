@@ -121,8 +121,12 @@ pub fn npm_global_prefix() -> Result<PathBuf> {
     Ok(prefix)
 }
 
+pub fn codex_npm_package_dir(prefix: &Path) -> PathBuf {
+    prefix.join("node_modules/@openai/codex")
+}
+
 pub fn codex_npm_entry(prefix: &Path) -> PathBuf {
-    prefix.join("node_modules/@openai/codex/bin/codex.js")
+    codex_npm_package_dir(prefix).join("bin/codex.js")
 }
 
 pub fn codex_npm_prefix() -> Result<PathBuf> {
@@ -138,6 +142,10 @@ pub fn codex_npm_prefix() -> Result<PathBuf> {
         "找不到 Codex 的 npm 入口"
     );
     Ok(prefix)
+}
+
+pub fn opencode_npm_package_dir(prefix: &Path) -> PathBuf {
+    prefix.join("node_modules/opencode-ai")
 }
 
 pub fn opencode_npm_entries(prefix: &Path) -> [PathBuf; 3] {
@@ -241,16 +249,47 @@ pub fn codebuddy_command() -> Result<Command> {
     bail!("未发现 CodeBuddy CLI")
 }
 
+pub const PI_NPM_PACKAGE: &str = "@earendil-works/pi-coding-agent";
+pub const PI_LEGACY_NPM_PACKAGE: &str = "@mariozechner/pi-coding-agent";
+
 pub fn pi_npm_package_dir(prefix: &Path) -> PathBuf {
-    prefix.join("node_modules/@mariozechner/pi-coding-agent")
+    let primary = prefix.join("node_modules/@earendil-works/pi-coding-agent");
+    if primary.join("package.json").is_file() {
+        return primary;
+    }
+    let legacy = prefix.join("node_modules/@mariozechner/pi-coding-agent");
+    if legacy.join("package.json").is_file() {
+        return legacy;
+    }
+    primary
 }
 
 pub fn pi_npm_entry(prefix: &Path) -> PathBuf {
-    pi_npm_package_dir(prefix).join("dist/cli.js")
+    let primary = prefix.join("node_modules/@earendil-works/pi-coding-agent");
+    for candidate in [
+        primary.join("dist/bundle/cli.js"),
+        primary.join("dist/cli.js"),
+    ] {
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    let legacy = prefix.join("node_modules/@mariozechner/pi-coding-agent/dist/cli.js");
+    if legacy.is_file() {
+        return legacy;
+    }
+    primary.join("dist/bundle/cli.js")
 }
 
 pub fn pi_npm_package_healthy(prefix: &Path) -> bool {
-    pi_npm_entry(prefix).is_file() && pi_npm_package_dir(prefix).join("package.json").is_file()
+    let primary = prefix.join("node_modules/@earendil-works/pi-coding-agent");
+    if primary.join("package.json").is_file()
+        && (primary.join("dist/bundle/cli.js").is_file() || primary.join("dist/cli.js").is_file())
+    {
+        return true;
+    }
+    let legacy = prefix.join("node_modules/@mariozechner/pi-coding-agent");
+    legacy.join("package.json").is_file() && legacy.join("dist/cli.js").is_file()
 }
 
 pub fn pi_npm_prefix() -> Result<PathBuf> {

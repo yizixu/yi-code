@@ -20,6 +20,8 @@ pub enum Installation {
 pub struct Status {
     pub installation: Installation,
     #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
     pub signed_in: Option<bool>,
     #[serde(default)]
     pub identity: Option<Identity>,
@@ -100,6 +102,7 @@ impl Status {
     fn new(installation: Installation) -> Self {
         Self {
             installation,
+            version: None,
             signed_in: None,
             identity: None,
             plan: None,
@@ -259,6 +262,7 @@ impl Status {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Install,
+    Update,
     Uninstall,
     Login,
     Logout,
@@ -268,9 +272,101 @@ impl Action {
     pub fn label(self) -> &'static str {
         match self {
             Self::Install => "安装",
+            Self::Update => "更新",
             Self::Uninstall => "卸载",
             Self::Login => "登录",
             Self::Logout => "注销",
+        }
+    }
+}
+
+pub fn npm_package_name(agent: Agent) -> Option<&'static str> {
+    match agent {
+        Agent::AntigravityChat => None,
+        Agent::CodexChat => Some("@openai/codex"),
+        Agent::OpenCodeChat => Some("opencode-ai"),
+        Agent::CodeBuddyChat => Some("@tencent-ai/codebuddy-code"),
+        Agent::PiChat => Some(command::PI_NPM_PACKAGE),
+    }
+}
+
+pub fn format_version_tag(version: &str) -> String {
+    format!("v{}", crate::updater::trim_v(version))
+}
+
+pub fn is_newer_version(latest: &str, current: &str) -> bool {
+    crate::updater::compare_versions(latest, current) == std::cmp::Ordering::Greater
+}
+
+pub fn local_version(agent: Agent) -> Option<String> {
+    match agent {
+        Agent::AntigravityChat => {
+            let installed = antigravity::installed().ok()?;
+            probe_cli_version(command::command(&installed.path))
+        }
+        Agent::CodexChat => {
+            if command::executable("codex.exe").is_ok() {
+                command::codex_command().ok().and_then(probe_cli_version)
+            } else {
+                command::codex_npm_prefix()
+                    .ok()
+                    .and_then(|prefix| {
+                        read_npm_package_version(&command::codex_npm_package_dir(&prefix))
+                    })
+                    .or_else(|| command::codex_command().ok().and_then(probe_cli_version))
+            }
+        }
+        Agent::OpenCodeChat => {
+            if command::executable("opencode.exe").is_ok() {
+                command::opencode_command().ok().and_then(probe_cli_version)
+            } else {
+                command::opencode_npm_prefix()
+                    .ok()
+                    .and_then(|prefix| {
+                        read_npm_package_version(&command::opencode_npm_package_dir(&prefix))
+                    })
+                    .or_else(|| command::opencode_command().ok().and_then(probe_cli_version))
+            }
+        }
+        Agent::CodeBuddyChat => {
+            if command::executable("codebuddy.exe").is_ok() {
+                command::codebuddy_command()
+                    .ok()
+                    .and_then(probe_cli_version)
+            } else {
+                command::codebuddy_npm_prefix()
+                    .ok()
+                    .and_then(|prefix| {
+                        read_npm_package_version(&command::codebuddy_npm_package_dir(&prefix))
+                    })
+                    .or_else(|| {
+                        command::codebuddy_command()
+                            .ok()
+                            .and_then(probe_cli_version)
+                    })
+            }
+        }
+        Agent::PiChat => {
+            if command::executable("pi.exe").is_ok() {
+                command::pi_command().ok().and_then(probe_cli_version)
+            } else {
+                command::pi_npm_prefix()
+                    .ok()
+                    .and_then(|prefix| {
+                        read_npm_package_version(&command::pi_npm_package_dir(&prefix))
+                    })
+                    .or_else(|| command::pi_command().ok().and_then(probe_cli_version))
+            }
+        }
+    }
+}
+
+pub fn check_latest_version(agent: Agent) -> Result<String> {
+    match agent {
+        Agent::AntigravityChat => antigravity::latest_version(),
+        _ => {
+            let package = npm_package_name(agent).context("该供应商不支持自动版本检测")?;
+            npm_latest_version(package)
         }
     }
 }
@@ -286,6 +382,7 @@ pub fn status(agent: Agent) -> Status {
                 return Status::new(Installation::Missing);
             };
             let mut status = Status::new(installation);
+            status.version = local_version(Agent::CodexChat);
             if let Ok((account, limits)) = codex_chat::probe_account() {
                 status.read_codex(&account, limits.as_ref());
             }
@@ -302,7 +399,7 @@ pub fn status(agent: Agent) -> Status {
             else {
                 return status;
             };
-            let output = |args: [&str; 2]| {
+            let output = |args: &[&str]| {
                 let mut cmd = tokio::process::Command::from(command::command(&installed.path));
                 cmd.args(args).stdin(Stdio::null()).kill_on_drop(true);
                 runtime.block_on(async {
@@ -312,7 +409,12 @@ pub fn status(agent: Agent) -> Status {
                         .ok()
                 })
             };
-            if let Some(login) = output(["login", "--status"]) {
+            if let Some(version_out) = output(&["--version"])
+                && version_out.status.success()
+            {
+                status.version = extract_semver(&String::from_utf8_lossy(&version_out.stdout));
+            }
+            if let Some(login) = output(&["login", "--status"]) {
                 status.signed_in = match login.status.code() {
                     Some(0) => Some(true),
                     Some(1) => Some(false),
@@ -323,7 +425,7 @@ pub fn status(agent: Agent) -> Status {
                         .split_whitespace()
                         .find(|word| word.contains('@'))
                         .map(|email| Identity::Email(email.to_owned()));
-                    if let Some(usage) = output(["usage", "--json"])
+                    if let Some(usage) = output(&["usage", "--json"])
                         && usage.status.success()
                         && let Ok(result) = serde_json::from_slice(&usage.stdout)
                     {
@@ -344,14 +446,29 @@ pub fn perform(agent: Agent, action: Action) -> Result<()> {
         (Agent::CodexChat, Action::Install) => {
             npm_package("install", &command::npm_global_prefix()?, "@openai/codex")
         }
+        (Agent::CodexChat, Action::Update) => update_npm_provider(
+            agent,
+            "codex.exe",
+            command::codex_npm_prefix().ok(),
+            "@openai/codex",
+            None,
+        ),
         (Agent::CodexChat, Action::Uninstall) => {
             npm_package("uninstall", &command::codex_npm_prefix()?, "@openai/codex")
         }
         (Agent::AntigravityChat, Action::Install) => antigravity::install(),
+        (Agent::AntigravityChat, Action::Update) => antigravity::update(),
         (Agent::AntigravityChat, Action::Uninstall) => antigravity::uninstall(),
         (Agent::OpenCodeChat, Action::Install) => {
             npm_package("install", &command::npm_global_prefix()?, "opencode-ai")
         }
+        (Agent::OpenCodeChat, Action::Update) => update_npm_provider(
+            agent,
+            "opencode.exe",
+            command::opencode_npm_prefix().ok(),
+            "opencode-ai",
+            None,
+        ),
         (Agent::OpenCodeChat, Action::Uninstall) => {
             npm_package("uninstall", &command::opencode_npm_prefix()?, "opencode-ai")
         }
@@ -360,21 +477,45 @@ pub fn perform(agent: Agent, action: Action) -> Result<()> {
             &command::npm_global_prefix()?,
             "@tencent-ai/codebuddy-code",
         ),
+        (Agent::CodeBuddyChat, Action::Update) => update_npm_provider(
+            agent,
+            "codebuddy.exe",
+            command::codebuddy_npm_prefix().ok(),
+            "@tencent-ai/codebuddy-code",
+            None,
+        ),
         (Agent::CodeBuddyChat, Action::Uninstall) => npm_package(
             "uninstall",
             &command::codebuddy_npm_prefix()?,
             "@tencent-ai/codebuddy-code",
         ),
-        (Agent::PiChat, Action::Install) => npm_package(
-            "install",
-            &command::npm_global_prefix()?,
-            "@mariozechner/pi-coding-agent",
+        (Agent::PiChat, Action::Install) => {
+            let prefix = command::npm_global_prefix()?;
+            remove_legacy_pi_if_present(&prefix);
+            npm_package("install", &prefix, command::PI_NPM_PACKAGE)
+        }
+        (Agent::PiChat, Action::Update) => update_npm_provider(
+            agent,
+            "pi.exe",
+            command::pi_npm_prefix().ok(),
+            command::PI_NPM_PACKAGE,
+            Some(command::PI_LEGACY_NPM_PACKAGE),
         ),
-        (Agent::PiChat, Action::Uninstall) => npm_package(
-            "uninstall",
-            &command::pi_npm_prefix()?,
-            "@mariozechner/pi-coding-agent",
-        ),
+        (Agent::PiChat, Action::Uninstall) => {
+            let prefix = command::pi_npm_prefix()?;
+            let mut removed = false;
+            for pkg in [command::PI_NPM_PACKAGE, command::PI_LEGACY_NPM_PACKAGE] {
+                let dir = prefix.join("node_modules").join(pkg);
+                if dir.exists() {
+                    npm_package("uninstall", &prefix, pkg)?;
+                    removed = true;
+                }
+            }
+            if !removed {
+                npm_package("uninstall", &prefix, command::PI_NPM_PACKAGE)?;
+            }
+            Ok(())
+        }
         (Agent::CodexChat, Action::Login | Action::Logout) => {
             authenticate(&mut command::codex_command()?, action)
         }
@@ -401,6 +542,84 @@ pub fn perform(agent: Agent, action: Action) -> Result<()> {
             authenticate_in_console(agent, cmd, action)
         }
     }
+}
+
+fn remove_legacy_pi_if_present(prefix: &std::path::Path) {
+    let legacy_dir = prefix
+        .join("node_modules")
+        .join(command::PI_LEGACY_NPM_PACKAGE);
+    if legacy_dir.exists() {
+        let _ = npm_package("uninstall", prefix, command::PI_LEGACY_NPM_PACKAGE);
+    }
+}
+
+fn update_npm_provider(
+    agent: Agent,
+    external_exe: &str,
+    existing_prefix: Option<std::path::PathBuf>,
+    package: &str,
+    legacy_package: Option<&str>,
+) -> Result<()> {
+    ensure!(
+        command::executable(external_exe).is_err(),
+        "检测到外部安装的 {} CLI，请通过原安装渠道更新",
+        agent.name()
+    );
+    let prefix = match existing_prefix {
+        Some(prefix) => prefix,
+        None => command::npm_global_prefix()?,
+    };
+    if let Some(legacy) = legacy_package {
+        let legacy_dir = prefix.join("node_modules").join(legacy);
+        if legacy_dir.exists() {
+            let _ = npm_package("uninstall", &prefix, legacy);
+        }
+    }
+    let spec = format!("{package}@latest");
+    npm_package("install", &prefix, &spec)
+}
+
+fn npm_latest_version(package: &str) -> Result<String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("无法初始化版本检查运行时")?;
+    let mut cmd = command::npm_command()?;
+    cmd.args([
+        "view",
+        package,
+        "version",
+        "--loglevel=error",
+        "--no-update-notifier",
+    ]);
+    let mut async_cmd = tokio::process::Command::from(cmd);
+    async_cmd.stdin(Stdio::null()).kill_on_drop(true);
+    let output = runtime
+        .block_on(async { tokio::time::timeout(Duration::from_secs(20), async_cmd.output()).await })
+        .map_err(|_| anyhow::anyhow!("检查 {package} 最新版本超时，请检查网络或 npm 镜像源"))?
+        .with_context(|| format!("无法运行 npm 查询 {package} 版本"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let cause = stderr
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("npm 查询失败");
+        anyhow::bail!("查询 {package} 最新版本失败：{cause}");
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stdout
+        .lines()
+        .rev()
+        .find_map(extract_semver)
+        .or_else(|| extract_semver(&stdout))
+        .with_context(|| format!("无法解析 {package} 返回的版本号：{}", stdout.trim()))
+}
+
+fn read_npm_package_version(package_dir: &std::path::Path) -> Option<String> {
+    let json = command::read_json::<Value>(&package_dir.join("package.json")).ok()?;
+    let raw = json.get("version").and_then(Value::as_str)?;
+    extract_semver(raw)
 }
 
 fn npm_package(verb: &str, prefix: &std::path::Path, package: &str) -> Result<()> {
@@ -432,19 +651,27 @@ fn probe_cli_version(mut cmd: Command) -> Option<String> {
     if !output.status.success() {
         return None;
     }
-    extract_version_label(&String::from_utf8_lossy(&output.stdout))
+    extract_semver(&String::from_utf8_lossy(&output.stdout))
 }
 
-fn extract_version_label(raw: &str) -> Option<String> {
+fn extract_semver(raw: &str) -> Option<String> {
     for token in raw.split_whitespace() {
-        let cleaned =
-            token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-');
-        let bare = cleaned.strip_prefix('v').unwrap_or(cleaned);
+        let cleaned = token
+            .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-' && c != '+');
+        let bare = cleaned
+            .strip_prefix('v')
+            .or_else(|| cleaned.strip_prefix('V'))
+            .unwrap_or(cleaned);
         if bare.chars().next().is_some_and(|c| c.is_ascii_digit()) && bare.contains('.') {
-            return Some(format!("v{bare}"));
+            return Some(bare.to_owned());
         }
     }
     None
+}
+
+#[cfg(test)]
+fn extract_version_label(raw: &str) -> Option<String> {
+    extract_semver(raw).map(|v| format_version_tag(&v))
 }
 
 fn count_opencode_auth_providers(auth_json: &Value) -> usize {
@@ -467,9 +694,7 @@ fn probe_opencode() -> Status {
         return Status::new(Installation::Missing);
     };
     let mut status = Status::new(installation);
-    if let Ok(cmd) = command::opencode_command() {
-        status.plan = probe_cli_version(cmd);
-    }
+    status.version = local_version(Agent::OpenCodeChat);
     let home = std::env::var_os("USERPROFILE").map(std::path::PathBuf::from);
     let appdata = std::env::var_os("APPDATA").map(std::path::PathBuf::from);
     let auth_candidates = [
@@ -598,9 +823,7 @@ fn probe_codebuddy() -> Status {
         return Status::new(Installation::Missing);
     };
     let mut status = Status::new(installation);
-    if let Ok(cmd) = command::codebuddy_command() {
-        status.plan = probe_cli_version(cmd);
-    }
+    status.version = local_version(Agent::CodeBuddyChat);
     if ["CODEBUDDY_API_KEY", "CODEBUDDY_AUTH_TOKEN"]
         .iter()
         .any(|key| std::env::var(key).is_ok_and(|val| !val.trim().is_empty()))
@@ -694,9 +917,7 @@ fn probe_pi() -> Status {
         return Status::new(Installation::Missing);
     };
     let mut status = Status::new(installation);
-    if let Ok(cmd) = command::pi_command() {
-        status.plan = probe_cli_version(cmd);
-    }
+    status.version = local_version(Agent::PiChat);
     let dir = pi_agent_dir();
     let auth_count = dir
         .as_ref()
@@ -838,7 +1059,7 @@ fn authenticate_in_console(agent: Agent, cmd: Command, action: Action) -> Result
                 signed_in == Some(false)
                     && (initial_signed_in != Some(false) || mtime != initial_mtime)
             }
-            Action::Install | Action::Uninstall => false,
+            Action::Install | Action::Update | Action::Uninstall => false,
         }
     })
     .context("无法打开终端窗口完成供应商认证")?;
@@ -863,7 +1084,7 @@ fn authenticate_in_console(agent: Agent, cmd: Command, action: Action) -> Result
                 return Ok(());
             }
         }
-        Action::Install | Action::Uninstall => {}
+        Action::Install | Action::Update | Action::Uninstall => {}
     }
     anyhow::bail!(
         "供应商未完成{}（{}）",
@@ -1033,6 +1254,29 @@ mod tests {
             }
         });
         assert_eq!(count_pi_custom_providers(&pi_models), 2);
+
+        assert_eq!(
+            extract_semver("codex-cli 0.179.0\n").as_deref(),
+            Some("0.179.0")
+        );
+        assert_eq!(extract_semver("1.6.1\n").as_deref(), Some("1.6.1"));
+        assert_eq!(format_version_tag("v1.6.1"), "v1.6.1");
+        assert_eq!(format_version_tag("1.6.1"), "v1.6.1");
+        assert!(is_newer_version("2.191.3", "2.191.1"));
+        assert!(is_newer_version("v1.11.0", "0.73.1"));
+        assert!(!is_newer_version("1.6.1", "v1.6.1"));
+        assert!(!is_newer_version("1.6.0", "1.6.1"));
+
+        let pkg_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            pkg_dir.path().join("package.json"),
+            br#"{"name":"demo","version":"2.191.1"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read_npm_package_version(pkg_dir.path()).as_deref(),
+            Some("2.191.1")
+        );
     }
 
     #[test]

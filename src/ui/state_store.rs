@@ -464,6 +464,7 @@ mod tests {
         let snapshot = super::CachedProviderQuota {
             status: crate::providers::Status {
                 installation: crate::providers::Installation::Managed,
+                version: Some("0.179.0".into()),
                 signed_in: Some(true),
                 identity: Some(crate::providers::Identity::Email("dev@example.com".into())),
                 plan: Some("ChatGPT Plus".into()),

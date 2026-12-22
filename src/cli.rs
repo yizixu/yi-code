@@ -1059,7 +1059,7 @@ pub enum Provider {
     Enable { agent: ProviderName },
     /// 停用供应商
     Disable { agent: ProviderName },
-    /// 在界面中开始安装、卸载、登录或注销
+    /// 在界面中开始安装、更新、卸载、登录或注销
     Manage {
         agent: ProviderName,
         operation: ProviderOperation,
@@ -1069,6 +1069,7 @@ pub enum Provider {
 #[derive(Clone, Copy, ValueEnum, Serialize, Deserialize)]
 pub enum ProviderOperation {
     Install,
+    Update,
     Uninstall,
     Login,
     Logout,

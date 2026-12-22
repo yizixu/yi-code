@@ -123,6 +123,20 @@ impl ScheduleEditor {
                 .auto_grow(3, 8)
                 .placeholder("定时触发时发送给智能体、Bot 或群聊的任务指令…")
         });
+        cx.subscribe_in(&prompt, window, |_, input, event: &InputEvent, w, cx| {
+            if matches!(
+                event,
+                InputEvent::PressEnter {
+                    secondary: false,
+                    ..
+                }
+            ) {
+                input.update(cx, |input, cx| {
+                    super::acp_chat::composer::continue_markdown_list_on_enter(input, w, cx);
+                });
+            }
+        })
+        .detach();
         for input in [&once_at, &interval_minutes, &time_hhmm, &cron_expr, &model] {
             cx.observe(input, |_, _, cx| cx.notify()).detach();
         }

@@ -2422,7 +2422,7 @@ fn render_prompt_markdown(
         .line_height(rems(1.5))
         .text_color(surfaces.soft)
         .child(crate::ui::appearance::markdown_accent(
-            TextView::markdown(id, text)
+            TextView::markdown(id, super::transcript::delimit_bare_urls(&text).into_owned())
                 .markdown_extensions(crate::ui::math::extensions())
                 .style(
                     TextViewStyle::default()

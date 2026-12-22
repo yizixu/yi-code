@@ -463,6 +463,7 @@ impl Workspace {
                 self.form = None;
                 self.form_backdrop = None;
                 self.settings.open = false;
+                self.panels.expanded = false;
                 self.run(Command::SelectGroup(Some(group_id)), cx);
                 if changed {
                     cx.notify();
@@ -602,9 +603,7 @@ impl Workspace {
                         .absolute()
                         .top(px(5.))
                         .right(px(5.))
-                        .size(px(6.))
-                        .rounded_full()
-                        .bg(dot_color),
+                        .child(effects::pulse_beacon("left-notices-beacon", dot_color, 6.)),
                 )
             })
     }

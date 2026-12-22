@@ -1,8 +1,8 @@
 use super::{
-    file_preview::{FilePreview, OpenPreview},
+    file_preview::{AnnotateSelection, FilePreview, OpenPreview},
     *,
 };
-use crate::file_preview;
+use crate::{attachment::ContextAttachment, file_preview};
 use gpui::component::{
     menu::{ContextMenuExt, PopupMenu},
     scroll::{ScrollableElement, ScrollableMask},
@@ -44,10 +44,23 @@ struct FilePreviewTabReveal {
     epoch: u64,
 }
 
+pub(super) enum FileTreeEvent {
+    ToggleExpand,
+    AnnotateSelection {
+        preview: WeakEntity<FilePreview>,
+        context: ContextAttachment,
+        comment: String,
+        screenshot_png: Option<Vec<u8>>,
+    },
+}
+
+impl EventEmitter<FileTreeEvent> for FileTree {}
+
 pub(super) struct FileTree {
     root: Arc<Path>,
     directories: HashMap<Arc<Path>, Directory>,
     expanded: HashSet<Arc<Path>>,
+    pub(super) panel_expanded: bool,
     rows: Vec<(usize, FileRow)>,
     scroll: UniformListScrollHandle,
     tab_scroll: ScrollHandle,
@@ -70,6 +83,7 @@ impl FileTree {
             root: root.into(),
             directories: HashMap::new(),
             expanded: HashSet::new(),
+            panel_expanded: false,
             rows: Vec::new(),
             scroll: UniformListScrollHandle::default(),
             tab_scroll: ScrollHandle::new(),
@@ -179,6 +193,15 @@ impl FileTree {
         cx.observe(&preview, |_, _, cx| cx.notify()).detach();
         cx.subscribe(&preview, |tree, _, OpenPreview(path), cx| {
             tree.open_preview(path.as_path().into(), None, cx);
+        })
+        .detach();
+        cx.subscribe(&preview, |_, preview, event: &AnnotateSelection, cx| {
+            cx.emit(FileTreeEvent::AnnotateSelection {
+                preview: preview.downgrade(),
+                context: event.context.clone(),
+                comment: event.comment.clone(),
+                screenshot_png: event.screenshot_png.clone(),
+            });
         })
         .detach();
         self.previews.push(PreviewTab { id, path, preview });
@@ -357,21 +380,21 @@ impl FileTree {
                     surfaces.sub
                 }),
                 size: None,
-                max_height: Some(px(26.)),
-                radius: px(7.),
+                max_height: Some(px(32.)),
+                radius: px(10.),
                 compact: true,
                 frosted: false,
             };
             let dirty = tab.preview.read(cx).is_dirty();
             let tab_el = row()
                 .id(SharedString::from(format!("file-preview-tab-{id}")))
-                .h(px(26.))
-                .px_2()
+                .h(px(32.))
+                .px_2p5()
                 .gap_1p5()
                 .flex_shrink_0()
-                .rounded(px(7.))
+                .rounded(px(10.))
                 .border_1()
-                .text_xs()
+                .text_size(rems(0.8125))
                 .cursor_pointer()
                 .when(selected, |d| {
                     d.bg(surfaces.tint)
@@ -448,7 +471,7 @@ impl FileTree {
                 })
                 .child(
                     Icon::new(IconName::FileText)
-                        .with_size(px(12.))
+                        .with_size(px(14.))
                         .flex_shrink_0()
                         .text_color(if selected {
                             cx.theme().ring
@@ -470,11 +493,11 @@ impl FileTree {
                     Button::new(SharedString::from(format!("close-file-preview-tab-{id}")))
                         .ghost()
                         .xsmall()
-                        .size(px(16.))
+                        .size(px(18.))
                         .rounded(px(4.))
                         .icon(
                             Icon::new(IconName::Close)
-                                .with_size(px(10.))
+                                .with_size(px(11.))
                                 .text_color(surfaces.mut_fg),
                         )
                         .tooltip("关闭此预览标签")
@@ -487,21 +510,23 @@ impl FileTree {
             tab_els.push(drag_sort::wrap_animated_tab(
                 tab_el,
                 motion,
-                px(7.),
+                px(10.),
                 false,
                 cx,
             ));
         }
 
         row()
-            .h(px(36.))
+            .h(STRIP_HEIGHT)
+            .w_full()
+            .min_w_0()
             .flex_shrink_0()
-            .gap_1()
-            .px_2p5()
+            .gap_1p5()
+            .px_3()
             .rounded_t(PANE_RADIUS - px(1.))
             .bg(cx.theme().secondary)
             .border_b_1()
-            .border_color(cx.theme().border)
+            .border_color(surfaces.line)
             .on_children_prepainted(cx.processor(move |tree, _, window, cx| {
                 let viewport_px = f32::from(tree.tab_scroll.bounds().size.width).round() as i32;
                 let current = FilePreviewTabReveal {
@@ -536,10 +561,10 @@ impl FileTree {
             .child(
                 Button::new("back-to-file-tree")
                     .ghost()
-                    .xsmall()
-                    .size(px(26.))
+                    .small()
+                    .size(px(30.))
                     .flex_shrink_0()
-                    .rounded(px(7.))
+                    .rounded(px(8.))
                     .border_1()
                     .border_color(if viewing_tree {
                         surfaces.accent_edge
@@ -549,7 +574,7 @@ impl FileTree {
                     .when(viewing_tree, |b| b.bg(surfaces.tint))
                     .icon(
                         Icon::new(gpui::assets::IconName::FolderTree)
-                            .with_size(px(14.))
+                            .with_size(px(15.))
                             .text_color(if viewing_tree {
                                 cx.theme().ring
                             } else {
@@ -627,10 +652,10 @@ impl FileTree {
                     .child(
                         Button::new("preview-file-menu")
                             .ghost()
-                            .xsmall()
-                            .size(px(24.))
+                            .small()
+                            .size(px(30.))
                             .flex_shrink_0()
-                            .rounded(px(6.))
+                            .rounded(px(8.))
                             .icon(gpui::assets::IconName::Ellipsis)
                             .tooltip("文件操作")
                             .accessibility_label("文件操作")
@@ -639,6 +664,19 @@ impl FileTree {
                             }),
                     )
             })
+            .child(
+                side_panels::render_panel_expand_button(
+                    "file-preview-panel-expand",
+                    self.panel_expanded,
+                    30.,
+                    8.,
+                    &surfaces,
+                    cx,
+                )
+                .on_click(cx.listener(|_, _, _, cx| {
+                    cx.emit(FileTreeEvent::ToggleExpand);
+                })),
+            )
     }
 
     fn render_preview(&self, tab: &PreviewTab, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -677,6 +715,8 @@ impl Render for FileTree {
         .min_h_0()
         .min_w_0();
 
+        let surfaces = Surfaces::new(cx);
+        let show_root_expand = self.previews.is_empty();
         col()
             .flex_1()
             .min_h_0()
@@ -710,7 +750,22 @@ impl Render for FileTree {
                         Icon::new(gpui::assets::IconName::FolderTree)
                             .with_size(px(15.))
                             .text_color(cx.theme().ring),
-                    ),
+                    )
+                    .when(show_root_expand, |r| {
+                        r.child(
+                            side_panels::render_panel_expand_button(
+                                "file-tree-panel-expand",
+                                self.panel_expanded,
+                                26.,
+                                7.,
+                                &surfaces,
+                                cx,
+                            )
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.emit(FileTreeEvent::ToggleExpand);
+                            })),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -1073,6 +1128,51 @@ fn path_tooltip(path: &Path) -> impl Fn(&mut Window, &mut App) -> AnyView + use<
     move |window, cx| Tooltip::new(path.clone()).build(window, cx)
 }
 
+pub(super) fn file_name_sort_key(name: &str) -> Vec<u8> {
+    use windows::{
+        Win32::{
+            Foundation::LPARAM,
+            Globalization::{
+                LCMAP_SORTKEY, LCMapStringEx, NORM_IGNORECASE, SORT_DIGITSASNUMBERS,
+            },
+        },
+        core::PCWSTR,
+    };
+
+    if name.is_empty() {
+        return Vec::new();
+    }
+    let wide: Vec<u16> = name.encode_utf16().collect();
+    let flags = LCMAP_SORTKEY | NORM_IGNORECASE.0 | SORT_DIGITSASNUMBERS.0;
+    // SAFETY: `wide` is a valid UTF-16 slice; passing `None` queries the sort-key size in bytes.
+    let byte_len =
+        unsafe { LCMapStringEx(PCWSTR::null(), flags, &wide, None, None, None, LPARAM(0)) };
+    if byte_len <= 0 {
+        return name.to_lowercase().into_bytes();
+    }
+    let byte_len = byte_len as usize;
+    // `LCMapStringEx` in the `windows` crate passes `dest.len()` as `cchDest`,
+    // which Win32 interprets as a byte count when `LCMAP_SORTKEY` is set.
+    let mut dest = vec![0u16; byte_len];
+    // SAFETY: `dest` has `byte_len * 2 >= byte_len` writable bytes and `dest.len() == byte_len`.
+    let written = unsafe {
+        LCMapStringEx(
+            PCWSTR::null(),
+            flags,
+            &wide,
+            Some(&mut dest),
+            None,
+            None,
+            LPARAM(0),
+        )
+    };
+    if written <= 0 || written as usize > byte_len {
+        return name.to_lowercase().into_bytes();
+    }
+    // SAFETY: `LCMapStringEx` initialized the first `written` bytes of `dest`.
+    unsafe { std::slice::from_raw_parts(dest.as_ptr().cast::<u8>(), written as usize) }.to_vec()
+}
+
 fn read_entries(path: &Path) -> std::io::Result<Vec<Entry>> {
     let mut entries = Vec::new();
     for entry in fs::read_dir(path)? {
@@ -1082,8 +1182,9 @@ fn read_entries(path: &Path) -> std::io::Result<Vec<Entry>> {
         // 目录链接仍然显示，展开时只遍历真实目录。
         let directory = is_dir && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0;
         let name = entry.file_name().to_string_lossy().into_owned();
+        let sort_key = file_name_sort_key(&name);
         entries.push((
-            name.to_lowercase(),
+            sort_key,
             Entry {
                 path: entry.path().into(),
                 name: name.into(),
@@ -1092,10 +1193,11 @@ fn read_entries(path: &Path) -> std::io::Result<Vec<Entry>> {
             },
         ));
     }
-    entries.sort_unstable_by(|(a_name, a), (b_name, b)| {
+    entries.sort_unstable_by(|(a_key, a), (b_key, b)| {
         b.directory
             .cmp(&a.directory)
-            .then_with(|| a_name.cmp(b_name))
+            .then_with(|| a_key.cmp(b_key))
+            .then_with(|| a.name.cmp(&b.name))
             .then_with(|| a.path.cmp(&b.path))
     });
     Ok(entries.into_iter().map(|(_, entry)| entry).collect())
@@ -1158,10 +1260,105 @@ fn preview_tab_titles(paths: &[&Path]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{FileRow, FileTree, preview_tab_titles, same_file_path};
+    use super::{
+        FileRow, FileTree, file_name_sort_key, preview_tab_titles, read_entries, same_file_path,
+    };
     use crate::file_preview;
     use gpui::{ClipboardEntry, VisualTestContext};
     use std::{fs, path::Path};
+
+    #[test]
+    fn read_entries_matches_windows_explorer_natural_sort() {
+        let root = tempfile::tempdir().unwrap();
+        for dir in ["dir10", "dir2", "dir1"] {
+            fs::create_dir(root.path().join(dir)).unwrap();
+        }
+        let files = [
+            "球幕沉浸式空间技术研发项目-项目目标-20261222-V10.pptx",
+            "球幕沉浸式空间技术研发项目-项目目标-20261222-V16.pptx",
+            "球幕沉浸式空间技术研发项目-项目目标-20261222-V2.pptx",
+            "球幕沉浸式空间技术研发项目-项目目标-20261222-V9.pptx",
+            "球幕沉浸式空间技术研发项目-项目目标-20261222.pptx",
+            "球幕沉浸式空间技术研发项目-立项报告-20261222-V3.pptx",
+            "球幕沉浸式空间技术研发项目-立项报告-20261222-V2.pptx",
+            "球幕沉浸式空间技术研发项目-立项报告-20261222.pptx",
+            "球幕沉浸式空间技术研发项目-立项报告-20261221.pptx",
+            "球幕沉浸式空间运维智能体项目-立项报告-20261217.pptx",
+            "AI运维智能体.xlsx",
+        ];
+        for file in files {
+            fs::write(root.path().join(file), b"").unwrap();
+        }
+
+        let names: Vec<String> = read_entries(root.path())
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.name.to_string())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "dir1",
+                "dir2",
+                "dir10",
+                "AI运维智能体.xlsx",
+                "球幕沉浸式空间技术研发项目-立项报告-20261221.pptx",
+                "球幕沉浸式空间技术研发项目-立项报告-20261222.pptx",
+                "球幕沉浸式空间技术研发项目-立项报告-20261222-V2.pptx",
+                "球幕沉浸式空间技术研发项目-立项报告-20261222-V3.pptx",
+                "球幕沉浸式空间技术研发项目-项目目标-20261222.pptx",
+                "球幕沉浸式空间技术研发项目-项目目标-20261222-V2.pptx",
+                "球幕沉浸式空间技术研发项目-项目目标-20261222-V9.pptx",
+                "球幕沉浸式空间技术研发项目-项目目标-20261222-V10.pptx",
+                "球幕沉浸式空间技术研发项目-项目目标-20261222-V16.pptx",
+                "球幕沉浸式空间运维智能体项目-立项报告-20261217.pptx",
+            ]
+        );
+    }
+
+    #[test]
+    fn file_name_sort_key_matches_str_cmp_logical_w() {
+        use windows::{Win32::UI::Shell::StrCmpLogicalW, core::PCWSTR};
+
+        let samples = [
+            "",
+            ".git",
+            ".gitignore",
+            "_init.rs",
+            "00.txt",
+            "0.txt",
+            "01.txt",
+            "1.txt",
+            "2.txt",
+            "10.txt",
+            "a.txt",
+            "a-2.txt",
+            "a-10.txt",
+            "a_1.txt",
+            "foo.txt",
+            "foo (1).txt",
+            "foo (2).txt",
+            "foo (10).txt",
+            "立项报告-20261222.pptx",
+            "立项报告-20261222-V2.pptx",
+            "立项报告-20261222-V10.pptx",
+            "项目目标-20261222.pptx",
+            "啊.txt",
+            "中.txt",
+        ];
+        for a in samples {
+            let a_key = file_name_sort_key(a);
+            let a_wide: Vec<u16> = a.encode_utf16().chain(std::iter::once(0)).collect();
+            for b in samples {
+                let b_key = file_name_sort_key(b);
+                let b_wide: Vec<u16> = b.encode_utf16().chain(std::iter::once(0)).collect();
+                let expected = unsafe {
+                    StrCmpLogicalW(PCWSTR(a_wide.as_ptr()), PCWSTR(b_wide.as_ptr())).cmp(&0)
+                };
+                assert_eq!(a_key.cmp(&b_key), expected, "mismatch comparing {a:?} vs {b:?}");
+            }
+        }
+    }
 
     #[test]
     fn preview_tab_titles_disambiguate_duplicate_filenames() {

@@ -254,6 +254,7 @@ struct CachedTool {
 fn static_interrupted_label(text: &str) -> &'static str {
     match text {
         "本轮已取消" => "本轮已取消",
+        "网络中断，结果待核对" => "网络中断，结果待核对",
         "请求失败，结果待核对" => "请求失败，结果待核对",
         "连接已断开，结果待核对" => "连接已断开，结果待核对",
         _ => "已中断",
@@ -369,12 +370,23 @@ fn estimate_tool_payload_bytes(tool: &Tool, cap: usize) -> usize {
 
 impl From<CachedTool> for Tool {
     fn from(tool: CachedTool) -> Self {
+        let interrupted = tool
+            .interrupted
+            .as_deref()
+            .map(static_interrupted_label)
+            .or_else(|| {
+                matches!(
+                    tool.status,
+                    ToolCallStatus::Pending | ToolCallStatus::InProgress
+                )
+                .then_some("已中断")
+            });
         Self {
             title: tool.title,
             kind: tool.kind,
             name: tool.name,
             status: tool.status,
-            interrupted: tool.interrupted.as_deref().map(static_interrupted_label),
+            interrupted,
             expanded: false,
             input: tool.input,
             locations: tool.locations,

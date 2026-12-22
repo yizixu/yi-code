@@ -490,6 +490,7 @@ impl Workspace {
                     })),
             )
             .child(self.review_actions(workspace_id, cx))
+            .child(self.panel_expand_button("review-panel-expand", 26., 7., surfaces, cx))
     }
 
     fn review_branch_button(

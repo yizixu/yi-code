@@ -73,6 +73,7 @@ impl SideTab {
 pub(super) struct SidePanels {
     active: Option<SideTab>,
     pub(super) open: bool,
+    pub(super) expanded: bool,
     pub(super) file_scroll: UniformListScrollHandle,
     pub(super) files: Option<Entity<FileTree>>,
     pub(super) review_draft: String,
@@ -89,6 +90,7 @@ impl SidePanels {
     pub(super) fn close(&mut self, tab: SideTab) {
         if self.active == Some(tab) {
             self.open = false;
+            self.expanded = false;
         }
     }
 }
@@ -102,6 +104,31 @@ impl Workspace {
                 let fallback = SideTab::default_for(&self.view);
                 fallback.can_open(&self.view).then_some(fallback)
             })
+    }
+
+    pub(super) fn is_right_sidebar_expanded(&self) -> bool {
+        self.panels.open && self.panels.expanded && self.active_side_tab().is_some()
+    }
+
+    pub(super) fn panel_expand_button(
+        &self,
+        id: impl Into<ElementId>,
+        size: f32,
+        radius: f32,
+        surfaces: &Surfaces,
+        cx: &Context<Self>,
+    ) -> Button {
+        render_panel_expand_button(
+            id,
+            self.is_right_sidebar_expanded(),
+            size,
+            radius,
+            surfaces,
+            cx,
+        )
+        .on_click(cx.listener(|s, _, w, cx| {
+            s.click(Click::ToggleRightSidebarExpand, w, cx);
+        }))
     }
 
     pub(super) fn right_activity_bar(&self, cx: &mut Context<Self>) -> Div {
@@ -206,15 +233,12 @@ impl Workspace {
                         })),
                 )
                 .when_some(dot_color, |d, color| {
-                    d.child(
-                        div()
-                            .absolute()
-                            .top(px(5.))
-                            .right(px(5.))
-                            .size(px(6.))
-                            .rounded_full()
-                            .bg(color),
-                    )
+                    let badge = if tab == SideTab::SideChat {
+                        effects::pulse_beacon(("right-tab-beacon", tab as usize), color, 6.)
+                    } else {
+                        div().size(px(6.)).rounded_full().bg(color)
+                    };
+                    d.child(div().absolute().top(px(5.)).right(px(5.)).child(badge))
                 })
                 .when(tab == SideTab::SideChat && count > 0, |d| {
                     d.child(
@@ -256,6 +280,16 @@ impl Workspace {
             .children(buttons)
     }
 
+    pub(super) fn right_sidebar_bg(&self, surfaces: &Surfaces) -> Hsla {
+        if self.active_side_tab() == Some(SideTab::SideChat)
+            && self.active_side_chat_session().is_some()
+        {
+            surfaces.content
+        } else {
+            surfaces.sidebar
+        }
+    }
+
     pub(super) fn right_sidebar(
         &self,
         width: f32,
@@ -292,9 +326,65 @@ impl Workspace {
     }
 }
 
+pub(super) fn render_panel_expand_button(
+    id: impl Into<ElementId>,
+    expanded: bool,
+    size: f32,
+    radius: f32,
+    surfaces: &Surfaces,
+    cx: &App,
+) -> Button {
+    let label = if expanded {
+        "退出铺满"
+    } else {
+        "铺满应用宽度"
+    };
+    let tip = if expanded {
+        "退出铺满（Ctrl+Shift+M）"
+    } else {
+        "铺满应用宽度（Ctrl+Shift+M）"
+    };
+    let icon_size = if size >= 30. { 15. } else { 14. };
+    Button::new(id)
+        .ghost()
+        .small()
+        .size(px(size))
+        .px_0()
+        .flex_shrink_0()
+        .rounded(px(radius))
+        .cursor_pointer()
+        .border_1()
+        .border_color(if expanded {
+            surfaces.accent_edge
+        } else {
+            transparent_black()
+        })
+        .when(expanded, |b| b.bg(surfaces.tint))
+        .icon(
+            Icon::new(if expanded {
+                Asset::Minimize2
+            } else {
+                Asset::Maximize2
+            })
+            .with_size(px(icon_size))
+            .text_color(if expanded {
+                cx.theme().ring
+            } else {
+                surfaces.soft
+            }),
+        )
+        .tooltip(tip)
+        .accessibility_label(label)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{SidePanels, SideTab};
+    use crate::{
+        agent::Agent,
+        ui::{View, Workspace},
+    };
+    use std::path::PathBuf;
 
     #[::core::prelude::v1::test]
     fn side_panels_select_and_close_tracks_active_tab() {
@@ -310,9 +400,11 @@ mod tests {
         panels.close(SideTab::Files);
         assert!(panels.open);
 
-        // Closing the active tab collapses the drawer.
+        // Closing the active tab collapses the drawer and exits full-width mode.
+        panels.expanded = true;
         panels.close(SideTab::Terminal);
         assert!(!panels.open);
+        assert!(!panels.expanded);
     }
 
     #[::core::prelude::v1::test]
@@ -324,5 +416,95 @@ mod tests {
         view.work_dir = Some(PathBuf::from(r"D:\code\yi-code"));
         assert!(SideTab::Browser.can_open(&view));
         assert!(SideTab::Files.can_open(&view));
+    }
+
+    #[gpui::test]
+    fn right_sidebar_expand_shortcut_works_across_panels_and_restores(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::store::Store;
+        use gpui::Focusable as _;
+
+        cx.update(|cx| {
+            gpui::init(cx);
+            crate::ui::init(cx);
+        });
+        let root = tempfile::tempdir().unwrap();
+        let unavailable = root.path().join("no-backend");
+        std::fs::write(&unavailable, []).unwrap();
+        let mut store = Store::open(root.path().join("library")).unwrap();
+        store.new_session(0, 0, Agent::AntigravityChat).unwrap();
+        let work_dir = root.path().to_path_buf();
+        let (workspace, cx) = cx.add_window_view(|w, cx| {
+            let mut ws = Workspace::new(unavailable, w, cx);
+            ws.error = None;
+            ws.view.library = store.library;
+            ws.view.work_dir = Some(work_dir);
+            ws.view.is_git = true;
+            ws.left_sidebar_open = true;
+            ws.panels.open = false;
+            ws.sidebar_search.focus_handle(cx).focus(w, cx);
+            ws
+        });
+
+        // Pressing Ctrl+Shift+M from inside an input opens and expands the right sidebar.
+        cx.simulate_keystrokes("ctrl-shift-m");
+        cx.run_until_parked();
+        workspace.read_with(cx, |ws, _| {
+            assert!(ws.panels.open);
+            assert!(ws.is_right_sidebar_expanded());
+            assert_eq!(ws.active_side_tab(), Some(SideTab::Files));
+            assert!(ws.left_sidebar_open);
+        });
+
+        // Switching across any right panel keeps full-width mode active.
+        for (shortcut, expected) in [
+            ("ctrl-2", SideTab::Review),
+            ("ctrl-3", SideTab::Terminal),
+            ("ctrl-4", SideTab::SideChat),
+            ("ctrl-5", SideTab::Browser),
+        ] {
+            cx.simulate_keystrokes(shortcut);
+            cx.run_until_parked();
+            workspace.read_with(cx, |ws, _| {
+                assert!(ws.panels.open);
+                assert!(ws.is_right_sidebar_expanded());
+                assert_eq!(ws.active_side_tab(), Some(expected));
+            });
+        }
+
+        // Pressing Ctrl+Shift+M again restores split layout while keeping the active panel open.
+        cx.simulate_keystrokes("ctrl-shift-m");
+        cx.run_until_parked();
+        workspace.read_with(cx, |ws, _| {
+            assert!(ws.panels.open);
+            assert!(!ws.is_right_sidebar_expanded());
+            assert_eq!(ws.active_side_tab(), Some(SideTab::Browser));
+            assert!(ws.left_sidebar_open);
+        });
+
+        // Re-expanding and pressing Ctrl+B exits full-width and shows the left sidebar.
+        cx.simulate_keystrokes("ctrl-shift-m");
+        cx.run_until_parked();
+        workspace.read_with(cx, |ws, _| assert!(ws.is_right_sidebar_expanded()));
+        cx.simulate_keystrokes("ctrl-b");
+        cx.run_until_parked();
+        workspace.read_with(cx, |ws, _| {
+            assert!(ws.panels.open);
+            assert!(!ws.is_right_sidebar_expanded());
+            assert!(ws.left_sidebar_open);
+        });
+
+        // Re-expanding and closing the active panel via its tab shortcut collapses and clears expanded.
+        cx.simulate_keystrokes("ctrl-shift-m");
+        cx.run_until_parked();
+        workspace.read_with(cx, |ws, _| assert!(ws.is_right_sidebar_expanded()));
+        cx.simulate_keystrokes("ctrl-5");
+        cx.run_until_parked();
+        workspace.read_with(cx, |ws, _| {
+            assert!(!ws.panels.open);
+            assert!(!ws.is_right_sidebar_expanded());
+            assert!(!ws.panels.expanded);
+        });
     }
 }

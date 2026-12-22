@@ -419,17 +419,53 @@ impl Workspace {
                     .text_color(if all_done { accent } else { surfaces.sub })
                     .child(
                         div()
+                            .relative()
                             .w(px(60.))
                             .h(px(4.))
                             .rounded_full()
-                            .overflow_hidden()
                             .bg(surfaces.line)
                             .child(
                                 div()
+                                    .relative()
                                     .h_full()
                                     .rounded_full()
                                     .bg(accent)
-                                    .w(relative(stats.progress_ratio())),
+                                    .when(all_done, |bar| {
+                                        bar.child(effects::progress_sheen(
+                                            SharedString::from(format!("plan-sheen-done-{slug}")),
+                                            gpui::white(),
+                                            true,
+                                        ))
+                                    })
+                                    .when(
+                                        stats.in_progress > 0 && !all_done && stats.completed > 0,
+                                        |bar| {
+                                            bar.child(effects::progress_sheen(
+                                                SharedString::from(format!(
+                                                    "plan-sheen-live-{slug}"
+                                                )),
+                                                gpui::white().opacity(0.9),
+                                                false,
+                                            ))
+                                        },
+                                    )
+                                    .with_spring(
+                                        SharedString::from(format!("plan-progress-{slug}")),
+                                        SpringAnimation::new(SpringConfig::new(240.0, 28.0, 1.0))
+                                            .to(stats.progress_ratio())
+                                            .with_epsilon(0.002),
+                                        |bar, ratio| bar.w(relative(ratio.clamp(0., 1.))),
+                                    ),
+                            )
+                            .when(
+                                stats.in_progress > 0 && !all_done && stats.completed == 0,
+                                |track| {
+                                    track.child(effects::progress_sheen(
+                                        SharedString::from(format!("plan-sheen-track-{slug}")),
+                                        accent.opacity(0.7),
+                                        false,
+                                    ))
+                                },
                             ),
                     )
                     .child(pill_text)
@@ -731,7 +767,7 @@ impl Workspace {
         });
 
         Some(
-            composer_panel(&surfaces)
+            composer_panel(&surfaces, cx)
                 .id(SharedString::from(format!("task-plan-card-{slug}")))
                 .role(Role::Group)
                 .aria_label("任务计划")
@@ -756,7 +792,7 @@ fn render_plan_markdown(
         .line_height(rems(1.5))
         .text_color(surfaces.soft)
         .child(crate::ui::appearance::markdown_accent(
-            TextView::markdown(id, text)
+            TextView::markdown(id, super::transcript::delimit_bare_urls(&text).into_owned())
                 .markdown_extensions(crate::ui::math::extensions())
                 .style(
                     TextViewStyle::default()

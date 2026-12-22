@@ -1267,29 +1267,51 @@ impl Workspace {
             return col()
                 .track_focus(&self.terminal.focus)
                 .flex_1()
-                .justify_center()
-                .items_center()
-                .gap_2()
-                .child(hint(
-                    if self.view.work_dir.is_some() {
-                        "当前没有打开的终端"
-                    } else {
-                        "选择可用的项目目录后打开终端"
-                    },
-                    cx,
-                ))
-                .when(self.view.work_dir.is_some(), |d| {
-                    d.child(
-                        Button::new("start-side-terminal")
-                            .small()
-                            .primary()
-                            .icon(Asset::Plus)
-                            .label("新建终端")
-                            .on_click(cx.listener(|s, _, w, cx| {
-                                s.spawn_side_terminal_tab(w, cx);
-                            })),
-                    )
-                });
+                .min_h_0()
+                .min_w_0()
+                .child(
+                    row()
+                        .h(STRIP_HEIGHT)
+                        .w_full()
+                        .flex_shrink_0()
+                        .px_3()
+                        .justify_end()
+                        .items_center()
+                        .child(self.panel_expand_button(
+                            "terminal-empty-panel-expand",
+                            30.,
+                            8.,
+                            &surfaces,
+                            cx,
+                        )),
+                )
+                .child(
+                    col()
+                        .flex_1()
+                        .justify_center()
+                        .items_center()
+                        .gap_2()
+                        .child(hint(
+                            if self.view.work_dir.is_some() {
+                                "当前没有打开的终端"
+                            } else {
+                                "选择可用的项目目录后打开终端"
+                            },
+                            cx,
+                        ))
+                        .when(self.view.work_dir.is_some(), |d| {
+                            d.child(
+                                Button::new("start-side-terminal")
+                                    .small()
+                                    .primary()
+                                    .icon(Asset::Plus)
+                                    .label("新建终端")
+                                    .on_click(cx.listener(|s, _, w, cx| {
+                                        s.spawn_side_terminal_tab(w, cx);
+                                    })),
+                            )
+                        }),
+                );
         };
         let Some(active_tab) = group.active_tab() else {
             return col();
@@ -1339,20 +1361,20 @@ impl Workspace {
                 icon: drag_sort::GhostIcon::StatusDot(running),
                 icon_color: None,
                 size: None,
-                max_height: Some(px(26.)),
-                radius: px(7.),
+                max_height: Some(px(32.)),
+                radius: px(10.),
                 compact: true,
                 frosted,
             };
             let tab_el = row()
                 .id(SharedString::from(format!("terminal-tab-{id}")))
-                .h(px(26.))
-                .px_2()
+                .h(px(32.))
+                .px_2p5()
                 .gap_1p5()
                 .flex_shrink_0()
-                .rounded(px(7.))
+                .rounded(px(10.))
                 .border_1()
-                .text_xs()
+                .text_size(rems(0.8125))
                 .cursor_pointer()
                 .when(selected, |d| {
                     d.bg(surfaces.tint)
@@ -1406,11 +1428,11 @@ impl Workspace {
                     Button::new(SharedString::from(format!("close-terminal-tab-{id}")))
                         .ghost()
                         .xsmall()
-                        .size(px(16.))
+                        .size(px(18.))
                         .rounded(px(4.))
                         .icon(
                             Icon::new(IconName::Close)
-                                .with_size(px(10.))
+                                .with_size(px(11.))
                                 .text_color(surfaces.mut_fg),
                         )
                         .tooltip("关闭此终端")
@@ -1423,7 +1445,7 @@ impl Workspace {
             term_tab_els.push(drag_sort::wrap_animated_tab(
                 tab_el,
                 motion,
-                px(7.),
+                px(10.),
                 false,
                 cx,
             ));
@@ -1439,169 +1461,158 @@ impl Workspace {
         col()
             .flex_1()
             .min_h_0()
-            .px(px(SIDE_PANEL_INSET))
-            .pt(px(10.))
-            .pb_3()
+            .rounded(PANE_RADIUS - px(1.))
+            .overflow_hidden()
+            .bg(background.opacity(opacity))
             .child(
-                col()
-                    .flex_1()
-                    .min_h_0()
-                    .rounded(px(12.))
-                    .border_1()
+                row()
+                    .h(STRIP_HEIGHT)
+                    .w_full()
+                    .min_w_0()
+                    .flex_shrink_0()
+                    .gap_1p5()
+                    .px_3()
+                    .rounded_t(PANE_RADIUS - px(1.))
+                    .bg(cx.theme().secondary)
+                    .border_b_1()
                     .border_color(surfaces.line)
-                    .overflow_hidden()
-                    .bg(background.opacity(opacity))
+                    .on_children_prepainted(cx.processor(move |s, _, window, cx| {
+                        let viewport_px =
+                            f32::from(s.terminal.tab_scroll.bounds().size.width).round() as i32;
+                        let current = TerminalTabReveal {
+                            work_dir: reveal_dir.clone(),
+                            active_id: Some(active_id),
+                            active_index,
+                            tab_count,
+                            viewport_px,
+                            epoch: reveal_epoch,
+                        };
+                        if s.terminal.tab_reveal != current {
+                            let dir_changed = s.terminal.tab_reveal.work_dir != current.work_dir;
+                            if dir_changed {
+                                s.terminal.tab_scroll.set_offset(point(px(0.), px(0.)));
+                            }
+                            let mut redraw = dir_changed;
+                            if let Some(changed) = scroll_edges::reveal_horizontal_tab(
+                                &s.terminal.tab_scroll,
+                                active_index,
+                            ) {
+                                redraw |= changed;
+                                s.terminal.tab_reveal = current;
+                            }
+                            if redraw {
+                                let view = cx.entity_id();
+                                window.on_next_frame(move |_, cx| cx.notify(view));
+                            }
+                        }
+                    }))
                     .child(
                         row()
-                            .h(px(36.))
-                            .flex_shrink_0()
-                            .gap_1()
-                            .px_2()
-                            .rounded_t(px(11.))
-                            .bg(cx.theme().secondary)
-                            .border_b_1()
-                            .border_color(cx.theme().border)
-                            .on_children_prepainted(cx.processor(move |s, _, window, cx| {
-                                let viewport_px = f32::from(
-                                    s.terminal.tab_scroll.bounds().size.width,
-                                )
-                                .round() as i32;
-                                let current = TerminalTabReveal {
-                                    work_dir: reveal_dir.clone(),
-                                    active_id: Some(active_id),
-                                    active_index,
-                                    tab_count,
-                                    viewport_px,
-                                    epoch: reveal_epoch,
-                                };
-                                if s.terminal.tab_reveal != current {
-                                    let dir_changed =
-                                        s.terminal.tab_reveal.work_dir != current.work_dir;
-                                    if dir_changed {
-                                        s.terminal
-                                            .tab_scroll
-                                            .set_offset(point(px(0.), px(0.)));
-                                    }
-                                    let mut redraw = dir_changed;
-                                    if let Some(changed) = scroll_edges::reveal_horizontal_tab(
-                                        &s.terminal.tab_scroll,
-                                        active_index,
-                                    ) {
-                                        redraw |= changed;
-                                        s.terminal.tab_reveal = current;
-                                    }
-                                    if redraw {
-                                        let view = cx.entity_id();
-                                        window.on_next_frame(move |_, cx| cx.notify(view));
-                                    }
-                                }
-                            }))
-                            .child(
+                            .relative()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child({
+                                let term_scroll = self.terminal.tab_scroll.clone();
                                 row()
-                                    .relative()
+                                    .on_children_prepainted(move |_, _, cx| {
+                                        drag_sort::record_scroll_layout(
+                                            prepaint_term.clone(),
+                                            drag_sort::SortAxis::Horizontal,
+                                            &term_scroll,
+                                            tab_count,
+                                            cx,
+                                        );
+                                    })
+                                    .id("terminal-tab-strip")
                                     .flex_1()
                                     .min_w_0()
-                                    .overflow_hidden()
-                                    .child(
-                                        {
-                                            let term_scroll = self.terminal.tab_scroll.clone();
-                                            row()
-                                                .on_children_prepainted(move |_, _, cx| {
-                                                    drag_sort::record_scroll_layout(
-                                                        prepaint_term.clone(),
-                                                        drag_sort::SortAxis::Horizontal,
-                                                        &term_scroll,
-                                                        tab_count,
+                                    .gap_1()
+                                    .overflow_x_scroll()
+                                    .track_scroll(&self.terminal.tab_scroll)
+                                    .when(tab_count > 1, |r| {
+                                        r.on_drag_move(cx.listener(
+                                            move |_,
+                                                  event: &DragMoveEvent<
+                                                drag_sort::DragTerminalTab,
+                                            >,
+                                                  _,
+                                                  cx| {
+                                                if event.drag(cx).dir == move_dir
+                                                    && drag_sort::update_pointer(
+                                                        &move_term,
+                                                        event.event.position,
+                                                        None,
                                                         cx,
+                                                    )
+                                                {
+                                                    cx.notify();
+                                                }
+                                            },
+                                        ))
+                                        .can_drop(move |drag, _, _| {
+                                            drag.downcast_ref::<drag_sort::DragTerminalTab>()
+                                                .is_some_and(|d| d.dir == check_dir)
+                                        })
+                                        .on_drop(cx.listener(
+                                            move |s, drag: &drag_sort::DragTerminalTab, _, cx| {
+                                                if drag.dir != drop_dir {
+                                                    return;
+                                                }
+                                                if let Some((from, to)) =
+                                                    drag_sort::take_drop(&drop_term, cx)
+                                                    && from != to
+                                                {
+                                                    s.reorder_side_terminal_slot(
+                                                        &drop_dir, from, to, cx,
                                                     );
-                                                })
-                                                .id("terminal-tab-strip")
-                                                .flex_1()
-                                                .min_w_0()
-                                                .gap_1()
-                                                .overflow_x_scroll()
-                                                .track_scroll(&self.terminal.tab_scroll)
-                                                .when(tab_count > 1, |r| {
-                                                    r.on_drag_move(cx.listener(
-                                                        move |_,
-                                                              event: &DragMoveEvent<
-                                                                  drag_sort::DragTerminalTab,
-                                                              >,
-                                                              _,
-                                                              cx| {
-                                                            if event.drag(cx).dir == move_dir
-                                                                && drag_sort::update_pointer(
-                                                                    &move_term,
-                                                                    event.event.position,
-                                                                    None,
-                                                                    cx,
-                                                                )
-                                                            {
-                                                                cx.notify();
-                                                            }
-                                                        },
-                                                    ))
-                                                    .can_drop(move |drag, _, _| {
-                                                        drag.downcast_ref::<drag_sort::DragTerminalTab>()
-                                                            .is_some_and(|d| d.dir == check_dir)
-                                                    })
-                                                    .on_drop(cx.listener(
-                                                        move |s,
-                                                              drag: &drag_sort::DragTerminalTab,
-                                                              _,
-                                                              cx| {
-                                                            if drag.dir != drop_dir {
-                                                                return;
-                                                            }
-                                                            if let Some((from, to)) =
-                                                                drag_sort::take_drop(&drop_term, cx)
-                                                                && from != to
-                                                            {
-                                                                s.reorder_side_terminal_slot(
-                                                                    &drop_dir, from, to, cx,
-                                                                );
-                                                            }
-                                                        },
-                                                    ))
-                                                })
-                                                .children(term_tab_els)
-                                        },
-                                    )
-                                    .child(ScrollableMask::vertical_wheel(&self.terminal.tab_scroll)),
-                            )
-                            .when(exited, |d| {
-                                d.child(
-                                    Button::new("reopen-side-terminal")
-                                        .xsmall()
-                                        .ghost()
-                                        .h(px(24.))
-                                        .px_2()
-                                        .rounded(px(6.))
-                                        .label("重新打开")
-                                        .on_click(cx.listener(|s, _, w, cx| {
-                                            s.ensure_side_terminal(true, cx);
-                                            s.terminal.focus.focus(w, cx);
-                                            cx.notify();
-                                        })),
-                                )
+                                                }
+                                            },
+                                        ))
+                                    })
+                                    .children(term_tab_els)
                             })
-                            .child(
-                                Button::new("new-side-terminal-tab")
-                                    .ghost()
-                                    .xsmall()
-                                    .size(px(24.))
-                                    .flex_shrink_0()
-                                    .rounded(px(6.))
-                                    .icon(Asset::Plus)
-                                    .tooltip("新建终端标签")
-                                    .accessibility_label("新建终端标签")
-                                    .on_click(cx.listener(|s, _, w, cx| {
-                                        s.spawn_side_terminal_tab(w, cx);
-                                    })),
-                            ),
+                            .child(ScrollableMask::vertical_wheel(&self.terminal.tab_scroll)),
                     )
-                    .child(self.terminal_grid(session, window, cx)),
+                    .when(exited, |d| {
+                        d.child(
+                            Button::new("reopen-side-terminal")
+                                .small()
+                                .ghost()
+                                .h(px(30.))
+                                .px_2p5()
+                                .rounded(px(8.))
+                                .label("重新打开")
+                                .on_click(cx.listener(|s, _, w, cx| {
+                                    s.ensure_side_terminal(true, cx);
+                                    s.terminal.focus.focus(w, cx);
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new("new-side-terminal-tab")
+                            .ghost()
+                            .small()
+                            .size(px(30.))
+                            .flex_shrink_0()
+                            .rounded(px(8.))
+                            .icon(Asset::Plus)
+                            .tooltip("新建终端标签")
+                            .accessibility_label("新建终端标签")
+                            .on_click(cx.listener(|s, _, w, cx| {
+                                s.spawn_side_terminal_tab(w, cx);
+                            })),
+                    )
+                    .child(self.panel_expand_button(
+                        "terminal-panel-expand",
+                        30.,
+                        8.,
+                        &surfaces,
+                        cx,
+                    )),
             )
+            .child(self.terminal_grid(session, window, cx))
     }
 
     fn terminal_metrics(
@@ -1787,7 +1798,10 @@ impl Workspace {
             .min_w_0()
             .relative()
             .overflow_hidden()
-            .rounded_b(px(11.))
+            .rounded_b(match target {
+                TerminalTarget::Side => PANE_RADIUS - px(1.),
+                TerminalTarget::Provider => px(11.),
+            })
             .border_1()
             .border_color(transparent_black())
             .focus(|d| d.border_color(cx.theme().ring))

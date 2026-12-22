@@ -176,28 +176,31 @@ def check_question_cards(task):
 
     send("回答表单")
     visible("等待回答")
-    ui.click("提交答案")
-    visible("请选择答案")
+    ui.control("跳过").wait("exists enabled")
+    assert not ui.control("提交答案").exists(timeout=0.2)
     assert not answers()
 
     ui.control("稳定版", "RadioButton").wrapper_object().iface_selection_item.Select()
+    assert not ui.control("提交答案").exists(timeout=0.2)
     ui.click("下一题")
     ui.enter("并行任务数", "0")
-    ui.click("提交答案")
-    visible("数值不能小于 1")
-    assert not answers()
-
-    ui.enter("并行任务数", "3")
+    assert not ui.control("提交答案").exists(timeout=0.2)
     ui.click("下一题")
     ui.enter("备注", "仅测试")
     ui.click("下一题")
     ui.control("否", "RadioButton").wrapper_object().iface_selection_item.Select()
+    assert not ui.control("提交答案").exists(timeout=0.2)
     ui.click("下一题")
     for name in ("Windows", "Linux"):
         toggle = ui.control(name, "CheckBox")
         toggle.wrapper_object().iface_toggle.Toggle()
         ui.wait(lambda: toggle.wrapper_object().iface_toggle.CurrentToggleState)
 
+    ui.click("提交答案")
+    visible("数值不能小于 1")
+    assert not answers()
+
+    ui.enter("并行任务数", "3")
     ui.click("提交答案")
     visible("表单已提交")
     turn_finished()
@@ -213,12 +216,13 @@ def check_question_cards(task):
     assert answers()[-1] == {"action": "decline"}
 
     send("取消表单")
-    ui.control("提交答案").wait("exists enabled")
+    ui.control("跳过").wait("exists enabled")
+    assert not ui.control("提交答案").exists(timeout=0.2)
     ui.click("取消本轮")
     ui.wait(lambda: len(answers()) == 3)
     assert answers()[-1] == {"action": "cancel"}
     turn_finished()
-    assert not ui.control("提交答案").exists(timeout=0.2)
+    assert not ui.control("跳过").exists(timeout=0.2)
 
 
 def queued_action(index, action):

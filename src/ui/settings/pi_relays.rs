@@ -68,12 +68,8 @@ impl PiRelayEditor {
             if id.is_empty() || self.is_model_selected(id) {
                 continue;
             }
-            self.selected_models.push(PiModelEntry {
-                id: id.to_owned(),
-                name: None,
-                reasoning: infer_reasoning_model(id),
-                extra: BTreeMap::new(),
-            });
+            self.selected_models
+                .push(PiModelEntry::new(id, infer_reasoning_model(id)));
             added += 1;
         }
         if added > 0 {

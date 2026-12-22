@@ -489,7 +489,23 @@ impl Workspace {
         screenshot_png: Option<Vec<u8>>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> std::result::Result<&'static str, &'static str> {
+    ) -> std::result::Result<String, &'static str> {
+        self.insert_context_annotation_into_composer(context, comment, screenshot_png, window, cx)
+    }
+
+    pub(in crate::ui) fn insert_context_annotation_into_composer(
+        &mut self,
+        context: ContextAttachment,
+        comment: String,
+        screenshot_png: Option<Vec<u8>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> std::result::Result<String, &'static str> {
+        let label = if context.label.trim().is_empty() {
+            "标注".to_owned()
+        } else {
+            context.label.trim().to_owned()
+        };
         let full_text = browser_pane::merge_composer_text(&context.content, &comment);
         if let Some(group_id) = self.view.library.active_group() {
             let existing = self.groups.input.read(cx).value().to_string();
@@ -509,9 +525,11 @@ impl Workspace {
                     GpuiImageFormat::Png,
                     bytes,
                 )));
-                return Ok("已带入群聊输入框（选区截图已复制到剪贴板）");
+                return Ok(format!(
+                    "已将{label}带入群聊输入框（选区截图已复制到剪贴板）"
+                ));
             }
-            return Ok("已将浏览器选区说明带入群聊输入框");
+            return Ok(format!("已将{label}带入群聊输入框"));
         }
 
         if task(&self.view).is_some() {
@@ -542,9 +560,9 @@ impl Workspace {
                     cx,
                 );
                 return Ok(if has_image {
-                    "已将网页标注与截图带入会话框"
+                    format!("已将{label}与截图带入会话框")
                 } else {
-                    "已将网页标注带入会话框"
+                    format!("已将{label}带入会话框")
                 });
             }
 
@@ -560,9 +578,11 @@ impl Workspace {
                     GpuiImageFormat::Png,
                     bytes,
                 )));
-                return Ok("已将网页标注带入会话框（选区截图已复制到剪贴板）");
+                return Ok(format!(
+                    "已将{label}带入会话框（选区截图已复制到剪贴板）"
+                ));
             }
-            return Ok("已将网页标注带入会话框");
+            return Ok(format!("已将{label}带入会话框"));
         }
 
         Err("请先打开或新建一个会话后再带入")
@@ -859,6 +879,12 @@ impl Workspace {
             DraftKind::Context(ctx) => {
                 let tip = ctx.content.clone();
                 let label = ctx.label.clone();
+                let summary = ctx.summary.trim().to_owned();
+                let icon = if label == "网页标注" {
+                    IconName::Globe
+                } else {
+                    IconName::FileText
+                };
                 let remove_slug = slug.clone();
                 div()
                     .id(SharedString::from(format!("draft-attachment-{id}")))
@@ -868,6 +894,7 @@ impl Workspace {
                     .items_center()
                     .flex_shrink_0()
                     .h(px(36.))
+                    .max_w(px(260.))
                     .pl_1p5()
                     .pr_1p5()
                     .gap_2()
@@ -884,7 +911,7 @@ impl Workspace {
                             .justify_center()
                             .bg(theme.primary.opacity(0.12))
                             .child(
-                                Icon::new(IconName::Globe)
+                                Icon::new(icon)
                                     .with_size(px(13.))
                                     .text_color(theme.primary),
                             ),
@@ -892,11 +919,23 @@ impl Workspace {
                     .child(
                         div()
                             .whitespace_nowrap()
+                            .flex_shrink_0()
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.foreground)
                             .child(label),
                     )
+                    .when(!summary.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(summary),
+                        )
+                    })
                     .child(
                         div()
                             .id(SharedString::from(format!("remove-attachment-{id}")))

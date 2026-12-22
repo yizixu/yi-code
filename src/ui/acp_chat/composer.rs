@@ -4,7 +4,9 @@ use crate::{
     store::{Bot, Conversation},
 };
 use agent_client_protocol::v1::schema::AvailableCommand;
-use gpui::assets::IconName;
+use gpui::{
+    Context, EntityInputHandler as _, Window, assets::IconName, component::input::TextareaState,
+};
 use std::{
     collections::VecDeque,
     ops::Range,
@@ -115,6 +117,165 @@ impl PopupState {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::ui) enum ListNewlineEdit {
+    Insert(String),
+    ClearEmptyItem(Range<usize>),
+}
+
+struct MarkdownListLine<'a> {
+    next_prefix: String,
+    content: &'a str,
+}
+
+fn is_inside_fenced_code_block(before: &str) -> bool {
+    let mut fence: Option<(u8, usize)> = None;
+    for raw_line in before.lines() {
+        let line = raw_line.trim_start();
+        let bytes = line.as_bytes();
+        let Some(&first) = bytes.first() else {
+            continue;
+        };
+        if !matches!(first, b'`' | b'~') {
+            continue;
+        }
+        let run_len = bytes.iter().take_while(|&&b| b == first).count();
+        if run_len < 3 {
+            continue;
+        }
+        let rest = &line[run_len..];
+        match fence {
+            None => {
+                if first == b'`' && rest.contains('`') {
+                    continue;
+                }
+                fence = Some((first, run_len));
+            }
+            Some((open_ch, open_len)) => {
+                if first == open_ch && run_len >= open_len && rest.trim().is_empty() {
+                    fence = None;
+                }
+            }
+        }
+    }
+    fence.is_some()
+}
+
+fn parse_markdown_list_line(line: &str) -> Option<MarkdownListLine<'_>> {
+    let indent_len = line
+        .bytes()
+        .take_while(|b| matches!(b, b' ' | b'\t'))
+        .count();
+    let indent = &line[..indent_len];
+    let rest = &line[indent_len..];
+
+    if let Some(&marker) = rest.as_bytes().first()
+        && matches!(marker, b'-' | b'*' | b'+')
+    {
+        let after_marker = &rest[1..];
+        let ws_len = after_marker
+            .bytes()
+            .take_while(|b| matches!(b, b' ' | b'\t'))
+            .count();
+        if ws_len == 0 {
+            return None;
+        }
+        let trailing_ws = &after_marker[..ws_len];
+        let content = &after_marker[ws_len..];
+        if matches!(marker, b'-' | b'*')
+            && !content.is_empty()
+            && content
+                .bytes()
+                .all(|b| b == marker || matches!(b, b' ' | b'\t'))
+            && content.bytes().filter(|&b| b == marker).count() >= 2
+        {
+            return None;
+        }
+        return Some(MarkdownListLine {
+            next_prefix: format!("{indent}{}{trailing_ws}", marker as char),
+            content,
+        });
+    }
+
+    let digits_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digits_len == 0 || digits_len > 9 {
+        return None;
+    }
+    let next_num = rest[..digits_len].parse::<u64>().ok()?.checked_add(1)?;
+    let after_dot = rest[digits_len..].strip_prefix('.')?;
+    let ws_len = after_dot
+        .bytes()
+        .take_while(|b| matches!(b, b' ' | b'\t'))
+        .count();
+    if ws_len == 0 {
+        return None;
+    }
+    let trailing_ws = &after_dot[..ws_len];
+    let content = &after_dot[ws_len..];
+
+    Some(MarkdownListLine {
+        next_prefix: format!("{indent}{next_num}.{trailing_ws}"),
+        content,
+    })
+}
+
+pub(in crate::ui) fn markdown_list_newline_edit(
+    text: &str,
+    cursor: usize,
+) -> Option<ListNewlineEdit> {
+    if cursor == 0 || cursor > text.len() || !text.is_char_boundary(cursor) {
+        return None;
+    }
+    let prev_line_end = text[..cursor].strip_suffix('\n')?.len();
+    let prev_line_start = text[..prev_line_end].rfind('\n').map_or(0, |idx| idx + 1);
+    if is_inside_fenced_code_block(&text[..prev_line_start]) {
+        return None;
+    }
+    let prev_line = text[prev_line_start..prev_line_end]
+        .strip_suffix('\r')
+        .unwrap_or(&text[prev_line_start..prev_line_end]);
+    let parsed = parse_markdown_list_line(prev_line)?;
+    if parsed.content.trim().is_empty() {
+        let after_cursor_line = text[cursor..].split('\n').next().unwrap_or("");
+        let after_cursor_line = after_cursor_line
+            .strip_suffix('\r')
+            .unwrap_or(after_cursor_line);
+        return after_cursor_line
+            .trim()
+            .is_empty()
+            .then_some(ListNewlineEdit::ClearEmptyItem(prev_line_start..cursor));
+    }
+    Some(ListNewlineEdit::Insert(parsed.next_prefix))
+}
+
+pub(in crate::ui) fn continue_markdown_list_on_enter(
+    input: &mut TextareaState,
+    w: &mut Window,
+    cx: &mut Context<TextareaState>,
+) -> bool {
+    if !input.is_editable()
+        || !input.selected_range().is_empty()
+        || input.marked_text_range(w, cx).is_some()
+    {
+        return false;
+    }
+    let text = input.value();
+    let cursor = input.cursor();
+    let Some(edit) = markdown_list_newline_edit(&text, cursor) else {
+        return false;
+    };
+    match edit {
+        ListNewlineEdit::Insert(prefix) => {
+            input.insert(prefix, w, cx);
+        }
+        ListNewlineEdit::ClearEmptyItem(range) => {
+            input.set_selected_range(range, cx);
+            input.replace("", w, cx);
+        }
+    }
+    true
+}
+
 pub(super) fn detect_trigger(text: &str, cursor: usize) -> Option<Trigger> {
     let cursor = cursor.min(text.len());
     if !text.is_char_boundary(cursor) {
@@ -174,10 +335,18 @@ pub(super) fn scan_workspace_files(root: &Path) -> Vec<WorkspaceEntry> {
         let Ok(read_dir) = std::fs::read_dir(&abs) else {
             continue;
         };
-        let mut entries: Vec<_> = read_dir.flatten().collect();
-        entries.sort_by_key(|e| e.file_name());
-        for entry in entries {
-            let name = entry.file_name().to_string_lossy().into_owned();
+        let mut entries: Vec<_> = read_dir
+            .flatten()
+            .map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let sort_key = crate::ui::file_tree::file_name_sort_key(&name);
+                (sort_key, name, entry)
+            })
+            .collect();
+        entries.sort_unstable_by(|(a_key, a_name, _), (b_key, b_name, _)| {
+            a_key.cmp(b_key).then_with(|| a_name.cmp(b_name))
+        });
+        for (_, name, entry) in entries {
             let Ok(file_type) = entry.file_type() else {
                 continue;
             };
@@ -835,5 +1004,299 @@ mod tests {
         assert_eq!(filtered[0].label, "$skill-17");
         assert_eq!(filtered[0].badge, Some("Skill"));
         assert_eq!(filtered[0].action, PopupAction::Insert("$skill-17 ".into()));
+    }
+
+    #[::core::prelude::v1::test]
+    fn markdown_list_newline_continues_ordered_and_unordered_items() {
+        let sample = "1. 去掉“安全联锁”，怎么老喜欢强调这个\n";
+        assert_eq!(
+            markdown_list_newline_edit(sample, sample.len()),
+            Some(ListNewlineEdit::Insert("2. ".into()))
+        );
+        assert_eq!(
+            markdown_list_newline_edit("9. 第九项\n", "9. 第九项\n".len()),
+            Some(ListNewlineEdit::Insert("10. ".into()))
+        );
+        assert_eq!(
+            markdown_list_newline_edit("  1. 缩进项\n", "  1. 缩进项\n".len()),
+            Some(ListNewlineEdit::Insert("  2. ".into()))
+        );
+        assert_eq!(
+            markdown_list_newline_edit("\t2. Tab item\n", "\t2. Tab item\n".len()),
+            Some(ListNewlineEdit::Insert("\t3. ".into()))
+        );
+        assert_eq!(
+            markdown_list_newline_edit("- 你好\n", "- 你好\n".len()),
+            Some(ListNewlineEdit::Insert("- ".into()))
+        );
+        assert_eq!(
+            markdown_list_newline_edit("  - 缩进无序\n", "  - 缩进无序\n".len()),
+            Some(ListNewlineEdit::Insert("  - ".into()))
+        );
+        assert_eq!(
+            markdown_list_newline_edit("* 星号项\n", "* 星号项\n".len()),
+            Some(ListNewlineEdit::Insert("* ".into()))
+        );
+        assert_eq!(
+            markdown_list_newline_edit("+ 加号项\n", "+ 加号项\n".len()),
+            Some(ListNewlineEdit::Insert("+ ".into()))
+        );
+        // Splitting an existing item in the middle inserts the next marker before the split tail
+        let split = "1. 第一点\n第二点";
+        assert_eq!(
+            markdown_list_newline_edit(split, "1. 第一点\n".len()),
+            Some(ListNewlineEdit::Insert("2. ".into()))
+        );
+        let split_bullet = "- 你好\n世界";
+        assert_eq!(
+            markdown_list_newline_edit(split_bullet, "- 你好\n".len()),
+            Some(ListNewlineEdit::Insert("- ".into()))
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn markdown_list_newline_exits_empty_items_and_skips_non_markdown_lists() {
+        let empty_ordered = "1. 第一点\n2. \n";
+        assert_eq!(
+            markdown_list_newline_edit(empty_ordered, empty_ordered.len()),
+            Some(ListNewlineEdit::ClearEmptyItem(
+                "1. 第一点\n".len()..empty_ordered.len()
+            ))
+        );
+        let empty_bullet = "- 你好\n- \n";
+        assert_eq!(
+            markdown_list_newline_edit(empty_bullet, empty_bullet.len()),
+            Some(ListNewlineEdit::ClearEmptyItem(
+                "- 你好\n".len()..empty_bullet.len()
+            ))
+        );
+        // If there is text after the cursor on the new line, do not delete the marker on the previous line
+        let marker_before_tail = "2. \n第二点";
+        assert_eq!(
+            markdown_list_newline_edit(marker_before_tail, "2. \n".len()),
+            None
+        );
+        // Non-Markdown formats, thematic breaks, decimals, filenames, dates, and plain text must not match
+        for text in [
+            "1.去掉安全联锁\n",
+            "1、第一项\n",
+            "1．第一项\n",
+            "1) first\n",
+            "(1) first\n",
+            "（1）第一项\n",
+            "-你好\n",
+            "--flag\n",
+            "---\n",
+            "- - -\n",
+            "* * *\n",
+            "1.5\n",
+            "1.0版本\n",
+            "1.rs\n",
+            "2026.12.22\n",
+            "普通文本\n",
+            "1234567890. 太多位\n",
+        ] {
+            assert_eq!(
+                markdown_list_newline_edit(text, text.len()),
+                None,
+                "{text:?}"
+            );
+        }
+        // Inside a fenced code block, do not auto-continue; once closed, resume normal behavior
+        let inside_fence = "```\n1. inside code\n";
+        assert_eq!(
+            markdown_list_newline_edit(inside_fence, inside_fence.len()),
+            None
+        );
+        let after_fence = "```\ncode\n```\n- outside code\n";
+        assert_eq!(
+            markdown_list_newline_edit(after_fence, after_fence.len()),
+            Some(ListNewlineEdit::Insert("- ".into()))
+        );
+    }
+
+    #[gpui::test]
+    fn composer_auto_numbers_ordered_lists_on_newline(cx: &mut gpui::TestAppContext) {
+        use super::super::Phase;
+        use crate::{
+            store::{Group, GroupMember, SessionLaunch, Store},
+            ui::{Workspace, settings::SendKey},
+        };
+        use gpui::Focusable as _;
+        use uuid::Uuid;
+
+        cx.update(|cx| {
+            gpui::init(cx);
+            crate::ui::init(cx);
+        });
+        let root = tempfile::tempdir().unwrap();
+        let unavailable = root.path().join("no-backend");
+        std::fs::write(&unavailable, []).unwrap();
+        let group = Group {
+            id: Uuid::new_v4(),
+            name: "协作".into(),
+            members: [GroupMember {
+                slug: GroupMember::new_slug(),
+                name: "秘书".into(),
+            }]
+            .into(),
+            host: None,
+        };
+        let mut store = Store::open(root.path().join("library")).unwrap();
+        store.new_session(0, 0, Agent::AntigravityChat).unwrap();
+        let main_slug = store.library.session().unwrap().slug.clone();
+        let area_id = store.library.workspace().unwrap().id.clone();
+        store
+            .create_session(
+                &area_id,
+                "chat-side-test".into(),
+                "侧边会话".into(),
+                Agent::AntigravityChat,
+                SessionLaunch::Helper {
+                    parent: main_slug.clone(),
+                    allow_delegation: false,
+                    side_chat: true,
+                },
+            )
+            .unwrap();
+        store.library.projects[0].workspaces[0]
+            .groups
+            .push(group.clone());
+        let initial_library = store.library.clone();
+        let (workspace, cx) = cx.add_window_view(|w, cx| {
+            let mut ws = Workspace::new(unavailable, w, cx);
+            ws.error = None;
+            ws.view.library = initial_library;
+            ws.chats.tasks.entry(main_slug.clone()).or_default().phase = Phase::Idle;
+            ws.chats
+                .tasks
+                .entry("chat-side-test".into())
+                .or_default()
+                .phase = Phase::Idle;
+            ws.settings.general.send_key = SendKey::Enter;
+            ws.chats.set_send_key(SendKey::Enter, w, cx);
+            ws.open_side_chat_session("chat-side-test", false, w, cx);
+            ws.chats.input.focus_handle(cx).focus(w, cx);
+            ws
+        });
+
+        // 1. Main composer with SendKey::Enter (Shift+Enter inserts newline + next number)
+        let main_input = workspace.read_with(cx, |ws, _| ws.chats.input.clone());
+        cx.simulate_input("1. 去掉“安全联锁”，怎么老喜欢强调这个");
+        cx.simulate_keystrokes("shift-enter");
+        cx.run_until_parked();
+        main_input.read_with(cx, |input, _| {
+            assert_eq!(input.value(), "1. 去掉“安全联锁”，怎么老喜欢强调这个\n2. ");
+            assert_eq!(input.cursor(), input.value().len());
+        });
+
+        // Undo right after Shift+Enter reverts only the auto-inserted "2. "
+        cx.simulate_keystrokes("ctrl-z");
+        cx.run_until_parked();
+        assert_eq!(
+            main_input.read_with(cx, |input, _| input.value()),
+            "1. 去掉“安全联锁”，怎么老喜欢强调这个\n"
+        );
+
+        // Continue numbering and exit on empty item
+        cx.simulate_keystrokes("backspace shift-enter");
+        cx.simulate_input("第二点");
+        cx.simulate_keystrokes("shift-enter");
+        assert_eq!(
+            main_input.read_with(cx, |input, _| input.value()),
+            "1. 去掉“安全联锁”，怎么老喜欢强调这个\n2. 第二点\n3. "
+        );
+        cx.simulate_keystrokes("shift-enter");
+        cx.run_until_parked();
+        main_input.read_with(cx, |input, _| {
+            assert_eq!(
+                input.value(),
+                "1. 去掉“安全联锁”，怎么老喜欢强调这个\n2. 第二点\n"
+            );
+            assert_eq!(input.cursor(), input.value().len());
+        });
+
+        // 2. Main composer with SendKey::ControlEnter (plain Enter inserts newline + next number)
+        workspace.update_in(cx, |ws, w, cx| {
+            ws.settings.general.send_key = SendKey::ControlEnter;
+            ws.chats.set_send_key(SendKey::ControlEnter, w, cx);
+            ws.chats.input.update(cx, |input, cx| {
+                input.set_value("", w, cx);
+            });
+            ws.chats.input.focus_handle(cx).focus(w, cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_input("1. 第一条");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(
+            main_input.read_with(cx, |input, _| input.value()),
+            "1. 第一条\n2. "
+        );
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(
+            main_input.read_with(cx, |input, _| input.value()),
+            "1. 第一条\n"
+        );
+
+        // 3. Side chat composer (unordered bullet list + exit on empty bullet)
+        let side_input = workspace.read_with(cx, |ws, _| ws.chats.side_input.clone());
+        workspace.update_in(cx, |ws, w, cx| {
+            ws.settings.general.send_key = SendKey::Enter;
+            ws.chats.set_send_key(SendKey::Enter, w, cx);
+            ws.chats.side_input.focus_handle(cx).focus(w, cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_input("- 你好");
+        cx.simulate_keystrokes("shift-enter");
+        cx.run_until_parked();
+        assert_eq!(
+            side_input.read_with(cx, |input, _| input.value()),
+            "- 你好\n- "
+        );
+        cx.simulate_input("你好");
+        cx.simulate_keystrokes("shift-enter");
+        cx.run_until_parked();
+        assert_eq!(
+            side_input.read_with(cx, |input, _| input.value()),
+            "- 你好\n- 你好\n- "
+        );
+        cx.simulate_keystrokes("shift-enter");
+        cx.run_until_parked();
+        assert_eq!(
+            side_input.read_with(cx, |input, _| input.value()),
+            "- 你好\n- 你好\n"
+        );
+
+        // 4. Group composer preserves inline @mention tokens while auto-numbering
+        let group_input = workspace.read_with(cx, |ws, _| ws.groups.input.clone());
+        store.select_group(Some(group.id)).unwrap();
+        workspace.update_in(cx, |ws, _w, cx| {
+            ws.view.library = store.library;
+            ws.groups
+                .input
+                .update(cx, |input, cx| input.set_submit_on_enter(true, cx));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        workspace.update_in(cx, |ws, w, cx| {
+            ws.groups.input.focus_handle(cx).focus(w, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_input("@秘");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("shift-enter");
+        cx.simulate_input("1. 群里第一件事");
+        cx.simulate_keystrokes("shift-enter");
+        cx.run_until_parked();
+        group_input.read_with(cx, |input, _| {
+            assert_eq!(input.value(), "@秘书 \n1. 群里第一件事\n2. ");
+            assert_eq!(input.tokens().len(), 1);
+        });
     }
 }

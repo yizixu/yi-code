@@ -3,7 +3,7 @@ use super::{
     parse_fork_context_message, plan, transcript,
 };
 use crate::{acp, agent::Agent, store::ReplyTimings};
-use agent_client_protocol::v1::schema::{ContentBlock, SessionUpdate, ToolCallId};
+use agent_client_protocol::v1::schema::{ContentBlock, SessionUpdate, ToolCallId, ToolCallStatus};
 use std::{collections::HashMap, path::Path, time::Duration};
 
 /// Pure `Send` staging buffer for cold session history replay.
@@ -185,6 +185,14 @@ impl ReplayBuffer {
         reply_timing_dir: Option<&Path>,
     ) {
         self.strip_fork_context();
+        for tool in self.tools.values_mut() {
+            if matches!(
+                tool.status,
+                ToolCallStatus::Pending | ToolCallStatus::InProgress
+            ) {
+                tool.interrupted.get_or_insert("已中断");
+            }
+        }
         if restore == acp::Restore::Load {
             if agent != Agent::CodexChat {
                 transcript::mark_history_replies(&mut self.entries);

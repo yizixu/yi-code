@@ -132,13 +132,36 @@ impl Workspace {
                 Record::Finished(event, timing) => {
                     chat.notification_turn = None;
                     if let Some(turn) = chat.active_turn.take() {
+                        let network_interrupted =
+                            matches!(event, acp::Event::End(StopReason::EndTurn))
+                                && replies::detect_network_interruption(
+                                    &chat.entries[turn.first_entry..],
+                                )
+                                .is_some();
                         let outcome = match event {
-                            acp::Event::End(reason) => ReplyOutcome::from(reason),
+                            acp::Event::End(reason) => {
+                                replies::turn_outcome(reason, &chat.entries[turn.first_entry..])
+                            }
                             acp::Event::PromptError(error) | acp::Event::Disconnected(error) => {
                                 ReplyOutcome::Failed(error)
                             }
                             _ => return,
                         };
+                        let interrupt_label = match &outcome {
+                            ReplyOutcome::Cancelled => "本轮已取消",
+                            ReplyOutcome::Failed(_) if network_interrupted => {
+                                "网络中断，结果待核对"
+                            }
+                            ReplyOutcome::Failed(_) => "请求失败，结果待核对",
+                            ReplyOutcome::Completed => "已中断",
+                        };
+                        if let ReplyOutcome::Failed(error) = &outcome {
+                            chat.error = Some(error.clone());
+                            chat.unread_completed_at = None;
+                        } else {
+                            chat.error = None;
+                        }
+                        chat.interrupt_tools(interrupt_label);
                         chat.message_replies.finish(
                             turn.messages,
                             &chat.entries[turn.first_entry..],
@@ -226,7 +249,8 @@ impl Workspace {
             Record::Idle => {
                 chat.phase = Phase::Idle;
                 chat.notification_turn = None;
-                if !chat.entries.is_empty() {
+                chat.interrupt_tools("已中断");
+                if !chat.entries.is_empty() && chat.error.is_none() {
                     chat.unread_completed_at = Some(chrono::Local::now());
                 }
                 if chat.models.is_none()

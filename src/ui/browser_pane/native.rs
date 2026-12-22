@@ -494,6 +494,7 @@ pub(super) enum BrowserShortcut {
     ZoomOut,
     ZoomReset,
     ToggleLeftSidebar,
+    ToggleRightSidebarExpand,
     FocusSearch,
     OpenSettings,
     SwitchSideTab(u8),
@@ -1655,6 +1656,7 @@ fn map_accelerator_with_devtools(
         if shift {
             return match vk {
                 v if v == VK_TAB.0 => Some((BrowserShortcut::PrevTab, false)),
+                0x4D /* M */ => Some((BrowserShortcut::ToggleRightSidebarExpand, false)),
                 0x58 /* X */ => Some((BrowserShortcut::CaptureRegion, false)),
                 _ => None,
             };
@@ -1820,6 +1822,10 @@ mod tests {
         assert_eq!(
             map_accelerator(0x35, true, false, false),
             Some((BrowserShortcut::SwitchSideTab(5), true))
+        );
+        assert_eq!(
+            map_accelerator(0x4D, true, true, false),
+            Some((BrowserShortcut::ToggleRightSidebarExpand, false))
         );
         assert_eq!(
             map_accelerator(0x58, true, true, false),
