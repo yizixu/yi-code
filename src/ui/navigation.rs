@@ -2630,7 +2630,9 @@ impl Workspace {
             WorkspaceStatusGroup::Running,
             WorkspaceStatusGroup::Unread,
         ];
-        let merged_info = self.workspace_merged.get(&workspace.id);
+        let merged_info = cleanable_merged_worktree(workspace, &self.workspace_merged, |session| {
+            self.chats.session_status(session)
+        });
         let grouped: Vec<(WorkspaceStatusGroup, Vec<(&Conversation, SessionStatus)>)> = groups
             .into_iter()
             .map(|group| (group, self.workspace_group_sessions(workspace, group)))
@@ -2662,7 +2664,6 @@ impl Workspace {
         )
         .flex_1();
         let workspace_a11y = match merged_info {
-            Some(info) if !info.clean => format!("工作区 · {} · 有未提交改动", workspace.name),
             Some(info) => format!(
                 "工作区 · {} · 已合并到 {}",
                 workspace.name, info.base_branch
@@ -2863,41 +2864,26 @@ impl Workspace {
             frosted: self.settings.appearance.frosted_glass,
         };
         let merged_badge = merged_info.map(|info| {
-            let tip = merged_workspace_tooltip(info);
-            let (label, icon, color, foreground) = if info.clean {
-                (
-                    "已合并",
-                    Asset::GitMerge,
-                    surfaces.positive,
-                    surfaces.positive_badge_fg,
-                )
-            } else {
-                (
-                    "未提交",
-                    Asset::CircleAlert,
-                    surfaces.warning,
-                    surfaces.warning,
-                )
-            };
+            let tip = format!("分支 {} 已合并到 {}", info.branch, info.base_branch);
             div()
                 .id(SharedString::from(format!("ws-merged-{}", workspace.id)))
                 .flex_shrink_0()
                 .h(px(20.))
                 .px_1p5()
                 .rounded(px(6.))
-                .bg(color.opacity(0.14))
+                .bg(surfaces.positive.opacity(0.14))
                 .border_1()
-                .border_color(color.opacity(0.32))
+                .border_color(surfaces.positive.opacity(0.32))
                 .flex()
                 .items_center()
                 .gap_1()
                 .text_size(px(11.))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(foreground)
+                .text_color(surfaces.positive_badge_fg)
                 .aria_label(tip.clone())
                 .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
-                .child(Icon::new(icon).with_size(px(10.)))
-                .child(label)
+                .child(Icon::new(Asset::GitMerge).with_size(px(10.)))
+                .child("已合并")
         });
 
         let ws_row = self
@@ -4749,17 +4735,6 @@ impl Workspace {
     }
 }
 
-fn merged_workspace_tooltip(info: &crate::git::MergedBranchInfo) -> String {
-    if info.clean {
-        format!("分支 {} 已合并到 {}", info.branch, info.base_branch)
-    } else {
-        format!(
-            "分支 {} 的提交已合入 {}，工作区还有未提交改动",
-            info.branch, info.base_branch
-        )
-    }
-}
-
 fn build_session_menu_items(
     menu: PopupMenu,
     weak: WeakEntity<Workspace>,
@@ -5193,29 +5168,6 @@ mod tests {
         for &(_, w) in &btns {
             assert!((w - btns[0].1).abs() < 1.0, "slots={slots:?} btns={btns:?}");
         }
-    }
-
-    #[test]
-    fn merged_workspace_tooltip_describes_clean_and_dirty_states() {
-        let clean = crate::git::MergedBranchInfo {
-            branch: "feat/login".into(),
-            base_branch: "main".into(),
-            clean: true,
-        };
-        assert_eq!(
-            super::merged_workspace_tooltip(&clean),
-            "分支 feat/login 已合并到 main"
-        );
-
-        let dirty = crate::git::MergedBranchInfo {
-            branch: "feat/login".into(),
-            base_branch: "main".into(),
-            clean: false,
-        };
-        assert_eq!(
-            super::merged_workspace_tooltip(&dirty),
-            "分支 feat/login 的提交已合入 main，工作区还有未提交改动"
-        );
     }
 
     #[test]

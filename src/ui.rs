@@ -2273,16 +2273,7 @@ impl Workspace {
             &self.view.library,
             &self.workspace_merged,
             &self.merged_clean_attempted,
-            |session| {
-                matches!(
-                    self.chats.session_status(session),
-                    acp_chat::SessionStatus::Connecting
-                        | acp_chat::SessionStatus::Running
-                        | acp_chat::SessionStatus::Approval
-                        | acp_chat::SessionStatus::Question
-                        | acp_chat::SessionStatus::Queued
-                )
-            },
+            |session| self.chats.session_status(session),
         ) else {
             return;
         };
@@ -5042,30 +5033,45 @@ impl Render for Workspace {
     }
 }
 
+fn cleanable_merged_worktree<'a>(
+    workspace: &crate::store::WorkArea,
+    merged_map: &'a std::collections::HashMap<String, crate::git::MergedBranchInfo>,
+    status: impl Fn(&crate::store::Conversation) -> acp_chat::SessionStatus,
+) -> Option<&'a crate::git::MergedBranchInfo> {
+    use acp_chat::SessionStatus;
+
+    workspace.worktree.as_ref()?;
+    let info = merged_map.get(&workspace.id).filter(|info| info.clean)?;
+    if workspace.sessions.iter().any(|session| {
+        matches!(
+            status(session),
+            SessionStatus::Connecting
+                | SessionStatus::Running
+                | SessionStatus::Approval
+                | SessionStatus::Question
+                | SessionStatus::Queued
+        )
+    }) {
+        return None;
+    }
+    Some(info)
+}
+
 fn next_auto_clean_candidate(
     library: &crate::store::Library,
     merged_map: &std::collections::HashMap<String, crate::git::MergedBranchInfo>,
     attempted: &HashSet<(String, String)>,
-    is_session_active: impl Fn(&crate::store::Conversation) -> bool,
+    status: impl Fn(&crate::store::Conversation) -> acp_chat::SessionStatus,
 ) -> Option<(String, String, String)> {
     for project in &library.projects {
         if project.scratch || !project.is_git() {
             continue;
         }
         for workspace in &project.workspaces {
-            if workspace.worktree.is_none() {
-                continue;
-            }
-            let Some(info) = merged_map.get(&workspace.id) else {
+            let Some(info) = cleanable_merged_worktree(workspace, merged_map, &status) else {
                 continue;
             };
-            if !info.clean {
-                continue;
-            }
             if attempted.contains(&(workspace.id.clone(), info.branch.clone())) {
-                continue;
-            }
-            if workspace.sessions.iter().any(&is_session_active) {
                 continue;
             }
             return Some((
@@ -5224,7 +5230,7 @@ mod tooltip_tests {
 
     #[test]
     fn next_auto_clean_candidate_respects_worktree_clean_active_and_attempted_guards() {
-        use super::next_auto_clean_candidate;
+        use super::{acp_chat::SessionStatus, cleanable_merged_worktree, next_auto_clean_candidate};
         use crate::git::MergedBranchInfo;
         use crate::store::{Checkout, Store};
         use std::collections::{HashMap, HashSet};
@@ -5309,27 +5315,38 @@ mod tooltip_tests {
             },
         );
 
+        let status = |s: &crate::store::Conversation| {
+            if s.slug == active_slug {
+                SessionStatus::Running
+            } else {
+                SessionStatus::Ready
+            }
+        };
+        let workspaces = &store.library.projects[p].workspaces;
+        for workspace in workspaces {
+            assert!(cleanable_merged_worktree(workspace, &merged, status).is_none());
+        }
         let mut attempted = HashSet::new();
         assert_eq!(
-            next_auto_clean_candidate(&store.library, &merged, &attempted, |s| {
-                s.slug == active_slug
-            }),
+            next_auto_clean_candidate(&store.library, &merged, &attempted, status),
             None
         );
 
         // Once ws_b becomes clean, it is picked.
         merged.get_mut(&ws_b).unwrap().clean = true;
         assert_eq!(
-            next_auto_clean_candidate(&store.library, &merged, &attempted, |s| {
-                s.slug == active_slug
-            }),
+            cleanable_merged_worktree(&workspaces[2], &merged, status),
+            merged.get(&ws_b)
+        );
+        assert_eq!(
+            next_auto_clean_candidate(&store.library, &merged, &attempted, status),
             Some((ws_b.clone(), "feat/b".into(), "main".into()))
         );
 
         // Marking ws_b attempted prevents retrying it; once ws_a's session is idle, ws_a is picked.
         attempted.insert((ws_b, "feat/b".into()));
         assert_eq!(
-            next_auto_clean_candidate(&store.library, &merged, &attempted, |_| false),
+            next_auto_clean_candidate(&store.library, &merged, &attempted, |_| SessionStatus::Ready),
             Some((ws_a, "feat/a".into(), "main".into()))
         );
     }
