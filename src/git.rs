@@ -714,22 +714,6 @@ pub fn main_branch(dir: &Path) -> Option<String> {
         .find(|name| branch_or_origin_exists(dir, name))
 }
 
-fn base_ref_oids(dir: &Path, base_branch: &str) -> Vec<String> {
-    let mut oids = Vec::new();
-    for full_ref in [
-        format!("refs/heads/{base_branch}"),
-        format!("refs/remotes/origin/{base_branch}"),
-    ] {
-        if let Ok(oid) = read(dir, ["rev-parse", "--verify", "--quiet", &full_ref]) {
-            let oid = oid.trim().to_owned();
-            if !oid.is_empty() && !oids.contains(&oid) {
-                oids.push(oid);
-            }
-        }
-    }
-    oids
-}
-
 fn is_ancestor(dir: &Path, ancestor: &str, descendant: &str) -> bool {
     git(dir)
         .and_then(|mut cmd| {
@@ -753,17 +737,22 @@ fn is_on_first_parent_chain(dir: &Path, ancestor: &str, descendant: &str) -> boo
     last_line.split_whitespace().nth(1) == Some(ancestor)
 }
 
-fn branch_has_advanced_since_creation(dir: &Path, branch: &str, head_oid: &str) -> bool {
+fn branch_created_commit(dir: &Path, branch: &str, head_oid: &str) -> bool {
     let ref_name = format!("refs/heads/{branch}");
-    let Ok(out) = read(dir, ["reflog", "show", "--format=%H", &ref_name]) else {
+    let Ok(out) = read(dir, ["reflog", "show", "--format=%H %gs", &ref_name]) else {
         return false;
     };
-    let mut lines = out.lines().map(str::trim).filter(|l| !l.is_empty());
-    let Some(first) = lines.next() else {
-        return false;
-    };
-    let last = lines.last().unwrap_or(first);
-    last != head_oid
+    // 仅从主分支快进同步也会改变分支指针，不能据此认定工作区已合入主线。
+    out.lines().any(|line| {
+        let Some((oid, action)) = line.split_once(' ') else {
+            return false;
+        };
+        oid == head_oid
+            && (action.starts_with("commit:")
+                || action.starts_with("commit (")
+                || action.starts_with("cherry-pick:")
+                || action.starts_with("rebase (finish):"))
+    })
 }
 
 fn is_cherry_merged(dir: &Path, base_oid: &str, head_oid: &str) -> bool {
@@ -824,7 +813,7 @@ fn is_branch_merged_into_base(dir: &Path, branch: &str, head_oid: &str, base_oid
         if head_oid != base_oid && !is_on_first_parent_chain(dir, head_oid, base_oid) {
             return true;
         }
-        return branch_has_advanced_since_creation(dir, branch, head_oid);
+        return branch_created_commit(dir, branch, head_oid);
     }
     is_cherry_merged(dir, base_oid, head_oid) || is_squash_merged(dir, base_oid, head_oid)
 }
@@ -844,13 +833,18 @@ pub fn merged_branch_info(dir: &Path) -> Option<MergedBranchInfo> {
     if head_oid.is_empty() {
         return None;
     }
-    let base_oids = base_ref_oids(dir, &base_branch);
-    if !base_oids
-        .iter()
-        .any(|base_oid| is_branch_merged_into_base(dir, current, head_oid, base_oid))
-    {
-        return None;
-    }
+    let base_branch = [
+        (format!("refs/heads/{base_branch}"), base_branch.clone()),
+        (
+            format!("refs/remotes/origin/{base_branch}"),
+            format!("origin/{base_branch}"),
+        ),
+    ]
+    .into_iter()
+    .find_map(|(reference, name)| {
+        let oid = read(dir, ["rev-parse", "--verify", "--quiet", &reference]).ok()?;
+        is_branch_merged_into_base(dir, current, head_oid, oid.trim()).then_some(name)
+    })?;
     let clean = changes(dir).is_ok_and(|list| list.is_empty());
     Some(MergedBranchInfo {
         branch: current.to_owned(),
@@ -1707,6 +1701,14 @@ mod tests {
         fs::write(main_dir.join("base.txt"), "v2\n")?;
         run(git(&main_dir)?.args(["commit", "-am", "main advance"]), None, &[0])?;
         assert_eq!(merged_branch_info(&wt_fresh), None);
+        run(
+            git(&wt_fresh)?.args(["merge", "--ff-only", "main"]),
+            None,
+            &[0],
+        )?;
+        assert_eq!(merged_branch_info(&wt_fresh), None);
+        fs::write(wt_fresh.join("pending.txt"), "local only\n")?;
+        assert_eq!(merged_branch_info(&wt_fresh), None);
 
         // 2. Standard merge commit (--no-ff) is detected as merged, and dirty state blocks remove_worktree.
         let wt_merge = temp.path().join("wt-merge");
@@ -1835,7 +1837,7 @@ mod tests {
             merged_branch_info(&wt_remote),
             Some(MergedBranchInfo {
                 branch: "feat/remote-pr".into(),
-                base_branch: "main".into(),
+                base_branch: "origin/main".into(),
                 clean: true,
             })
         );

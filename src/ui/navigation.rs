@@ -2662,6 +2662,7 @@ impl Workspace {
         )
         .flex_1();
         let workspace_a11y = match merged_info {
+            Some(info) if !info.clean => format!("工作区 · {} · 有未提交改动", workspace.name),
             Some(info) => format!(
                 "工作区 · {} · 已合并到 {}",
                 workspace.name, info.base_branch
@@ -2863,25 +2864,40 @@ impl Workspace {
         };
         let merged_badge = merged_info.map(|info| {
             let tip = merged_workspace_tooltip(info);
+            let (label, icon, color, foreground) = if info.clean {
+                (
+                    "已合并",
+                    Asset::GitMerge,
+                    surfaces.positive,
+                    surfaces.positive_badge_fg,
+                )
+            } else {
+                (
+                    "未提交",
+                    Asset::CircleAlert,
+                    surfaces.warning,
+                    surfaces.warning,
+                )
+            };
             div()
                 .id(SharedString::from(format!("ws-merged-{}", workspace.id)))
                 .flex_shrink_0()
                 .h(px(20.))
                 .px_1p5()
                 .rounded(px(6.))
-                .bg(surfaces.positive.opacity(0.14))
+                .bg(color.opacity(0.14))
                 .border_1()
-                .border_color(surfaces.positive.opacity(0.32))
+                .border_color(color.opacity(0.32))
                 .flex()
                 .items_center()
                 .gap_1()
                 .text_size(px(11.))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(surfaces.positive_badge_fg)
+                .text_color(foreground)
                 .aria_label(tip.clone())
                 .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
-                .child(Icon::new(Asset::GitMerge).with_size(px(10.)))
-                .child("已合并")
+                .child(Icon::new(icon).with_size(px(10.)))
+                .child(label)
         });
 
         let ws_row = self
@@ -4738,7 +4754,7 @@ fn merged_workspace_tooltip(info: &crate::git::MergedBranchInfo) -> String {
         format!("分支 {} 已合并到 {}", info.branch, info.base_branch)
     } else {
         format!(
-            "分支 {} 已合并到 {}（存在未提交改动）",
+            "分支 {} 的提交已合入 {}，工作区还有未提交改动",
             info.branch, info.base_branch
         )
     }
@@ -5198,7 +5214,7 @@ mod tests {
         };
         assert_eq!(
             super::merged_workspace_tooltip(&dirty),
-            "分支 feat/login 已合并到 main（存在未提交改动）"
+            "分支 feat/login 的提交已合入 main，工作区还有未提交改动"
         );
     }
 
