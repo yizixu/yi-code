@@ -3,7 +3,12 @@ export type Session = {
   name: string;
   agent: string;
   status: string;
+  queued?: number;
 };
+
+export type QueueEntry = { id: string; text: string; attachments: number; notification: boolean };
+export type TaskState = { id: string; name: string; status: string; version: string; queue: QueueEntry[]; approvals: string[] };
+export type TaskAction = "cancel" | "resume" | "open" | "dequeue" | "move-to-front" | "steer";
 
 export type Workspace = {
   id: string;
@@ -33,6 +38,8 @@ export type Client = {
   providers(): Promise<Provider[]>;
   create(wid: string, options: SessionOptions, text: string): Promise<{ id: string }>;
   send(wid: string, id: string, text: string): Promise<{ state: string }>;
+  tasks(wid: string, id: string): Promise<TaskState>;
+  control(wid: string, id: string, version: string, action: TaskAction, message?: string): Promise<void>;
 };
 
 const REQUEST_TIMEOUT_MS = 15_000;
@@ -89,7 +96,14 @@ function isProject(value: unknown): value is Project {
 
 function isSession(value: unknown): value is Session {
   return isRecord(value) && typeof value.id === "string" && typeof value.name === "string"
-    && typeof value.agent === "string" && typeof value.status === "string";
+    && typeof value.agent === "string" && typeof value.status === "string"
+    && (value.queued === undefined || (typeof value.queued === "number" && Number.isSafeInteger(value.queued) && value.queued > 0));
+}
+
+function isQueueEntry(value: unknown): value is QueueEntry {
+  return isRecord(value) && typeof value.id === "string" && typeof value.text === "string"
+    && typeof value.attachments === "number" && Number.isSafeInteger(value.attachments) && value.attachments >= 0
+    && typeof value.notification === "boolean";
 }
 
 function isProvider(value: unknown): value is Provider {
@@ -216,7 +230,20 @@ export function connect(credentials: Credentials, onUnauthorized: () => void): C
       if (!isSession(data) || !Array.isArray(messages) || !messages.every(isMessage)) {
         throw new Error("服务器返回的会话数据格式无效。");
       }
-      return { id: data.id, name: data.name, agent: data.agent, status: data.status, messages };
+      return { id: data.id, name: data.name, agent: data.agent, status: data.status, queued: data.queued, messages };
+    },
+    async tasks(wid, id) {
+      const data = await request(`${sessionPath(wid, id)}/tasks`);
+      if (!isRecord(data) || data.id !== id || typeof data.name !== "string" || typeof data.status !== "string"
+        || typeof data.version !== "string" || !Array.isArray(data.queue) || !data.queue.every(isQueueEntry)
+        || !Array.isArray(data.approvals) || !data.approvals.every((title) => typeof title === "string")) {
+        throw new Error("工作台返回的任务状态无效。");
+      }
+      return { id, name: data.name, status: data.status, version: data.version, queue: data.queue, approvals: data.approvals };
+    },
+    async control(wid, id, version, action, message) {
+      const data = await request(`${sessionPath(wid, id)}/tasks`, { version, action, message });
+      if (!isRecord(data) || data.accepted !== true) throw new Error("操作结果未知，请刷新任务状态。");
     },
     async providers() {
       const data = await request("/v1/providers", undefined, 75_000);

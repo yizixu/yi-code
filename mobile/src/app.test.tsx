@@ -346,6 +346,59 @@ test("助手回复渲染 Markdown，复制保留原文，后台暂停会话轮�
   await app.waitUntil(() => reads === 2);
 });
 
+test("任务面板按消息 ID 操作，确认中断前暂停刷新，返回后保留草稿", async () => {
+  const url = `${workspaceUrl}/sessions/${session.id}`;
+  const running = { ...session, status: "running", queued: 1 };
+  const item = { id: "message-1", text: "稍后执行", attachments: 0, notification: false };
+  const state = { ...running, version: "first", queue: [item], approvals: [] };
+  let reads = 0;
+  const app = await open("./main.tsx", {
+    width: 320, height: 640, clock: {},
+    storage: { workbenchAccess: JSON.stringify({ origin, token: "valid" }) },
+    network: {
+      [`GET ${directoryUrl}`]: { body: directory },
+      [`GET ${workspaceUrl}`]: { body: { id: "workspace", name: "移动端", project: "yi-code", sessions: [running] } },
+      [`GET ${url}`]: { body: { ...running, messages: [] } },
+      [`GET ${url}/tasks`]: () => {
+        reads++;
+        return { body: state };
+      },
+      [`POST ${url}/tasks`]: (request) => {
+        const body = JSON.parse(request.body!);
+        if (body.action === "cancel") {
+          expect(body).toEqual({ action: "cancel", version: "first" });
+          state.status = "queued";
+          state.version = "second";
+        } else {
+          expect(body).toEqual({ action: "dequeue", message: item.id, version: "second" });
+          state.queue = [];
+          state.version = "third";
+        }
+        return { body: { accepted: true } };
+      },
+    },
+  });
+  await app.waitFor("移动端");
+  await app.press("label:移动端");
+  await app.press(session.name);
+  await app.type("id:message-input", "还未提交");
+  await app.press("label:待发 1");
+  await app.waitFor("稍后执行");
+  await app.press("label:插入当前轮");
+  await app.press("label:取消");
+  expect(app.requests().some((req) => req.method === "POST")).toBe(false);
+  await app.press("label:中断当前轮");
+  await app.wait(6000);
+  expect(reads).toBe(1);
+  await app.press("label:确认");
+  await app.waitFor("继续发送");
+  await app.press("label:移除");
+  await app.press("label:确认");
+  await app.waitFor("暂无待发消息");
+  await app.press("label:返回会话");
+  expect(app.value("id:message-input")).toBe("还未提交");
+});
+
 test("配对后首次目录加载失败可以直接重试", async () => {
   let reads = 0;
   const app = await open("./main.tsx", {

@@ -48,12 +48,16 @@ node gateway/bridge.mjs --yi $yi --all-workspaces --ssh gcp --origin https://dev
 | `GET /v1/workspaces/:wid/sessions/:id` | 无 | `200` `{id,name,agent,status,messages:[{role,text,truncated}]}` |
 | `POST /v1/workspaces/:wid/sessions` | `{agent,name?,model?,effort?,speed?,text?}` | `201` `{id}` |
 | `POST /v1/workspaces/:wid/sessions/:id/messages` | `{text}` | `200` `{state}` |
+| `GET /v1/workspaces/:wid/sessions/:id/tasks` | 无 | `200` `{id,name,status,version,queue,approvals}` |
+| `POST /v1/workspaces/:wid/sessions/:id/tasks` | `{version,action,message?}` | `200` `{accepted:true}`，状态变化或操作冲突返回 `409` |
 
 目录使用工作台的项目显示名和工作区顺序，独立对话单列在「未关联项目」。`:wid` 取自目录中的工作区 ID。会话列表排除归档会话，详情和发送都按指定工作区的最新会话列表核验 ID。`status`、`agent` 和发送回执的 `state` 沿用 CLI 的字符串。
 
 创建时传入 `/v1/providers` 返回的 `agent` 和各参数的 `value`。网关使用 `yi provider models` 重新核对选项，以 `yi session new --standalone` 创建独立会话。省略 `text` 时创建空会话，省略模型参数时使用工作台默认值。会话名称最多 80 个字符。
 
 详情按时间顺序返回最近 60 条用户与助手消息，`role` 为 `user` 或 `assistant`。`truncated` 标记 CLI 是否截断了该条消息。历史尚未加载时，网关会后台连接会话并短暂等待。详情中的 `status` 取自本次请求核验归属时的列表，后续请求会重新获取。
+
+会话有待发消息时带 `queued` 数量。任务面板的 `queue` 返回消息 ID、文本预览、附件数和协作通知标记，`approvals` 只包含待审批操作标题。操作须携带最近一次读取的 `version`。中断、继续发送、在电脑打开待处理会话分别用 `cancel`、`resume`、`open`。移除、移到队首、插入当前轮分别用 `dequeue`、`move-to-front`、`steer`，并通过 `message` 指定队列消息 UUID。工作台接收操作后重新读取任务状态确认结果。
 
 ## 测试
 

@@ -261,7 +261,7 @@ test('已有历史直接读取，保留最近 60 条用户和助手消息及 CLI
 
 test('未加载历史时只连接一次，每次详情请求重新获取状态', async (t) => {
   const { api, calls } = await setup(t, ([, operation], count) => {
-    if (operation === 'read' && count === 2) rejectCli('会话历史尚未加载，请先执行 session connect');
+    if (operation === 'read' && count === 2) rejectCli('会话历史尚未加载且无本地缓存，请先执行 session connect');
     if (operation === 'read' && count === 4) rejectCli('会话正在连接或加载历史');
     if (operation === 'list' && count > 1) return [{ ...own, status: 'ready' }];
   });
@@ -273,6 +273,91 @@ test('未加载历史时只连接一次，每次详情请求重新获取状态',
   const next = await api(`${sessionsPath}/${id}`);
   assert.equal((await next.json()).status, 'ready');
   assert.deepEqual(calls.map((command) => command[1]), ['list', 'read', 'connect', 'read', 'read', 'list', 'read']);
+});
+
+const tasksPath = `${sessionsPath}/${id}/tasks`;
+const firstMessage = '2054ec62-84f4-4fdc-9f3e-1892de57f510';
+const secondMessage = '2054ec62-84f4-4fdc-9f3e-1892de57f511';
+const taskPost = body => ({ method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+
+test('任务面板只返回队列摘要，按 ID 执行操作并核验回执', async t => {
+  const session = { ...own, status: 'running', queue_count: 2 };
+  const { api, calls } = await setup(t, ([group, action, , message]) => {
+    if (group !== 'session') return;
+    if (action === 'list') return [session];
+    if (action === 'queue') return [
+      { id: firstMessage, text: '检查', files: [{ path: 'private' }] },
+      { id: secondMessage, text: '测试' },
+    ];
+    if (action === 'open') return { applied: true };
+    return { message_id: message, accepted: true };
+  });
+  assert.equal((await (await api(areaPath)).json()).sessions[0].queued, 2);
+  const read = async () => (await api(tasksPath)).json();
+  const state = await read();
+  assert.deepEqual(state.queue[0], { id: firstMessage, text: '检查', attachments: 1, notification: false });
+  for (const action of ['move-to-front', 'steer', 'dequeue']) {
+    const response = await api(tasksPath, taskPost({ action, version: state.version, message: secondMessage }));
+    assert.deepEqual(await response.json(), { accepted: true });
+    assert.deepEqual(calls.at(-1), ['session', action, id, secondMessage]);
+  }
+  for (const [status, action] of [['running', 'cancel'], ['awaiting_answer', 'open'], ['queued', 'resume']]) {
+    session.status = status;
+    const { version } = await read();
+    assert.equal((await api(tasksPath, taskPost({ action, version }))).status, 200);
+    assert.deepEqual(calls.at(-1), ['session', action, id]);
+  }
+});
+
+test('拒绝越区、无授权、任意命令、过期任务以及操作协作通知', async t => {
+  const session = { ...own, status: 'running', updated_at: '10:00' };
+  const { api, calls, base } = await setup(t, ([, action]) => {
+    if (action === 'list') return [session];
+    if (action === 'queue') return [{ id: firstMessage, text: '通知', notification: true }];
+  });
+  const { version } = await (await api(tasksPath)).json();
+  const cancel = taskPost({ action: 'cancel', version });
+  assert.equal((await fetch(base + tasksPath, cancel)).status, 401);
+  await expectError(await api(tasksPath.replace(workspace, 'outside'), cancel), 404);
+  await expectError(await api(tasksPath.replace(id, foreignId), cancel), 404);
+  for (const body of [{ action: 'approve' }, { action: 'delete' }, { action: 'dequeue', message: '--help' },
+    { action: 'cancel', extra: true }, { action: 'dequeue' }]) {
+    await expectError(await api(tasksPath, taskPost({ version, ...body })), 400);
+  }
+  for (const message of [firstMessage, secondMessage]) {
+    await expectError(await api(tasksPath, taskPost({ action: 'dequeue', version, message })), 409);
+  }
+  session.updated_at = '10:01';
+  await expectError(await api(tasksPath, cancel), 409);
+  assert.ok(calls.every(([, action]) => ['list', 'queue'].includes(action)));
+});
+
+test('待审批任务只显示标题，同一会话的并发操作只提交一次', async t => {
+  const session = { ...own, status: 'awaiting_approval' };
+  const started = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const { api, calls } = await setup(t, ([, action]) => {
+    if (action === 'list') return [session];
+    if (action === 'queue') return [];
+    if (action === 'show') return { ...session, approvals: [{ tool_call: { title: '修改文件', rawInput: 'private' } }] };
+    if (action === 'cancel') {
+      started.resolve();
+      return finish.promise;
+    }
+  });
+  const snapshot = await (await api(tasksPath)).json();
+  assert.deepEqual(snapshot.approvals, ['修改文件']);
+  assert.ok(!JSON.stringify(snapshot).includes('private'));
+  const cancel = () => api(tasksPath, taskPost({ action: 'cancel', version: snapshot.version }));
+  const first = cancel();
+  await started.promise;
+  try {
+    await expectError(await cancel(), 409);
+  } finally {
+    finish.resolve({ accepted: true });
+  }
+  assert.equal((await first).status, 200);
+  assert.equal(calls.filter(([, action]) => action === 'cancel').length, 1);
 });
 
 test('智能体目录限定可用项，空会话使用指定配置，拒绝越权及过期选项', async (t) => {

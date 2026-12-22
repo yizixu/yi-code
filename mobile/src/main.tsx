@@ -2,6 +2,7 @@ import { cleanup, Clipboard, effect, host, Keyboard, lifecycle, mount, platform,
 import { createNavStack, NavStack } from "nsh/base";
 import { connect, pair, type Credentials, type Project, type WorkspaceEntry, type Workspace, type Session, type Conversation, type Client, type SessionOptions } from "./api";
 import { ConnectionScreen, DirectoryScreen, NewSessionScreen, SessionScreen, WorkspaceScreen } from "./screens";
+import { TaskScreen } from "./tasks";
 
 function createWorkspaceRoute(entry: WorkspaceEntry) {
   return {
@@ -16,7 +17,9 @@ function createWorkspaceRoute(entry: WorkspaceEntry) {
 
 type WorkspaceRoute = ReturnType<typeof createWorkspaceRoute>;
 type Route = { page: "connect" } | { page: "directory" } | WorkspaceRoute
-  | { page: "new"; workspace: WorkspaceRoute } | { page: "session"; workspace: WorkspaceRoute; id: string };
+  | { page: "new"; workspace: WorkspaceRoute }
+  | { page: "session"; workspace: WorkspaceRoute; id: string }
+  | { page: "tasks"; workspace: WorkspaceRoute; id: string };
 
 function createDraft() {
   return {
@@ -267,11 +270,11 @@ function App() {
   function updateSession(route: WorkspaceRoute, conversation: Conversation) {
     route.data.update((current) => {
       if (!current) return current;
-      const { id, name, agent, status } = conversation;
-      const summary: Session = { id, name, agent, status };
+      const { id, name, agent, status, queued } = conversation;
+      const summary: Session = { id, name, agent, status, queued };
       const session = current.sessions.find((item) => item.id === id);
       if (!session) return { ...current, sessions: [summary, ...current.sessions] };
-      if (session.name === name && session.agent === agent && session.status === status) return current;
+      if (session.name === name && session.agent === agent && session.status === status && session.queued === queued) return current;
       return { ...current, sessions: current.sessions.map((item) => item.id === id ? summary : item) };
     });
   }
@@ -318,21 +321,27 @@ function App() {
               onRefresh={() => { void refreshWorkspace(route); }}
               onBack={() => goBack(route)}
               onDisconnect={() => disconnect()}
-            onOpen={(id) => {
-              if (!isTop(route)) return;
-              Keyboard.dismiss();
-              nav.push({ page: "session", workspace: route, id });
-            }}
-            onNew={() => {
-              if (!isTop(route)) return;
-              Keyboard.dismiss();
-              nav.push({ page: "new", workspace: route });
-            }}
+              onOpen={(id) => {
+                if (!isTop(route)) return;
+                Keyboard.dismiss();
+                nav.push({ page: "session", workspace: route, id });
+              }}
+              onNew={() => {
+                if (!isTop(route)) return;
+                Keyboard.dismiss();
+                nav.push({ page: "new", workspace: route });
+              }}
             />
           );
         }
         const current = connection!;
         const wid = route.workspace.entry.id;
+        const active = () => connection === current && isTop(route) && lifecycle() === "active";
+        if (route.page === "tasks") {
+          return <TaskScreen active={active} onBack={() => goBack(route)}
+            read={() => current.client.tasks(wid, route.id)}
+            control={(version, action, message) => current.client.control(wid, route.id, version, action, message)} />;
+        }
         const draft = getDraft(current, wid, route.page === "new" ? null : route.id);
         const composer = {
           draft: draft.text,
@@ -358,7 +367,12 @@ function App() {
             id={route.id}
             summary={route.workspace.data()?.sessions.find((item) => item.id === route.id)}
             receipt={draft.receipt}
-            active={() => connection === current && isTop(route) && lifecycle() === "active"}
+            active={active}
+            onTasks={() => {
+              if (!active()) return;
+              Keyboard.dismiss();
+              nav.push({ page: "tasks", workspace: route.workspace, id: route.id });
+            }}
             read={() => current.client.read(wid, route.id)}
             onRead={(conversation) => updateSession(route.workspace, conversation)}
             onBack={() => goBack(route)}

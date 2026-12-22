@@ -76,7 +76,7 @@ function Tile(props: { icon: IconName; size: number; iconSize: number }) {
   );
 }
 
-function Screen(props: { title: string; children: JSX.Element; avoidKeyboard?: boolean }) {
+export function Screen(props: { title: string; children: JSX.Element; avoidKeyboard?: boolean }) {
   return (
     <NavPage title={props.title} headerVisible={false} statusBar={statusBar}>
       <View style={{
@@ -92,7 +92,7 @@ function Screen(props: { title: string; children: JSX.Element; avoidKeyboard?: b
   );
 }
 
-function Action(props: {
+export function Action(props: {
   label: string;
   icon?: IconName;
   onPress: () => void;
@@ -126,7 +126,7 @@ function Action(props: {
   );
 }
 
-function Notice(props: { message: string }) {
+export function Notice(props: { message: string }) {
   return (
     <View role="alert" accessibilityLiveRegion="polite" style={{
       flexDirection: "row", alignItems: "flex-start", gap: 8,
@@ -268,7 +268,7 @@ function statusColor(status: string) {
   return group ? color.blue : color.secondary;
 }
 
-function Status(props: { value: string }) {
+export function Status(props: { value: string }) {
   return (
     <View style={{ ...layout.row, gap: 5, alignSelf: "flex-start", flexShrink: 0 }}>
       <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: statusColor(props.value) }} />
@@ -467,6 +467,7 @@ export function WorkspaceScreen(props: {
                 <View style={{ ...layout.row, flexWrap: "wrap", gap: 8 }}>
                   <Text style={{ ...type.small, flexShrink: 1, numberOfLines: 1 }}>{agentName(session().agent)}</Text>
                   <Status value={session().status} />
+                  {session().queued ? <Text style={{ ...type.small, color: color.blue }}>{`待发 ${session().queued}`}</Text> : null}
                 </View>
               </View>
               <Icon name="next" size={17} tint={color.secondary} />
@@ -536,7 +537,10 @@ function Composer(props: ComposerProps & { creating?: boolean; disabled?: boolea
   );
 }
 
-function RoomHeader(props: { title: string; subtitle: string; status?: string; onBack: () => void; onRefresh?: () => void; busy?: boolean }) {
+function RoomHeader(props: {
+  title: string; subtitle: string; status?: string; onBack: () => void; onRefresh?: () => void; busy?: boolean;
+  onTasks?: () => void; queued?: number;
+}) {
   return (
     <View style={layout.header}>
       <View style={{ ...layout.column, ...layout.row, minHeight: 60, gap: 7, paddingHorizontal: 12, paddingVertical: 6 }}>
@@ -548,6 +552,10 @@ function RoomHeader(props: { title: string; subtitle: string; status?: string; o
             {props.status ? <Status value={props.status} /> : null}
           </View>
         </View>
+        {props.onTasks && (
+          <Action label={props.queued ? `待发 ${props.queued}` : "任务"} onPress={props.onTasks}
+            style={{ backgroundColor: color.blueWash, paddingHorizontal: 10, minHeight: 40 }} />
+        )}
         {props.onRefresh && (
           <Action label={props.busy ? "正在刷新" : "刷新会话"} icon="refresh" iconOnly disabled={props.busy} onPress={props.onRefresh} />
         )}
@@ -758,6 +766,7 @@ export function SessionScreen(props: ComposerProps & {
   receipt: () => { state: string } | null;
   active: () => boolean;
   read: () => Promise<Conversation>;
+  onTasks: () => void;
   onRead: (conversation: Conversation) => void;
   onBack: () => void;
 }) {
@@ -832,6 +841,8 @@ export function SessionScreen(props: ComposerProps & {
         title={latestSummary()?.name || "会话"}
         subtitle={agentName(latestSummary()?.agent ?? "")}
         status={status()}
+        onTasks={props.onTasks}
+        queued={latestSummary()?.queued}
         onBack={props.onBack}
         onRefresh={() => { void refresh(true); }}
         busy={refreshing()}

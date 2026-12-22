@@ -246,7 +246,7 @@ impl Render for MobilePage {
                     option_row_with_hint(
                         "授权范围",
                         gateway.workspace.clone(),
-                        hint("可查看会话、新建会话及发送消息", cx),
+                        hint("可查看和新建会话、发送消息、中断任务及管理待发队列", cx),
                         cx,
                     )
                     .border_t_1()

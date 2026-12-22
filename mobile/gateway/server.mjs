@@ -10,7 +10,7 @@ import { createYiClient, GatewayError, sessionIdPattern, validateScope } from '.
 
 const bodyLimit = 64 * 1024;
 const directoryRoute = '/v1/workspaces';
-const workspaceRoute = /^\/v1\/workspaces\/([\w-]+)(\/sessions(?:\/([^/]+)(\/messages)?)?)?$/u;
+const workspaceRoute = /^\/v1\/workspaces\/([\w-]+)(\/sessions(?:\/([^/]+)(?:\/(messages|tasks))?)?)?$/u;
 const responseHeaders = {
   'Access-Control-Allow-Origin': '*',
   'Cache-Control': 'no-store',
@@ -79,13 +79,15 @@ export function createGateway({ client, token, pairing, tls }) {
 
       const directory = request.url === directoryRoute;
       const providers = request.url === '/v1/providers';
-      const [, workspace, sessions, session, messages] = workspaceRoute.exec(request.url) ?? [];
+      const [, workspace, sessions, session, resource] = workspaceRoute.exec(request.url) ?? [];
       if (!exchange && !directory && !providers && !workspace) throw new GatewayError(404, '找不到接口');
       if (session && !sessionIdPattern.test(session)) throw new GatewayError(404, '找不到指定会话');
-      const method = exchange || messages || (sessions && !session) ? 'POST' : 'GET';
+      const method = preflight ? request.headers['access-control-request-method'] : request.method;
+      const allowed = resource === 'tasks' ? ['GET', 'POST'] :
+        exchange || resource === 'messages' || (sessions && !session) ? ['POST'] : ['GET'];
       const length = Number(request.headers['content-length'] ?? 0);
       if (length > bodyLimit) throw new GatewayError(413, '请求体超过 64 KiB');
-      if ((preflight || method === 'GET') && (length > 0 || request.headers['transfer-encoding'])) {
+      if ((preflight || !allowed.includes('POST') || method === 'GET') && (length > 0 || request.headers['transfer-encoding'])) {
         throw new GatewayError(400, '此请求不接受请求体');
       }
       if ((preflight || method === 'GET') && request.headers.expect) {
@@ -93,7 +95,7 @@ export function createGateway({ client, token, pairing, tls }) {
       }
 
       if (preflight) {
-        if (request.headers['access-control-request-method'] !== method) {
+        if (!allowed.includes(method)) {
           throw new GatewayError(405, '接口不支持预检指定的方法');
         }
         const headers = {
@@ -108,8 +110,8 @@ export function createGateway({ client, token, pairing, tls }) {
         return;
       }
 
-      if (request.method !== method) {
-        response.setHeader('Allow', `${method}, OPTIONS`);
+      if (!allowed.includes(method)) {
+        response.setHeader('Allow', [...allowed, 'OPTIONS'].join(', '));
         throw new GatewayError(405, '接口不支持该请求方法');
       }
       if (exchange) {
@@ -122,6 +124,10 @@ export function createGateway({ client, token, pairing, tls }) {
         sendJson(response, 200, await client.providers());
       } else if (directory) {
         sendJson(response, 200, await client.listWorkspaces());
+      } else if (resource === 'tasks') {
+        const result = method === 'GET' ? await client.tasks(workspace, session)
+          : await client.control(workspace, session, await readPayload(request, response));
+        sendJson(response, 200, result);
       } else if (method === 'GET') {
         const result = session ? await client.getSession(workspace, session) : await client.getWorkspace(workspace);
         sendJson(response, 200, result);

@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -9,10 +10,13 @@ export const sessionIdPattern = /^[a-z]+-[0-9a-f]{32}$/u;
 const workspaceIdPattern = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/u;
 const scratchGroup = '未关联项目';
 const messageLimit = 60;
-const historyNotLoaded = '会话历史尚未加载，请先执行 session connect';
+const historyNotLoaded = '会话历史尚未加载且无本地缓存，请先执行 session connect';
 const historyLoading = '会话正在连接或加载历史';
 const parameters = { model: 'model', effort: 'thought_level', speed: 'speed' };
 const creationFields = new Set(['agent', 'name', 'text', ...Object.keys(parameters)]);
+const messageIdPattern = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/u;
+const queueActions = new Set(['dequeue', 'move-to-front', 'steer']);
+const sessionActions = new Set(['resume', 'cancel', 'open']);
 
 export class GatewayError extends Error {
   constructor(status, message) {
@@ -39,6 +43,10 @@ function translateError(error) {
   if (error.message === '供应商当前不可用') {
     return new GatewayError(503, '会话供应商暂不可用');
   }
+  if (['此会话没有待发消息', '消息已发出或移除', '当前轮无法插话', '会话尚未连接',
+    '会话没有正在执行的一轮', '未能提交插话消息'].includes(error.message)) {
+    return new GatewayError(409, error.message);
+  }
   if (error.message === '工作台正在处理另一项操作，请稍后查询状态') {
     return new GatewayError(503, '工作台正忙，请稍后重试');
   }
@@ -51,7 +59,18 @@ function sessionSummary(session) {
     throw invalidResponse();
   }
   const { id, name, agent, status } = session;
-  return { id, name, agent, status };
+  const summary = { id, name, agent, status };
+  if (Number.isSafeInteger(session.queue_count) && session.queue_count > 0) summary.queued = session.queue_count;
+  return summary;
+}
+
+function queueEntry(item) {
+  if (typeof item?.id !== 'string' || !messageIdPattern.test(item.id) || typeof item.text !== 'string') {
+    throw invalidResponse();
+  }
+  const { id, text, images, files, contexts, notification } = item;
+  const attachments = [images, files, contexts].reduce((count, list) => count + (list?.length ?? 0), 0);
+  return { id, text: text.length > 2000 ? `${text.slice(0, 2000)}…` : text, attachments, notification: notification === true };
 }
 
 async function withMessageFile(text, action) {
@@ -189,7 +208,63 @@ export function createYiClient(options) {
     if (!sessionIdPattern.test(id)) throw new GatewayError(404, '找不到指定会话');
     const session = (await listSessions(workspace)).find((entry) => entry.id === id);
     if (!session) throw new GatewayError(404, '找不到指定会话');
-    return sessionSummary(session);
+    return session;
+  }
+
+  async function tasks(workspace, id) {
+    const session = await ownedSession(workspace, id);
+    const summary = sessionSummary(session);
+    const items = await invoke(['session', 'queue', id]);
+    if (!Array.isArray(items)) throw invalidResponse();
+    const queue = items.map(queueEntry);
+    let approvals = [];
+    if (summary.status === 'awaiting_approval') {
+      const details = await invoke(['session', 'show', id]);
+      if (details?.workspace_id !== workspace || details.id !== id || !Array.isArray(details.approvals)) {
+        throw new GatewayError(409, '审批状态已变化，请刷新后确认');
+      }
+      approvals = details.approvals.map(({ tool_call }) => {
+        const title = tool_call?.title;
+        return typeof title === 'string' && title.trim() ? title.slice(0, 300) : '智能体操作';
+      });
+    }
+    const version = createHash('sha256').update(JSON.stringify([
+      id, session.status, session.updated_at, approvals, queue.map(item => item.id),
+    ])).digest('hex');
+    return { id, name: summary.name, status: summary.status, version, queue, approvals };
+  }
+
+  const controlling = new Set();
+  async function control(workspace, id, payload) {
+    const { action, version, message } = payload ?? {};
+    const withMessage = queueActions.has(action);
+    if ((!withMessage && !sessionActions.has(action)) || typeof version !== 'string' || !/^[a-f0-9]{64}$/.test(version) ||
+        Object.keys(payload).length !== (withMessage ? 3 : 2) ||
+        (withMessage && (typeof message !== 'string' || !messageIdPattern.test(message)))) {
+      throw new GatewayError(400, '请检查任务操作和消息 ID');
+    }
+    checkWorkspace(workspace);
+    if (controlling.has(id)) throw new GatewayError(409, '正在处理此会话的操作，请稍后刷新');
+    controlling.add(id);
+    try {
+      const current = await tasks(workspace, id);
+      const pending = ['awaiting_approval', 'awaiting_answer'].includes(current.status);
+      const running = current.status === 'running';
+      const index = current.queue.findIndex(item => item.id === message);
+      if (version !== current.version || (withMessage && (index < 0 || current.queue[index].notification)) ||
+          (action === 'move-to-front' && index === 0) || (action === 'steer' && !running) ||
+          (action === 'cancel' && !running && !pending) || (action === 'open' && !pending) ||
+          (action === 'resume' && (!current.queue.length || pending || running || current.status === 'connecting'))) {
+        throw new GatewayError(409, '任务或队列状态已变化，请刷新后确认');
+      }
+      const result = await invoke(['session', action, id, ...(withMessage ? [message] : [])]);
+      if (withMessage && result?.message_id !== message) throw invalidResponse();
+      if (action === 'open' && result?.applied !== true) throw invalidResponse();
+      if (['cancel', 'resume', 'steer'].includes(action) && result?.accepted !== true) throw invalidResponse();
+      return { accepted: true };
+    } finally {
+      controlling.delete(id);
+    }
   }
 
   async function readMessages(id) {
@@ -223,6 +298,8 @@ export function createYiClient(options) {
   return {
     listWorkspaces,
     providers,
+    tasks,
+    control,
     async getWorkspace(workspace) {
       checkWorkspace(workspace);
       const { projects } = await listWorkspaces();
@@ -236,7 +313,7 @@ export function createYiClient(options) {
       throw new GatewayError(404, '找不到指定工作区');
     },
     async getSession(workspace, id) {
-      const session = await ownedSession(workspace, id);
+      const session = sessionSummary(await ownedSession(workspace, id));
       const messages = await readMessages(id);
       return { ...session, messages };
     },
