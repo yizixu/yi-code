@@ -188,7 +188,7 @@ impl Render for MobilePage {
             .max_w(px(720.))
             .mx_auto()
             .gap_4()
-            .child(heading("移动端设备连接"));
+            .child(heading("移动端"));
         let card = || {
             col()
                 .px_4()

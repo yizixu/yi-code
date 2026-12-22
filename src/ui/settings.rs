@@ -846,7 +846,7 @@ impl Workspace {
                                     (Page::Appearance, "外观", IconName::Palette),
                                     (Page::Notifications, "通知", IconName::Bell),
                                     (Page::Providers, "供应商", IconName::Cable),
-                                    (Page::Mobile, "移动端设备连接", IconName::Smartphone),
+                                    (Page::Mobile, "移动端", IconName::Smartphone),
                                     (Page::Shortcuts, "快捷键", IconName::Keyboard),
                                     (Page::About, "关于", IconName::Info),
                                 ]
