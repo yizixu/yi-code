@@ -45,13 +45,15 @@ node gateway/bridge.mjs --yi $yi --all-workspaces --ssh gcp --origin https://dev
 | `GET /v1/providers` | 无 | `200` `[{agent,name,model,effort,speed}]`，三个参数各为 `[{value,title}]` |
 | `GET /v1/workspaces` | 无 | `200` `{projects:[{name,workspaces:[{id,name}]}]}` |
 | `GET /v1/workspaces/:wid` | 无 | `200` `{id,name,project,sessions:[{id,name,agent,status}]}` |
-| `GET /v1/workspaces/:wid/sessions/:id` | 无 | `200` `{id,name,agent,status,messages:[{role,text,truncated}]}` |
+| `GET /v1/workspaces/:wid/archived` | 无 | `200` 同工作区结构，列表仅含已归档会话，协助会话标记 `helper: true` |
+| `POST /v1/workspaces/:wid/sessions/:id/archive` | `{action}`，取 `archive` 或 `restore` | `200` `{id,archived}`，工作台跳过归档时返回 `409` |
+| `GET /v1/workspaces/:wid/sessions/:id` | 无 | `200` `{id,name,agent,status,messages:[{role,text,truncated,timestamp?}]}` |
 | `POST /v1/workspaces/:wid/sessions` | `{agent,name?,model?,effort?,speed?,text?}` | `201` `{id}` |
 | `POST /v1/workspaces/:wid/sessions/:id/messages` | `{text}` | `200` `{state}` |
 | `GET /v1/workspaces/:wid/sessions/:id/tasks` | 无 | `200` `{id,name,status,version,queue,approvals}` |
 | `POST /v1/workspaces/:wid/sessions/:id/tasks` | `{version,action,message?}` | `200` `{accepted:true}`，状态变化或操作冲突返回 `409` |
 
-目录使用工作台的项目显示名和工作区顺序，独立对话单列在「未关联项目」。`:wid` 取自目录中的工作区 ID。会话列表排除归档会话，详情和发送都按指定工作区的最新会话列表核验 ID。`status`、`agent` 和发送回执的 `state` 沿用 CLI 的字符串。
+目录使用工作台的项目显示名和工作区顺序，独立对话单列在「未关联项目」。`:wid` 取自目录中的工作区 ID。普通会话列表、详情和发送仅访问活动会话。归档和恢复按指定工作区的最新列表核验会话 ID 和状态，恢复协助会话会将其转为普通会话。`status`、`agent` 和发送回执的 `state` 沿用 CLI 的字符串。`timestamp` 为工作台提供的 RFC 3339 消息时间。
 
 创建时传入 `/v1/providers` 返回的 `agent` 和各参数的 `value`。网关使用 `yi provider models` 重新核对选项，以 `yi session new --standalone` 创建独立会话。省略 `text` 时创建空会话，省略模型参数时使用工作台默认值。会话名称最多 80 个字符。
 

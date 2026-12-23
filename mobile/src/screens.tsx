@@ -1,5 +1,5 @@
 import {
-  Canvas, cleanup, Clipboard, colorScheme, effect, keyboardFrame, List, platform, safeArea, Scroll, signal, Text, untracked, View,
+  Canvas, cleanup, Clipboard, colorScheme, effect, Keyboard, keyboardFrame, List, platform, safeArea, Scroll, signal, Text, untracked, View,
   type InputRef, type JSX, type ListRef, type ViewStyle,
 } from "nsh";
 import { Button, Input, NavPage, Select, TextView } from "nsh/base";
@@ -24,6 +24,14 @@ const paths = {
   chat: [[[4, 4.5], [20, 4.5], [20, 16], [11, 16], [6, 20], [6, 16], [4, 16], [4, 4.5]], [[8, 10], [16, 10]]],
   lock: [[[6, 10], [18, 10], [18, 20], [6, 20], [6, 10]], [[9, 10], [9, 7], [10.5, 5], [13.5, 5], [15, 7], [15, 10]], [[12, 14], [12, 16]]],
   info: [[[12, 10.5], [12, 16]], [[12, 7.5], [12, 7.6]]],
+  archive: [[[3, 4], [21, 4], [21, 8], [3, 8], [3, 4]], [[5, 8], [5, 20], [19, 20], [19, 8]], [[10, 12], [14, 12]]],
+  restore: [[[4, 9], [8, 5]], [[4, 9], [8, 13]], [[4, 9], [15, 9], [18, 10.5], [19.5, 13.5], [18, 17], [15, 18.5], [8, 18.5]]],
+  more: [
+    [[5, 11.7], [5.3, 12], [5, 12.3], [4.7, 12], [5, 11.7]],
+    [[12, 11.7], [12.3, 12], [12, 12.3], [11.7, 12], [12, 11.7]],
+    [[19, 11.7], [19.3, 12], [19, 12.3], [18.7, 12], [19, 11.7]],
+  ],
+  close: [[[6, 6], [18, 18]], [[18, 6], [6, 18]]],
 };
 
 type IconName = keyof typeof paths | "brand";
@@ -318,6 +326,20 @@ function SearchField(props: { id: string; label: string; value: string; onChange
   );
 }
 
+type DirectoryProject = {
+  key: string;
+  project: Project;
+  workspaces: WorkspaceEntry[];
+  occurrence: number;
+  total: number;
+};
+
+function projectHeaderLabel(name: string, expanded: boolean, occurrence: number, total: number) {
+  const title = name.trim() || "未命名项目";
+  const suffix = total > 1 ? `（第 ${occurrence + 1} 个）` : "";
+  return `${expanded ? "折叠" : "展开"}项目 ${title}${suffix}`;
+}
+
 export function DirectoryScreen(props: {
   projects: Project[] | null;
   currentId: string | null;
@@ -328,14 +350,45 @@ export function DirectoryScreen(props: {
   onOpen: (entry: WorkspaceEntry) => void;
 }) {
   const query = signal("");
+  const collapsed = signal<Set<string>>(new Set());
+  const searching = () => !!query().trim();
+
+  function toggleProject(key: string) {
+    if (searching()) return;
+    collapsed.update((previous) => {
+      const next = new Set(previous);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  }
+
+  const indexed = (): DirectoryProject[] => {
+    const projects = props.projects ?? [];
+    const totals = new Map<string, number>();
+    for (const project of projects) totals.set(project.name, (totals.get(project.name) ?? 0) + 1);
+    const seen = new Map<string, number>();
+    return projects.map((project) => {
+      const occurrence = seen.get(project.name) ?? 0;
+      seen.set(project.name, occurrence + 1);
+      return {
+        key: `${project.name}\0${occurrence}`,
+        project,
+        workspaces: project.workspaces,
+        occurrence,
+        total: totals.get(project.name) ?? 1,
+      };
+    });
+  };
+
   const filtered = () => {
     const term = query().trim().toLowerCase();
-    const projects = props.projects ?? [];
-    if (!term) return projects;
-    return projects.flatMap((project) => {
-      if (project.name.toLowerCase().includes(term)) return [project];
-      const workspaces = project.workspaces.filter((item) => item.name.toLowerCase().includes(term));
-      return workspaces.length ? [{ ...project, workspaces }] : [];
+    const items = indexed();
+    if (!term) return items;
+    return items.flatMap((item) => {
+      if (item.project.name.toLowerCase().includes(term)) return [item];
+      const workspaces = item.workspaces.filter((workspace) => workspace.name.toLowerCase().includes(term));
+      return workspaces.length ? [{ ...item, workspaces }] : [];
     });
   };
 
@@ -356,7 +409,7 @@ export function DirectoryScreen(props: {
       <List
         style={layout.flex}
         each={filtered()}
-        keyExtractor={(project, index) => `${project.name}:${index}`}
+        keyExtractor={(item) => item.key}
         estimatedItemSize={140}
         contentStyle={{ paddingTop: 12, paddingBottom: 16 + safeArea().bottom }}
         keyboardShouldPersistTaps="handled"
@@ -369,35 +422,185 @@ export function DirectoryScreen(props: {
           </View>
         )}
       >
-        {(project) => (
-          <View style={{ ...layout.column, paddingBottom: 12 }}>
-            <View style={{ ...layout.row, gap: 9, minHeight: 40 }}>
-              <Icon name="folder" size={22} tint={color.body} />
-              <Text role="header" style={{ ...type.label, fontSize: 16, flex: 1 }}>{project().name}</Text>
+        {(item) => {
+          const expanded = () => searching() || !collapsed().has(item().key);
+          const hasCurrent = () => item().workspaces.some((entry) => entry.id === props.currentId);
+          return (
+            <View style={{ ...layout.column, paddingBottom: 10 }}>
+              <Button
+                onPress={() => toggleProject(item().key)}
+                disabled={searching()}
+                expanded={expanded()}
+                accessibilityLabel={searching() ? item().project.name : projectHeaderLabel(item().project.name, expanded(), item().occurrence, item().total)}
+                style={{ ...layout.row, gap: 8, minHeight: 44, paddingHorizontal: 6, borderRadius: 10 }}
+                activeStyle={{ backgroundColor: color.accentWash }}
+                focusVisibleStyle={layout.focus}
+              >
+                <Icon name={expanded() ? "down" : "next"} size={15} tint={color.secondary} />
+                <Icon name="folder" size={20} tint={hasCurrent() && !expanded() ? color.accent : color.body} />
+                <Text role="header" style={{ ...type.label, fontSize: 16, flex: 1, minWidth: 0, numberOfLines: 2 }}>
+                  {item().project.name || "未命名项目"}
+                </Text>
+                {!expanded() ? (
+                  <Text style={{ ...type.small, flexShrink: 0, color: hasCurrent() ? color.accent : color.secondary }}>
+                    {`${item().workspaces.length} 个工作区`}
+                  </Text>
+                ) : null}
+              </Button>
+              {expanded() ? (
+                <View style={{ marginLeft: 16, paddingLeft: 10, borderLeftWidth: 1, borderColor: color.line, gap: 2 }}>
+                  {item().workspaces.length === 0 ? (
+                    <Text style={{ ...type.muted, padding: 12 }}>暂无工作区</Text>
+                  ) : item().workspaces.map((entry) => (
+                    <Button
+                      onPress={() => props.onOpen(entry)}
+                      accessibilityLabel={`${entry.name}${props.currentId === entry.id ? "，当前工作区" : ""}`}
+                      style={{ ...layout.row, gap: 9, minHeight: 48, padding: 9, borderRadius: 10, borderWidth: 1,
+                        borderColor: props.currentId === entry.id ? color.accentEdge : "transparent",
+                        backgroundColor: props.currentId === entry.id ? color.accentWash : undefined }}
+                      activeStyle={{ backgroundColor: color.accentWash }} focusVisibleStyle={layout.focus}
+                    >
+                      <Icon name="layers" size={18} tint={props.currentId === entry.id ? color.accent : color.secondary} />
+                      <Text style={{ ...type.body, flex: 1, numberOfLines: 2, fontWeight: props.currentId === entry.id ? 600 : 400 }}>{entry.name}</Text>
+                      {props.currentId === entry.id ? <Text style={{ ...type.small, color: color.accent }}>当前工作区</Text> : null}
+                      <Icon name="next" size={16} tint={color.secondary} />
+                    </Button>
+                  ))}
+                </View>
+              ) : null}
             </View>
-            <View style={{ marginLeft: 10, paddingLeft: 9, borderLeftWidth: 1, borderColor: color.line, gap: 2 }}>
-              {project().workspaces.length === 0 ? (
-                <Text style={{ ...type.muted, padding: 12 }}>暂无工作区</Text>
-              ) : project().workspaces.map((entry) => (
-                <Button
-                  onPress={() => props.onOpen(entry)}
-                  accessibilityLabel={`${entry.name}${props.currentId === entry.id ? "，当前工作区" : ""}`}
-                  style={{ ...layout.row, gap: 9, minHeight: 48, padding: 9, borderRadius: 10, borderWidth: 1,
-                    borderColor: props.currentId === entry.id ? color.accentEdge : "transparent",
-                    backgroundColor: props.currentId === entry.id ? color.accentWash : undefined }}
-                  activeStyle={{ backgroundColor: color.accentWash }} focusVisibleStyle={layout.focus}
-                >
-                  <Icon name="layers" size={18} tint={props.currentId === entry.id ? color.accent : color.secondary} />
-                  <Text style={{ ...type.body, flex: 1, numberOfLines: 2, fontWeight: props.currentId === entry.id ? 600 : 400 }}>{entry.name}</Text>
-                  {props.currentId === entry.id ? <Text style={{ ...type.small, color: color.accent }}>当前工作区</Text> : null}
-                  <Icon name="next" size={16} tint={color.secondary} />
-                </Button>
-              ))}
-            </View>
-          </View>
-        )}
+          );
+        }}
       </List>
     </Screen>
+  );
+}
+
+function CopySessionIdButton(props: { busy: boolean; feedback: string; onPress: () => void }) {
+  const failed = () => props.feedback === "复制失败";
+  return (
+    <Button
+      accessibilityLabel="复制会话 ID"
+      disabled={props.busy}
+      onPress={props.onPress}
+      style={{ ...layout.row, gap: 10, minHeight: 44, paddingHorizontal: 12, borderRadius: 10, backgroundColor: color.neutral }}
+      activeStyle={{ backgroundColor: color.accentWash }}
+      disabledStyle={layout.disabled}
+      focusVisibleStyle={{ borderWidth: 2, borderColor: color.accent }}
+    >
+      <Icon
+        name={props.feedback ? (failed() ? "info" : "check") : "copy"}
+        size={18}
+        tint={props.feedback ? (failed() ? color.danger : color.success) : color.body}
+      />
+      <Text style={{ ...type.label, flex: 1, color: color.ink }}>复制会话 ID</Text>
+      {props.feedback ? (
+        <Text accessibilityLiveRegion="polite" style={{ ...type.small, color: failed() ? color.danger : color.success }}>
+          {props.feedback}
+        </Text>
+      ) : null}
+    </Button>
+  );
+}
+
+function SessionActionPanel(props: {
+  session: Session | null;
+  archived: boolean;
+  hasDraft: boolean;
+  confirming: boolean;
+  busy: boolean;
+  error: string;
+  copyFeedback: string;
+  onClose: () => void;
+  onCopyId: () => void;
+  onRequestArchive: () => void;
+  onConfirmArchive: () => void;
+  onRestore: () => void;
+}) {
+  const title = () => props.session?.name || "未命名会话";
+
+  return (
+    <View
+      role="region"
+      accessibilityLabel={props.archived ? "已归档会话操作" : props.confirming ? "确认归档会话" : "会话更多操作"}
+      style={{
+        ...layout.dock,
+        backgroundColor: color.floating,
+        borderTopWidth: 1,
+        borderColor: color.accentEdge,
+        boxShadow: `0 -6px 20px ${color.shadow}`,
+      }}
+    >
+      <View style={{
+        ...layout.column,
+        gap: 10,
+        paddingTop: 12,
+        paddingBottom: 12 + (keyboardFrame().height > 0 ? 0 : safeArea().bottom),
+      }}>
+        <View style={{ ...layout.row, gap: 8 }}>
+          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+            <Text style={{ ...type.label, numberOfLines: 1 }}>{title()}</Text>
+            <Text style={{ ...type.small, numberOfLines: 1 }}>{agentName(props.session?.agent ?? "")}</Text>
+          </View>
+          <Action label="关闭会话操作" icon="close" iconOnly disabled={props.busy} onPress={props.onClose} />
+        </View>
+        {props.error ? <Notice message={props.error} /> : null}
+        {props.archived ? (
+          <View style={{ gap: 8 }}>
+            {props.session?.helper && <Text style={type.small}>此协助会话恢复后将变为普通会话。</Text>}
+            <CopySessionIdButton busy={props.busy} feedback={props.copyFeedback} onPress={props.onCopyId} />
+            <Action
+              label={props.busy ? "正在恢复…" : "恢复会话"}
+              icon="restore"
+              primary
+              disabled={props.busy}
+              busy={props.busy}
+              onPress={props.onRestore}
+              style={{ width: "100%" }}
+            />
+          </View>
+        ) : props.confirming ? (
+          <View style={{ gap: 10 }}>
+            <View style={{ gap: 4 }}>
+              <Text style={{ ...type.label, numberOfLines: 2 }}>{`确认归档「${title()}」？`}</Text>
+              <Text style={type.small}>归档后可在「已归档」中恢复。</Text>
+              {props.hasDraft ? (
+                <Text style={{ ...type.small, color: color.warning }}>有手机草稿或正在发送，暂不可归档。</Text>
+              ) : null}
+            </View>
+            <View style={{ ...layout.row, justifyContent: "flex-end", gap: 8 }}>
+              <Action label="取消" disabled={props.busy} onPress={props.onClose} style={{ backgroundColor: color.neutral }} />
+              <Action
+                label={props.busy ? "正在归档…" : "确认归档"}
+                primary
+                disabled={props.busy || props.hasDraft}
+                busy={props.busy}
+                onPress={props.onConfirmArchive}
+              />
+            </View>
+          </View>
+        ) : (
+          <View style={{ gap: 8 }}>
+            <CopySessionIdButton busy={props.busy} feedback={props.copyFeedback} onPress={props.onCopyId} />
+            <Button
+              accessibilityLabel="归档会话"
+              disabled={props.busy || props.hasDraft}
+              onPress={props.onRequestArchive}
+              style={{ ...layout.row, gap: 10, minHeight: 44, paddingHorizontal: 12, borderRadius: 10, backgroundColor: color.neutral }}
+              activeStyle={{ backgroundColor: color.accentWash }}
+              disabledStyle={layout.disabled}
+              focusVisibleStyle={{ borderWidth: 2, borderColor: color.accent }}
+            >
+              <Icon name="archive" size={18} tint={props.busy || props.hasDraft ? color.secondary : color.body} />
+              <Text style={{ ...type.label, flex: 1, color: props.busy || props.hasDraft ? color.secondary : color.ink }}>归档会话</Text>
+            </Button>
+            {props.hasDraft ? (
+              <Text style={{ ...type.small, color: color.warning }}>有手机草稿或正在发送，暂不可归档。</Text>
+            ) : null}
+          </View>
+        )}
+      </View>
+    </View>
   );
 }
 
@@ -406,6 +609,10 @@ export function WorkspaceScreen(props: {
   workspace: Workspace | null;
   refreshing: boolean;
   error: string;
+  archived: boolean;
+  onArchivedChange: (value: boolean) => void;
+  onArchive: (id: string, archived: boolean) => Promise<void>;
+  hasDraft: (id: string) => boolean;
   onRefresh: () => void;
   onBack: () => void;
   onDisconnect: () => void;
@@ -414,17 +621,107 @@ export function WorkspaceScreen(props: {
 }) {
   const query = signal("");
   const filter = signal<SessionFilter>("全部");
+  const menuSession = signal<Session | null>(null);
+  const confirmingArchive = signal(false);
+  const archiving = signal(false);
+  const actionError = signal("");
+  const copyFeedback = signal("");
+  let copyTimer: ReturnType<typeof setTimeout> | undefined;
+  let disposed = false;
+
+  cleanup(() => {
+    disposed = true;
+    clearTimeout(copyTimer);
+  });
+
+  function closePanel() {
+    clearTimeout(copyTimer);
+    menuSession.set(null);
+    confirmingArchive.set(false);
+    actionError.set("");
+    copyFeedback.set("");
+  }
+
+  function openMenu(session: Session, toggle = false) {
+    if (archiving()) return;
+    if (toggle && menuSession()?.id === session.id && !actionError()) {
+      closePanel();
+      return;
+    }
+    Keyboard.dismiss();
+    closePanel();
+    menuSession.set(session);
+  }
+
+  effect(() => {
+    props.archived;
+    query();
+    filter();
+    untracked(closePanel);
+  });
+
+  async function copySessionId(id: string) {
+    let message = "已复制";
+    try {
+      await Clipboard.writeText(id);
+    } catch {
+      message = "复制失败";
+    }
+    if (disposed || menuSession()?.id !== id) return;
+    clearTimeout(copyTimer);
+    copyFeedback.set(message);
+    copyTimer = setTimeout(() => {
+      if (!disposed) copyFeedback.set("");
+    }, 1800);
+  }
+
+  async function runArchive(id: string, targetArchived: boolean) {
+    if (archiving()) return;
+    if (targetArchived && props.hasDraft(id)) return;
+    archiving.set(true);
+    actionError.set("");
+    try {
+      await props.onArchive(id, targetArchived);
+      if (!disposed) closePanel();
+    } catch (reason) {
+      if (!disposed) {
+        actionError.set(
+          reason instanceof Error && reason.message.trim()
+            ? reason.message
+            : targetArchived ? "无法归档会话。" : "无法恢复会话。",
+        );
+      }
+    } finally {
+      if (!disposed) archiving.set(false);
+    }
+  }
+
   const hasSessions = () => !!props.workspace?.sessions.length;
+  const showSearch = () => hasSessions() || !!query() || (!props.archived && filter() !== "全部");
+  const currentTarget = () => {
+    const target = menuSession();
+    if (!target) return null;
+    return props.workspace?.sessions.find((item) => item.id === target.id) ?? (actionError() || archiving() ? target : null);
+  };
+  const targetHasDraft = () => {
+    const target = currentTarget();
+    return !!target && !props.archived && props.hasDraft(target.id);
+  };
   const emptyTitle = () => {
-    if (!props.workspace) return props.error ? "暂时无法加载工作区" : "正在加载工作区…";
+    if (!props.workspace) {
+      if (props.archived) return props.error ? "暂时无法加载已归档会话" : "正在加载已归档会话…";
+      return props.error ? "暂时无法加载工作区" : "正在加载工作区…";
+    }
+    if (props.archived) return hasSessions() ? "没有匹配的已归档会话" : "暂无已归档会话";
     return hasSessions() ? "没有匹配的会话" : "还没有会话";
   };
   const filtered = () => {
     const term = query().trim().toLowerCase();
     return (props.workspace?.sessions ?? []).filter((session) =>
-      (filter() === "全部" || statusGroup(session.status) === filter()) &&
+      (props.archived || filter() === "全部" || statusGroup(session.status) === filter()) &&
       (!term || session.name.toLowerCase().includes(term) || session.agent.toLowerCase().includes(term)));
   };
+
   return (
     <Screen title="工作区" avoidKeyboard>
       <View style={layout.header}>
@@ -433,16 +730,52 @@ export function WorkspaceScreen(props: {
             <Text role="header" style={{ ...type.heading, lineHeight: 23, numberOfLines: 2 }}>{props.workspace?.name ?? props.name}</Text>
             <View style={{ ...layout.row, gap: 4 }}>
               <Text style={{ ...type.small, flexShrink: 1, numberOfLines: 1 }}>{props.workspace?.project ?? "工作区"}</Text>
-              {props.workspace && <Text style={type.small}>{`· ${props.workspace.sessions.length} 个会话`}</Text>}
+              {props.workspace && (
+                <Text style={type.small}>{`· ${props.workspace.sessions.length} ${props.archived ? "个已归档" : "个会话"}`}</Text>
+              )}
             </View>
           </View>
           <Action label="切换工作区" onPress={props.onBack} style={{ paddingHorizontal: 8, backgroundColor: color.neutral }} />
           <Action label={props.refreshing ? "正在刷新" : "刷新工作区"} icon="refresh" iconOnly disabled={props.refreshing} onPress={props.onRefresh} />
           <Action label="断开连接" icon="leave" iconOnly onPress={props.onDisconnect} />
         </View>
-        {hasSessions() || query() || filter() !== "全部" ? (
-          <View style={{ ...layout.column, gap: 8, paddingBottom: 10 }}>
-            <SearchField id="session-search" label="搜索会话或智能体" value={query()} onChange={(value) => query.set(value)} />
+        <View style={{ ...layout.column, gap: 8, paddingBottom: 10 }}>
+          <View style={{ ...layout.row, gap: 2, backgroundColor: color.neutral, borderRadius: 12, padding: 3 }}>
+            {[false, true].map((archived) => {
+              const selected = () => props.archived === archived;
+              const label = archived ? "已归档" : "当前会话";
+              return (
+                <Button
+                  accessibilityLabel={label}
+                  selected={selected()}
+                  disabled={archiving()}
+                  onPress={() => { if (!selected()) props.onArchivedChange(archived); }}
+                  style={{
+                    ...layout.row, ...layout.center, gap: 6, minHeight: 40, flex: 1, borderRadius: 9,
+                    backgroundColor: selected() ? color.selected : undefined,
+                    boxShadow: selected() ? `0 2px 5px ${color.shadow}` : undefined,
+                  }}
+                  activeStyle={{ backgroundColor: color.accentWash }}
+                  focusVisibleStyle={layout.focus}
+                >
+                  <Icon name={archived ? "archive" : "chat"} size={15} tint={selected() ? color.accent : color.secondary} />
+                  <Text style={{
+                    ...type.label, fontSize: 14, fontWeight: selected() ? 600 : 400,
+                    color: selected() ? color.ink : color.secondary,
+                  }}>{label}</Text>
+                </Button>
+              );
+            })}
+          </View>
+          {showSearch() ? (
+            <SearchField
+              id="session-search"
+              label={props.archived ? "搜索已归档会话" : "搜索会话或智能体"}
+              value={query()}
+              onChange={(value) => query.set(value)}
+            />
+          ) : null}
+          {!props.archived && showSearch() ? (
             <View style={{ ...layout.row, gap: 2, backgroundColor: color.neutral, borderRadius: 12, padding: 3 }}>
               {filters.map((label) => (
                 <Button accessibilityLabel={label} selected={filter() === label} onPress={() => filter.set(label)}
@@ -455,8 +788,8 @@ export function WorkspaceScreen(props: {
                 </Button>
               ))}
             </View>
-          </View>
-        ) : null}
+          ) : null}
+        </View>
         {props.error ? <View style={{ ...layout.column, paddingBottom: 8 }}>
           <Notice message={`${props.workspace ? "刷新失败" : "加载失败"} · ${props.error}`} />
         </View> : null}
@@ -470,49 +803,141 @@ export function WorkspaceScreen(props: {
         keyboardDismissMode="on-drag"
         empty={() => (
           <View style={layout.column}>
-            <EmptyState icon="chat" title={emptyTitle()} />
+            <EmptyState icon={props.archived ? "archive" : "chat"} title={emptyTitle()} />
             {hasSessions() ? (
-              <Action label="清除筛选" onPress={() => {
+              <Action label={props.archived ? "清除搜索" : "清除筛选"} onPress={() => {
                 query.set("");
-                filter.set("全部");
+                if (!props.archived) filter.set("全部");
               }} />
             ) : null}
           </View>
         )}
         contentStyle={{ paddingVertical: 4 }}
       >
-        {(session) => (
-          <View style={{ ...layout.column, paddingHorizontal: 8 }}>
-            <Button
-              onPress={() => props.onOpen(session().id)}
-              accessibilityLabel={`${session().name || "未命名会话"}，${agentName(session().agent)}，${statuses.get(session().status) ?? "状态未知"}`}
-              style={{ ...layout.row, gap: 11, minHeight: 66, paddingHorizontal: 10, borderRadius: 10 }}
-              activeStyle={{ backgroundColor: color.accentWash }}
-              focusVisibleStyle={{ backgroundColor: color.neutral }}
-            >
-              <View style={{ ...layout.center, backgroundColor: color.accentWash, width: 32, height: 32, borderRadius: 10 }}>
-                <Icon name={session().agent.toLowerCase() === "codex" ? "terminal" : "chat"} size={18} tint={color.accent} />
-              </View>
-              <View style={{ ...layout.row, flex: 1, minWidth: 0, gap: 10, paddingVertical: 12, borderBottomWidth: 1, borderColor: color.line }}>
-                <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
-                  <Text style={{ ...type.label, fontWeight: session().status === "unread" ? 650 : 500, numberOfLines: 2 }}>{session().name || "未命名会话"}</Text>
-                  <View style={{ ...layout.row, gap: 8 }}>
-                    <Text style={{ ...type.small, flexShrink: 1, numberOfLines: 1 }}>{agentName(session().agent)}</Text>
-                    {session().queued ? <Text style={{ ...type.small, color: color.accent }}>{`待发 ${session().queued}`}</Text> : null}
+        {(session) => {
+          const title = () => session().name || "未命名会话";
+          const draft = () => !props.archived && props.hasDraft(session().id);
+          const selected = () => currentTarget()?.id === session().id;
+          const statusText = () => props.archived ? "已归档" : statuses.get(session().status) ?? "状态未知";
+          const rowLabel = () => `${title()}，${agentName(session().agent)}，${statusText()}${draft() ? "，有手机草稿" : ""}`;
+          return (
+            <View style={{ ...layout.column, paddingHorizontal: 8 }}>
+              <View style={{
+                ...layout.row,
+                alignItems: "stretch",
+                borderRadius: 10,
+                backgroundColor: selected() ? color.accentWash : undefined,
+                borderBottomWidth: 1,
+                borderColor: color.line,
+              }}>
+                <Button
+                  disabled={archiving()}
+                  onPress={() => {
+                    if (props.archived) {
+                      openMenu(session());
+                    } else {
+                      closePanel();
+                      props.onOpen(session().id);
+                    }
+                  }}
+                  accessibilityLabel={rowLabel()}
+                  style={{ ...layout.row, flex: 1, minWidth: 0, gap: 10, minHeight: 66, paddingLeft: 10, paddingRight: 4, paddingVertical: 10, borderRadius: 10 }}
+                  activeStyle={{ backgroundColor: color.accentWash }}
+                  focusVisibleStyle={{ backgroundColor: color.neutral }}
+                >
+                  <View style={{
+                    ...layout.center,
+                    backgroundColor: props.archived ? color.neutral : color.accentWash,
+                    width: 32, height: 32, borderRadius: 10, flexShrink: 0,
+                  }}>
+                    <Icon
+                      name={props.archived ? "archive" : session().agent.toLowerCase() === "codex" ? "terminal" : "chat"}
+                      size={18}
+                      tint={props.archived ? color.secondary : color.accent}
+                    />
                   </View>
-                </View>
-                <Status value={session().status} />
+                  <View style={{ ...layout.row, flex: 1, minWidth: 0, gap: 8 }}>
+                    <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+                      <Text style={{
+                        ...type.label,
+                        color: props.archived ? color.body : color.ink,
+                        fontWeight: !props.archived && session().status === "unread" ? 650 : 500,
+                        numberOfLines: 2,
+                      }}>{title()}</Text>
+                      <View style={{ ...layout.row, flexWrap: "wrap", gap: 6 }}>
+                        <Text style={{ ...type.small, flexShrink: 1, numberOfLines: 1 }}>{agentName(session().agent)}</Text>
+                        {!props.archived && session().queued ? (
+                          <Text style={{ ...type.small, color: color.accent }}>{`待发 ${session().queued}`}</Text>
+                        ) : null}
+                        {draft() ? (
+                          <View style={{
+                            backgroundColor: color.accentWash,
+                            borderWidth: 1,
+                            borderColor: color.accentEdge,
+                            borderRadius: 6,
+                            paddingHorizontal: 5,
+                            paddingVertical: 1,
+                          }}>
+                            <Text style={{ ...type.small, fontSize: 11, lineHeight: 15, fontWeight: 600, color: color.accent }}>手机草稿</Text>
+                          </View>
+                        ) : null}
+                      </View>
+                    </View>
+                    <Status value={props.archived ? "archived" : session().status} />
+                  </View>
+                </Button>
+                <Button
+                  accessibilityLabel={`更多操作 · ${title()}`}
+                  hasPopup
+                  expanded={selected()}
+                  disabled={archiving()}
+                  onPress={() => openMenu(session(), true)}
+                  style={{ ...layout.center, minWidth: 44, minHeight: 44, alignSelf: "center", borderRadius: 10, flexShrink: 0 }}
+                  activeStyle={{ backgroundColor: color.accentWash }}
+                  focusVisibleStyle={{ borderWidth: 2, borderColor: color.accent }}
+                >
+                  <Icon name="more" size={18} tint={selected() ? color.accent : color.secondary} />
+                </Button>
               </View>
-            </Button>
-          </View>
-        )}
+            </View>
+          );
+        }}
       </List>
-      <View style={layout.dock}>
-        <View style={{ ...layout.column, paddingTop: 10, paddingBottom: 10 + (keyboardFrame().height > 0 ? 0 : safeArea().bottom) }}>
-          <Action label="新建会话" icon="new" primary disabled={!props.workspace} onPress={props.onNew}
-            style={{ alignSelf: "flex-end", paddingHorizontal: 18, borderRadius: 13, minHeight: 48 }} />
+      {currentTarget() ? (
+        <SessionActionPanel
+          session={currentTarget()}
+          archived={props.archived}
+          hasDraft={targetHasDraft()}
+          confirming={confirmingArchive()}
+          busy={archiving()}
+          error={actionError()}
+          copyFeedback={copyFeedback()}
+          onClose={closePanel}
+          onCopyId={() => {
+            const target = currentTarget();
+            if (target) void copySessionId(target.id);
+          }}
+          onRequestArchive={() => {
+            actionError.set("");
+            confirmingArchive.set(true);
+          }}
+          onConfirmArchive={() => {
+            const target = currentTarget();
+            if (target) void runArchive(target.id, true);
+          }}
+          onRestore={() => {
+            const target = currentTarget();
+            if (target) void runArchive(target.id, false);
+          }}
+        />
+      ) : !props.archived ? (
+        <View style={layout.dock}>
+          <View style={{ ...layout.column, paddingTop: 10, paddingBottom: 10 + (keyboardFrame().height > 0 ? 0 : safeArea().bottom) }}>
+            <Action label="新建会话" icon="new" primary disabled={!props.workspace} onPress={props.onNew}
+              style={{ alignSelf: "flex-end", paddingHorizontal: 18, borderRadius: 13, minHeight: 48 }} />
+          </View>
         </View>
-      </View>
+      ) : null}
     </Screen>
   );
 }
@@ -742,6 +1167,16 @@ export function NewSessionScreen(props: Omit<ComposerProps, "onSend"> & {
 
 type Message = Conversation["messages"][number];
 
+function messageTime(timestamp: string) {
+  const time = new Date(timestamp);
+  const two = (value: number) => String(value).padStart(2, "0");
+  const clock = `${two(time.getHours())}:${two(time.getMinutes())}`;
+  const today = new Date();
+  if (time.toDateString() === today.toDateString()) return clock;
+  const year = time.getFullYear() === today.getFullYear() ? "" : `${time.getFullYear()}/`;
+  return `${year}${time.getMonth() + 1}/${time.getDate()} ${clock}`;
+}
+
 function MessageRow(props: { message: Message }) {
   const user = () => props.message.role === "user";
   const feedback = signal("");
@@ -831,7 +1266,7 @@ function MessageRow(props: { message: Message }) {
             {props.message.truncated && <Text class="select-none" style={type.small}>内容已由工作台截断</Text>}
           </View>
         )}
-        <View style={{ ...layout.row, alignSelf: user() ? "flex-end" : "flex-start", gap: 6 }}>
+        <View style={{ ...layout.row, flexDirection: user() ? "row-reverse" : "row", alignSelf: user() ? "flex-end" : "flex-start", gap: 6 }}>
           <Button
             accessibilityLabel={user() ? "复制消息" : "复制回复"}
             hitSlop={8}
@@ -865,6 +1300,7 @@ function MessageRow(props: { message: Message }) {
               </Text>
             ) : null}
           </Button>
+          {props.message.timestamp && <Text class="select-none" style={type.small}>{messageTime(props.message.timestamp)}</Text>}
         </View>
       </View>
     </View>
@@ -872,7 +1308,7 @@ function MessageRow(props: { message: Message }) {
 }
 
 function sameMessage(first: Message, second: Message) {
-  return first.role === second.role && first.text === second.text && first.truncated === second.truncated;
+  return first.role === second.role && first.text === second.text && first.truncated === second.truncated && first.timestamp === second.timestamp;
 }
 
 type MessageRowData = { key: string; message: Message };
@@ -909,6 +1345,7 @@ export function SessionScreen(props: ComposerProps & {
   const readError = signal("");
   const refreshing = signal(false);
   const following = signal(true);
+  const hasNewMessages = signal(false);
   const confirmed = signal<ReturnType<typeof props.receipt>>(null);
   let list: ListRef | undefined;
   let rowKey = 0;
@@ -936,7 +1373,15 @@ export function SessionScreen(props: ComposerProps & {
       if (conversation.id !== props.id) throw new Error("工作台返回了不同的会话。");
       const { messages, ...session } = conversation;
       summary.set(session);
-      rows.update((previous) => updateRows(previous, messages, () => String(++rowKey)));
+      const previous = rows();
+      const next = updateRows(previous, messages, () => String(++rowKey));
+      const last = previous.at(-1)?.message;
+      const latest = next.at(-1)?.message;
+      if (!following() && last && latest && (next.length > previous.length ||
+        (next.length === previous.length && (last.role !== latest.role || last.text !== latest.text)))) {
+        hasNewMessages.set(true);
+      }
+      rows.set(next);
       confirmed.set(receipt);
       readError.set("");
       props.onRead(conversation);
@@ -1005,7 +1450,11 @@ export function SessionScreen(props: ComposerProps & {
             keyboardDismissMode="interactive"
             keyboardShouldPersistTaps="handled"
             scrollEventThrottle={100}
-            onScroll={(event) => following.set(event.offset.y + event.size.height >= event.contentSize.height - 56)}
+            onScroll={(event) => {
+              const atBottom = event.offset.y + event.size.height >= event.contentSize.height - 56;
+              following.set(atBottom);
+              if (atBottom) hasNewMessages.set(false);
+            }}
             empty={() => (
               <View style={layout.column}>
                 <EmptyState
@@ -1021,7 +1470,7 @@ export function SessionScreen(props: ComposerProps & {
         </View>
         {rows().length > 0 && !following() && (
           <Action
-            label="最新消息"
+            label={hasNewMessages() ? "有新消息" : "最新消息"}
             icon="latest"
             onPress={() => list?.scrollToEnd({ animated: true })}
             style={{ position: "absolute", bottom: 8, alignSelf: "center", ...layout.glass }}

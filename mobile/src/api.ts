@@ -4,6 +4,7 @@ export type Session = {
   agent: string;
   status: string;
   queued?: number;
+  helper?: boolean;
 };
 
 export type QueueEntry = { id: string; text: string; attachments: number; notification: boolean };
@@ -24,6 +25,7 @@ type Message = {
   role: "user" | "assistant";
   text: string;
   truncated: boolean;
+  timestamp?: string;
 };
 
 export type Conversation = Session & { messages: Message[] };
@@ -33,7 +35,8 @@ export type SessionOptions = { agent: string; name?: string; model?: string; eff
 
 export type Client = {
   projects(): Promise<Project[]>;
-  workspace(wid: string): Promise<Workspace>;
+  workspace(wid: string, archived: boolean): Promise<Workspace>;
+  setArchived(wid: string, id: string, archived: boolean): Promise<void>;
   read(wid: string, id: string): Promise<Conversation>;
   providers(): Promise<Provider[]>;
   create(wid: string, options: SessionOptions, text: string): Promise<{ id: string }>;
@@ -97,6 +100,7 @@ function isProject(value: unknown): value is Project {
 function isSession(value: unknown): value is Session {
   return isRecord(value) && typeof value.id === "string" && typeof value.name === "string"
     && typeof value.agent === "string" && typeof value.status === "string"
+    && (value.helper === undefined || typeof value.helper === "boolean")
     && (value.queued === undefined || (typeof value.queued === "number" && Number.isSafeInteger(value.queued) && value.queued > 0));
 }
 
@@ -114,7 +118,8 @@ function isProvider(value: unknown): value is Provider {
 
 function isMessage(value: unknown): value is Message {
   return isRecord(value) && (value.role === "user" || value.role === "assistant")
-    && typeof value.text === "string" && typeof value.truncated === "boolean";
+    && typeof value.text === "string" && typeof value.truncated === "boolean"
+    && (value.timestamp === undefined || (typeof value.timestamp === "string" && Number.isFinite(Date.parse(value.timestamp))));
 }
 
 export type Credentials = { origin: string; token: string };
@@ -215,14 +220,23 @@ export function connect(credentials: Credentials, onUnauthorized: () => void): C
       }
       return data.projects;
     },
-    async workspace(wid) {
-      const data = await request(workspacePath(wid));
+    async workspace(wid, archived) {
+      const data = await request(workspacePath(wid) + (archived ? "/archived" : ""));
       if (!isRecord(data) || typeof data.id !== "string" || typeof data.name !== "string"
         || typeof data.project !== "string" || !Array.isArray(data.sessions) || !data.sessions.every(isSession)) {
         throw new Error("服务器返回的工作区数据格式无效。");
       }
       if (data.id !== wid) throw new Error("工作台返回了不同的工作区。");
+      if (data.sessions.some((session) => (session.status === "archived") !== archived)) {
+        throw new Error("工作台返回的会话归档状态不匹配。");
+      }
       return { id: data.id, name: data.name, project: data.project, sessions: data.sessions };
+    },
+    async setArchived(wid, id, archived) {
+      const data = await request(`${sessionPath(wid, id)}/archive`, { action: archived ? "archive" : "restore" });
+      if (!isRecord(data) || data.id !== id || data.archived !== archived) {
+        throw new Error("操作结果未知，请刷新会话列表确认。");
+      }
     },
     async read(wid, id) {
       const data = await request(sessionPath(wid, id));

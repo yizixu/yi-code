@@ -22,7 +22,7 @@ const info = { id: workspace, name: '移动端', project: 'D:\\code\\yi-code', d
 const own = { id, name: '本区会话', agent: 'Codex', status: 'awaiting_answer', workspace_id: workspace };
 const bot = { ...own, id: botId, name: '本区 Bot', agent: 'OpenCode', status: 'ready' };
 const foreign = { ...own, id: foreignId, name: '外区会话', workspace_id: 'other-workspace' };
-const archived = { ...own, id: archivedId, status: 'archived' };
+const archived = { ...own, id: archivedId, status: 'archived', helper_for: id };
 
 function rejectCli(error) {
   throw Object.assign(new Error('应忽略的子进程错误详情'), {
@@ -246,6 +246,7 @@ test('已有历史直接读取，保留最近 60 条用户和助手消息及 CLI
   const history = Array.from({ length: 65 }, (_, index) => ({
     role: index % 2 ? 'assistant' : 'user', text: `第 ${index} 条`, truncated: index === 64,
   }));
+  history[64].timestamp = '2026-12-24T19:33:20+08:00';
   const { api, calls } = await setup(t, ([, operation]) => {
     if (operation === 'read') return [...history, { role: 'tool', text: '内部消息' }];
   });
@@ -279,6 +280,61 @@ const tasksPath = `${sessionsPath}/${id}/tasks`;
 const firstMessage = '2054ec62-84f4-4fdc-9f3e-1892de57f510';
 const secondMessage = '2054ec62-84f4-4fdc-9f3e-1892de57f511';
 const taskPost = body => ({ method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+
+test('归档列表按工作区隔离，归档和恢复分别核实状态、归属及 CLI 回执', async t => {
+  const { api, calls, base } = await setup(t, ([, action, target]) => {
+    if (action === 'archive') return { archived: [target], skipped: [] };
+    if (action === 'restore') return { applied: true };
+  });
+  const path = `${sessionsPath}/${botId}/archive`;
+  const change = action => taskPost({ action });
+  await expectError(await fetch(base + path, change('archive')), 401);
+  await expectError(await api('/v1/workspaces/other-workspace/archived'), 404);
+  await expectError(await api(path.replace(workspace, 'other-workspace'), change('archive')), 404);
+  await expectError(await api(path, change('delete')), 400);
+  await expectError(await api(path, taskPost({ action: 'restore', id })), 400);
+  assert.deepEqual(calls, []);
+  const result = await (await api(`${areaPath}/archived`)).json();
+  assert.deepEqual(result.sessions, [{ id: archivedId, name: archived.name, agent: archived.agent, status: 'archived', helper: true }]);
+  assert.deepEqual(calls.at(-1), ['session', 'list', '--workspace', workspace, '--archived']);
+  await expectError(await api(path, change('restore')), 404);
+  await expectError(await api(path.replace(botId, archivedId), change('archive')), 404);
+  await expectError(await api(path.replace(botId, foreignId), change('archive')), 404);
+  assert.deepEqual(await (await api(path, change('archive'))).json(), { id: botId, archived: true });
+  assert.deepEqual(await (await api(path.replace(botId, archivedId), change('restore'))).json(), { id: archivedId, archived: false });
+  assert.deepEqual(calls.filter(([, action]) => ['archive', 'restore'].includes(action)), [
+    ['session', 'archive', botId], ['session', 'restore', archivedId],
+  ]);
+});
+
+test('归档跳过不报成功，隐藏内部错误，拒绝错误回执和重复提交', async t => {
+  const started = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  let attempts = 0;
+  const { api } = await setup(t, ([, action]) => {
+    if (action === 'restore') return { applied: false };
+    if (action !== 'archive') return;
+    attempts++;
+    if (attempts === 1) {
+      started.resolve();
+      return finish.promise;
+    }
+    if (attempts === 2) return { archived: [], skipped: [{ id, reason: 'private' }] };
+    return { archived: [foreignId], skipped: [] };
+  });
+  const archive = () => api(`${sessionsPath}/${id}/archive`, taskPost({ action: 'archive' }));
+  const first = archive();
+  await started.promise;
+  try {
+    await expectError(await archive(), 409);
+  } finally {
+    finish.resolve({ archived: [], skipped: [{ id, reason: '有未发送的草稿或附件' }] });
+  }
+  await expectError(await first, 409, '无法归档，有未发送的草稿或附件');
+  await expectError(await archive(), 409, '无法归档，会话状态已变化，请刷新后重试');
+  await expectError(await archive(), 502);
+  await expectError(await api(`${sessionsPath}/${archivedId}/archive`, taskPost({ action: 'restore' })), 502);
+});
 
 test('任务面板只返回队列摘要，按 ID 执行操作并核验回执', async t => {
   const session = { ...own, status: 'running', queue_count: 2 };

@@ -60,6 +60,7 @@ function sessionSummary(session) {
   }
   const { id, name, agent, status } = session;
   const summary = { id, name, agent, status };
+  if (status === 'archived' && session.helper_for) summary.helper = true;
   if (Number.isSafeInteger(session.queue_count) && session.queue_count > 0) summary.queued = session.queue_count;
   return summary;
 }
@@ -197,16 +198,19 @@ export function createYiClient(options) {
     });
   }
 
-  async function listSessions(workspace) {
+  async function listSessions(workspace, archived = false) {
     checkWorkspace(workspace);
-    const sessions = await invoke(['session', 'list', '--workspace', workspace]);
+    const args = ['session', 'list', '--workspace', workspace];
+    if (archived) args.push('--archived');
+    const sessions = await invoke(args);
     if (!Array.isArray(sessions)) throw invalidResponse();
-    return sessions.filter((session) => session?.workspace_id === workspace && session.status !== 'archived');
+    // CLI 的 --archived 会同时返回活动会话和已归档会话。
+    return sessions.filter((session) => session?.workspace_id === workspace && (session.status === 'archived') === archived);
   }
 
-  async function ownedSession(workspace, id) {
+  async function ownedSession(workspace, id, archived = false) {
     if (!sessionIdPattern.test(id)) throw new GatewayError(404, '找不到指定会话');
-    const session = (await listSessions(workspace)).find((entry) => entry.id === id);
+    const session = (await listSessions(workspace, archived)).find((entry) => entry.id === id);
     if (!session) throw new GatewayError(404, '找不到指定会话');
     return session;
   }
@@ -235,6 +239,33 @@ export function createYiClient(options) {
   }
 
   const controlling = new Set();
+  async function setArchived(workspace, id, payload) {
+    const action = payload?.action;
+    if (!['archive', 'restore'].includes(action) || Object.keys(payload).length !== 1) {
+      throw new GatewayError(400, '请指定归档或恢复操作');
+    }
+    checkWorkspace(workspace);
+    if (controlling.has(id)) throw new GatewayError(409, '正在处理此会话的操作，请稍后刷新');
+    controlling.add(id);
+    try {
+      await ownedSession(workspace, id, action === 'restore');
+      const result = await invoke(['session', action, id]);
+      if (action === 'archive') {
+        if (result?.skipped?.[0]?.id === id) {
+          const reason = result.skipped[0].reason;
+          const message = ['后台会话正在接回', '无法读取待发队列', '有排队消息', '有待审批操作', '有待回答的问题', '会话运行中', '有待处理的协作任务',
+            '有未发送的草稿或附件', '尚未发送消息的临时会话', '会话正在连接或配置', '有尚未确认的消息'].includes(reason)
+            ? reason : '会话状态已变化，请刷新后重试';
+          throw new GatewayError(409, `无法归档，${message}`);
+        }
+        if (!Array.isArray(result?.archived) || result.archived.length !== 1 || result.archived[0] !== id) throw invalidResponse();
+      } else if (result?.applied !== true) throw invalidResponse();
+      return { id, archived: action === 'archive' };
+    } finally {
+      controlling.delete(id);
+    }
+  }
+
   async function control(workspace, id, payload) {
     const { action, version, message } = payload ?? {};
     const withMessage = queueActions.has(action);
@@ -276,9 +307,11 @@ export function createYiClient(options) {
         const messages = await call(['session', 'read', id, '--limit', String(messageLimit)], remaining());
         if (!Array.isArray(messages)) throw invalidResponse();
         return messages.filter((message) => ['user', 'assistant'].includes(message?.role))
-          .slice(-messageLimit).map(({ role, text, truncated }) => {
+          .slice(-messageLimit).map(({ role, text, truncated, timestamp }) => {
             if (typeof text !== 'string' || typeof truncated !== 'boolean') throw invalidResponse();
-            return { role, text, truncated };
+            const message = { role, text, truncated };
+            if (typeof timestamp === 'string' && Number.isFinite(Date.parse(timestamp))) message.timestamp = timestamp;
+            return message;
           });
       } catch (error) {
         if (!(error instanceof CliRejection)) throw error;
@@ -300,13 +333,14 @@ export function createYiClient(options) {
     providers,
     tasks,
     control,
-    async getWorkspace(workspace) {
+    setArchived,
+    async getWorkspace(workspace, archived = false) {
       checkWorkspace(workspace);
       const { projects } = await listWorkspaces();
       for (const project of projects) {
         const info = project.workspaces.find((entry) => entry.id === workspace);
         if (info) {
-          const sessions = (await listSessions(workspace)).map(sessionSummary);
+          const sessions = (await listSessions(workspace, archived)).map(sessionSummary);
           return { ...info, project: project.name, sessions };
         }
       }

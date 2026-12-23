@@ -263,6 +263,108 @@ test("项目分组搜索、工作区加载重试、当前标记和目录刷新",
   await app.waitFor("还没有项目");
 });
 
+test("同名项目独立折叠，搜索临时展开，清空后还原", async () => {
+  const app = await open("./main.tsx", {
+    storage: { workbenchAccess: JSON.stringify({ origin, token: "valid" }) },
+    network: {
+      [`GET ${directoryUrl}`]: { body: { projects: [
+        ...directory.projects,
+        { name: "yi-code", workspaces: [{ id: "second", name: "桌面端" }] },
+      ] } },
+    },
+  });
+  await app.waitFor("移动端");
+  await app.press("label:折叠项目 yi-code（第 1 个）");
+  expect(app.shows("移动端")).toBe(false);
+  expect(app.shows("桌面端")).toBe(true);
+  await app.type("id:workspace-search", "移动");
+  await app.waitFor("移动端");
+  expect(app.shows("桌面端")).toBe(false);
+  await app.clear("id:workspace-search");
+  await app.waitFor("桌面端");
+  expect(app.shows("移动端")).toBe(false);
+  await app.press("label:展开项目 yi-code（第 1 个）");
+  await app.waitFor("移动端");
+});
+
+test("复制会话 ID，手机草稿阻止归档，取消、失败重试和恢复按回执更新列表", async () => {
+  const workspace = { id: "workspace", name: "移动端", project: "yi-code" };
+  const url = `${workspaceUrl}/sessions/${session.id}`;
+  let archived = false;
+  const actions: string[] = [];
+  const app = await open("./main.tsx", {
+    width: 320, height: 640, clock: {},
+    storage: { workbenchAccess: JSON.stringify({ origin, token: "valid" }) },
+    network: {
+      [`GET ${directoryUrl}`]: { body: directory },
+      [`GET ${workspaceUrl}`]: () => ({ body: { ...workspace, sessions: archived ? [] : [session] } }),
+      [`GET ${workspaceUrl}/archived`]: () => ({ body: { ...workspace, sessions: archived ? [{ ...session, status: "archived", helper: true }] : [] } }),
+      [`GET ${url}`]: { body: { ...session, messages: [] } },
+      [`POST ${url}/archive`]: (request) => {
+        const { action } = JSON.parse(request.body!);
+        actions.push(action);
+        if (actions.length === 1) return { status: 409, body: { error: "无法归档，会话运行中" } };
+        archived = action === "archive";
+        return { body: { id: session.id, archived } };
+      },
+    },
+  });
+  await app.waitFor("移动端");
+  await app.press("label:移动端");
+  await app.press(session.name);
+  await app.type("id:message-input", "保留草稿");
+  await app.press("label:返回会话列表");
+  await app.waitFor("手机草稿");
+  await app.press("label:更多操作 · 构建检查");
+  expect(app.enabled("label:归档会话")).toBe(false);
+  await app.press("label:复制会话 ID");
+  await app.waitFor("已复制");
+  expect(app.clipboard()).toBe(session.id);
+  await app.press("label:关闭会话操作");
+  await app.press(session.name);
+  expect(app.value("id:message-input")).toBe("保留草稿");
+  await app.clear("id:message-input");
+  await app.press("label:返回会话列表");
+  await app.press("label:更多操作 · 构建检查");
+  await app.press("label:归档会话");
+  await app.press("label:取消");
+  expect(actions).toEqual([]);
+  await app.press("label:更多操作 · 构建检查");
+  await app.press("label:归档会话");
+  await app.press("label:确认归档");
+  await app.waitFor("无法归档，会话运行中");
+  await app.press("label:确认归档");
+  await app.waitFor("还没有会话");
+  await app.press("label:已归档");
+  await app.press("label:构建检查，Codex，已归档");
+  await app.waitFor("此协助会话恢复后将变为普通会话。");
+  await app.press("label:恢复会话");
+  await app.waitFor("暂无已归档会话");
+  await app.press("label:当前会话");
+  await app.waitFor(session.name);
+  expect(actions).toEqual(["archive", "archive", "restore"]);
+});
+
+test("切换到已归档后，迟到的活动会话列表不能覆盖归档结果", async () => {
+  const workspace = { id: "workspace", name: "移动端", project: "yi-code" };
+  const app = await open("./main.tsx", {
+    clock: {},
+    storage: { workbenchAccess: JSON.stringify({ origin, token: "valid" }) },
+    network: {
+      [`GET ${directoryUrl}`]: { body: directory },
+      [`GET ${workspaceUrl}`]: { delay: 4000, body: { ...workspace, sessions: [session] } },
+      [`GET ${workspaceUrl}/archived`]: { body: { ...workspace, sessions: [] } },
+    },
+  });
+  await app.waitFor("移动端");
+  await app.press("label:移动端");
+  await app.press("label:已归档");
+  await app.waitFor("暂无已归档会话");
+  await app.wait(4100);
+  expect(app.shows("暂无已归档会话")).toBe(true);
+  expect(app.shows(session.name)).toBe(false);
+});
+
 test("会话状态和关键词组合筛选，前台更新列表，后台与详情页暂停列表刷新", async () => {
   const sessions = [
     { ...session, status: "running" },
@@ -345,6 +447,35 @@ test("助手回复渲染 Markdown，复制保留原文，后台暂停会话轮�
   expect(reads).toBe(1);
   await app.setLifecycle("active");
   await app.waitUntil(() => reads === 2);
+});
+
+test("上翻后区分补全时间与新回复，点击提示返回底部", async () => {
+  const messages = Array.from({ length: 30 }, (_, i) => ({
+    role: "assistant", text: `第 ${i + 1} 条回复`, truncated: false, timestamp: "2024-01-01T10:30:00Z",
+  }));
+  const app = await open("./main.tsx", {
+    width: 320, height: 640, clock: {},
+    storage: { workbenchAccess: JSON.stringify({ origin, token: "valid" }) },
+    network: {
+      [`GET ${directoryUrl}`]: { body: directory },
+      [`GET ${workspaceUrl}`]: { body: { id: "workspace", name: "移动端", project: "yi-code", sessions: [session] } },
+      [`GET ${workspaceUrl}/sessions/${session.id}`]: () => ({ body: { ...session, messages } }),
+    },
+  });
+  await app.waitFor("移动端");
+  await app.press("label:移动端");
+  await app.press(session.name);
+  await app.waitFor("第 30 条回复");
+  await app.scroll("id:message-list", -900);
+  await app.waitFor("label:最新消息");
+  messages[29].timestamp = "2024-01-01T10:31:00Z";
+  await app.wait(2600);
+  expect(app.shows("label:有新消息")).toBe(false);
+  messages.push({ ...messages[29], text: "最新结果" });
+  await app.wait(2600);
+  await app.press("label:有新消息");
+  await app.waitFor("最新结果");
+  await app.waitUntil(() => !app.shows("label:有新消息"));
 });
 
 test("任务面板按消息 ID 操作，确认中断前暂停刷新，返回后保留草稿", async () => {

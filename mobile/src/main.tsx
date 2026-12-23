@@ -9,9 +9,10 @@ function createWorkspaceRoute(entry: WorkspaceEntry) {
     page: "workspace" as const,
     entry,
     data: signal<Workspace | null>(null),
+    archived: signal(false),
     refreshing: signal(false),
     error: signal(""),
-    refreshAgain: false,
+    revision: 0,
   };
 }
 
@@ -180,36 +181,28 @@ function App() {
     nav.push(createWorkspaceRoute(entry));
   }
 
-  async function refreshWorkspace(route: WorkspaceRoute, afterCreate = false) {
+  function refreshVisibleWorkspace(wid: string) {
+    const route = nav.routes().find((item) => item.page === "workspace" && item.entry.id === wid);
+    if (route?.page === "workspace") void refreshWorkspace(route, true);
+  }
+
+  async function refreshWorkspace(route: WorkspaceRoute, force = false) {
     const current = connection;
-    const active = () => connection === current && nav.routes().includes(route);
-    if (!current || !active()) return;
-    if (route.refreshing()) {
-      if (afterCreate) route.refreshAgain = true;
-      return;
-    }
+    if (!current || !nav.routes().includes(route) || (route.refreshing() && !force)) return;
+    const revision = ++route.revision;
+    const active = () => connection === current && nav.routes().includes(route) && revision === route.revision;
 
     route.refreshing.set(true);
     try {
-      const updated = await current.client.workspace(route.entry.id);
+      const updated = await current.client.workspace(route.entry.id, route.archived());
       if (!active()) return;
-      if (!route.refreshAgain) {
-        route.data.set(updated);
-        selectedId.set(updated.id);
-        route.error.set("");
-      }
+      route.data.set(updated);
+      selectedId.set(updated.id);
+      route.error.set("");
     } catch (error) {
-      if (active() && !route.refreshAgain) {
-        route.error.set(errorMessage(error, "无法刷新工作区。"));
-      }
+      if (active()) route.error.set(errorMessage(error, "无法刷新工作区。"));
     } finally {
-      if (active()) {
-        route.refreshing.set(false);
-        if (route.refreshAgain) {
-          route.refreshAgain = false;
-          void refreshWorkspace(route);
-        }
-      }
+      if (active()) route.refreshing.set(false);
     }
   }
 
@@ -237,8 +230,7 @@ function App() {
           Keyboard.dismiss();
           nav.replace({ page: "session", workspace: route.workspace, id });
         }
-        const visible = nav.routes().find((item): item is WorkspaceRoute => item.page === "workspace" && item.entry.id === wid);
-        if (visible) void refreshWorkspace(visible, true);
+        refreshVisibleWorkspace(wid);
       } else {
         const receipt = await current.client.send(wid, route.id, original);
         if (connection !== current) return;
@@ -265,6 +257,28 @@ function App() {
     const draft = createDraft();
     drafts.set(id, draft);
     return draft;
+  }
+
+  function hasDraft(current: Connection, wid: string, id: string) {
+    const draft = current.drafts.get(wid)?.get(id);
+    return !!draft && (draft.sending() || !!draft.text());
+  }
+
+  async function setArchived(route: WorkspaceRoute, id: string, archived: boolean) {
+    const current = connection;
+    const wid = route.entry.id;
+    if (!current || !isTop(route) || route.archived() === archived || !route.data()?.sessions.some((item) => item.id === id)) {
+      throw new Error("会话状态已变化，请刷新后重试。");
+    }
+    if (archived && hasDraft(current, wid, id)) throw new Error("请先处理手机上的草稿或等待发送完成。");
+    try {
+      await current.client.setArchived(wid, id, archived);
+      if (connection === current && route.archived() !== archived) {
+        route.data.update((data) => data && { ...data, sessions: data.sessions.filter((item) => item.id !== id) });
+      }
+    } finally {
+      if (connection === current) refreshVisibleWorkspace(wid);
+    }
   }
 
   function updateSession(route: WorkspaceRoute, conversation: Conversation) {
@@ -312,22 +326,34 @@ function App() {
           />;
         }
         if (route.page === "workspace") {
+          const current = connection!;
           return (
             <WorkspaceScreen
               name={route.entry.name}
               workspace={route.data()}
+              archived={route.archived()}
+              hasDraft={(id) => isTop(route) && hasDraft(current, route.entry.id, id)}
+              onArchivedChange={(archived) => {
+                if (!isTop(route) || archived === route.archived()) return;
+                Keyboard.dismiss();
+                route.data.set(null);
+                route.error.set("");
+                route.archived.set(archived);
+                void refreshWorkspace(route, true);
+              }}
+              onArchive={(id, archived) => setArchived(route, id, archived)}
               refreshing={route.refreshing()}
               error={route.error()}
               onRefresh={() => { void refreshWorkspace(route); }}
               onBack={() => goBack(route)}
               onDisconnect={() => disconnect()}
               onOpen={(id) => {
-                if (!isTop(route)) return;
+                if (!isTop(route) || route.archived()) return;
                 Keyboard.dismiss();
                 nav.push({ page: "session", workspace: route, id });
               }}
               onNew={() => {
-                if (!isTop(route)) return;
+                if (!isTop(route) || route.archived()) return;
                 Keyboard.dismiss();
                 nav.push({ page: "new", workspace: route });
               }}
