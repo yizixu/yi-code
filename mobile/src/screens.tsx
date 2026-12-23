@@ -1,12 +1,10 @@
 import {
-  Canvas, cleanup, Clipboard, effect, keyboardFrame, List, platform, safeArea, Scroll, signal, Text, untracked, View,
+  Canvas, cleanup, Clipboard, colorScheme, effect, keyboardFrame, List, platform, safeArea, Scroll, signal, Text, untracked, View,
   type InputRef, type JSX, type ListRef, type ViewStyle,
 } from "nsh";
 import { Button, Input, NavPage, Select, TextView } from "nsh/base";
 import type { Choice, Client, Conversation, Project, Provider, Session, SessionOptions, Workspace, WorkspaceEntry } from "./api";
 import { color, field, layout, type } from "./styles";
-
-const statusBar = { foreground: "dark" } as const;
 
 const paths = {
   back: [[[14.5, 5], [7.5, 12], [14.5, 19]]],
@@ -14,7 +12,11 @@ const paths = {
   down: [[[6, 9], [12, 15], [18, 9]]],
   search: [[[15.5, 15.5], [20, 20]]],
   new: [[[5, 12], [19, 12]], [[12, 5], [12, 19]]],
-  send: [[[12, 19], [12, 5]], [[5.5, 11.5], [12, 5], [18.5, 11.5]]],
+  enter: [[[20, 5], [20, 13], [18, 15], [4, 15]], [[9, 10], [4, 15], [9, 20]]],
+  copy: [[[15, 5], [15, 3], [3, 3], [3, 15], [5, 15]], [[9, 9], [21, 9], [21, 21], [9, 21], [9, 9]]],
+  check: [[[5, 12], [10, 17], [19, 7]]],
+  layers: [[[3, 7], [12, 3], [21, 7], [12, 11], [3, 7]], [[3, 12], [12, 16], [21, 12]], [[3, 17], [12, 21], [21, 17]]],
+  terminal: [[[4, 6], [10, 12], [4, 18]], [[12, 18], [20, 18]]],
   latest: [[[12, 4], [12, 17]], [[6, 11], [12, 17], [18, 11]], [[5, 21], [19, 21]]],
   refresh: [[[20, 4], [20, 9], [15, 9]], [[4, 20], [4, 15], [9, 15]]],
   leave: [[[10, 4], [5, 4], [5, 20], [10, 20]], [[10, 12], [20, 12]], [[16, 8], [20, 12], [16, 16]]],
@@ -42,7 +44,7 @@ function Icon(props: { name: IconName; size?: number; tint?: string }) {
           ctx.moveTo(16.56, 5.76);
           ctx.lineTo(8.64, 18.48);
           ctx.stroke();
-          ctx.fillStyle = color.blue;
+          ctx.fillStyle = "#A69BFF";
           ctx.beginPath();
           ctx.arc(7.92, 8.4, 2.2, 0, Math.PI * 2);
           ctx.fill();
@@ -74,15 +76,17 @@ function Icon(props: { name: IconName; size?: number; tint?: string }) {
 
 function Tile(props: { icon: IconName; size: number; iconSize: number }) {
   return (
-    <View style={{ ...layout.brandTile, width: props.size, height: props.size, borderRadius: Math.round(props.size * 0.28) }}>
-      <Icon name={props.icon} size={props.iconSize} tint={props.icon === "brand" ? color.ink : color.blue} />
+    <View style={{ ...layout.center, flexShrink: 0, width: props.size, height: props.size, borderRadius: Math.round(props.size * 0.28),
+      backgroundColor: props.icon === "brand" ? "#181B30" : color.accentWash,
+      backgroundImage: props.icon === "brand" ? "linear-gradient(145deg, #393C55, #101325)" : undefined }}>
+      <Icon name={props.icon} size={props.iconSize} tint={props.icon === "brand" ? color.white : color.accent} />
     </View>
   );
 }
 
 export function Screen(props: { title: string; children: JSX.Element; avoidKeyboard?: boolean }) {
   return (
-    <NavPage title={props.title} headerVisible={false} statusBar={statusBar}>
+    <NavPage title={props.title} headerVisible={false} statusBar={{ foreground: colorScheme() === "dark" ? "light" : "dark" }}>
       <View style={{
         ...layout.screen,
         paddingTop: "env(safe-area-inset-top)",
@@ -101,12 +105,18 @@ export function Action(props: {
   icon?: IconName;
   onPress: () => void;
   primary?: boolean;
+  danger?: boolean;
   iconOnly?: boolean;
   disabled?: boolean;
   busy?: boolean;
   style?: ViewStyle;
 }) {
-  const foreground = () => props.disabled ? color.secondary : props.primary ? color.white : color.blue;
+  const foreground = () => {
+    if (props.disabled) return color.secondary;
+    if (props.primary) return color.onAccent;
+    if (props.danger) return color.danger;
+    return props.iconOnly ? color.body : color.accent;
+  };
   return (
     <Button
       accessibilityLabel={props.label}
@@ -114,15 +124,16 @@ export function Action(props: {
       disabled={props.disabled}
       busy={props.busy}
       style={{
-        ...layout.row, ...layout.center, minHeight: 48, minWidth: 48, flexShrink: 0, gap: 8,
+        ...layout.row, ...layout.center, minHeight: 44, minWidth: 44, flexShrink: 0, gap: 7,
         paddingHorizontal: props.iconOnly ? 0 : 16,
-        backgroundColor: props.primary ? color.blue : undefined,
-        borderRadius: props.iconOnly ? 13 : 12,
+        backgroundColor: props.primary ? color.accent : undefined,
+        boxShadow: props.primary && !props.disabled ? `0 3px 8px ${color.shadow}` : undefined,
+        borderRadius: 10,
         ...props.style,
       }}
-      activeStyle={{ backgroundColor: props.primary ? color.bluePressed : color.blueWash }}
+      activeStyle={{ backgroundColor: props.primary ? color.accentPressed : color.accentWash }}
       disabledStyle={layout.disabled}
-      focusVisibleStyle={{ borderWidth: 2, borderColor: color.blue }}
+      focusVisibleStyle={{ borderWidth: 2, borderColor: color.accent }}
     >
       {props.icon && <Icon name={props.icon} tint={foreground()} />}
       {!props.iconOnly && <Text style={{ ...type.label, color: foreground(), textAlign: "center", flexShrink: 1 }}>{props.label}</Text>}
@@ -174,20 +185,25 @@ export function ConnectionScreen(props: {
         keyboardShouldPersistTaps="handled"
         keyboardDismissMode="on-drag"
       >
-        <View style={{ ...layout.formColumn, gap: 28, paddingTop: 44, paddingBottom: 24 + (keyboardFrame().height > 0 ? 0 : safeArea().bottom) }}>
+        <View style={{ ...layout.formColumn, gap: 22, paddingTop: 36, paddingBottom: 24 + (keyboardFrame().height > 0 ? 0 : safeArea().bottom) }}>
           <View style={{ ...layout.row, gap: 11 }}>
-            <Tile icon="brand" size={46} iconSize={34} />
+            <Tile icon="brand" size={36} iconSize={30} />
             <Text style={type.wordmark}>yi-code</Text>
           </View>
           <View style={{ gap: 8 }}>
             <Text role="header" style={type.hero}>连接工作台</Text>
-            <Text style={type.muted}>使用工作台生成的配对二维码或链接连接，也可以手动输入地址和访问令牌。</Text>
+            <Text style={type.muted}>打开电脑端「设置 → 移动端」，生成配对二维码或链接。</Text>
           </View>
           <View style={{ gap: 16 }}>
-            <View style={{ gap: 8 }}>
+            <View style={{ gap: 6 }}>
               {props.canScan ? <Action label="扫描配对二维码" primary disabled={props.pending} onPress={() => { void props.onScan(); }} /> : null}
-              <Action label="粘贴配对链接" disabled={props.pending} onPress={() => { void props.onPastePair(); }} />
-              <Text style={type.small}>{props.canScan ? "扫描工作台的配对二维码后自动连接。" : "使用系统相机扫码并打开网页即可自动连接。若要在应用中连接，请复制配对链接后粘贴。"}</Text>
+              <Action label="粘贴配对链接" primary={!props.canScan} disabled={props.pending} onPress={() => { void props.onPastePair(); }} />
+              {!props.canScan && <Text style={type.small}>也可以用系统相机扫码，打开网页自动连接。</Text>}
+            </View>
+            <View style={{ ...layout.row, gap: 12 }}>
+              <View style={{ flex: 1, height: 1, backgroundColor: color.line }} />
+              <Text style={type.small}>手动连接</Text>
+              <View style={{ flex: 1, height: 1, backgroundColor: color.line }} />
             </View>
             <View style={{ gap: 7 }}>
               <Text style={type.label}>工作台地址</Text>
@@ -239,7 +255,7 @@ export function ConnectionScreen(props: {
             <Action label={props.pending ? "正在连接…" : "连接工作台"} primary disabled={!canConnect()} busy={props.pending} onPress={submit} />
             <View style={{ ...layout.row, gap: 6, justifyContent: "center" }}>
               <Icon name="lock" size={16} tint={color.secondary} />
-              <Text style={type.small}>本机记住 HTTPS 连接，断开连接时清除令牌。</Text>
+              <Text style={{ ...type.small, flexShrink: 1 }}>本机记住 HTTPS 连接，断开连接时清除令牌。</Text>
             </View>
           </View>
         </View>
@@ -266,15 +282,16 @@ function statusGroup(status: string): SessionFilter | undefined {
 }
 
 function statusColor(status: string) {
-  if (status === "failed") return "#B13232";
+  if (status === "failed") return color.danger;
+  if (status === "unread" || status === "ready") return color.success;
   const group = statusGroup(status);
-  if (group === "待处理") return "#A15707";
-  return group ? color.blue : color.secondary;
+  if (group === "待处理") return color.warning;
+  return group ? color.accent : color.secondary;
 }
 
 export function Status(props: { value: string }) {
   return (
-    <View style={{ ...layout.row, gap: 5, alignSelf: "flex-start", flexShrink: 0 }}>
+    <View style={{ ...layout.row, gap: 5, flexShrink: 0 }}>
       <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: statusColor(props.value) }} />
       <Text style={{ ...type.small, color: statusColor(props.value) }}>
         {statuses.get(props.value) ?? "状态未知"}
@@ -292,8 +309,8 @@ function SearchField(props: { id: string; label: string; value: string; onChange
     <View style={{ justifyContent: "center" }}>
       <Input testID={props.id} accessibilityLabel={props.label} placeholder={props.label}
         value={props.value} onChange={({ value }) => props.onChange(value)} returnKeyType="search" autoCorrect={false}
-        style={{ ...field, minHeight: 44, paddingVertical: 10, paddingLeft: 40, backgroundColor: color.page, borderColor: color.page }}
-        focusStyle={{ ...layout.focus, backgroundColor: color.white }} />
+        style={{ ...field, minHeight: 44, paddingVertical: 10, paddingLeft: 40 }}
+        focusStyle={{ ...layout.focus, backgroundColor: color.glass }} />
       <View style={{ position: "absolute", left: 12, pointerEvents: "none" }}>
         <Icon name="search" tint={color.secondary} />
       </View>
@@ -326,7 +343,8 @@ export function DirectoryScreen(props: {
     <Screen title="项目与工作区" avoidKeyboard>
       <View style={layout.header}>
         <View style={{ ...layout.column, ...layout.row, minHeight: 60, paddingRight: 6 }}>
-          <Text role="header" style={{ ...type.heading, flex: 1 }}>项目与工作区</Text>
+          <Tile icon="brand" size={29} iconSize={24} />
+          <Text role="header" style={{ ...type.heading, flex: 1, marginLeft: 10 }}>项目与工作区</Text>
           <Action label={props.refreshing ? "正在刷新" : "刷新目录"} icon="refresh" iconOnly disabled={props.refreshing} onPress={props.onRefresh} />
           <Action label="断开连接" icon="leave" iconOnly onPress={props.onDisconnect} />
         </View>
@@ -340,7 +358,7 @@ export function DirectoryScreen(props: {
         each={filtered()}
         keyExtractor={(project, index) => `${project.name}:${index}`}
         estimatedItemSize={140}
-        contentStyle={{ paddingTop: 16, paddingBottom: 16 + safeArea().bottom }}
+        contentStyle={{ paddingTop: 12, paddingBottom: 16 + safeArea().bottom }}
         keyboardShouldPersistTaps="handled"
         keyboardDismissMode="on-drag"
         empty={() => (
@@ -352,25 +370,27 @@ export function DirectoryScreen(props: {
         )}
       >
         {(project) => (
-          <View style={{ ...layout.column, gap: 8, paddingBottom: 16 }}>
-            <Text role="header" style={type.heading}>{project().name}</Text>
-            <View style={{ ...layout.card, padding: 6, gap: 3 }}>
+          <View style={{ ...layout.column, paddingBottom: 12 }}>
+            <View style={{ ...layout.row, gap: 9, minHeight: 40 }}>
+              <Icon name="folder" size={22} tint={color.body} />
+              <Text role="header" style={{ ...type.label, fontSize: 16, flex: 1 }}>{project().name}</Text>
+            </View>
+            <View style={{ marginLeft: 10, paddingLeft: 9, borderLeftWidth: 1, borderColor: color.line, gap: 2 }}>
               {project().workspaces.length === 0 ? (
                 <Text style={{ ...type.muted, padding: 12 }}>暂无工作区</Text>
               ) : project().workspaces.map((entry) => (
                 <Button
                   onPress={() => props.onOpen(entry)}
                   accessibilityLabel={`${entry.name}${props.currentId === entry.id ? "，当前工作区" : ""}`}
-                  style={{ ...layout.row, gap: 10, minHeight: 58, padding: 8, borderRadius: 12, backgroundColor: props.currentId === entry.id ? color.blueWash : color.white }}
-                  activeStyle={{ backgroundColor: color.blueWash }}
-                  focusVisibleStyle={layout.focus}
+                  style={{ ...layout.row, gap: 9, minHeight: 48, padding: 9, borderRadius: 10, borderWidth: 1,
+                    borderColor: props.currentId === entry.id ? color.accentEdge : "transparent",
+                    backgroundColor: props.currentId === entry.id ? color.accentWash : undefined }}
+                  activeStyle={{ backgroundColor: color.accentWash }} focusVisibleStyle={layout.focus}
                 >
-                  <Tile icon="folder" size={34} iconSize={18} />
-                  <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
-                    <Text style={{ ...type.label, numberOfLines: 2 }}>{entry.name}</Text>
-                    {props.currentId === entry.id ? <Text style={{ ...type.small, color: color.blue }}>当前工作区</Text> : null}
-                  </View>
-                  <Icon name="next" size={18} tint={color.secondary} />
+                  <Icon name="layers" size={18} tint={props.currentId === entry.id ? color.accent : color.secondary} />
+                  <Text style={{ ...type.body, flex: 1, numberOfLines: 2, fontWeight: props.currentId === entry.id ? 600 : 400 }}>{entry.name}</Text>
+                  {props.currentId === entry.id ? <Text style={{ ...type.small, color: color.accent }}>当前工作区</Text> : null}
+                  <Icon name="next" size={16} tint={color.secondary} />
                 </Button>
               ))}
             </View>
@@ -416,20 +436,22 @@ export function WorkspaceScreen(props: {
               {props.workspace && <Text style={type.small}>{`· ${props.workspace.sessions.length} 个会话`}</Text>}
             </View>
           </View>
-          <Action label="切换工作区" onPress={props.onBack} style={{ paddingHorizontal: 8, minHeight: 44, backgroundColor: color.blueWash }} />
+          <Action label="切换工作区" onPress={props.onBack} style={{ paddingHorizontal: 8, backgroundColor: color.neutral }} />
           <Action label={props.refreshing ? "正在刷新" : "刷新工作区"} icon="refresh" iconOnly disabled={props.refreshing} onPress={props.onRefresh} />
           <Action label="断开连接" icon="leave" iconOnly onPress={props.onDisconnect} />
         </View>
         {hasSessions() || query() || filter() !== "全部" ? (
-          <View style={{ ...layout.column, gap: 6, paddingBottom: 6 }}>
+          <View style={{ ...layout.column, gap: 8, paddingBottom: 10 }}>
             <SearchField id="session-search" label="搜索会话或智能体" value={query()} onChange={(value) => query.set(value)} />
-            <View style={{ ...layout.row, gap: 4 }}>
+            <View style={{ ...layout.row, gap: 2, backgroundColor: color.neutral, borderRadius: 12, padding: 3 }}>
               {filters.map((label) => (
                 <Button accessibilityLabel={label} selected={filter() === label} onPress={() => filter.set(label)}
-                  style={{ ...layout.center, minHeight: 44, flex: 1, borderRadius: 10,
-                    backgroundColor: filter() === label ? color.blueWash : color.white }}
-                  activeStyle={{ backgroundColor: color.blueWash }}>
-                  <Text style={{ ...type.label, fontSize: 14, color: filter() === label ? color.blue : color.secondary }}>{label}</Text>
+                  style={{ ...layout.center, minHeight: 40, flex: 1, borderRadius: 9,
+                    backgroundColor: filter() === label ? color.selected : undefined,
+                    boxShadow: filter() === label ? `0 2px 5px ${color.shadow}` : undefined }}
+                  activeStyle={{ backgroundColor: color.accentWash }}>
+                  <Text style={{ ...type.label, fontSize: 14, fontWeight: filter() === label ? 600 : 400,
+                    color: filter() === label ? color.ink : color.secondary }}>{label}</Text>
                 </Button>
               ))}
             </View>
@@ -443,7 +465,7 @@ export function WorkspaceScreen(props: {
         style={layout.flex}
         each={filtered()}
         keyExtractor={(session) => session.id}
-        estimatedItemSize={82}
+        estimatedItemSize={67}
         keyboardShouldPersistTaps="handled"
         keyboardDismissMode="on-drag"
         empty={() => (
@@ -457,34 +479,38 @@ export function WorkspaceScreen(props: {
             ) : null}
           </View>
         )}
-        contentStyle={{ paddingVertical: 12 }}
+        contentStyle={{ paddingVertical: 4 }}
       >
         {(session) => (
-          <View style={{ ...layout.column, paddingBottom: 8 }}>
+          <View style={{ ...layout.column, paddingHorizontal: 8 }}>
             <Button
               onPress={() => props.onOpen(session().id)}
               accessibilityLabel={`${session().name || "未命名会话"}，${agentName(session().agent)}，${statuses.get(session().status) ?? "状态未知"}`}
-              style={{ ...layout.card, ...layout.row, gap: 11, minHeight: 72, paddingHorizontal: 12, paddingVertical: 10 }}
-              activeStyle={{ backgroundColor: color.blueWash }}
-              focusVisibleStyle={layout.focus}
+              style={{ ...layout.row, gap: 11, minHeight: 66, paddingHorizontal: 10, borderRadius: 10 }}
+              activeStyle={{ backgroundColor: color.accentWash }}
+              focusVisibleStyle={{ backgroundColor: color.neutral }}
             >
-              <Tile icon="chat" size={38} iconSize={18} />
-              <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
-                <Text style={{ ...type.label, numberOfLines: 2 }}>{session().name || "未命名会话"}</Text>
-                <View style={{ ...layout.row, flexWrap: "wrap", gap: 8 }}>
-                  <Text style={{ ...type.small, flexShrink: 1, numberOfLines: 1 }}>{agentName(session().agent)}</Text>
-                  <Status value={session().status} />
-                  {session().queued ? <Text style={{ ...type.small, color: color.blue }}>{`待发 ${session().queued}`}</Text> : null}
-                </View>
+              <View style={{ ...layout.center, backgroundColor: color.accentWash, width: 32, height: 32, borderRadius: 10 }}>
+                <Icon name={session().agent.toLowerCase() === "codex" ? "terminal" : "chat"} size={18} tint={color.accent} />
               </View>
-              <Icon name="next" size={17} tint={color.secondary} />
+              <View style={{ ...layout.row, flex: 1, minWidth: 0, gap: 10, paddingVertical: 12, borderBottomWidth: 1, borderColor: color.line }}>
+                <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+                  <Text style={{ ...type.label, fontWeight: session().status === "unread" ? 650 : 500, numberOfLines: 2 }}>{session().name || "未命名会话"}</Text>
+                  <View style={{ ...layout.row, gap: 8 }}>
+                    <Text style={{ ...type.small, flexShrink: 1, numberOfLines: 1 }}>{agentName(session().agent)}</Text>
+                    {session().queued ? <Text style={{ ...type.small, color: color.accent }}>{`待发 ${session().queued}`}</Text> : null}
+                  </View>
+                </View>
+                <Status value={session().status} />
+              </View>
             </Button>
           </View>
         )}
       </List>
       <View style={layout.dock}>
         <View style={{ ...layout.column, paddingTop: 10, paddingBottom: 10 + (keyboardFrame().height > 0 ? 0 : safeArea().bottom) }}>
-          <Action label="新建会话" icon="new" primary disabled={!props.workspace} onPress={props.onNew} />
+          <Action label="新建会话" icon="new" primary disabled={!props.workspace} onPress={props.onNew}
+            style={{ alignSelf: "flex-end", paddingHorizontal: 18, borderRadius: 13, minHeight: 48 }} />
         </View>
       </View>
     </Screen>
@@ -501,7 +527,8 @@ type ComposerProps = {
 
 function Composer(props: ComposerProps & { creating?: boolean; disabled?: boolean }) {
   const textHeight = signal(field.lineHeight);
-  const insets = 2 * (field.paddingVertical + field.borderWidth);
+  const singleHeight = 44;
+  const padding = (singleHeight - field.lineHeight) / 2;
   const composing = signal(false);
   const canSend = () => !props.disabled && !props.sending() && !composing() && (props.creating || !!props.draft().trim());
   const send = () => { if (canSend()) props.onSend(); };
@@ -513,9 +540,21 @@ function Composer(props: ComposerProps & { creating?: boolean; disabled?: boolea
 
   return (
     <View style={layout.dock}>
-      <View style={{ ...layout.column, gap: 8, paddingTop: 10, paddingBottom: 10 + (keyboardFrame().height > 0 ? 0 : safeArea().bottom) }}>
+      <View style={{ ...layout.column, gap: 8, paddingTop: 6, paddingBottom: 10 + (keyboardFrame().height > 0 ? 0 : safeArea().bottom) }}>
         {props.error() ? <Notice message={`${props.creating ? "创建失败" : "发送失败"} · ${props.error()}`} /> : null}
-        <View style={{ ...layout.row, alignItems: "flex-end", gap: 8 }}>
+        <View
+          style={{
+            ...layout.glass,
+            ...layout.row,
+            alignItems: "flex-end",
+            gap: 8,
+            borderCurve: "continuous",
+            paddingLeft: 14,
+            paddingRight: 6,
+            paddingVertical: 6,
+          }}
+          focusWithinStyle={layout.focus}
+        >
           <Input
             testID="message-input"
             accessibilityLabel={props.creating ? "第一条消息" : "消息"}
@@ -527,14 +566,24 @@ function Composer(props: ComposerProps & { creating?: boolean; disabled?: boolea
             submitBehavior={platform.desktop ? "submit" : "newline"}
             placeholder={props.creating ? "首条消息（选填）" : "输入消息"}
             onContentSizeChange={({ size }) => textHeight.set(Math.min(field.lineHeight * 5, Math.ceil(size.height)))}
-            style={{ ...field, height: props.draft() ? textHeight() + insets : field.minHeight, flex: 1, minWidth: 0 }}
-            focusStyle={layout.focus}
+            style={{
+              ...field,
+              flex: 1,
+              minWidth: 0,
+              minHeight: singleHeight,
+              height: props.draft() ? textHeight() + padding * 2 : singleHeight,
+              borderWidth: 0,
+              borderRadius: 0,
+              backgroundColor: "transparent",
+              paddingHorizontal: 0,
+              paddingVertical: padding,
+            }}
           />
           <Action
             label={label()}
-            icon={props.creating ? undefined : "send"}
+            icon={props.creating ? undefined : "enter"}
             iconOnly={!props.creating}
-            style={props.creating ? { width: 100, paddingHorizontal: 8 } : undefined}
+            style={{ width: props.creating ? 100 : 48, minHeight: singleHeight, paddingHorizontal: 8, borderRadius: 11 }}
             primary
             disabled={!canSend()}
             busy={props.sending()}
@@ -552,18 +601,27 @@ function RoomHeader(props: {
 }) {
   return (
     <View style={layout.header}>
-      <View style={{ ...layout.column, ...layout.row, minHeight: 60, gap: 4, paddingHorizontal: 6, paddingVertical: 6 }}>
+      <View style={{ ...layout.column, ...layout.row, minHeight: 58, gap: 6, paddingHorizontal: 8, paddingVertical: 6 }}>
         <Action label="返回会话列表" icon="back" iconOnly onPress={props.onBack} />
-        <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
-          <Text role="header" style={{ ...type.heading, fontSize: 17, lineHeight: 23, numberOfLines: 2 }}>{props.title}</Text>
-          <View style={{ ...layout.row, flexWrap: "wrap", gap: 8 }}>
+        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+          <Text role="header" style={{ ...type.heading, fontSize: 16, lineHeight: 22, numberOfLines: 2 }}>{props.title}</Text>
+          <View style={{ ...layout.row, flexWrap: "wrap", gap: 6 }}>
             <Text style={{ ...type.small, flexShrink: 1, numberOfLines: 1 }}>{props.subtitle}</Text>
             {props.status ? <Status value={props.status} /> : null}
           </View>
         </View>
         {props.onTasks && (
-          <Action label={props.queued ? `待发 ${props.queued}` : "任务"} onPress={props.onTasks}
-            style={{ backgroundColor: color.blueWash, paddingHorizontal: 10, minHeight: 44 }} />
+          <Action
+            label={props.queued ? `待发 ${props.queued}` : "任务"}
+            onPress={props.onTasks}
+            style={{
+              paddingHorizontal: 11,
+              borderRadius: 10,
+              backgroundColor: props.queued ? color.accentWash : color.neutral,
+              borderWidth: 1,
+              borderColor: props.queued ? color.accentEdge : color.line,
+            }}
+          />
         )}
         {props.onRefresh && (
           <Action label={props.busy ? "正在刷新" : "刷新会话"} icon="refresh" iconOnly disabled={props.busy} onPress={props.onRefresh} />
@@ -588,14 +646,14 @@ function SessionSelect(props: {
       searchable={props.items.length > 8}
       searchPlaceholder={`搜索${props.label}`}
       searchStyle={field}
-      popupStyle={{ ...layout.card, padding: 8 }}
-      backdropStyle={{ backgroundColor: "#151E2E55" }}
+      popupStyle={{ ...layout.card, backgroundColor: color.floating, padding: 8 }}
+      backdropStyle={{ backgroundColor: "#0B0E1F66" }}
       itemStyle={{ ...type.body, minHeight: 46, paddingHorizontal: 12, paddingVertical: 11, borderRadius: 10 }}
-      itemClass="focus:bg-blue-50 selected:text-blue-700 selected:font-semibold"
+      itemClass="focus:bg-violet-100 dark:focus:bg-violet-900 selected:font-semibold"
       trigger={
         <View style={{ ...layout.row, paddingHorizontal: 14, paddingVertical: 14, minHeight: 56, gap: 12 }}>
           <Text style={type.label}>{props.label}</Text>
-          <Text style={{ ...type.body, flex: 1, textAlign: "right", color: props.value ? color.blue : color.secondary }}>{title()}</Text>
+          <Text style={{ ...type.body, flex: 1, textAlign: "right", color: props.value ? color.accent : color.secondary }}>{title()}</Text>
           <Icon name="down" size={17} tint={color.secondary} />
         </View>
       }
@@ -684,9 +742,10 @@ export function NewSessionScreen(props: Omit<ComposerProps, "onSend"> & {
 
 type Message = Conversation["messages"][number];
 
-function MessageRow(props: { message: Message; assistant: string }) {
+function MessageRow(props: { message: Message }) {
   const user = () => props.message.role === "user";
   const feedback = signal("");
+  const copyFailed = () => feedback() === "复制失败";
   let timer: ReturnType<typeof setTimeout> | undefined;
   let disposed = false;
   cleanup(() => {
@@ -708,40 +767,105 @@ function MessageRow(props: { message: Message; assistant: string }) {
   }
 
   return (
-    <View style={{ ...layout.column, paddingTop: 4, paddingBottom: 10 }}>
+    <View style={{ ...layout.column, paddingTop: user() ? 6 : 4, paddingBottom: user() ? 6 : 14 }}>
       <View style={{
-        alignSelf: user() ? "flex-end" : "stretch", maxWidth: user() ? "90%" : undefined, minWidth: 110,
-        paddingHorizontal: 14, paddingTop: 2, paddingBottom: 12, borderRadius: 14, backgroundColor: user() ? color.blueWash : color.white,
-        borderWidth: user() ? 0 : 1, borderColor: color.line,
+        alignSelf: user() ? "flex-end" : "stretch",
+        alignItems: user() ? "flex-end" : "stretch",
+        maxWidth: user() ? "88%" : undefined,
+        minWidth: 0,
+        gap: 4,
       }}>
-        <View style={{ ...layout.row, justifyContent: "space-between", gap: 6 }}>
-          <Text class="select-none" style={{ ...type.small, flexShrink: 1, numberOfLines: 1, fontWeight: 700, color: user() ? color.blue : color.ink }}>
-            {user() ? "你" : props.assistant}
-          </Text>
-          <Button accessibilityLabel={user() ? "复制消息" : "复制回复"} onPress={() => { void copy(props.message.text, "已复制"); }}
-            style={{ ...layout.center, minHeight: 40, minWidth: 44, marginRight: -7, paddingHorizontal: 7, borderRadius: 8 }}
-            activeStyle={{ backgroundColor: color.neutral }}>
-            <Text class="select-none" style={type.small}>{feedback() || "复制"}</Text>
+        {user() ? (
+          <View style={{
+            backgroundColor: color.bubble,
+            borderWidth: 1,
+            borderColor: color.accentEdge,
+            borderTopLeftRadius: 18,
+            borderTopRightRadius: 18,
+            borderBottomLeftRadius: 18,
+            borderBottomRightRadius: 5,
+            borderCurve: "continuous",
+            paddingHorizontal: 15,
+            paddingVertical: 10,
+            gap: 6,
+          }}>
+            <Text style={{ ...type.body, color: color.ink }}>{props.message.text}</Text>
+            {props.message.truncated && <Text class="select-none" style={type.small}>内容已由工作台截断</Text>}
+          </View>
+        ) : (
+          <View style={{ minWidth: 0, gap: 8 }}>
+            <TextView
+              markdown={props.message.text}
+              selectable
+              options={{ images: false, html: false, preserveLineBreaks: true }}
+              codeBlockActions={[{ id: "copy", label: "复制代码" }]}
+              onLinkPress={({ url }) => { void copy(url, "链接已复制"); }}
+              styles={{
+                root: { ...type.body, gap: 10, minWidth: 0, color: color.ink },
+                heading: { color: color.ink, fontWeight: 650 },
+                heading1: { fontSize: 20, lineHeight: 27 },
+                heading2: { fontSize: 18, lineHeight: 25 },
+                heading3: { fontSize: 16, lineHeight: 23 },
+                code: { color: color.accent, backgroundColor: color.accentWash, borderRadius: 5, paddingHorizontal: 5, fontSize: "0.9em" },
+                blockquote: {
+                  borderLeftWidth: 3,
+                  borderLeftColor: color.accent,
+                  backgroundColor: color.accentWash,
+                  borderTopRightRadius: 8,
+                  borderBottomRightRadius: 8,
+                  paddingVertical: 6,
+                  paddingHorizontal: 12,
+                },
+                listMarker: { color: color.accent },
+                codeBlock: { backgroundColor: color.inset, borderWidth: 1, borderColor: color.line, borderRadius: 12 },
+                codeBlockScroll: { marginRight: 36 },
+                codeBlockCode: { fontSize: 13, lineHeight: 20, color: color.ink },
+                tableGrid: { borderColor: color.line },
+                tableHead: { backgroundColor: color.accentWash },
+                tableCell: { borderColor: color.line, color: color.ink },
+                tableHeaderCell: { borderColor: color.line, color: color.ink, fontWeight: 650 },
+                rule: { borderColor: color.line },
+                link: { color: color.accent },
+              }}
+            />
+            {props.message.truncated && <Text class="select-none" style={type.small}>内容已由工作台截断</Text>}
+          </View>
+        )}
+        <View style={{ ...layout.row, alignSelf: user() ? "flex-end" : "flex-start", gap: 6 }}>
+          <Button
+            accessibilityLabel={user() ? "复制消息" : "复制回复"}
+            hitSlop={8}
+            onPress={() => { void copy(props.message.text, "已复制"); }}
+            style={{
+              ...layout.row,
+              ...layout.center,
+              gap: 5,
+              minHeight: 28,
+              minWidth: 28,
+              paddingHorizontal: 6,
+              marginLeft: user() ? 0 : -6,
+              marginRight: user() ? -6 : 0,
+              borderRadius: 8,
+            }}
+            activeStyle={{ backgroundColor: color.neutral }}
+            focusVisibleStyle={{ borderWidth: 2, borderColor: color.accent }}
+          >
+            <Icon
+              name={feedback() ? (copyFailed() ? "info" : "check") : "copy"}
+              size={15}
+              tint={feedback() ? (copyFailed() ? color.danger : color.success) : color.secondary}
+            />
+            {feedback() ? (
+              <Text
+                class="select-none"
+                accessibilityLiveRegion="polite"
+                style={{ ...type.small, color: copyFailed() ? color.danger : color.success }}
+              >
+                {feedback()}
+              </Text>
+            ) : null}
           </Button>
         </View>
-        {user() ? <Text style={{ ...type.body, color: color.ink }}>{props.message.text}</Text> : (
-          <TextView markdown={props.message.text} selectable
-            options={{ images: false, html: false, preserveLineBreaks: true }}
-            codeBlockActions={[{ id: "copy", label: "复制代码" }]}
-            onLinkPress={({ url }) => { void copy(url, "链接已复制"); }}
-            styles={{
-              root: { ...type.body, gap: 10, minWidth: 0, color: color.ink },
-              heading1: { fontSize: 20, lineHeight: 27 },
-              heading2: { fontSize: 18, lineHeight: 25 },
-              heading3: { fontSize: 16, lineHeight: 23 },
-              codeBlock: { backgroundColor: color.page, borderColor: color.line },
-              codeBlockScroll: { marginRight: 36 },
-              codeBlockCode: { fontSize: 13, lineHeight: 20, color: color.ink },
-              link: { color: color.blue },
-            }}
-          />
-        )}
-        {props.message.truncated && <Text class="select-none" style={type.small}>内容已由工作台截断</Text>}
       </View>
     </View>
   );
@@ -892,7 +1016,7 @@ export function SessionScreen(props: ComposerProps & {
               </View>
             )}
           >
-            {(row) => <MessageRow message={row().message} assistant={agentName(latestSummary()?.agent ?? "")} />}
+            {(row) => <MessageRow message={row().message} />}
           </List>
         </View>
         {rows().length > 0 && !following() && (
@@ -900,7 +1024,7 @@ export function SessionScreen(props: ComposerProps & {
             label="最新消息"
             icon="latest"
             onPress={() => list?.scrollToEnd({ animated: true })}
-            style={{ position: "absolute", bottom: 8, alignSelf: "center", ...layout.card }}
+            style={{ position: "absolute", bottom: 8, alignSelf: "center", ...layout.glass }}
           />
         )}
       </View>
