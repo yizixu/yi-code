@@ -25,6 +25,7 @@ struct Index {
       Web({ src: START_URL, controller: this.controller })
         .width('100%')
         .height('100%')
+        .expandSafeArea([SafeAreaType.SYSTEM, SafeAreaType.CUTOUT], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
         .darkMode(WebDarkMode.Auto)
         .javaScriptAccess(true)
         .javaScriptProxy({

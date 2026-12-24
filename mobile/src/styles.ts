@@ -45,7 +45,9 @@ export const layout = {
   formColumn: { alignSelf: "center", width: "100%", maxWidth: 460, paddingHorizontal: 22 },
   row: { flexDirection: "row", alignItems: "center" },
   center: { alignItems: "center", justifyContent: "center" },
-  get header() { return { backgroundColor: color.panel, borderBottomWidth: 1, borderColor: color.line, flexShrink: 0 }; },
+  get header(): ViewStyle {
+    return { paddingTop: "env(safe-area-inset-top)", backgroundColor: color.panel, borderBottomWidth: 1, borderColor: color.line, flexShrink: 0 };
+  },
   dock: { flexShrink: 0 },
   get card() { return { backgroundColor: color.panel, borderRadius: 14, borderWidth: 1, borderColor: color.line }; },
   get glass() {

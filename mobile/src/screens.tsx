@@ -106,7 +106,6 @@ export function Screen(props: { title: string; children: JSX.Element; avoidKeybo
     <NavPage title={props.title} headerVisible={false} statusBar={{ foreground: colorScheme() === "dark" ? "light" : "dark" }}>
       <View style={{
         ...layout.screen,
-        paddingTop: "env(safe-area-inset-top)",
         paddingLeft: "env(safe-area-inset-left)",
         paddingRight: "env(safe-area-inset-right)",
         paddingBottom: props.avoidKeyboard ? "env(keyboard-inset-height)" : 0,
@@ -198,7 +197,7 @@ export function ConnectionScreen(props: {
     <Screen title="连接工作台" avoidKeyboard>
       <Scroll
         style={layout.flex}
-        contentStyle={{ flexGrow: 1 }}
+        contentStyle={{ flexGrow: 1, paddingTop: safeArea().top }}
         keyboardShouldPersistTaps="handled"
         keyboardDismissMode="on-drag"
       >
@@ -821,7 +820,7 @@ export function WorkspaceScreen(props: {
             ) : null}
           </View>
         )}
-        contentStyle={{ paddingVertical: 4 }}
+        contentStyle={{ paddingTop: 4, paddingBottom: 4 + (props.archived && !currentTarget() ? safeArea().bottom : 0) }}
       >
         {(session) => {
           const title = () => session().name || "未命名会话";
