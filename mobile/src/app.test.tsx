@@ -102,6 +102,87 @@ test("加载选项失败可重试，切换智能体清除旧模型，允许创�
   expect(JSON.parse(app.requests().find((request) => request.method === "POST")!.body!)).toEqual({ agent: "pi" });
 });
 
+test("已有会话切换模型后更新联动选项，每次使用最新版本，返回后保留草稿", async () => {
+  const url = `${workspaceUrl}/sessions/${session.id}`;
+  const fields = [
+    { field: "model", current: "fast", options: [{ value: "fast", title: "快速模型" }, { value: "deep", title: "深度模型" }] },
+    { field: "effort", current: "low", options: [{ value: "low", title: "低" }, { value: "high", title: "高" }] },
+    { field: "speed", current: "default", options: [{ value: "default", title: "标准" }, { value: "priority", title: "优先" }] },
+  ];
+  const changes: unknown[] = [];
+  const app = await open("./main.tsx", {
+    width: 320, height: 640, clock: {},
+    storage: { workbenchAccess: JSON.stringify({ origin, token: "valid" }) },
+    network: {
+      [`GET ${directoryUrl}`]: { body: directory },
+      [`GET ${workspaceUrl}`]: { body: { id: "workspace", name: "移动端", project: "yi-code", sessions: [session] } },
+      [`GET ${url}`]: { body: { ...session, messages: [] } },
+      [`GET ${url}/config`]: { body: { ...session, editable: true, version: "v0", fields: fields.slice(0, 1) } },
+      [`POST ${url}/config`]: (request) => {
+        const change = JSON.parse(request.body!);
+        changes.push(change);
+        fields.find(item => item.field === change.field)!.current = change.value;
+        return { body: { ...session, editable: true, version: `v${changes.length}`, fields } };
+      },
+    },
+  });
+  await app.waitFor("移动端");
+  await app.press("label:移动端");
+  await app.press(session.name);
+  await app.type("id:message-input", "继续验证");
+  await app.press("label:会话配置");
+  await app.waitFor("快速模型");
+  expect(app.shows("label:速度")).toBe(false);
+  for (const [label, option] of [["模型", "深度模型"], ["思考强度", "高"], ["速度", "优先"]]) {
+    await app.press(`label:${label}`);
+    await app.press(option);
+    await app.waitFor(`已更新${label}`);
+  }
+  expect(changes).toEqual([
+    { version: "v0", field: "model", value: "deep" },
+    { version: "v1", field: "effort", value: "high" },
+    { version: "v2", field: "speed", value: "priority" },
+  ]);
+  await app.press("label:返回会话");
+  expect(app.value("id:message-input")).toBe("继续验证");
+});
+
+test("离线会话按需连接，配置冲突刷新后显示电脑端的只读状态", async () => {
+  const url = `${workspaceUrl}/sessions/${session.id}`;
+  const fields = [{ field: "model", current: "other", options: [{ value: "new", title: "切换目标" }] }];
+  let connected = false;
+  const app = await open("./main.tsx", {
+    clock: {}, storage: { workbenchAccess: JSON.stringify({ origin, token: "valid" }) },
+    network: {
+      [`GET ${directoryUrl}`]: { body: directory },
+      [`GET ${workspaceUrl}`]: { body: { id: "workspace", name: "移动端", project: "yi-code", sessions: [session] } },
+      [`GET ${url}`]: { body: { ...session, messages: [] } },
+      [`GET ${url}/config`]: () => ({ body: { ...session, version: "read", editable: false,
+        status: connected ? "running" : "offline", fields: connected ? fields : [] } }),
+      [`POST ${url}/config`]: (request) => {
+        if (JSON.parse(request.body!).action === "connect") {
+          connected = true;
+          return { body: { ...session, version: "connected", fields, editable: true } };
+        }
+        return { status: 409, body: { error: "配置已变化，请刷新" } };
+      },
+    },
+  });
+  await app.waitFor("移动端");
+  await app.press("label:移动端");
+  await app.press(session.name);
+  await app.press("label:会话配置");
+  await app.press("label:连接会话");
+  await app.waitFor("other");
+  await app.press("label:模型");
+  await app.press("切换目标");
+  await app.waitFor("配置已变化，请刷新");
+  await app.press("label:刷新配置");
+  await app.waitFor("处理中");
+  expect(app.enabled("label:模型")).toBe(false);
+  expect(app.shows("other")).toBe(true);
+});
+
 test("续聊发送失败保留原文，手动重试成功才清空草稿", async () => {
   let attempts = 0;
   const app = await open("./main.tsx", {

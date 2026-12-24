@@ -3,7 +3,7 @@ import {
   type InputRef, type JSX, type ListRef, type ViewStyle,
 } from "nsh";
 import { Button, Input, NavPage, Select, TextView } from "nsh/base";
-import type { Choice, Client, Conversation, Project, Provider, Session, SessionOptions, Workspace, WorkspaceEntry } from "./api";
+import type { Choice, Client, ConfigField, Conversation, Project, Provider, Session, SessionConfig, SessionOptions, Workspace, WorkspaceEntry } from "./api";
 import { color, field, layout, type } from "./styles";
 
 const paths = {
@@ -32,6 +32,10 @@ const paths = {
     [[19, 11.7], [19.3, 12], [19, 12.3], [18.7, 12], [19, 11.7]],
   ],
   close: [[[6, 6], [18, 18]], [[18, 6], [6, 18]]],
+  sliders: [
+    [[4, 8], [12, 8]], [[16, 8], [20, 8]],
+    [[4, 16], [8, 16]], [[12, 16], [20, 16]],
+  ],
 };
 
 type IconName = keyof typeof paths | "brand";
@@ -75,6 +79,11 @@ function Icon(props: { name: IconName; size?: number; tint?: string }) {
         } else if (props.name === "info") {
           ctx.moveTo(21.2, 12);
           ctx.arc(12, 12, 9.2, 0, Math.PI * 2);
+        } else if (props.name === "sliders") {
+          ctx.moveTo(16, 8);
+          ctx.arc(14, 8, 2, 0, Math.PI * 2);
+          ctx.moveTo(12, 16);
+          ctx.arc(10, 16, 2, 0, Math.PI * 2);
         }
         ctx.stroke();
       }}
@@ -1022,7 +1031,7 @@ function Composer(props: ComposerProps & { creating?: boolean; disabled?: boolea
 
 function RoomHeader(props: {
   title: string; subtitle: string; status?: string; onBack: () => void; onRefresh?: () => void; busy?: boolean;
-  onTasks?: () => void; queued?: number;
+  onConfig?: () => void; onTasks?: () => void; queued?: number;
 }) {
   return (
     <View style={layout.header}>
@@ -1035,32 +1044,56 @@ function RoomHeader(props: {
             {props.status ? <Status value={props.status} /> : null}
           </View>
         </View>
-        {props.onTasks && (
-          <Action
-            label={props.queued ? `待发 ${props.queued}` : "任务"}
-            onPress={props.onTasks}
-            style={{
-              paddingHorizontal: 11,
-              borderRadius: 10,
-              backgroundColor: props.queued ? color.accentWash : color.neutral,
-              borderWidth: 1,
-              borderColor: props.queued ? color.accentEdge : color.line,
-            }}
-          />
-        )}
         {props.onRefresh && (
           <Action label={props.busy ? "正在刷新" : "刷新会话"} icon="refresh" iconOnly disabled={props.busy} onPress={props.onRefresh} />
         )}
       </View>
+      {(props.onConfig || props.onTasks) ? (
+        <View style={{ ...layout.column, ...layout.row, gap: 8, paddingHorizontal: 12, paddingBottom: 8 }}>
+          {props.onConfig && (
+            <Action
+              label="会话配置"
+              icon="sliders"
+              onPress={props.onConfig}
+              style={{
+                flex: 1,
+                minWidth: 0,
+                minHeight: 40,
+                paddingHorizontal: 10,
+                borderRadius: 10,
+                backgroundColor: color.accentWash,
+                borderWidth: 1,
+                borderColor: color.accentEdge,
+              }}
+            />
+          )}
+          {props.onTasks && (
+            <Action
+              label={props.queued ? `待发 ${props.queued}` : "任务"}
+              onPress={props.onTasks}
+              style={{
+                flex: 1,
+                minWidth: 0,
+                minHeight: 40,
+                paddingHorizontal: 10,
+                borderRadius: 10,
+                backgroundColor: props.queued ? color.accentWash : color.neutral,
+                borderWidth: 1,
+                borderColor: props.queued ? color.accentEdge : color.line,
+              }}
+            />
+          )}
+        </View>
+      ) : null}
     </View>
   );
 }
 
 function SessionSelect(props: {
-  label: string; items: Choice[]; value?: string; disabled: boolean; onChange: (value: string) => void;
+  label: string; items: Choice[]; value?: string; emptyText?: string; disabled: boolean; onChange: (value: string) => void;
 }) {
   const value = () => props.value ?? "";
-  const title = () => props.items.find((item) => item.value === value())?.title;
+  const title = () => props.items.find((item) => item.value === value())?.title ?? (value() || props.emptyText || "");
   return (
     <Select
       accessibilityLabel={props.label}
@@ -1070,6 +1103,7 @@ function SessionSelect(props: {
       onChange={({ value }) => props.onChange(value ?? "")}
       searchable={props.items.length > 8}
       searchPlaceholder={`搜索${props.label}`}
+      searchAccessibilityLabel={`搜索${props.label}`}
       searchStyle={field}
       popupStyle={{ ...layout.card, backgroundColor: color.floating, padding: 8 }}
       backdropStyle={{ backgroundColor: "#0B0E1F66" }}
@@ -1077,9 +1111,16 @@ function SessionSelect(props: {
       itemClass="focus:bg-violet-100 dark:focus:bg-violet-900 selected:font-semibold"
       trigger={
         <View style={{ ...layout.row, paddingHorizontal: 14, paddingVertical: 14, minHeight: 56, gap: 12 }}>
-          <Text style={type.label}>{props.label}</Text>
-          <Text style={{ ...type.body, flex: 1, textAlign: "right", color: props.value ? color.accent : color.secondary }}>{title()}</Text>
-          <Icon name="down" size={17} tint={color.secondary} />
+          <Text style={{ ...type.label, flexShrink: 0 }}>{props.label}</Text>
+          <Text style={{
+            ...type.body,
+            flex: 1,
+            minWidth: 0,
+            textAlign: "right",
+            numberOfLines: 2,
+            color: props.value ? (props.disabled ? color.body : color.accent) : color.secondary,
+          }}>{title()}</Text>
+          <Icon name="down" size={17} tint={props.disabled ? color.line : color.secondary} />
         </View>
       }
     />
@@ -1336,6 +1377,7 @@ export function SessionScreen(props: ComposerProps & {
   receipt: () => { state: string } | null;
   active: () => boolean;
   read: () => Promise<Conversation>;
+  onConfig: () => void;
   onTasks: () => void;
   onRead: (conversation: Conversation) => void;
   onBack: () => void;
@@ -1420,6 +1462,7 @@ export function SessionScreen(props: ComposerProps & {
         title={latestSummary()?.name || "会话"}
         subtitle={agentName(latestSummary()?.agent ?? "")}
         status={status()}
+        onConfig={props.onConfig}
         onTasks={props.onTasks}
         queued={latestSummary()?.queued}
         onBack={props.onBack}
@@ -1478,6 +1521,144 @@ export function SessionScreen(props: ComposerProps & {
         )}
       </View>
       <Composer {...props} />
+    </Screen>
+  );
+}
+
+function configStatusHint(current: SessionConfig) {
+  switch (current.status) {
+    case "offline": return "连接会话后可查看并调整模型参数。";
+    case "connecting": return "正在连接，请稍后刷新配置。";
+    case "queued":
+    case "running": return "请在任务结束后刷新配置，再调整参数。";
+    case "awaiting_approval": return "请先在电脑端完成审批。";
+    case "awaiting_answer": return "请先在电脑端回答提问。";
+    case "failed": return "会话异常，请在电脑端检查后刷新。";
+  }
+  if (!current.fields.length) return "当前智能体没有提供可配置的选项。";
+  return current.editable ? "选择后立即应用到当前会话。" : "当前会话仅支持查看配置。";
+}
+
+export function SessionConfigScreen(props: {
+  active: () => boolean;
+  onBack: () => void;
+  read: () => Promise<SessionConfig>;
+  apply: (version: string, field: ConfigField, value: string) => Promise<SessionConfig>;
+  connect: () => Promise<SessionConfig>;
+}) {
+  const config = signal<SessionConfig | null>(null);
+  const pending = signal("");
+  const error = signal("");
+  const notice = signal("");
+  let revision = 0;
+  const busy = () => !!pending();
+  const visibleFields = () => parameters.flatMap(([key, label]) => {
+    const entry = config()?.fields.find((item) => item.field === key);
+    return entry ? [{ ...entry, label }] : [];
+  });
+
+  async function load(operation: () => Promise<SessionConfig>, progress: string, success = "") {
+    if (!props.active() || busy()) return;
+    const request = ++revision;
+    pending.set(progress);
+    error.set("");
+    notice.set("");
+    try {
+      const next = await operation();
+      if (request !== revision) return;
+      config.set(next);
+      notice.set(success);
+    } catch (reason) {
+      if (request === revision) error.set(reason instanceof Error ? reason.message : "操作失败，请刷新配置。");
+    } finally {
+      if (request === revision) pending.set("");
+    }
+  }
+
+  function refresh() {
+    void load(props.read, "正在刷新配置…");
+  }
+
+  effect(() => {
+    if (props.active()) untracked(refresh);
+    cleanup(() => {
+      revision++;
+      pending.set("");
+    });
+  });
+
+  return (
+    <Screen title="会话配置">
+      <View style={layout.header}>
+        <View style={{ ...layout.column, ...layout.row, paddingHorizontal: 6, minHeight: 60, gap: 6 }}>
+          <Action label="返回会话" icon="back" iconOnly onPress={props.onBack} />
+          <Text role="header" style={{ ...type.heading, flex: 1 }}>会话配置</Text>
+          <Action label="刷新配置" icon="refresh" iconOnly disabled={busy()} busy={busy()} onPress={refresh} />
+        </View>
+      </View>
+      <Scroll
+        style={layout.flex}
+        contentStyle={{ paddingTop: 16, paddingBottom: 16 + safeArea().bottom }}
+      >
+        <View style={{ ...layout.column, gap: 12 }}>
+          {error() ? <Notice message={error()} /> : null}
+          {config() ? (
+            <View style={{ gap: 12 }}>
+              <View style={{ ...layout.glass, gap: 10, padding: 14 }}>
+                <View style={{ ...layout.row, justifyContent: "space-between", gap: 8 }}>
+                  <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                    <Text style={{ ...type.label, numberOfLines: 1 }}>{config()!.name || "未命名会话"}</Text>
+                    <Text style={{ ...type.small, numberOfLines: 1 }}>{agentName(config()!.agent)}</Text>
+                  </View>
+                  <Status value={config()!.status} />
+                </View>
+                <Text style={type.muted}>{configStatusHint(config()!)}</Text>
+                {config()!.status === "offline" ? (
+                  <Action
+                    label="连接会话"
+                    primary
+                    disabled={busy()}
+                    busy={busy()}
+                    onPress={() => { void load(props.connect, "正在连接会话…"); }}
+                  />
+                ) : null}
+              </View>
+              {visibleFields().length ? (
+                <View style={layout.card}>
+                  {visibleFields().map((entry, index) => (
+                    <View style={index > 0 ? { borderTopWidth: 1, borderColor: color.line } : undefined}>
+                      <SessionSelect
+                        label={entry.label}
+                        items={entry.options}
+                        value={entry.current}
+                        emptyText="未设置"
+                        disabled={busy() || !!error() || !config()?.editable}
+                        onChange={(value) => {
+                          const current = config();
+                          if (!current?.editable || value === entry.current || !value) return;
+                          void load(() => props.apply(current.version, entry.field, value),
+                            `正在更新${entry.label}…`, `已更新${entry.label}`);
+                        }}
+                      />
+                    </View>
+                  ))}
+                </View>
+              ) : null}
+              {pending() || notice() ? (
+                <Text accessibilityLiveRegion="polite" style={{ ...type.muted, color: busy() ? color.accent : color.success }}>
+                  {pending() || notice()}
+                </Text>
+              ) : null}
+            </View>
+          ) : (
+            <EmptyState
+              icon="sliders"
+              title={error() ? "暂时无法加载会话配置" : "正在读取会话配置…"}
+              description={error() ? "请点击右上角刷新配置重试。" : undefined}
+            />
+          )}
+        </View>
+      </Scroll>
     </Screen>
   );
 }

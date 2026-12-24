@@ -32,12 +32,20 @@ export type Conversation = Session & { messages: Message[] };
 export type Choice = { value: string; title: string };
 export type Provider = { agent: string; name: string; model: Choice[]; effort: Choice[]; speed: Choice[] };
 export type SessionOptions = { agent: string; name?: string; model?: string; effort?: string; speed?: string };
+export type ConfigField = "model" | "effort" | "speed";
+export type SessionConfig = Session & {
+  version: string;
+  editable: boolean;
+  fields: { field: ConfigField; current: string; options: Choice[] }[];
+};
+type ConfigChange = { action: "connect" } | { version: string; field: ConfigField; value: string };
 
 export type Client = {
   projects(): Promise<Project[]>;
   workspace(wid: string, archived: boolean): Promise<Workspace>;
   setArchived(wid: string, id: string, archived: boolean): Promise<void>;
   read(wid: string, id: string): Promise<Conversation>;
+  config(wid: string, id: string, change?: ConfigChange): Promise<SessionConfig>;
   providers(): Promise<Provider[]>;
   create(wid: string, options: SessionOptions, text: string): Promise<{ id: string }>;
   send(wid: string, id: string, text: string): Promise<{ state: string }>;
@@ -110,10 +118,22 @@ function isQueueEntry(value: unknown): value is QueueEntry {
     && typeof value.notification === "boolean";
 }
 
+function isChoices(options: unknown): options is Choice[] {
+  return Array.isArray(options) && options.every((item) => isRecord(item)
+    && typeof item.value === "string" && typeof item.title === "string");
+}
+
 function isProvider(value: unknown): value is Provider {
   return isRecord(value) && typeof value.agent === "string" && !!value.agent && typeof value.name === "string"
-    && [value.model, value.effort, value.speed].every((options) => Array.isArray(options)
-      && options.every((item) => isRecord(item) && typeof item.value === "string" && typeof item.title === "string"));
+    && [value.model, value.effort, value.speed].every(isChoices);
+}
+
+function isSessionConfig(data: unknown): data is SessionConfig {
+  return isRecord(data) && typeof data.version === "string" && !!data.version
+    && typeof data.editable === "boolean" && Array.isArray(data.fields)
+    && data.fields.every((item) => isRecord(item) && (item.field === "model" || item.field === "effort" || item.field === "speed")
+      && typeof item.current === "string" && isChoices(item.options) && item.options.length > 0)
+    && isSession(data);
 }
 
 function isMessage(value: unknown): value is Message {
@@ -245,6 +265,14 @@ export function connect(credentials: Credentials, onUnauthorized: () => void): C
         throw new Error("服务器返回的会话数据格式无效。");
       }
       return { id: data.id, name: data.name, agent: data.agent, status: data.status, queued: data.queued, messages };
+    },
+    async config(wid, id, change) {
+      const data = await request(`${sessionPath(wid, id)}/config`, change, change ? 75_000 : REQUEST_TIMEOUT_MS);
+      if (!isSessionConfig(data) || data.id !== id) throw new Error("工作台返回的会话配置无效，请刷新确认。");
+      if (change && "field" in change && !data.fields.some((item) => item.field === change.field && item.current === change.value)) {
+        throw new Error("工作台尚未确认该选项，请刷新配置。");
+      }
+      return data;
     },
     async tasks(wid, id) {
       const data = await request(`${sessionPath(wid, id)}/tasks`);

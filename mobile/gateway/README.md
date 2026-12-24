@@ -48,6 +48,8 @@ node gateway/bridge.mjs --yi $yi --all-workspaces --ssh gcp --origin https://dev
 | `GET /v1/workspaces/:wid/archived` | 无 | `200` 同工作区结构，列表仅含已归档会话，协助会话标记 `helper: true` |
 | `POST /v1/workspaces/:wid/sessions/:id/archive` | `{action}`，取 `archive` 或 `restore` | `200` `{id,archived}`，工作台跳过归档时返回 `409` |
 | `GET /v1/workspaces/:wid/sessions/:id` | 无 | `200` `{id,name,agent,status,messages:[{role,text,truncated,timestamp?}]}` |
+| `GET /v1/workspaces/:wid/sessions/:id/config` | 无 | `200` `{id,name,agent,status,version,editable,fields:[{field,current,options:[{value,title}]}]}` |
+| `POST /v1/workspaces/:wid/sessions/:id/config` | `{version,field,value}` 或 `{action:"connect"}` | `200` 最新会话配置，配置冲突返回 `409` |
 | `POST /v1/workspaces/:wid/sessions` | `{agent,name?,model?,effort?,speed?,text?}` | `201` `{id}` |
 | `POST /v1/workspaces/:wid/sessions/:id/messages` | `{text}` | `200` `{state}` |
 | `GET /v1/workspaces/:wid/sessions/:id/tasks` | 无 | `200` `{id,name,status,version,queue,approvals}` |
@@ -56,6 +58,8 @@ node gateway/bridge.mjs --yi $yi --all-workspaces --ssh gcp --origin https://dev
 目录使用工作台的项目显示名和工作区顺序，独立对话单列在「未关联项目」。`:wid` 取自目录中的工作区 ID。普通会话列表、详情和发送仅访问活动会话。归档和恢复按指定工作区的最新列表核验会话 ID 和状态，恢复协助会话会将其转为普通会话。`status`、`agent` 和发送回执的 `state` 沿用 CLI 的字符串。`timestamp` 为工作台提供的 RFC 3339 消息时间。
 
 创建时传入 `/v1/providers` 返回的 `agent` 和各参数的 `value`。网关使用 `yi provider models` 重新核对选项，以 `yi session new --standalone` 创建独立会话。省略 `text` 时创建空会话，省略模型参数时使用工作台默认值。会话名称最多 80 个字符。
+
+已有会话使用 `yi session show` 读取运行时选项。`editable` 为真时，每次提交一个 `model`、`effort` 或 `speed` 字段、对应的精确值和最新 `version`。网关在写入前复核工作区、状态、版本和选项，并从 `yi session config` 回执返回更新后的整组配置。离线会话可提交 `connect` 请求连接。
 
 详情按时间顺序返回最近 60 条用户与助手消息，`role` 为 `user` 或 `assistant`。`truncated` 标记 CLI 是否截断了该条消息。历史尚未加载时，网关会后台连接会话并短暂等待。详情中的 `status` 取自本次请求核验归属时的列表，后续请求会重新获取。
 

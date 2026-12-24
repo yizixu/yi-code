@@ -281,6 +281,95 @@ const firstMessage = '2054ec62-84f4-4fdc-9f3e-1892de57f510';
 const secondMessage = '2054ec62-84f4-4fdc-9f3e-1892de57f511';
 const taskPost = body => ({ method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 
+const configPath = `${sessionsPath}/${id}/config`;
+const model = { key: 'model', category: 'model', current: 'auto/fast', options: [
+  { value: 'auto/fast', label: '快速模型' }, { value: 'auto/deep', label: '深度模型' },
+] };
+const mode = { key: 'permission_mode', category: 'mode', current: 'ask', options: [{ value: 'full-access', label: '权限' }] };
+
+test('已有会话配置按工作区隔离，只接受工作台当前提供的精确选项，返回模型联动后的参数', async t => {
+  const details = { ...own, status: 'ready', config: [model, mode] };
+  const { api, base, calls } = await setup(t, ([, action, target, flag]) => {
+    if (action === 'show') return details;
+    if (action === 'config') {
+      assert.equal(flag, '--model=auto/deep');
+      const effort = { key: 'reasoning_effort', category: 'thought_level', current: 'high', options: [{ value: 'high', label: '高' }] };
+      return { accepted: true, session_id: target, status: 'ready', config: [{ ...model, current: 'auto/deep' }, mode, effort] };
+    }
+  });
+  await expectError(await fetch(base + configPath), 401);
+  await expectError(await api(configPath.replace(workspace, 'other')), 404);
+  for (const other of [foreignId, archivedId]) await expectError(await api(configPath.replace(id, other)), 404);
+  assert.equal(calls.some(([, action]) => action === 'show'), false);
+  const state = await (await api(configPath)).json();
+  assert.equal(state.editable, true);
+  assert.deepEqual(state.fields, [{ field: 'model', current: 'auto/fast', options: [
+    { value: 'auto/fast', title: '快速模型' }, { value: 'auto/deep', title: '深度模型' },
+  ] }]);
+  const change = { version: state.version, field: 'model', value: 'auto/deep' };
+  for (const invalid of [null, { ...change, mode: 'ask' }, { ...change, field: 'mode' }, { ...change, field: '__proto__' },
+    { ...change, value: 'a\0b' }, { action: 'connect', id }]) {
+    await expectError(await api(configPath, taskPost(invalid)), 400);
+  }
+  await expectError(await api(configPath, taskPost({ ...change, value: 'deep' })), 409);
+  await expectError(await api(configPath.replace(id, foreignId), taskPost(change)), 404);
+  details.workspace_id = 'other';
+  await expectError(await api(configPath, taskPost(change)), 404);
+  details.workspace_id = workspace;
+  details.config = [model, { ...mode, key: 'MODEL' }];
+  await expectError(await api(configPath, taskPost(change)), 409);
+  details.config = [{ ...model, current: 'auto/deep' }];
+  await expectError(await api(configPath, taskPost(change)), 409);
+  details.config = [model, mode];
+  const result = await (await api(configPath, taskPost(change))).json();
+  assert.notEqual(result.version, state.version);
+  assert.deepEqual(result.fields.map(item => [item.field, item.current]), [['model', 'auto/deep'], ['effort', 'high']]);
+  assert.deepEqual(calls.filter(([, action]) => action === 'config'), [['session', 'config', id, '--model=auto/deep']]);
+});
+
+test('离线会话显式连接，运行时只读，配置提交互斥并核验工作台回执', async t => {
+  const details = { ...own, status: 'offline' };
+  const started = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  let writes = 0;
+  const { api, calls } = await setup(t, async ([, action]) => {
+    if (action === 'show') return details;
+    if (action === 'connect') {
+      details.status = 'running';
+      details.config = [model];
+      return { accepted: true };
+    }
+    if (action === 'config') {
+      if (++writes === 1) {
+        started.resolve();
+        await finish.promise;
+      }
+      return { accepted: true, session_id: writes === 1 ? foreignId : id, config: [model], status: 'ready' };
+    }
+  });
+  const offline = await (await api(configPath)).json();
+  assert.deepEqual(offline.fields, []);
+  assert.equal(offline.editable, false);
+  const running = await (await api(configPath, taskPost({ action: 'connect' }))).json();
+  assert.equal(running.editable, false);
+  assert.equal(running.status, 'running');
+  const change = version => api(configPath, taskPost({ version, field: 'model', value: 'auto/deep' }));
+  await expectError(await change(running.version), 409);
+  details.status = 'ready';
+  const { version } = await (await api(configPath)).json();
+  const request = change(version);
+  await started.promise;
+  try {
+    await expectError(await change(version), 409);
+    await expectError(await api(`${sessionsPath}/${id}/archive`, taskPost({ action: 'archive' })), 409);
+  } finally {
+    finish.resolve();
+  }
+  await expectError(await request, 502);
+  await expectError(await change(version), 409, '工作台未确认该选项，请刷新配置');
+  assert.equal(calls.filter(([, action]) => action === 'connect').length, 1);
+});
+
 test('归档列表按工作区隔离，归档和恢复分别核实状态、归属及 CLI 回执', async t => {
   const { api, calls, base } = await setup(t, ([, action, target]) => {
     if (action === 'archive') return { archived: [target], skipped: [] };

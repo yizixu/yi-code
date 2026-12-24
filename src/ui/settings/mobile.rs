@@ -247,7 +247,7 @@ impl Render for MobilePage {
                         "授权范围",
                         gateway.workspace.clone(),
                         hint(
-                            "可查看、新建、归档及恢复会话，发送消息、中断任务及管理待发队列",
+                            "可查看、新建、连接、归档及恢复会话，调整模型参数，发送消息、中断任务及管理待发队列",
                             cx,
                         ),
                         cx,

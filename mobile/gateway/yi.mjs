@@ -44,7 +44,8 @@ function translateError(error) {
     return new GatewayError(503, '会话供应商暂不可用');
   }
   if (['此会话没有待发消息', '消息已发出或移除', '当前轮无法插话', '会话尚未连接',
-    '会话没有正在执行的一轮', '未能提交插话消息'].includes(error.message)) {
+    '会话没有正在执行的一轮', '未能提交插话消息', '请先连接会话', '会话当前无法修改选项',
+    '该会话正在应用另一项配置，请稍候', '会话连接已断开'].includes(error.message)) {
     return new GatewayError(409, error.message);
   }
   if (error.message === '工作台正在处理另一项操作，请稍后查询状态') {
@@ -63,6 +64,33 @@ function sessionSummary(session) {
   if (status === 'archived' && session.helper_for) summary.helper = true;
   if (Number.isSafeInteger(session.queue_count) && session.queue_count > 0) summary.queued = session.queue_count;
   return summary;
+}
+
+function choices(slot) {
+  if (!slot) return [];
+  if (!Array.isArray(slot.options)) throw invalidResponse();
+  return slot.options.map(option => {
+    if (typeof option?.value !== 'string' || !option.value || typeof option.label !== 'string') throw invalidResponse();
+    return { value: option.value, title: option.label };
+  });
+}
+
+function configSnapshot(session, config = []) {
+  if (!Array.isArray(config)) throw invalidResponse();
+  const { id, name, agent, status } = sessionSummary(session);
+  const fields = [];
+  for (const [field, category] of Object.entries(parameters)) {
+    const slot = config.find(item => item?.category === category);
+    const options = choices(slot);
+    if (!options.length) continue;
+    if (typeof slot.current !== 'string') throw invalidResponse();
+    // CLI 优先匹配供应商原始 key，再解析 model / effort / speed 别名。
+    if (config.some(item => item?.key?.toLowerCase() === field && item.category !== category)) continue;
+    fields.push({ field, current: slot.current, options });
+  }
+  const editable = fields.length > 0 && ['ready', 'unread'].includes(status);
+  const version = createHash('sha256').update(JSON.stringify([id, agent, status, fields])).digest('hex');
+  return { id, name, agent, status, version, fields, editable };
 }
 
 function queueEntry(item) {
@@ -187,12 +215,7 @@ export function createYiClient(options) {
       }
       const provider = { agent, name };
       for (const [field, category] of Object.entries(parameters)) {
-        const options = config?.find(item => item.category === category)?.options ?? [];
-        if (!Array.isArray(options)) throw invalidResponse();
-        provider[field] = options.map(({ value, label }) => {
-          if (typeof value !== 'string' || !value || typeof label !== 'string') throw invalidResponse();
-          return { value, title: label };
-        });
+        provider[field] = choices(config?.find(item => item?.category === category));
       }
       return provider;
     });
@@ -239,15 +262,69 @@ export function createYiClient(options) {
   }
 
   const controlling = new Set();
+  async function withControl(workspace, id, operation) {
+    checkWorkspace(workspace);
+    if (controlling.has(id)) throw new GatewayError(409, '正在处理此会话的操作，请稍后刷新');
+    controlling.add(id);
+    try {
+      return await operation();
+    } finally {
+      controlling.delete(id);
+    }
+  }
+
+  async function config(workspace, id) {
+    await ownedSession(workspace, id);
+    const details = await invoke(['session', 'show', id]);
+    if (details?.id !== id || details.workspace_id !== workspace || details.status === 'archived') {
+      throw new GatewayError(404, '找不到指定会话');
+    }
+    return configSnapshot(details, details.config);
+  }
+
+  async function changeConfig(workspace, id, payload) {
+    const { action, version, field, value } = payload ?? {};
+    const connect = action === 'connect' && Object.keys(payload).length === 1;
+    if (!connect && (typeof field !== 'string' || !Object.hasOwn(parameters, field) ||
+        typeof version !== 'string' || !/^[a-f0-9]{64}$/.test(version) || typeof value !== 'string' ||
+        !value.trim() || value !== value.trim() || !value.isWellFormed() || value.includes('\0') || Object.keys(payload).length !== 3)) {
+      throw new GatewayError(400, '请检查会话配置和选项');
+    }
+    return withControl(workspace, id, async () => {
+      const current = await config(workspace, id);
+      if (connect) {
+        if (current.status !== 'offline') return current;
+        const result = await invoke(['session', 'connect', id]);
+        if (result?.accepted !== true) throw invalidResponse();
+        const deadline = performance.now() + 10_000;
+        let updated;
+        do {
+          await delay(500);
+          updated = await config(workspace, id);
+        } while (['offline', 'connecting'].includes(updated.status) && performance.now() < deadline);
+        return updated;
+      }
+      const slot = current.fields.find(item => item.field === field);
+      if (!current.editable || current.version !== version || !slot?.options.some(option => option.value === value)) {
+        throw new GatewayError(409, '会话状态或配置已变化，请刷新后重新选择');
+      }
+      if (slot.current === value) return current;
+      const receipt = await invoke(['session', 'config', id, `--${field}=${value}`]);
+      if (receipt?.accepted !== true || receipt.session_id !== id || typeof receipt.status !== 'string') throw invalidResponse();
+      const updated = configSnapshot({ ...current, status: receipt.status }, receipt.config);
+      if (!updated.fields.some(item => item.field === field && item.current === value)) {
+        throw new GatewayError(409, '工作台未确认该选项，请刷新配置');
+      }
+      return updated;
+    });
+  }
+
   async function setArchived(workspace, id, payload) {
     const action = payload?.action;
     if (!['archive', 'restore'].includes(action) || Object.keys(payload).length !== 1) {
       throw new GatewayError(400, '请指定归档或恢复操作');
     }
-    checkWorkspace(workspace);
-    if (controlling.has(id)) throw new GatewayError(409, '正在处理此会话的操作，请稍后刷新');
-    controlling.add(id);
-    try {
+    return withControl(workspace, id, async () => {
       await ownedSession(workspace, id, action === 'restore');
       const result = await invoke(['session', action, id]);
       if (action === 'archive') {
@@ -261,9 +338,7 @@ export function createYiClient(options) {
         if (!Array.isArray(result?.archived) || result.archived.length !== 1 || result.archived[0] !== id) throw invalidResponse();
       } else if (result?.applied !== true) throw invalidResponse();
       return { id, archived: action === 'archive' };
-    } finally {
-      controlling.delete(id);
-    }
+    });
   }
 
   async function control(workspace, id, payload) {
@@ -274,10 +349,7 @@ export function createYiClient(options) {
         (withMessage && (typeof message !== 'string' || !messageIdPattern.test(message)))) {
       throw new GatewayError(400, '请检查任务操作和消息 ID');
     }
-    checkWorkspace(workspace);
-    if (controlling.has(id)) throw new GatewayError(409, '正在处理此会话的操作，请稍后刷新');
-    controlling.add(id);
-    try {
+    return withControl(workspace, id, async () => {
       const current = await tasks(workspace, id);
       const pending = ['awaiting_approval', 'awaiting_answer'].includes(current.status);
       const running = current.status === 'running';
@@ -293,9 +365,7 @@ export function createYiClient(options) {
       if (action === 'open' && result?.applied !== true) throw invalidResponse();
       if (['cancel', 'resume', 'steer'].includes(action) && result?.accepted !== true) throw invalidResponse();
       return { accepted: true };
-    } finally {
-      controlling.delete(id);
-    }
+    });
   }
 
   async function readMessages(id) {
@@ -331,6 +401,8 @@ export function createYiClient(options) {
   return {
     listWorkspaces,
     providers,
+    config,
+    changeConfig,
     tasks,
     control,
     setArchived,

@@ -1,7 +1,7 @@
 import { cleanup, Clipboard, effect, host, Keyboard, lifecycle, mount, platform, signal, Storage, untracked, UrlScheme } from "nsh";
 import { createNavStack, NavStack } from "nsh/base";
 import { connect, pair, type Credentials, type Project, type WorkspaceEntry, type Workspace, type Session, type Conversation, type Client, type SessionOptions } from "./api";
-import { ConnectionScreen, DirectoryScreen, NewSessionScreen, SessionScreen, WorkspaceScreen } from "./screens";
+import { ConnectionScreen, DirectoryScreen, NewSessionScreen, SessionConfigScreen, SessionScreen, WorkspaceScreen } from "./screens";
 import { TaskScreen } from "./tasks";
 
 function createWorkspaceRoute(entry: WorkspaceEntry) {
@@ -20,6 +20,7 @@ type WorkspaceRoute = ReturnType<typeof createWorkspaceRoute>;
 type Route = { page: "connect" } | { page: "directory" } | WorkspaceRoute
   | { page: "new"; workspace: WorkspaceRoute }
   | { page: "session"; workspace: WorkspaceRoute; id: string }
+  | { page: "config"; workspace: WorkspaceRoute; id: string }
   | { page: "tasks"; workspace: WorkspaceRoute; id: string };
 
 function createDraft() {
@@ -363,6 +364,12 @@ function App() {
         const current = connection!;
         const wid = route.workspace.entry.id;
         const active = () => connection === current && isTop(route) && lifecycle() === "active";
+        if (route.page === "config") {
+          return <SessionConfigScreen active={active} onBack={() => goBack(route)}
+            read={() => current.client.config(wid, route.id)}
+            connect={() => current.client.config(wid, route.id, { action: "connect" })}
+            apply={(version, field, value) => current.client.config(wid, route.id, { version, field, value })} />;
+        }
         if (route.page === "tasks") {
           return <TaskScreen active={active} onBack={() => goBack(route)}
             read={() => current.client.tasks(wid, route.id)}
@@ -387,6 +394,11 @@ function App() {
           />;
         }
 
+        const openPanel = (page: "tasks" | "config") => {
+          if (!active()) return;
+          Keyboard.dismiss();
+          nav.push({ page, workspace: route.workspace, id: route.id });
+        };
         return (
           <SessionScreen
             {...composer}
@@ -394,11 +406,8 @@ function App() {
             summary={route.workspace.data()?.sessions.find((item) => item.id === route.id)}
             receipt={draft.receipt}
             active={active}
-            onTasks={() => {
-              if (!active()) return;
-              Keyboard.dismiss();
-              nav.push({ page: "tasks", workspace: route.workspace, id: route.id });
-            }}
+            onTasks={() => openPanel("tasks")}
+            onConfig={() => openPanel("config")}
             read={() => current.client.read(wid, route.id)}
             onRead={(conversation) => updateSession(route.workspace, conversation)}
             onBack={() => goBack(route)}
