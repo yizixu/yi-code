@@ -1780,6 +1780,7 @@ impl Workspace {
                     3 => Some(SideTab::Terminal),
                     4 => Some(SideTab::SideChat),
                     5 => Some(SideTab::Browser),
+                    6 => Some(SideTab::Insights),
                     _ => None,
                 };
                 if let Some(tab) = target

@@ -1287,6 +1287,53 @@ pub fn check_worktree(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// 列出 Git 工作区中所有已跟踪以及未被 `.gitignore` 忽略的相对路径（统一以 `/` 分隔）。
+pub fn list_workspace_files(dir: &Path) -> Result<Vec<String>> {
+    let raw = run(
+        git(dir)?.args(["ls-files", "-co", "--exclude-standard", "-z"]),
+        None,
+        &[0],
+    )?;
+    let mut files = Vec::new();
+    for entry in raw.split(|&b| b == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        if let Ok(rel) = std::str::from_utf8(entry) {
+            let clean = rel.trim().replace('\\', "/");
+            if !clean.is_empty() {
+                files.push(clean);
+            }
+        }
+    }
+    Ok(files)
+}
+
+/// 统计近 `days` 天内每个相对路径在 Git 提交历史中的修改次数（Churn）。
+pub fn recent_file_churn(dir: &Path, days: u32) -> Result<HashMap<String, u32>> {
+    let since = format!("--since={days}.days.ago");
+    let out = read(
+        dir,
+        [
+            "log",
+            since.as_str(),
+            "--no-merges",
+            "--name-only",
+            "--pretty=format:",
+        ],
+    )?;
+    let mut counts: HashMap<String, u32> = HashMap::new();
+    for line in out.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let normalized = trimmed.replace('\\', "/");
+        *counts.entry(normalized).or_insert(0) += 1;
+    }
+    Ok(counts)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
