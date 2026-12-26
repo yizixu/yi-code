@@ -7,7 +7,7 @@ use gpui::{
 
 pub(super) struct QuestionCard {
     pub(super) token: Uuid,
-    question: Question,
+    question: Arc<Question>,
     fields: Vec<FieldState>,
     active: usize,
     scroll: ScrollHandle,
@@ -23,7 +23,7 @@ struct FieldState {
 impl QuestionCard {
     pub(super) fn new(
         token: Uuid,
-        question: Question,
+        question: Arc<Question>,
         w: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Self {
@@ -143,6 +143,7 @@ impl QuestionCard {
             && let Some(input) = &state.input
         {
             input.focus_handle(cx).focus(w, cx);
+            self.scroll.scroll_to_bottom();
         }
         cx.notify();
     }
@@ -536,6 +537,7 @@ impl Workspace {
                                 .rounded(px(7.))
                                 .border_1()
                                 .text_xs()
+                                .line_height(relative(1.45))
                                 .cursor_pointer()
                                 .when(is_active, |t| {
                                     t.bg(if has_error {
@@ -753,8 +755,11 @@ impl Workspace {
                             .truncate()
                             .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
                     })
-                    .when(chat.questions.len() > 1, |d| {
-                        d.child(hint(format!("{} 组待回答", chat.questions.len()), cx))
+                    .when(chat.core.questions().len() > 1, |d| {
+                        d.child(hint(
+                            format!("{} 组待回答", chat.core.questions().len()),
+                            cx,
+                        ))
                     }),
             )
             .when(total > 0 && !card.question.message.is_empty(), |d| {
@@ -771,8 +776,10 @@ impl Workspace {
                 scroll_edges::VerticalScroll::new(
                     col()
                         .id("question-body")
-                        .px_1p5()
-                        .pt_1()
+                        .debug_selector(|| "question-body-viewport".into())
+                        .px_2()
+                        .pt_1p5()
+                        .pb_2()
                         .child(active_field_view),
                 )
                 .track_scroll(&card.scroll)
@@ -786,7 +793,7 @@ impl Workspace {
                 SharedString::from(format!("question-glow-{}", card.token)),
                 base_border,
                 theme.ring,
-                Surfaces::pane_shadow(cx),
+                effects::glass_card_shadow(dark),
                 dark,
             )),
             SharedString::from(format!("question-enter-{}", card.token)),
@@ -897,14 +904,25 @@ impl Workspace {
                 .when_some(other.as_ref(), |d, other| {
                     let other_index = options.len();
                     let description = other.description.as_deref().or(Some("自定义输入"));
-                    d.child(choice(
-                        other_index,
-                        other.label.clone(),
-                        description,
-                        *multiple,
-                    ))
+                    d.child(
+                        div()
+                            .w_full()
+                            .debug_selector(|| "question-other-option".into())
+                            .child(choice(
+                                other_index,
+                                other.label.clone(),
+                                description,
+                                *multiple,
+                            )),
+                    )
                     .when(state.selected.contains(&other_index), |d| {
-                        d.child(input(format!("{} · {}", other.label, field.label)))
+                        d.child(
+                            div()
+                                .w_full()
+                                .mt_1p5()
+                                .debug_selector(|| "question-custom-input".into())
+                                .child(input(format!("{} · {}", other.label, field.label))),
+                        )
                     })
                 }),
             FieldKind::Toggle { .. } => row()
@@ -921,7 +939,7 @@ impl Workspace {
                         .min_w_0()
                         .child(choice(1, "否".into(), None, false)),
                 ),
-            _ => col().child(input(field.label.clone())),
+            _ => col().pt_0p5().child(input(field.label.clone())),
         }
     }
 }

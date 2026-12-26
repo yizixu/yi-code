@@ -6,26 +6,34 @@ import { GatewayError } from './yi.mjs';
 
 const secret = () => randomBytes(32).toString('base64url');
 const codeLifetime = 120_000;
-const accessLifetime = 8 * 60 * 60 * 1000;
+const sha256 = /^[a-f0-9]{64}$/;
 
 const digest = token => createHash('sha256').update(token).digest('hex');
 
-function readDevices(file, origin, workspace, time) {
+function readDevices(file, origin, workspace) {
   try {
     const saved = JSON.parse(readFileSync(file, 'utf8'));
-    if (saved?.origin !== origin || saved?.workspace !== workspace || !Array.isArray(saved.devices)) return new Map();
-    return new Map(saved.devices.filter(entry => Array.isArray(entry) && entry.length === 2 &&
-      typeof entry[0] === 'string' && /^[a-f0-9]{64}$/.test(entry[0]) &&
-      Number.isSafeInteger(entry[1]) && entry[1] > time && entry[1] <= time + accessLifetime));
+    if (saved?.origin !== origin || saved?.workspace !== workspace || !Array.isArray(saved.devices)) return new Set();
+    const hashes = [];
+    for (const entry of saved.devices) {
+      // 兼容旧版 [digest, expires] 记录，升级后统一转为无期限摘要列表。
+      const hash = typeof entry === 'string'
+        ? entry
+        : Array.isArray(entry) && entry.length === 2 && Number.isSafeInteger(entry[1])
+          ? entry[0]
+          : null;
+      if (typeof hash === 'string' && sha256.test(hash)) hashes.push(hash);
+    }
+    return new Set(hashes);
   } catch (error) {
-    if (error.code === 'ENOENT' || error instanceof SyntaxError) return new Map();
+    if (error.code === 'ENOENT' || error instanceof SyntaxError) return new Set();
     throw error;
   }
 }
 
 export function createPairing({ file, origin, workspace = null, now = Date.now } = {}) {
   let pending;
-  let devices = file ? readDevices(file, origin, workspace, now()) : new Map();
+  let devices = file ? readDevices(file, origin, workspace) : new Set();
 
   function commit(next) {
     if (file) {
@@ -43,17 +51,12 @@ export function createPairing({ file, origin, workspace = null, now = Date.now }
   }
 
   function expire() {
-    const time = now();
-    if (pending && pending.expires <= time) pending = undefined;
-    for (const [token, expires] of devices) {
-      if (expires <= time) devices.delete(token);
-    }
+    if (pending && pending.expires <= now()) pending = undefined;
   }
 
   function issueToken() {
-    expire();
     const token = secret();
-    commit(new Map(devices).set(digest(token), now() + accessLifetime));
+    commit(new Set(devices).add(digest(token)));
     return token;
   }
 
@@ -74,7 +77,6 @@ export function createPairing({ file, origin, workspace = null, now = Date.now }
     },
     issueToken,
     accepts(token) {
-      expire();
       return devices.has(digest(token));
     },
     status() {
@@ -82,7 +84,7 @@ export function createPairing({ file, origin, workspace = null, now = Date.now }
       return { expires: pending?.expires ?? 0, active: devices.size };
     },
     revoke() {
-      commit(new Map());
+      commit(new Set());
       pending = undefined;
     },
   };

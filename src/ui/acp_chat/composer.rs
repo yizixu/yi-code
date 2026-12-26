@@ -881,7 +881,10 @@ mod tests {
         );
         // Email addresses, Chinese text, or punctuation directly before @ must not trigger
         assert_eq!(detect_trigger("foo@bar.com", "foo@bar.com".len()), None);
-        assert_eq!(detect_trigger("请看@会话:界面", "请看@会话:界面".len()), None);
+        assert_eq!(
+            detect_trigger("请看@会话:界面", "请看@会话:界面".len()),
+            None
+        );
         assert_eq!(detect_trigger("(@src", "(@src".len()), None);
         // / triggers only at start or after whitespace, not inside paths, Chinese text, or URLs
         assert_eq!(
@@ -1167,11 +1170,17 @@ mod tests {
             let mut ws = Workspace::new(unavailable, w, cx);
             ws.error = None;
             ws.view.library = initial_library;
-            ws.chats.tasks.entry(main_slug.clone()).or_default().phase = Phase::Idle;
+            ws.chats
+                .tasks
+                .entry(main_slug.clone())
+                .or_default()
+                .core
+                .phase = Phase::Idle;
             ws.chats
                 .tasks
                 .entry("chat-side-test".into())
                 .or_default()
+                .core
                 .phase = Phase::Idle;
             ws.settings.general.send_key = SendKey::Enter;
             ws.chats.set_send_key(SendKey::Enter, w, cx);

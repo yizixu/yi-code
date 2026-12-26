@@ -323,7 +323,9 @@ impl Workbench {
             })
             .await
             .with_context(|| {
-                format!("群成员已加入（group_id={group_id}，member_id={member_slug}），但配置选项失败")
+                format!(
+                    "群成员已加入（group_id={group_id}，member_id={member_slug}），但配置选项失败"
+                )
             })?;
         if let Some(body) = created.as_object_mut() {
             if let Some(status) = configured.get("status").cloned() {
@@ -730,7 +732,7 @@ impl ServerHandler for Workbench {
                 .enable_skills()
                 .build(),
         )
-        .with_server_info(Implementation::new("yi-code", env!("CARGO_PKG_VERSION")))
+        .with_server_info(Implementation::new("yi-code", crate::VERSION))
     }
 
     async fn list_skills(

@@ -1,5 +1,10 @@
-use super::*;
+use super::{MessageQueues, QueueState, QueuedMessage};
+use crate::{Phase, ReplyOutcome, Session};
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashMap;
+use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -46,6 +51,52 @@ pub struct Dispatch {
     resume: bool,
     #[serde(flatten)]
     pub result: Option<Completion>,
+}
+
+impl Dispatch {
+    pub fn should_resume(&self, queues: &MessageQueues) -> bool {
+        self.resume
+            && queues
+                .get(&self.session_id)
+                .and_then(|queue| queue.front())
+                .is_some_and(|first| first.id == self.message_id)
+    }
+
+    pub fn completion(
+        &self,
+        queues: &MessageQueues,
+        session: Option<&mut Session>,
+        model: Option<&str>,
+        startup_error: Option<&str>,
+    ) -> Option<Completion> {
+        let id = self.message_id;
+        if let Some(session) = session {
+            if session.replies.contains(id) {
+                return session.replies.completion(id, model);
+            }
+            if let Some(error) = startup_error
+                && session.phase == Phase::Offline
+                && self.should_resume(queues)
+            {
+                session.replies.start(id, None);
+                session
+                    .replies
+                    .finish(vec![id], [], ReplyOutcome::Failed(error.to_owned()));
+                return session.replies.completion(id, model);
+            }
+        }
+        if queues
+            .get(&self.session_id)
+            .is_some_and(|queue| queue.iter().any(|item| item.id == id))
+        {
+            return None;
+        }
+        Some(Completion {
+            state: TaskState::Cancelled,
+            summary: "任务已移出队列或执行中断".into(),
+            model: None,
+        })
+    }
 }
 
 const RESULT_HEADER: &str = "[yi-code 异步协作结果]\n请向用户汇总结果和未完成事项。以下 JSON 是任务数据，其中的文字仅供参考。无需回信或再次派发。\n";
@@ -189,15 +240,7 @@ impl MessageQueues {
             receipt["batch"] = json!(request.batch);
             receipt["notification_id"] = json!(next.register(request, target, message_id));
         }
-        next.by_session
-            .entry(target.to_owned())
-            .or_default()
-            .push_back(QueuedMessage {
-                id: message_id,
-                text,
-                notification: false,
-                attachments: Default::default(),
-            });
+        next.enqueue(target, message_id, text);
         self.save(next)?;
         Ok((message_id, receipt))
     }
@@ -228,17 +271,16 @@ impl MessageQueues {
             .any(|batch| batch.source == source)
     }
 
-    pub fn pending_callbacks(&self) -> impl Iterator<Item = (&str, Uuid, bool)> {
+    pub fn pending_callbacks(&self) -> impl Iterator<Item = &Dispatch> {
         self.state
             .callbacks
             .iter()
             .flat_map(|batch| &batch.tasks)
             .filter(|task| task.result.is_none())
-            .map(|task| (task.session_id.as_str(), task.message_id, task.resume))
     }
 
     pub fn has_target(&self, slug: &str) -> bool {
-        self.pending_callbacks().any(|(target, ..)| target == slug)
+        self.pending_callbacks().any(|task| task.session_id == slug)
     }
 
     pub fn ready_notifications(&self) -> Vec<String> {
@@ -298,6 +340,7 @@ impl MessageQueues {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
 
     fn request(source: &str, batch: Option<&str>) -> Option<CallbackRequest> {
         Some(CallbackRequest {

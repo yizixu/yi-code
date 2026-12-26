@@ -1,4 +1,4 @@
-use super::acp_chat::SessionStatus;
+use super::acp_chat::{PendingSeverity, SessionStatus, StatusLabel};
 use super::*;
 use crate::{
     memory::MemoryScope,
@@ -25,6 +25,89 @@ const SESSION_ICON_SIZE: Pixels = px(15.);
 const ARCHIVED_SESSIONS_PAGE_SIZE: usize = 20;
 const ARCHIVED_SESSIONS_LOAD_THRESHOLD: f32 = 96.0;
 
+pub(super) struct NavigationView {
+    workspace: WeakEntity<Workspace>,
+    width: f32,
+    tabs: bool,
+}
+
+impl NavigationView {
+    fn mount(
+        width: f32,
+        tabs: bool,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> Entity<Self> {
+        let workspace = cx.entity();
+        let key = if tabs {
+            "navigation-tabs"
+        } else {
+            "navigation-sidebar"
+        };
+        let view = local_view(key, window, cx, |_, cx| {
+            cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
+            Self {
+                workspace: workspace.downgrade(),
+                width,
+                tabs,
+            }
+        });
+        view.update(cx, |view, _| view.width = width);
+        view
+    }
+
+    pub(super) fn sidebar(
+        width: f32,
+        progress: f32,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> AnyElement {
+        let view = Self::mount(width, false, window, cx);
+        // GPUI's paint cache omits inherited opacity and accessibility nodes.
+        if progress < 1. || window.is_a11y_active() {
+            return view.into_any_element();
+        }
+        view.cached(
+            StyleRefinement::default()
+                .w(px(width))
+                .h_full()
+                .flex_shrink_0(),
+        )
+        .into_any_element()
+    }
+
+    pub(super) fn tabs(width: f32, window: &mut Window, cx: &mut Context<Workspace>) -> AnyElement {
+        let view = Self::mount(width, true, window, cx);
+        if window.is_a11y_active() {
+            return view.into_any_element();
+        }
+        view.cached(
+            StyleRefinement::default()
+                .w_full()
+                .h(STRIP_HEIGHT)
+                .flex_shrink_0(),
+        )
+        .into_any_element()
+    }
+}
+
+impl Render for NavigationView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.workspace
+            .update(cx, |workspace, cx| {
+                if self.tabs {
+                    let Some(area) = workspace.view.library.workspace() else {
+                        return div();
+                    };
+                    workspace.session_tabs(area, self.width, window, cx)
+                } else {
+                    workspace.sidebar(self.width, window, cx).h_full()
+                }
+            })
+            .unwrap_or_else(|_| div())
+    }
+}
+
 pub(super) struct ArchiveModalState {
     pub(super) search: Entity<InputState>,
     pub(super) scroll: ScrollHandle,
@@ -34,8 +117,7 @@ pub(super) struct ArchiveModalState {
 impl ArchiveModalState {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
         let search = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("搜索已归档会话（名称、项目、工作区或智能体）…")
+            InputState::new(window, cx).placeholder("搜索已归档会话（名称、项目、工作区或智能体）…")
         });
         cx.subscribe_in(&search, window, |s, _, event: &InputEvent, _, cx| {
             if matches!(event, InputEvent::Change) {
@@ -156,7 +238,12 @@ fn should_load_more_archived(
     distance_from_bottom <= ARCHIVED_SESSIONS_LOAD_THRESHOLD
 }
 
-fn sidebar_reveal_progress(id: ElementId, open: bool, window: &mut Window, cx: &mut App) -> f32 {
+pub(super) fn sidebar_reveal_progress(
+    id: ElementId,
+    open: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> f32 {
     transition(
         (id, "sidebar-reveal"),
         if open { 1. } else { 0. },
@@ -166,7 +253,7 @@ fn sidebar_reveal_progress(id: ElementId, open: bool, window: &mut Window, cx: &
     )
 }
 
-fn sidebar_reveal_panel(
+pub(super) fn sidebar_reveal_panel(
     id: ElementId,
     progress: f32,
     content: impl IntoElement + Styled,
@@ -193,7 +280,7 @@ fn sidebar_reveal_panel(
         .child(content.opacity(0.6 + 0.4 * progress).flex_shrink_0())
 }
 
-fn format_short_time(time: chrono::DateTime<chrono::Local>) -> String {
+pub(super) fn format_short_time(time: chrono::DateTime<chrono::Local>) -> String {
     let today = chrono::Local::now().date_naive();
     let date = time.date_naive();
     if date == today {
@@ -223,7 +310,7 @@ fn is_idle_session_status(status: SessionStatus) -> bool {
     matches!(status, SessionStatus::Ready | SessionStatus::Offline)
 }
 
-fn shows_session_status_icon(status: SessionStatus) -> bool {
+pub(super) fn shows_session_status_icon(status: SessionStatus) -> bool {
     matches!(
         status,
         SessionStatus::Approval
@@ -243,13 +330,25 @@ fn compute_tab_max_width(strip_width: f32) -> f32 {
     }
 }
 
-fn next_unread_label_max_width(center_width: f32) -> f32 {
-    if center_width >= 600.0 {
-        180.0
-    } else if center_width >= 440.0 {
-        130.0
-    } else {
-        64.0
+const PENDING_BUTTON_RESERVE_WIDTH: f32 = 120.0;
+
+fn pending_queue_button_style(
+    next_severity: PendingSeverity,
+    surfaces: &Surfaces,
+) -> (Asset, Hsla, Hsla, Hsla) {
+    match next_severity {
+        PendingSeverity::NeedsAttention => (
+            Asset::CircleAlert,
+            surfaces.warning,
+            surfaces.warning.opacity(0.12),
+            surfaces.warning.opacity(0.28),
+        ),
+        PendingSeverity::Unread => (
+            Asset::CircleCheck,
+            surfaces.positive_badge_fg,
+            surfaces.positive.opacity(0.11),
+            surfaces.positive.opacity(0.24),
+        ),
     }
 }
 
@@ -334,11 +433,11 @@ fn merge_status_group(
     }
 }
 
-fn workspace_status_sessions<'a>(
-    workspace: &'a WorkArea,
+fn workspace_status_sessions(
+    workspace: &WorkArea,
     group: WorkspaceStatusGroup,
     mut session_status: impl FnMut(&Conversation) -> SessionStatus,
-) -> Vec<(&'a Conversation, SessionStatus)> {
+) -> Vec<(&Conversation, SessionStatus)> {
     workspace
         .open_tabs()
         .map(|session| (session, session_status(session)))
@@ -594,86 +693,6 @@ impl Workspace {
                 }
             }));
 
-        let notices_btn = self.activity_notices_button(&surfaces, cx);
-
-        let weak = cx.weak_entity();
-        let weak_open = weak.clone();
-        let weak_quota = weak;
-        let quota_dot = self.quota_lowest_remaining().and_then(|remaining| {
-            if remaining <= 10. {
-                Some(surfaces.negative)
-            } else if remaining <= 20. {
-                Some(surfaces.warning)
-            } else {
-                None
-            }
-        });
-        let quota_trigger = Button::new("sidebar-quota-trigger")
-            .ghost()
-            .size(px(34.))
-            .px_0()
-            .rounded(px(10.))
-            .disabled(!ready)
-            .when(ready, |b| b.cursor_pointer())
-            .accessibility_label("额度查询")
-            .tooltip("额度查询")
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_color(surfaces.soft)
-                    .child(Icon::new(Asset::Gauge).with_size(px(17.))),
-            );
-        let quota_popover = div()
-            .relative()
-            .flex_shrink_0()
-            .child(
-                Popover::new("sidebar-quota")
-                    .anchor(Anchor::LeftCenter)
-                    .offset(px(10.))
-                    .p_0()
-                    .w(px(312.))
-                    .bg(cx.theme().popover)
-                    .rounded(px(14.))
-                    .border_1()
-                    .border_color(surfaces.line)
-                    .shadow(Surfaces::pane_shadow(cx))
-                    .on_open_change(move |open, _, cx| {
-                        if *open {
-                            let _ = weak_open.update(cx, |s, cx| s.ensure_quota_fresh(cx));
-                        }
-                    })
-                    .trigger(quota_trigger)
-                    .content(move |_, window, cx| {
-                        let popover = cx.weak_entity();
-                        if let Some(workspace) = weak_quota.upgrade() {
-                            let max_body_h = Workspace::quota_popover_max_body_height(f32::from(
-                                window.viewport_size().height,
-                            ));
-                            workspace.read(cx).quota_popover_panel(
-                                weak_quota.clone(),
-                                popover,
-                                max_body_h,
-                                cx,
-                            )
-                        } else {
-                            div()
-                        }
-                    }),
-            )
-            .when_some(quota_dot, |d, color| {
-                d.child(
-                    div()
-                        .absolute()
-                        .top(px(5.))
-                        .right(px(5.))
-                        .size(px(6.))
-                        .rounded_full()
-                        .bg(color),
-                )
-            });
-
         let archived_active = matches!(self.form, Some(Form::AllArchives));
         let archived_btn = Button::new("sidebar-archived")
             .ghost()
@@ -822,11 +841,13 @@ impl Workspace {
                     .items_center()
                     .gap_1()
                     .child(memory_btn)
-                    .child(notices_btn)
-                    .child(quota_popover)
                     .child(archived_btn)
                     .child(theme_btn)
-                    .child(settings_btn),
+                    .child(
+                        div()
+                            .debug_selector(|| "activity-settings-slot".into())
+                            .child(settings_btn),
+                    ),
             )
     }
 
@@ -914,7 +935,8 @@ impl Workspace {
         let search_bar = row()
             .flex_shrink_0()
             .h(px(36.))
-            .px_2p5()
+            .pl_2p5()
+            .pr(px(4.))
             .mb_3()
             .gap_2()
             .rounded(px(11.))
@@ -940,8 +962,8 @@ impl Workspace {
                         Button::new("clear-sidebar-search")
                             .ghost()
                             .xsmall()
-                            .size(px(20.))
-                            .rounded(px(5.))
+                            .size(px(26.))
+                            .rounded(px(6.))
                             .icon(IconName::Close)
                             .tooltip("清除搜索")
                             .accessibility_label("清除搜索")
@@ -951,14 +973,17 @@ impl Workspace {
                     )
                 } else {
                     bar.child(
-                        div()
+                        row()
+                            .flex_shrink_0()
+                            .justify_center()
+                            .h(px(26.))
                             .px_1p5()
-                            .py(px(1.))
-                            .rounded(px(5.))
+                            .rounded(px(6.))
                             .bg(surfaces.over)
                             .border_1()
                             .border_color(surfaces.line)
                             .text_xs()
+                            .line_height(px(16.))
                             .text_color(surfaces.sub)
                             .child("Ctrl K"),
                     )
@@ -1079,23 +1104,22 @@ impl Workspace {
             }
         }
 
-        col()
-            .w(px(width))
-            .min_h_0()
-            .flex_shrink_0()
-            .rounded(PANE_RADIUS)
-            .border_1()
-            .border_color(surfaces.edge)
-            .shadow(Surfaces::pane_shadow(cx))
-            .overflow_hidden()
-            .bg(surfaces.sidebar)
-            .p(SIDEBAR_INSET)
-            .child(search_bar)
-            .child(
-                scroll_edges::VerticalScroll::new(list)
-                    .track_scroll(&self.left_sidebar_scroll)
-                    .flex_1(),
-            )
+        effects::glass_pane(
+            col().w(px(width)).min_h_0().flex_shrink_0(),
+            "pane-frost-left",
+            surfaces.sidebar,
+            &surfaces,
+            window,
+            cx,
+        )
+        .p(SIDEBAR_INSET)
+        .child(search_bar)
+        .child(
+            scroll_edges::VerticalScroll::new(list)
+                .track_scroll(&self.left_sidebar_scroll)
+                .flex_1(),
+        )
+        .child(effects::pane_glass_rim(cx))
     }
 
     pub(super) fn shortcuts_options(&self, cx: &App) -> Div {
@@ -1239,6 +1263,7 @@ impl Workspace {
 
         let nav_rows = vec![
             shortcut_row("新建会话", &[&["Ctrl", "N"]]),
+            shortcut_row("跳转下一条待处理会话", &[&["Ctrl", "J"]]),
             shortcut_row("搜索侧栏项目与会话", &[&["Ctrl", "K"]]),
             shortcut_row("添加本地项目", &[&["Ctrl", "O"]]),
             shortcut_row("展开 / 收起左侧栏", &[&["Ctrl", "B"]]),
@@ -1337,18 +1362,6 @@ impl Workspace {
             window,
             cx,
         );
-        let hover_key: ElementId =
-            SharedString::from(format!("project-hover-{}", project.dir.display())).into();
-        let hovered_state =
-            window.use_keyed_state((hover_key.clone(), "hovered"), cx, |_, _| false);
-        let is_hovered = *hovered_state.read(cx);
-        let action_progress = transition(
-            (hover_key, "action-reveal"),
-            if is_hovered { 1. } else { 0. },
-            Transition::new(Duration::from_millis(180)).easing(Easing::EaseOut),
-            window,
-            cx,
-        );
         let can_reorder_projects = query.is_empty()
             && !self.is_processing()
             && self
@@ -1411,16 +1424,7 @@ impl Workspace {
                 cx.listener(move |s, event, w, cx| {
                     s.show_project_menu(index, event, w, cx);
                 }),
-            )
-            .on_hover(move |hovered, _, cx| {
-                let hovered = *hovered;
-                if *hovered_state.read(cx) != hovered {
-                    hovered_state.update(cx, |state, cx| {
-                        *state = hovered;
-                        cx.notify();
-                    });
-                }
-            });
+            );
         let project_label = truncated_label(
             SharedString::from(format!("project-label-{}", project.dir.display())),
             name.clone(),
@@ -1434,69 +1438,47 @@ impl Workspace {
         let project_block = col()
             .min_w_0()
             .child(
-                header
-                    .child(
-                        Button::new(("project", index))
-                            .custom(header_button)
-                            .focus_ring(false)
-                            .small()
-                            .h(px(38.))
-                            .flex_1()
-                            .min_w_0()
-                            .w_auto()
-                            .pl_2()
-                            .pr_0()
-                            .rounded(ITEM_RADIUS)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .disabled(self.is_processing())
-                            .when(!self.is_processing(), |b| b.cursor_pointer())
-                            .accessibility_label(format!("项目 · {name}"))
-                            .icon(
-                                Icon::new(if expanded {
-                                    Asset::FolderOpen
-                                } else {
-                                    Asset::Folder
-                                })
-                                .with_size(px(17.))
-                                .text_color(surfaces.soft),
-                            )
-                            .child(project_label)
-                            .child(
-                                row().size(px(24.)).flex_shrink_0().justify_center().child(
-                                    Icon::new(IconName::ChevronRight)
-                                        .rotate(percentage(chevron_progress * 0.25))
-                                        .with_size(px(13.))
-                                        .text_color(surfaces.sub),
-                                ),
-                            )
-                            .on_click(cx.listener(move |s, _, w, cx| {
-                                if cx.has_active_drag() {
-                                    return;
-                                }
-                                s.click(Click::ToggleProject(index), w, cx);
-                            })),
-                    )
-                    .child(
-                        row()
-                            .flex_shrink_0()
-                            .w(px(24. * action_progress))
-                            .overflow_hidden()
-                            .opacity(action_progress)
-                            .child(
-                                self.toolbar_button(
-                                    ("new-workspace", index),
-                                    format!("在 {name} 新建工作区"),
-                                    IconName::Plus,
-                                    Click::Form(Form::WorkArea(index)),
-                                    cx,
-                                )
-                                .custom(header_button)
-                                .small()
-                                .size(px(24.))
-                                .flex_shrink_0()
-                                .rounded(px(7.)),
+                header.child(
+                    Button::new(("project", index))
+                        .custom(header_button)
+                        .focus_ring(false)
+                        .small()
+                        .h(px(38.))
+                        .flex_1()
+                        .min_w_0()
+                        .w_auto()
+                        .pl_2()
+                        .pr_0()
+                        .rounded(ITEM_RADIUS)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .disabled(self.is_processing())
+                        .when(!self.is_processing(), |b| b.cursor_pointer())
+                        .accessibility_label(format!("项目 · {name}"))
+                        .icon(
+                            Icon::new(if expanded {
+                                Asset::FolderOpen
+                            } else {
+                                Asset::Folder
+                            })
+                            .with_size(px(17.))
+                            .text_color(surfaces.soft),
+                        )
+                        .child(project_label)
+                        .child(
+                            row().size(px(24.)).flex_shrink_0().justify_center().child(
+                                Icon::new(IconName::ChevronRight)
+                                    .rotate(percentage(chevron_progress * 0.25))
+                                    .with_size(px(13.))
+                                    .text_color(surfaces.sub),
                             ),
-                    ),
+                        )
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            if cx.has_active_drag() {
+                                return;
+                            }
+                            s.click(Click::ToggleProject(index), w, cx);
+                        })),
+                ),
             )
             .when(
                 !matching_workspaces.is_empty() && (show_workspaces || reveal_progress > 0.),
@@ -1651,7 +1633,9 @@ impl Workspace {
     ) -> Option<Div> {
         let bots = &self.view.library.global_bots;
         let searching = !query.trim().is_empty();
-        let active_slug = self.view.library.session().map(|s| s.slug.as_str());
+        let active_slug = (!self.in_schedule_view())
+            .then(|| self.view.library.session().map(|s| s.slug.as_str()))
+            .flatten();
         let busy = self.is_processing();
         let can_open_chat =
             self.view.library.scratch_workspace().is_some() || self.view.work_dir.is_some();
@@ -2263,7 +2247,7 @@ impl Workspace {
                             .border_1()
                             .border_color(surfaces.line)
                             .text_size(px(11.))
-                            .line_height(px(14.))
+                            .line_height(px(16.))
                             .text_color(surfaces.sub)
                             .child(truncated_label(
                                 SharedString::from(format!("bot-topic-ws-{slug}")),
@@ -2398,7 +2382,9 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let searching = !query.trim().is_empty();
-        let active = self.view.library.session();
+        let active = (!self.in_schedule_view())
+            .then(|| self.view.library.session())
+            .flatten();
         let sessions: Vec<_> = workspace
             .sessions
             .iter()
@@ -2611,14 +2597,11 @@ impl Workspace {
     ) -> Div {
         let project = &self.view.library.projects[project_index];
         let workspace = &project.workspaces[index];
-        let selected = self.view.library.selected_group().is_none()
+        let selected = !self.in_schedule_view()
+            && self.view.library.selected_group().is_none()
+            && self.view.library.selected_scheduled().is_none()
             && self.view.library.selected == Some(project_index)
             && project.selected == Some(index);
-        let icon = if workspace.worktree.is_some() {
-            Asset::GitBranch
-        } else {
-            Asset::Layers
-        };
         let groups = [
             WorkspaceStatusGroup::Pending,
             WorkspaceStatusGroup::Running,
@@ -2627,12 +2610,26 @@ impl Workspace {
         let merged_info = cleanable_merged_worktree(workspace, &self.workspace_merged, |session| {
             self.chats.session_status(session)
         });
+        let icon = if merged_info.is_some() {
+            Asset::GitMerge
+        } else if workspace.worktree.is_some() {
+            Asset::GitBranch
+        } else {
+            Asset::Layers
+        };
+        let icon_color = if merged_info.is_some() {
+            surfaces.positive_badge_fg
+        } else if selected {
+            cx.theme().ring
+        } else {
+            surfaces.sub
+        };
         let grouped: Vec<(WorkspaceStatusGroup, Vec<(&Conversation, SessionStatus)>)> = groups
             .into_iter()
             .map(|group| (group, self.workspace_group_sessions(workspace, group)))
             .filter(|(_, items)| !items.is_empty())
             .collect();
-        let dense = grouped.len() >= 3 || (merged_info.is_some() && grouped.len() >= 2);
+        let dense = grouped.len() >= 3;
         let expanded_group = self
             .expanded_workspace_groups
             .get(&workspace.id)
@@ -2657,6 +2654,8 @@ impl Workspace {
             cx,
         )
         .flex_1();
+        let merged_tip =
+            merged_info.map(|info| format!("分支 {} 已合并到 {}", info.branch, info.base_branch));
         let workspace_a11y = match merged_info {
             Some(info) => format!(
                 "工作区 · {} · 已合并到 {}",
@@ -2676,6 +2675,7 @@ impl Workspace {
             .rounded(ITEM_RADIUS)
             .disabled(self.is_processing())
             .when(!self.is_processing(), |b| b.cursor_pointer())
+            .when_some(merged_tip, |b, tip| b.tooltip(tip))
             .accessibility_label(workspace_a11y)
             .child(
                 row()
@@ -2689,11 +2689,7 @@ impl Workspace {
                         surfaces.soft
                     })
                     .when(selected, |r| r.font_weight(FontWeight::SEMIBOLD))
-                    .child(Icon::new(icon).with_size(px(14.)).text_color(if selected {
-                        cx.theme().ring
-                    } else {
-                        surfaces.sub
-                    }))
+                    .child(Icon::new(icon).with_size(px(14.)).text_color(icon_color))
                     .child(ws_name_label),
             )
             .on_click(cx.listener(move |s, _, w, cx| {
@@ -2846,39 +2842,13 @@ impl Workspace {
             label: SharedString::from(workspace.name.clone()),
             subtitle: None,
             icon: drag_sort::GhostIcon::Asset(icon),
-            icon_color: Some(if selected {
-                cx.theme().ring
-            } else {
-                surfaces.sub
-            }),
+            icon_color: Some(icon_color),
             size: None,
             max_height: Some(WORKSPACE_ROW_HEIGHT),
             radius: ITEM_RADIUS,
             compact: false,
             frosted: self.settings.appearance.frosted_glass,
         };
-        let merged_badge = merged_info.map(|info| {
-            let tip = format!("分支 {} 已合并到 {}", info.branch, info.base_branch);
-            div()
-                .id(SharedString::from(format!("ws-merged-{}", workspace.id)))
-                .flex_shrink_0()
-                .h(px(20.))
-                .px_1p5()
-                .rounded(px(6.))
-                .bg(surfaces.positive.opacity(0.14))
-                .border_1()
-                .border_color(surfaces.positive.opacity(0.32))
-                .flex()
-                .items_center()
-                .gap_1()
-                .text_size(px(11.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(surfaces.positive_badge_fg)
-                .aria_label(tip.clone())
-                .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
-                .child(Icon::new(Asset::GitMerge).with_size(px(10.)))
-                .child("已合并")
-        });
 
         let ws_row = self
             .sidebar_row_feedback(
@@ -2923,39 +2893,24 @@ impl Workspace {
                 cx,
             )
             .child(title)
-            .children(merged_badge)
             .children(counters);
         let ws_content = col().min_w_0().child(ws_row).children(status_list);
         let branch_y = WORKSPACE_ROW_HEIGHT / 2.;
-        col()
-            .relative()
-            .min_w_0()
-            .when(!is_last, |d| d.pb_1())
-            .child(
-                div()
-                    .absolute()
-                    .left(px(-11.))
-                    .top_0()
-                    .w(px(1.))
-                    .bg(surfaces.line)
-                    .when(is_last, |d| d.h(branch_y + px(1.)))
-                    .when(!is_last, |d| d.bottom_0()),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .left(px(-10.))
-                    .top(branch_y)
-                    .w(px(9.))
-                    .h(px(1.))
-                    .bg(surfaces.line),
-            )
-            .child(drag_sort::wrap_animated_slot(
-                ws_content,
-                ws_motion,
-                ITEM_RADIUS,
-                cx,
-            ))
+        with_rounded_tree_connector(
+            col().relative().min_w_0().when(!is_last, |d| d.pb_1()),
+            px(-11.),
+            branch_y,
+            px(10.),
+            px(10.),
+            surfaces.line,
+            is_last,
+        )
+        .child(drag_sort::wrap_animated_slot(
+            ws_content,
+            ws_motion,
+            ITEM_RADIUS,
+            cx,
+        ))
     }
 
     fn show_project_menu(
@@ -3049,31 +3004,36 @@ impl Workspace {
         });
     }
 
-    fn next_unread_button(
+    pub(super) fn pending_queue_button(
         &self,
-        center_width: f32,
         surfaces: &Surfaces,
         cx: &Context<Self>,
     ) -> Option<Button> {
-        let target = self.chats.next_unread_target(&self.view.library)?;
-        let label = if target.same_workspace {
-            format!("下一条 · {}", target.session_name)
-        } else {
-            format!(
-                "下一条 · {} / {}",
-                target.workspace_name, target.session_name
-            )
+        let summary = self.pending_queue_summary()?;
+        let label = format!("待处理（{}）", summary.total);
+        let next = summary.next;
+        let target = next.target;
+        let status_label = match next.status {
+            SessionStatus::Approval => "待审批",
+            SessionStatus::Question => "待回答",
+            SessionStatus::Failed => "有错误",
+            SessionStatus::Unread => "已完成未读",
+            other => other.label(),
         };
-        let slug = target.slug;
-        let tip = if target.same_workspace {
-            format!("打开未读会话 · {}", target.session_name)
+        let target_display = if next.same_workspace {
+            next.label.clone()
         } else {
-            format!(
-                "打开跨工作区未读会话 · {} / {}",
-                target.workspace_name, target.session_name
-            )
+            format!("{} / {}", next.context_name, next.label)
         };
-        let label_max_w = next_unread_label_max_width(center_width);
+        let tip = if summary.attention_count > 0 && summary.unread_count > 0 {
+            format!(
+                "下一条：{} · {}（Ctrl+J）\n需人工 {} · 已完成未读 {}",
+                status_label, target_display, summary.attention_count, summary.unread_count
+            )
+        } else {
+            format!("下一条：{} · {}（Ctrl+J）", status_label, target_display)
+        };
+        let (icon, fg, bg, border) = pending_queue_button_style(next.severity, surfaces);
         Some(
             Button::new("next-unread-session")
                 .ghost()
@@ -3082,29 +3042,31 @@ impl Workspace {
                 .px_2p5()
                 .flex_shrink_0()
                 .rounded(px(9.))
-                .bg(surfaces.positive.opacity(0.11))
+                .bg(bg)
                 .border_1()
-                .border_color(surfaces.positive.opacity(0.24))
+                .border_color(border)
                 .disabled(self.is_processing())
                 .tooltip(tip)
-                .accessibility_label(label.clone())
+                .accessibility_label(format!(
+                    "{label}（Ctrl+J）· {status_label} · {target_display}"
+                ))
                 .child(
                     row()
                         .gap_1p5()
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(surfaces.positive_badge_fg)
-                        .child(Icon::new(Asset::CircleCheck).with_size(px(14.)))
-                        .child(div().max_w(px(label_max_w)).truncate().child(label))
+                        .text_color(fg)
+                        .child(Icon::new(icon).with_size(px(14.)))
+                        .child(div().whitespace_nowrap().child(label))
                         .child(Icon::new(Asset::ChevronRight).with_size(px(12.))),
                 )
                 .on_click(cx.listener(move |s, _, w, cx| {
-                    s.open_session_target(slug.clone(), w, cx);
+                    s.open_pending_target(target.clone(), w, cx);
                 })),
         )
     }
 
-    pub(super) fn standalone_session_strip(&self, center_width: f32, cx: &Context<Self>) -> Div {
+    pub(super) fn standalone_session_strip(&self, _center_width: f32, cx: &Context<Self>) -> Div {
         let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
         let active = self.view.library.session();
         row()
@@ -3119,20 +3081,36 @@ impl Workspace {
             .when_some(active, |d, session| {
                 let name = session.name.clone();
                 let tip = name.clone();
+                let is_bot_session = session
+                    .bot_id
+                    .is_some_and(|id| self.view.library.global_bot(id).is_some());
+                let icon: AnyElement = if is_bot_session {
+                    Icon::new(Asset::Bot)
+                        .with_size(px(15.))
+                        .text_color(cx.theme().primary)
+                        .flex_shrink_0()
+                        .into_any_element()
+                } else {
+                    agent_icon(session.agent, cx)
+                        .with_size(px(15.))
+                        .flex_shrink_0()
+                        .into_any_element()
+                };
                 d.child(
                     row()
                         .id("standalone-session-title")
                         .gap_2()
                         .min_w_0()
                         .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(surfaces.tab_active_fg)
                         .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
-                        .child(agent_icon(session.agent, cx).with_size(px(15.)))
+                        .child(icon)
                         .child(div().min_w_0().truncate().child(name)),
                 )
             })
             .child(div().flex_1())
-            .children(self.next_unread_button(center_width, &surfaces, cx))
+            .children(self.pending_queue_button(&surfaces, cx))
             .when_some(active, |d, session| {
                 d.child(self.session_details_button(session, cx))
             })
@@ -3142,8 +3120,6 @@ impl Workspace {
         &self,
         workspace: &WorkArea,
         center_width: f32,
-        target_center_width: f32,
-        sidebar_animating: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -3216,7 +3192,7 @@ impl Workspace {
                 }
             });
 
-        let next_unread = self.next_unread_button(center_width, &surfaces, cx);
+        let next_unread = self.pending_queue_button(&surfaces, cx);
         let open_sessions: Vec<_> = workspace.open_tabs().collect();
         let open_count = open_sessions.len();
         let active_index = active.and_then(|selected| {
@@ -3224,28 +3200,18 @@ impl Workspace {
                 .iter()
                 .position(|session| session.slug == selected.slug)
         });
-        let measured_strip_w = f32::from(self.session_tab_scroll.bounds().size.width);
         let reserved_right = 24.0
             + 34.0
             + 36.0
             + if active.is_some() { 36.0 } else { 0.0 }
             + if has_sessions { 36.0 } else { 0.0 }
             + if next_unread.is_some() {
-                next_unread_label_max_width(center_width) + 54.0
+                PENDING_BUTTON_RESERVE_WIDTH
             } else {
                 0.0
             };
-        let effective_center_w = if sidebar_animating {
-            target_center_width
-        } else {
-            center_width
-        };
-        let estimated_strip_w = (effective_center_w - reserved_right).max(80.0);
-        let tab_max_w = compute_tab_max_width(if !sidebar_animating && measured_strip_w > 1.0 {
-            measured_strip_w
-        } else {
-            estimated_strip_w
-        });
+        let estimated_strip_w = (center_width - reserved_right).max(80.0);
+        let tab_max_w = compute_tab_max_width(estimated_strip_w);
 
         let tabs_list_id = drag_sort::SortListId::SessionTabs(workspace.id.clone());
         let can_reorder_tabs = !pending && open_count > 1;
@@ -3323,6 +3289,7 @@ impl Workspace {
                 .rounded(px(10.))
                 .border_1()
                 .text_size(rems(0.8125))
+                .line_height(relative(1.45))
                 .cursor_pointer()
                 .when(selected, |tab| {
                     tab.bg(surfaces.tab_active_bg)
@@ -3424,52 +3391,58 @@ impl Workspace {
         let check_tabs = tabs_list_id.clone();
         let drop_tabs = tabs_list_id;
         let drop_ws = workspace.id.clone();
+        let same_strip_identity = self.session_tab_reveal.workspace_id == workspace.id
+            && self.session_tab_reveal.active_slug.as_deref()
+                == active.map(|session| session.slug.as_str())
+            && self.session_tab_reveal.active_index == active_index
+            && self.session_tab_reveal.open_count == open_count
+            && self.session_tab_reveal.epoch == self.session_tab_reveal_epoch;
         let tab_scroll_for_prepaint = self.session_tab_scroll.clone();
+        let tab_strip_inner = row()
+            .on_children_prepainted(move |_, _, cx| {
+                drag_sort::record_scroll_layout(
+                    prepaint_tabs.clone(),
+                    drag_sort::SortAxis::Horizontal,
+                    &tab_scroll_for_prepaint,
+                    open_count,
+                    cx,
+                );
+            })
+            .id(SharedString::from(format!(
+                "session-tabs-inner-{}",
+                workspace.id
+            )))
+            .items_center()
+            .gap_1()
+            .w_full()
+            .min_w_0()
+            .overflow_x_scroll()
+            .track_scroll(&self.session_tab_scroll)
+            .when(can_reorder_tabs, |r| {
+                r.on_drag_move(cx.listener(
+                    move |_, event: &DragMoveEvent<drag_sort::DragSessionTab>, _, cx| {
+                        if event.drag(cx).list == move_tabs
+                            && drag_sort::update_pointer(&move_tabs, event.event.position, None, cx)
+                        {
+                            cx.notify();
+                        }
+                    },
+                ))
+            })
+            .children(tab_els);
         let tab_strip = BaseTabs::new(SharedString::from(format!("session-tabs-{}", workspace.id)))
             .flex()
             .flex_row()
             .items_center()
             .w_full()
             .min_w_0()
-            .child(
-                row()
-                    .on_children_prepainted(move |_, _, cx| {
-                        drag_sort::record_scroll_layout(
-                            prepaint_tabs.clone(),
-                            drag_sort::SortAxis::Horizontal,
-                            &tab_scroll_for_prepaint,
-                            open_count,
-                            cx,
-                        );
-                    })
-                    .id(SharedString::from(format!(
-                        "session-tabs-inner-{}",
-                        workspace.id
-                    )))
-                    .items_center()
-                    .gap_1()
-                    .w_full()
-                    .min_w_0()
-                    .overflow_x_scroll()
-                    .track_scroll(&self.session_tab_scroll)
-                    .when(can_reorder_tabs, |r| {
-                        r.on_drag_move(cx.listener(
-                            move |_, event: &DragMoveEvent<drag_sort::DragSessionTab>, _, cx| {
-                                if event.drag(cx).list == move_tabs
-                                    && drag_sort::update_pointer(
-                                        &move_tabs,
-                                        event.event.position,
-                                        None,
-                                        cx,
-                                    )
-                                {
-                                    cx.notify();
-                                }
-                            },
-                        ))
-                    })
-                    .children(tab_els),
-            );
+            .child(scroll_edges::HorizontalTabRevealGuard::new(
+                tab_strip_inner,
+                self.session_tab_scroll.clone(),
+                active_index,
+                open_count,
+                same_strip_identity,
+            ));
 
         let reveal_workspace = workspace.id.clone();
         let reveal_slug = active.map(|session| session.slug.clone());
@@ -3514,9 +3487,6 @@ impl Workspace {
                 ))
             })
             .on_children_prepainted(cx.processor(move |s, _, window, cx| {
-                if sidebar_animating {
-                    return;
-                }
                 let viewport_px =
                     f32::from(s.session_tab_scroll.bounds().size.width).round() as i32;
                 let current = SessionTabReveal {
@@ -3530,12 +3500,26 @@ impl Workspace {
                 if s.session_tab_reveal != current {
                     let workspace_changed =
                         s.session_tab_reveal.workspace_id != current.workspace_id;
+                    let selection_changed = workspace_changed
+                        || s.session_tab_reveal.active_slug != current.active_slug
+                        || s.session_tab_reveal.active_index != current.active_index
+                        || s.session_tab_reveal.open_count != current.open_count
+                        || s.session_tab_reveal.epoch != current.epoch;
                     if workspace_changed {
                         s.session_tab_scroll.set_offset(point(px(0.), px(0.)));
                     }
                     let mut redraw = workspace_changed;
                     let settled = if let Some(index) = reveal_index {
-                        match scroll_edges::reveal_horizontal_tab(&s.session_tab_scroll, index) {
+                        let edge_padding = if selection_changed {
+                            scroll_edges::HORIZONTAL_TAB_REVEAL_PADDING
+                        } else {
+                            0.0
+                        };
+                        match scroll_edges::reveal_horizontal_tab_with_padding(
+                            &s.session_tab_scroll,
+                            index,
+                            edge_padding,
+                        ) {
                             Some(changed) => {
                                 redraw |= changed;
                                 true
@@ -4256,24 +4240,23 @@ impl Workspace {
             total_count.to_string()
         };
 
-        let header = col()
-            .flex_shrink_0()
-            .gap_3()
-            .px_5()
-            .pt_4()
-            .pb_3()
-            .border_b_1()
-            .border_color(surfaces.line)
-            .child(
-                row()
-                    .pr_10()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        row()
-                            .gap_2()
-                            .child(heading("已归档会话"))
-                            .when(total_count > 0, |r| {
+        let header =
+            col()
+                .flex_shrink_0()
+                .gap_3()
+                .px_5()
+                .pt_4()
+                .pb_3()
+                .border_b_1()
+                .border_color(surfaces.line)
+                .child(
+                    row()
+                        .pr_10()
+                        .justify_between()
+                        .gap_2()
+                        .child(row().gap_2().child(heading("已归档会话")).when(
+                            total_count > 0,
+                            |r| {
                                 r.child(
                                     div()
                                         .px_1p5()
@@ -4286,59 +4269,59 @@ impl Workspace {
                                         .text_color(cx.theme().ring)
                                         .child(count_label),
                                 )
-                            }),
-                    )
-                    .when(total_count > 0, |r| {
-                        r.child(
-                            div()
-                                .text_xs()
-                                .text_color(surfaces.sub)
-                                .child("点击会话即可重新打开"),
-                        )
-                    }),
-            )
-            .when(total_count > 0, |col| {
-                col.child(
-                    row()
-                        .flex_shrink_0()
-                        .h(px(36.))
-                        .px_2p5()
-                        .gap_2()
-                        .rounded(px(10.))
-                        .bg(surfaces.inset)
-                        .border_1()
-                        .border_color(surfaces.line)
-                        .child(
-                            Icon::new(Asset::Search)
-                                .with_size(px(14.))
-                                .text_color(surfaces.sub),
-                        )
-                        .child(
-                            div().flex_1().min_w_0().child(
-                                Input::new(&self.archive_modal.search)
-                                    .appearance(false)
-                                    .h(px(28.))
-                                    .aria_label("搜索已归档会话"),
-                            ),
-                        )
-                        .when(searching, |bar| {
-                            bar.child(
-                                Button::new("clear-archived-search")
-                                    .ghost()
-                                    .xsmall()
-                                    .size(px(20.))
-                                    .rounded(px(5.))
-                                    .icon(IconName::Close)
-                                    .tooltip("清除搜索")
-                                    .accessibility_label("清除搜索")
-                                    .on_click(cx.listener(|s, _, w, cx| {
-                                        s.archive_modal.clear_search(w, cx);
-                                        cx.notify();
-                                    })),
+                            },
+                        ))
+                        .when(total_count > 0, |r| {
+                            r.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(surfaces.sub)
+                                    .child("点击会话即可重新打开"),
                             )
                         }),
                 )
-            });
+                .when(total_count > 0, |col| {
+                    col.child(
+                        row()
+                            .flex_shrink_0()
+                            .h(px(36.))
+                            .px_2p5()
+                            .gap_2()
+                            .rounded(px(10.))
+                            .bg(surfaces.inset)
+                            .border_1()
+                            .border_color(surfaces.line)
+                            .child(
+                                Icon::new(Asset::Search)
+                                    .with_size(px(14.))
+                                    .text_color(surfaces.sub),
+                            )
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Input::new(&self.archive_modal.search)
+                                        .appearance(false)
+                                        .h(px(28.))
+                                        .aria_label("搜索已归档会话"),
+                                ),
+                            )
+                            .when(searching, |bar| {
+                                bar.child(
+                                    Button::new("clear-archived-search")
+                                        .ghost()
+                                        .xsmall()
+                                        .size(px(20.))
+                                        .rounded(px(5.))
+                                        .icon(IconName::Close)
+                                        .tooltip("清除搜索")
+                                        .accessibility_label("清除搜索")
+                                        .on_click(cx.listener(|s, _, w, cx| {
+                                            s.archive_modal.clear_search(w, cx);
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
+                    )
+                });
 
         let body = if total_count == 0 {
             col()
@@ -4507,11 +4490,12 @@ impl Workspace {
             .min_h_0()
             .child(header)
             .when_some(self.error.as_ref(), |d, e| {
-                d.child(div().px_5().pt_3().child(error_message(
-                    "command-error",
-                    e,
-                    cx,
-                )))
+                d.child(
+                    div()
+                        .px_5()
+                        .pt_3()
+                        .child(error_message("command-error", e, cx)),
+                )
             })
             .child(body)
     }
@@ -4714,16 +4698,13 @@ impl Workspace {
                     .pt_3()
                     .border_t_1()
                     .border_color(cx.theme().border)
-                    .child(
-                        self.button(
-                            "cancel-workspace",
-                            "取消",
-                            Click::Cancel,
-                            self.is_processing(),
-                            cx,
-                        )
-                        .ghost(),
-                    )
+                    .child(self.button(
+                        "cancel-workspace",
+                        "取消",
+                        Click::Cancel,
+                        self.is_processing(),
+                        cx,
+                    ))
                     .child(self.action(save_id, save_label, Click::Save, cx)),
             )
     }
@@ -4854,8 +4835,8 @@ fn strip_bot_run_prefix(session_name: &str, bot_name: &str) -> String {
 mod tests {
     use super::{
         SessionStatus, WorkspaceStatusGroup, compute_tab_max_width, is_idle_session_status,
-        next_unread_label_max_width, projects_nav_status, shows_session_status_icon, status_group,
-        strip_bot_run_prefix, workspace_status_sessions,
+        projects_nav_status, shows_session_status_icon, status_group, strip_bot_run_prefix,
+        workspace_status_sessions,
     };
 
     #[test]
@@ -4996,13 +4977,36 @@ mod tests {
     }
 
     #[test]
-    fn tab_and_next_unread_widths_adapt_to_narrow_viewports() {
+    fn tab_widths_adapt_to_narrow_viewports() {
         assert_eq!(compute_tab_max_width(400.0), 196.0);
         assert_eq!(compute_tab_max_width(120.0), 120.0);
         assert_eq!(compute_tab_max_width(40.0), 80.0);
         assert_eq!(compute_tab_max_width(0.0), 196.0);
-        assert!(next_unread_label_max_width(360.0) < next_unread_label_max_width(500.0));
-        assert!(next_unread_label_max_width(500.0) < next_unread_label_max_width(700.0));
+    }
+
+    #[gpui::test]
+    fn pending_queue_button_style_follows_next_item_severity(cx: &mut gpui::TestAppContext) {
+        use super::{Asset, PendingSeverity, Surfaces, pending_queue_button_style};
+
+        cx.update(|cx| {
+            gpui::init(cx);
+            crate::ui::init(cx);
+            let surfaces = Surfaces::new(cx);
+
+            let (unread_icon, unread_fg, unread_bg, unread_border) =
+                pending_queue_button_style(PendingSeverity::Unread, &surfaces);
+            assert!(matches!(unread_icon, Asset::CircleCheck));
+            assert_eq!(unread_fg, surfaces.positive_badge_fg);
+            assert_eq!(unread_bg, surfaces.positive.opacity(0.11));
+            assert_eq!(unread_border, surfaces.positive.opacity(0.24));
+
+            let (attn_icon, attn_fg, attn_bg, attn_border) =
+                pending_queue_button_style(PendingSeverity::NeedsAttention, &surfaces);
+            assert!(matches!(attn_icon, Asset::CircleAlert));
+            assert_eq!(attn_fg, surfaces.warning);
+            assert_eq!(attn_bg, surfaces.warning.opacity(0.12));
+            assert_eq!(attn_border, surfaces.warning.opacity(0.28));
+        });
     }
 
     #[test]
@@ -5212,7 +5216,9 @@ mod tests {
 
     #[test]
     fn should_load_more_archived_respects_bounds_and_threshold() {
-        assert!(!super::should_load_more_archived(20, 20, 400.0, 200.0, -200.0));
+        assert!(!super::should_load_more_archived(
+            20, 20, 400.0, 200.0, -200.0
+        ));
         assert!(!super::should_load_more_archived(20, 60, 0.0, 0.0, 0.0));
         assert!(!super::should_load_more_archived(20, 60, 400.0, 320.0, 0.0));
         assert!(!super::should_load_more_archived(
@@ -5231,8 +5237,8 @@ mod tests {
     #[gpui::test]
     fn archived_sessions_scroll_loads_more_near_bottom(cx: &mut gpui::TestAppContext) {
         use gpui::{
-            Context, InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle,
-            Styled as _, Window, div, point, px,
+            Context, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+            ScrollHandle, Styled as _, Window, div, point, px,
         };
 
         struct LoadMoreHarness {

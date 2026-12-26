@@ -481,80 +481,7 @@ impl<T> UiThreadCom<T> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum BrowserShortcut {
-    NewTab,
-    CloseTab,
-    NextTab,
-    PrevTab,
-    FocusAddress,
-    Reload,
-    DevTools,
-    ZoomIn,
-    ZoomOut,
-    ZoomReset,
-    ToggleLeftSidebar,
-    ToggleRightSidebarExpand,
-    FocusSearch,
-    OpenSettings,
-    SwitchSideTab(u8),
-    CaptureRegion,
-}
-
-#[derive(Clone, Debug)]
-pub(super) enum NativeBrowserEvent {
-    NavigationStarting {
-        tab_id: Uuid,
-        url: String,
-    },
-    SourceChanged {
-        tab_id: Uuid,
-        url: String,
-    },
-    HistoryChanged {
-        tab_id: Uuid,
-        can_go_back: bool,
-        can_go_forward: bool,
-    },
-    NavigationCompleted {
-        tab_id: Uuid,
-        url: String,
-        success: bool,
-        status: i32,
-        can_go_back: bool,
-        can_go_forward: bool,
-    },
-    TitleChanged {
-        tab_id: Uuid,
-        title: String,
-    },
-    NavigationBlocked {
-        tab_id: Uuid,
-        url: String,
-        reason: String,
-    },
-    NewWindowRequested {
-        source_url: String,
-        url: String,
-        is_user_initiated: bool,
-    },
-    CloseRequested {
-        tab_id: Uuid,
-    },
-    ZoomChanged {
-        tab_id: Uuid,
-        zoom: f64,
-    },
-    Shortcut(BrowserShortcut),
-    WebMessage {
-        tab_id: Uuid,
-        message: String,
-    },
-    ProcessFailed {
-        tab_id: Uuid,
-        reason: String,
-    },
-}
+use super::{BrowserShortcut, NativeBrowserEvent};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct PhysicalRect {
@@ -1667,6 +1594,7 @@ fn map_accelerator_with_devtools(
             0x4C /* L */ => Some((BrowserShortcut::FocusAddress, true)),
             0x52 /* R */ => Some((BrowserShortcut::Reload, false)),
             0x42 /* B */ => Some((BrowserShortcut::ToggleLeftSidebar, false)),
+            0x4A /* J */ => Some((BrowserShortcut::OpenNextPending, true)),
             0x4B /* K */ => Some((BrowserShortcut::FocusSearch, true)),
             v if v == VK_OEM_COMMA.0 => Some((BrowserShortcut::OpenSettings, true)),
             v if v == VK_TAB.0 => Some((BrowserShortcut::NextTab, false)),
@@ -1822,6 +1750,10 @@ mod tests {
         assert_eq!(
             map_accelerator(0x35, true, false, false),
             Some((BrowserShortcut::SwitchSideTab(5), true))
+        );
+        assert_eq!(
+            map_accelerator(0x4A, true, false, false),
+            Some((BrowserShortcut::OpenNextPending, true))
         );
         assert_eq!(
             map_accelerator(0x4D, true, true, false),

@@ -148,7 +148,11 @@ impl Workspace {
                 col()
                     .gap_1p5()
                     .child(field_label("脚本名称"))
-                    .child(Input::new(&self.script_editor.name).aria_label("脚本名称")),
+                    .child(
+                        Input::new(&self.script_editor.name)
+                            .h(px(ACTION_HEIGHT))
+                            .aria_label("脚本名称"),
+                    ),
             )
             .child(
                 col().gap_1p5().child(field_label("执行命令")).child(
@@ -171,7 +175,11 @@ impl Workspace {
                 col()
                     .gap_1p5()
                     .child(field_label("说明（可选）"))
-                    .child(Input::new(&self.script_editor.description).aria_label("脚本说明")),
+                    .child(
+                        Input::new(&self.script_editor.description)
+                            .h(px(ACTION_HEIGHT))
+                            .aria_label("脚本说明"),
+                    ),
             )
             .child(
                 row()
@@ -182,7 +190,6 @@ impl Workspace {
                     .gap_2()
                     .child(
                         Button::new("script-editor-cancel")
-                            .ghost()
                             .h(px(34.))
                             .px_3()
                             .rounded(px(9.))
@@ -220,15 +227,19 @@ impl Workspace {
                     .map(|w| w.directory(p).to_path_buf())
             })
             .or_else(|| self.view.work_dir.clone());
-        let running_count = self.running_script_count(dir.as_deref());
+        let (running_count, open_count) = self.script_terminal_counts(dir.as_deref());
         let pending = self.is_processing();
         let popover_bg = cx.theme().popover;
         let line = surfaces.line;
         let shadow = Surfaces::pane_shadow(cx);
         let weak_content = cx.weak_entity();
         let ws_id = workspace_id.to_owned();
-        let label = if running_count > 0 {
+        let label = if running_count > 0 && open_count > running_count {
+            format!("项目脚本（{count} · {running_count} 个运行中，{open_count} 个终端已打开）")
+        } else if running_count > 0 {
             format!("项目脚本（{count} · {running_count} 个运行中）")
+        } else if open_count > 0 {
+            format!("项目脚本（{count} · {open_count} 个终端已打开）")
         } else if count > 0 {
             format!("项目脚本（{count}）")
         } else {
@@ -275,11 +286,19 @@ impl Workspace {
                 }
             });
 
+        let badge_color = if running_count > 0 {
+            Some(surfaces.positive)
+        } else if open_count > 0 {
+            Some(surfaces.info)
+        } else {
+            None
+        };
+
         div()
             .relative()
             .flex_shrink_0()
             .child(popover)
-            .when(running_count > 0, |d| {
+            .when_some(badge_color, |d, color| {
                 d.child(
                     div()
                         .absolute()
@@ -287,7 +306,7 @@ impl Workspace {
                         .right(px(4.))
                         .size(px(6.))
                         .rounded_full()
-                        .bg(surfaces.positive),
+                        .bg(color),
                 )
             })
     }
@@ -448,6 +467,43 @@ impl Workspace {
                 let run_dir = dir.clone();
                 let term_state = self.script_terminal_state(dir.as_deref(), script_id);
                 let is_running = matches!(term_state, Some(ScriptTerminalState::Busy(_)));
+                let has_terminal = term_state.is_some();
+                let card_border = match term_state {
+                    Some(ScriptTerminalState::Busy(_)) => surfaces.positive.opacity(0.32),
+                    Some(ScriptTerminalState::Idle(_)) => surfaces.info.opacity(0.28),
+                    Some(ScriptTerminalState::Exited(_)) => surfaces.warning.opacity(0.28),
+                    None => surfaces.line,
+                };
+                let status_dot_color = match term_state {
+                    Some(ScriptTerminalState::Busy(_)) => Some(surfaces.positive),
+                    Some(ScriptTerminalState::Idle(_)) => Some(surfaces.info),
+                    Some(ScriptTerminalState::Exited(_)) => Some(surfaces.warning),
+                    None => None,
+                };
+                let status_badge = match term_state {
+                    Some(ScriptTerminalState::Busy(_)) => {
+                        Some(("运行中", surfaces.positive, surfaces.positive_badge_fg))
+                    }
+                    Some(ScriptTerminalState::Idle(_)) => {
+                        Some(("已打开", surfaces.info, surfaces.info))
+                    }
+                    Some(ScriptTerminalState::Exited(_)) => {
+                        Some(("已退出", surfaces.warning, surfaces.warning))
+                    }
+                    None => None,
+                };
+                let focus_tooltip = match term_state {
+                    Some(ScriptTerminalState::Busy(_)) => "切到运行中的终端",
+                    Some(ScriptTerminalState::Idle(_)) => "切到已有终端",
+                    Some(ScriptTerminalState::Exited(_)) => "切到已退出的终端",
+                    None => "",
+                };
+                let focus_icon_color = match term_state {
+                    Some(ScriptTerminalState::Busy(_)) => surfaces.positive,
+                    Some(ScriptTerminalState::Idle(_)) => surfaces.info,
+                    Some(ScriptTerminalState::Exited(_)) => surfaces.warning,
+                    None => surfaces.soft,
+                };
                 let run_tooltip = match term_state {
                     Some(ScriptTerminalState::Busy(_)) => "新开终端运行",
                     Some(ScriptTerminalState::Idle(_)) => "复用已有终端运行",
@@ -468,11 +524,7 @@ impl Workspace {
                     .rounded(px(10.))
                     .bg(surfaces.card.opacity(0.65))
                     .border_1()
-                    .border_color(if is_running {
-                        surfaces.positive.opacity(0.32)
-                    } else {
-                        surfaces.line
-                    })
+                    .border_color(card_border)
                     .hover(|s| s.bg(surfaces.over.opacity(0.85)))
                     .child(
                         col()
@@ -484,13 +536,13 @@ impl Workspace {
                                     .min_w_0()
                                     .items_center()
                                     .gap_1p5()
-                                    .when(is_running, |r| {
+                                    .when_some(status_dot_color, |r, color| {
                                         r.child(
                                             div()
                                                 .size(px(7.))
                                                 .rounded_full()
                                                 .flex_shrink_0()
-                                                .bg(surfaces.positive),
+                                                .bg(color),
                                         )
                                     })
                                     .child(
@@ -502,7 +554,21 @@ impl Workspace {
                                             .text_color(cx.theme().foreground)
                                             .truncate()
                                             .child(script.name.clone()),
-                                    ),
+                                    )
+                                    .when_some(status_badge, |r, (text, bg_base, fg)| {
+                                        r.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px_1p5()
+                                                .py(px(1.))
+                                                .rounded_full()
+                                                .bg(bg_base.opacity(0.14))
+                                                .text_size(px(10.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(fg)
+                                                .child(text),
+                                        )
+                                    }),
                             )
                             .when(!desc.is_empty(), |c| {
                                 c.child(
@@ -530,15 +596,10 @@ impl Workspace {
                         row()
                             .flex_shrink_0()
                             .gap_0p5()
-                            .when(is_running, |r| {
+                            .when(has_terminal, |r| {
                                 let focus_dir = run_dir.clone();
-                                let restart_dir = run_dir.clone();
-                                let restart_name = script_name.clone();
-                                let restart_cmd = script_cmd.clone();
                                 let weak_focus = weak.clone();
                                 let popover_focus = popover.clone();
-                                let weak_restart = weak.clone();
-                                let popover_restart = popover.clone();
                                 r.child(
                                     Button::new(SharedString::from(format!(
                                         "script-focus-{script_id}"
@@ -549,12 +610,12 @@ impl Workspace {
                                     .rounded(px(7.))
                                     .disabled(busy || focus_dir.is_none())
                                     .when(!busy && focus_dir.is_some(), |b| b.cursor_pointer())
-                                    .tooltip("切到运行中的终端")
+                                    .tooltip(focus_tooltip)
                                     .accessibility_label(format!("定位脚本终端 {}", script_name))
                                     .child(
                                         Icon::new(Asset::Terminal)
                                             .with_size(px(13.))
-                                            .text_color(surfaces.positive),
+                                            .text_color(focus_icon_color),
                                     )
                                     .on_click(
                                         move |_, window, cx| {
@@ -570,7 +631,14 @@ impl Workspace {
                                         },
                                     ),
                                 )
-                                .child(
+                            })
+                            .when(is_running, |r| {
+                                let restart_dir = run_dir.clone();
+                                let restart_name = script_name.clone();
+                                let restart_cmd = script_cmd.clone();
+                                let weak_restart = weak.clone();
+                                let popover_restart = popover.clone();
+                                r.child(
                                     Button::new(SharedString::from(format!(
                                         "script-restart-{script_id}"
                                     )))

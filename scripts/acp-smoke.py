@@ -569,7 +569,11 @@ def check_approval_queue_layout():
         scope = approval.child_window(title_re=r"^文件位置.*关窗审批\.txt$", control_type="Text")
         original_top = scope.rectangle().top
         card = approval.rectangle()
-        point = win32api.MAKELONG(card.mid_point().x, card.top + 30 * dpi // 96)
+        # 矮窗口中卡片上沿可能被标签栏遮住，在可见的详情区域内滚动。
+        center = card.mid_point()
+        client = win32gui.ScreenToClient(handle, (center.x, center.y))
+        win32gui.SendMessage(handle, win32con.WM_MOUSEMOVE, 0, win32api.MAKELONG(*client))
+        point = win32api.MAKELONG(center.x, center.y)
 
         def details_scrolled():
             win32gui.SendMessage(handle, win32con.WM_MOUSEWHEEL, win32api.MAKELONG(0, -120), point)
@@ -577,7 +581,7 @@ def check_approval_queue_layout():
             bounds = scope.rectangle()
             return bounds.top < original_top and bounds.bottom <= button_top
 
-        ui.wait(details_scrolled, seconds=3)
+        ui.wait(details_scrolled)
     finally:
         win32gui.SetWindowPos(handle, 0, 0, 0, right - left, bottom - top, flags)
 
@@ -670,7 +674,7 @@ def main():
         visible("## 配置摘要")
         visible("思考 2 次 · 调用 2 个工具")
         read = "读取 config.toml · 已完成"
-        edit = "更新超时设置 · 已完成"
+        edit = "更新超时设置 (-1 +1) · 已完成"
         ui.control("复制代码").wait("exists enabled")
         ui.control("显示全部思考").wait("exists enabled")
         ui.click("显示全部思考")
@@ -733,8 +737,7 @@ def main():
             ),
         }
         assert checks["approval_isolation"]["wrong_session_cancelled"]
-        ui.click("展开右侧栏")
-        ui.click("打开审查面板")
+        ui.click("审查")
         ui.click("未跟踪 · 允许写入.txt")
         ui.wait_for_patch("允许写入.txt", "+APPROVAL-ACP-GIT")
         same_window_bounds("聊天消息", "Edit")
@@ -750,6 +753,8 @@ def main():
         finally:
             win32gui.SetWindowPos(handle, 0, 0, 0, right - left, bottom - top, flags)
         checks["responsive_git_panel"] = True
+        ui.click("收起右侧栏")
+        ui.control("展开右侧栏").wait("visible")
         assert ui.run(ui.GIT, "-C", str(ui.REPO), "status", "--porcelain") == ""
         checks["git_diff"] = str(first_file)
         select(second["name"])
@@ -933,6 +938,8 @@ def main():
         ui.click("删除 · " + auth["name"])
         ui.click("确认删除")
         assert not any(t["slug"] == auth["slug"] for t in tasks()) and Path(auth["dir"]).is_dir()
+        ui.click("关闭弹窗")
+        ui.control("关闭弹窗").wait_not("exists")
         checks["delete_archived"] = True
         second_repo = ui.RUN / "另一个仓库"
         ui.init_repo(second_repo)

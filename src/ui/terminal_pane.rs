@@ -5,7 +5,13 @@ use crate::{
 };
 use gpui::{assets::IconName as Asset, component::scroll::ScrollableMask};
 use state_store::{SavedTerminalGroup, SavedTerminalTab};
-use std::{cell::RefCell, collections::BTreeMap, ops::Range, rc::Rc, time::Instant};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    ops::Range,
+    rc::Rc,
+    time::Instant,
+};
 
 pub(super) fn is_idle_terminal_tab(update: &TerminalUpdate) -> bool {
     match update.status {
@@ -185,6 +191,62 @@ impl TerminalGroup {
             .or_else(|| exited.map(ScriptTerminalState::Exited))
     }
 
+    pub(super) fn script_counts(&self) -> (usize, usize) {
+        let mut busy = HashSet::new();
+        let mut open = HashSet::new();
+        for tab in &self.tabs {
+            if let Some(id) = tab.script_id {
+                open.insert(id);
+                if tab.is_busy() {
+                    busy.insert(id);
+                }
+            }
+        }
+        (busy.len(), open.len())
+    }
+
+    pub(super) fn script_state_snapshot(&self) -> Vec<(Uuid, ScriptTerminalState)> {
+        let mut ids = HashSet::new();
+        for tab in &self.tabs {
+            if let Some(id) = tab.script_id {
+                ids.insert(id);
+            }
+        }
+        let mut snapshot: Vec<(Uuid, ScriptTerminalState)> = ids
+            .into_iter()
+            .filter_map(|id| self.script_state(id).map(|state| (id, state)))
+            .collect();
+        snapshot.sort_by_key(|(id, _)| *id);
+        snapshot
+    }
+
+    pub(super) fn reconcile_script_links(
+        &mut self,
+        scripts: &[crate::store::ProjectScript],
+    ) -> bool {
+        if scripts.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for tab in &mut self.tabs {
+            if tab.script_id.is_some() {
+                continue;
+            }
+            let title = tab.title.trim();
+            if title.is_empty() {
+                continue;
+            }
+            let mut matched = scripts
+                .iter()
+                .filter(|script| script.name.trim().eq_ignore_ascii_case(title));
+            if let (Some(script), None) = (matched.next(), matched.next()) {
+                tab.script_id = Some(script.id);
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// 查找可复用的归属该脚本的终端：优先复用空闲运行中的，其次原地重启已退出的；全部忙碌时返回 None（由调用方新开）。
     pub(super) fn reusable_script_tab(&self, script_id: Uuid) -> Option<(usize, bool)> {
         let mut exited = None;
@@ -302,6 +364,76 @@ pub(super) enum TerminalTarget {
     Provider,
 }
 
+struct TerminalLine {
+    line: Arc<crate::terminal::Line>,
+    cell_w: f32,
+    cell_h: f32,
+}
+
+impl Render for TerminalLine {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        row()
+            .size_full()
+            .children(self.line.spans.iter().map(|span| {
+                div()
+                    .w(px(f32::from(span.width) * self.cell_w))
+                    .flex_shrink_0()
+                    .h(px(self.cell_h))
+                    .whitespace_nowrap()
+                    .text_color(rgb(span.fg))
+                    .when_some(span.bg, |d, bg| d.bg(rgb(bg)))
+                    .when(span.bold, |d| d.font_weight(FontWeight::BOLD))
+                    .child(span.text.clone())
+            }))
+    }
+}
+
+fn terminal_lines(
+    grid: &crate::terminal::Screen,
+    target: TerminalTarget,
+    cell_w: f32,
+    cell_h: f32,
+    window: &mut Window,
+    cx: &mut App,
+) -> Div {
+    let key = match target {
+        TerminalTarget::Provider => "provider-terminal-lines",
+        TerminalTarget::Side => "side-terminal-lines",
+    };
+    let views = window.use_keyed_state(key, cx, |_, _| Vec::<Entity<TerminalLine>>::new());
+    views.update(cx, |views, cx| {
+        views.truncate(grid.lines.len());
+        for (index, line) in grid.lines.iter().enumerate() {
+            if let Some(view) = views.get(index) {
+                let previous = view.read(cx);
+                if Arc::ptr_eq(line, &previous.line)
+                    && previous.cell_w == cell_w
+                    && previous.cell_h == cell_h
+                {
+                    continue;
+                }
+            }
+            let view = cx.new(|_| TerminalLine {
+                line: line.clone(),
+                cell_w,
+                cell_h,
+            });
+            if index == views.len() {
+                views.push(view);
+            } else {
+                views[index] = view;
+            }
+        }
+        let style = StyleRefinement::default()
+            .w_full()
+            .h(px(cell_h))
+            .flex_shrink_0();
+        col()
+            .size_full()
+            .children(views.iter().map(|view| view.clone().cached(style.clone())))
+    })
+}
+
 pub(super) fn terminal_theme(cx: &App) -> TerminalTheme {
     let theme = cx.theme();
     TerminalTheme {
@@ -325,9 +457,12 @@ struct TerminalTabReveal {
 pub(super) struct Pane {
     pub focus: FocusHandle,
     marked: Rc<RefCell<String>>,
+    scroll_remainder: Cell<f32>,
     channel: Option<Channel>,
     updates: TerminalUpdate,
     watcher: Option<Task<()>>,
+    script_watcher: Option<Task<()>>,
+    last_script_snapshot: (Option<PathBuf>, Vec<(Uuid, ScriptTerminalState)>),
     tab_scroll: ScrollHandle,
     tab_reveal: TerminalTabReveal,
     tab_reveal_epoch: u64,
@@ -344,9 +479,12 @@ impl Pane {
         Self {
             focus,
             marked: Default::default(),
+            scroll_remainder: Cell::new(0.),
             channel: None,
             updates: TerminalUpdate::default(),
             watcher: None,
+            script_watcher: None,
+            last_script_snapshot: (None, Vec::new()),
             tab_scroll: ScrollHandle::new(),
             tab_reveal: TerminalTabReveal::default(),
             tab_reveal_epoch: 0,
@@ -362,6 +500,7 @@ impl Pane {
         self.channel = None;
         self.updates = TerminalUpdate::default();
         self.marked.borrow_mut().clear();
+        self.scroll_remainder.set(0.);
     }
 
     fn is_session(&self, channel: &Channel) -> bool {
@@ -701,6 +840,8 @@ impl Workspace {
                         s.terminal.bump_tab_reveal();
                     }
                 }
+                s.reconcile_script_terminal_links(cx);
+                s.sync_script_state_watcher(cx);
                 cx.notify();
             });
         })
@@ -710,7 +851,7 @@ impl Workspace {
     pub(super) fn prepare_terminal_shutdown(
         &mut self,
     ) -> (bool, BTreeMap<PathBuf, SavedTerminalGroup>) {
-        let keep = self.cli_host || self.settings.general.keep_terminals_in_background;
+        let keep = self.settings.general.keep_terminals_in_background;
         let mut persisted = BTreeMap::new();
         if keep {
             for (dir, group) in &self.terminals {
@@ -833,23 +974,111 @@ impl Workspace {
             .and_then(|group| group.script_state(script_id))
     }
 
-    pub(super) fn running_script_count(&self, dir: Option<&std::path::Path>) -> usize {
+    pub(super) fn script_terminal_counts(&self, dir: Option<&std::path::Path>) -> (usize, usize) {
         let Some(dir) = dir else {
-            return 0;
+            return (0, 0);
         };
         let (key, _) = resolve_terminal_dir(dir.to_path_buf(), self.view.work_dir.as_deref());
-        let Some(group) = self.terminals.get(&key) else {
-            return 0;
-        };
-        let mut seen = HashSet::new();
-        for tab in &group.tabs {
-            if let Some(id) = tab.script_id
-                && tab.is_busy()
-            {
-                seen.insert(id);
+        self.terminals
+            .get(&key)
+            .map_or((0, 0), TerminalGroup::script_counts)
+    }
+
+    fn has_any_script_terminal(&self) -> bool {
+        self.terminals
+            .values()
+            .any(|group| group.tabs.iter().any(|tab| tab.script_id.is_some()))
+    }
+
+    fn current_work_dir_script_snapshot(
+        &self,
+    ) -> (Option<PathBuf>, Vec<(Uuid, ScriptTerminalState)>) {
+        let dir = self.view.work_dir.clone();
+        let snapshot = dir
+            .as_ref()
+            .and_then(|key| self.terminals.get(key))
+            .map(TerminalGroup::script_state_snapshot)
+            .unwrap_or_default();
+        (dir, snapshot)
+    }
+
+    pub(super) fn reconcile_script_terminal_links(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.terminals.is_empty() || self.view.library.projects.is_empty() {
+            return false;
+        }
+        let project_dirs: Vec<(PathBuf, PathBuf, usize)> = self
+            .view
+            .library
+            .projects
+            .iter()
+            .enumerate()
+            .filter(|(_, project)| !project.scripts.is_empty())
+            .flat_map(|(project_idx, project)| {
+                project.workspaces.iter().map(move |ws| {
+                    let raw = ws.directory(project).to_path_buf();
+                    let canonical = raw.canonicalize().unwrap_or_else(|_| raw.clone());
+                    (raw, canonical, project_idx)
+                })
+            })
+            .collect();
+        if project_dirs.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for (dir, group) in &mut self.terminals {
+            if !group.tabs.iter().any(|tab| tab.script_id.is_none()) {
+                continue;
+            }
+            let dir_canon = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+            let Some(&(_, _, project_idx)) = project_dirs
+                .iter()
+                .find(|(raw, canon, _)| raw == dir || canon == &dir_canon)
+            else {
+                continue;
+            };
+            if group.reconcile_script_links(&self.view.library.projects[project_idx].scripts) {
+                changed = true;
             }
         }
-        seen.len()
+        if changed {
+            self.sync_script_state_watcher(cx);
+        }
+        changed
+    }
+
+    pub(super) fn sync_script_state_watcher(&mut self, cx: &mut Context<Self>) {
+        if !self.has_any_script_terminal() {
+            self.terminal.script_watcher = None;
+            self.terminal.last_script_snapshot = (None, Vec::new());
+            return;
+        }
+        self.terminal.last_script_snapshot = self.current_work_dir_script_snapshot();
+        if self.terminal.script_watcher.is_some() {
+            return;
+        }
+        self.terminal.script_watcher = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
+                let keep = this.update(cx, |s, cx| {
+                    if !s.has_any_script_terminal() {
+                        s.terminal.script_watcher = None;
+                        s.terminal.last_script_snapshot = (None, Vec::new());
+                        return false;
+                    }
+                    let next = s.current_work_dir_script_snapshot();
+                    if next != s.terminal.last_script_snapshot {
+                        s.terminal.last_script_snapshot = next;
+                        cx.notify();
+                    }
+                    true
+                });
+                if !matches!(keep, Ok(true)) {
+                    break;
+                }
+            }
+        }));
     }
 
     pub(super) fn focus_script_terminal(
@@ -933,6 +1162,7 @@ impl Workspace {
             )
         };
         self.reveal_script_terminal(&resolved_dir, is_current_work_dir, activate_panel, w, cx);
+        self.sync_script_state_watcher(cx);
         Self::dispatch_script_command(channel, updates, command, false, cx);
         tab_id
     }
@@ -1008,6 +1238,7 @@ impl Workspace {
         };
 
         self.reveal_script_terminal(&dir, is_current_work_dir, activate_panel, w, cx);
+        self.sync_script_state_watcher(cx);
         Self::dispatch_script_command(channel, updates, command, clear_line_first, cx);
         tab_id
     }
@@ -1172,6 +1403,7 @@ impl Workspace {
             self.terminal.bump_tab_reveal();
             self.terminal.focus.focus(window, cx);
         }
+        self.sync_script_state_watcher(cx);
         cx.notify();
     }
 
@@ -1463,7 +1695,6 @@ impl Workspace {
             .min_h_0()
             .rounded(PANE_RADIUS - px(1.))
             .overflow_hidden()
-            .bg(background.opacity(opacity))
             .child(
                 row()
                     .h(STRIP_HEIGHT)
@@ -1472,8 +1703,6 @@ impl Workspace {
                     .flex_shrink_0()
                     .gap_1p5()
                     .px_3()
-                    .rounded_t(PANE_RADIUS - px(1.))
-                    .bg(cx.theme().secondary)
                     .border_b_1()
                     .border_color(surfaces.line)
                     .on_children_prepainted(cx.processor(move |s, _, window, cx| {
@@ -1612,11 +1841,15 @@ impl Workspace {
                         cx,
                     )),
             )
-            .child(self.terminal_grid(session, window, cx))
+            .child(
+                self.terminal_grid(session, window, cx)
+                    .bg(background.opacity(opacity)),
+            )
     }
 
     fn terminal_metrics(
         &self,
+        target: TerminalTarget,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> (SharedString, f32, f32, f32) {
@@ -1627,7 +1860,11 @@ impl Workspace {
         }
 
         let family = mono_font(cx);
-        let font_size = f32::from(self.settings.appearance.size).clamp(12., 18.);
+        // Leave room for interactive CLI menus in the fixed-height settings pane.
+        let font_size = match target {
+            TerminalTarget::Provider => 12.,
+            TerminalTarget::Side => f32::from(self.settings.appearance.size).clamp(12., 18.),
+        };
         let font_size_bits = font_size.to_bits();
         let fg = cx.theme().foreground;
         let measure = |window: &mut Window, family: SharedString| {
@@ -1653,7 +1890,11 @@ impl Workspace {
                 CELL_W
             }
         };
-        let cache = window.use_keyed_state("terminal-cell-metrics", cx, |window, _| {
+        let metrics_key = match target {
+            TerminalTarget::Provider => "provider-terminal-cell-metrics",
+            TerminalTarget::Side => "terminal-cell-metrics",
+        };
+        let cache = window.use_keyed_state(metrics_key, cx, |window, _| {
             let cell_w = measure(window, family.clone());
             TerminalMetricCache {
                 family: family.clone(),
@@ -1674,7 +1915,10 @@ impl Workspace {
             });
         }
         let cell_w = cache.read(cx).cell_w;
-        let cell_h = (font_size * (CELL_H / 14.)).round().clamp(16., 32.);
+        let cell_h = match target {
+            TerminalTarget::Provider => 16.,
+            TerminalTarget::Side => (font_size * (CELL_H / 14.)).round().clamp(16., 32.),
+        };
         (family, font_size, cell_w, cell_h)
     }
 
@@ -1706,6 +1950,25 @@ impl Workspace {
         }
     }
 
+    fn terminal_target_scroll_state(&self, target: TerminalTarget) -> crate::terminal::ScrollState {
+        match target {
+            TerminalTarget::Side => self
+                .terminal
+                .updates
+                .screen
+                .as_deref()
+                .map_or_default(|g| g.scroll),
+            TerminalTarget::Provider => self.settings.provider_terminal.scroll_state(),
+        }
+    }
+
+    fn terminal_target_scroll_remainder(&self, target: TerminalTarget) -> &Cell<f32> {
+        match target {
+            TerminalTarget::Side => &self.terminal.scroll_remainder,
+            TerminalTarget::Provider => &self.settings.provider_terminal.scroll_remainder,
+        }
+    }
+
     fn terminal_grid(
         &self,
         session: &Session,
@@ -1734,7 +1997,7 @@ impl Workspace {
         let focus = self.terminal_target_focus(target);
         let size_tx = session.size.clone();
         let grid = updates.screen.as_deref();
-        let (font_family, font_size, cell_w, cell_h) = self.terminal_metrics(window, cx);
+        let (font_family, font_size, cell_w, cell_h) = self.terminal_metrics(target, window, cx);
         let (col_idx, row_idx) = grid.and_then(|g| g.cursor).unwrap_or_default();
         let caret = point(
             px(f32::from(col_idx) * cell_w),
@@ -1749,7 +2012,9 @@ impl Workspace {
             .id(id)
             .accessibility_id(id)
             .role(Role::Log)
-            .aria_label(grid.map_or_else(|| message.clone(), |g| g.text.clone()))
+            .when(window.is_a11y_active(), |el| {
+                el.aria_label(grid.map_or_else(|| message.clone(), |g| g.text.clone()))
+            })
             .track_focus(focus)
             .key_context("YiTerminal")
             .on_click(cx.listener(move |s, _, w, cx| {
@@ -1764,7 +2029,7 @@ impl Workspace {
                     return;
                 };
                 let k = &event.keystroke;
-                let result = if (k.modifiers.control && k.key == "v")
+                let result = if (k.modifiers.secondary(cx) && k.key == "v")
                     || (k.modifiers.shift && k.key == "insert")
                 {
                     cx.read_from_clipboard()
@@ -1772,6 +2037,18 @@ impl Workspace {
                         .map_or(Ok(()), |text| {
                             TerminalInput::clipboard(&text).and_then(|input| channel.send(input))
                         })
+                } else if k.modifiers.shift
+                    && !k.modifiers.control
+                    && !k.modifiers.alt
+                    && matches!(k.key.as_str(), "pageup" | "pagedown")
+                {
+                    let page = s
+                        .terminal_target_scroll_state(target)
+                        .len
+                        .saturating_sub(1)
+                        .max(1) as i32;
+                    let delta = if k.key == "pageup" { -page } else { page };
+                    channel.send(TerminalInput::Scroll(delta))
                 } else {
                     channel.send(TerminalInput::Key {
                         keystroke: k.clone(),
@@ -1786,12 +2063,33 @@ impl Workspace {
             }))
             .on_scroll(cx.listener(move |s, e: &ScrollEvent, _, cx| {
                 let dy: f32 = e.delta.pixel_delta(px(cell_h)).y.into();
-                if dy != 0.
-                    && let Some(channel) = s.terminal_target_input(target)
-                {
-                    let _ = channel.send(TerminalInput::Scroll((-dy / cell_h).round() as i32));
-                    cx.stop_propagation();
+                let remainder_cell = s.terminal_target_scroll_remainder(target);
+                if matches!(e.touch_phase, TouchPhase::Ended) {
+                    remainder_cell.set(0.);
+                    return;
                 }
+                if dy == 0. {
+                    return;
+                }
+                let Some(channel) = s.terminal_target_input(target) else {
+                    remainder_cell.set(0.);
+                    return;
+                };
+                let dir = if dy > 0. { -1 } else { 1 };
+                let scroll = s.terminal_target_scroll_state(target);
+                // Inline provider terminal sits inside Settings' vertical scroller:
+                // only claim the wheel when the terminal itself can scroll in that direction.
+                if target == TerminalTarget::Provider && !scroll.can_scroll(dir) {
+                    remainder_cell.set(0.);
+                    return;
+                }
+                let mut rem = remainder_cell.get();
+                let lines = accumulate_terminal_scroll_lines(&mut rem, dy, cell_h);
+                remainder_cell.set(rem);
+                if lines != 0 {
+                    let _ = channel.send(TerminalInput::Scroll(lines));
+                }
+                cx.stop_propagation();
             }))
             .flex_1()
             .min_h_0()
@@ -1818,6 +2116,7 @@ impl Workspace {
                 font_size,
                 cell_w,
                 cell_h,
+                window,
                 cx,
             ))
     }
@@ -1835,7 +2134,8 @@ impl Workspace {
         font_size: f32,
         cell_w: f32,
         cell_h: f32,
-        cx: &Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Div {
         let focus = self.terminal_target_focus(target).clone();
         let marked = self.terminal_target_marked(target).clone();
@@ -1868,26 +2168,10 @@ impl Workspace {
                     .child(div().size_full()),
             )
             .child(if let Some(g) = grid {
-                col()
+                terminal_lines(g, target, cell_w, cell_h, window, cx)
                     .font_family(font_family.clone())
                     .text_size(px(font_size))
                     .line_height(px(cell_h))
-                    .children(g.lines.iter().map(|line| {
-                        row()
-                            .h(px(cell_h))
-                            .flex_shrink_0()
-                            .children(line.iter().map(|span| {
-                                div()
-                                    .w(px(f32::from(span.width) * cell_w))
-                                    .flex_shrink_0()
-                                    .h(px(cell_h))
-                                    .whitespace_nowrap()
-                                    .text_color(rgb(span.fg))
-                                    .when_some(span.bg, |d, bg| d.bg(rgb(bg)))
-                                    .when(span.bold, |d| d.font_weight(FontWeight::BOLD))
-                                    .child(span.text.clone())
-                            }))
-                    }))
             } else {
                 col()
                     .size_full()
@@ -1900,6 +2184,30 @@ impl Workspace {
                         hint(message.to_owned(), cx).into_any_element()
                     })
             })
+            .when_some(
+                grid.filter(|g| g.scroll.has_scrollback())
+                    .map(|g| terminal_scrollbar_geometry(g.scroll)),
+                |d, (top_ratio, thumb_ratio)| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .top_1()
+                            .bottom_1()
+                            .right(px(2.))
+                            .w(px(4.))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .right_0()
+                                    .top(relative(top_ratio))
+                                    .h(relative(thumb_ratio))
+                                    .rounded_full()
+                                    .bg(cx.theme().muted_foreground.opacity(0.45)),
+                            ),
+                    )
+                },
+            )
             .when_some(input_channel, |d, channel| {
                 let workspace = cx.weak_entity();
                 let composition = marked.borrow().clone();
@@ -1944,6 +2252,35 @@ impl Workspace {
     }
 }
 
+fn accumulate_terminal_scroll_lines(remainder: &mut f32, dy_px: f32, cell_h: f32) -> i32 {
+    if dy_px == 0. || cell_h <= 0. || !dy_px.is_finite() {
+        return 0;
+    }
+    let delta_lines = -dy_px / cell_h;
+    if (*remainder > 0. && delta_lines < 0.) || (*remainder < 0. && delta_lines > 0.) {
+        *remainder = 0.;
+    }
+    *remainder += delta_lines;
+    let whole = remainder.trunc() as i32;
+    *remainder -= whole as f32;
+    whole
+}
+
+fn terminal_scrollbar_geometry(scroll: crate::terminal::ScrollState) -> (f32, f32) {
+    let total = scroll.total.max(1) as f32;
+    let len = (scroll.len as f32).clamp(1., total);
+    let max_offset = (total - len).max(0.);
+    let offset = (scroll.offset as f32).clamp(0., max_offset);
+    let thumb_ratio = (len / total).clamp(0.08, 1.);
+    let progress = if max_offset > 0. {
+        offset / max_offset
+    } else {
+        1.
+    };
+    let top_ratio = progress * (1. - thumb_ratio);
+    (top_ratio, thumb_ratio)
+}
+
 fn build_terminal_tab_menu_items(
     menu: PopupMenu,
     weak: WeakEntity<Workspace>,
@@ -1983,13 +2320,13 @@ fn build_terminal_tab_menu_items(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::{
         Session, TerminalGroup, TerminalStatus, TerminalTab, TerminalUpdate, Uuid,
         is_idle_terminal_tab, resolve_terminal_dir,
     };
 
-    fn mock_tab(title: &str, status: TerminalStatus, busy: bool) -> TerminalTab {
+    pub(in crate::ui) fn mock_tab(title: &str, status: TerminalStatus, busy: bool) -> TerminalTab {
         mock_script_tab(title, None, status, busy)
     }
 
@@ -2182,5 +2519,126 @@ mod tests {
         // 无匹配脚本
         assert_eq!(group.script_state(other_id), None);
         assert_eq!(group.reusable_script_tab(other_id), None);
+    }
+
+    #[test]
+    fn reconcile_script_links_and_counts_restore_legacy_tabs() {
+        use super::ScriptTerminalState;
+        use crate::store::ProjectScript;
+
+        let build_id = Uuid::new_v4();
+        let serve_id = Uuid::new_v4();
+        let scripts = vec![
+            ProjectScript {
+                id: build_id,
+                name: "编译 Release".into(),
+                command: "cargo build --release".into(),
+                description: String::new(),
+            },
+            ProjectScript {
+                id: serve_id,
+                name: "启动官网服务".into(),
+                command: "node serve.mjs".into(),
+                description: String::new(),
+            },
+        ];
+
+        // 模拟旧版本保活终端：编译 Release 缺少 script_id，启动官网服务已带 script_id，另有一个普通终端
+        let legacy_build = mock_script_tab("编译 Release", None, TerminalStatus::Running, false);
+        let serve_busy = mock_script_tab(
+            "启动官网服务",
+            Some(serve_id),
+            TerminalStatus::Running,
+            true,
+        );
+        let plain = mock_script_tab("PowerShell 7", None, TerminalStatus::Running, false);
+
+        let build_tab_id = legacy_build.id;
+        let serve_tab_id = serve_busy.id;
+
+        let mut group = TerminalGroup {
+            tabs: vec![legacy_build, serve_busy, plain],
+            active: 0,
+            next_index: 3,
+        };
+
+        assert_eq!(group.script_counts(), (1, 1));
+        assert!(group.reconcile_script_links(&scripts));
+        assert!(!group.reconcile_script_links(&scripts));
+
+        assert_eq!(group.tabs[0].script_id, Some(build_id));
+        assert_eq!(group.tabs[1].script_id, Some(serve_id));
+        assert_eq!(group.tabs[2].script_id, None);
+        assert_eq!(group.script_counts(), (1, 2));
+        assert_eq!(
+            group.script_state(build_id),
+            Some(ScriptTerminalState::Idle(build_tab_id))
+        );
+        assert_eq!(
+            group.script_state(serve_id),
+            Some(ScriptTerminalState::Busy(serve_tab_id))
+        );
+
+        let mut expected = vec![
+            (build_id, ScriptTerminalState::Idle(build_tab_id)),
+            (serve_id, ScriptTerminalState::Busy(serve_tab_id)),
+        ];
+        expected.sort_by_key(|(id, _)| *id);
+        assert_eq!(group.script_state_snapshot(), expected);
+    }
+
+    #[test]
+    fn terminal_scroll_accumulator_handles_touchpad_and_wheel_deltas() {
+        let mut rem = 0.;
+        // Touchpad micro-deltas accumulate instead of rounding to 0 and getting dropped.
+        assert_eq!(
+            super::accumulate_terminal_scroll_lines(&mut rem, 6., 20.),
+            0
+        );
+        assert_eq!(
+            super::accumulate_terminal_scroll_lines(&mut rem, 6., 20.),
+            0
+        );
+        assert_eq!(
+            super::accumulate_terminal_scroll_lines(&mut rem, 6., 20.),
+            0
+        );
+        assert_eq!(
+            super::accumulate_terminal_scroll_lines(&mut rem, 6., 20.),
+            -1
+        );
+
+        // Direction reversal clears stale remainder immediately.
+        assert_eq!(
+            super::accumulate_terminal_scroll_lines(&mut rem, -20., 20.),
+            1
+        );
+        assert_eq!(rem, 0.);
+
+        // Standard 3-line mouse wheel notch translates 1:1.
+        assert_eq!(
+            super::accumulate_terminal_scroll_lines(&mut rem, 60., 20.),
+            -3
+        );
+        assert_eq!(
+            super::accumulate_terminal_scroll_lines(&mut rem, -60., 20.),
+            3
+        );
+
+        let (top_at_bottom, thumb) =
+            super::terminal_scrollbar_geometry(crate::terminal::ScrollState {
+                total: 100,
+                offset: 80,
+                len: 20,
+            });
+        assert!((thumb - 0.2).abs() < 1e-4);
+        assert!((top_at_bottom - 0.8).abs() < 1e-4);
+
+        let (top_at_start, _) = super::terminal_scrollbar_geometry(crate::terminal::ScrollState {
+            total: 100,
+            offset: 0,
+            len: 20,
+        });
+        assert!((top_at_start - 0.0).abs() < 1e-4);
     }
 }

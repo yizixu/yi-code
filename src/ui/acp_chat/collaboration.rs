@@ -1,14 +1,9 @@
 use super::*;
-use crate::store::{Completion, TaskState};
 use anyhow::{Result, anyhow};
 
 impl Chat {
     pub(super) fn can_receive_notification(&self) -> bool {
-        self.phase == Phase::Idle
-            && self.active_turn.is_none()
-            && self.cli_job.is_none()
-            && self.permissions.is_empty()
-            && self.questions.is_empty()
+        self.core.can_receive_notification() && self.active_turn.is_none() && self.cli_job.is_none()
     }
 }
 
@@ -36,96 +31,52 @@ impl Workspace {
         let pending: Vec<_> =
             queues
                 .pending_callbacks()
-                .filter(|(target, id, resume)| {
-                    *resume
-                        && !self.ui_state.background_sessions.contains_key(*target)
-                        && queues
-                            .get(target)
-                            .and_then(|queue| queue.front())
-                            .is_some_and(|first| first.id == *id)
+                .filter(|task| task.should_resume(queues))
+                .map(|task| &task.session_id)
+                .filter(|target| {
+                    !self.ui_state.background_sessions.contains_key(*target)
                         && self.view.library.session_workspace(target).is_some_and(
                             |(_, _, session)| {
                                 !session.archived && self.settings.can_use_provider(session.agent)
                             },
                         )
                 })
-                .map(|(slug, ..)| slug.to_owned())
+                .cloned()
                 .collect();
         for target in pending {
             self.resume_cli_queue(&target, w, cx);
         }
     }
 
-    fn callback_result(
-        &self,
-        target: &str,
-        id: Uuid,
-        queues: &MessageQueues,
-    ) -> Option<Completion> {
-        if self.ui_state.background_sessions.contains_key(target) {
-            return None;
-        }
-        if let Some(chat) = self.chats.tasks.get(target)
-            && chat.message_replies.contains(id)
-        {
-            return chat
-                .message_replies
-                .completion(id, chat.models.as_ref().map(|m| m.current_name()));
-        }
-        if queues
-            .get(target)
-            .is_some_and(|messages| messages.iter().any(|item| item.id == id))
-        {
-            return None;
-        }
-        Some(Completion {
-            state: TaskState::Cancelled,
-            summary: "任务已移出队列或执行中断".into(),
-            model: None,
-        })
-    }
-
     pub(super) fn save_callback_results(&mut self) -> Result<()> {
-        let Ok(queues) = &self.chats.queues else {
+        let Ok(queues) = &mut self.chats.queues else {
             return Ok(());
         };
-        let failed: Vec<_> = queues
-            .pending_callbacks()
-            .filter_map(|(target, id, resume)| {
-                if !resume
-                    || self.ui_state.background_sessions.contains_key(target)
-                    || !queues
-                        .get(target)?
-                        .front()
-                        .is_some_and(|first| first.id == id)
-                {
-                    return None;
-                }
-                let chat = self.chats.tasks.get(target)?;
-                if chat.phase != Phase::Offline
-                    || chat.cli_job.is_some()
-                    || chat.message_replies.contains(id)
-                {
-                    return None;
-                }
-                Some((target.to_owned(), id, chat.error.clone()?))
-            })
-            .collect();
-        for (target, id, error) in failed {
-            if let Some(chat) = self.chats.tasks.get_mut(&target) {
-                chat.message_replies.start(id, None);
-                chat.message_replies
-                    .finish(vec![id], &[], ReplyOutcome::Failed(error));
-            }
-        }
         let results = queues
             .pending_callbacks()
-            .filter_map(|(slug, id, _)| {
-                self.callback_result(slug, id, queues)
-                    .map(|result| (id, result))
+            .filter(|task| {
+                !self
+                    .ui_state
+                    .background_sessions
+                    .contains_key(&task.session_id)
+            })
+            .filter_map(|task| {
+                let result = match self.chats.tasks.get_mut(&task.session_id) {
+                    Some(chat) => {
+                        let model = chat.models.as_ref().map(|m| m.current_name());
+                        let startup_error = if chat.cli_job.is_none() {
+                            chat.error.as_deref()
+                        } else {
+                            None
+                        };
+                        task.completion(queues, Some(&mut chat.core), model, startup_error)
+                    }
+                    None => task.completion(queues, None, None, None),
+                };
+                result.map(|result| (task.message_id, result))
             })
             .collect();
-        self.chats.message_queues()?.complete_callbacks(results)
+        queues.complete_callbacks(results)
     }
 
     pub(in crate::ui) fn drive_notifications(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -167,7 +118,7 @@ impl Workspace {
                 continue;
             }
             let chat = self.chats.tasks.get(&source);
-            if chat.is_none_or(|chat| chat.phase == Phase::Offline && chat.error.is_none()) {
+            if chat.is_none_or(|chat| chat.core.phase == Phase::Offline && chat.error.is_none()) {
                 self.open_chat(&source, w, cx);
             } else if chat.is_some_and(Chat::can_receive_notification) {
                 self.resume_cli_queue(&source, w, cx);

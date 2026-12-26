@@ -1,5 +1,5 @@
 use super::{file_tree::FileTree, *};
-use gpui::assets::IconName as Asset;
+use gpui::{assets::IconName as Asset, component::popover::Popover};
 
 pub(super) const SIDE_PANEL_INSET: f32 = 12.;
 
@@ -131,7 +131,89 @@ impl Workspace {
         }))
     }
 
-    pub(super) fn right_activity_bar(&self, cx: &mut Context<Self>) -> Div {
+    fn activity_quota_button(&self, surfaces: &Surfaces, cx: &Context<Self>) -> Div {
+        let ready = self.tx.is_some();
+        let weak = cx.weak_entity();
+        let weak_open = weak.clone();
+        let weak_quota = weak;
+        let quota_dot = self.quota_lowest_remaining().and_then(|remaining| {
+            if remaining <= 10. {
+                Some(surfaces.negative)
+            } else if remaining <= 20. {
+                Some(surfaces.warning)
+            } else {
+                None
+            }
+        });
+        let quota_trigger = Button::new("sidebar-quota-trigger")
+            .ghost()
+            .size(px(34.))
+            .px_0()
+            .rounded(px(10.))
+            .disabled(!ready)
+            .when(ready, |b| b.cursor_pointer())
+            .accessibility_label("额度查询")
+            .tooltip("额度查询")
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(surfaces.soft)
+                    .child(Icon::new(Asset::Gauge).with_size(px(17.))),
+            );
+        div()
+            .debug_selector(|| "activity-quota-slot".into())
+            .relative()
+            .flex_shrink_0()
+            .child(
+                Popover::new("sidebar-quota")
+                    .anchor(Anchor::RightCenter)
+                    .offset(px(10.))
+                    .p_0()
+                    .w(px(312.))
+                    .bg(cx.theme().popover)
+                    .rounded(px(14.))
+                    .border_1()
+                    .border_color(surfaces.line)
+                    .shadow(Surfaces::pane_shadow(cx))
+                    .on_open_change(move |open, _, cx| {
+                        if *open {
+                            let _ = weak_open.update(cx, |s, cx| s.ensure_quota_fresh(cx));
+                        }
+                    })
+                    .trigger(quota_trigger)
+                    .content(move |_, window, cx| {
+                        let popover = cx.weak_entity();
+                        if let Some(workspace) = weak_quota.upgrade() {
+                            let max_body_h = Workspace::quota_popover_max_body_height(f32::from(
+                                window.viewport_size().height,
+                            ));
+                            workspace.read(cx).quota_popover_panel(
+                                weak_quota.clone(),
+                                popover,
+                                max_body_h,
+                                cx,
+                            )
+                        } else {
+                            div()
+                        }
+                    }),
+            )
+            .when_some(quota_dot, |d, color| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top(px(5.))
+                        .right(px(5.))
+                        .size(px(6.))
+                        .rounded_full()
+                        .bg(color),
+                )
+            })
+    }
+
+    pub(super) fn right_activity_bar(&self, toast_progress: f32, cx: &mut Context<Self>) -> Div {
         let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
         let active = self.active_side_tab();
         let open = self.panels.open;
@@ -269,6 +351,9 @@ impl Workspace {
                 })
         });
 
+        let quota_btn = self.activity_quota_button(&surfaces, cx);
+        let notices_btn = self.activity_notices_button(&surfaces, toast_progress, cx);
+
         col()
             .w(px(ACTIVITY_BAR_WIDTH))
             .h_full()
@@ -276,8 +361,16 @@ impl Workspace {
             .py_1()
             .px(px(5.))
             .items_center()
-            .gap_1p5()
-            .children(buttons)
+            .justify_between()
+            .child(col().w_full().items_center().gap_1p5().children(buttons))
+            .child(
+                col()
+                    .w_full()
+                    .items_center()
+                    .gap_1()
+                    .child(quota_btn)
+                    .child(notices_btn),
+            )
     }
 
     pub(super) fn right_sidebar_bg(&self, surfaces: &Surfaces) -> Hsla {
@@ -439,6 +532,17 @@ mod tests {
             let mut ws = Workspace::new(unavailable, w, cx);
             ws.error = None;
             ws.view.library = store.library;
+            // Keep the panel animation test on GPUI's deterministic scheduler.
+            let tab = crate::ui::terminal_pane::tests::mock_tab(
+                "PowerShell",
+                crate::stream::Status::Running,
+                false,
+            );
+            ws.terminals
+                .entry(work_dir.clone())
+                .or_default()
+                .tabs
+                .push(tab);
             ws.view.work_dir = Some(work_dir);
             ws.view.is_git = true;
             ws.left_sidebar_open = true;

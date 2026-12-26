@@ -3,7 +3,7 @@ import {
   type InputRef, type JSX, type ListRef, type ViewStyle,
 } from "nsh";
 import { Button, Input, NavPage, Select, TextView } from "nsh/base";
-import type { Choice, Client, ConfigField, Conversation, Project, Provider, Session, SessionConfig, SessionOptions, Workspace, WorkspaceEntry } from "./api";
+import type { Choice, Client, ConfigField, Conversation, Project, Provider, Session, SessionConfig, SessionOptions, Workspace, WorkspaceEntry, WorkspaceStatus } from "./api";
 import { color, field, layout, type } from "./styles";
 
 const paths = {
@@ -24,6 +24,10 @@ const paths = {
   chat: [[[4, 4.5], [20, 4.5], [20, 16], [11, 16], [6, 20], [6, 16], [4, 16], [4, 4.5]], [[8, 10], [16, 10]]],
   lock: [[[6, 10], [18, 10], [18, 20], [6, 20], [6, 10]], [[9, 10], [9, 7], [10.5, 5], [13.5, 5], [15, 7], [15, 10]], [[12, 14], [12, 16]]],
   info: [[[12, 10.5], [12, 16]], [[12, 7.5], [12, 7.6]]],
+  alert: [[[12, 7.8], [12, 12.8]], [[12, 16], [12, 16.1]]],
+  checkCircle: [[[8.4, 12.2], [10.9, 14.7], [15.8, 9.6]]],
+  clock: [[[12, 7.5], [12, 12], [15.2, 13.8]]],
+  loader: [] as number[][][],
   archive: [[[3, 4], [21, 4], [21, 8], [3, 8], [3, 4]], [[5, 8], [5, 20], [19, 20], [19, 8]], [[10, 12], [14, 12]]],
   restore: [[[4, 9], [8, 5]], [[4, 9], [8, 13]], [[4, 9], [15, 9], [18, 10.5], [19.5, 13.5], [18, 17], [15, 18.5], [8, 18.5]]],
   more: [
@@ -76,9 +80,12 @@ function Icon(props: { name: IconName; size?: number; tint?: string }) {
         } else if (props.name === "search") {
           ctx.moveTo(17.5, 10.5);
           ctx.arc(10.5, 10.5, 7, 0, Math.PI * 2);
-        } else if (props.name === "info") {
+        } else if (props.name === "info" || props.name === "alert" || props.name === "checkCircle" || props.name === "clock") {
           ctx.moveTo(21.2, 12);
           ctx.arc(12, 12, 9.2, 0, Math.PI * 2);
+        } else if (props.name === "loader") {
+          ctx.lineWidth = 2.2;
+          ctx.arc(12, 12, 8.2, -Math.PI * 0.5, Math.PI, false);
         } else if (props.name === "sliders") {
           ctx.moveTo(16, 8);
           ctx.arc(14, 8, 2, 0, Math.PI * 2);
@@ -287,7 +294,7 @@ const statuses = new Map<string, string>([
 ]);
 
 const filters = ["全部", "进行中", "待处理", "未读"] as const;
-type SessionFilter = typeof filters[number];
+export type SessionFilter = typeof filters[number];
 
 function statusGroup(status: string): SessionFilter | undefined {
   switch (status) {
@@ -297,23 +304,155 @@ function statusGroup(status: string): SessionFilter | undefined {
   }
 }
 
-function statusColor(status: string) {
-  if (status === "failed") return color.danger;
-  if (status === "unread" || status === "ready") return color.success;
-  const group = statusGroup(status);
-  if (group === "待处理") return color.warning;
-  return group ? color.accent : color.secondary;
+function statusMeta(status: string): { fg: string; bg?: string; icon?: IconName; strong?: boolean } {
+  switch (status) {
+    case "failed":
+      return { fg: color.danger, bg: color.dangerWash, icon: "alert", strong: true };
+    case "awaiting_approval":
+    case "awaiting_answer":
+      return { fg: color.warning, bg: color.warningWash, icon: "alert", strong: true };
+    case "running":
+    case "connecting":
+    case "submitted":
+      return { fg: color.accent, bg: color.accentWash, icon: "loader", strong: true };
+    case "queued":
+      return { fg: color.accent, bg: color.accentWash, icon: "clock", strong: true };
+    case "unread":
+      return { fg: color.success, bg: color.successWash, icon: "checkCircle", strong: true };
+    default:
+      return { fg: color.secondary };
+  }
 }
 
 export function Status(props: { value: string }) {
+  const meta = () => statusMeta(props.value);
+  const label = () => statuses.get(props.value) ?? "状态未知";
   return (
-    <View style={{ ...layout.row, gap: 5, flexShrink: 0 }}>
-      <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: statusColor(props.value) }} />
-      <Text style={{ ...type.small, color: statusColor(props.value) }}>
-        {statuses.get(props.value) ?? "状态未知"}
+    <View style={{
+      ...layout.row,
+      gap: 4,
+      flexShrink: 0,
+      paddingHorizontal: meta().bg ? 7 : 0,
+      paddingVertical: meta().bg ? 2 : 0,
+      borderRadius: 8,
+      backgroundColor: meta().bg,
+    }}>
+      {meta().icon ? (
+        <Icon name={meta().icon!} size={13} tint={meta().fg} />
+      ) : (
+        <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: meta().fg }} />
+      )}
+      <Text style={{ ...type.small, color: meta().fg, fontWeight: meta().strong ? 600 : 400 }}>
+        {label()}
       </Text>
     </View>
   );
+}
+
+type WorkspaceStatusItem = {
+  key: keyof WorkspaceStatus;
+  filter: Exclude<SessionFilter, "全部">;
+  label: string;
+  count: number;
+  icon: IconName;
+  fg: string;
+  bg: string;
+};
+
+function workspaceStatusItems(status?: WorkspaceStatus): WorkspaceStatusItem[] {
+  if (!status) return [];
+  const items: WorkspaceStatusItem[] = [];
+  if (status.pending) {
+    items.push({ key: "pending", filter: "待处理", label: "待处理", count: status.pending, icon: "alert", fg: color.warning, bg: color.warningWash });
+  }
+  if (status.running) {
+    items.push({ key: "running", filter: "进行中", label: "进行中", count: status.running, icon: "loader", fg: color.accent, bg: color.accentWash });
+  }
+  if (status.unread) {
+    items.push({ key: "unread", filter: "未读", label: "未读", count: status.unread, icon: "checkCircle", fg: color.success, bg: color.successWash });
+  }
+  return items;
+}
+
+function sumWorkspaceStatus(workspaces: WorkspaceEntry[]): WorkspaceStatus | undefined {
+  let pending = 0;
+  let running = 0;
+  let unread = 0;
+  for (const entry of workspaces) {
+    pending += entry.status?.pending ?? 0;
+    running += entry.status?.running ?? 0;
+    unread += entry.status?.unread ?? 0;
+  }
+  if (!pending && !running && !unread) return undefined;
+  return {
+    ...(pending ? { pending } : {}),
+    ...(running ? { running } : {}),
+    ...(unread ? { unread } : {}),
+  };
+}
+
+function WorkspaceStatusPills(props: {
+  status?: WorkspaceStatus;
+  workspaceName?: string;
+  compact?: boolean;
+  onSelect?: (filter: Exclude<SessionFilter, "全部">) => void;
+}) {
+  const items = () => workspaceStatusItems(props.status);
+  if (!items().length) return null;
+  return (
+    <View style={{ ...layout.row, gap: 4, flexShrink: 0 }}>
+      {items().map((item) => props.onSelect ? (
+        <Button
+          accessibilityLabel={`${props.workspaceName ?? "工作区"} · ${item.label} ${item.count}`}
+          onPress={() => props.onSelect!(item.filter)}
+          style={{
+            ...layout.row, ...layout.center, gap: 4,
+            minHeight: 26, minWidth: 34, paddingHorizontal: 7, borderRadius: 8,
+            backgroundColor: item.bg,
+          }}
+          activeStyle={{ backgroundColor: color.accentWash }}
+          focusVisibleStyle={{ borderWidth: 2, borderColor: item.fg }}
+        >
+          <Icon name={item.icon} size={13} tint={item.fg} />
+          <Text style={{ ...type.small, color: item.fg, fontWeight: 650, lineHeight: 16 }}>{String(item.count)}</Text>
+        </Button>
+      ) : (
+        <View style={{
+          ...layout.row, ...layout.center, gap: 3,
+          minHeight: props.compact ? 22 : 26,
+          paddingHorizontal: props.compact ? 6 : 7,
+          borderRadius: 8,
+          backgroundColor: item.bg,
+        }}>
+          <Icon name={item.icon} size={props.compact ? 12 : 13} tint={item.fg} />
+          <Text style={{ ...type.small, fontSize: props.compact ? 11 : 12, color: item.fg, fontWeight: 650, lineHeight: 15 }}>
+            {String(item.count)}
+          </Text>
+        </View>
+      ))}
+    </View>
+  );
+}
+
+function shortActivityTime(timestamp: string) {
+  const time = new Date(timestamp);
+  if (!Number.isFinite(time.getTime())) return "";
+  const two = (value: number) => String(value).padStart(2, "0");
+  const clock = `${two(time.getHours())}:${two(time.getMinutes())}`;
+  const today = new Date();
+  if (time.toDateString() === today.toDateString()) return clock;
+  const yesterday = new Date(today);
+  yesterday.setDate(today.getDate() - 1);
+  if (time.toDateString() === yesterday.toDateString()) return "昨天";
+  const year = time.getFullYear() === today.getFullYear() ? "" : `${time.getFullYear()}/`;
+  return `${year}${time.getMonth() + 1}/${time.getDate()}`;
+}
+
+function filterAccent(label: SessionFilter) {
+  if (label === "待处理") return color.warning;
+  if (label === "未读") return color.success;
+  if (label === "进行中") return color.accent;
+  return color.secondary;
 }
 
 function agentName(agent: string) {
@@ -355,14 +494,15 @@ export function DirectoryScreen(props: {
   error: string;
   onRefresh: () => void;
   onDisconnect: () => void;
-  onOpen: (entry: WorkspaceEntry) => void;
+  onOpen: (entry: WorkspaceEntry, initialFilter?: SessionFilter) => void;
 }) {
   const query = signal("");
+  const statusFilter = signal<SessionFilter>("全部");
   const collapsed = signal<Set<string>>(new Set());
-  const searching = () => !!query().trim();
+  const filtering = () => !!query().trim() || statusFilter() !== "全部";
 
   function toggleProject(key: string) {
-    if (searching()) return;
+    if (filtering()) return;
     collapsed.update((previous) => {
       const next = new Set(previous);
       if (next.has(key)) next.delete(key);
@@ -370,6 +510,28 @@ export function DirectoryScreen(props: {
       return next;
     });
   }
+
+  function workspaceMatchesFilter(entry: WorkspaceEntry, active: SessionFilter) {
+    if (active === "全部") return true;
+    if (active === "进行中") return (entry.status?.running ?? 0) > 0;
+    if (active === "待处理") return (entry.status?.pending ?? 0) > 0;
+    return (entry.status?.unread ?? 0) > 0;
+  }
+
+  const directoryTotals = () => {
+    const allWorkspaces = (props.projects ?? []).flatMap((project) => project.workspaces);
+    return sumWorkspaceStatus(allWorkspaces);
+  };
+
+  const showStatusFilters = () => !!directoryTotals() || statusFilter() !== "全部";
+
+  const filterCount = (label: SessionFilter) => {
+    const totals = directoryTotals();
+    if (label === "进行中") return totals?.running ?? 0;
+    if (label === "待处理") return totals?.pending ?? 0;
+    if (label === "未读") return totals?.unread ?? 0;
+    return 0;
+  };
 
   const indexed = (): DirectoryProject[] => {
     const projects = props.projects ?? [];
@@ -391,12 +553,18 @@ export function DirectoryScreen(props: {
 
   const filtered = () => {
     const term = query().trim().toLowerCase();
+    const activeFilter = statusFilter();
     const items = indexed();
-    if (!term) return items;
+    if (!term && activeFilter === "全部") return items;
     return items.flatMap((item) => {
-      if (item.project.name.toLowerCase().includes(term)) return [item];
-      const workspaces = item.workspaces.filter((workspace) => workspace.name.toLowerCase().includes(term));
-      return workspaces.length ? [{ ...item, workspaces }] : [];
+      const projectMatches = !!term && item.project.name.toLowerCase().includes(term);
+      const workspaces = item.workspaces.filter((workspace) =>
+        workspaceMatchesFilter(workspace, activeFilter) &&
+        (!term || projectMatches || workspace.name.toLowerCase().includes(term)),
+      );
+      if (workspaces.length) return [{ ...item, workspaces }];
+      if (activeFilter === "全部" && projectMatches) return [item];
+      return [];
     });
   };
 
@@ -411,6 +579,37 @@ export function DirectoryScreen(props: {
         </View>
         <View style={{ ...layout.column, gap: 8, paddingBottom: 12 }}>
           <SearchField id="workspace-search" label="搜索项目或工作区" value={query()} onChange={(value) => query.set(value)} />
+          {showStatusFilters() ? (
+            <View style={{ ...layout.row, gap: 2, backgroundColor: color.neutral, borderRadius: 12, padding: 3 }}>
+              {filters.map((label) => {
+                const count = filterCount(label);
+                const selected = statusFilter() === label;
+                return (
+                  <Button
+                    accessibilityLabel={label}
+                    selected={selected}
+                    onPress={() => statusFilter.set(label)}
+                    style={{
+                      ...layout.row, ...layout.center, gap: 4, minHeight: 38, flex: 1, borderRadius: 9,
+                      backgroundColor: selected ? color.selected : undefined,
+                      boxShadow: selected ? `0 2px 5px ${color.shadow}` : undefined,
+                    }}
+                    activeStyle={{ backgroundColor: color.accentWash }}
+                  >
+                    <Text style={{
+                      ...type.label, fontSize: 13, fontWeight: selected ? 600 : 400,
+                      color: selected ? color.ink : color.secondary,
+                    }}>{label}</Text>
+                    {count > 0 ? (
+                      <Text style={{ ...type.small, fontSize: 12, fontWeight: 650, color: filterAccent(label) }}>
+                        {String(count)}
+                      </Text>
+                    ) : null}
+                  </Button>
+                );
+              })}
+            </View>
+          ) : null}
           {props.error ? <Notice message={`加载失败 · ${props.error}`} /> : null}
         </View>
       </View>
@@ -419,6 +618,8 @@ export function DirectoryScreen(props: {
         each={filtered()}
         keyExtractor={(item) => item.key}
         estimatedItemSize={140}
+        refreshing={props.refreshing}
+        onRefresh={props.onRefresh}
         contentStyle={{ paddingTop: 12, paddingBottom: 16 + safeArea().bottom }}
         keyboardShouldPersistTaps="handled"
         keyboardDismissMode="on-drag"
@@ -426,20 +627,27 @@ export function DirectoryScreen(props: {
           <View style={layout.column}>
             <EmptyState icon="folder" title={props.projects === null
               ? props.error ? "暂时无法加载项目与工作区" : "正在加载项目与工作区…"
-              : query().trim() ? "没有匹配的项目或工作区" : "还没有项目"} />
+              : filtering() ? "没有匹配的项目或工作区" : "还没有项目"} />
+            {props.projects && props.projects.length > 0 && filtering() ? (
+              <Action label="清除筛选" onPress={() => {
+                query.set("");
+                statusFilter.set("全部");
+              }} />
+            ) : null}
           </View>
         )}
       >
         {(item) => {
-          const expanded = () => searching() || !collapsed().has(item().key);
+          const expanded = () => filtering() || !collapsed().has(item().key);
           const hasCurrent = () => item().workspaces.some((entry) => entry.id === props.currentId);
+          const projectStatus = () => sumWorkspaceStatus(item().workspaces);
           return (
             <View style={{ ...layout.column, paddingBottom: 10 }}>
               <Button
                 onPress={() => toggleProject(item().key)}
-                disabled={searching()}
+                disabled={filtering()}
                 expanded={expanded()}
-                accessibilityLabel={searching() ? item().project.name : projectHeaderLabel(item().project.name, expanded(), item().occurrence, item().total)}
+                accessibilityLabel={filtering() ? item().project.name : projectHeaderLabel(item().project.name, expanded(), item().occurrence, item().total)}
                 style={{ ...layout.row, gap: 8, minHeight: 44, paddingHorizontal: 6, borderRadius: 10 }}
                 activeStyle={{ backgroundColor: color.accentWash }}
                 focusVisibleStyle={layout.focus}
@@ -450,30 +658,53 @@ export function DirectoryScreen(props: {
                   {item().project.name || "未命名项目"}
                 </Text>
                 {!expanded() ? (
-                  <Text style={{ ...type.small, flexShrink: 0, color: hasCurrent() ? color.accent : color.secondary }}>
-                    {`${item().workspaces.length} 个工作区`}
-                  </Text>
+                  <View style={{ ...layout.row, gap: 6, flexShrink: 0 }}>
+                    <WorkspaceStatusPills status={projectStatus()} compact />
+                    <Text style={{ ...type.small, flexShrink: 0, color: hasCurrent() ? color.accent : color.secondary }}>
+                      {`${item().workspaces.length} 个工作区`}
+                    </Text>
+                  </View>
                 ) : null}
               </Button>
               {expanded() ? (
-                <View style={{ marginLeft: 16, paddingLeft: 10, borderLeftWidth: 1, borderColor: color.line, gap: 2 }}>
+                <View style={{ marginLeft: 16, paddingLeft: 10, borderLeftWidth: 1, borderColor: color.line, gap: 3 }}>
                   {item().workspaces.length === 0 ? (
                     <Text style={{ ...type.muted, padding: 12 }}>暂无工作区</Text>
-                  ) : item().workspaces.map((entry) => (
-                    <Button
-                      onPress={() => props.onOpen(entry)}
-                      accessibilityLabel={`${entry.name}${props.currentId === entry.id ? "，当前工作区" : ""}`}
-                      style={{ ...layout.row, gap: 9, minHeight: 48, padding: 9, borderRadius: 10, borderWidth: 1,
-                        borderColor: props.currentId === entry.id ? color.accentEdge : "transparent",
-                        backgroundColor: props.currentId === entry.id ? color.accentWash : undefined }}
-                      activeStyle={{ backgroundColor: color.accentWash }} focusVisibleStyle={layout.focus}
-                    >
-                      <Icon name="layers" size={18} tint={props.currentId === entry.id ? color.accent : color.secondary} />
-                      <Text style={{ ...type.body, flex: 1, numberOfLines: 2, fontWeight: props.currentId === entry.id ? 600 : 400 }}>{entry.name}</Text>
-                      {props.currentId === entry.id ? <Text style={{ ...type.small, color: color.accent }}>当前工作区</Text> : null}
-                      <Icon name="next" size={16} tint={color.secondary} />
-                    </Button>
-                  ))}
+                  ) : item().workspaces.map((entry) => {
+                    const current = props.currentId === entry.id;
+                    const activeFilter = statusFilter();
+                    return (
+                      <View style={{
+                        ...layout.row,
+                        gap: 6,
+                        minHeight: 48,
+                        paddingRight: 8,
+                        borderRadius: 10,
+                        borderWidth: 1,
+                        borderColor: current ? color.accentEdge : "transparent",
+                        backgroundColor: current ? color.accentWash : undefined,
+                      }}>
+                        <Button
+                          onPress={() => props.onOpen(entry, activeFilter)}
+                          accessibilityLabel={`${entry.name}${current ? "，当前工作区" : ""}`}
+                          style={{ ...layout.row, flex: 1, minWidth: 0, gap: 9, minHeight: 48, paddingLeft: 9, paddingRight: 4, paddingVertical: 8, borderRadius: 10 }}
+                          activeStyle={{ backgroundColor: color.accentWash }} focusVisibleStyle={layout.focus}
+                        >
+                          <Icon name="layers" size={18} tint={current ? color.accent : color.secondary} />
+                          <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
+                            <Text style={{ ...type.body, numberOfLines: 2, fontWeight: current ? 600 : 400 }}>{entry.name}</Text>
+                            {current ? <Text style={{ ...type.small, fontSize: 11, lineHeight: 15, color: color.accent }}>当前工作区</Text> : null}
+                          </View>
+                        </Button>
+                        <WorkspaceStatusPills
+                          status={entry.status}
+                          workspaceName={entry.name}
+                          onSelect={(selected) => props.onOpen(entry, selected)}
+                        />
+                        <Icon name="next" size={16} tint={color.secondary} />
+                      </View>
+                    );
+                  })}
                 </View>
               ) : null}
             </View>
@@ -615,6 +846,7 @@ function SessionActionPanel(props: {
 export function WorkspaceScreen(props: {
   name: string;
   workspace: Workspace | null;
+  initialFilter?: SessionFilter;
   refreshing: boolean;
   error: string;
   archived: boolean;
@@ -628,7 +860,7 @@ export function WorkspaceScreen(props: {
   onNew: () => void;
 }) {
   const query = signal("");
-  const filter = signal<SessionFilter>("全部");
+  const filter = signal<SessionFilter>(props.initialFilter ?? "全部");
   const menuSession = signal<Session | null>(null);
   const confirmingArchive = signal(false);
   const archiving = signal(false);
@@ -723,6 +955,10 @@ export function WorkspaceScreen(props: {
     if (props.archived) return hasSessions() ? "没有匹配的已归档会话" : "暂无已归档会话";
     return hasSessions() ? "没有匹配的会话" : "还没有会话";
   };
+  const filterCount = (label: SessionFilter) => {
+    if (label === "全部" || props.archived) return 0;
+    return (props.workspace?.sessions ?? []).filter((session) => statusGroup(session.status) === label).length;
+  };
   const filtered = () => {
     const term = query().trim().toLowerCase();
     return (props.workspace?.sessions ?? []).filter((session) =>
@@ -785,16 +1021,25 @@ export function WorkspaceScreen(props: {
           ) : null}
           {!props.archived && showSearch() ? (
             <View style={{ ...layout.row, gap: 2, backgroundColor: color.neutral, borderRadius: 12, padding: 3 }}>
-              {filters.map((label) => (
-                <Button accessibilityLabel={label} selected={filter() === label} onPress={() => filter.set(label)}
-                  style={{ ...layout.center, minHeight: 40, flex: 1, borderRadius: 9,
-                    backgroundColor: filter() === label ? color.selected : undefined,
-                    boxShadow: filter() === label ? `0 2px 5px ${color.shadow}` : undefined }}
-                  activeStyle={{ backgroundColor: color.accentWash }}>
-                  <Text style={{ ...type.label, fontSize: 14, fontWeight: filter() === label ? 600 : 400,
-                    color: filter() === label ? color.ink : color.secondary }}>{label}</Text>
-                </Button>
-              ))}
+              {filters.map((label) => {
+                const count = filterCount(label);
+                const selected = filter() === label;
+                return (
+                  <Button accessibilityLabel={label} selected={selected} onPress={() => filter.set(label)}
+                    style={{ ...layout.row, ...layout.center, gap: 4, minHeight: 40, flex: 1, borderRadius: 9,
+                      backgroundColor: selected ? color.selected : undefined,
+                      boxShadow: selected ? `0 2px 5px ${color.shadow}` : undefined }}
+                    activeStyle={{ backgroundColor: color.accentWash }}>
+                    <Text style={{ ...type.label, fontSize: 13, fontWeight: selected ? 600 : 400,
+                      color: selected ? color.ink : color.secondary }}>{label}</Text>
+                    {count > 0 ? (
+                      <Text style={{ ...type.small, fontSize: 12, fontWeight: 650, color: filterAccent(label) }}>
+                        {String(count)}
+                      </Text>
+                    ) : null}
+                  </Button>
+                );
+              })}
             </View>
           ) : null}
         </View>
@@ -806,13 +1051,15 @@ export function WorkspaceScreen(props: {
         style={layout.flex}
         each={filtered()}
         keyExtractor={(session) => session.id}
-        estimatedItemSize={67}
+        estimatedItemSize={72}
+        refreshing={props.refreshing}
+        onRefresh={props.onRefresh}
         keyboardShouldPersistTaps="handled"
         keyboardDismissMode="on-drag"
         empty={() => (
           <View style={layout.column}>
             <EmptyState icon={props.archived ? "archive" : "chat"} title={emptyTitle()} />
-            {hasSessions() ? (
+            {hasSessions() || (!props.archived && filter() !== "全部") ? (
               <Action label={props.archived ? "清除搜索" : "清除筛选"} onPress={() => {
                 query.set("");
                 if (!props.archived) filter.set("全部");
@@ -826,8 +1073,13 @@ export function WorkspaceScreen(props: {
           const title = () => session().name || "未命名会话";
           const draft = () => !props.archived && props.hasDraft(session().id);
           const selected = () => currentTarget()?.id === session().id;
+          const statusValue = () => props.archived ? "archived" : session().status;
+          const meta = () => statusMeta(statusValue());
           const statusText = () => props.archived ? "已归档" : statuses.get(session().status) ?? "状态未知";
           const rowLabel = () => `${title()}，${agentName(session().agent)}，${statusText()}${draft() ? "，有手机草稿" : ""}`;
+          const updatedLabel = () => session().updatedAt ? shortActivityTime(session().updatedAt!) : "";
+          const tileBg = () => props.archived ? color.neutral : meta().bg ?? color.accentWash;
+          const tileTint = () => props.archived ? color.secondary : meta().bg ? meta().fg : color.accent;
           return (
             <View style={{ ...layout.column, paddingHorizontal: 8 }}>
               <View style={{
@@ -855,13 +1107,13 @@ export function WorkspaceScreen(props: {
                 >
                   <View style={{
                     ...layout.center,
-                    backgroundColor: props.archived ? color.neutral : color.accentWash,
+                    backgroundColor: tileBg(),
                     width: 32, height: 32, borderRadius: 10, flexShrink: 0,
                   }}>
                     <Icon
                       name={props.archived ? "archive" : session().agent.toLowerCase() === "codex" ? "terminal" : "chat"}
                       size={18}
-                      tint={props.archived ? color.secondary : color.accent}
+                      tint={tileTint()}
                     />
                   </View>
                   <View style={{ ...layout.row, flex: 1, minWidth: 0, gap: 8 }}>
@@ -874,6 +1126,7 @@ export function WorkspaceScreen(props: {
                       }}>{title()}</Text>
                       <View style={{ ...layout.row, flexWrap: "wrap", gap: 6 }}>
                         <Text style={{ ...type.small, flexShrink: 1, numberOfLines: 1 }}>{agentName(session().agent)}</Text>
+                        {updatedLabel() ? <Text style={type.small}>{updatedLabel()}</Text> : null}
                         {!props.archived && session().queued ? (
                           <Text style={{ ...type.small, color: color.accent }}>{`待发 ${session().queued}`}</Text>
                         ) : null}
@@ -890,8 +1143,11 @@ export function WorkspaceScreen(props: {
                           </View>
                         ) : null}
                       </View>
+                      {!props.archived && session().status === "failed" && session().error ? (
+                        <Text style={{ ...type.small, color: color.danger, numberOfLines: 1 }}>{session().error}</Text>
+                      ) : null}
                     </View>
-                    <Status value={props.archived ? "archived" : session().status} />
+                    <Status value={statusValue()} />
                   </View>
                 </Button>
                 <Button
@@ -1069,6 +1325,7 @@ function RoomHeader(props: {
           {props.onTasks && (
             <Action
               label={props.queued ? `待发 ${props.queued}` : "任务"}
+              icon={props.status === "awaiting_approval" || props.status === "awaiting_answer" ? "alert" : undefined}
               onPress={props.onTasks}
               style={{
                 flex: 1,
@@ -1076,9 +1333,13 @@ function RoomHeader(props: {
                 minHeight: 40,
                 paddingHorizontal: 10,
                 borderRadius: 10,
-                backgroundColor: props.queued ? color.accentWash : color.neutral,
+                backgroundColor: props.status === "awaiting_approval" || props.status === "awaiting_answer"
+                  ? color.warningWash
+                  : props.queued ? color.accentWash : color.neutral,
                 borderWidth: 1,
-                borderColor: props.queued ? color.accentEdge : color.line,
+                borderColor: props.status === "awaiting_approval" || props.status === "awaiting_answer"
+                  ? color.warningEdge
+                  : props.queued ? color.accentEdge : color.line,
               }}
             />
           )}
@@ -1379,6 +1640,7 @@ export function SessionScreen(props: ComposerProps & {
   onConfig: () => void;
   onTasks: () => void;
   onRead: (conversation: Conversation) => void;
+  onMarkRead: () => Promise<string | null>;
   onBack: () => void;
 }) {
   const summary = signal<Session | null>(null);
@@ -1387,16 +1649,39 @@ export function SessionScreen(props: ComposerProps & {
   const refreshing = signal(false);
   const following = signal(true);
   const hasNewMessages = signal(false);
-  const confirmed = signal<ReturnType<typeof props.receipt>>(null);
+  const confirmed = signal<ReturnType<typeof props.receipt>>(untracked(props.receipt));
   let list: ListRef | undefined;
   let rowKey = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let inFlight = false;
   let readAgain = false;
+  let markingRead = false;
+  let stateRevision = 0;
   let disposed = false;
   const current = () => !disposed && props.active();
   const latestSummary = () => summary() ?? props.summary;
   const status = () => props.receipt() !== confirmed() ? props.receipt()?.state : latestSummary()?.status;
+  const liveActivityText = () => {
+    switch (status()) {
+      case "running": return "智能体正在处理…";
+      case "connecting": return "正在连接智能体…";
+      case "queued": return "消息排队中，等待执行…";
+      case "submitted": return "消息已发送，等待响应…";
+      default: return "";
+    }
+  };
+
+  function triggerMarkRead() {
+    if (markingRead || disposed) return;
+    markingRead = true;
+    const rev = ++stateRevision;
+    void props.onMarkRead().then((nextStatus) => {
+      if (disposed || !nextStatus || rev !== stateRevision) return;
+      summary.update((item) => item ? { ...item, status: nextStatus } : item);
+    }).finally(() => {
+      markingRead = false;
+    });
+  }
 
   async function refresh(force = false) {
     if (!current()) return;
@@ -1407,13 +1692,13 @@ export function SessionScreen(props: ComposerProps & {
       return;
     }
     inFlight = true;
+    const rev = ++stateRevision;
     const receipt = props.receipt();
     try {
       const conversation = await props.read();
       if (!current() || readAgain) return;
       if (conversation.id !== props.id) throw new Error("工作台返回了不同的会话。");
       const { messages, ...session } = conversation;
-      summary.set(session);
       const previous = rows();
       const next = updateRows(previous, messages, () => String(++rowKey));
       const last = previous.at(-1)?.message;
@@ -1425,7 +1710,13 @@ export function SessionScreen(props: ComposerProps & {
       rows.set(next);
       confirmed.set(receipt);
       readError.set("");
-      props.onRead(conversation);
+      if (rev === stateRevision) {
+        summary.set(session);
+        props.onRead(conversation);
+        if (session.status === "unread" && following()) {
+          triggerMarkRead();
+        }
+      }
     } catch (error) {
       if (current() && !readAgain) {
         readError.set(error instanceof Error && error.message.trim() ? error.message : "无法加载会话。");
@@ -1449,6 +1740,11 @@ export function SessionScreen(props: ComposerProps & {
     props.receipt();
     if (active) untracked(() => { void refresh(true); });
     else clearTimeout(timer);
+  });
+  effect(() => {
+    if (props.active() && following() && summary()?.status === "unread") {
+      untracked(triggerMarkRead);
+    }
   });
   cleanup(() => {
     disposed = true;
@@ -1476,6 +1772,10 @@ export function SessionScreen(props: ComposerProps & {
         <View style={{ ...layout.column, paddingTop: 10 }}>
           <Notice message={status() === "awaiting_approval" ? "请在电脑端确认待审批操作。" : "请在电脑端回答智能体的提问。"} />
         </View>
+      ) : status() === "failed" ? (
+        <View style={{ ...layout.column, paddingTop: 10 }}>
+          <Notice message={latestSummary()?.error || "会话执行失败，请在电脑端检查或重试发送。"} />
+        </View>
       ) : null}
       <View style={layout.flex}>
         <View selectable style={layout.flex}>
@@ -1496,6 +1796,26 @@ export function SessionScreen(props: ComposerProps & {
               const atBottom = event.offset.y + event.size.height >= event.contentSize.height - 56;
               following.set(atBottom);
               if (atBottom) hasNewMessages.set(false);
+            }}
+            footer={() => {
+              const hint = liveActivityText();
+              if (!hint) return <View style={{ height: 0 }} />;
+              return (
+                <View style={{ ...layout.column, paddingTop: 4, paddingBottom: 8 }}>
+                  <View style={{
+                    ...layout.row,
+                    alignSelf: "flex-start",
+                    gap: 6,
+                    paddingHorizontal: 10,
+                    paddingVertical: 5,
+                    borderRadius: 10,
+                    backgroundColor: color.accentWash,
+                  }}>
+                    <Icon name={status() === "queued" ? "clock" : "loader"} size={14} tint={color.accent} />
+                    <Text style={{ ...type.small, color: color.accent, fontWeight: 500 }}>{hint}</Text>
+                  </View>
+                </View>
+              );
             }}
             empty={() => (
               <View style={layout.column}>
@@ -1544,6 +1864,7 @@ export function SessionConfigScreen(props: {
   read: () => Promise<SessionConfig>;
   apply: (version: string, field: ConfigField, value: string) => Promise<SessionConfig>;
   connect: () => Promise<SessionConfig>;
+  onSync?: (config: SessionConfig) => void;
 }) {
   const config = signal<SessionConfig | null>(null);
   const pending = signal("");
@@ -1566,6 +1887,7 @@ export function SessionConfigScreen(props: {
       const next = await operation();
       if (request !== revision) return;
       config.set(next);
+      props.onSync?.(next);
       notice.set(success);
     } catch (reason) {
       if (request === revision) error.set(reason instanceof Error ? reason.message : "操作失败，请刷新配置。");
@@ -1584,6 +1906,12 @@ export function SessionConfigScreen(props: {
       revision++;
       pending.set("");
     });
+  });
+
+  effect(() => {
+    if (!props.active() || busy() || config()?.status !== "connecting") return;
+    const timer = setTimeout(refresh, 3_000);
+    cleanup(() => clearTimeout(timer));
   });
 
   return (

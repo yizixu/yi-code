@@ -151,14 +151,14 @@ test('单区授权隐藏其他项目并拦截跨区读写', async (t) => {
   const { api, calls, files } = await setup(t);
   const result = await api('/v1/workspaces');
   assert.deepEqual(await result.json(), {
-    projects: [{ name: '工作台', workspaces: [{ id: workspace, name: info.name }] }],
+    projects: [{ name: '工作台', workspaces: [{ id: workspace, name: info.name, status: { pending: 1 } }] }],
   });
   const other = `/v1/workspaces/${foreign.workspace_id}`;
   await expectError(await api(other), 404);
   await expectError(await api(`${other}/sessions/${foreignId}`), 404);
   await expectError(await api(`${other}/sessions/${foreignId}/messages`, post('越区')), 404);
   await expectError(await api(`${other}/sessions`, post('越区')), 404);
-  assert.deepEqual(calls, [['project', 'list'], ['workspace', 'list']]);
+  assert.deepEqual(calls, [['project', 'list'], ['workspace', 'list'], ['session', 'list', '--workspace', workspace]]);
   assert.deepEqual(files, []);
 });
 
@@ -176,13 +176,60 @@ test('全部授权按桌面顺序列出同名项目、空项目和独立对话�
   }, { 'all-workspaces': true });
   const directory = async () => (await api('/v1/workspaces')).json();
   assert.deepEqual(await directory(), { projects: [
-    { name: 'yi-code', workspaces: [other] },
-    { name: 'yi-code', workspaces: [{ id: workspace, name: info.name }] },
+    { name: 'yi-code', workspaces: [{ ...other, status: { pending: 1 } }] },
+    { name: 'yi-code', workspaces: [{ id: workspace, name: info.name, status: { pending: 1 } }] },
     { name: '新项目', workspaces: [] },
     { name: '未关联项目', workspaces: [scratch] },
   ] });
   entries.splice(1, 1);
   assert.deepEqual((await directory()).projects[0].workspaces, []);
+});
+
+test('目录汇总工作区的待处理、进行中和未读计数，跳过归档与空闲会话，并传递活跃时间与失败原因', async (t) => {
+  const updatedAt = '2026-12-25T18:30:00+08:00';
+  const sessions = [
+    { ...own, status: 'running', updated_at: updatedAt },
+    { ...bot, status: 'unread', updated_at: updatedAt },
+    { ...own, id: `chat-${'a'.repeat(32)}`, status: 'failed', error: '  连接超时  ' },
+    { ...own, id: `chat-${'b'.repeat(32)}`, status: 'ready', error: '不应透出非失败错误' },
+    { ...own, id: `chat-${'c'.repeat(32)}`, status: 'queued' },
+    archived,
+    foreign,
+  ];
+  const { api } = await setup(t, ([resource, action]) => {
+    if (resource === 'session' && action === 'list') return sessions;
+  });
+  const directory = await (await api('/v1/workspaces')).json();
+  assert.deepEqual(directory.projects[0].workspaces[0].status, { running: 2, unread: 1, pending: 1 });
+  const detail = await (await api(areaPath)).json();
+  assert.deepEqual(detail.sessions.find((s) => s.id === id), {
+    id, name: own.name, agent: own.agent, status: 'running', updatedAt,
+  });
+  assert.deepEqual(detail.sessions.find((s) => s.id === `chat-${'a'.repeat(32)}`), {
+    id: `chat-${'a'.repeat(32)}`, name: own.name, agent: own.agent, status: 'failed', error: '连接超时',
+  });
+  assert.equal(detail.sessions.find((s) => s.id === `chat-${'b'.repeat(32)}`).error, undefined);
+});
+
+test('已读接口按工作区隔离并调用 session mark-read 更新状态', async (t) => {
+  const unread = { ...own, status: 'unread' };
+  const { api, base, calls } = await setup(t, ([, action, target]) => {
+    if (action === 'list') return [unread, foreign, archived];
+    if (action === 'mark-read') {
+      unread.status = 'ready';
+      return { id: target, status: 'ready', cleared: true };
+    }
+  });
+  const readPath = `${sessionsPath}/${id}/read`;
+  await expectError(await fetch(base + readPath, taskPost({})), 401);
+  await expectError(await api(readPath, taskPost({ extra: true })), 400);
+  await expectError(await api(readPath.replace(workspace, 'other-workspace'), taskPost({})), 404);
+  await expectError(await api(readPath.replace(id, foreignId), taskPost({})), 404);
+  await expectError(await api(readPath.replace(id, archivedId), taskPost({})), 404);
+  const response = await api(readPath, taskPost({}));
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { id, status: 'ready' });
+  assert.deepEqual(calls.at(-1), ['session', 'mark-read', id]);
 });
 
 test('并发打开工作区互不影响，分叉和计划会话可读，写入按路径核验归属', async (t) => {

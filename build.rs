@@ -5,6 +5,30 @@ use std::{
 };
 
 fn main() {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        let obj = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR")).join("native.o");
+        let status = Command::new("xcrun")
+            .args([
+                "clang",
+                "-fobjc-arc",
+                "-fblocks",
+                "-mmacosx-version-min=14.0",
+                "-c",
+                "macos/native.m",
+                "-o",
+            ])
+            .arg(&obj)
+            .status()
+            .expect("无法启动 clang");
+        assert!(status.success(), "macOS 原生视图编译失败");
+        println!("cargo:rerun-if-changed=macos/native.m");
+        println!("cargo:rustc-link-arg-bin=yi-code={}", obj.display());
+        for framework in ["AppKit", "PDFKit", "WebKit"] {
+            println!("cargo:rustc-link-lib=framework={framework}");
+        }
+        return;
+    }
+
     println!("cargo:rerun-if-changed=assets/yi-code.rc");
     println!("cargo:rerun-if-changed=assets/yi-code.ico");
 

@@ -1,8 +1,14 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 
+#[cfg(windows)]
 pub(super) const DEFAULT_FONT: &str = "Microsoft YaHei UI";
+#[cfg(windows)]
 pub(super) const DEFAULT_MONO_FONT: &str = "Consolas";
+#[cfg(target_os = "macos")]
+pub(super) const DEFAULT_FONT: &str = "PingFang SC";
+#[cfg(target_os = "macos")]
+pub(super) const DEFAULT_MONO_FONT: &str = "Menlo";
 pub(super) const FOLLOW_UI_FONT_LABEL: &str = "跟随全局字体";
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -102,13 +108,22 @@ fn frosted_glass_default() -> bool {
 
 impl Default for Appearance {
     fn default() -> Self {
+        #[cfg(target_os = "macos")]
+        let (theme, accent, size, frosted_glass) = (ThemeChoice::Light, Accent::Indigo, 16, false);
+        #[cfg(windows)]
+        let (theme, accent, size, frosted_glass) = (
+            ThemeChoice::System,
+            Accent::Violet,
+            14,
+            frosted_glass_default(),
+        );
         Self {
-            theme: ThemeChoice::System,
-            accent: Accent::Violet,
+            theme,
+            accent,
             font: DEFAULT_FONT.to_owned(),
             mono_font: Some(DEFAULT_MONO_FONT.to_owned()),
-            size: 14,
-            frosted_glass: frosted_glass_default(),
+            size,
+            frosted_glass,
         }
     }
 }
@@ -123,9 +138,34 @@ impl Appearance {
     }
     pub(super) fn background_appearance(&self) -> WindowBackgroundAppearance {
         if self.frosted_glass {
-            WindowBackgroundAppearance::Blurred
+            // Avoid GPUI's legacy Win10 SetWindowCompositionAttribute Acrylic
+            // (`Blurred`), which loses its blur pass on Win11 24H2+ DirectComposition
+            // windows. `MicaBackdrop` keeps GPUI's swapchain transparent (`[0; 4]`)
+            // without touching SWCA, and `sync_window_backdrop` upgrades the HWND
+            // to native Win11 System Acrylic (`DWMSBT_TRANSIENTWINDOW`), falling back
+            // to `Blurred` on <22621.
+            #[cfg(windows)]
+            {
+                WindowBackgroundAppearance::MicaBackdrop
+            }
+            #[cfg(unix)]
+            {
+                WindowBackgroundAppearance::Blurred
+            }
         } else {
             WindowBackgroundAppearance::Opaque
+        }
+    }
+
+    pub(super) fn sync_window_backdrop(&self, window: &mut Window, _cx: &App) {
+        #[cfg(unix)]
+        window.set_background_appearance(self.background_appearance());
+        #[cfg(windows)]
+        let dark = _cx.theme().is_dark();
+        #[cfg(windows)]
+        if !apply_windows_backdrop(window, self.frosted_glass, dark) && self.frosted_glass {
+            // Pre-Win11-22H2 fallback when `DWMWA_SYSTEMBACKDROP_TYPE` is unavailable.
+            window.set_background_appearance(WindowBackgroundAppearance::Blurred);
         }
     }
 
@@ -173,6 +213,11 @@ impl Appearance {
         window.set_rem_size(rem_size);
 
         Theme::update(cx, |theme| {
+            // `gpui-component`'s outer `focus_ring` offsets by `-(ring + border)`
+            // from the border box, leaving a 1px gap between the control border
+            // and the ring. Disable the outer halo so bordered inputs/selects
+            // highlight crisply on their own `theme.ring` border with zero gap.
+            theme.focus_ring = false;
             theme.font_family = self.font.clone().into();
             theme.font_size = rem_size;
             theme.mono_font_family = mono_family.clone().into();
@@ -268,6 +313,63 @@ impl Appearance {
             }
             editor.syntax.preproc = editor.syntax.keyword;
         });
+
+        self.sync_window_backdrop(window, cx);
+    }
+}
+
+/// Applies Windows 11 native DWM System Acrylic (`DWMSBT_TRANSIENTWINDOW`) and
+/// synced `DWMWA_USE_IMMERSIVE_DARK_MODE`.
+///
+/// Intentionally does *not* call `DwmExtendFrameIntoClientArea(-1)`: GPUI
+/// creates a `WS_EX_NOREDIRECTIONBITMAP` DirectComposition window where
+/// `DWMWA_SYSTEMBACKDROP_TYPE` already paints across the entire client area,
+/// whereas extending the non-client frame with `-1` margins causes DWM to
+/// render ghost native caption buttons (`- ❐ ×`) behind GPUI's custom title
+/// bar buttons. Returns `true` when the native Win11 DWM backdrop API succeeded
+/// (or when no Win32 HWND is attached, e.g. in tests), and `false` if
+/// unsupported on this OS build.
+#[cfg(windows)]
+fn apply_windows_backdrop(window: &Window, frosted_glass: bool, dark: bool) -> bool {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::{
+        Foundation::HWND,
+        Graphics::Dwm::{
+            DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
+            DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
+        },
+    };
+    use windows::core::BOOL;
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return true;
+    };
+    let RawWindowHandle::Win32(raw) = handle.as_raw() else {
+        return true;
+    };
+    let hwnd = HWND(raw.hwnd.get() as *mut core::ffi::c_void);
+    let dark_mode = BOOL::from(dark);
+
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark_mode as *const _ as _,
+            std::mem::size_of::<BOOL>() as u32,
+        );
+
+        let backdrop = if frosted_glass {
+            DWMSBT_TRANSIENTWINDOW
+        } else {
+            DWMSBT_NONE
+        };
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            &backdrop as *const _ as _,
+            std::mem::size_of_val(&backdrop) as u32,
+        )
+        .is_ok()
     }
 }
 
@@ -459,7 +561,7 @@ mod tests {
             }
         }
 
-        cx.update(|cx| gpui::init(cx));
+        cx.update(gpui::init);
         let (_, cx) = cx.add_window_view(|_, _| Empty);
 
         for (theme, accent) in [

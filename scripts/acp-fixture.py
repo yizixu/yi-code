@@ -29,7 +29,8 @@ cancelled = False
 current_model = "fast"
 preferences = {}
 if (root / "bot-defaults").exists():
-    preferences = {"thought_level": "low", "speed": "default", "mode": "ask"}
+    mode = "full-access" if os.environ.get("YI_CODE_ACP_SKIP_PERMISSIONS") == "1" else "ask"
+    preferences = {"thought_level": "low", "speed": "default", "mode": mode}
 
 
 def model_config():
@@ -130,7 +131,7 @@ for line in sys.stdin:
         assert os.environ["YI_CODE_SESSION_ID"] == key
         identity = subprocess.check_output(
             [os.environ["YI_CODE_CLI"], "whoami", "--json"],
-            encoding="utf-8", timeout=8, creationflags=subprocess.CREATE_NO_WINDOW,
+            encoding="utf-8", timeout=8, creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
         identity = json.loads(identity)["result"]
         assert identity["session_id"] == key
@@ -180,7 +181,10 @@ for line in sys.stdin:
         assert params["sessionId"] == state["id"]
         session = state["id"]
         current_model = state.get("model", "fast")
-        preferences.update(state.get("preferences", {}))
+        # Antigravity switches permissions by restarting with different launch flags.
+        restored = state.get("preferences", {})
+        restored.pop("mode", None)
+        preferences.update(restored)
         message("错误会话回放", target="wrong")
         if method == "session/load":
             log = root / f"{key}.history"
@@ -374,7 +378,7 @@ for line in sys.stdin:
                         "import sys,time; from pathlib import Path; time.sleep(300); Path(sys.argv[1]).touch()",
                         str(marker),
                     ],
-                    creationflags=subprocess.CREATE_NO_WINDOW,
+                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,

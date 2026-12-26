@@ -4,6 +4,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
+    io::Write,
+    path::PathBuf,
     process::{Command, Stdio},
     time::Duration,
 };
@@ -29,6 +31,8 @@ pub struct Status {
     pub plan: Option<String>,
     #[serde(default)]
     pub groups: Vec<QuotaGroup>,
+    #[serde(default)]
+    pub quota_note: Option<String>,
     #[serde(default)]
     pub credits: Option<String>,
     #[serde(default)]
@@ -107,6 +111,7 @@ impl Status {
             identity: None,
             plan: None,
             groups: Vec::new(),
+            quota_note: None,
             credits: None,
             reset_credits: 0,
             resets: Vec::new(),
@@ -257,6 +262,44 @@ impl Status {
             }
         }
     }
+
+    fn read_opencode_go_usage(&mut self, result: &Value) -> bool {
+        let Some(usage) = result.get("usage").and_then(Value::as_object) else {
+            return false;
+        };
+        let windows: Vec<_> = [
+            ("rolling", "5 小时"),
+            ("weekly", "每周"),
+            ("monthly", "每月"),
+        ]
+        .into_iter()
+        .filter_map(|(key, label)| {
+            let entry = usage.get(key)?;
+            let used = entry.get("percent").and_then(Value::as_f64).or_else(|| {
+                (entry.get("status").and_then(Value::as_str) == Some("rate-limited"))
+                    .then_some(100.0)
+            })?;
+            Some(Quota {
+                label: label.into(),
+                remaining: (100.0 - used).clamp(0.0, 100.0) as f32,
+                resets_at: entry
+                    .get("resetsAt")
+                    .and_then(Value::as_str)
+                    .and_then(|time| time.parse::<DateTime<Utc>>().ok()),
+            })
+        })
+        .collect();
+        if windows.is_empty() {
+            return false;
+        }
+        self.plan = Some("OpenCode Go".into());
+        self.quota_note = None;
+        self.groups.push(QuotaGroup {
+            name: "OpenCode Go".into(),
+            windows,
+        });
+        true
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -284,7 +327,7 @@ pub fn npm_package_name(agent: Agent) -> Option<&'static str> {
     match agent {
         Agent::AntigravityChat => None,
         Agent::CodexChat => Some("@openai/codex"),
-        Agent::OpenCodeChat => Some("opencode-ai"),
+        Agent::OpenCodeChat => Some(command::OPENCODE_NPM_PACKAGE),
         Agent::CodeBuddyChat => Some("@tencent-ai/codebuddy-code"),
         Agent::PiChat => Some(command::PI_NPM_PACKAGE),
     }
@@ -305,7 +348,7 @@ pub fn local_version(agent: Agent) -> Option<String> {
             probe_cli_version(command::command(&installed.path))
         }
         Agent::CodexChat => {
-            if command::executable("codex.exe").is_ok() {
+            if command::external_executable("codex.exe").is_ok() {
                 command::codex_command().ok().and_then(probe_cli_version)
             } else {
                 command::codex_npm_prefix()
@@ -317,7 +360,7 @@ pub fn local_version(agent: Agent) -> Option<String> {
             }
         }
         Agent::OpenCodeChat => {
-            if command::executable("opencode.exe").is_ok() {
+            if command::external_executable("opencode.exe").is_ok() {
                 command::opencode_command().ok().and_then(probe_cli_version)
             } else {
                 command::opencode_npm_prefix()
@@ -329,7 +372,7 @@ pub fn local_version(agent: Agent) -> Option<String> {
             }
         }
         Agent::CodeBuddyChat => {
-            if command::executable("codebuddy.exe").is_ok() {
+            if command::external_executable("codebuddy.exe").is_ok() {
                 command::codebuddy_command()
                     .ok()
                     .and_then(probe_cli_version)
@@ -347,7 +390,7 @@ pub fn local_version(agent: Agent) -> Option<String> {
             }
         }
         Agent::PiChat => {
-            if command::executable("pi.exe").is_ok() {
+            if command::external_executable("pi.exe").is_ok() {
                 command::pi_command().ok().and_then(probe_cli_version)
             } else {
                 command::pi_npm_prefix()
@@ -374,7 +417,7 @@ pub fn check_latest_version(agent: Agent) -> Result<String> {
 pub fn status(agent: Agent) -> Status {
     match agent {
         Agent::CodexChat => {
-            let installation = if command::executable("codex.exe").is_ok() {
+            let installation = if command::external_executable("codex.exe").is_ok() {
                 Installation::External
             } else if command::codex_command().is_ok() {
                 Installation::Managed
@@ -393,6 +436,10 @@ pub fn status(agent: Agent) -> Status {
                 return Status::new(Installation::Missing);
             };
             let mut status = Status::new(Installation::Managed);
+            #[cfg(target_os = "macos")]
+            if !installed.managed {
+                status.installation = Installation::External;
+            }
             let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -460,18 +507,22 @@ pub fn perform(agent: Agent, action: Action) -> Result<()> {
         (Agent::AntigravityChat, Action::Update) => antigravity::update(),
         (Agent::AntigravityChat, Action::Uninstall) => antigravity::uninstall(),
         (Agent::OpenCodeChat, Action::Install) => {
-            npm_package("install", &command::npm_global_prefix()?, "opencode-ai")
+            let prefix = command::npm_global_prefix()?;
+            remove_legacy_package_if_present(&prefix, command::OPENCODE_LEGACY_NPM_PACKAGE);
+            npm_package("install", &prefix, command::OPENCODE_NPM_PACKAGE)
         }
         (Agent::OpenCodeChat, Action::Update) => update_npm_provider(
             agent,
             "opencode.exe",
             command::opencode_npm_prefix().ok(),
-            "opencode-ai",
-            None,
+            command::OPENCODE_NPM_PACKAGE,
+            Some(command::OPENCODE_LEGACY_NPM_PACKAGE),
         ),
-        (Agent::OpenCodeChat, Action::Uninstall) => {
-            npm_package("uninstall", &command::opencode_npm_prefix()?, "opencode-ai")
-        }
+        (Agent::OpenCodeChat, Action::Uninstall) => uninstall_npm_provider(
+            &command::opencode_npm_prefix()?,
+            command::OPENCODE_NPM_PACKAGE,
+            Some(command::OPENCODE_LEGACY_NPM_PACKAGE),
+        ),
         (Agent::CodeBuddyChat, Action::Install) => npm_package(
             "install",
             &command::npm_global_prefix()?,
@@ -491,7 +542,7 @@ pub fn perform(agent: Agent, action: Action) -> Result<()> {
         ),
         (Agent::PiChat, Action::Install) => {
             let prefix = command::npm_global_prefix()?;
-            remove_legacy_pi_if_present(&prefix);
+            remove_legacy_package_if_present(&prefix, command::PI_LEGACY_NPM_PACKAGE);
             npm_package("install", &prefix, command::PI_NPM_PACKAGE)
         }
         (Agent::PiChat, Action::Update) => update_npm_provider(
@@ -501,21 +552,11 @@ pub fn perform(agent: Agent, action: Action) -> Result<()> {
             command::PI_NPM_PACKAGE,
             Some(command::PI_LEGACY_NPM_PACKAGE),
         ),
-        (Agent::PiChat, Action::Uninstall) => {
-            let prefix = command::pi_npm_prefix()?;
-            let mut removed = false;
-            for pkg in [command::PI_NPM_PACKAGE, command::PI_LEGACY_NPM_PACKAGE] {
-                let dir = prefix.join("node_modules").join(pkg);
-                if dir.exists() {
-                    npm_package("uninstall", &prefix, pkg)?;
-                    removed = true;
-                }
-            }
-            if !removed {
-                npm_package("uninstall", &prefix, command::PI_NPM_PACKAGE)?;
-            }
-            Ok(())
-        }
+        (Agent::PiChat, Action::Uninstall) => uninstall_npm_provider(
+            &command::pi_npm_prefix()?,
+            command::PI_NPM_PACKAGE,
+            Some(command::PI_LEGACY_NPM_PACKAGE),
+        ),
         (Agent::CodexChat, Action::Login | Action::Logout) => {
             authenticate(&mut command::codex_command()?, action)
         }
@@ -544,13 +585,40 @@ pub fn perform(agent: Agent, action: Action) -> Result<()> {
     }
 }
 
-fn remove_legacy_pi_if_present(prefix: &std::path::Path) {
-    let legacy_dir = prefix
-        .join("node_modules")
-        .join(command::PI_LEGACY_NPM_PACKAGE);
-    if legacy_dir.exists() {
-        let _ = npm_package("uninstall", prefix, command::PI_LEGACY_NPM_PACKAGE);
+fn npm_package_installed_in_prefix(prefix: &std::path::Path, package: &str) -> bool {
+    #[cfg(windows)]
+    {
+        prefix.join("node_modules").join(package).exists()
     }
+    #[cfg(not(windows))]
+    {
+        prefix.join("lib/node_modules").join(package).exists()
+            || prefix.join("node_modules").join(package).exists()
+    }
+}
+
+fn remove_legacy_package_if_present(prefix: &std::path::Path, legacy_package: &str) {
+    if npm_package_installed_in_prefix(prefix, legacy_package) {
+        let _ = npm_package("uninstall", prefix, legacy_package);
+    }
+}
+
+fn uninstall_npm_provider(
+    prefix: &std::path::Path,
+    package: &str,
+    legacy_package: Option<&str>,
+) -> Result<()> {
+    let mut removed = false;
+    for pkg in std::iter::once(package).chain(legacy_package) {
+        if npm_package_installed_in_prefix(prefix, pkg) {
+            npm_package("uninstall", prefix, pkg)?;
+            removed = true;
+        }
+    }
+    if !removed {
+        npm_package("uninstall", prefix, package)?;
+    }
+    Ok(())
 }
 
 fn update_npm_provider(
@@ -561,7 +629,7 @@ fn update_npm_provider(
     legacy_package: Option<&str>,
 ) -> Result<()> {
     ensure!(
-        command::executable(external_exe).is_err(),
+        command::external_executable(external_exe).is_err(),
         "检测到外部安装的 {} CLI，请通过原安装渠道更新",
         agent.name()
     );
@@ -570,10 +638,7 @@ fn update_npm_provider(
         None => command::npm_global_prefix()?,
     };
     if let Some(legacy) = legacy_package {
-        let legacy_dir = prefix.join("node_modules").join(legacy);
-        if legacy_dir.exists() {
-            let _ = npm_package("uninstall", &prefix, legacy);
-        }
+        remove_legacy_package_if_present(&prefix, legacy);
     }
     let spec = format!("{package}@latest");
     npm_package("install", &prefix, &spec)
@@ -685,8 +750,299 @@ fn count_opencode_auth_providers(auth_json: &Value) -> usize {
         .unwrap_or(0)
 }
 
+const OPENCODE_GO_USAGE_URL: &str = "https://opencode.ai/inference/go/v1/usage";
+const OPENCODE_GO_ONLY_HINT: &str = "仅 OpenCode Go 订阅支持官方额度查询";
+const OPENCODE_NO_GO_SUBSCRIPTION_HINT: &str =
+    "当前账号未开通 OpenCode Go 订阅（仅 Go 订阅支持官方额度查询）";
+const OPENCODE_UNAUTHENTICATED_HINT: &str = "OpenCode 凭据已失效，请重新登录";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OpenCodeCredential {
+    token: String,
+    identity: Option<Identity>,
+    is_go_specific: bool,
+    active: bool,
+}
+
+#[derive(Debug, PartialEq)]
+enum OpenCodeGoUsageOutcome {
+    Loaded(Value),
+    NoSubscription,
+    Unauthorized,
+    TransientFailure,
+}
+
+fn non_empty_str<'a>(value: &'a Value, pointer: &str) -> Option<&'a str> {
+    value
+        .pointer(pointer)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn is_opencode_integration(id: &str) -> bool {
+    id.eq_ignore_ascii_case("opencode") || id.eq_ignore_ascii_case("opencode-go")
+}
+
+fn parse_opencode_auth_export(export_json: &Value) -> (Vec<OpenCodeCredential>, usize) {
+    let entries: Vec<&Value> = match export_json {
+        Value::Array(items) => items.iter().collect(),
+        Value::Object(map) if !map.is_empty() => vec![export_json],
+        _ => return (Vec::new(), 0),
+    };
+    let mut stored_count = 0usize;
+    let mut creds = Vec::new();
+    for entry in entries {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        if obj.is_empty() {
+            continue;
+        }
+        stored_count += 1;
+        let Some(integration) =
+            non_empty_str(entry, "/integrationID").or_else(|| non_empty_str(entry, "/provider"))
+        else {
+            continue;
+        };
+        if !is_opencode_integration(integration) {
+            continue;
+        }
+        let Some(token) = non_empty_str(entry, "/value/key")
+            .or_else(|| non_empty_str(entry, "/value/access"))
+            .or_else(|| non_empty_str(entry, "/key"))
+            .or_else(|| non_empty_str(entry, "/access"))
+        else {
+            continue;
+        };
+        let identity = non_empty_str(entry, "/value/metadata/email")
+            .map(|email| Identity::Email(email.to_owned()))
+            .or_else(|| {
+                non_empty_str(entry, "/value/metadata/orgName")
+                    .or_else(|| non_empty_str(entry, "/label"))
+                    .map(|label| Identity::Label(label.to_owned()))
+            });
+        creds.push(OpenCodeCredential {
+            token: token.to_owned(),
+            identity,
+            is_go_specific: integration.eq_ignore_ascii_case("opencode-go"),
+            active: entry
+                .get("active")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        });
+    }
+    creds.sort_by_key(|cred| (!cred.is_go_specific, !cred.active));
+    (creds, stored_count)
+}
+
+fn parse_opencode_legacy_auth_json(auth_json: &Value) -> (Vec<OpenCodeCredential>, usize) {
+    let total = count_opencode_auth_providers(auth_json);
+    let Some(obj) = auth_json.as_object() else {
+        return (Vec::new(), total);
+    };
+    let mut creds = Vec::new();
+    for (provider, value) in obj {
+        if !is_opencode_integration(provider) {
+            continue;
+        }
+        let Some(token) = non_empty_str(value, "/key")
+            .or_else(|| non_empty_str(value, "/access"))
+            .or_else(|| non_empty_str(value, "/token"))
+        else {
+            continue;
+        };
+        let identity = non_empty_str(value, "/email")
+            .or_else(|| non_empty_str(value, "/metadata/email"))
+            .map(|email| Identity::Email(email.to_owned()))
+            .or_else(|| {
+                let kind = non_empty_str(value, "/type");
+                if kind == Some("api") {
+                    Some(Identity::ApiKey)
+                } else {
+                    None
+                }
+            });
+        creds.push(OpenCodeCredential {
+            token: token.to_owned(),
+            identity,
+            is_go_specific: provider.eq_ignore_ascii_case("opencode-go"),
+            active: true,
+        });
+    }
+    creds.sort_by_key(|cred| !cred.is_go_specific);
+    (creds, total)
+}
+
+fn count_opencode_auth_list_connections(list_json: &Value) -> usize {
+    list_json
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter(|item| {
+                    item.get("connections")
+                        .and_then(Value::as_array)
+                        .is_some_and(|conns| !conns.is_empty())
+                })
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+fn opencode_data_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
+        && !xdg.trim().is_empty()
+    {
+        dirs.push(PathBuf::from(xdg).join("opencode"));
+    }
+    if let Some(home) = std::env::home_dir() {
+        dirs.push(home.join(".local/share/opencode"));
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA").map(PathBuf::from) {
+        dirs.push(appdata.join("opencode"));
+    }
+    dirs
+}
+
+fn run_opencode_cli_json(args: &[&str], timeout_secs: u64) -> Option<Value> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
+    let run_once = |cmd_args: &[&str]| -> Option<std::process::Output> {
+        let mut cmd = command::opencode_command().ok()?;
+        cmd.args(cmd_args);
+        let mut async_cmd = tokio::process::Command::from(cmd);
+        async_cmd.stdin(Stdio::null()).kill_on_drop(true);
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(timeout_secs), async_cmd.output())
+                .await
+                .ok()?
+                .ok()
+        })
+    };
+    let mut standalone_args = args.to_vec();
+    standalone_args.push("--standalone");
+    let output = match run_once(&standalone_args) {
+        Some(out) if out.status.success() => out,
+        _ => {
+            let fallback = run_once(args)?;
+            if !fallback.status.success() {
+                return None;
+            }
+            fallback
+        }
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    serde_json::from_str(trimmed).ok()
+}
+
+fn curl_config_escape(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace(['\r', '\n'], "")
+}
+
+fn split_curl_http_status(raw: &str) -> (&str, u16) {
+    if let Some((body, tail)) = raw.rsplit_once("\n__YI_HTTP_STATUS__:") {
+        let code = tail.trim().parse::<u16>().unwrap_or(0);
+        (body, code)
+    } else {
+        (raw, 0)
+    }
+}
+
+fn classify_opencode_go_usage_response(status_code: u16, body: &str) -> OpenCodeGoUsageOutcome {
+    match status_code {
+        200 => match serde_json::from_str::<Value>(body) {
+            Ok(json) if json.get("usage").and_then(Value::as_object).is_some() => {
+                OpenCodeGoUsageOutcome::Loaded(json)
+            }
+            _ => OpenCodeGoUsageOutcome::TransientFailure,
+        },
+        401 => OpenCodeGoUsageOutcome::Unauthorized,
+        403 => OpenCodeGoUsageOutcome::NoSubscription,
+        _ => OpenCodeGoUsageOutcome::TransientFailure,
+    }
+}
+
+fn fetch_opencode_go_usage(token: &str) -> OpenCodeGoUsageOutcome {
+    #[cfg(windows)]
+    let Some(curl) = std::env::var_os("SystemRoot")
+        .map(|root| PathBuf::from(root).join("System32/curl.exe"))
+        .filter(|path| path.is_file())
+    else {
+        return OpenCodeGoUsageOutcome::TransientFailure;
+    };
+    #[cfg(target_os = "macos")]
+    let curl = PathBuf::from("/usr/bin/curl");
+    #[cfg(target_os = "macos")]
+    if !curl.is_file() {
+        return OpenCodeGoUsageOutcome::TransientFailure;
+    }
+
+    let stdin_cfg = format!(
+        "url = \"{}\"\nheader = \"Accept: application/json\"\nheader = \"Authorization: Bearer {}\"\n",
+        curl_config_escape(OPENCODE_GO_USAGE_URL),
+        curl_config_escape(token)
+    );
+    let Ok(mut child) = command::command(&curl)
+        .args([
+            "--disable",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--silent",
+            "--show-error",
+            "--location",
+            "--connect-timeout",
+            "8",
+            "--max-time",
+            "12",
+            "--write-out",
+            "\n__YI_HTTP_STATUS__:%{http_code}",
+            "-K",
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    else {
+        return OpenCodeGoUsageOutcome::TransientFailure;
+    };
+    if let Some(mut stdin) = child.stdin.take()
+        && stdin.write_all(stdin_cfg.as_bytes()).is_err()
+    {
+        return OpenCodeGoUsageOutcome::TransientFailure;
+    }
+    let Ok(output) = child.wait_with_output() else {
+        return OpenCodeGoUsageOutcome::TransientFailure;
+    };
+    if !output.status.success() {
+        return OpenCodeGoUsageOutcome::TransientFailure;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let (body, status_code) = split_curl_http_status(&stdout);
+    classify_opencode_go_usage_response(status_code, body)
+}
+
+fn push_unique_opencode_cred(creds: &mut Vec<OpenCodeCredential>, cred: OpenCodeCredential) {
+    if !creds.iter().any(|existing| existing.token == cred.token) {
+        creds.push(cred);
+    }
+}
+
 fn probe_opencode() -> Status {
-    let installation = if command::executable("opencode.exe").is_ok() {
+    let installation = if command::external_executable("opencode.exe").is_ok() {
         Installation::External
     } else if command::opencode_command().is_ok() {
         Installation::Managed
@@ -695,25 +1051,100 @@ fn probe_opencode() -> Status {
     };
     let mut status = Status::new(installation);
     status.version = local_version(Agent::OpenCodeChat);
-    let home = std::env::var_os("USERPROFILE").map(std::path::PathBuf::from);
-    let appdata = std::env::var_os("APPDATA").map(std::path::PathBuf::from);
-    let auth_candidates = [
-        home.as_ref()
-            .map(|h| h.join(".local/share/opencode/auth.json")),
-        appdata.as_ref().map(|a| a.join("opencode/auth.json")),
-    ];
-    let configured_count = auth_candidates
-        .into_iter()
-        .flatten()
-        .find_map(|path| command::read_json::<Value>(&path).ok())
-        .map(|json| count_opencode_auth_providers(&json))
-        .unwrap_or(0);
-    if configured_count > 0 {
+
+    let mut opencode_creds: Vec<OpenCodeCredential> = Vec::new();
+    let mut stored_provider_count = 0usize;
+
+    if let Some(exported) = run_opencode_cli_json(&["auth", "export"], 8) {
+        let (creds, count) = parse_opencode_auth_export(&exported);
+        stored_provider_count = stored_provider_count.max(count);
+        for cred in creds {
+            push_unique_opencode_cred(&mut opencode_creds, cred);
+        }
+    }
+
+    for dir in opencode_data_dirs() {
+        if let Ok(json) = command::read_json::<Value>(&dir.join("auth.json")) {
+            let (creds, count) = parse_opencode_legacy_auth_json(&json);
+            stored_provider_count = stored_provider_count.max(count);
+            for cred in creds {
+                push_unique_opencode_cred(&mut opencode_creds, cred);
+            }
+            break;
+        }
+    }
+
+    for env_key in ["OPENCODE_API_KEY", "OPENCODE_ZEN_API_KEY"] {
+        if let Ok(val) = std::env::var(env_key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                push_unique_opencode_cred(
+                    &mut opencode_creds,
+                    OpenCodeCredential {
+                        token: trimmed.to_owned(),
+                        identity: Some(Identity::ApiKey),
+                        is_go_specific: false,
+                        active: false,
+                    },
+                );
+            }
+        }
+    }
+
+    if !opencode_creds.is_empty() {
+        status.signed_in = Some(true);
+        status.identity = opencode_creds
+            .iter()
+            .find_map(|cred| cred.identity.clone())
+            .or_else(|| Some(Identity::Label("OpenCode".into())));
+
+        let mut saw_no_subscription = false;
+        let mut saw_unauthorized = false;
+        let mut saw_transient = false;
+
+        for cred in &opencode_creds {
+            match fetch_opencode_go_usage(&cred.token) {
+                OpenCodeGoUsageOutcome::Loaded(usage) => {
+                    if status.read_opencode_go_usage(&usage) {
+                        if let Some(identity) = &cred.identity {
+                            status.identity = Some(identity.clone());
+                        }
+                        return status;
+                    }
+                    saw_transient = true;
+                }
+                OpenCodeGoUsageOutcome::NoSubscription => {
+                    saw_no_subscription = true;
+                }
+                OpenCodeGoUsageOutcome::Unauthorized => {
+                    saw_unauthorized = true;
+                }
+                OpenCodeGoUsageOutcome::TransientFailure => {
+                    saw_transient = true;
+                }
+            }
+        }
+
+        if !saw_transient {
+            if saw_no_subscription {
+                status.quota_note = Some(OPENCODE_NO_GO_SUBSCRIPTION_HINT.into());
+            } else if saw_unauthorized {
+                status.quota_note = Some(OPENCODE_UNAUTHENTICATED_HINT.into());
+            }
+        }
+        return status;
+    }
+
+    if stored_provider_count > 0 {
         status.signed_in = Some(true);
         status.identity = Some(Identity::Label(format!(
-            "已配置 {configured_count} 个模型认证"
+            "已配置 {stored_provider_count} 个模型认证"
         )));
-    } else if [
+        status.quota_note = Some(OPENCODE_GO_ONLY_HINT.into());
+        return status;
+    }
+
+    if [
         "OPENAI_API_KEY",
         "ANTHROPIC_API_KEY",
         "GEMINI_API_KEY",
@@ -725,9 +1156,21 @@ fn probe_opencode() -> Status {
     {
         status.signed_in = Some(true);
         status.identity = Some(Identity::ApiKey);
-    } else {
-        status.signed_in = Some(false);
+        status.quota_note = Some(OPENCODE_GO_ONLY_HINT.into());
+        return status;
     }
+
+    if let Some(list_json) = run_opencode_cli_json(&["auth", "list", "--format", "json"], 8) {
+        let count = count_opencode_auth_list_connections(&list_json);
+        if count > 0 {
+            status.signed_in = Some(true);
+            status.identity = Some(Identity::Label(format!("已配置 {count} 个模型认证")));
+            status.quota_note = Some(OPENCODE_GO_ONLY_HINT.into());
+            return status;
+        }
+    }
+
+    status.signed_in = Some(false);
     status
 }
 
@@ -806,16 +1249,44 @@ fn parse_codebuddy_auth_info(json: &Value, now_ms: i64) -> Option<String> {
     }
 }
 
+// The CLI can retain a rejected access token even with a valid refresh timestamp.
+static REJECTED_CODEBUDDY_TOKEN: std::sync::Mutex<Option<[u8; 32]>> = std::sync::Mutex::new(None);
+
+fn codebuddy_token_id(json: &Value) -> Option<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let token = json.pointer("/auth/accessToken")?.as_str()?.trim();
+    Some(Sha256::digest(token.as_bytes()).into())
+}
+
+pub(crate) fn reject_codebuddy_token() {
+    let Some(dir) = std::env::var_os("LOCALAPPDATA") else {
+        return;
+    };
+    let path = PathBuf::from(dir)
+        .join("CodeBuddyExtension/Data/Public/auth")
+        .join(format!("{}.info", codebuddy_auth_id()));
+    if let Ok(json) = command::read_json::<Value>(&path)
+        && let Some(id) = codebuddy_token_id(&json)
+    {
+        *REJECTED_CODEBUDDY_TOKEN.lock().unwrap() = Some(id);
+    }
+}
+
 fn read_codebuddy_auth_file(path: &std::path::Path) -> Option<String> {
     if !path.is_file() || codebuddy_logout_marker(path).exists() {
         return None;
     }
     let json = command::read_json::<Value>(path).ok()?;
+    if codebuddy_token_id(&json)
+        .is_some_and(|id| *REJECTED_CODEBUDDY_TOKEN.lock().unwrap() == Some(id))
+    {
+        return None;
+    }
     parse_codebuddy_auth_info(&json, Utc::now().timestamp_millis())
 }
 
 fn probe_codebuddy() -> Status {
-    let installation = if command::executable("codebuddy.exe").is_ok() {
+    let installation = if command::external_executable("codebuddy.exe").is_ok() {
         Installation::External
     } else if command::codebuddy_command().is_ok() {
         Installation::Managed
@@ -842,28 +1313,7 @@ fn probe_codebuddy() -> Status {
             return status;
         }
     }
-    let home = std::env::var_os("USERPROFILE").map(std::path::PathBuf::from);
-    let has_legacy_auth = home.as_ref().is_some_and(|h| {
-        let dir = h.join(".codebuddy");
-        [
-            "auth.json",
-            "credentials.json",
-            "session.json",
-            "token.json",
-        ]
-        .iter()
-        .any(|name| {
-            std::fs::metadata(dir.join(name))
-                .map(|m| m.len() > 2)
-                .unwrap_or(false)
-        })
-    });
-    if has_legacy_auth {
-        status.signed_in = Some(true);
-        status.identity = Some(Identity::Label("已配置本地凭据".into()));
-    } else {
-        status.signed_in = Some(false);
-    }
+    status.signed_in = Some(false);
     status
 }
 
@@ -873,7 +1323,7 @@ pub(crate) fn pi_agent_dir() -> Option<std::path::PathBuf> {
     {
         return Some(std::path::PathBuf::from(dir));
     }
-    std::env::var_os("USERPROFILE").map(|h| std::path::PathBuf::from(h).join(".pi/agent"))
+    std::env::home_dir().map(|home| home.join(".pi/agent"))
 }
 
 fn count_pi_custom_providers(models_json: &Value) -> usize {
@@ -909,7 +1359,7 @@ fn has_pi_env_api_key() -> bool {
 }
 
 fn probe_pi() -> Status {
-    let installation = if command::executable("pi.exe").is_ok() {
+    let installation = if command::external_executable("pi.exe").is_ok() {
         Installation::External
     } else if command::pi_command().is_ok() {
         Installation::Managed
@@ -942,6 +1392,31 @@ fn probe_pi() -> Status {
         status.signed_in = Some(false);
     }
     status
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AuthSnapshot {
+    pub signed_in: Option<bool>,
+    pub modified: Option<std::time::SystemTime>,
+}
+
+pub(crate) fn supports_auth_watch(agent: Agent) -> bool {
+    matches!(
+        agent,
+        Agent::CodeBuddyChat | Agent::OpenCodeChat | Agent::PiChat
+    )
+}
+
+pub(crate) fn auth_watch_key(agent: Agent) -> Option<String> {
+    (agent == Agent::CodeBuddyChat).then(codebuddy_auth_id)
+}
+
+pub(crate) fn auth_snapshot(agent: Agent, watch_key: Option<&str>) -> AuthSnapshot {
+    let (signed_in, modified) = fast_auth_snapshot(agent, watch_key);
+    AuthSnapshot {
+        signed_in,
+        modified,
+    }
 }
 
 fn fast_auth_snapshot(
@@ -977,40 +1452,65 @@ fn fast_auth_snapshot(
             (Some(false), None)
         }
         Agent::OpenCodeChat => {
-            let home = std::env::var_os("USERPROFILE").map(std::path::PathBuf::from);
-            let appdata = std::env::var_os("APPDATA").map(std::path::PathBuf::from);
-            let candidates = [
-                home.as_ref()
-                    .map(|h| h.join(".local/share/opencode/auth.json")),
-                appdata.as_ref().map(|a| a.join("opencode/auth.json")),
-            ];
-            for path in candidates.into_iter().flatten() {
-                if let Ok(json) = command::read_json::<Value>(&path) {
-                    let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+            for dir in opencode_data_dirs() {
+                let auth_path = dir.join("auth.json");
+                if let Ok(json) = command::read_json::<Value>(&auth_path) {
+                    let mtime = std::fs::metadata(&auth_path)
+                        .and_then(|m| m.modified())
+                        .ok();
                     let signed = count_opencode_auth_providers(&json) > 0;
                     return (Some(signed), mtime);
                 }
+                let db_path = dir.join("opencode.db");
+                let wal_path = dir.join("opencode.db-wal");
+                let db_mtime = std::fs::metadata(&db_path).and_then(|m| m.modified()).ok();
+                let wal_mtime = std::fs::metadata(&wal_path).and_then(|m| m.modified()).ok();
+                if let Some(mtime) = match (db_mtime, wal_mtime) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                } {
+                    return (Some(true), Some(mtime));
+                }
             }
-            (Some(false), None)
+            let has_env = [
+                "OPENCODE_API_KEY",
+                "OPENCODE_ZEN_API_KEY",
+                "OPENAI_API_KEY",
+                "ANTHROPIC_API_KEY",
+                "GEMINI_API_KEY",
+                "DEEPSEEK_API_KEY",
+                "OPENROUTER_API_KEY",
+            ]
+            .iter()
+            .any(|key| std::env::var(key).is_ok_and(|val| !val.trim().is_empty()));
+            (Some(has_env), None)
         }
         Agent::PiChat => {
             if let Some(dir) = pi_agent_dir() {
                 let auth_path = dir.join("auth.json");
+                let models_path = dir.join("models.json");
                 let auth_mtime = std::fs::metadata(&auth_path)
                     .and_then(|m| m.modified())
                     .ok();
+                let models_mtime = std::fs::metadata(&models_path)
+                    .and_then(|m| m.modified())
+                    .ok();
+                let mtime = match (auth_mtime, models_mtime) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
                 let auth_count = command::read_json::<Value>(&auth_path)
                     .ok()
                     .map(|json| count_opencode_auth_providers(&json))
                     .unwrap_or(0);
-                let custom_count = command::read_json::<Value>(&dir.join("models.json"))
+                let custom_count = command::read_json::<Value>(&models_path)
                     .ok()
                     .map(|json| count_pi_custom_providers(&json))
                     .unwrap_or(0);
                 if auth_count + custom_count > 0 || has_pi_env_api_key() {
-                    return (Some(true), auth_mtime);
+                    return (Some(true), mtime);
                 }
-                return (Some(false), auth_mtime);
+                return (Some(false), mtime);
             }
             (Some(has_pi_env_api_key()), None)
         }
@@ -1223,6 +1723,11 @@ mod tests {
 
     #[test]
     fn extracts_cli_version_and_counts_opencode_auth_providers() {
+        assert_eq!(npm_package_name(Agent::OpenCodeChat), Some("@opencode/cli"));
+        assert_eq!(
+            extract_version_label("opencode v2.6.7\n").as_deref(),
+            Some("v2.6.7")
+        );
         assert_eq!(
             extract_version_label("opencode 1.19.6\n").as_deref(),
             Some("v1.19.6")
@@ -1242,9 +1747,12 @@ mod tests {
         assert_eq!(count_opencode_auth_providers(&auth), 2);
         assert!(Agent::AntigravityChat.supports_quota());
         assert!(Agent::CodexChat.supports_quota());
-        assert!(!Agent::OpenCodeChat.supports_quota());
+        assert!(Agent::OpenCodeChat.supports_quota());
         assert!(!Agent::CodeBuddyChat.supports_quota());
         assert!(!Agent::PiChat.supports_quota());
+        assert!(Agent::AntigravityChat.uses_browser_login());
+        assert!(Agent::CodexChat.uses_browser_login());
+        assert!(!Agent::OpenCodeChat.uses_browser_login());
 
         let pi_models = json!({
             "providers": {
@@ -1337,9 +1845,151 @@ mod tests {
         std::fs::write(&auth_file, serde_json::to_vec(&nick_only).unwrap()).unwrap();
         assert_eq!(read_codebuddy_auth_file(&auth_file).as_deref(), Some("Bob"));
 
+        *REJECTED_CODEBUDDY_TOKEN.lock().unwrap() = codebuddy_token_id(&nick_only);
+        assert_eq!(read_codebuddy_auth_file(&auth_file), None);
+        let mut renewed = nick_only.clone();
+        renewed["auth"]["accessToken"] = json!("renewed");
+        std::fs::write(&auth_file, renewed.to_string()).unwrap();
+        assert_eq!(read_codebuddy_auth_file(&auth_file).as_deref(), Some("Bob"));
         std::fs::write(codebuddy_logout_marker(&auth_file), b"logout").unwrap();
         assert_eq!(read_codebuddy_auth_file(&auth_file), None);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn opencode_go_usage_parses_rolling_weekly_and_monthly_windows() {
+        let mut status = Status::new(Installation::External);
+        let payload = json!({
+            "usage": {
+                "rolling": {
+                    "status": "ok",
+                    "percent": 30,
+                    "resetsAt": "2026-11-21T15:00:00.000Z"
+                },
+                "weekly": {
+                    "status": "rate-limited",
+                    "percent": 100,
+                    "resetsAt": "2026-11-23T00:00:00.000Z"
+                },
+                "monthly": {
+                    "status": "ok",
+                    "percent": 50,
+                    "resetsAt": "2026-12-01T00:00:00.000Z"
+                }
+            }
+        });
+        assert!(status.read_opencode_go_usage(&payload));
+        assert_eq!(status.plan.as_deref(), Some("OpenCode Go"));
+        assert!(status.quota_note.is_none());
+        assert_eq!(status.groups.len(), 1);
+        assert_eq!(status.groups[0].name, "OpenCode Go");
+        let windows = &status.groups[0].windows;
+        assert_eq!(windows.len(), 3);
+        assert_eq!(windows[0].label, "5 小时");
+        assert_eq!(windows[0].remaining, 70.);
+        assert!(windows[0].resets_at.is_some());
+        assert_eq!(windows[1].label, "每周");
+        assert_eq!(windows[1].remaining, 0.);
+        assert_eq!(windows[2].label, "每月");
+        assert_eq!(windows[2].remaining, 50.);
+
+        // Rate-limited without explicit percent still maps to 0% remaining.
+        let mut limited = Status::new(Installation::Managed);
+        assert!(limited.read_opencode_go_usage(&json!({
+            "usage": { "rolling": { "status": "rate-limited" } }
+        })));
+        assert_eq!(limited.groups[0].windows[0].remaining, 0.);
+    }
+
+    #[test]
+    fn opencode_credentials_and_http_responses_parse_cleanly() {
+        let single_export = json!({
+            "id": "cred_1",
+            "integrationID": "opencode",
+            "label": "Personal",
+            "active": true,
+            "value": {
+                "type": "oauth",
+                "access": "st_token_123",
+                "metadata": {
+                    "email": "dev@example.com",
+                    "orgName": "Personal"
+                }
+            }
+        });
+        let (creds, count) = parse_opencode_auth_export(&single_export);
+        assert_eq!(count, 1);
+        assert_eq!(creds.len(), 1);
+        assert_eq!(creds[0].token, "st_token_123");
+        assert_eq!(
+            creds[0].identity,
+            Some(Identity::Email("dev@example.com".into()))
+        );
+
+        let multi_export = json!([
+            {
+                "integrationID": "anthropic",
+                "active": true,
+                "value": { "type": "api", "key": "sk-ant-1" }
+            },
+            {
+                "integrationID": "opencode",
+                "label": "Personal",
+                "active": true,
+                "value": { "type": "oauth", "access": "st_personal" }
+            },
+            {
+                "integrationID": "opencode-go",
+                "label": "Go Team",
+                "active": true,
+                "value": { "type": "api", "key": "oc_sk_go" }
+            }
+        ]);
+        let (creds, count) = parse_opencode_auth_export(&multi_export);
+        assert_eq!(count, 3);
+        assert_eq!(creds.len(), 2);
+        // opencode-go takes precedence over general opencode credential.
+        assert_eq!(creds[0].token, "oc_sk_go");
+        assert_eq!(creds[1].token, "st_personal");
+
+        let legacy = json!({
+            "anthropic": {"type": "api", "key": "sk-ant"},
+            "opencode": {"type": "api", "key": "oc_sk_legacy"},
+            "opencode-go": {"type": "api", "key": "oc_sk_legacy_go"}
+        });
+        let (legacy_creds, legacy_count) = parse_opencode_legacy_auth_json(&legacy);
+        assert_eq!(legacy_count, 3);
+        assert_eq!(legacy_creds[0].token, "oc_sk_legacy_go");
+        assert_eq!(legacy_creds[1].token, "oc_sk_legacy");
+
+        let list = json!([
+            {"id": "deepseek", "connections": [{"type": "env", "name": "DEEPSEEK_API_KEY"}]},
+            {"id": "empty", "connections": []}
+        ]);
+        assert_eq!(count_opencode_auth_list_connections(&list), 1);
+
+        assert!(matches!(
+            classify_opencode_go_usage_response(
+                200,
+                r#"{"usage":{"rolling":{"status":"ok","percent":12}}}"#
+            ),
+            OpenCodeGoUsageOutcome::Loaded(_)
+        ));
+        assert_eq!(
+            classify_opencode_go_usage_response(
+                403,
+                r#"{"type":"error","error":{"type":"EntitlementError","message":"No Go"}}"#
+            ),
+            OpenCodeGoUsageOutcome::NoSubscription
+        );
+        assert_eq!(
+            classify_opencode_go_usage_response(401, r#"{"type":"error"}"#),
+            OpenCodeGoUsageOutcome::Unauthorized
+        );
+        assert_eq!(
+            classify_opencode_go_usage_response(503, ""),
+            OpenCodeGoUsageOutcome::TransientFailure
+        );
     }
 }

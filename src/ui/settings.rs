@@ -1,4 +1,8 @@
 use super::*;
+use crate::session_settings::ProviderPreferences;
+pub(super) use crate::session_settings::{
+    ChatDefaults, DefaultThoughtLevel, match_full_access_choice, provider_config_key,
+};
 use crate::shells::{DetectedShell, TerminalShell};
 use agent_client_protocol::v1::schema::{
     SessionConfigKind, SessionConfigOptionCategory, SessionConfigSelectOption,
@@ -13,12 +17,16 @@ use gpui::component::{
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, io::Write, path::Path};
 
+#[cfg(windows)]
+mod antigravity_accounts;
 mod mobile;
 mod pi_relays;
 mod providers;
 mod updates;
+#[cfg(windows)]
+use antigravity_accounts::AntigravityAccountsState;
 use pi_relays::PiRelaysState;
-use providers::{ProviderCard, ProviderPreferences, ProviderTerminalPane};
+use providers::{ProviderCard, ProviderTerminalPane};
 use updates::UpdateState;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -51,8 +59,8 @@ impl SendKey {
 
     pub(super) fn newline_hint(self) -> &'static str {
         match self {
-            Self::Enter => "按 Shift+Enter 换行。",
-            Self::ControlEnter => "按 Enter 换行。",
+            Self::Enter => "Shift+Enter 换行",
+            Self::ControlEnter => "Enter 换行",
         }
     }
 }
@@ -91,7 +99,7 @@ impl Default for General {
     fn default() -> Self {
         Self {
             send_key: SendKey::default(),
-            compact_mode: false,
+            compact_mode: cfg!(target_os = "macos"),
             escape_stops_agent: false,
             auto_clean_merged_workspaces: false,
             terminal_shell: TerminalShell::default(),
@@ -130,8 +138,6 @@ impl Default for SidebarWidths {
     }
 }
 
-pub(super) use crate::store::DefaultThoughtLevel;
-
 impl DefaultThoughtLevel {
     pub(super) const ALL: [Self; 7] = [
         Self::Auto,
@@ -152,95 +158,6 @@ impl DefaultThoughtLevel {
             Self::Medium => "中",
             Self::High => "高",
             Self::XHigh => "极高",
-        }
-    }
-
-    pub(super) fn match_choice(
-        self,
-        choices: &[SessionConfigSelectOption],
-    ) -> Option<SessionConfigValueId> {
-        let candidates: &[&str] = match self {
-            Self::Auto => return None,
-            Self::None => &["none", "off", "disabled", "minimal", "low"],
-            Self::Minimal => &["minimal", "low", "none"],
-            Self::Low => &["low", "minimal", "medium"],
-            Self::Medium => &["medium", "default", "high", "low"],
-            Self::High => &["high", "xhigh", "max", "medium"],
-            Self::XHigh => &["xhigh", "max", "ultra", "high"],
-        };
-        for target in candidates {
-            if let Some(choice) = choices
-                .iter()
-                .find(|choice| choice.value.0.eq_ignore_ascii_case(target))
-            {
-                return Some(choice.value.clone());
-            }
-        }
-        None
-    }
-}
-
-pub(super) fn provider_config_key(agent: Agent) -> &'static str {
-    match agent {
-        Agent::AntigravityChat => "antigravity",
-        Agent::CodexChat => "codex",
-        Agent::OpenCodeChat => "opencode",
-        Agent::CodeBuddyChat => "codebuddy",
-        Agent::PiChat => "pi",
-    }
-}
-
-pub(super) fn match_full_access_choice(
-    choices: &[SessionConfigSelectOption],
-) -> Option<SessionConfigValueId> {
-    const CANDIDATES: &[&str] = &[
-        "full-access",
-        "full_access",
-        "bypasspermissions",
-        "bypass_permissions",
-        "bypass",
-        "yolo",
-        "auto",
-    ];
-    for target in CANDIDATES {
-        if let Some(choice) = choices
-            .iter()
-            .find(|choice| choice.value.0.eq_ignore_ascii_case(target))
-        {
-            return Some(choice.value.clone());
-        }
-    }
-    None
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-pub(super) struct ChatDefaults {
-    #[serde(default)]
-    pub default_full_access: bool,
-    #[serde(default)]
-    pub default_thought_level: DefaultThoughtLevel,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub default_models: BTreeMap<String, String>,
-}
-
-impl ChatDefaults {
-    pub(super) fn default_model(&self, agent: Agent) -> Option<&str> {
-        self.default_models
-            .get(provider_config_key(agent))
-            .map(String::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-    }
-
-    pub(super) fn set_default_model(&mut self, agent: Agent, value: Option<String>) {
-        let key = provider_config_key(agent).to_owned();
-        match value.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()) {
-            Some(v) => {
-                self.default_models.insert(key, v);
-            }
-            None => {
-                self.default_models.remove(&key);
-            }
         }
     }
 }
@@ -294,6 +211,8 @@ pub(super) struct Settings {
     provider_cards: [ProviderCard; Agent::ALL.len()],
     selected_provider: Agent,
     pub(in crate::ui) provider_terminal: ProviderTerminalPane,
+    #[cfg(windows)]
+    antigravity_accounts: AntigravityAccountsState,
     pi_relays: PiRelaysState,
     updates: UpdateState,
     pub(super) codex_models_probing: bool,
@@ -309,6 +228,13 @@ pub(super) struct Settings {
 }
 
 impl Settings {
+    fn account_busy(&self) -> bool {
+        #[cfg(windows)]
+        return self.antigravity_accounts.is_busy();
+        #[cfg(unix)]
+        false
+    }
+
     pub(super) fn new(dir: &std::path::Path, w: &mut Window, cx: &mut Context<Workspace>) -> Self {
         let file = dir.join("settings.json");
         let (preferences, error) = match Preferences::load(&file) {
@@ -386,6 +312,8 @@ impl Settings {
         appearance.apply(w, cx);
         let updates = UpdateState::new(updates, w, cx);
         let provider_terminal = ProviderTerminalPane::new(w, cx);
+        #[cfg(windows)]
+        let antigravity_accounts = AntigravityAccountsState::load_from(dir);
         Self {
             page: Page::Appearance,
             open: false,
@@ -397,6 +325,8 @@ impl Settings {
             provider_cards: Default::default(),
             selected_provider: Agent::AntigravityChat,
             provider_terminal,
+            #[cfg(windows)]
+            antigravity_accounts,
             pi_relays: PiRelaysState::default(),
             updates,
             codex_models_probing: false,
@@ -758,16 +688,7 @@ impl Workspace {
         self.settings.open = true;
         self.settings.focus.focus(w, cx);
         if self.settings.page == Page::Providers {
-            self.reload_pi_relays();
-            self.refresh_providers(cx);
-            if self.settings.selected_provider == Agent::CodexChat
-                && !self
-                    .ui_state
-                    .known_models
-                    .contains_key(provider_config_key(Agent::CodexChat))
-            {
-                self.probe_codex_models(cx);
-            }
+            self.on_enter_providers_page(cx);
         } else if self.settings.page == Page::General && !self.settings.shells_scanned {
             self.scan_terminal_shells(cx);
         }
@@ -780,6 +701,19 @@ impl Workspace {
 
     pub(super) fn open_providers_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.open_settings(Some(Page::Providers), w, cx);
+    }
+
+    pub(super) fn open_provider_login(
+        &mut self,
+        agent: Agent,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if agent == Agent::CodeBuddyChat {
+            self.settings.selected_provider = agent;
+            self.open_providers_settings(w, cx);
+        }
+        self.request_provider_action(agent, crate::providers::Action::Login, w, cx);
     }
 
     pub(super) fn open_about_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -801,6 +735,8 @@ impl Workspace {
     pub(super) fn settings_page(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         use gpui::assets::IconName;
         let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
+        let toast_progress =
+            self.toast_animation_progress("settings-notice-toast-spring", window, cx);
         col()
             .size_full()
             .bg(self.settings.appearance.window_backdrop(cx))
@@ -837,128 +773,129 @@ impl Workspace {
                     .pb(px(PANEL_GAP))
                     .gap(px(PANEL_GAP))
                     .child(
-                        col()
-                            .w(px(204.))
-                            .flex_shrink_0()
-                            .p_3()
-                            .gap_1()
-                            .rounded(PANE_RADIUS)
-                            .border_1()
-                            .border_color(surfaces.edge)
-                            .shadow(Surfaces::pane_shadow(cx))
-                            .bg(surfaces.sidebar)
-                            .children(
-                                [
-                                    (Page::General, "通用", IconName::Settings),
-                                    (Page::Appearance, "外观", IconName::Palette),
-                                    (Page::Notifications, "通知", IconName::Bell),
-                                    (Page::Providers, "供应商", IconName::Cable),
-                                    (Page::Mobile, "移动端", IconName::Smartphone),
-                                    (Page::Shortcuts, "快捷键", IconName::Keyboard),
-                                    (Page::About, "关于", IconName::Info),
-                                ]
-                                .into_iter()
-                                .enumerate()
-                                .map(|(i, (page, name, icon))| {
-                                    let active = self.settings.page == page;
-                                    Button::new(("settings-menu", i))
-                                        .ghost()
-                                        .w_full()
-                                        .px_3()
-                                        .h(px(38.))
-                                        .rounded(px(10.))
-                                        .cursor_pointer()
-                                        .border_1()
-                                        .border_color(if active {
-                                            surfaces.accent_edge
-                                        } else {
-                                            transparent_black()
-                                        })
-                                        .when(active, |b| {
-                                            b.bg(surfaces.tint).font_weight(FontWeight::MEDIUM)
-                                        })
-                                        .icon(Icon::new(icon).text_color(if active {
-                                            cx.theme().ring
-                                        } else {
-                                            surfaces.sub
-                                        }))
-                                        .accessibility_label(name)
-                                        .child(
-                                            row()
-                                                .flex_1()
-                                                .justify_between()
-                                                .gap_2()
-                                                .child(div().flex_1().child(name))
-                                                .when(
-                                                    (page == Page::About
-                                                        && self.has_available_update())
-                                                        || (page == Page::Providers
-                                                            && self.has_provider_update()),
-                                                    |r| {
-                                                        r.child(
-                                                            div()
-                                                                .size(px(6.))
-                                                                .rounded_full()
-                                                                .flex_shrink_0()
-                                                                .bg(cx.theme().ring),
-                                                        )
-                                                    },
-                                                ),
-                                        )
-                                        .on_click(cx.listener(move |s, _, _, cx| {
-                                            if page != Page::Providers {
-                                                s.close_provider_terminal(true, None, cx);
-                                            }
-                                            s.settings.page = page;
-                                            if page == Page::Providers {
-                                                s.reload_pi_relays();
-                                                s.refresh_providers(cx);
-                                                if s.settings.selected_provider == Agent::CodexChat
-                                                    && !s.ui_state.known_models.contains_key(
-                                                        provider_config_key(Agent::CodexChat),
+                        effects::glass_pane(
+                            col().w(px(204.)).flex_shrink_0(),
+                            "pane-frost-settings-nav",
+                            surfaces.sidebar,
+                            &surfaces,
+                            window,
+                            cx,
+                        )
+                        .p_3()
+                        .gap_1()
+                        .children(
+                            [
+                                (Page::General, "通用", IconName::Settings),
+                                (Page::Appearance, "外观", IconName::Palette),
+                                (Page::Notifications, "通知", IconName::Bell),
+                                (Page::Providers, "供应商", IconName::Cable),
+                                (Page::Mobile, "移动端", IconName::Smartphone),
+                                (Page::Shortcuts, "快捷键", IconName::Keyboard),
+                                (Page::About, "关于", IconName::Info),
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, (page, name, icon))| {
+                                let active = self.settings.page == page;
+                                Button::new(("settings-menu", i))
+                                    .ghost()
+                                    .w_full()
+                                    .px_3()
+                                    .h(px(38.))
+                                    .rounded(px(10.))
+                                    .cursor_pointer()
+                                    .border_1()
+                                    .border_color(if active {
+                                        surfaces.accent_edge
+                                    } else {
+                                        transparent_black()
+                                    })
+                                    .when(active, |b| {
+                                        b.bg(surfaces.tint).font_weight(FontWeight::MEDIUM)
+                                    })
+                                    .icon(Icon::new(icon).text_color(if active {
+                                        cx.theme().ring
+                                    } else {
+                                        surfaces.sub
+                                    }))
+                                    .accessibility_label(name)
+                                    .child(
+                                        row()
+                                            .flex_1()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(div().flex_1().child(name))
+                                            .when(
+                                                (page == Page::About
+                                                    && self.has_available_update())
+                                                    || (page == Page::Providers
+                                                        && self.has_provider_update()),
+                                                |r| {
+                                                    r.child(
+                                                        div()
+                                                            .size(px(6.))
+                                                            .rounded_full()
+                                                            .flex_shrink_0()
+                                                            .bg(cx.theme().ring),
                                                     )
-                                                {
-                                                    s.probe_codex_models(cx);
-                                                }
-                                            } else if page == Page::General
-                                                && !s.settings.shells_scanned
-                                            {
-                                                s.scan_terminal_shells(cx);
-                                            }
-                                            cx.notify();
-                                        }))
-                                }),
-                            ),
+                                                },
+                                            ),
+                                    )
+                                    .on_click(cx.listener(move |s, _, _, cx| {
+                                        if s.settings.page == page {
+                                            return;
+                                        }
+                                        if page != Page::Providers {
+                                            s.close_provider_terminal(true, None, cx);
+                                        }
+                                        s.settings.page = page;
+                                        if page == Page::Providers {
+                                            s.on_enter_providers_page(cx);
+                                        } else if page == Page::General
+                                            && !s.settings.shells_scanned
+                                        {
+                                            s.scan_terminal_shells(cx);
+                                        }
+                                        cx.notify();
+                                    }))
+                            }),
+                        )
+                        .child(effects::pane_glass_rim(cx)),
                     )
                     .child(
-                        col()
-                            .relative()
-                            .flex_1()
-                            .min_w_0()
-                            .rounded(PANE_RADIUS)
-                            .border_1()
-                            .border_color(surfaces.edge)
-                            .shadow(Surfaces::pane_shadow(cx))
-                            .overflow_hidden()
-                            .bg(surfaces.content)
-                            .child(
-                                scroll_edges::VerticalScroll::new(
-                                    col()
-                                        .id(("settings-content", self.settings.page as usize))
-                                        .p_6()
-                                        .child(match self.settings.page {
-                                            Page::General => self.general_options(cx),
-                                            Page::Appearance => self.appearance_options(cx),
-                                            Page::Notifications => self.notification_options(cx),
-                                            Page::Providers => self.provider_options(window, cx),
-                                            Page::Mobile => mobile::page(window, cx),
-                                            Page::Shortcuts => self.shortcuts_options(cx),
-                                            Page::About => self.about(cx),
-                                        }),
-                                )
-                                .flex_1(),
+                        effects::glass_pane(
+                            col().flex_1().min_w_0(),
+                            "pane-frost-settings-content",
+                            surfaces.content,
+                            &surfaces,
+                            window,
+                            cx,
+                        )
+                        .child(
+                            scroll_edges::VerticalScroll::new(
+                                col()
+                                    .id(("settings-content", self.settings.page as usize))
+                                    .p_6()
+                                    .child(match self.settings.page {
+                                        Page::General => self.general_options(cx),
+                                        Page::Appearance => self.appearance_options(cx),
+                                        Page::Notifications => self.notification_options(cx),
+                                        Page::Providers => self.provider_options(window, cx),
+                                        Page::Mobile => mobile::page(window, cx),
+                                        Page::Shortcuts => self.shortcuts_options(cx),
+                                        Page::About => self.about(cx),
+                                    }),
                             )
-                            .children(self.notification_toast(&surfaces, cx)),
+                            .flex_1(),
+                        )
+                        .children(self.notification_toast(
+                            &surfaces,
+                            notices::ToastPlacement::BottomRightPane,
+                            toast_progress,
+                            window,
+                            cx,
+                        ))
+                        .child(effects::pane_glass_rim(cx)),
                     ),
             )
     }
@@ -1023,35 +960,34 @@ impl Workspace {
             current_shell.label().to_owned()
         };
         let shell_subtitle = if scanning_shells && detected_shells.is_empty() {
-            "正在扫描本机已安装的终端程序…".to_owned()
-        } else if current_shell == TerminalShell::Auto {
-            match detected_shells.first() {
-                Some(best) => format!(
-                    "优先 PowerShell 7，当前将使用 {}（{}）；仅作用于新建或重启的终端。",
-                    best.name,
-                    best.path.display()
-                ),
-                None => {
-                    "优先使用 PowerShell 7，未安装时自动回退；仅作用于新建或重启的终端。".to_owned()
-                }
-            }
-        } else if let Some(found) = detected_shells.iter().find(|s| s.kind == current_shell) {
-            format!("{} · 仅作用于新建或重启的终端。", found.path.display())
-        } else if self.settings.shells_scanned {
+            "正在扫描本机终端…".to_owned()
+        } else if current_shell != TerminalShell::Auto
+            && self.settings.shells_scanned
+            && !detected_shells.iter().any(|s| s.kind == current_shell)
+        {
             match detected_shells.first() {
                 Some(fallback) => format!(
-                    "本机未检测到 {}，新建终端时将自动回退至 {}。",
+                    "未检测到 {}，将回退至 {}",
                     current_shell.label(),
                     fallback.name
                 ),
-                None => format!("本机未检测到 {}。", current_shell.label()),
+                None => format!("未检测到 {}", current_shell.label()),
             }
         } else {
-            "仅作用于新建或重启的终端。".to_owned()
+            String::new()
         };
         let weak_shell = cx.weak_entity();
         let shell_choices = detected_shells.clone();
-        let shell_tip = shell_button_label.clone();
+        let shell_tip = if current_shell == TerminalShell::Auto {
+            match detected_shells.first() {
+                Some(best) => format!("{}（{}）", best.name, best.path.display()),
+                None => shell_button_label.clone(),
+            }
+        } else if let Some(found) = detected_shells.iter().find(|s| s.kind == current_shell) {
+            format!("{}（{}）", found.name, found.path.display())
+        } else {
+            shell_button_label.clone()
+        };
         let terminal_shell_dropdown = Button::new("settings-terminal-shell")
             .min_w(px(176.))
             .max_w(px(240.))
@@ -1202,19 +1138,14 @@ impl Workspace {
                         cx,
                     ))
                     .child(
-                        option_row_with_hint("紧凑模式", "默认折叠思考过程和工具。", compact, cx)
+                        option_row_with_hint("紧凑模式", "默认折叠思考过程与工具", compact, cx)
                             .border_t_1()
                             .border_color(cx.theme().border),
                     )
                     .child(
-                        option_row_with_hint(
-                            "按 Escape 停止智能体",
-                            "未打开对话框或菜单时生效。",
-                            escape,
-                            cx,
-                        )
-                        .border_t_1()
-                        .border_color(cx.theme().border),
+                        option_row("按 Escape 停止智能体", escape)
+                            .border_t_1()
+                            .border_color(cx.theme().border),
                     )
                     .child(
                         option_row_with_hint(
@@ -1229,7 +1160,7 @@ impl Workspace {
                     .child(
                         option_row_with_hint(
                             "退出时保持终端后台运行",
-                            "关闭窗口或更新重启时保留仍在运行的终端进程，下次打开自动重连；手动关闭标签会立即结束进程。",
+                            "下次打开自动重连",
                             keep_terminals,
                             cx,
                         )
@@ -1239,7 +1170,7 @@ impl Workspace {
                     .child(
                         option_row_with_hint(
                             "自动清理已合并工作区",
-                            "开启后，当 Git 工作树工作区的分支已合并到主分支，且无未提交改动和运行中会话时，自动清理该工作区并在通知中心提醒。",
+                            "分支已合并且无未提交改动与活跃会话时自动清理",
                             auto_clean_merged,
                             cx,
                         )
@@ -1255,21 +1186,11 @@ impl Workspace {
                     .border_1()
                     .border_color(cx.theme().border)
                     .bg(Surfaces::new(cx).card)
-                    .child(option_row_with_hint(
-                        "默认「完全访问」权限",
-                        "新建会话自动切换为「完全访问」（若供应商无该档位则自动使用自动审批）；仅作用于新会话，不覆盖历史会话。",
-                        default_full_access,
-                        cx,
-                    ))
+                    .child(option_row("默认「完全访问」权限", default_full_access))
                     .child(
-                        option_row_with_hint(
-                            "默认思考程度",
-                            "新建会话自动应用该思考程度；若所选模型不支持此档位，将自动匹配最接近的可用档位。",
-                            thought_dropdown,
-                            cx,
-                        )
-                        .border_t_1()
-                        .border_color(cx.theme().border),
+                        option_row("默认思考程度", thought_dropdown)
+                            .border_t_1()
+                            .border_color(cx.theme().border),
                     ),
             )
             .when_some(self.settings.error.as_ref(), |d, err| {
@@ -1371,29 +1292,19 @@ impl Workspace {
                     .bg(Surfaces::new(cx).card)
                     .child(option_row_with_hint(
                         "后台桌面提醒",
-                        "窗口在后台时发送系统通知；前台切到其他会话时弹出应用内提醒。",
+                        "窗口在后台时发送系统通知",
                         desktop_notifications,
                         cx,
                     ))
                     .child(
-                        option_row_with_hint(
-                            "提醒提示音",
-                            "触发后台提醒时播放系统提示音。",
-                            notification_sound,
-                            cx,
-                        )
-                        .border_t_1()
-                        .border_color(cx.theme().border),
+                        option_row("提醒提示音", notification_sound)
+                            .border_t_1()
+                            .border_color(cx.theme().border),
                     )
                     .child(
-                        option_row_with_hint(
-                            "验证提醒效果",
-                            "立即触发一次应用内提醒并按当前设置播放提示音。",
-                            test_button,
-                            cx,
-                        )
-                        .border_t_1()
-                        .border_color(cx.theme().border),
+                        option_row("验证提醒效果", test_button)
+                            .border_t_1()
+                            .border_color(cx.theme().border),
                     ),
             )
             .child(hint("触发场景", cx).font_weight(FontWeight::SEMIBOLD))
@@ -1404,31 +1315,16 @@ impl Workspace {
                     .border_1()
                     .border_color(cx.theme().border)
                     .bg(Surfaces::new(cx).card)
-                    .child(option_row_with_hint(
-                        "本轮回复完成",
-                        "智能体在后台完成回复并进入空闲时提醒。",
-                        notify_complete,
-                        cx,
-                    ))
+                    .child(option_row("本轮回复完成", notify_complete))
                     .child(
-                        option_row_with_hint(
-                            "请求权限审批",
-                            "后台会话等待你批准命令或文件修改时提醒。",
-                            notify_approval,
-                            cx,
-                        )
-                        .border_t_1()
-                        .border_color(cx.theme().border),
+                        option_row("请求权限审批", notify_approval)
+                            .border_t_1()
+                            .border_color(cx.theme().border),
                     )
                     .child(
-                        option_row_with_hint(
-                            "出现提问卡片",
-                            "后台会话弹出需要你选择的交互问题时提醒。",
-                            notify_question,
-                            cx,
-                        )
-                        .border_t_1()
-                        .border_color(cx.theme().border),
+                        option_row("出现提问卡片", notify_question)
+                            .border_t_1()
+                            .border_color(cx.theme().border),
                     ),
             )
             .when_some(self.settings.error.as_ref(), |d, err| {
@@ -1584,6 +1480,8 @@ impl Workspace {
                             "字体",
                             div().w(px(226.)).child(
                                 Select::new(&self.settings.fonts)
+                                    .py_0()
+                                    .h(px(32.))
                                     .accessibility_label("界面字体")
                                     .placeholder("选择系统字体")
                                     .search_placeholder("搜索字体")
@@ -1594,17 +1492,17 @@ impl Workspace {
                         .border_color(cx.theme().border),
                     )
                     .child(
-                        option_row_with_hint(
+                        option_row(
                             "代码与终端字体",
-                            "用于终端、行内代码、代码块与文件差异视图，可设为「跟随全局字体」。",
                             div().w(px(226.)).child(
                                 Select::new(&self.settings.mono_fonts)
+                                    .py_0()
+                                    .h(px(32.))
                                     .accessibility_label("代码与终端字体")
                                     .placeholder("选择代码与终端字体")
                                     .search_placeholder("搜索字体")
                                     .menu_max_h(px(280.)),
                             ),
-                            cx,
                         )
                         .border_t_1()
                         .border_color(cx.theme().border),
@@ -1622,7 +1520,12 @@ impl Workspace {
 
     fn about(&self, cx: &Context<Self>) -> Div {
         let surfaces = Surfaces::new(cx);
-        let version = env!("CARGO_PKG_VERSION");
+        let version = yi_code::VERSION;
+        let platform = if cfg!(target_os = "macos") {
+            "macOS"
+        } else {
+            "Windows"
+        };
         col()
             .w_full()
             .max_w(px(720.))
@@ -1652,7 +1555,7 @@ impl Workspace {
                     .child(
                         option_row(
                             "平台",
-                            hint(format!("Windows · {}", std::env::consts::ARCH), cx).text_sm(),
+                            hint(format!("{platform} · {}", std::env::consts::ARCH), cx).text_sm(),
                         )
                         .border_t_1()
                         .border_color(cx.theme().border),
@@ -1660,7 +1563,7 @@ impl Workspace {
                     .child(
                         option_row(
                             "支持的运行时",
-                            hint("Codex、Antigravity、OpenCode、CodeBuddy、PowerShell", cx)
+                            hint("Codex、Antigravity、OpenCode、CodeBuddy、Pi、系统终端", cx)
                                 .text_sm(),
                         )
                         .border_t_1()
@@ -1684,6 +1587,10 @@ fn option_row_with_hint(
     control: impl IntoElement,
     cx: &App,
 ) -> Div {
+    let description = description.into();
+    if description.is_empty() {
+        return option_row(label, control);
+    }
     settings_row(
         col()
             .flex_1()

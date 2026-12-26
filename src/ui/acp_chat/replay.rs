@@ -34,13 +34,15 @@ const _: fn() = || {
 impl ReplayBuffer {
     pub(super) fn apply_update(&mut self, update: SessionUpdate) {
         if let SessionUpdate::UsageUpdate(update) = update {
+            let is_compact = transcript::last_turn_is_compact(&self.entries);
             self.usage.merge(acp::ContextUsage {
-                context_used: Some(update.used),
+                context_used: (!is_compact).then_some(update.used),
                 context_size: Some(update.size),
                 total: None,
                 last: None,
                 cost_amount: update.cost.as_ref().map(|cost| cost.amount),
                 cost_currency: update.cost.map(|cost| cost.currency),
+                pending_compact_refresh: is_compact,
             });
             return;
         }
@@ -111,14 +113,68 @@ impl ReplayBuffer {
                 }
             }
             SessionUpdate::AgentMessageChunk(chunk) => {
-                let text = content(chunk.content);
-                transcript::apply_message(
-                    &mut self.entries,
-                    true,
-                    RoleInChat::Agent,
-                    chunk.message_id.map(|id| id.0.to_string()),
-                    text,
-                );
+                let id = chunk.message_id.map(|id| id.0.to_string());
+                match chunk.content {
+                    ContentBlock::Image(image) => {
+                        if let Some((attachment, render)) =
+                            attachments::read_message_image(image.mime_type, image.data)
+                        {
+                            transcript::apply_message_image(
+                                &mut self.entries,
+                                RoleInChat::Agent,
+                                id,
+                                attachment,
+                                render,
+                            );
+                        } else {
+                            transcript::apply_message(
+                                &mut self.entries,
+                                true,
+                                RoleInChat::Agent,
+                                id,
+                                "［非文本内容］".into(),
+                            );
+                        }
+                    }
+                    ContentBlock::ResourceLink(link) => {
+                        let is_image_link = link
+                            .mime_type
+                            .as_deref()
+                            .is_some_and(|mime| mime.starts_with("image/"))
+                            || image::ImageFormat::from_path(&link.uri).is_ok();
+                        if is_image_link
+                            && let Ok(url) = url::Url::parse(&link.uri)
+                            && let Ok(path) = url.to_file_path()
+                            && let Some((attachment, render)) =
+                                attachments::load_message_image(&path)
+                        {
+                            transcript::apply_message_image(
+                                &mut self.entries,
+                                RoleInChat::Agent,
+                                id,
+                                attachment,
+                                render,
+                            );
+                        } else {
+                            transcript::apply_message(
+                                &mut self.entries,
+                                true,
+                                RoleInChat::Agent,
+                                id,
+                                content(ContentBlock::ResourceLink(link)),
+                            );
+                        }
+                    }
+                    other => {
+                        transcript::apply_message(
+                            &mut self.entries,
+                            true,
+                            RoleInChat::Agent,
+                            id,
+                            content(other),
+                        );
+                    }
+                }
             }
             SessionUpdate::AgentThoughtChunk(chunk) => {
                 transcript::apply_message(
@@ -194,6 +250,13 @@ impl ReplayBuffer {
             }
         }
         if restore == acp::Restore::Load {
+            transcript::insert_silent_compact_completions(&mut self.entries);
+            if agent != Agent::CodexChat
+                && agent != Agent::PiChat
+                && transcript::last_turn_is_compact(&self.entries)
+            {
+                self.usage.mark_compacted_pending_refresh();
+            }
             if agent != Agent::CodexChat {
                 transcript::mark_history_replies(&mut self.entries);
                 self.reply_keys = ReplyKeys::antigravity();
@@ -225,5 +288,62 @@ impl ReplayBuffer {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_client_protocol::v1::schema::{ContentChunk, SessionId, TextContent, UsageUpdate};
+    use std::path::PathBuf;
+
+    #[test]
+    fn replay_ignores_compaction_checkpoint_usage_until_next_turn() {
+        let mut buf = ReplayBuffer::default();
+        buf.apply_update(SessionUpdate::UserMessageChunk(ContentChunk::new(
+            ContentBlock::Text(TextContent::new("先前的提问")),
+        )));
+        buf.apply_update(SessionUpdate::AgentMessageChunk(ContentChunk::new(
+            ContentBlock::Text(TextContent::new("先前的回复")),
+        )));
+        buf.apply_update(SessionUpdate::UsageUpdate(UsageUpdate::new(
+            226_926, 1_048_576,
+        )));
+        assert_eq!(buf.usage.context_used, Some(226_926));
+        assert!(!buf.usage.pending_compact_refresh);
+
+        buf.apply_update(SessionUpdate::UserMessageChunk(ContentChunk::new(
+            ContentBlock::Text(TextContent::new("/compact")),
+        )));
+        buf.apply_update(SessionUpdate::UsageUpdate(UsageUpdate::new(
+            232_019, 1_048_576,
+        )));
+        assert_eq!(buf.usage.context_used, None);
+        assert_eq!(buf.usage.context_size, Some(1_048_576));
+        assert!(buf.usage.pending_compact_refresh);
+
+        let session = acp::SavedSession {
+            id: SessionId::new("s-compact"),
+            cwd: PathBuf::from("."),
+        };
+        buf.finalize_ready(
+            "slug",
+            &session,
+            acp::Restore::Load,
+            Agent::AntigravityChat,
+            None,
+        );
+        assert_eq!(buf.usage.context_used, None);
+        assert!(buf.usage.pending_compact_refresh);
+
+        // Next user turn after compaction restores exact usage.
+        buf.apply_update(SessionUpdate::UserMessageChunk(ContentChunk::new(
+            ContentBlock::Text(TextContent::new("压缩后继续")),
+        )));
+        buf.apply_update(SessionUpdate::UsageUpdate(UsageUpdate::new(
+            25_985, 1_048_576,
+        )));
+        assert_eq!(buf.usage.context_used, Some(25_985));
+        assert!(!buf.usage.pending_compact_refresh);
     }
 }

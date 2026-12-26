@@ -2,24 +2,25 @@
 //!
 //! Inspired by Obsidian Prism's optical horizon material: a low-profile,
 //! translucent frosted-mist surface with linear-space prismatic dispersion and
-//! smooth 3D perspective depth-of-field wave swells receding toward the horizon.
-//! All outer edges dissolve seamlessly into the pane without hard borders or
-//! aliased speckles.
+//! continuous volumetric swells receding smoothly from the bottom horizon.
+//! All outer edges dissolve seamlessly into the pane without hard borders,
+//! horizontal banding, or aliased speckles.
 //!
 //! While an agent turn is running, irregular FBM-driven swells and luminous
-//! crests surge organically across the 3D ground plane; at rest it settles
+//! breathing surge organically across the ground plane; at rest it settles
 //! into a quiet, shallow breathing haze.
 
 use super::*;
+use futures_util::FutureExt;
 use image::{Frame, RgbaImage};
-use std::sync::OnceLock;
 use std::time::Instant;
 
-/// Target height of the docked ground strip relative to the viewport, kept
-/// compact so it frames the composer without climbing into the transcript.
-const HEIGHT_FRACTION: f32 = 0.24;
-const MIN_HEIGHT_PX: f32 = 136.;
-const MAX_HEIGHT_PX: f32 = 216.;
+/// Target height of the docked ground dome relative to the viewport — tall
+/// enough for the elliptical glow to arch gracefully above the composer and
+/// live status row without getting flattened against the top edge.
+const HEIGHT_FRACTION: f32 = 0.34;
+const MIN_HEIGHT_PX: f32 = 190.;
+const MAX_HEIGHT_PX: f32 = 310.;
 
 /// Centered landing aura height relative to the viewport — generous enough to
 /// comfortably envelop the hero icon, title, bot pills, and composer with soft
@@ -28,32 +29,41 @@ const CENTER_HEIGHT_FRACTION: f32 = 0.72;
 const MIN_CENTER_HEIGHT_PX: f32 = 480.;
 const MAX_CENTER_HEIGHT_PX: f32 = 680.;
 
-/// Fixed internal optical buffer size, decoupled from pane bounds so resizing
-/// never triggers CPU rasterization or sprite-atlas uploads; hardware bilinear
-/// upscaling smooths this low-frequency (`CLOUD_STEP = 4`) mist seamlessly.
+/// The low-frequency mist is bilinearly upscaled to the current pane bounds.
 const FIXED_BUF_W: u32 = 320;
-const FIXED_BUF_H: u32 = 112;
-const RESIZE_SETTLE_MS: u64 = 120;
+const FIXED_BUF_H: u32 = 128;
 
 /// Coarse 2D grid divisor for smooth domain-warped volumetric mist & 3D waves.
 const CLOUD_STEP: usize = 4;
 
-/// Minimum interval between CPU texture updates while running vs. idle.
-const RUNNING_FRAME_MS: u64 = 33;
-const IDLE_FRAME_MS: u64 = 66;
-
 const TAU: f32 = std::f32::consts::TAU;
 
-/// Cached GPU texture state for the ambient floor, owned by `window.use_keyed_state`
-/// so old frames are immediately dropped from the GPUI sprite atlas on swap.
+/// One texture being displayed and at most one being rasterized. A slow worker
+/// can never queue stale frames or hold up input, layout or paint.
 #[derive(Default)]
 struct FloorCache {
     image: Option<Arc<RenderImage>>,
+    pending: Option<Task<Arc<RenderImage>>>,
     theme_key: Option<ThemeKey>,
-    rendered_params: Option<RenderedParams>,
-    last_draw: Option<Instant>,
-    last_width_px: Option<i32>,
-    last_resize_at: Option<Instant>,
+    requested: Option<RenderedParams>,
+    last_tick: Option<Instant>,
+    time: FloorTime,
+}
+
+/// Integrate the extra speed while running. Multiplying total uptime by the
+/// current energy would make a transition jump further the longer the app ran.
+#[derive(Clone, Copy, Default)]
+struct FloorTime {
+    elapsed: f64,
+    energized: f64,
+}
+
+impl FloorTime {
+    fn advance(&mut self, delta: Duration, energy: f32) {
+        let seconds = delta.as_secs_f64();
+        self.elapsed += seconds;
+        self.energized += seconds * f64::from(energy);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,17 +85,54 @@ impl ThemeKey {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RenderedParams {
     energy_q: u16,
-    center_q: u16,
+    sink_q: u16,
     aspect_q: u16,
 }
 
 impl RenderedParams {
-    fn new(energy: f32, center_mode: f32, aspect: f32) -> Self {
+    fn new(energy: f32, sink: f32, aspect: f32) -> Self {
         Self {
             energy_q: (energy.clamp(0., 1.) * 200.).round() as u16,
-            center_q: (center_mode.clamp(0., 1.) * 200.).round() as u16,
+            sink_q: (sink.clamp(0., 1.) * 200.).round() as u16,
             aspect_q: (aspect.clamp(1.6, 8.0) * 4.).round() as u16,
         }
+    }
+}
+
+/// Resolved vertical geometry of the mist box and how far the mist cloud has
+/// sunk past the pane's bottom edge (`0.0` = floating cleanly above or just
+/// touching the bottom edge with all four sides feathered; `1.0` = cloud center
+/// resting on the bottom edge in the docked horizon state).
+#[derive(Clone, Copy, Debug)]
+struct FloorLayout {
+    bottom: f32,
+    height: f32,
+    sink: f32,
+}
+
+fn compute_floor_layout(bottom_lift: f32, viewport_h: f32, t: f32) -> FloorLayout {
+    let t = t.clamp(0., 1.);
+    let docked_h = (viewport_h * HEIGHT_FRACTION).clamp(MIN_HEIGHT_PX, MAX_HEIGHT_PX);
+    let center_h =
+        (viewport_h * CENTER_HEIGHT_FRACTION).clamp(MIN_CENTER_HEIGHT_PX, MAX_CENTER_HEIGHT_PX);
+    let center_ry = center_h * 0.5;
+    // Center the landing aura around the midpoint of the composer + hero stack
+    // (`bottom_lift + 145px`) so it wraps generously above the hero icon and
+    // below the composer.
+    let center_bottom = (bottom_lift + 145. - center_ry).max(0.);
+    let center_cy = center_bottom + center_ry;
+
+    let cy = center_cy * t;
+    let ry = lerp(docked_h, center_ry, t);
+    let cloud_bottom = cy - ry;
+    let cloud_top = cy + ry;
+    let bottom = cloud_bottom.max(0.);
+    let height = (cloud_top - bottom).max(1.);
+    let sink = (1. - cy / ry.max(1.)).clamp(0., 1.);
+    FloorLayout {
+        bottom,
+        height,
+        sink,
     }
 }
 
@@ -93,9 +140,10 @@ impl RenderedParams {
 ///
 /// Uses the same `dock_spring` as the composer: in the initial empty/landing
 /// state (`p = 1`) it floats centered behind the hero and composer with all
-/// four edges softly feathered; once the first message is sent (`p -> 0`) it
-/// glides down in lockstep with the composer and settles into the low-profile
-/// 3D perspective floor along the bottom edge.
+/// four edges softly feathered; once the first message is sent (`p -> 0`) the
+/// unbroken mist cloud glides down with the composer, sinks naturally past the
+/// real bottom edge of the pane (never clipping mid-air), and only then
+/// settles into the low-profile optical horizon floor along the bottom edge.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn ambient_floor(
     id: impl Into<ElementId>,
@@ -110,70 +158,42 @@ pub(super) fn ambient_floor(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let anim_id: ElementId = id.into();
     let energy = energy.clamp(0., 1.);
-    let cache =
-        window.use_keyed_state("chat-ambient-floor-cache", cx, |_, _| FloorCache::default());
-    let docked_h = (viewport_h * HEIGHT_FRACTION).clamp(MIN_HEIGHT_PX, MAX_HEIGHT_PX);
-    let center_h =
-        (viewport_h * CENTER_HEIGHT_FRACTION).clamp(MIN_CENTER_HEIGHT_PX, MAX_CENTER_HEIGHT_PX);
-    // Center the landing aura around the midpoint of the composer + hero stack
-    // (`bottom_lift + 145px`) so it wraps generously above the hero icon and
-    // below the composer.
-    let center_bottom = (bottom_lift + 145. - center_h * 0.5).max(0.);
+    let cache = local_view(id, window, cx, |window, cx: &mut Context<FloorCache>| {
+        cx.observe_window_visibility(window, |state, visibility, _, cx| {
+            state.last_tick = None;
+            if visibility.is_visible() {
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.on_release_in(window, |state, window, _| {
+            if let Some(image) = state.image.take() {
+                let _ = window.drop_image(image);
+            }
+        })
+        .detach();
+        FloorCache::default()
+    });
 
     div()
         .absolute()
         .left_0()
         .right_0()
         .with_spring(spring_id, dock_spring, move |el, p| {
-            let t = p.clamp(0., 1.);
-            let cur_bottom = center_bottom * t;
-            let cur_h = lerp(docked_h, center_h, t);
-            let inner = div().size_full();
-            let cache_for_child = cache.clone();
-            let child = if animate {
-                let target_fps = if energy > 0.015 { 30. } else { 15. };
-                inner
-                    .with_animation(
-                        anim_id.clone(),
-                        Animation::new(Duration::from_secs(8))
-                            .repeat()
-                            .with_max_fps(target_fps),
-                        move |el, _| {
-                            el.child(floor_canvas(
-                                cache_for_child.clone(),
-                                accent,
-                                energy,
-                                dark,
-                                true,
-                                t,
-                            ))
-                        },
-                    )
-                    .into_any_element()
-            } else {
-                inner
-                    .child(floor_canvas(
-                        cache_for_child,
-                        accent,
-                        energy,
-                        dark,
-                        false,
-                        t,
-                    ))
-                    .into_any_element()
-            };
-            el.bottom(px(cur_bottom)).h(px(cur_h)).child(child)
+            let layout = compute_floor_layout(bottom_lift, viewport_h, p);
+            el.bottom(px(layout.bottom))
+                .h(px(layout.height))
+                .child(floor_canvas(
+                    cache,
+                    accent,
+                    energy,
+                    dark,
+                    animate,
+                    layout.sink,
+                ))
         })
         .into_any_element()
-}
-
-/// Monotonic seconds since first paint so noise fields drift smoothly without
-/// loop seams or jumps when `energy` transitions.
-fn clock() -> f32 {
-    static START: OnceLock<Instant> = OnceLock::new();
-    (START.get_or_init(Instant::now).elapsed().as_secs_f64() % 86_400.) as f32
 }
 
 fn floor_canvas(
@@ -182,21 +202,13 @@ fn floor_canvas(
     energy: f32,
     dark: bool,
     animate: bool,
-    center_mode: f32,
+    sink: f32,
 ) -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |bounds, _, window, cx| {
             paint_floor(
-                bounds,
-                &cache,
-                accent,
-                energy,
-                dark,
-                animate,
-                center_mode,
-                window,
-                cx,
+                bounds, &cache, accent, energy, dark, animate, sink, window, cx,
             );
         },
     )
@@ -211,7 +223,7 @@ fn paint_floor(
     energy: f32,
     dark: bool,
     animate: bool,
-    center_mode: f32,
+    sink: f32,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -221,60 +233,50 @@ fn paint_floor(
         return;
     }
 
-    let center_mode = center_mode.clamp(0., 1.);
-    let cur_w = w_px.round() as i32;
+    let sink = sink.clamp(0., 1.);
     let aspect = (w_px / h_px.max(1.)).clamp(1.6, 8.0);
     let theme_key = ThemeKey::new(dark, accent);
-    let params = RenderedParams::new(energy, center_mode, aspect);
+    let params = RenderedParams::new(energy, sink, aspect);
     let now = Instant::now();
-    let frame_gap = Duration::from_millis(if energy > 0.015 {
-        RUNNING_FRAME_MS
-    } else {
-        IDLE_FRAME_MS
-    });
-
-    let mut old_image: Option<Arc<RenderImage>> = None;
-    let image = cache.update(cx, |state, _| {
-        if state.last_width_px.is_some_and(|prev| prev != cur_w) {
-            state.last_resize_at = Some(now);
+    let image = cache.update(cx, |state, cx| {
+        if !window.is_visible() {
+            state.last_tick = None;
+            return state.image.clone();
         }
-        state.last_width_px = Some(cur_w);
-        let hard_miss = state.image.is_none() || state.theme_key != Some(theme_key);
-        let actively_resizing = state.last_resize_at.is_some_and(|t| {
-            now.saturating_duration_since(t) < Duration::from_millis(RESIZE_SETTLE_MS)
-        });
-        let params_dirty = state.rendered_params != Some(params);
-        let due = !actively_resizing
-            && (animate || params_dirty)
-            && state
-                .last_draw
-                .is_none_or(|prev| now.saturating_duration_since(prev) >= frame_gap);
-        if hard_miss || due {
-            let t = clock();
-            let next = render_floor_image(
-                FIXED_BUF_W,
-                FIXED_BUF_H,
-                w_px,
-                h_px,
-                accent,
-                energy,
-                dark,
-                center_mode,
-                t,
-            );
-            old_image = state.image.replace(next.clone());
+        if let Some(previous) = state.last_tick.take() {
+            state.time.advance(now - previous, energy);
+        }
+        if animate {
+            state.last_tick = Some(now);
+        }
+        if state.theme_key != Some(theme_key) {
+            state.pending = None;
+            state.requested = None;
             state.theme_key = Some(theme_key);
-            state.rendered_params = Some(params);
-            state.last_draw = Some(now);
-            next
-        } else {
-            state.image.clone().expect("cached floor image")
+            if let Some(old) = state.image.take() {
+                let _ = window.drop_image(old);
+            }
         }
+        if let Some(next) = state.pending.as_mut().and_then(FutureExt::now_or_never) {
+            state.pending = None;
+            if let Some(old) = state.image.replace(next) {
+                let _ = window.drop_image(old);
+            }
+        }
+        if state.pending.is_none() && (animate || state.requested != Some(params)) {
+            let time = state.time;
+            state.requested = Some(params);
+            state.pending = Some(cx.background_executor().spawn(async move {
+                render_floor_image(w_px, h_px, accent, energy, dark, sink, time)
+            }));
+        }
+        if state.pending.is_some() {
+            let id = cx.entity_id();
+            window.on_next_frame(move |_, cx| cx.notify(id));
+        }
+        state.image.clone()
     });
-
-    if let Some(old) = old_image {
-        let _ = window.drop_image(old);
-    }
+    let Some(image) = image else { return };
 
     // Inset the sampled sub-tile by ~2 texels on every side so DirectX's
     // bilinear sampler stays strictly inside our own tile and never bleeds
@@ -393,7 +395,7 @@ impl OpticalPalette {
     }
 
     fn eval_prism(&self, phase: f32) -> [f32; 3] {
-        let p = phase.rem_euclid(1.) * 4.;
+        let p = (phase - phase.floor()) * 4.;
         let i = (p.floor() as usize) & 3;
         let f = smoothstep01(p - p.floor());
         let a = self.prism[i];
@@ -407,20 +409,18 @@ impl OpticalPalette {
 }
 
 /// Rasterizes the optical horizon ground into a straight-alpha BGRA8 `RenderImage`.
-#[allow(clippy::too_many_arguments)]
 fn render_floor_image(
-    w: u32,
-    h: u32,
     logical_w: f32,
     logical_h: f32,
     accent: Hsla,
     energy: f32,
     dark: bool,
-    center_mode: f32,
-    t: f32,
+    sink: f32,
+    time: FloorTime,
 ) -> Arc<RenderImage> {
+    let (w, h) = (FIXED_BUF_W, FIXED_BUF_H);
     let pal = OpticalPalette::from_accent(accent, dark);
-    let bgra = rasterize_floor_bgra(w, h, logical_w, logical_h, pal, energy, center_mode, t);
+    let bgra = rasterize_floor_bgra(w, h, logical_w, logical_h, pal, energy, sink, time);
     let buffer = RgbaImage::from_raw(w, h, bgra).expect("valid floor BGRA buffer");
     Arc::new(RenderImage::new([Frame::new(buffer)]))
 }
@@ -431,8 +431,6 @@ struct ColumnWave {
     cu: f32,
     jut: f32,
     gust: f32,
-    turb: f32,
-    uv_x: f32,
     dx: f32,
     edge_x: f32,
     x_q: f32,
@@ -448,15 +446,17 @@ fn rasterize_floor_bgra(
     logical_h: f32,
     pal: OpticalPalette,
     energy: f32,
-    center_mode: f32,
-    t: f32,
+    sink: f32,
+    time: FloorTime,
 ) -> Vec<u8> {
+    let t = time.elapsed as f32;
+    let energized = time.energized as f32;
     let wu = w as usize;
     let hu = h as usize;
     let inv_w = 1. / w as f32;
     let inv_h = 1. / h as f32;
     let energy = energy.clamp(0., 1.);
-    let center_mode = center_mode.clamp(0., 1.);
+    let sink = sink.clamp(0., 1.);
     let dark = pal.dark;
 
     // Organic breathing curves:
@@ -497,7 +497,7 @@ fn rasterize_floor_bgra(
         let jut_calm = (w_a * 0.62 + w_b * 0.38) * 0.13
             + (fbm3(uv_x * 2.4 + calm_t * 0.20, calm_t * 0.14) - 0.5) * 0.18;
 
-        let (cu, jut, gust, turb) = if energy > 0.001 {
+        let (cu, jut, gust) = if energy > 0.001 {
             // Irregular multi-scale noise swells drifting in opposing directions.
             let n_big = fbm3(uv_x * 3.5 + run_t * 0.48, run_t * 0.40) - 0.5;
             let n_mid = fbm3(uv_x * 7.4 - run_t * 0.70, run_t * 0.54 + 4.3) - 0.5;
@@ -511,18 +511,15 @@ fn rasterize_floor_bgra(
                 lerp(cu_calm, cu_run, energy),
                 lerp(jut_calm, jut_run, energy),
                 lerp(0.25, g_env, energy),
-                turb_val * energy,
             )
         } else {
-            (cu_calm, jut_calm, 0.25, 0.)
+            (cu_calm, jut_calm, 0.25)
         };
 
         *slot = ColumnWave {
             cu,
             jut,
             gust,
-            turb,
-            uv_x,
             dx,
             edge_x,
             x_q,
@@ -531,91 +528,79 @@ fn rasterize_floor_bgra(
         };
     }
 
-    // 2. Coarse 2D grid for domain-warped volumetric mist & 3D perspective
-    //    ground-plane wave caustics. Every sample is low-frequency and
-    //    bilinearly interpolated, making dot blotches or aliasing impossible.
+    // 2. Coarse 2D grid for low-frequency, domain-warped volumetric mist and
+    //    prismatic hue drift. Vertically stretched so the glow flows as one
+    //    continuous sheet without horizontal striping or dark pockets.
     let mut cloud_n = vec![0_f32; cw * ch];
     let mut prism_n = vec![0_f32; cw * ch];
-    let mut plane_n = vec![0_f32; cw * ch];
     let aspect = (logical_w / logical_h.max(1.)).clamp(1.6, 8.0);
-    let flow_t = t * (0.14 + 0.26 * energy);
-    let plane_t = t * (0.22 + 0.62 * energy);
+    let flow_t = t * 0.14 + 0.26 * energized;
     for gy in 0..ch {
         let uv_y = (1. - (gy * CLOUD_STEP) as f32 * inv_h).clamp(0., 1.);
-        let py = (uv_y - 0.5) * 1.4;
-        // True perspective ground projection: compresses logarithmically into depth
-        // toward the center-top vanishing point.
-        let depth = 0.38 + uv_y * 1.95;
-        let wz = 1.65 * depth.ln();
+        let py = (uv_y - 0.5) * 0.62;
         for gx in 0..cw {
             let uv_x = ((gx * CLOUD_STEP) as f32 * inv_w).clamp(0., 1.);
-            let px = (uv_x - 0.5) * aspect * 0.55;
-            let wx = (uv_x - 0.5) * aspect * 0.42 * depth;
+            let px = (uv_x - 0.5) * aspect * 0.52;
 
-            let warp_x = fbm3(px * 1.65 + flow_t, py * 1.65) - 0.5;
-            let warp_y = fbm3(px * 1.65 + 3.1, py * 1.65 - flow_t * 0.85) - 0.5;
-            let qx = px + 0.24 * warp_x;
-            let qy = py + 0.24 * warp_y;
+            let warp_x = fbm3(px * 1.50 + flow_t, py * 1.20) - 0.5;
+            let warp_y = fbm3(px * 1.50 + 3.1, py * 1.20 - flow_t * 0.75) - 0.5;
+            let qx = px + 0.22 * warp_x;
+            let qy = py + 0.16 * warp_y;
 
             let idx = gy * cw + gx;
-            cloud_n[idx] = fbm3(qx * 2.5 + flow_t, qy * 2.5 + flow_t * 0.65);
-            prism_n[idx] = fbm3(qx * 1.7 + flow_t * 0.4, qy * 1.7 - flow_t * 0.55);
-            // Smooth 3D ground-plane luminous swell field in perspective space.
-            plane_n[idx] = fbm3(wx * 0.95 + plane_t * 0.35, wz * 1.25 - plane_t * 0.55);
+            cloud_n[idx] = fbm3(qx * 2.1 + flow_t, qy * 1.5 + flow_t * 0.45);
+            prism_n[idx] = fbm3(qx * 1.6 + flow_t * 0.4, qy * 1.2 - flow_t * 0.45);
         }
     }
 
     // 3. Per-pixel optical horizon synthesis (BGRA8 straight alpha).
     let mut out = vec![0_u8; wu * hu * 4];
-    let floor_weight = 1. - center_mode;
-    let reach = (0.42 + 0.24 * energy + breath_reach).max(0.24);
-    let inv_reach = 1. / reach;
+    // Keep the mist as a pure, unbroken oval cloud while floating (`sink == 0`)
+    // and as its rounded lower belly first sinks into the pane's bottom edge.
+    // Only blend in the horizon floor once the cloud's core is already settling
+    // onto the bottom edge (`sink > 0.45`), preventing any mid-air straight cut.
+    let floor_weight = smoothstep(0.45, 1.0, sink);
+    let ellipse_weight = 1. - floor_weight;
+    let denom = 2.0 - sink;
+    let ellipse_cy_uv = 0.96 * (1.0 - sink) / denom;
+    let ellipse_ry_uv = 0.92 / denom;
+    let dome_ry = (0.48 + 0.28 * energy + breath_reach * 0.85).clamp(0.30, 0.84);
     let stretch = 0.44 + 0.52 * energy;
     let presence_base = if dark {
-        0.44 + 0.50 * energy
+        0.46 + 0.52 * energy
     } else {
         0.34 + 0.36 * energy
     };
     let presence =
-        presence_base * breath_presence * lerp(1.0, if dark { 1.10 } else { 1.32 }, center_mode);
+        presence_base * breath_presence * lerp(1.0, if dark { 1.10 } else { 1.32 }, ellipse_weight);
     let e_prism = if dark {
         0.34 + 0.52 * energy
     } else {
         0.32 + 0.44 * energy
     };
     let breath_bloom = 1. + 0.34 * (run_breath - 0.35) * energy;
-    let wave_freq_z = 3.6;
-    let wave_scroll = t * (0.55 + 1.85 * energy);
     let dp_ox = (t * 1.7).fract() * 37.;
     let dp_oy = (t * 1.7).fract() * 19.;
 
     for py in 0..hu {
-        // Keep a 2-texel transparent margin at the top (and bottom when
-        // floating in centered mode) so bilinear sampling inside the sub-tile
-        // never produces a hairline at the boundary.
-        if py < 2 || (center_mode > 0.02 && py + 2 >= hu) {
+        // Keep a 2-texel transparent margin at the top and a 1-texel atlas
+        // guard on the very last row (never sampled thanks to the 2-texel
+        // sub-tile inset). When floating (`sink == 0`), the ellipse itself
+        // dissolves to 0 before `py = hu - 2` without any abrupt cutoff.
+        if py < 2 || py + 1 >= hu {
             continue;
         }
         let uv_y = 1. - (py as f32 + 0.5) * inv_h;
-        let y = uv_y * inv_reach;
-        let floor_top_cap = 1. - smoothstep(0.58, 0.98, uv_y);
-        let y_cut = y - 0.24 * stretch;
-        let floor_feather = (1. - smoothstep(0.92, 1.54, y_cut)) * floor_top_cap;
-        let ey = (uv_y - 0.48) / 0.46;
+        // Soft safety guard near the very top edge so even peak turbulent
+        // waves dissolve smoothly before reaching the box boundary.
+        let floor_top_guard = 1. - smoothstep(0.78, 0.96, uv_y);
+        let ey = (uv_y - ellipse_cy_uv) / ellipse_ry_uv;
         let ey2 = ey * ey;
-        let has_floor = floor_weight > 0.001 && floor_feather > 0.0005;
-        let has_ellipse = center_mode > 0.001 && ey2 < 1.0;
+        let has_floor = floor_weight > 0.001 && floor_top_guard > 0.0005;
+        let has_ellipse = ellipse_weight > 0.001 && ey2 < 1.0;
         if !has_floor && !has_ellipse {
             continue;
         }
-
-        let half_span = 0.50 - 0.11 * uv_y.powf(0.90);
-        let floor_sheen =
-            (-uv_y * 4.6).exp() * 0.18 * (0.40 + 0.60 * energy) * (1. - smoothstep(0.55, 1.25, y));
-        let depth = 0.38 + uv_y * 1.95;
-        let wz = 1.65 * depth.ln();
-        let dof_band =
-            smoothstep(0.0, 0.12, uv_y) * (1. - smoothstep(0.32, 0.80, uv_y)) * floor_weight;
 
         // Coarse bilinear row indices.
         let gy_f = py as f32 / CLOUD_STEP as f32;
@@ -626,15 +611,27 @@ fn rasterize_floor_bgra(
 
         let row_off = py * wu * 4;
         for (px, &col) in cols.iter().enumerate().take(wu.saturating_sub(2)).skip(2) {
+            // Shape the docked horizon glow as a true convex half-ellipse dome
+            // anchored at bottom-center (`dx = 0, uv_y = 0`) with organic wave
+            // modulation, so the upper crown arches gently above the composer
+            // instead of hitting a flat horizontal ceiling.
             let floor_contrib = if has_floor {
-                let x_env = (1. - smoothstep(half_span * 0.56, half_span, col.dx)) * col.edge_x;
-                if x_env > 0.0005 {
-                    let h_val = (y + stretch * col.jut).max(0.);
-                    ((0.74 * (-h_val * h_val * (2.65 + 0.65 * energy)).exp()
-                        + 0.26 * (-h_val * 2.15).exp())
-                        * (0.74 + 0.42 * col.cu)
-                        + floor_sheen)
-                        * x_env
+                let ex = col.dx / 0.49;
+                let ex2 = ex * ex;
+                if ex2 < 1.0 && col.edge_x > 0.0005 {
+                    let col_scale = (1.0 - 0.34 * stretch * col.jut).clamp(0.64, 1.48);
+                    let col_ry = (dome_ry * col_scale).clamp(0.28, 0.95);
+                    let dome_ey = uv_y / col_ry;
+                    let r2 = ex2 + dome_ey * dome_ey;
+                    if r2 < 1.0 {
+                        let r = r2.sqrt();
+                        (0.72 * (-r2 * (2.25 + 0.35 * energy)).exp() + 0.28 / (1.0 + 2.6 * r2))
+                            * (1. - smoothstep(0.42, 1.0, r))
+                            * (0.76 + 0.38 * col.cu)
+                            * col.edge_x
+                    } else {
+                        0.0
+                    }
                 } else {
                     0.0
                 }
@@ -643,8 +640,8 @@ fn rasterize_floor_bgra(
             };
 
             // True smooth convex oval halo when centered in the landing state
-            // (peak behind hero + composer, zero concave dark dips, dissolving
-            // smoothly to 0 before all four edges).
+            // and while gliding downward into the bottom edge (zero concave
+            // dark dips, dissolving smoothly to 0 before all outer edges).
             let ellipse_contrib = if has_ellipse {
                 let ex = col.dx / 0.47;
                 let r2 = ex * ex + ey2;
@@ -658,13 +655,13 @@ fn rasterize_floor_bgra(
                 0.0
             };
 
-            let glow = floor_contrib * floor_weight + ellipse_contrib * center_mode;
-            let outer_feather = floor_feather * floor_weight + center_mode;
-            if glow * outer_feather < 0.001 {
+            if floor_contrib * floor_top_guard * floor_weight + ellipse_contrib * ellipse_weight
+                < 0.001
+            {
                 continue;
             }
 
-            // Bilinear lookup of smooth domain-warped mist & perspective wave field.
+            // Bilinear lookup of smooth domain-warped mist & prismatic hue field.
             let n = bilerp(
                 cloud_n[crow0 + col.gx0],
                 cloud_n[crow0 + col.gx0 + 1],
@@ -682,63 +679,41 @@ fn rasterize_floor_bgra(
                 fy,
             );
 
-            // Broad, ultra-smooth 3D perspective wave caustics receding into
-            // depth (low-frequency continuous sheen, zero dots or sharp edges).
-            let (p_swell, depth_caustic) = if dof_band > 0.001 {
-                let p_swell = bilerp(
-                    plane_n[crow0 + col.gx0],
-                    plane_n[crow0 + col.gx0 + 1],
-                    plane_n[crow1 + col.gx0],
-                    plane_n[crow1 + col.gx0 + 1],
-                    col.fx,
-                    fy,
-                );
-                let wx = (col.uv_x - 0.5) * aspect * 0.42 * depth;
-                let wave_phase = wz * wave_freq_z - wave_scroll
-                    + 1.35 * (wx * 0.85 + 0.25 * t).sin()
-                    + (2.4 + 2.6 * energy) * (p_swell - 0.5)
-                    + col.turb * 1.4;
-                let s = 0.5 + 0.5 * wave_phase.sin();
-                let soft_crest = s * s * (0.82 + 0.18 * s);
-                let depth_caustic = soft_crest
-                    * smoothstep(0.28, 0.78, p_swell)
-                    * dof_band
-                    * (0.28 + 0.72 * energy);
-                (p_swell, depth_caustic)
+            // Keep density modulation subtle so the mist shimmers organically
+            // while remaining one continuous gradient without layered troughs.
+            let mist_mod = 0.90 + 0.18 * n;
+            let fd_floor_raw = if floor_contrib > 0.0 {
+                (1. - (-1.85 * floor_contrib * mist_mod).exp()) * 1.13
             } else {
-                (0.5, 0.0)
+                0.0
             };
-
-            // Modulate optical mist density gently: smooth & even inside the
-            // centered ellipse, richer cloud turbulence on the bottom floor.
-            let mist_mod = lerp(
-                0.74 + 0.44 * n + 0.22 * depth_caustic,
-                0.90 + 0.18 * n,
-                center_mode,
-            );
-            let fd_raw = (1. - (-1.85 * glow * mist_mod).exp()) * 1.13;
-            let hot = 0.68 * smoothstep(0.60, 1.0, fd_raw);
-            let fd = fd_raw * outer_feather;
+            let fd_ellipse = if ellipse_contrib > 0.0 {
+                (1. - (-1.85 * ellipse_contrib * mist_mod).exp()) * 1.13
+            } else {
+                0.0
+            };
+            let fd = fd_floor_raw * floor_top_guard * floor_weight + fd_ellipse * ellipse_weight;
             if fd <= 0.001 {
                 continue;
             }
+            let hot = 0.68
+                * (smoothstep(0.55, 1.0, fd_floor_raw) * floor_weight
+                    + smoothstep(0.55, 1.0, fd_ellipse) * ellipse_weight);
 
             // Optical base + prismatic dispersion colors (Obsidian Prism recipe).
-            let base_phase = col.x_q * 0.80 + t * 0.09 + 0.18 * pn;
-            let prism_phase = col.x_q * 0.90 - t * (0.09 + 0.08 * energy)
-                + 0.30 * pn
-                + 0.24 * y * floor_weight
-                + 0.14 * col.jut * floor_weight
-                + 0.12 * p_swell;
+            let base_phase = col.x_q * 0.80 + t * 0.09 + 0.16 * pn;
+            let prism_phase = col.x_q * 0.90 - (t * 0.09 + 0.08 * energized)
+                + 0.28 * pn
+                + 0.08 * uv_y * floor_weight
+                + 0.10 * col.jut * floor_weight;
             let base_col = pal.eval_base(base_phase);
             let prism_col = pal.eval_prism(prism_phase);
 
             let (mut rgb, out_alpha) = if dark {
                 let blended = lmix(base_col, prism_col, smoothstep01(e_prism));
-                let boost = (1.12
-                    + 0.26 * smoothstep(-0.22, 0.26, -col.jut) * col.gust * floor_weight
-                    + 0.28 * hot * (0.45 + 0.55 * energy)
-                    + 0.36 * depth_caustic)
+                let boost = (1.14
+                    + 0.24 * smoothstep(-0.22, 0.26, -col.jut) * col.gust * floor_weight
+                    + 0.30 * hot * (0.45 + 0.55 * energy))
                     * (0.94 + 0.24 * energy)
                     * breath_bloom;
                 let mut fl = [
@@ -754,22 +729,22 @@ fn rasterize_floor_bgra(
                     fl[1].max(0.).sqrt().clamp(0., 1.),
                     fl[2].max(0.).sqrt().clamp(0., 1.),
                 ];
-                // Subtle opalescent sheen along broad 3D perspective crests.
+                // Continuous pearlescent core lift (monotonically fades upward).
                 let rgb = lmix(
                     base_rgb,
                     pal.sheen,
-                    (depth_caustic * (0.28 + 0.14 * run_breath * energy)).clamp(0., 0.38),
+                    (hot * (0.18 + 0.14 * run_breath * energy)).clamp(0., 0.32),
                 );
                 let a = (fd * 0.66 * presence).clamp(0., 0.84);
                 (rgb, a)
             } else {
                 // Silky frosted-crystal light mode: pure airy tint with soft
-                // pearlescent wave-crest lift (no dark spots or dirty speckles).
+                // pearlescent core lift (no dark spots or horizontal banding).
                 let mix_w = ((0.40 + 0.44 * e_prism)
                     * (0.58 + 0.42 * smoothstep(-0.24, 0.28, -col.jut)))
                 .clamp(0., 0.88);
                 let ink = mix3(base_col, prism_col, mix_w);
-                let sheen_w = (depth_caustic * 0.34 + hot * 0.16).clamp(0., 0.42);
+                let sheen_w = (hot * (0.22 + 0.14 * energy)).clamp(0., 0.36);
                 let rgb = mix3(ink, pal.sheen, sheen_w);
                 let a = (fd * 0.54 * presence).clamp(0., 0.68);
                 (rgb, a)
@@ -868,26 +843,22 @@ fn hsl_to_rgb(h: f32, s: f32, l: f32) -> [f32; 3] {
 
 #[inline]
 fn hash2(x: f32, y: f32) -> f32 {
-    let mut px = (x * 123.34).fract();
-    let mut py = (y * 456.21).fract();
-    if px < 0. {
-        px += 1.;
-    }
-    if py < 0. {
-        py += 1.;
-    }
+    let x = x * 123.34;
+    let y = y * 456.21;
+    let mut px = x - x.floor();
+    let mut py = y - y.floor();
     let d = px * (px + 45.32) + py * (py + 45.32);
     px += d;
     py += d;
-    let v = (px * py).fract();
-    if v < 0. { v + 1. } else { v }
+    (px * py).fract()
 }
 
 /// Interleaved Gradient Noise (for silky 8-bit anti-banding dithering).
 #[inline]
 fn ign(x: f32, y: f32) -> f32 {
-    let inner = (x * 0.067_110_56 + y * 0.005_837_15).rem_euclid(1.);
-    (52.982_918 * inner).rem_euclid(1.)
+    // All dither coordinates are nonnegative, so a fractional part suffices.
+    let inner = (x * 0.067_110_56 + y * 0.005_837_15).fract();
+    (52.982_918 * inner).fract()
 }
 
 #[inline]
@@ -922,6 +893,21 @@ fn fbm3(mut x: f32, mut y: f32) -> f32 {
 mod tests {
     use super::*;
 
+    fn sample_time(seconds: f32, energy: f32) -> FloorTime {
+        let mut time = FloorTime::default();
+        time.advance(Duration::from_secs_f32(seconds), energy);
+        time
+    }
+
+    #[::core::prelude::v1::test]
+    fn changing_energy_only_advances_waves_by_the_frame_delta() {
+        let mut time = sample_time(3600., 0.);
+        time.advance(Duration::from_millis(16), 0.5);
+        assert!((time.energized - 0.008).abs() < 1e-9);
+        time.advance(Duration::from_millis(16), 0.);
+        assert!((time.energized - 0.008).abs() < 1e-9);
+    }
+
     #[::core::prelude::v1::test]
     fn fbm_stays_bounded_and_smooth() {
         let mut prev = fbm3(0.2, 0.7);
@@ -938,7 +924,7 @@ mod tests {
     fn outer_edges_dissolve_completely_to_transparent() {
         let pal = OpticalPalette::from_accent(rgb(0xbeb7ff).into(), true);
         let (w, h) = (240_u32, 80_u32);
-        let bgra = rasterize_floor_bgra(w, h, 1000., 200., pal, 1.0, 0.0, 3.7);
+        let bgra = rasterize_floor_bgra(w, h, 1000., 200., pal, 1.0, 1.0, sample_time(3.7, 1.0));
         let alpha = |x: u32, y: u32| bgra[((y * w + x) * 4 + 3) as usize];
 
         for x in 0..w {
@@ -963,7 +949,7 @@ mod tests {
     fn centered_mode_feathers_all_four_edges_smoothly() {
         let pal = OpticalPalette::from_accent(rgb(0x72ddbe).into(), false);
         let (w, h) = (240_u32, 100_u32);
-        let bgra = rasterize_floor_bgra(w, h, 1000., 360., pal, 0.0, 1.0, 2.5);
+        let bgra = rasterize_floor_bgra(w, h, 1000., 360., pal, 0.0, 0.0, sample_time(2.5, 0.0));
         let alpha = |x: u32, y: u32| bgra[((y * w + x) * 4 + 3) as usize];
 
         for x in 0..w {
@@ -972,6 +958,11 @@ mod tests {
                 alpha(x, h - 1),
                 0,
                 "centered bottom must be transparent at x={x}"
+            );
+            assert_eq!(
+                alpha(x, h - 2),
+                0,
+                "centered sub-bottom must be transparent at x={x}"
             );
             assert!(
                 alpha(x, h - 3) <= 4,
@@ -990,13 +981,67 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn descending_mist_never_clips_mid_air_and_sinks_organically() {
+        let pal = OpticalPalette::from_accent(rgb(0x7aa2f7).into(), true);
+        let (w, h) = (240_u32, 100_u32);
+
+        for &viewport_h in &[600.0_f32, 800.0, 900.0, 1200.0] {
+            let bottom_lift = (viewport_h - 360.0).max(0.0) * 0.50;
+            let mut prev_sink = 0.0_f32;
+            let mut prev_bottom = f32::MAX;
+            for step in 0..=40 {
+                let t = 1.0 - step as f32 / 40.0;
+                let layout = compute_floor_layout(bottom_lift, viewport_h, t);
+                assert!(
+                    layout.bottom <= prev_bottom + 1e-4,
+                    "bottom must descend monotonically at vp={viewport_h} t={t}"
+                );
+                assert!(
+                    layout.sink + 1e-4 >= prev_sink,
+                    "sink must increase monotonically at vp={viewport_h} t={t}"
+                );
+                if layout.bottom > 0.01 {
+                    assert_eq!(
+                        layout.sink, 0.0,
+                        "mist must remain unsunk while floating above bottom at vp={viewport_h} t={t}"
+                    );
+                }
+                prev_bottom = layout.bottom;
+                prev_sink = layout.sink;
+            }
+            let docked = compute_floor_layout(bottom_lift, viewport_h, 0.0);
+            assert_eq!(docked.bottom, 0.0);
+            assert_eq!(docked.sink, 1.0);
+        }
+
+        // While the cloud's rounded belly first sinks past the real bottom edge
+        // (`sink = 0.25`), the center gently touches the bottom while the outer
+        // flanks still curve cleanly above the bottom edge (not a straight bar).
+        let bgra = rasterize_floor_bgra(w, h, 1000., 360., pal, 0.4, 0.25, sample_time(1.5, 0.4));
+        let alpha = |x: u32, y: u32| bgra[((y * w + x) * 4 + 3) as usize];
+        assert!(
+            alpha(w / 2, h - 2) > 0,
+            "sinking belly center should gently meet the bottom edge"
+        );
+        assert_eq!(
+            alpha(w / 6, h - 2),
+            0,
+            "outer flanks should still curve cleanly above the bottom edge during early sink"
+        );
+        assert!(
+            alpha(w / 2, h / 2) > alpha(w / 2, h - 2),
+            "cloud core should still sit above the bottom edge during early sink"
+        );
+    }
+
+    #[::core::prelude::v1::test]
     fn running_state_has_stronger_presence_and_variation_than_idle() {
         let pal = OpticalPalette::from_accent(rgb(0xffad82).into(), true);
         let (w, h) = (240_u32, 80_u32);
-        let idle = rasterize_floor_bgra(w, h, 1000., 200., pal, 0.0, 0.0, 4.2);
-        let run_a = rasterize_floor_bgra(w, h, 1000., 200., pal, 1.0, 0.0, 4.2);
-        let run_b = rasterize_floor_bgra(w, h, 1000., 200., pal, 1.0, 0.0, 5.4);
-        let idle_b = rasterize_floor_bgra(w, h, 1000., 200., pal, 0.0, 0.0, 5.4);
+        let idle = rasterize_floor_bgra(w, h, 1000., 200., pal, 0.0, 1.0, sample_time(4.2, 0.0));
+        let run_a = rasterize_floor_bgra(w, h, 1000., 200., pal, 1.0, 1.0, sample_time(4.2, 1.0));
+        let run_b = rasterize_floor_bgra(w, h, 1000., 200., pal, 1.0, 1.0, sample_time(5.4, 1.0));
+        let idle_b = rasterize_floor_bgra(w, h, 1000., 200., pal, 0.0, 1.0, sample_time(5.4, 0.0));
 
         let mean_alpha = |buf: &[u8]| -> f32 {
             buf.as_chunks::<4>()
@@ -1035,7 +1080,16 @@ mod tests {
             let mut max_a = 0_f32;
             for step in 0..16 {
                 let t = step as f32 * 0.25;
-                let buf = rasterize_floor_bgra(w, h, 1000., 210., pal, energy, 0.0, t);
+                let buf = rasterize_floor_bgra(
+                    w,
+                    h,
+                    1000.,
+                    210.,
+                    pal,
+                    energy,
+                    1.0,
+                    sample_time(t, energy),
+                );
                 let mean = buf
                     .as_chunks::<4>()
                     .0
@@ -1069,9 +1123,89 @@ mod tests {
         assert_ne!(k1, ThemeKey::new(false, accent));
 
         // Tiny aspect changes caused by dragging a splitter keep RenderedParams stable.
-        let p_a = RenderedParams::new(0.0, 0.0, 4.00);
-        let p_b = RenderedParams::new(0.0, 0.0, 4.08);
+        let p_a = RenderedParams::new(0.0, 1.0, 4.00);
+        let p_b = RenderedParams::new(0.0, 1.0, 4.08);
         assert_eq!(p_a, p_b);
-        assert_ne!(p_a, RenderedParams::new(0.0, 0.0, 5.0));
+        assert_ne!(p_a, RenderedParams::new(0.0, 1.0, 5.0));
+    }
+
+    #[::core::prelude::v1::test]
+    fn docked_floor_decays_continuously_without_horizontal_banding() {
+        let (w, h) = (240_u32, 96_u32);
+        for dark in [true, false] {
+            let pal = OpticalPalette::from_accent(rgb(0xbeb7ff).into(), dark);
+            for energy in [0.0_f32, 1.0_f32] {
+                for &t in &[1.2_f32, 3.7_f32, 6.4_f32] {
+                    let bgra = rasterize_floor_bgra(
+                        w,
+                        h,
+                        1200.,
+                        200.,
+                        pal,
+                        energy,
+                        1.0,
+                        sample_time(t, energy),
+                    );
+                    for x in (16..w - 16).step_by(8) {
+                        // Moving upward from the bottom horizon (h - 2 -> 2),
+                        // alpha and premultiplied luminance must fall off
+                        // continuously without a trough-then-rebound band.
+                        let mut prev_a = f32::MAX;
+                        let mut max_rebound_a = 0.0_f32;
+                        let mut prev_lum = f32::MAX;
+                        let mut max_rebound_lum = 0.0_f32;
+                        for y in (2..h - 1).rev() {
+                            let idx = ((y * w + x) * 4) as usize;
+                            let b = bgra[idx] as f32;
+                            let g = bgra[idx + 1] as f32;
+                            let r = bgra[idx + 2] as f32;
+                            let a = bgra[idx + 3] as f32;
+                            let lum = (0.299 * r + 0.587 * g + 0.114 * b) * (a / 255.0);
+                            if a > prev_a {
+                                max_rebound_a = max_rebound_a.max(a - prev_a);
+                            }
+                            if lum > prev_lum {
+                                max_rebound_lum = max_rebound_lum.max(lum - prev_lum);
+                            }
+                            prev_a = prev_a.min(a);
+                            prev_lum = prev_lum.min(lum);
+                        }
+                        assert!(
+                            max_rebound_a <= 3.0,
+                            "alpha banding rebound {max_rebound_a:.1} at dark={dark} energy={energy} t={t} x={x}"
+                        );
+                        assert!(
+                            max_rebound_lum <= 3.0,
+                            "luminance banding rebound {max_rebound_lum:.1} at dark={dark} energy={energy} t={t} x={x}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn docked_floor_arches_into_elliptical_dome_without_flat_top_clip() {
+        let pal = OpticalPalette::from_accent(rgb(0xbeb7ff).into(), true);
+        let (w, h) = (240_u32, 128_u32);
+        let bgra = rasterize_floor_bgra(w, h, 1200., 280., pal, 1.0, 1.0, sample_time(1.0, 1.0));
+        let alpha = |x: u32, y: u32| bgra[((y * w + x) * 4 + 3) as usize];
+
+        // Upper-center crown must rise higher than the left/right flanks (elliptical dome, not a flat bar).
+        let crown_y = h * 3 / 8; // uv_y ≈ 0.625
+        let center_crown = alpha(w / 2, crown_y);
+        let left_flank = alpha(w / 6, crown_y);
+        let right_flank = alpha(w * 5 / 6, crown_y);
+        assert!(
+            center_crown > left_flank + 4 && center_crown > right_flank + 4,
+            "docked floor should arch higher at center ({center_crown}) than flanks ({left_flank}, {right_flank})"
+        );
+        // Very top edge must still dissolve smoothly to zero without a hard cut.
+        for x in 0..w {
+            assert!(
+                alpha(x, 2) <= 2,
+                "top edge should dissolve cleanly at x={x}"
+            );
+        }
     }
 }

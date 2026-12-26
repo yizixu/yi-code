@@ -3,8 +3,6 @@ use crate::store::{Bot, Conversation, Group, GroupMember, Library};
 use gpui::assets::IconName;
 
 const IDENTITY_WIDTH: f32 = 148.;
-const REMOVE_WIDTH: f32 = 52.;
-const FIELD_HEIGHT: f32 = 32.;
 const NO_HOST: &str = "无主持人，发给全员";
 
 pub(super) struct GroupEditor {
@@ -56,7 +54,7 @@ impl GroupEditor {
         }
     }
 
-    fn add_bot(&mut self, bot: &Bot, window: &mut Window, cx: &mut Context<Workspace>) {
+    pub(super) fn add_bot(&mut self, bot: &Bot, window: &mut Window, cx: &mut Context<Workspace>) {
         let taken: HashSet<_> = self
             .members
             .iter()
@@ -233,10 +231,15 @@ impl Workspace {
                             .gap_1p5()
                             .child(hint("群聊名称", cx))
                             .child(
-                                Input::new(&self.group_editor.name)
-                                    .h(px(FIELD_HEIGHT))
-                                    .aria_label("群聊名称")
-                                    .disabled(busy),
+                                div()
+                                    .w_full()
+                                    .debug_selector(|| "group-editor-name-input".into())
+                                    .child(
+                                        Input::new(&self.group_editor.name)
+                                            .h(px(ACTION_HEIGHT))
+                                            .aria_label("群聊名称")
+                                            .disabled(busy),
+                                    ),
                             ),
                     )
                     .child(self.group_host_picker(busy, cx)),
@@ -268,8 +271,9 @@ impl Workspace {
             .to_owned();
         let weak = cx.weak_entity();
         let picker = Button::new("group-host")
+            .debug_selector(|| "group-editor-host-picker".into())
             .w_full()
-            .h(px(FIELD_HEIGHT))
+            .h(px(ACTION_HEIGHT))
             .dropdown_caret(true)
             .accessibility_label(format!("群聊主持人 · {label}"))
             .child(div().flex_1().min_w_0().truncate().child(label))
@@ -468,13 +472,13 @@ impl Workspace {
             icon: ghost_icon,
             icon_color: Some(cx.theme().ring),
             size: None,
-            max_height: Some(px(FIELD_HEIGHT)),
+            max_height: Some(px(ACTION_HEIGHT)),
             radius: px(8.),
             compact: false,
             frosted: self.settings.appearance.frosted_glass,
         };
         let nickname = Input::new(&member.nickname)
-            .h(px(FIELD_HEIGHT))
+            .h(px(ACTION_HEIGHT))
             .aria_label(format!("成员昵称 {number}"))
             .disabled(busy);
         row()
@@ -514,16 +518,22 @@ impl Workspace {
                             .child(identity.to_owned()),
                     ),
             )
-            .child(div().min_w_0().flex_1().child(nickname))
             .child(
-                Button::new("group-remove-member")
-                    .label("移除")
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .debug_selector(move || format!("group-editor-nickname-{index}"))
+                    .child(nickname),
+            )
+            .child(
+                Button::new(("group-remove-member", index))
+                    .debug_selector(move || format!("group-editor-remove-{index}"))
+                    .icon(IconName::Trash)
                     .accessibility_label(format!("移除成员 {number}"))
-                    .w(px(REMOVE_WIDTH))
-                    .h(px(FIELD_HEIGHT))
+                    .tooltip("移除成员")
+                    .size(px(ACTION_HEIGHT))
                     .flex_shrink_0()
-                    .small()
-                    .ghost()
+                    .danger()
                     .disabled(busy)
                     .on_click(cx.listener(move |s, _, _, cx| {
                         let editor = &mut s.group_editor;
@@ -556,10 +566,7 @@ impl Workspace {
                 )
             })
             .child(div().flex_1())
-            .child(
-                self.button("cancel-group", "取消", Click::Cancel, busy, cx)
-                    .ghost(),
-            )
+            .child(self.button("cancel-group", "取消", Click::Cancel, busy, cx))
             .child(
                 self.button(
                     "save-group",

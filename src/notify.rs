@@ -141,7 +141,8 @@ fn session_toast_group(slug: &str) -> String {
 }
 
 fn render_toast_icon_png() -> Option<Vec<u8>> {
-    let tree = resvg::usvg::Tree::from_data(TOAST_ICON_SVG, &resvg::usvg::Options::default()).ok()?;
+    let tree =
+        resvg::usvg::Tree::from_data(TOAST_ICON_SVG, &resvg::usvg::Options::default()).ok()?;
     let size = tree.size().to_int_size();
     let mut pixmap = resvg::tiny_skia::Pixmap::new(size.width(), size.height())?;
     resvg::render(
@@ -220,9 +221,9 @@ mod windows_toast {
                 Shell::SetCurrentProcessExplicitAppUserModelID,
                 WindowsAndMessaging::{
                     BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId,
-                    HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible,
-                    SW_RESTORE, SW_SHOW, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
-                    SetForegroundWindow, SetWindowPos, ShowWindow,
+                    HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible, SW_RESTORE,
+                    SW_SHOW, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow,
+                    SetWindowPos, ShowWindow,
                 },
             },
         },
@@ -302,7 +303,8 @@ mod windows_toast {
             let target_tid = GetWindowThreadProcessId(hwnd, None);
             let cur_tid = GetCurrentThreadId();
 
-            let attached_fg = fg_tid != 0 && fg_tid != cur_tid
+            let attached_fg = fg_tid != 0
+                && fg_tid != cur_tid
                 && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
             let attached_target = target_tid != 0
                 && target_tid != cur_tid
@@ -412,14 +414,13 @@ mod windows_toast {
         }
 
         let slug_for_click = session_slug.map(str::to_owned);
-        let handler =
-            TypedEventHandler::<ToastNotification, IInspectable>::new(move |_, _| {
-                bring_main_window_to_front();
-                emit_activation(ToastActivation {
-                    session_slug: slug_for_click.clone(),
-                });
-                Ok(())
+        let handler = TypedEventHandler::<ToastNotification, IInspectable>::new(move |_, _| {
+            bring_main_window_to_front();
+            emit_activation(ToastActivation {
+                session_slug: slug_for_click.clone(),
             });
+            Ok(())
+        });
         let _ = toast.Activated(&handler);
 
         let aumid = HSTRING::from(APP_USER_MODEL_ID);

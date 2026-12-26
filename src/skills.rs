@@ -2,12 +2,17 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsStr,
-    fs::{self, File, Metadata, OpenOptions},
+    fs::{self, File, Metadata},
     io::{self, Read, Write},
-    mem::{offset_of, size_of},
-    os::windows::{ffi::OsStrExt, fs::MetadataExt, fs::OpenOptionsExt, io::AsRawHandle},
     path::{self, Component, Path, PathBuf, Prefix},
 };
+#[cfg(windows)]
+use std::{
+    fs::OpenOptions,
+    mem::{offset_of, size_of},
+    os::windows::{ffi::OsStrExt, fs::MetadataExt, fs::OpenOptionsExt, io::AsRawHandle},
+};
+#[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
@@ -27,6 +32,12 @@ pub const TOOL_GROUPS: &[(&str, &str)] = &[
 const SKILL_FILE: &str = "SKILL.md";
 const BUILT_INS: &[(&str, &str)] = &[
     ("yi-code", include_str!("../skills/yi-code/SKILL.md")),
+    ("yi-advisor", include_str!("../skills/yi-advisor/SKILL.md")),
+    (
+        "yi-committee",
+        include_str!("../skills/yi-committee/SKILL.md"),
+    ),
+    ("yi-handoff", include_str!("../skills/yi-handoff/SKILL.md")),
     (
         "yi-code-review",
         include_str!("../skills/yi-code-review/SKILL.md"),
@@ -49,6 +60,7 @@ pub fn list(dir: &Path) -> Result<Vec<Skill>> {
         .map(|&(name, text)| parse_named(name, text))
         .collect::<Result<Vec<_>>>()?;
     let Some(root) = Directory::open(&dir.join("skills"), false)? else {
+        skills.sort_unstable_by(|left, right| left.name.cmp(&right.name));
         return Ok(skills);
     };
     for entry in fs::read_dir(&root.path)?.flatten() {
@@ -92,13 +104,17 @@ pub fn install(dir: &Path, source: &Path) -> Result<Skill> {
         .prefix(".install-")
         .tempdir_in(&root.path)?;
     {
+        #[cfg(windows)]
         let staging_handle = open_directory(staged.path(), DELETE)?;
         let mut output = File::create_new(staged.path().join(SKILL_FILE))?;
         output.write_all(text.as_bytes())?;
         output.sync_all()?;
         drop(output);
-        rename_new(&staging_handle, &root.path.join(&skill.name))
-            .with_context(|| format!("无法安装技能 {}，目标须为空缺", skill.name))?;
+        #[cfg(windows)]
+        let result = rename_new(&staging_handle, &root.path.join(&skill.name));
+        #[cfg(unix)]
+        let result = rename_new(staged.path(), &root.path.join(&skill.name));
+        result.with_context(|| format!("无法安装技能 {}，目标须为空缺", skill.name))?;
     }
     let _ = staged.keep();
     Ok(skill)
@@ -125,12 +141,22 @@ pub fn remove(dir: &Path, name: &str) -> Result<()> {
     let skill_dir = root.path.join(name);
     let removed = root.path.join(format!(".removed-{}", uuid::Uuid::new_v4()));
     {
+        #[cfg(windows)]
         let skill_handle = open_directory(&skill_dir, DELETE)?;
+        #[cfg(unix)]
+        let _handle = open_directory(&skill_dir, 0)?;
         // 内容损坏的单文件技能也可以卸载。
         open_regular_file(&single_skill_file(&skill_dir)?, 0)?;
-        rename_new(&skill_handle, &removed).with_context(|| format!("无法卸载技能 {name}"))?;
+        #[cfg(windows)]
+        let result = rename_new(&skill_handle, &removed);
+        #[cfg(unix)]
+        let result = rename_new(&skill_dir, &removed);
+        result.with_context(|| format!("无法卸载技能 {name}"))?;
     }
     let cleanup = || -> Result<()> {
+        #[cfg(unix)]
+        fs::remove_file(single_skill_file(&removed)?)?;
+        #[cfg(windows)]
         {
             let _removed_handle = open_directory(&removed, 0)?;
             let file = open_regular_file(&single_skill_file(&removed)?, DELETE)?;
@@ -276,10 +302,12 @@ fn ends_in(path: &Path, name: &OsStr) -> bool {
         .ends_with(name.as_encoded_bytes())
 }
 
+#[cfg(windows)]
 fn plain(metadata: &Metadata) -> bool {
     metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
 }
 
+#[cfg(windows)]
 fn open_directory(path: &Path, extra_access: u32) -> io::Result<File> {
     let file = OpenOptions::new()
         .access_mode(FILE_LIST_DIRECTORY | extra_access)
@@ -293,6 +321,7 @@ fn open_directory(path: &Path, extra_access: u32) -> io::Result<File> {
     Ok(file)
 }
 
+#[cfg(windows)]
 fn open_regular_file(path: &Path, extra_access: u32) -> Result<File> {
     let file = OpenOptions::new()
         .access_mode(FILE_GENERIC_READ | extra_access)
@@ -317,6 +346,47 @@ fn open_regular_file(path: &Path, extra_access: u32) -> Result<File> {
         path.display()
     );
     Ok(file)
+}
+
+#[cfg(unix)]
+fn plain(metadata: &Metadata) -> bool {
+    !metadata.is_symlink()
+}
+
+#[cfg(unix)]
+fn open_directory(path: &Path, _: u32) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+}
+
+#[cfg(unix)]
+fn open_regular_file(path: &Path, _: u32) -> Result<File> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.is_file() && metadata.nlink() == 1,
+        "需要普通技能文件 {}",
+        path.display()
+    );
+    Ok(file)
+}
+
+#[cfg(target_os = "macos")]
+fn rename_new(directory: &Path, destination: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    let from = CString::new(directory.as_os_str().as_encoded_bytes())?;
+    let to = CString::new(destination.as_os_str().as_encoded_bytes())?;
+    if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn read_regular_file(path: &Path) -> Result<String> {
@@ -403,6 +473,7 @@ impl Directory {
     }
 }
 
+#[cfg(windows)]
 fn rename_new(directory: &File, destination: &Path) -> io::Result<()> {
     let name: Vec<_> = destination.as_os_str().encode_wide().collect();
     let name_bytes = name.len() * size_of::<u16>();
@@ -447,7 +518,14 @@ mod tests {
                 .iter()
                 .map(|skill| skill.name.as_str())
                 .collect::<Vec<_>>(),
-            ["yi-code", "yi-code-review", "yi-orchestration"]
+            [
+                "yi-advisor",
+                "yi-code",
+                "yi-code-review",
+                "yi-committee",
+                "yi-handoff",
+                "yi-orchestration"
+            ]
         );
         assert!(!dir.join("skills").exists());
 
@@ -458,7 +536,7 @@ mod tests {
         let source = shadow.join(SKILL_FILE);
         fs::write(&source, custom)?;
         assert_eq!(read(dir, name)?, text);
-        assert_eq!(list(dir)?.len(), 3);
+        assert_eq!(list(dir)?.len(), BUILT_INS.len());
         assert!(install(dir, &source).is_err());
         assert!(remove(dir, name).is_err());
         assert_eq!(fs::read_to_string(source)?, custom);
@@ -526,7 +604,7 @@ mod tests {
         fs::create_dir(&occupied)?;
         assert!(install(dir, &root.join("mismatch")).is_err());
         assert_eq!(fs::read_dir(occupied)?.count(), 0);
-        assert_eq!(list(dir)?.len(), 3);
+        assert_eq!(list(dir)?.len(), BUILT_INS.len());
         assert!(read(dir, "mismatch").is_err());
         assert!(remove(dir, "attached").is_err());
         assert!(export(dir, "attached", &dir.join("shared.md")).is_err());
@@ -588,7 +666,7 @@ mod tests {
         assert!(install(dir, &original).is_err());
         assert!(read(dir, "sample-skill").is_err());
         assert!(remove(dir, "sample-skill").is_err());
-        assert_eq!(list(dir)?.len(), 3);
+        assert_eq!(list(dir)?.len(), BUILT_INS.len());
         assert_eq!(fs::read_to_string(&original)?, DOCUMENT);
 
         let destination = dir.join("existing.md");

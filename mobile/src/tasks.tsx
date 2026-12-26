@@ -19,6 +19,7 @@ export function TaskScreen(props: {
   onBack: () => void;
   read: () => Promise<TaskState>;
   control: (version: string, action: TaskAction, message?: string) => Promise<void>;
+  onSync?: (state: TaskState) => void;
 }) {
   const state = signal<TaskState | null>(null);
   const loading = signal(false);
@@ -39,6 +40,7 @@ export function TaskScreen(props: {
       const next = await props.read();
       if (disposed) return;
       if (state()?.version !== next.version || state()?.name !== next.name) state.set(next);
+      props.onSync?.(next);
       error.set("");
     } catch (reason) {
       if (!disposed) error.set(reason instanceof Error ? reason.message : "无法获取任务状态。");

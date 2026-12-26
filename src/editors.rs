@@ -1,12 +1,14 @@
-use crate::command::{command, executable};
-use anyhow::{Context, Result, ensure};
+use crate::command::command;
+#[cfg(windows)]
+use crate::command::executable;
+use anyhow::Result;
+#[cfg(windows)]
+use anyhow::{Context, ensure};
 use serde::{Deserialize, Serialize};
-use std::{
-    env,
-    ffi::OsString,
-    fs,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::{env, ffi::OsString, fs};
+#[cfg(windows)]
 use winreg::{
     RegKey,
     enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE},
@@ -96,6 +98,7 @@ pub const EDITORS: [Editor; 6] = [
     },
 ];
 
+#[cfg(windows)]
 impl Editor {
     pub fn locate(&self) -> Option<PathBuf> {
         let registry_path = format!(
@@ -156,6 +159,7 @@ impl Editor {
     }
 }
 
+#[cfg(windows)]
 pub fn open(exe: &Path, directory: &Path) -> Result<()> {
     ensure!(directory.is_dir(), "工作目录已不存在");
     command(exe)
@@ -165,6 +169,7 @@ pub fn open(exe: &Path, directory: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
 pub fn open_file(path: &Path, preferred: Option<EditorKind>) -> Result<()> {
     ensure!(path.is_file(), "文件不存在");
     let target = dunce::simplified(path);
@@ -184,4 +189,48 @@ pub fn open_file(path: &Path, preferred: Option<EditorKind>) -> Result<()> {
         .spawn()
         .context("无法打开文件")?;
     Ok(())
+}
+
+#[cfg(unix)]
+impl Editor {
+    pub fn locate(&self) -> Option<PathBuf> {
+        let name = if self.kind == EditorKind::VsCode {
+            "Visual Studio Code"
+        } else {
+            self.name
+        };
+        let file = format!("{name}.app");
+        [
+            PathBuf::from("/Applications"),
+            std::env::home_dir()?.join("Applications"),
+        ]
+        .into_iter()
+        .map(|dir| dir.join(&file))
+        .find(|p| p.is_dir())
+    }
+}
+
+#[cfg(unix)]
+pub fn open(exe: &Path, directory: &Path) -> Result<()> {
+    crate::command::run(
+        command(Path::new("/usr/bin/open"))
+            .arg("-a")
+            .arg(exe)
+            .arg(directory),
+        None,
+        &[0],
+    )?;
+    Ok(())
+}
+
+#[cfg(unix)]
+pub fn open_file(path: &Path, preferred: Option<EditorKind>) -> Result<()> {
+    if let Some(editor) = EDITORS
+        .iter()
+        .find(|e| Some(e.kind) == preferred)
+        .and_then(Editor::locate)
+    {
+        return open(&editor, path);
+    }
+    crate::file_preview::open_default(path)
 }

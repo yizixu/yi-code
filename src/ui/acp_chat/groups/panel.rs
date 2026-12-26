@@ -239,8 +239,7 @@ fn member_bubble(surfaces: &Surfaces, to_user: bool) -> Div {
         .min_w_0()
         .max_w_full()
         .gap_1p5()
-        .px_4()
-        .py_2p5()
+        .p_3()
         .rounded_b(px(16.))
         .rounded_tr(px(16.))
         .rounded_tl(px(5.))
@@ -327,7 +326,8 @@ impl Workspace {
             } else {
                 group.name.clone()
             };
-            let selected = self.view.library.selected_group() == Some(group_id);
+            let selected =
+                !self.in_schedule_view() && self.view.library.selected_group() == Some(group_id);
             let mut approval = false;
             let mut question = false;
             let mut failed = false;
@@ -336,13 +336,13 @@ impl Workspace {
             let mut unread_completed = false;
             for m in &group.members {
                 if let Some(chat) = self.chats.tasks.get(&m.slug) {
-                    if !chat.permissions.is_empty() {
+                    if !chat.core.permissions().is_empty() {
                         approval = true;
                     }
-                    if !chat.questions.is_empty() {
+                    if !chat.core.questions().is_empty() {
                         question = true;
                     }
-                    if chat.error.is_some() || chat.queue_error.is_some() {
+                    if chat.has_unread_error() {
                         failed = true;
                     }
                     if !selected && chat.unread_completed_at.is_some() {
@@ -590,11 +590,11 @@ impl Workspace {
             self.form = None;
             self.form_backdrop = None;
             self.error = None;
-            self.chats.search_open = false;
+            self.chats.reset_search();
             if let Some((_, group)) = self.view.library.group(id) {
                 for member in &group.members {
                     if let Some(chat) = self.chats.tasks.get_mut(&member.slug) {
-                        chat.unread_completed_at = None;
+                        chat.mark_read();
                     }
                 }
                 let text = self
@@ -622,7 +622,9 @@ impl Workspace {
             return;
         }
         if force {
-            self.groups.scroll_follow.jump_to_bottom(&self.groups.scroll);
+            self.groups
+                .scroll_follow
+                .jump_to_bottom(&self.groups.scroll);
             cx.notify();
         } else if self.groups.scroll_follow.following {
             cx.notify();
@@ -746,11 +748,7 @@ impl Workspace {
             }
         }));
         if member.is_some() {
-            button
-                .xsmall()
-                .icon(Asset::X)
-                .size(px(20.))
-                .rounded_full()
+            button.xsmall().icon(Asset::X).size(px(20.)).rounded_full()
         } else {
             button
                 .small()
@@ -819,6 +817,7 @@ impl Workspace {
                             .child(mode),
                     ),
             )
+            .children(self.pending_queue_button(&surfaces, cx))
             .when(running, |d| d.child(self.group_stop_button(id, None, cx)))
             .child(
                 self.toolbar_button(
@@ -859,10 +858,10 @@ impl Workspace {
                 let active = self.groups.pending(id, &m.slug);
                 let is_host = group.host.as_deref() == Some(m.slug.as_str());
                 let (member_status, status_text) = match self.chats.tasks.get(&m.slug) {
-                    Some(chat) if !chat.permissions.is_empty() => {
+                    Some(chat) if !chat.core.permissions().is_empty() => {
                         (Some(SessionStatus::Approval), Some("待审批"))
                     }
-                    Some(chat) if !chat.questions.is_empty() => {
+                    Some(chat) if !chat.core.questions().is_empty() => {
                         (Some(SessionStatus::Question), Some("待回答"))
                     }
                     _ => match active.map(|r| r.state) {
@@ -995,13 +994,13 @@ impl Workspace {
         let Some(chat) = self.chats.tasks.get(slug) else {
             return MemberLiveActivity::Idle;
         };
-        if !chat.permissions.is_empty() {
+        if !chat.core.permissions().is_empty() {
             return MemberLiveActivity::WaitingApproval;
         }
-        if !chat.questions.is_empty() {
+        if !chat.core.questions().is_empty() {
             return MemberLiveActivity::WaitingQuestion;
         }
-        if chat.phase == Phase::Connecting {
+        if chat.core.phase == Phase::Connecting {
             return MemberLiveActivity::Connecting;
         }
         if let Some(turn) = &chat.active_turn {
@@ -1066,7 +1065,8 @@ impl Workspace {
         let live_turn = (reply.state == State::Running)
             .then(|| live_chat.and_then(|chat| chat.active_turn.as_ref()))
             .flatten();
-        let live_elapsed = live_turn.map(|turn| transcript::compact_elapsed_label(turn.started_at.elapsed()));
+        let live_elapsed =
+            live_turn.map(|turn| transcript::compact_elapsed_label(turn.started_at.elapsed()));
         let live_status_text = if reply.state == State::Running {
             live_chat
                 .zip(live_turn)
@@ -1126,19 +1126,19 @@ impl Workspace {
                 }
             })
             .when_some(display.header_badge, |d, badge| d.child(hint(badge, cx)));
-        let bubble =
-            member_bubble(surfaces, history::user_message(&text).is_some())
-                .when(reply.error.is_some(), |d| {
-                    d.border_color(cx.theme().danger.opacity(0.35))
-                })
-                .when(!text.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .id("reply-body")
-                            .role(Role::Label)
-                            .aria_label(text.clone())
-                            .aria_value(text.clone())
-                            .child(crate::ui::appearance::markdown_accent(
+        let bubble = member_bubble(surfaces, history::user_message(&text).is_some())
+            .when(reply.error.is_some(), |d| {
+                d.border_color(cx.theme().danger.opacity(0.35))
+            })
+            .when(!text.is_empty(), |d| {
+                d.child(
+                    div()
+                        .id("reply-body")
+                        .role(Role::Label)
+                        .aria_label(text.clone())
+                        .aria_value(text.clone())
+                        .child(crate::ui::appearance::markdown_accent(
+                            crate::ui::markdown_image::attach_text_view(
                                 TextView::markdown(
                                     SharedString::from(format!(
                                         "group-reply-{}-{}",
@@ -1152,89 +1152,90 @@ impl Workspace {
                                 ))
                                 .scrollable(false)
                                 .selectable(true),
-                                cx,
-                            )),
-                    )
-                })
-                .when_some(live_status_text, |d, status_text| {
-                    d.child(
-                        row()
-                            .items_center()
-                            .gap_2()
-                            .when(!text.is_empty(), |r| {
-                                r.mt_1()
-                                    .pt_1p5()
-                                    .border_t_1()
-                                    .border_color(surfaces.line.opacity(0.65))
-                            })
-                            .child(if waiting_user {
-                                Icon::new(Asset::CircleAlert)
-                                    .with_size(px(13.))
-                                    .text_color(surfaces.warning)
-                                    .into_any_element()
-                            } else {
-                                loading_bars(cx.theme().ring, 0.45).into_any_element()
-                            })
-                            .child(
-                                row()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .text_xs()
+                                self.session_work_dir(&reply.slug),
+                                Some(self.image_preview_callback(cx)),
+                            ),
+                            cx,
+                        )),
+                )
+            })
+            .when_some(live_status_text, |d, status_text| {
+                d.child(
+                    row()
+                        .items_center()
+                        .gap_2()
+                        .when(!text.is_empty(), |r| {
+                            r.mt_1()
+                                .pt_1p5()
+                                .border_t_1()
+                                .border_color(surfaces.line.opacity(0.65))
+                        })
+                        .child(if waiting_user {
+                            Icon::new(Asset::CircleAlert)
+                                .with_size(px(13.))
+                                .text_color(surfaces.warning)
+                                .into_any_element()
+                        } else {
+                            loading_bars(cx.theme().ring, 0.45).into_any_element()
+                        })
+                        .child(
+                            row()
+                                .items_center()
+                                .gap_1p5()
+                                .text_xs()
+                                .child(
+                                    div()
+                                        .text_color(if waiting_user {
+                                            surfaces.warning
+                                        } else {
+                                            surfaces.sub
+                                        })
+                                        .child(status_text),
+                                )
+                                .when_some(live_elapsed, |r, elapsed| {
+                                    r.child(
+                                        div().text_color(surfaces.mut_fg.opacity(0.65)).child("·"),
+                                    )
                                     .child(
                                         div()
-                                            .text_color(if waiting_user {
-                                                surfaces.warning
-                                            } else {
-                                                surfaces.sub
-                                            })
-                                            .child(status_text),
+                                            .text_color(surfaces.mut_fg.opacity(0.85))
+                                            .child(elapsed),
                                     )
-                                    .when_some(live_elapsed, |r, elapsed| {
-                                        r.child(
-                                            div()
-                                                .text_color(surfaces.mut_fg.opacity(0.65))
-                                                .child("·"),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_color(surfaces.mut_fg.opacity(0.85))
-                                                .child(elapsed),
-                                        )
-                                    }),
-                            ),
-                    )
-                })
-                .when(reply.state != State::Running, |d| {
-                    d.when_some(display.placeholder, |d, placeholder| {
-                        if reply.state == State::Queued {
-                            let queued_icon: AnyElement =
-                                if activity == MemberLiveActivity::Connecting {
-                                    Spinner::new()
-                                        .icon(Icon::new(Asset::LoaderCircle))
-                                        .with_size(px(12.))
-                                        .color(cx.theme().ring)
-                                        .into_any_element()
-                                } else {
-                                    Icon::new(Asset::Clock)
-                                        .with_size(px(12.))
-                                        .text_color(surfaces.sub)
-                                        .into_any_element()
-                                };
-                            d.child(
-                                row()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(queued_icon)
-                                    .child(hint(placeholder, cx)),
-                            )
+                                }),
+                        ),
+                )
+            })
+            .when(reply.state != State::Running, |d| {
+                d.when_some(display.placeholder, |d, placeholder| {
+                    if reply.state == State::Queued {
+                        let queued_icon: AnyElement = if activity == MemberLiveActivity::Connecting
+                        {
+                            Spinner::new()
+                                .icon(Icon::new(Asset::LoaderCircle))
+                                .with_size(px(12.))
+                                .color(cx.theme().ring)
+                                .into_any_element()
                         } else {
-                            d.child(hint(placeholder, cx))
-                        }
-                    })
+                            Icon::new(Asset::Clock)
+                                .with_size(px(12.))
+                                .text_color(surfaces.sub)
+                                .into_any_element()
+                        };
+                        d.child(
+                            row()
+                                .items_center()
+                                .gap_1p5()
+                                .child(queued_icon)
+                                .child(hint(placeholder, cx)),
+                        )
+                    } else {
+                        d.child(hint(placeholder, cx))
+                    }
                 })
-                .when_some(reply.error.as_deref(), |d, error| {
-                    d.child(error_message("reply-error", error, cx))
-                });
+            })
+            .when_some(reply.error.as_deref(), |d, error| {
+                d.child(error_message("reply-error", error, cx))
+            });
         col()
             .id(SharedString::from(reply.slug.clone()))
             .role(Role::Group)
@@ -1296,15 +1297,9 @@ impl Workspace {
                                 ),
                             )
                         })
-                        .children(
-                            round
-                                .replies
-                                .iter()
-                                .enumerate()
-                                .map(|(index, reply)| {
-                                    self.group_reply(round, index, reply, &surfaces, cx)
-                                }),
-                        )
+                        .children(round.replies.iter().enumerate().map(|(index, reply)| {
+                            self.group_reply(round, index, reply, &surfaces, cx)
+                        }))
                 }));
             }
         }
@@ -1317,9 +1312,9 @@ impl Workspace {
                 )
                 .child(body),
         )
-            .track_scroll(&self.groups.scroll)
-            .scrollbar()
-            .flex_1();
+        .track_scroll(&self.groups.scroll)
+        .scrollbar()
+        .flex_1();
         let show_jump = self
             .groups
             .scroll_follow
@@ -1365,9 +1360,7 @@ impl Workspace {
                                 .accessibility_label("回到底部")
                                 .tooltip("回到底部")
                                 .on_click(cx.listener(|s, _, _, cx| {
-                                    s.groups
-                                        .scroll_follow
-                                        .jump_to_bottom(&s.groups.scroll);
+                                    s.groups.scroll_follow.jump_to_bottom(&s.groups.scroll);
                                     cx.notify();
                                 })),
                         ),
@@ -1394,23 +1387,21 @@ impl Workspace {
             |name| format!("未点名默认发给主持人 {name}"),
         );
         let action_buttons = if running && !has_text {
-            row()
-                .gap_1()
-                .child(
-                    Button::new("send-group")
-                        .primary()
-                        .icon(Asset::Pause)
-                        .w(px(48.))
-                        .h(px(34.))
-                        .rounded(px(10.))
-                        .accessibility_label("全部停止")
-                        .tooltip("停止全部正在回复的成员")
-                        .on_click(cx.listener(move |s, _, w, cx| {
-                            if let Err(error) = s.group_stop(id, None, w, cx) {
-                                s.push_notice(notices::NoticeLevel::Error, error.to_string(), cx);
-                            }
-                        })),
-                )
+            row().gap_1().child(
+                Button::new("send-group")
+                    .primary()
+                    .icon(Asset::Pause)
+                    .w(px(48.))
+                    .h(px(34.))
+                    .rounded(px(10.))
+                    .accessibility_label("全部停止")
+                    .tooltip("停止全部正在回复的成员")
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        if let Err(error) = s.group_stop(id, None, w, cx) {
+                            s.push_notice(notices::NoticeLevel::Error, error.to_string(), cx);
+                        }
+                    })),
+            )
         } else {
             row()
                 .gap_1()
@@ -1464,7 +1455,9 @@ impl Workspace {
             .pb_2p5()
             .gap_2()
             .rounded(group_radius)
-            .bg(composer_surface_bg(&surfaces, group_dark))
+            .bg(effects::frosted_glass_fill(
+                &surfaces, group_ring, group_dark, true,
+            ))
             .border_1()
             .border_color(composer_glass_border(
                 &surfaces,
@@ -1473,7 +1466,7 @@ impl Workspace {
                 group_dark,
             ))
             .shadow(effects::composer_glass_shadows(
-                Surfaces::pane_shadow(cx),
+                effects::glass_card_shadow(group_dark),
                 group_focus,
                 group_dark,
             ))
@@ -1490,11 +1483,9 @@ impl Workspace {
                             s.select_mention_for_delete(true, w, cx);
                         },
                     ))
-                    .capture_action(cx.listener(
-                        |s, _: &gpui::component::input::Delete, w, cx| {
-                            s.select_mention_for_delete(false, w, cx);
-                        },
-                    ))
+                    .capture_action(cx.listener(|s, _: &gpui::component::input::Delete, w, cx| {
+                        s.select_mention_for_delete(false, w, cx);
+                    }))
                     .child(
                         Textarea::new(&self.groups.input)
                             .token(|token, _, _| {
@@ -1784,7 +1775,10 @@ mod tests {
             )
         });
         assert!(following);
-        assert!((max_y + offset_y).abs() < 1.0, "max_y={max_y}, offset_y={offset_y}");
+        assert!(
+            (max_y + offset_y).abs() < 1.0,
+            "max_y={max_y}, offset_y={offset_y}"
+        );
 
         // Streaming adds a large jump (> 40px): still sticks to the exact bottom.
         view.update(cx, |this, cx| {
@@ -1800,12 +1794,16 @@ mod tests {
             )
         });
         assert!(following);
-        assert!(max_y > 600. && (max_y + offset_y).abs() < 1.0, "max_y={max_y}, offset_y={offset_y}");
+        assert!(
+            max_y > 600. && (max_y + offset_y).abs() < 1.0,
+            "max_y={max_y}, offset_y={offset_y}"
+        );
 
         // User scrolls up: pauses following and stays at user's position during further streaming.
         view.update(cx, |this, cx| {
             let current = this.scroll.offset();
-            this.scroll.set_offset(point(current.x, current.y + px(120.)));
+            this.scroll
+                .set_offset(point(current.x, current.y + px(120.)));
             cx.notify();
         });
         draw_settle(cx);

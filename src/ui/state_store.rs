@@ -476,6 +476,7 @@ mod tests {
                         resets_at: Some(now + chrono::Duration::hours(2)),
                     }],
                 }],
+                quota_note: None,
                 credits: None,
                 reset_credits: 1,
                 resets: Vec::new(),

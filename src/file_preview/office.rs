@@ -427,20 +427,14 @@ pub(super) fn sort_spans_into_lines(mut spans: Vec<TextSpan>) -> Vec<Vec<TextSpa
 }
 
 fn transform_pptx_rect(
-    left: f32,
-    top: f32,
-    right: f32,
-    bottom: f32,
-    cx: f32,
-    cy: f32,
-    rotation_deg: f32,
-    flip_h: bool,
-    flip_v: bool,
+    (left, top, right, bottom): (f32, f32, f32, f32),
+    (cx, cy): (f32, f32),
+    transform: &betteroffice_pptx::Transform,
 ) -> (f32, f32, f32, f32) {
-    if rotation_deg.abs() < 0.01 && !flip_h && !flip_v {
+    if transform.rotation_deg.abs() < 0.01 && !transform.flip_h && !transform.flip_v {
         return (left, top, right, bottom);
     }
-    let rad = rotation_deg.to_radians();
+    let rad = transform.rotation_deg.to_radians();
     let (sin, cos) = rad.sin_cos();
     let corners = [(left, top), (right, top), (right, bottom), (left, bottom)];
     let mut min_x = f32::INFINITY;
@@ -450,10 +444,10 @@ fn transform_pptx_rect(
     for (x, y) in corners {
         let mut dx = x - cx;
         let mut dy = y - cy;
-        if flip_h {
+        if transform.flip_h {
             dx = -dx;
         }
-        if flip_v {
+        if transform.flip_v {
             dy = -dy;
         }
         let rx = cx + dx * cos - dy * sin;
@@ -533,15 +527,9 @@ fn collect_pptx_primitives(
                             (line_top, line_bottom)
                         };
                         let (rl, rt, rr, rb) = transform_pptx_rect(
-                            run.x,
-                            t,
-                            run.x + run.width.max(1.0),
-                            b,
-                            cx,
-                            cy,
-                            transform.rotation_deg,
-                            transform.flip_h,
-                            transform.flip_v,
+                            (run.x, t, run.x + run.width.max(1.0), b),
+                            (cx, cy),
+                            transform,
                         );
                         let left = clamp01(rl / slide_w);
                         let top = clamp01(rt / slide_h);
@@ -1279,8 +1267,7 @@ mod tests {
 
         assert_eq!(read_bounded_bytes(&small, 9)?.len(), 9);
         let bounded_err = read_bounded_bytes(&small, 8)
-            .err()
-            .expect("growing file exceeding limit should be rejected");
+            .expect_err("growing file exceeding limit should be rejected");
         assert!(bounded_err.to_string().contains("64 MiB"));
         Ok(())
     }

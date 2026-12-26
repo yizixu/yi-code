@@ -1,13 +1,14 @@
 use super::*;
+use crate::group_history as history;
 use crate::store::{Group, TaskState as State};
 use anyhow::{Context as _, Result, anyhow, ensure};
 use serde_json::{Value, json};
 
-mod history;
 mod mentions;
 mod panel;
+pub(super) use history::GroupResult;
 pub(in crate::ui) use history::Target;
-use history::{History, Reply, new_round};
+use history::{History, Reply};
 pub(super) use mentions::mention_items;
 
 pub(in crate::ui) struct Groups {
@@ -60,7 +61,7 @@ impl Groups {
                     shift,
                     secondary: false,
                 } => {
-                    if !*shift && s.confirm_composer_popup(w, cx) {
+                    if !*shift && s.confirm_composer_popup(false, w, cx) {
                         return;
                     }
                     if !*shift && s.settings.general.send_key == SendKey::Enter {
@@ -130,18 +131,8 @@ impl Groups {
     }
 
     pub(super) fn running(&self, id: Uuid, slug: &str) -> Option<Uuid> {
-        let log = self.log(id).ok()?;
-        let (i, j) = log.pending(slug)?;
-        let round = &log.rounds[i];
-        (round.replies[j].state == State::Running).then_some(round.id)
+        self.log(id).ok()?.running(slug)
     }
-}
-
-pub(super) struct GroupResult {
-    id: Uuid,
-    text: String,
-    state: State,
-    error: Option<String>,
 }
 
 fn public_text(entries: &[Entry]) -> String {
@@ -159,13 +150,7 @@ fn public_text(entries: &[Entry]) -> String {
 
 impl GroupResult {
     pub(super) fn new(id: Uuid, entries: &[Entry], outcome: &ReplyOutcome) -> Self {
-        let (state, error) = outcome.status();
-        Self {
-            id,
-            text: public_text(entries),
-            state,
-            error: error.map(str::to_owned),
-        }
+        Self::from_outcome(id, public_text(entries), outcome)
     }
 }
 
@@ -204,7 +189,7 @@ impl Workspace {
                 .member_group(&task.slug)
                 .is_some_and(|g| self.groups.pending(g.id, &task.slug).is_some());
             let busy = self.chats.tasks.get(&task.slug).is_some_and(|chat| {
-                chat.cli_job.is_some() || !matches!(chat.phase, Phase::Offline | Phase::Idle)
+                chat.cli_job.is_some() || !matches!(chat.core.phase, Phase::Offline | Phase::Idle)
             });
             ensure!(
                 !pending && !busy && !self.ui_state.background_sessions.contains_key(&task.slug),
@@ -357,10 +342,9 @@ impl Workspace {
             self.close_form(w, cx);
         }
         let active = self.view.library.active_group();
-        if !self.cli_host
-            && (active != previous.active_group()
-                || matches!(cmd, Command::SelectGroup(_))
-                || matches!(cmd, Command::SaveGroup(_, group, _) if active == Some(group.id) && self.pending_cli.is_none()))
+        if active != previous.active_group()
+            || matches!(cmd, Command::SelectGroup(_))
+            || matches!(cmd, Command::SaveGroup(_, group, _) if active == Some(group.id) && self.pending_cli.is_none())
         {
             self.restore_group_input(w, cx);
         }
@@ -382,7 +366,7 @@ impl Workspace {
             } else {
                 state.group_drafts.insert(id, text.clone());
             }
-            if !self.cli_host && self.view.library.active_group() == Some(id) {
+            if self.view.library.active_group() == Some(id) {
                 let (_, group) = self.view.library.group(id).context("找不到指定群聊")?;
                 let draft = mentions::draft(group, &text)?;
                 self.groups.input.update(cx, |input, cx| -> Result<()> {
@@ -408,56 +392,18 @@ impl Workspace {
     }
 
     pub(in crate::ui) fn group_round_status(&self, id: Uuid, round_id: Uuid) -> Result<Value> {
-        let log = self.groups.log(id)?;
-        let round = log
-            .rounds
-            .iter()
-            .find(|r| r.id == round_id)
-            .context("找不到指定群聊轮次")?;
-        let mut rounds = vec![round.clone()];
-        rounds.extend(
-            log.rounds
-                .iter()
-                .filter(|r| r.delegated_by == Some(round_id))
-                .cloned(),
-        );
-        self.fill_group_streams(&mut rounds);
-        let mut state = (0, "completed");
-        for reply in rounds.iter().flat_map(|r| &r.replies) {
-            let current = match reply.state {
-                State::Running => match self.chats.tasks.get(&reply.slug) {
-                    Some(chat) if !chat.permissions.is_empty() => (7, "awaiting_approval"),
-                    Some(chat) if !chat.questions.is_empty() => (6, "awaiting_answer"),
-                    _ => (5, "running"),
-                },
-                State::Queued => (4, "queued"),
-                State::Failed => (3, "failed"),
-                State::Interrupted => (2, "interrupted"),
-                State::Cancelled => (1, "cancelled"),
-                State::Completed => (0, "completed"),
-            };
-            state = state.max(current);
-        }
-        Ok(
-            json!({"group_id":id, "round_id":round_id, "state":state.1, "replies":rounds[0].replies, "related":&rounds[1..]}),
+        self.groups.log(id)?.round_status(
+            id,
+            round_id,
+            |slug| self.chats.tasks.get(slug).map(|chat| &chat.core),
+            |slug| self.group_stream(slug),
         )
     }
 
     pub(in crate::ui) fn group_read(&self, id: Uuid, limit: usize) -> Result<Value> {
-        let rounds = &self.groups.log(id)?.rounds;
-        let mut recent = rounds[rounds.len().saturating_sub(limit)..].to_vec();
-        self.fill_group_streams(&mut recent);
-        Ok(serde_json::to_value(recent)?)
-    }
-
-    fn fill_group_streams(&self, recent: &mut [history::Round]) {
-        for reply in recent
-            .iter_mut()
-            .flat_map(|r| &mut r.replies)
-            .filter(|r| r.state == State::Running)
-        {
-            reply.text = self.group_stream(&reply.slug);
-        }
+        self.groups
+            .log(id)?
+            .read(limit, |slug| self.group_stream(slug))
     }
 
     fn group_stream(&self, slug: &str) -> String {
@@ -472,29 +418,38 @@ impl Workspace {
 
     pub(in crate::ui) fn group_status(&self, id: Uuid) -> Result<Value> {
         let (ws, group) = self.view.library.group(id).context("找不到群聊")?;
-        let log = self.groups.log(id)?;
-        let members = group
-            .members
-            .iter()
-            .map(|m| {
-                let status = ws
-                    .sessions
-                    .iter()
-                    .find(|s| s.slug == m.slug)
-                    .map(|s| self.chats.session_status(s));
-                let state = match status {
-                    Some(SessionStatus::Approval) => "awaiting_approval",
-                    Some(SessionStatus::Question) => "awaiting_answer",
-                    _ => match self.groups.pending(id, &m.slug).map(|r| r.state) {
-                        Some(State::Queued) => "queued",
-                        Some(State::Running) => "running",
-                        _ => "idle",
-                    },
-                };
-                json!({"member_id":m.slug,"name":m.name,"state":state})
-            })
-            .collect::<Vec<_>>();
-        Ok(json!({"group_id":id,"members":members,"rounds":log.rounds.len()}))
+        Ok(self.groups.log(id)?.status(group, |slug| {
+            ws.sessions
+                .iter()
+                .find(|s| s.slug == slug)
+                .map(|s| self.chats.session_status(s))
+        }))
+    }
+
+    fn ensure_group_send_ready(&self) -> Result<()> {
+        ensure!(
+            !matches!(self.pending_command, Some(PendingCommand::Operation)),
+            "工作台正在处理其他操作，请稍后重试"
+        );
+        Ok(())
+    }
+
+    pub(in crate::ui) fn send_scheduled_group(
+        &mut self,
+        group_id: Uuid,
+        run_id: Uuid,
+        text: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let (_, group) = self.view.library.group(group_id).context("找不到群聊")?;
+        let log = self.groups.log(group_id)?;
+        let Some(round) = log.scheduled_round(group, run_id, &text)? else {
+            return Ok(());
+        };
+        self.ensure_group_send_ready()?;
+        self.send_group_round(group_id, log.clone(), round, None, w, cx)?;
+        Ok(())
     }
 
     pub(in crate::ui) fn group_send(
@@ -506,44 +461,36 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<Value> {
-        ensure!(
-            !matches!(self.pending_command, Some(PendingCommand::Operation)),
-            "工作台正在处理其他操作，请稍后重试"
-        );
+        self.ensure_group_send_ready()?;
         let (_, group) = self.view.library.group(id).context("找不到群聊")?;
-        let mut log = self.groups.log(id)?.clone();
-        let is_member = sender.is_some_and(|slug| group.members.iter().any(|m| m.slug == slug));
-        let round = if let Some(sender) = sender.filter(|_| is_member) {
-            let parent = self
-                .chats
-                .tasks
-                .get(sender)
-                .and_then(|c| c.group_turn)
-                .context("请在当前群聊轮次内点名其他成员")?;
-            let origin = log
-                .rounds
-                .iter()
-                .find(|r| r.id == parent)
-                .context("找不到当前群聊轮次")?;
-            log.member_round(group, origin, sender, &text, target)?
-        } else {
-            let author = sender
-                .and_then(|slug| self.view.library.session_workspace(slug))
-                .map(|(_, _, session)| format!("会话「{}」", session.name));
-            new_round(group, author.as_deref().unwrap_or("我"), &text, target)?
-        };
+        let log = self.groups.log(id)?;
+        let round = log.sent_round(&self.view.library, group, sender, &text, target, |slug| {
+            self.chats.tasks.get(slug).and_then(|chat| chat.group_turn)
+        })?;
+        self.send_group_round(id, log.clone(), round, sender, w, cx)
+    }
+
+    fn send_group_round(
+        &mut self,
+        id: Uuid,
+        mut log: History,
+        round: history::Round,
+        member: Option<&str>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Value> {
         let to_user = round.mentions.as_deref() == Some("@我");
-        let receipt = json!({"group_id":id,"round_id":round.id,"members":round.replies.iter().map(|r|&r.slug).collect::<Vec<_>>()});
+        let receipt = round.receipt(id);
         for reply in &round.replies {
             if let Some(chat) = self.chats.tasks.get_mut(&reply.slug)
-                && chat.phase == Phase::Offline
+                && chat.core.phase == Phase::Offline
             {
-                chat.error = None;
+                chat.clear_error();
             }
         }
         log.push(round);
         self.groups.replace(id, log)?;
-        if let Some(sender) = sender.filter(|_| is_member && to_user) {
+        if let Some(sender) = member.filter(|_| to_user) {
             self.group_mention(id, sender, w, cx);
         }
         self.drive_group(id, w, cx);
@@ -553,7 +500,7 @@ impl Workspace {
     }
 
     fn group_mention(&mut self, id: Uuid, sender: &str, w: &mut Window, cx: &mut Context<Self>) {
-        let visible = !self.cli_host && self.view.library.active_group() == Some(id);
+        let visible = self.view.library.active_group() == Some(id);
         if !visible && self.ui_state.unread_group_mentions.insert(id) {
             self.schedule_ui_state_save(cx);
         }
@@ -575,25 +522,15 @@ impl Workspace {
             "找不到指定群成员"
         );
         let mut log = self.groups.log(id)?.clone();
-        for reply in log.rounds.iter_mut().flat_map(|r| &mut r.replies) {
-            if reply.state.active() && member.is_none_or(|slug| slug == reply.slug) {
-                if reply.state == State::Running {
-                    reply.text = self.group_stream(&reply.slug);
-                }
-                reply.state = State::Cancelled;
-            }
-        }
+        log.cancel(member, |slug| self.group_stream(slug));
         self.groups.replace(id, log)?;
         for m in &group.members {
             if member.is_none_or(|slug| slug == m.slug)
                 && let Some(chat) = self.chats.tasks.get_mut(&m.slug)
                 && chat.group_turn.take().is_some()
-                && chat.phase == Phase::Prompting
-                && chat.send(acp::Input::Cancel)
+                && chat.core.phase == Phase::Prompting
             {
-                chat.phase = Phase::Cancelling;
-                chat.permissions.clear();
-                chat.questions.clear();
+                chat.send(acp::Input::Cancel);
             }
         }
         self.drive_group(id, w, cx);
@@ -620,27 +557,9 @@ impl Workspace {
             let Some(Ok(log)) = self.groups.logs.get_mut(&id) else {
                 return;
             };
-            let Some(i) = log.rounds.iter().position(|r| r.id == result.id) else {
+            let Some(to_user) = log.finish(group, slug, result) else {
                 return;
             };
-            let Some(reply) = log.rounds[i]
-                .replies
-                .iter_mut()
-                .find(|r| r.slug == slug && r.state == State::Running)
-            else {
-                return;
-            };
-            log.sequence += 1;
-            reply.finished = log.sequence;
-            reply.text = result.text;
-            reply.state = result.state;
-            reply.error = result.error;
-            let to_user =
-                reply.state == State::Completed && history::user_message(&reply.text).is_some();
-            if !to_user {
-                log.route_reply(group, i, slug);
-            }
-            log.maybe_summarize(group, i);
             if let Err(e) = log.save(&self.groups.dir, id) {
                 self.push_notice(notices::NoticeLevel::Error, format!("{e:#}"), cx);
                 return;
@@ -676,10 +595,7 @@ impl Workspace {
                         let Some((i, j)) = log.pending(&member.slug) else {
                             return;
                         };
-                        let reply = &mut log.rounds[i].replies[j];
-                        reply.state = State::Failed;
-                        reply.error = Some(format!("{error:#}"));
-                        log.maybe_summarize(&group, i);
+                        log.fail_dispatch(&group, i, j, format!("{error:#}"));
                         if let Err(error) = log.save(&self.groups.dir, id) {
                             self.push_notice(notices::NoticeLevel::Error, format!("{error:#}"), cx);
                             return;
@@ -705,10 +621,7 @@ impl Workspace {
         let Some((i, j)) = log.pending(slug) else {
             return Ok(());
         };
-        let round = &log.rounds[i];
-        if round.replies[j].state == State::Running
-            || (round.sequential && round.replies[..j].iter().any(|r| r.state.active()))
-        {
+        if !log.rounds[i].ready(j) {
             return Ok(());
         }
         let (_, _, task) = self
@@ -724,12 +637,12 @@ impl Workspace {
             .chats
             .tasks
             .get(slug)
-            .is_none_or(|c| c.phase == Phase::Offline && c.error.is_none())
+            .is_none_or(|c| c.core.phase == Phase::Offline && c.error.is_none())
         {
             self.open_chat(slug, w, cx);
         }
         let chat = self.chats.tasks.get_mut(slug).context("无法打开成员会话")?;
-        match chat.phase {
+        match chat.core.phase {
             Phase::Offline => {
                 return Err(anyhow!(
                     "{}",
@@ -745,17 +658,7 @@ impl Workspace {
             .get_mut(&group.id)
             .and_then(|log| log.as_mut().ok())
             .context("无法读取群聊历史")?;
-        let prompt = log.prompt(group, i, j);
-        let round = &mut log.rounds[i];
-        let display = format!(
-            "[群聊 · {}] {}：{}",
-            group.name,
-            round.sender,
-            round.message()
-        );
-        let round_id = round.id;
-        round.replies[j].state = State::Running;
-        round.replies[j].seen = log.sequence;
+        let (round_id, prompt, display) = log.start(group, i, j);
         log.save(&self.groups.dir, group.id)?;
         if !chat.start_prompt_with_display(
             prompt,

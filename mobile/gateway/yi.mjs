@@ -63,7 +63,48 @@ function sessionSummary(session) {
   const summary = { id, name, agent, status };
   if (status === 'archived' && session.helper_for) summary.helper = true;
   if (Number.isSafeInteger(session.queue_count) && session.queue_count > 0) summary.queued = session.queue_count;
+  if (typeof session.updated_at === 'string' && Number.isFinite(Date.parse(session.updated_at))) {
+    summary.updatedAt = session.updated_at;
+  }
+  if (status === 'failed' && typeof session.error === 'string' && session.error.trim()) {
+    summary.error = session.error.trim().slice(0, 200);
+  }
   return summary;
+}
+
+function workspaceStatusBucket(status) {
+  switch (status) {
+    case 'awaiting_approval':
+    case 'awaiting_answer':
+    case 'failed':
+      return 'pending';
+    case 'running':
+    case 'connecting':
+    case 'queued':
+    case 'submitted':
+      return 'running';
+    case 'unread':
+      return 'unread';
+    default:
+      return null;
+  }
+}
+
+function aggregateWorkspaceStatus(sessions, restrictedId) {
+  const counts = new Map();
+  for (const session of sessions) {
+    if (!session || session.status === 'archived' || typeof session.workspace_id !== 'string') continue;
+    if (restrictedId && session.workspace_id !== restrictedId) continue;
+    const bucket = workspaceStatusBucket(session.status);
+    if (!bucket) continue;
+    let entry = counts.get(session.workspace_id);
+    if (!entry) {
+      entry = {};
+      counts.set(session.workspace_id, entry);
+    }
+    entry[bucket] = (entry[bucket] ?? 0) + 1;
+  }
+  return counts;
 }
 
 function choices(slot) {
@@ -178,7 +219,7 @@ export function createYiClient(options) {
     }
   }
 
-  async function listWorkspaces() {
+  async function readDirectory(statusByWorkspace = null) {
     const [projects, workspaces] = await Promise.all([
       invoke(['project', 'list']), invoke(['workspace', 'list']),
     ]);
@@ -191,6 +232,8 @@ export function createYiClient(options) {
         throw invalidResponse();
       }
       const summary = { id: item.id, name: item.name };
+      const status = statusByWorkspace?.get(item.id);
+      if (status) summary.status = status;
       if (item.scratch) scratch.push(summary);
       else byId.set(item.id, summary);
     }
@@ -204,6 +247,23 @@ export function createYiClient(options) {
     if (scratch.length) groups.push({ name: scratchGroup, workspaces: scratch });
     if (restrictedId && !groups.length) throw new GatewayError(404, '找不到指定工作区');
     return { projects: groups };
+  }
+
+  async function listWorkspaces() {
+    const sessionArgs = restrictedId ? ['session', 'list', '--workspace', restrictedId] : ['session', 'list'];
+    const [directory, sessions] = await Promise.all([
+      readDirectory(),
+      invoke(sessionArgs),
+    ]);
+    if (!Array.isArray(sessions)) throw invalidResponse();
+    const statusByWorkspace = aggregateWorkspaceStatus(sessions, restrictedId);
+    for (const project of directory.projects) {
+      for (const entry of project.workspaces) {
+        const status = statusByWorkspace.get(entry.id);
+        if (status) entry.status = status;
+      }
+    }
+    return directory;
   }
 
   async function providers() {
@@ -398,6 +458,13 @@ export function createYiClient(options) {
     throw new GatewayError(503, '会话历史仍在加载，请稍后重试');
   }
 
+  async function markRead(workspace, id) {
+    await ownedSession(workspace, id);
+    const result = await invoke(['session', 'mark-read', id]);
+    if (result?.id !== id || typeof result.status !== 'string') throw invalidResponse();
+    return { id, status: result.status };
+  }
+
   return {
     listWorkspaces,
     providers,
@@ -406,13 +473,17 @@ export function createYiClient(options) {
     tasks,
     control,
     setArchived,
+    markRead,
     async getWorkspace(workspace, archived = false) {
       checkWorkspace(workspace);
-      const { projects } = await listWorkspaces();
+      const [{ projects }, rawSessions] = await Promise.all([
+        readDirectory(),
+        listSessions(workspace, archived),
+      ]);
       for (const project of projects) {
         const info = project.workspaces.find((entry) => entry.id === workspace);
         if (info) {
-          const sessions = (await listSessions(workspace, archived)).map(sessionSummary);
+          const sessions = rawSessions.map(sessionSummary);
           return { ...info, project: project.name, sessions };
         }
       }

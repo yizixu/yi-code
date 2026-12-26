@@ -114,8 +114,10 @@ struct RunState {
     last_stop_reason: Option<String>,
     last_error_message: Option<String>,
     message_seq: u64,
+    compaction_seq: u64,
     active_message_id: Option<String>,
     active_thought_id: Option<String>,
+    active_compaction_id: Option<String>,
     tool_args: HashMap<String, (String, Value)>,
     questions: HashMap<Uuid, PendingUiRequest>,
 }
@@ -124,6 +126,9 @@ enum InternalEvent {
     AgentEnd {
         stop_reason: StopReason,
         error_message: Option<String>,
+    },
+    CompactionDone {
+        result: Result<Value, String>,
     },
     ReaderClosed,
 }
@@ -189,10 +194,11 @@ impl PiRpc {
 static PI_FORCE_NO_EXTENSIONS: AtomicBool = AtomicBool::new(false);
 
 struct InitializedPi {
-    _job: std::os::windows::io::OwnedHandle,
+    _job: crate::command::Job,
     child: tokio::process::Child,
     rpc: Arc<PiRpc>,
     state: Arc<Mutex<RunState>>,
+    internal_tx: mpsc::UnboundedSender<InternalEvent>,
     internal_rx: mpsc::UnboundedReceiver<InternalEvent>,
     reader_handle: tokio::task::JoinHandle<()>,
     stderr_handle: Option<tokio::task::JoinHandle<()>>,
@@ -238,6 +244,8 @@ async fn spawn_and_init_rpc(
     let job = command::process_job()
         .context("无法创建 Pi 进程作业")
         .map_err(|e| (e, String::new()))?;
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
     let mut child = Command::from(command)
         .current_dir(cwd)
         .stdin(Stdio::piped())
@@ -247,6 +255,12 @@ async fn spawn_and_init_rpc(
         .spawn()
         .context("无法启动 Pi RPC 进程")
         .map_err(|e| (e, String::new()))?;
+    #[cfg(unix)]
+    let raw_handle = child
+        .id()
+        .context("Pi 进程已退出")
+        .map_err(|e| (e, String::new()))?;
+    #[cfg(windows)]
     let raw_handle = child
         .raw_handle()
         .context("Pi 进程已退出")
@@ -379,6 +393,7 @@ async fn spawn_and_init_rpc(
             child,
             rpc,
             state,
+            internal_tx,
             internal_rx,
             reader_handle,
             stderr_handle,
@@ -443,6 +458,7 @@ pub(crate) async fn connect(
         mut child,
         rpc,
         state,
+        internal_tx,
         mut internal_rx,
         reader_handle,
         stderr_handle,
@@ -546,6 +562,70 @@ pub(crate) async fn connect(
                         }
                         let _ = events.try_send(Event::End(stop_reason));
                     }
+                    Some(InternalEvent::CompactionDone { result }) => {
+                        let (aborted, active_id) = {
+                            let mut st = state.lock().unwrap();
+                            let aborted = std::mem::take(&mut st.abort_requested);
+                            let active_id = st.active_compaction_id.take();
+                            (aborted, active_id)
+                        };
+                        match result {
+                            Ok(data) => {
+                                let summary_text = format_pi_compaction_message(Some(&data));
+                                if let Some(call_id) = active_id {
+                                    let fields = ToolCallUpdateFields::new()
+                                        .status(ToolCallStatus::Completed)
+                                        .content(vec![ToolCallContent::Content(Content::new(
+                                            ContentBlock::Text(TextContent::new(
+                                                summary_text.clone(),
+                                            )),
+                                        ))]);
+                                    let _ = events.try_send(Event::Update(Box::new(
+                                        SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                                            ToolCallId::new(call_id),
+                                            fields,
+                                        )),
+                                    )));
+                                }
+                                if let Ok(stats) = rpc
+                                    .request(
+                                        json!({"type": "get_session_stats"}),
+                                        Duration::from_secs(10),
+                                    )
+                                    .await
+                                    && let Some(usage) = parse_session_stats_usage(&stats)
+                                {
+                                    let _ = events.try_send(Event::Usage(usage));
+                                }
+                                let _ = events.try_send(Event::Update(Box::new(
+                                    SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                                        ContentBlock::Text(TextContent::new(summary_text)),
+                                    )),
+                                )));
+                                let _ = events.try_send(Event::End(StopReason::EndTurn));
+                            }
+                            Err(error) => {
+                                if let Some(call_id) = active_id {
+                                    let fields =
+                                        ToolCallUpdateFields::new().status(ToolCallStatus::Failed);
+                                    let _ = events.try_send(Event::Update(Box::new(
+                                        SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                                            ToolCallId::new(call_id),
+                                            fields,
+                                        )),
+                                    )));
+                                }
+                                if aborted || error.to_ascii_lowercase().contains("abort") {
+                                    let _ = events.try_send(Event::End(StopReason::Cancelled));
+                                } else {
+                                    let _ = events.try_send(Event::PromptError(format!(
+                                        "上下文压缩失败：{}",
+                                        format_pi_error(&error)
+                                    )));
+                                }
+                            }
+                        }
+                    }
                     Some(InternalEvent::ReaderClosed) | None => {
                         let detail = format_stderr_tail(&stderr_tail);
                         let msg = if detail.is_empty() {
@@ -564,6 +644,30 @@ pub(crate) async fn connect(
                 };
                 match input {
                     Input::Prompt(text, attachments) => {
+                        if let Some(instructions) = acp::parse_compact_command(&text) {
+                            if !attachments.images.is_empty() || !attachments.files.is_empty() {
+                                let _ = events.try_send(Event::PromptError(
+                                    "/compact 命令不支持附带图片或文件。".into(),
+                                ));
+                                continue;
+                            }
+                            let call_id = start_compaction_tool(&state, events);
+                            let _ = call_id;
+                            let mut payload = json!({"type": "compact"});
+                            if !instructions.is_empty() {
+                                payload["customInstructions"] = Value::String(instructions.to_owned());
+                            }
+                            let rpc_clone = rpc.clone();
+                            let tx_clone = internal_tx.clone();
+                            tokio::spawn(async move {
+                                let result = rpc_clone
+                                    .request(payload, Duration::from_secs(600))
+                                    .await
+                                    .map_err(|error| format!("{error:#}"));
+                                let _ = tx_clone.send(InternalEvent::CompactionDone { result });
+                            });
+                            continue;
+                        }
                         let (mut message, images) = build_pi_prompt(&text, &attachments);
                         let mut injected_prompt = None;
                         if let Some(host) = pending_host {
@@ -583,15 +687,19 @@ pub(crate) async fn connect(
                             payload["images"] = Value::Array(images);
                         }
                         match rpc.request(payload, Duration::from_secs(30)).await {
-                            Ok(_) => {
+                            Ok(resp) => {
                                 if let Some(prefix) = injected_prompt {
                                     let _ = events.try_send(Event::InjectedPrompt(prefix));
                                     pending_host = None;
                                 }
+                                if resp.get("disposition").and_then(Value::as_str)
+                                    == Some("handled")
+                                {
+                                    let _ = events.try_send(Event::End(StopReason::EndTurn));
+                                }
                             }
                             Err(error) => {
                                 let _ = events.try_send(Event::PromptError(format_pi_error(&format!("{error:#}"))));
-                                let _ = events.try_send(Event::End(StopReason::EndTurn));
                             }
                         }
                     }
@@ -1098,9 +1206,11 @@ fn handle_event(
                     if let Some(delta) = delta_event.get("delta").and_then(Value::as_str)
                         && !delta.is_empty()
                     {
-                        let mut chunk = ContentChunk::new(ContentBlock::Text(TextContent::new(delta)));
-                        chunk.message_id =
-                            Some(pi_stream_chunk_id("pi-msg", msg, delta_event, state, false).into());
+                        let mut chunk =
+                            ContentChunk::new(ContentBlock::Text(TextContent::new(delta)));
+                        chunk.message_id = Some(
+                            pi_stream_chunk_id("pi-msg", msg, delta_event, state, false).into(),
+                        );
                         let _ = events.try_send(Event::Update(Box::new(
                             SessionUpdate::AgentMessageChunk(chunk),
                         )));
@@ -1110,9 +1220,11 @@ fn handle_event(
                     if let Some(delta) = delta_event.get("delta").and_then(Value::as_str)
                         && !delta.is_empty()
                     {
-                        let mut chunk = ContentChunk::new(ContentBlock::Text(TextContent::new(delta)));
-                        chunk.message_id =
-                            Some(pi_stream_chunk_id("pi-thought", msg, delta_event, state, true).into());
+                        let mut chunk =
+                            ContentChunk::new(ContentBlock::Text(TextContent::new(delta)));
+                        chunk.message_id = Some(
+                            pi_stream_chunk_id("pi-thought", msg, delta_event, state, true).into(),
+                        );
                         let _ = events.try_send(Event::Update(Box::new(
                             SessionUpdate::AgentThoughtChunk(chunk),
                         )));
@@ -1262,6 +1374,46 @@ fn handle_event(
                 error_message: error_to_report,
             });
         }
+        "compaction_start" => {
+            start_compaction_tool(state, events);
+        }
+        "compaction_end" => {
+            let aborted = msg.get("aborted").and_then(Value::as_bool).unwrap_or(false);
+            let error_message = msg
+                .get("errorMessage")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let result = msg.get("result");
+            let call_id = {
+                let mut st = state.lock().unwrap();
+                st.active_compaction_id.take().unwrap_or_else(|| {
+                    st.compaction_seq += 1;
+                    format!("pi-compact-{}", st.compaction_seq)
+                })
+            };
+            let status = if aborted || error_message.is_some() {
+                ToolCallStatus::Failed
+            } else {
+                ToolCallStatus::Completed
+            };
+            let detail = if aborted {
+                "上下文压缩已取消。".to_owned()
+            } else if let Some(err) = error_message {
+                format!("上下文压缩失败：{err}")
+            } else {
+                format_pi_compaction_message(result)
+            };
+            let fields =
+                ToolCallUpdateFields::new()
+                    .status(status)
+                    .content(vec![ToolCallContent::Content(Content::new(
+                        ContentBlock::Text(TextContent::new(detail)),
+                    ))]);
+            let _ = events.try_send(Event::Update(Box::new(SessionUpdate::ToolCallUpdate(
+                ToolCallUpdate::new(ToolCallId::new(call_id), fields),
+            ))));
+        }
         "extension_ui_request" => {
             let Some(pi_id) = msg.get("id").and_then(Value::as_str) else {
                 return;
@@ -1302,7 +1454,7 @@ fn tool_kind(name: &str) -> ToolKind {
     }
 }
 
-fn tool_arg_path<'a>(args: &'a Value) -> Option<&'a str> {
+fn tool_arg_path(args: &Value) -> Option<&str> {
     args.get("path")
         .or_else(|| args.get("file_path"))
         .and_then(Value::as_str)
@@ -1478,14 +1630,15 @@ fn replay_messages(messages: &[Value], cwd: &Path, events: &async_channel::Sende
     let mut tool_calls: HashMap<String, (String, Value)> = HashMap::new();
     let mut resolved_tools: HashSet<String> = HashSet::new();
 
-    for msg in messages {
+    for (msg_idx, msg) in messages.iter().enumerate() {
         let Some(role) = msg.get("role").and_then(Value::as_str) else {
             continue;
         };
         match role {
             "user" => {
+                let user_msg_id = format!("pi-user-{msg_idx}");
                 if let Some(text) = msg.get("content").and_then(Value::as_str) {
-                    if emit_replayed_user_text(text, events) {
+                    if emit_replayed_user_text(text, Some(user_msg_id.as_str()), events) {
                         saw_cli_prefix = true;
                     }
                 } else if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
@@ -1493,7 +1646,11 @@ fn replay_messages(messages: &[Value], cwd: &Path, events: &async_channel::Sende
                         match block.get("type").and_then(Value::as_str) {
                             Some("text") => {
                                 if let Some(text) = block.get("text").and_then(Value::as_str)
-                                    && emit_replayed_user_text(text, events)
+                                    && emit_replayed_user_text(
+                                        text,
+                                        Some(user_msg_id.as_str()),
+                                        events,
+                                    )
                                 {
                                     saw_cli_prefix = true;
                                 }
@@ -1503,10 +1660,12 @@ fn replay_messages(messages: &[Value], cwd: &Path, events: &async_channel::Sende
                                     block.get("data").and_then(Value::as_str),
                                     block.get("mimeType").and_then(Value::as_str),
                                 ) {
+                                    let mut chunk = ContentChunk::new(ContentBlock::Image(
+                                        ImageContent::new(data, mime),
+                                    ));
+                                    chunk.message_id = Some(user_msg_id.clone().into());
                                     let _ = events.try_send(Event::Update(Box::new(
-                                        SessionUpdate::UserMessageChunk(ContentChunk::new(
-                                            ContentBlock::Image(ImageContent::new(data, mime)),
-                                        )),
+                                        SessionUpdate::UserMessageChunk(chunk),
                                     )));
                                 }
                             }
@@ -1599,6 +1758,23 @@ fn replay_messages(messages: &[Value], cwd: &Path, events: &async_channel::Sende
                     update,
                 ))));
             }
+            "compactionSummary" => {
+                let summary_text = format_pi_compaction_message(Some(msg));
+                let call_id = format!("pi-compact-replay-{msg_idx}");
+                let call = ToolCall::new(ToolCallId::new(call_id), acp::COMPACT_TOOL_TITLE)
+                    .kind(ToolKind::Other)
+                    .status(ToolCallStatus::Completed)
+                    .content(vec![ToolCallContent::Content(Content::new(
+                        ContentBlock::Text(TextContent::new(summary_text.clone())),
+                    ))]);
+                let _ = events.try_send(Event::Update(Box::new(SessionUpdate::ToolCall(call))));
+                let mut chunk =
+                    ContentChunk::new(ContentBlock::Text(TextContent::new(summary_text)));
+                chunk.message_id = Some(format!("pi-compact-msg-{msg_idx}").into());
+                let _ = events.try_send(Event::Update(Box::new(SessionUpdate::AgentMessageChunk(
+                    chunk,
+                ))));
+            }
             "bashExecution" => {
                 let cmd = msg.get("command").and_then(Value::as_str).unwrap_or("bash");
                 let output = msg.get("output").and_then(Value::as_str).unwrap_or("");
@@ -1635,7 +1811,46 @@ fn replay_messages(messages: &[Value], cwd: &Path, events: &async_channel::Sende
     saw_cli_prefix
 }
 
-fn emit_replayed_user_text(text: &str, events: &async_channel::Sender<Event>) -> bool {
+fn start_compaction_tool(
+    state: &Arc<Mutex<RunState>>,
+    events: &async_channel::Sender<Event>,
+) -> String {
+    let mut st = state.lock().unwrap();
+    if let Some(existing) = st.active_compaction_id.clone() {
+        return existing;
+    }
+    st.compaction_seq += 1;
+    let call_id = format!("pi-compact-{}", st.compaction_seq);
+    st.active_compaction_id = Some(call_id.clone());
+    drop(st);
+    let call = ToolCall::new(ToolCallId::new(call_id.clone()), acp::COMPACT_TOOL_TITLE)
+        .kind(ToolKind::Other)
+        .status(ToolCallStatus::InProgress);
+    let _ = events.try_send(Event::Update(Box::new(SessionUpdate::ToolCall(call))));
+    call_id
+}
+
+fn format_pi_compaction_message(data: Option<&Value>) -> String {
+    let before = data
+        .and_then(|v| v.get("tokensBefore"))
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0);
+    let after = data
+        .and_then(|v| v.get("estimatedTokensAfter"))
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0);
+    match (before, after) {
+        (Some(b), Some(a)) => format!("已完成当前会话上下文压缩（{b} → 约 {a} tokens）。"),
+        (Some(b), None) => format!("已完成当前会话上下文压缩（压缩前 {b} tokens）。"),
+        _ => acp::COMPACT_COMPLETED_MESSAGE.to_owned(),
+    }
+}
+
+fn emit_replayed_user_text(
+    text: &str,
+    message_id: Option<&str>,
+    events: &async_channel::Sender<Event>,
+) -> bool {
     let mut saw_prefix = false;
     let display_text = if text.contains("[yi-code CLI]") {
         saw_prefix = true;
@@ -1649,8 +1864,12 @@ fn emit_replayed_user_text(text: &str, events: &async_channel::Sender<Event>) ->
         text
     };
     if !display_text.is_empty() {
+        let mut chunk = ContentChunk::new(ContentBlock::Text(TextContent::new(display_text)));
+        if let Some(id) = message_id {
+            chunk.message_id = Some(id.to_owned().into());
+        }
         let _ = events.try_send(Event::Update(Box::new(SessionUpdate::UserMessageChunk(
-            ContentChunk::new(ContentBlock::Text(TextContent::new(display_text))),
+            chunk,
         ))));
     }
     saw_prefix
@@ -2102,5 +2321,90 @@ mod tests {
         assert!(a.is_some());
         assert_eq!(a, b);
         assert_ne!(b, c);
+    }
+
+    #[test]
+    fn handles_pi_compaction_events_and_replays_distinct_user_ids() {
+        let state = Arc::new(Mutex::new(RunState::default()));
+        let (events_tx, events_rx) = async_channel::unbounded();
+        let (internal_tx, _internal_rx) = mpsc::unbounded_channel();
+        let cwd = Path::new(".");
+
+        handle_event(
+            &json!({"type": "compaction_start", "reason": "manual"}),
+            cwd,
+            &state,
+            &events_tx,
+            &internal_tx,
+        );
+        handle_event(
+            &json!({
+                "type": "compaction_end",
+                "reason": "manual",
+                "result": {
+                    "summary": "summary",
+                    "tokensBefore": 120000,
+                    "estimatedTokensAfter": 24000
+                },
+                "aborted": false
+            }),
+            cwd,
+            &state,
+            &events_tx,
+            &internal_tx,
+        );
+
+        let mut saw_start = false;
+        let mut saw_done = false;
+        while let Ok(event) = events_rx.try_recv() {
+            if let Event::Update(update) = event {
+                match *update {
+                    SessionUpdate::ToolCall(call) => {
+                        assert_eq!(call.title, acp::COMPACT_TOOL_TITLE);
+                        assert_eq!(call.status, ToolCallStatus::InProgress);
+                        saw_start = true;
+                    }
+                    SessionUpdate::ToolCallUpdate(upd) => {
+                        assert_eq!(upd.fields.status, Some(ToolCallStatus::Completed));
+                        saw_done = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_start && saw_done);
+
+        // Replay: consecutive user messages get distinct message_ids and compactionSummary emits status.
+        let (replay_tx, replay_rx) = async_channel::unbounded();
+        let messages = vec![
+            json!({"role": "compactionSummary", "summary": "s", "tokensBefore": 90000}),
+            json!({"role": "user", "content": "/compact"}),
+            json!({"role": "user", "content": "继续任务"}),
+        ];
+        replay_messages(&messages, cwd, &replay_tx);
+
+        let mut user_ids = Vec::new();
+        let mut saw_compaction_summary = false;
+        while let Ok(event) = replay_rx.try_recv() {
+            if let Event::Update(update) = event {
+                match *update {
+                    SessionUpdate::UserMessageChunk(chunk) => {
+                        user_ids.push(chunk.message_id.map(|id| id.0.to_string()));
+                    }
+                    SessionUpdate::AgentMessageChunk(chunk) => {
+                        if let ContentBlock::Text(t) = chunk.content
+                            && t.text.contains("90000")
+                        {
+                            saw_compaction_summary = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_compaction_summary);
+        assert_eq!(user_ids.len(), 2);
+        assert!(user_ids[0].is_some() && user_ids[1].is_some());
+        assert_ne!(user_ids[0], user_ids[1]);
     }
 }

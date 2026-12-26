@@ -1,5 +1,11 @@
 use super::*;
-use anyhow::{Context as _, Result, anyhow, bail, ensure};
+use crate::session_commands::SessionInfo;
+pub(in crate::ui) use crate::session_config::{config_options_json, is_permission_key};
+use crate::session_config::{resolve_choice, snapshot_has_model};
+pub(in crate::ui) use crate::session_messages::{
+    RawMessage, filter_saved_messages, format_recent_messages,
+};
+use anyhow::{Context as _, Result, anyhow, ensure};
 use serde_json::{Value, json};
 use yi_code::cli::ConfigPair;
 
@@ -17,168 +23,8 @@ pub(in crate::ui) struct CliConfigJob {
     pub(in crate::ui) first_message_id: Option<Uuid>,
 }
 
-pub(in crate::ui) fn is_permission_key(key: &str) -> bool {
-    matches!(
-        key.trim().to_ascii_lowercase().as_str(),
-        "permission" | "permission_mode" | "mode"
-    )
-}
-
 pub(super) fn chat_config_json(chat: &Chat) -> Value {
-    json!(
-        [&chat.models, &chat.thoughts, &chat.speeds, &chat.modes]
-            .into_iter()
-            .flatten()
-            .map(select_config_json)
-            .collect::<Vec<_>>()
-    )
-}
-
-pub(in crate::ui) fn config_options_json(config: &[SessionConfigOption]) -> Value {
-    let models = SelectConfig::from_category(config, SessionConfigOptionCategory::Model);
-    let thoughts = SelectConfig::from_category(config, SessionConfigOptionCategory::ThoughtLevel);
-    let speeds = SelectConfig::from_category(config, SessionConfigOptionCategory::Speed);
-    let modes = SelectConfig::from_category(config, SessionConfigOptionCategory::Mode);
-    json!(
-        [&models, &thoughts, &speeds, &modes]
-            .into_iter()
-            .flatten()
-            .map(select_config_json)
-            .collect::<Vec<_>>()
-    )
-}
-
-fn select_config_json(config: &Arc<SelectConfig>) -> Value {
-    json!({
-        "key": config.id.0,
-        "current": config.current.0,
-        "category": config.category,
-        "options": config
-            .choices
-            .iter()
-            .map(|choice| json!({"value": choice.value.0, "label": choice.name}))
-            .collect::<Vec<_>>(),
-    })
-}
-
-fn format_choices(choices: &[&SessionConfigSelectOption]) -> String {
-    choices
-        .iter()
-        .map(|choice| {
-            if choice.name == choice.value.0.as_ref() {
-                choice.value.0.to_string()
-            } else {
-                format!("{} ({})", choice.value.0, choice.name)
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-pub(super) fn resolve_config_slot<'a>(chat: &'a Chat, key: &str) -> Result<&'a Arc<SelectConfig>> {
-    let trimmed = key.trim();
-    let slots = [&chat.models, &chat.thoughts, &chat.speeds, &chat.modes];
-    if let Some(slot) = slots
-        .into_iter()
-        .flatten()
-        .find(|config| config.id.0.as_ref() == trimmed)
-    {
-        return Ok(slot);
-    }
-    if let Some(slot) = slots
-        .into_iter()
-        .flatten()
-        .find(|config| config.id.0.eq_ignore_ascii_case(trimmed))
-    {
-        return Ok(slot);
-    }
-    let alias_slot = match trimmed.to_ascii_lowercase().as_str() {
-        "model" => chat.models.as_ref(),
-        "effort" | "thought" | "thought_level" | "reasoning" | "reasoning_effort" => {
-            chat.thoughts.as_ref()
-        }
-        "speed" | "tier" | "service_tier" => chat.speeds.as_ref(),
-        "permission" | "permission_mode" | "mode" => chat.modes.as_ref(),
-        _ => None,
-    };
-    if let Some(slot) = alias_slot {
-        return Ok(slot);
-    }
-    let available: Vec<&str> = slots
-        .into_iter()
-        .flatten()
-        .map(|config| config.id.0.as_ref())
-        .collect();
-    if available.is_empty() {
-        bail!("当前会话没有可配置的选项");
-    }
-    bail!(
-        "当前会话没有选项 \"{trimmed}\"；可用选项：{}",
-        available.join(", ")
-    );
-}
-
-fn tokenize_query(input: &str) -> Vec<String> {
-    input
-        .split(|c: char| !(c.is_alphanumeric() || c == '.'))
-        .filter(|part| !part.is_empty())
-        .map(|part| part.to_lowercase())
-        .collect()
-}
-
-fn resolve_choice<'a>(
-    config: &'a SelectConfig,
-    query: &str,
-) -> Result<&'a SessionConfigSelectOption> {
-    let trimmed = query.trim();
-    if let Some(exact) = config
-        .choices
-        .iter()
-        .find(|choice| choice.value.0.as_ref() == trimmed)
-    {
-        return Ok(exact);
-    }
-    let ci_exact: Vec<&SessionConfigSelectOption> = config
-        .choices
-        .iter()
-        .filter(|choice| {
-            choice.value.0.eq_ignore_ascii_case(trimmed)
-                || choice.name.eq_ignore_ascii_case(trimmed)
-        })
-        .collect();
-    if ci_exact.len() == 1 {
-        return Ok(ci_exact[0]);
-    }
-    let tokens = tokenize_query(trimmed);
-    if !tokens.is_empty() {
-        let matched: Vec<&SessionConfigSelectOption> = config
-            .choices
-            .iter()
-            .filter(|choice| {
-                let haystack = format!("{} {}", choice.value.0, choice.name).to_lowercase();
-                let compact = haystack.replace(['/', '-', '_', '·', ' '], "");
-                tokens
-                    .iter()
-                    .all(|token| haystack.contains(token) || compact.contains(token))
-            })
-            .collect();
-        if matched.len() == 1 {
-            return Ok(matched[0]);
-        }
-        if matched.len() > 1 {
-            bail!(
-                "选项 \"{}\" 的值 \"{trimmed}\" 匹配到多个候选：{}",
-                config.id.0,
-                format_choices(&matched)
-            );
-        }
-    }
-    let all: Vec<&SessionConfigSelectOption> = config.choices.iter().collect();
-    bail!(
-        "选项 \"{}\" 的值 \"{trimmed}\" 不可用；可选值：{}",
-        config.id.0,
-        format_choices(&all)
-    );
+    chat.config().snapshot()
 }
 
 fn live_status_str(
@@ -186,33 +32,8 @@ fn live_status_str(
     queues: &Result<MessageQueues, String>,
     slug: &str,
 ) -> &'static str {
-    if !chat.permissions.is_empty() {
-        "awaiting_approval"
-    } else if !chat.questions.is_empty() {
-        "awaiting_answer"
-    } else if chat.phase.is_running() {
-        "running"
-    } else if chat.phase.is_opening() {
-        "connecting"
-    } else if chat.error.is_some() || chat.queue_error.is_some() {
-        "failed"
-    } else if queues.as_ref().is_ok_and(|q| q.get(slug).is_some()) {
-        "queued"
-    } else if chat.unread_completed_at.is_some() {
-        "unread"
-    } else if chat.phase != Phase::Offline {
-        "ready"
-    } else {
-        "offline"
-    }
-}
-
-fn snapshot_has_model(snapshot: &Value) -> bool {
-    snapshot.as_array().is_some_and(|items| {
-        items
-            .iter()
-            .any(|item| item.get("category").and_then(Value::as_str) == Some("model"))
-    })
+    chat.status(queues.as_ref().is_ok_and(|q| q.get(slug).is_some()))
+        .as_str()
 }
 
 impl Chats {
@@ -235,35 +56,34 @@ impl Chats {
         library: &Library,
         agent: Agent,
     ) -> Option<Value> {
-        let mut fallback = None;
-        for task in library
-            .sessions()
-            .filter(|task| !task.archived && task.agent == agent)
-        {
-            if let Some(chat) = self.tasks.get(&task.slug)
-                && chat.phase != Phase::Offline
-            {
-                let snapshot = chat_config_json(chat);
-                if snapshot.as_array().is_some_and(|items| !items.is_empty()) {
-                    if snapshot_has_model(&snapshot) {
-                        return Some(snapshot);
-                    }
-                    fallback.get_or_insert(snapshot);
-                }
-            }
+        crate::session_config::provider_config(
+            library,
+            agent,
+            self.provider_configs.get(&agent),
+            |slug| {
+                self.tasks
+                    .get(slug)
+                    .filter(|chat| chat.core.phase != Phase::Offline)
+                    .map(chat_config_json)
+            },
+        )
+    }
+
+    pub(in crate::ui) fn clear_unread(&mut self, slug: &str) -> bool {
+        self.tasks.get_mut(slug).is_some_and(Chat::mark_read)
+    }
+
+    pub(in crate::ui) fn session_status_str(&self, task: &Conversation) -> &'static str {
+        if task.archived {
+            return "archived";
         }
-        if let Some(cached) = self.provider_configs.get(&agent)
-            && snapshot_has_model(cached)
-        {
-            return Some(cached.clone());
-        }
-        fallback.or_else(|| self.provider_configs.get(&agent).cloned())
+        self.session_status(task).as_str()
     }
 
     pub(in crate::ui) fn session_offline(&self, slug: &str) -> bool {
         self.tasks
             .get(slug)
-            .is_none_or(|chat| chat.phase == Phase::Offline)
+            .is_none_or(|chat| chat.core.phase == Phase::Offline)
     }
 
     pub(in crate::ui) fn start_cli_config_job(&mut self, slug: &str, job: CliConfigJob) {
@@ -308,7 +128,7 @@ impl Chats {
             let Some(chat) = self.tasks.get_mut(slug) else {
                 return;
             };
-            if chat.phase != Phase::Idle || chat.cli_job.is_none() {
+            if chat.core.phase != Phase::Idle || chat.cli_job.is_none() {
                 return;
             }
             if chat
@@ -354,42 +174,18 @@ impl Chats {
                 return;
             };
             let sender = chat.cli_job.as_ref().and_then(|job| job.sender.as_deref());
-            let resolved = (|| -> Result<(SessionConfigId, SessionConfigValueId, SessionConfigOptionCategory, bool)> {
-                let slot = resolve_config_slot(chat, &pair.key)?;
-                let choice = resolve_choice(slot, &pair.value)?;
-                if slot.category == SessionConfigOptionCategory::Mode {
-                    super::super::cli_commands::require_terminal_user(sender, "切换权限模式")?;
-                }
-                Ok((
-                    slot.id.clone(),
-                    choice.value.clone(),
-                    slot.category.clone(),
-                    slot.current != choice.value,
-                ))
-            })();
-            match resolved {
+            match chat.config().change(&pair, sender) {
                 Err(error) => {
                     self.fail_cli_job(slug, &format!("{error:#}"));
                     return;
                 }
-                Ok((_, _, _, false)) => continue,
-                Ok((id, value, category, true)) => {
-                    let requested_mode =
-                        (category == SessionConfigOptionCategory::Mode).then(|| PermissionMode {
-                            id: id.clone(),
-                            value: value.clone(),
-                        });
-                    if !chat.send(acp::Input::SetConfig(id, value, category)) {
+                Ok(None) => continue,
+                Ok(Some(change)) => {
+                    if !chat.start_change(change) {
                         self.fail_cli_job(slug, "会话连接已断开");
                         return;
                     }
-                    chat.phase = if requested_mode.is_some() {
-                        Phase::SwitchingMode
-                    } else {
-                        Phase::SwitchingModel
-                    };
-                    chat.requested_mode = requested_mode;
-                    chat.error = None;
+                    chat.clear_error();
                     return;
                 }
             }
@@ -405,9 +201,7 @@ impl Workspace {
         }) {
             return true;
         }
-        if !self.cli_host
-            && let Some(surface) = self.surface_for_slug(slug)
-        {
+        if let Some(surface) = self.surface_for_slug(slug) {
             return !self
                 .chat_surface_input(surface)
                 .read(cx)
@@ -439,7 +233,7 @@ impl Workspace {
             return Some(time);
         }
         if let Some(dir) = self.chats.session_cache_path()
-            && let Some(time) = super::cache::file_modified_at(dir, &task.slug)
+            && let Some(time) = crate::store::session_cache_modified_at(dir, &task.slug)
         {
             return Some(time);
         }
@@ -449,39 +243,17 @@ impl Workspace {
         None
     }
 
-    pub(in crate::ui) fn cli_session(
-        &self,
-        task: &Conversation,
-        workspace: &str,
-        cx: &App,
-    ) -> Value {
+    pub(in crate::ui) fn session_info(&self, task: &Conversation, cx: &App) -> SessionInfo<'_> {
         let chat = self.chats.tasks.get(&task.slug);
-        let status = match self.chats.session_status(task) {
-            SessionStatus::Approval => "awaiting_approval",
-            SessionStatus::Question => "awaiting_answer",
-            SessionStatus::Failed => "failed",
-            SessionStatus::Running => "running",
-            SessionStatus::Connecting => "connecting",
-            SessionStatus::Queued => "queued",
-            SessionStatus::Unread => "unread",
-            SessionStatus::Ready => "ready",
-            SessionStatus::Offline => "offline",
-        };
-        json!({
-            "id": task.slug, "name": task.name, "workspace_id": workspace,
-            "helper_for": task.helper_for,
-            "allow_delegation": task.allow_delegation,
-            "side_chat": task.side_chat,
-            "agent": task.agent.name(), "provider_session_id": self.chats.session_id(task),
-            "queue_count": self.session_queue_count(&task.slug),
-            "pending_approvals": chat.map_or(0, |chat| chat.permissions.len()),
-            "pending_questions": chat.map_or(0, |chat| chat.questions.len()),
-            "has_draft": self.session_has_draft(&task.slug, cx),
-            "status": if task.archived { "archived" } else { status },
-            "closed": task.closed, "draft": task.draft,
-            "updated_at": self.session_updated_at(task).map(|time| time.to_rfc3339()),
-            "error": chat.and_then(|chat| chat.error.as_ref().or(chat.queue_error.as_ref())),
-        })
+        SessionInfo {
+            core: chat.map(|chat| &chat.core),
+            provider_id: self.chats.session_id(task),
+            queue_count: self.session_queue_count(&task.slug),
+            has_draft: self.session_has_draft(&task.slug, cx),
+            status: self.chats.session_status_str(task),
+            updated_at: self.session_updated_at(task),
+            error: chat.and_then(|chat| chat.error.as_ref().or(chat.queue_error.as_ref())),
+        }
     }
 
     pub(in crate::ui) fn cli_session_details(
@@ -490,21 +262,11 @@ impl Workspace {
         workspace: &str,
         cx: &App,
     ) -> Value {
-        let mut result = self.cli_session(task, workspace, cx);
-        if let Some(chat) = self.chats.tasks.get(&task.slug) {
-            result["config"] = chat_config_json(chat);
-            result["approvals"] = json!(
-                chat.permissions
-                    .iter()
-                    .map(|permission| json!({
-                        "id": permission.token,
-                        "tool_call": permission.request.tool_call,
-                        "options": permission.request.options,
-                    }))
-                    .collect::<Vec<_>>()
-            );
-        }
-        result
+        self.session_info(task, cx).value(
+            task,
+            workspace,
+            self.chats.tasks.get(&task.slug).map(chat_config_json),
+        )
     }
 
     pub(in crate::ui) fn session_archive_blocker(
@@ -516,19 +278,19 @@ impl Workspace {
             return Some("后台会话正在接回");
         }
         if let Some(chat) = self.chats.tasks.get(slug) {
-            if !chat.permissions.is_empty() {
+            if !chat.core.permissions().is_empty() {
                 return Some("有待审批操作");
             }
-            if !chat.questions.is_empty() {
+            if !chat.core.questions().is_empty() {
                 return Some("有待回答的问题");
             }
-            if chat.active_turn.is_some() || chat.phase.is_running() {
+            if chat.active_turn.is_some() || chat.core.phase.is_running() {
                 return Some("会话运行中");
             }
-            if chat.cli_job.is_some() || !matches!(chat.phase, Phase::Idle | Phase::Offline) {
+            if chat.cli_job.is_some() || !matches!(chat.core.phase, Phase::Idle | Phase::Offline) {
                 return Some("会话正在连接或配置");
             }
-            if chat.message_replies.has_pending() {
+            if chat.core.replies.has_pending() {
                 return Some("有尚未确认的消息");
             }
         }
@@ -551,95 +313,6 @@ impl Workspace {
     }
 }
 
-pub(super) struct RawMessage<'a> {
-    pub(super) is_user: bool,
-    pub(super) text: &'a str,
-    pub(super) timestamp: Option<chrono::DateTime<chrono::Local>>,
-}
-
-pub(super) fn format_recent_messages(
-    messages: Vec<RawMessage<'_>>,
-    limit: usize,
-    since: Option<chrono::DateTime<chrono::Local>>,
-) -> Vec<Value> {
-    let mut resolved: Vec<(&RawMessage<'_>, Option<chrono::DateTime<chrono::Local>>)> =
-        Vec::with_capacity(messages.len());
-    let mut start = 0;
-    while start < messages.len() {
-        let mut end = start + 1;
-        while end < messages.len() && !messages[end].is_user {
-            end += 1;
-        }
-        let group = &messages[start..end];
-        let user_ts = group
-            .first()
-            .filter(|msg| msg.is_user)
-            .and_then(|msg| msg.timestamp);
-        let agent_ts = group
-            .iter()
-            .rev()
-            .filter(|msg| !msg.is_user)
-            .find_map(|msg| msg.timestamp);
-        for msg in group {
-            let effective_ts = msg.timestamp.or(agent_ts).or(user_ts);
-            resolved.push((msg, effective_ts));
-        }
-        start = end;
-    }
-
-    let limit = limit.clamp(1, 100);
-    let mut formatted: Vec<Value> = resolved
-        .into_iter()
-        .rev()
-        .filter(|(_, ts)| match since {
-            Some(cutoff) => ts.is_some_and(|time| time >= cutoff),
-            None => true,
-        })
-        .take(limit)
-        .map(|(msg, ts)| {
-            let truncated = msg.text.chars().nth(25_000).is_some();
-            let text = if truncated {
-                msg.text.chars().take(25_000).collect::<String>()
-            } else {
-                msg.text.to_owned()
-            };
-            let mut item = json!({
-                "role": if msg.is_user { "user" } else { "assistant" },
-                "text": text,
-                "truncated": truncated,
-            });
-            if let Some(time) = ts {
-                item["timestamp"] = json!(time.to_rfc3339());
-            }
-            item
-        })
-        .collect();
-    formatted.reverse();
-    formatted
-}
-
-pub(in crate::ui) fn filter_saved_messages(
-    messages: Vec<Value>,
-    limit: usize,
-    since: Option<chrono::DateTime<chrono::Local>>,
-) -> Vec<Value> {
-    let mut filtered: Vec<Value> = match since {
-        Some(cutoff) => messages
-            .into_iter()
-            .filter(|item| {
-                item.get("timestamp")
-                    .and_then(Value::as_str)
-                    .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
-                    .map(|time| time.with_timezone(&chrono::Local))
-                    .is_some_and(|time| time >= cutoff)
-            })
-            .collect(),
-        None => messages,
-    };
-    let start = filtered.len().saturating_sub(limit.clamp(1, 100));
-    filtered.split_off(start)
-}
-
 impl Chats {
     pub(in crate::ui) fn cli_read_loaded(
         &self,
@@ -650,8 +323,8 @@ impl Chats {
         let Some(chat) = self.tasks.get(id) else {
             return Ok(None);
         };
-        ensure!(!chat.phase.is_opening(), "会话正在连接或加载历史");
-        if chat.entries.is_empty() && !chat.showing_cache && chat.phase == Phase::Offline {
+        ensure!(!chat.core.phase.is_opening(), "会话正在连接或加载历史");
+        if chat.entries.is_empty() && !chat.showing_cache && chat.core.phase == Phase::Offline {
             return Ok(None);
         }
         Ok(Some(Value::Array(Self::recent_messages_since(
@@ -666,8 +339,13 @@ impl Chats {
         limit: usize,
         since: Option<chrono::DateTime<chrono::Local>>,
     ) -> Option<Value> {
-        super::cache::load_for_read(cache_dir, slug, expected_session)
-            .map(|cached| Value::Array(cached.recent_messages(limit, since)))
+        crate::session_messages::read_cached_messages(
+            cache_dir,
+            slug,
+            expected_session,
+            limit,
+            since,
+        )
     }
 
     fn recent_messages(chat: &Chat, limit: usize) -> Vec<Value> {
@@ -703,39 +381,19 @@ impl Chats {
 
     pub(in crate::ui) fn cli_reply_status(&self, id: &str, message: Uuid) -> Result<Value> {
         let chat = self.tasks.get(id);
-        if let Some(chat) = chat {
-            let can_be_waiting = chat.phase == Phase::Prompting
-                && chat
-                    .active_turn
-                    .as_ref()
-                    .is_some_and(|turn| turn.messages.contains(&message));
-            let waiting = if can_be_waiting && !chat.permissions.is_empty() {
-                Some("awaiting_approval")
-            } else if can_be_waiting && !chat.questions.is_empty() {
-                Some("awaiting_answer")
-            } else {
-                None
-            };
-            if let Some(status) = chat.message_replies.status(id, message, waiting) {
-                return Ok(status);
-            }
+        if let Some(status) = chat.and_then(|chat| chat.core.reply_status(id, message)) {
+            return Ok(status);
         }
         let queues = self
             .queues
             .as_ref()
             .map_err(|error| anyhow::anyhow!("{error}"))?;
-        ensure!(
-            queues
-                .get(id)
-                .is_some_and(|queue| queue.iter().any(|item| item.id == message)),
-            "此会话中找不到消息 {message}。请核对 ID，或检查消息是否已移出队列"
-        );
-        Ok(json!({
-            "session_id": id,
-            "message_id": message,
-            "state": "queued",
-            "session_status": chat.map_or("queued", |chat| live_status_str(chat, &self.queues, id)),
-        }))
+        crate::session_commands::queued_status(
+            queues,
+            id,
+            message,
+            chat.map_or("queued", |chat| live_status_str(chat, &self.queues, id)),
+        )
     }
 
     pub(in crate::ui) fn cli_queue(&self, id: &str) -> Result<Value> {
@@ -747,53 +405,53 @@ impl Chats {
     }
 
     pub(in crate::ui) fn cli_dequeue(&mut self, id: &str, message: Uuid) -> Result<Value> {
-        let queues = self
-            .queues
-            .as_mut()
-            .map_err(|error| anyhow::anyhow!("{error}"))?;
-        let mut queue = queues.get(id).cloned().context("此会话没有待发消息")?;
-        let index = queue
-            .iter()
-            .position(|item| item.id == message)
-            .context("消息已发出或移除")?;
-        queue.remove(index);
-        queues.replace(id, queue)?;
+        self.message_queues()?.remove(id, message)?;
         Ok(json!({"message_id": message}))
     }
 
     pub(in crate::ui) fn cli_move_message(&mut self, id: &str, message: Uuid) -> Result<Value> {
-        let queues = self
-            .queues
-            .as_mut()
-            .map_err(|error| anyhow::anyhow!("{error}"))?;
-        let mut queue = queues.get(id).cloned().context("此会话没有待发消息")?;
-        let index = queue
-            .iter()
-            .position(|item| item.id == message)
-            .context("消息已发出或移除")?;
-        let item = queue.remove(index).context("消息已发出或移除")?;
-        queue.push_front(item);
-        queues.replace(id, queue)?;
+        self.message_queues()?.move_message(id, message, 0)?;
         Ok(json!({"message_id": message}))
     }
 
-    pub(in crate::ui) fn cli_steer(&mut self, id: &str, message: Uuid) -> Result<Value> {
+    pub(in crate::ui) fn cli_steer(
+        &mut self,
+        id: &str,
+        agent: Agent,
+        message: Uuid,
+    ) -> Result<Value> {
         let chat = self.tasks.get_mut(id).context("会话尚未连接")?;
-        ensure!(chat.can_steer(), "当前轮无法插话");
+        ensure!(
+            chat.supports_steer(agent),
+            "{} 当前不支持在回复期间直接插话，消息将保留在待发队列中",
+            agent.name()
+        );
+        ensure!(chat.can_steer(agent), "当前轮无法插话");
         let queues = self
             .queues
             .as_mut()
             .map_err(|error| anyhow::anyhow!("{error}"))?;
-        let index = queues
-            .get(id)
-            .and_then(|queue| queue.iter().position(|item| item.id == message))
-            .context("消息已发出或移除")?;
+        let index = queues.position(id, message)?;
         ensure!(
             chat.send_queued(queues, id, index, true),
             "未能提交插话消息"
         );
         chat.sync_transcript_running(true);
         Ok(json!({"message_id": message, "accepted": true}))
+    }
+
+    pub(in crate::ui) fn scheduled_model_ready(&self, slug: &str, model: &str) -> Result<bool> {
+        let Some(chat) = self.tasks.get(slug) else {
+            return Ok(false);
+        };
+        ensure!(chat.cli_job.is_none(), "该会话正在应用另一项配置，请稍候");
+        // 复用会话正在运行时，已选中的模型可以直接排队，避免等本轮结束。
+        if !chat.core.phase.is_running() {
+            return Ok(false);
+        }
+        let config = chat.config();
+        let slot = config.resolve("model")?;
+        Ok(resolve_choice(slot, model)?.value == slot.current)
     }
 
     pub(in crate::ui) fn cli_config_batch(
@@ -804,7 +462,7 @@ impl Chats {
     ) -> Result<tokio::sync::oneshot::Receiver<Result<Value>>> {
         let chat = self.tasks.get(id).context("请先连接会话")?;
         ensure!(
-            chat.phase == Phase::Idle || chat.phase.is_opening(),
+            chat.core.phase == Phase::Idle || chat.core.phase.is_opening(),
             "会话当前无法修改选项"
         );
         ensure!(chat.cli_job.is_none(), "该会话正在应用另一项配置，请稍候");
@@ -825,10 +483,11 @@ impl Chats {
 
     pub(in crate::ui) fn cli_cancel(&mut self, id: &str) -> Result<Value> {
         let chat = self.tasks.get_mut(id).context("会话尚未连接")?;
-        ensure!(chat.phase == Phase::Prompting, "会话没有正在执行的一轮");
+        ensure!(
+            chat.core.phase == Phase::Prompting,
+            "会话没有正在执行的一轮"
+        );
         ensure!(chat.send(acp::Input::Cancel), "会话连接已断开");
-        chat.phase = Phase::Cancelling;
-        chat.permissions.clear();
         Ok(json!({"accepted": true}))
     }
 }
@@ -836,14 +495,14 @@ impl Chats {
 impl Workspace {
     fn helper_result(&self, slug: &str) -> Option<HelperResult> {
         let chat = self.chats.tasks.get(slug)?;
-        if chat.active_turn.is_some() || !matches!(chat.phase, Phase::Idle | Phase::Offline) {
+        if chat.active_turn.is_some() || !matches!(chat.core.phase, Phase::Idle | Phase::Offline) {
             return None;
         }
         let (_, _, session) = self.view.library.session_workspace(slug)?;
         if session.archived || session.helper_for.is_none() {
             return None;
         }
-        let replies = chat.message_replies.completed_results(slug)?;
+        let replies = chat.core.replies.completed_results(slug)?;
         let messages = Chats::recent_messages(chat, 100);
         if replies.is_empty() && messages.is_empty() {
             return None;
@@ -989,7 +648,7 @@ impl Workspace {
                     .as_ref()
                     .is_ok_and(|queues| queues.get(&slug).is_none())
                 && self.chats.tasks.get(&slug).is_none_or(|chat| {
-                    matches!(chat.phase, Phase::Idle | Phase::Offline)
+                    matches!(chat.core.phase, Phase::Idle | Phase::Offline)
                         && chat.cli_job.is_none()
                         && chat.entries.is_empty()
                         && chat.draft.is_empty()
@@ -1025,7 +684,8 @@ impl Workspace {
     ) -> Result<Value> {
         let chat = self.chats.tasks.get(id).context("会话尚未连接")?;
         let approval = chat
-            .permissions
+            .core
+            .permissions()
             .iter()
             .find(|permission| permission.token == request)
             .context("审批请求已结束")?;
@@ -1060,15 +720,8 @@ impl Workspace {
             let _ = this.update(cx, |s, cx| {
                 if let Some(chat) = s.chats.tasks.get_mut(&id)
                     && chat.generation == generation
-                    && chat.phase == Phase::Prompting
-                    && chat
-                        .permissions
-                        .iter()
-                        .any(|permission| permission.token == request)
                     && chat.send(acp::Input::Decide(request, option))
                 {
-                    chat.permissions
-                        .retain(|permission| permission.token != request);
                     cx.notify();
                 }
             });
@@ -1090,7 +743,7 @@ impl Workspace {
                 .chats
                 .tasks
                 .get(id)
-                .is_none_or(|chat| !chat.phase.is_running());
+                .is_none_or(|chat| !chat.core.phase.is_running());
         }
         let queues = self.chats.message_queues()?;
         let was_empty = queues.get(id).is_none();
@@ -1139,7 +792,7 @@ impl Workspace {
             return;
         }
         let chat = self.chats.tasks.entry(id.to_owned()).or_default();
-        if chat.phase.is_running() {
+        if chat.core.phase.is_running() {
             return;
         }
         chat.send_on_connect = true;
@@ -1196,7 +849,7 @@ mod tests {
             assert!(!chats.tasks.contains_key(&session.slug));
             let status = chats.cli_reply_status(&session.slug, message_id).unwrap();
             assert_eq!(status["state"], "queued");
-            let summary = workspace.cli_session(session, "", cx);
+            let summary = workspace.session_info(session, cx).value(session, "", None);
             assert_eq!(status["session_status"], summary["status"]);
             assert_eq!(summary["queue_count"], 1);
             assert_eq!(summary["pending_approvals"], 0);
@@ -1229,7 +882,7 @@ mod tests {
                 ..Default::default()
             });
             assert_eq!(
-                workspace.cli_session(session, "scratch", cx)["has_draft"],
+                workspace.cli_session_details(session, "scratch", cx)["has_draft"],
                 true
             );
             assert!(workspace.session_archive_blocker(slug, cx).is_some());

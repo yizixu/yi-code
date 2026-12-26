@@ -3,6 +3,10 @@ use super::{
     plan::StoredPlan,
     transcript::{self, ToolResult},
 };
+use crate::session_messages::{
+    CACHE_VERSION, CachedRole, MAX_CACHE_BYTES, cache_file_size, read_cache,
+};
+use crate::store::session_file_name as file_name;
 use crate::{acp, attachment::ImageAttachment, store::ReplyTimings};
 use agent_client_protocol::v1::schema::{SessionId, ToolCallId, ToolCallStatus, ToolKind};
 use anyhow::Result;
@@ -19,20 +23,11 @@ use std::{
     time::Duration,
 };
 
-const CACHE_VERSION: u32 = 1;
-const MAX_CACHE_BYTES: usize = 16 * 1024 * 1024;
 /// Budget for full tool `content`/`input`/`output` payloads in cache (prioritizing newest tools).
 /// Older collapsed tools keep their summary fields (`title`, `status`, `locations`, `edit_stats`),
 /// preventing huge sessions (thousands of tools) from bloating cache files or hitting `MAX_CACHE_BYTES`.
 const MAX_TOOL_DETAILS_BYTES: usize = 1024 * 1024;
 const SMALL_TOOL_FIELD_BYTES: usize = 2 * 1024;
-
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-enum CachedRole {
-    User,
-    Agent,
-    Thought,
-}
 
 impl From<RoleInChat> for CachedRole {
     fn from(role: RoleInChat) -> Self {
@@ -530,46 +525,6 @@ impl CachedSession {
     pub(super) fn apply_to(self, chat: &mut Chat, reply_timing_dir: Option<&Path>, slug: &str) {
         self.hydrate(reply_timing_dir, slug).apply_to(chat);
     }
-
-    pub(super) fn recent_messages(
-        &self,
-        limit: usize,
-        since: Option<chrono::DateTime<chrono::Local>>,
-    ) -> Vec<Value> {
-        let turn_times: HashMap<usize, i64> = self
-            .turn_timings
-            .iter()
-            .filter_map(|(idx, details)| details.ended_at_ms.map(|ms| (*idx, ms)))
-            .collect();
-        let raw = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, entry)| match entry {
-                CachedEntry::Message {
-                    role,
-                    text,
-                    details,
-                    ..
-                } if *role != CachedRole::Thought => {
-                    let ts_ms = details
-                        .as_ref()
-                        .and_then(|d| d.ended_at_ms)
-                        .or_else(|| turn_times.get(&idx).copied());
-                    let timestamp = ts_ms
-                        .and_then(chrono::DateTime::from_timestamp_millis)
-                        .map(|t| t.with_timezone(&chrono::Local));
-                    Some(super::cli::RawMessage {
-                        is_user: *role == CachedRole::User,
-                        text: text.as_str(),
-                        timestamp,
-                    })
-                }
-                _ => None,
-            })
-            .collect();
-        super::cli::format_recent_messages(raw, limit, since)
-    }
 }
 
 pub(super) struct HydratedCache {
@@ -623,21 +578,8 @@ fn infer_plan_anchor(entries: &[Entry], tools: &HashMap<ToolCallId, Tool>) -> Op
 
 pub(super) const SYNC_LOAD_MAX_BYTES: u64 = 512 * 1024;
 
-fn file_name(slug: &str) -> String {
-    format!("{:x}.json", Sha256::digest(slug.as_bytes()))
-}
-
 pub(super) fn file_size(dir: &Path, slug: &str) -> Option<u64> {
-    let len = fs::metadata(dir.join(file_name(slug))).ok()?.len();
-    (len as usize <= MAX_CACHE_BYTES).then_some(len)
-}
-
-pub(super) fn file_modified_at(dir: &Path, slug: &str) -> Option<chrono::DateTime<chrono::Local>> {
-    let modified = fs::metadata(dir.join(file_name(slug)))
-        .ok()?
-        .modified()
-        .ok()?;
-    Some(chrono::DateTime::<chrono::Local>::from(modified))
+    cache_file_size(&dir.join(file_name(slug)))
 }
 
 pub(super) fn has_user_images(reply_timing_dir: Option<&Path>, slug: &str) -> bool {
@@ -760,27 +702,8 @@ pub(super) fn load_hydrated(
 }
 
 pub(super) fn load(dir: &Path, slug: &str, session: &SessionId) -> Option<CachedSession> {
-    load_for_read(dir, slug, Some(session))
-}
-
-pub(super) fn load_for_read(
-    dir: &Path,
-    slug: &str,
-    session: Option<&SessionId>,
-) -> Option<CachedSession> {
-    let path = dir.join(file_name(slug));
-    let meta = fs::metadata(&path).ok()?;
-    if meta.len() as usize > MAX_CACHE_BYTES {
-        return None;
-    }
-    let bytes = fs::read(&path).ok()?;
-    let cached: CachedSession = serde_json::from_slice(&bytes).ok()?;
-    if cached.version != CACHE_VERSION || cached.entries.is_empty() {
-        return None;
-    }
-    if let Some(expected) = session
-        && cached.session != *expected
-    {
+    let cached: CachedSession = read_cache(dir, slug)?;
+    if cached.version != CACHE_VERSION || cached.entries.is_empty() || cached.session != *session {
         return None;
     }
     Some(cached)
@@ -987,10 +910,9 @@ fn same_entry(
 
 pub(super) fn same_structure_entry(a: &Entry, b: &Entry) -> bool {
     match (a, b) {
-        (
-            Entry::Message(role_a, _, text_a, _),
-            Entry::Message(role_b, _, text_b, _),
-        ) => role_a == role_b && text_a == text_b,
+        (Entry::Message(role_a, _, text_a, _), Entry::Message(role_b, _, text_b, _)) => {
+            role_a == role_b && text_a == text_b
+        }
         (
             Entry::Thought {
                 id: id_a,
@@ -1100,11 +1022,13 @@ pub(super) fn patch_matching_prefix(
                 }
             }
             (Entry::Tools { ids }, Entry::Tools { .. }) => {
-                let summary_changed = ids.iter().any(|id| match (cached_tools.get(id), live_tools.get(id)) {
-                    (Some(ta), Some(tb)) => !same_tool(ta, tb),
-                    (None, None) => false,
-                    _ => true,
-                });
+                let summary_changed =
+                    ids.iter()
+                        .any(|id| match (cached_tools.get(id), live_tools.get(id)) {
+                            (Some(ta), Some(tb)) => !same_tool(ta, tb),
+                            (None, None) => false,
+                            _ => true,
+                        });
                 if summary_changed {
                     remeasure_entries.push(idx);
                     meaningful_change = true;
@@ -1163,9 +1087,13 @@ pub(super) fn capture_anchor(entry: &Entry) -> AnchorSignature {
 
 fn entry_matches_anchor(entry: &Entry, anchor: &AnchorSignature) -> bool {
     match (entry, anchor) {
-        (Entry::Message(role, _, text, _), AnchorSignature::Message { role: a_role, text_hash }) => {
-            role == a_role && Sha256::digest(text.as_bytes()).as_slice() == text_hash
-        }
+        (
+            Entry::Message(role, _, text, _),
+            AnchorSignature::Message {
+                role: a_role,
+                text_hash,
+            },
+        ) => role == a_role && Sha256::digest(text.as_bytes()).as_slice() == text_hash,
         (
             Entry::Thought { id, text, .. },
             AnchorSignature::Thought {
@@ -1200,24 +1128,15 @@ pub(super) fn find_anchor_entry(
 }
 
 #[cfg(test)]
-pub(super) fn same_transcript_parts(
-    cached_entries: &[Entry],
-    cached_tools: &HashMap<ToolCallId, Tool>,
-    cached_fork: Option<&ForkSeed>,
-    cached_timings: &HashMap<usize, MessageDetails>,
-    live_entries: &[Entry],
-    live_tools: &HashMap<ToolCallId, Tool>,
-    live_fork: Option<&ForkSeed>,
-    live_timings: &HashMap<usize, MessageDetails>,
-) -> bool {
-    if cached_entries.len() != live_entries.len()
-        || cached_fork != live_fork
-        || cached_timings.len() != live_timings.len()
+fn same_transcript(cached: &Chat, live: &Chat) -> bool {
+    if cached.entries.len() != live.entries.len()
+        || cached.fork_context != live.fork_context
+        || cached.turn_timings.len() != live.turn_timings.len()
     {
         return false;
     }
-    for (idx, live_det) in live_timings {
-        let Some(cached_det) = cached_timings.get(idx) else {
+    for (idx, live_det) in &live.turn_timings {
+        let Some(cached_det) = cached.turn_timings.get(idx) else {
             return false;
         };
         if details_ended_ms(Some(cached_det)) != details_ended_ms(Some(live_det))
@@ -1226,24 +1145,11 @@ pub(super) fn same_transcript_parts(
             return false;
         }
     }
-    cached_entries
+    cached
+        .entries
         .iter()
-        .zip(live_entries)
-        .all(|(a, b)| same_entry(a, b, cached_tools, live_tools))
-}
-
-#[cfg(test)]
-pub(super) fn same_transcript(cached: &Chat, live: &Chat) -> bool {
-    same_transcript_parts(
-        &cached.entries,
-        &cached.tools,
-        cached.fork_context.as_ref(),
-        &cached.turn_timings,
-        &live.entries,
-        &live.tools,
-        live.fork_context.as_ref(),
-        &live.turn_timings,
-    )
+        .zip(&live.entries)
+        .all(|(a, b)| same_entry(a, b, &cached.tools, &live.tools))
 }
 
 pub(super) fn preserve_ui_state_parts(
@@ -1463,7 +1369,7 @@ mod tests {
         .unwrap();
 
         let mut chat = Chat {
-            phase: Phase::Connecting,
+            core: yi_session::Session::new(Phase::Connecting),
             ..Chat::default()
         };
         load(dir.path(), "slug-match", &session_id)
@@ -1481,7 +1387,7 @@ mod tests {
 
         // Live replay produces matching entries (with User details omitted, as providers do).
         let mut staging = sample_chat();
-        staging.phase = Phase::Connecting;
+        staging.core.phase = Phase::Connecting;
         if let Entry::Message(RoleInChat::User, _, _, details) = &mut staging.entries[0] {
             *details = None;
         }
@@ -1518,7 +1424,7 @@ mod tests {
             cwd: PathBuf::from("."),
         };
         let mut chat = sample_chat();
-        chat.phase = Phase::Connecting;
+        chat.core.phase = Phase::Connecting;
         chat.showing_cache = true;
         chat.cache_session = Some(session_id.clone());
         chat.tools
@@ -1527,7 +1433,7 @@ mod tests {
             .expanded = true;
 
         let mut staging = sample_chat();
-        staging.phase = Phase::Connecting;
+        staging.core.phase = Phase::Connecting;
         if let Some(Entry::Message(RoleInChat::Agent, _, text, _)) = staging.entries.last_mut() {
             *text = "在外部 CLI 里改写后的回复".into();
         }
@@ -1564,13 +1470,13 @@ mod tests {
         };
         let mut chat = sample_chat();
         chat.turn_timings.clear();
-        chat.phase = Phase::Connecting;
+        chat.core.phase = Phase::Connecting;
         chat.showing_cache = true;
         chat.cache_session = Some(session_id.clone());
 
         let mut staging = sample_chat();
         staging.turn_timings.clear();
-        staging.phase = Phase::Connecting;
+        staging.core.phase = Phase::Connecting;
         staging.usage.context_used = Some(2400);
         chat.replay_staging = Some(Box::new(staging));
 
@@ -1597,11 +1503,11 @@ mod tests {
             cwd: PathBuf::from("."),
         };
         let mut chat = sample_chat();
-        chat.phase = Phase::Connecting;
+        chat.core.phase = Phase::Connecting;
         chat.showing_cache = true;
         chat.cache_session = Some(session_id.clone());
         chat.replay_staging = Some(Box::new(Chat {
-            phase: Phase::Connecting,
+            core: yi_session::Session::new(Phase::Connecting),
             ..Chat::default()
         }));
 
@@ -1626,11 +1532,11 @@ mod tests {
             cwd: PathBuf::from("."),
         };
         let mut chat = sample_chat();
-        chat.phase = Phase::Connecting;
+        chat.core.phase = Phase::Connecting;
         chat.showing_cache = true;
         chat.cache_session = Some(SessionId::new("sess-old"));
         chat.replay_staging = Some(Box::new(Chat {
-            phase: Phase::Connecting,
+            core: yi_session::Session::new(Phase::Connecting),
             ..Chat::default()
         }));
 
@@ -1651,19 +1557,19 @@ mod tests {
     #[test]
     fn disconnect_while_opening_preserves_cache_and_clears_uncached() {
         let mut cached = sample_chat();
-        cached.phase = Phase::Connecting;
+        cached.core.phase = Phase::Connecting;
         cached.showing_cache = true;
         cached.replay_staging = Some(Box::new(Chat::default()));
         cached.disconnect("连接失败".into());
-        assert_eq!(cached.phase, Phase::Offline);
+        assert_eq!(cached.core.phase, Phase::Offline);
         assert!(cached.replay_staging.is_none());
         assert_eq!(cached.entries.len(), 4);
 
         let mut uncached = sample_chat();
-        uncached.phase = Phase::Connecting;
+        uncached.core.phase = Phase::Connecting;
         uncached.showing_cache = false;
         uncached.disconnect("连接失败".into());
-        assert_eq!(uncached.phase, Phase::Offline);
+        assert_eq!(uncached.core.phase, Phase::Offline);
         assert!(uncached.entries.is_empty());
     }
 
@@ -1726,7 +1632,7 @@ mod tests {
 
         let snapshot = CachedSession::from_chat(session_id.clone(), &live).unwrap();
         let mut restored = Chat {
-            phase: Phase::Connecting,
+            core: yi_session::Session::new(Phase::Connecting),
             ..Chat::default()
         };
         snapshot.apply_to(&mut restored, None, "slug-budget");
@@ -1741,7 +1647,7 @@ mod tests {
         // User expands the older tool while connecting; reconcile matches without rebuilding
         // transcript and upgrades `restored.tools` with full live content.
         restored.tools.get_mut(&old_id).unwrap().expanded = true;
-        live.phase = Phase::Connecting;
+        live.core.phase = Phase::Connecting;
         restored.replay_staging = Some(Box::new(live));
 
         let outcome = restored.reconcile_replay_staging(
@@ -1796,7 +1702,7 @@ mod tests {
 
         workspace.update(cx, |ws, cx| {
             let chat = ws.chats.tasks.entry(test_slug.clone()).or_default();
-            chat.phase = Phase::Connecting;
+            chat.core.phase = Phase::Connecting;
             chat.showing_cache = true;
             chat.entries.push(Entry::Message(
                 RoleInChat::User,
@@ -2221,6 +2127,15 @@ mod tests {
             text: "内部思考不应出现在消息列表".into(),
             expanded: false,
         });
+        chat.entries.push(Entry::Tools {
+            ids: vec![ToolCallId::new("tool-offline")],
+        });
+        chat.entries.push(Entry::Message(
+            RoleInChat::Thought,
+            None,
+            "思考消息".into(),
+            None,
+        ));
         chat.entries.push(Entry::Message(
             RoleInChat::User,
             None,
@@ -2254,12 +2169,20 @@ mod tests {
         let snap = CachedSession::from_chat(saved.id.clone(), &chat).unwrap();
         save(dir.path(), "slug-offline", &snap).unwrap();
 
-        let mtime = file_modified_at(dir.path(), "slug-offline").unwrap();
+        let mtime = crate::store::session_cache_modified_at(dir.path(), "slug-offline").unwrap();
         assert!((mtime.timestamp() - recent_agent_time.timestamp()).abs() <= 2);
 
-        let loaded = load_for_read(dir.path(), "slug-offline", Some(&saved.id)).unwrap();
-        let all = loaded.recent_messages(20, None);
-        assert_eq!(all.len(), 5);
+        let read = |expected: Option<&SessionId>, since| {
+            crate::session_messages::read_cached_messages(
+                dir.path(),
+                "slug-offline",
+                expected,
+                20,
+                since,
+            )
+        };
+        let all = read(Some(&saved.id), None).unwrap();
+        assert_eq!(all.as_array().unwrap().len(), 5);
         assert_eq!(all[0]["role"], "user");
         assert_eq!(all[0]["text"], "上周问题");
         assert_eq!(all[1]["role"], "assistant");
@@ -2272,23 +2195,14 @@ mod tests {
             .with_ymd_and_hms(2026, 12, 14, 0, 0, 0)
             .single()
             .unwrap();
-        let recent = loaded.recent_messages(20, Some(cutoff));
-        assert_eq!(recent.len(), 3);
+        let recent = read(Some(&saved.id), Some(cutoff)).unwrap();
+        assert_eq!(recent.as_array().unwrap().len(), 3);
         assert_eq!(recent[0]["text"], "本周问题");
         assert_eq!(recent[1]["text"], "本周前半段回答");
         assert_eq!(recent[2]["text"], "本周总结回答");
 
-        // Wrong session id must be rejected when expected id is given
-        assert!(
-            load_for_read(
-                dir.path(),
-                "slug-offline",
-                Some(&SessionId::new("other-session"))
-            )
-            .is_none()
-        );
-        // None expected session id allows reading
-        assert!(load_for_read(dir.path(), "slug-offline", None).is_some());
+        assert!(read(Some(&SessionId::new("other-session")), None).is_none());
+        assert_eq!(read(None, None).unwrap(), all);
     }
 
     #[test]
@@ -2306,7 +2220,7 @@ mod tests {
         let mut chat = sample_chat();
         // `sample_chat` has `turn_timings[0]` (just like live `finish_turn` inserts without
         // writing `turn:{key}` to disk). Simulate user scrolling up before recovery completes.
-        chat.phase = Phase::Connecting;
+        chat.core.phase = Phase::Connecting;
         chat.showing_cache = true;
         chat.cache_session = Some(saved.id.clone());
         chat.sync_transcript_running(false);
@@ -2374,7 +2288,7 @@ mod tests {
 
         // 1) Appended tail while user scrolled up: keeps Transcript, stays at row 0, marks UnreadReply.
         let mut chat = sample_chat();
-        chat.phase = Phase::Connecting;
+        chat.core.phase = Phase::Connecting;
         chat.showing_cache = true;
         chat.cache_session = Some(saved.id.clone());
         chat.sync_transcript_running(false);
@@ -2427,7 +2341,7 @@ mod tests {
 
         // 2) True mid-history divergence while user scrolled to row 1: re-anchors instead of snapping to bottom.
         let mut div_chat = sample_chat();
-        div_chat.phase = Phase::Connecting;
+        div_chat.core.phase = Phase::Connecting;
         div_chat.showing_cache = true;
         div_chat.cache_session = Some(saved.id.clone());
         div_chat.sync_transcript_running(false);

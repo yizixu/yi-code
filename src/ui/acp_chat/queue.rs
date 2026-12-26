@@ -15,11 +15,17 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let disabled = busy || self.pending_command.is_some();
-        let status = if chat.phase == Phase::Prompting {
+        let status = if chat.core.phase == Phase::Prompting {
             "已排队"
         } else {
             "队列已暂停"
         };
+        let agent = self
+            .view
+            .library
+            .sessions()
+            .find(|s| s.slug == slug)
+            .map_or(Agent::AntigravityChat, |s| s.agent);
         let generation = chat.generation;
         let list_id = drag_sort::SortListId::QueuedMessages(generation);
         let can_reorder = !disabled && queue.len() > 1;
@@ -181,13 +187,13 @@ impl Workspace {
                         .flex_1(),
                     )
                     .when(
-                        chat.can_steer()
+                        chat.can_steer(agent)
                             && provider_available
                             && !disabled
                             && queue.iter().any(|m| !m.notification),
                         |d| d.child(hint("Ctrl+Enter 插话", cx)),
                     )
-                    .when(chat.phase == Phase::Idle, |d| {
+                    .when(chat.core.phase == Phase::Idle, |d| {
                         d.child(
                             self.button(
                                 surface.id("resume-message-queue"),
@@ -219,12 +225,18 @@ impl Workspace {
         provider_available: bool,
         cx: &Context<Self>,
     ) -> impl IntoElement {
+        let agent = self
+            .view
+            .library
+            .sessions()
+            .find(|s| s.slug == slug)
+            .map_or(Agent::AntigravityChat, |s| s.agent);
         let generation = chat.generation;
         let id = message.id;
         let workspace = cx.weak_entity();
         let target_slug = slug.to_owned();
         let can_edit = !message.notification
-            && chat.phase.accepts_input()
+            && chat.core.phase.accepts_input()
             && self.chat_surface_input(surface).read(cx).value().is_empty()
             && chat.draft_attachments.is_empty()
             && chat.attachment_import.is_none();
@@ -233,7 +245,7 @@ impl Workspace {
                 "插入当前轮",
                 IconName::CornerDownLeft,
                 QueuedAction::Steer,
-                provider_available && chat.can_steer() && !message.notification,
+                provider_available && chat.can_steer(agent) && !message.notification,
                 false,
             ),
             (

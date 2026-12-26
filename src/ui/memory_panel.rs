@@ -348,14 +348,16 @@ impl Workspace {
                         label: String,
                         icon: Icon,
                         count: usize,
+                        pinned: bool,
                         window: &mut Window,
                         cx: &mut Context<Self>| {
             let active = *current_scope == target;
+            let text_scale = if pinned { 0.84375 } else { 0.8125 };
             let text_label = truncated_label(
                 SharedString::from(format!("{id}-label")),
                 label.clone(),
-                window.rem_size() * 0.8125,
-                if active {
+                window.rem_size() * text_scale,
+                if active || pinned {
                     FontWeight::MEDIUM
                 } else {
                     FontWeight::NORMAL
@@ -364,9 +366,11 @@ impl Workspace {
                 cx,
             )
             .flex_1()
-            .text_size(rems(0.8125))
+            .text_size(rems(text_scale))
             .text_color(if active {
                 theme.foreground
+            } else if pinned {
+                theme.foreground.opacity(0.92)
             } else {
                 surfaces.soft
             });
@@ -377,19 +381,22 @@ impl Workspace {
                 .ghost()
                 .focus_ring(false)
                 .w_full()
-                .h(px(34.))
+                .h(if pinned { px(36.) } else { px(32.) })
                 .px_2p5()
-                .rounded(px(9.))
+                .rounded(if pinned { px(10.) } else { px(8.) })
                 .cursor_pointer()
                 .border_1()
                 .border_color(if active {
                     surfaces.accent_edge
+                } else if pinned {
+                    surfaces.line.opacity(0.75)
                 } else {
                     transparent_black()
                 })
                 .when(active, |b| {
                     b.bg(surfaces.tint).font_weight(FontWeight::MEDIUM)
                 })
+                .when(!active && pinned, |b| b.bg(surfaces.over.opacity(0.35)))
                 .can_drop(move |drag, _, _| {
                     drag.downcast_ref::<drag_sort::DragMemoryEntry>()
                         .is_some_and(|d| d.scope != check_scope)
@@ -430,12 +437,17 @@ impl Workspace {
                             r.child(
                                 div()
                                     .flex_shrink_0()
-                                    .text_xs()
-                                    .text_color(if active {
-                                        theme.ring
+                                    .px_1p5()
+                                    .py(px(1.))
+                                    .rounded_full()
+                                    .bg(if active {
+                                        theme.ring.opacity(0.18)
                                     } else {
-                                        theme.muted_foreground
+                                        surfaces.over
                                     })
+                                    .text_size(px(10.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if active { theme.ring } else { surfaces.sub })
                                     .child(count.to_string()),
                             )
                         }),
@@ -449,22 +461,60 @@ impl Workspace {
                 }))
         };
 
+        let section_card = |title: &'static str, count: usize, items: Div| {
+            col()
+                .w_full()
+                .gap_1p5()
+                .child(
+                    row()
+                        .w_full()
+                        .px_1p5()
+                        .gap_1p5()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(surfaces.mut_fg)
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(surfaces.mut_fg.opacity(0.75))
+                                .child(format!("· {count}")),
+                        ),
+                )
+                .child(
+                    items
+                        .w_full()
+                        .p_1()
+                        .gap_0p5()
+                        .rounded(px(11.))
+                        .bg(surfaces.over.opacity(0.35))
+                        .border_1()
+                        .border_color(surfaces.line.opacity(0.75)),
+                )
+        };
+
         let global_count = store.count(&MemoryScope::Global);
         let global_active = *current_scope == MemoryScope::Global;
-        let global_icon = Icon::new(Asset::Globe)
-            .with_size(px(14.))
-            .text_color(if global_active {
-                theme.ring
-            } else {
-                surfaces.sub
-            });
+        let global_icon =
+            Icon::new(Asset::Globe)
+                .with_size(px(14.5))
+                .text_color(if global_active {
+                    theme.ring
+                } else {
+                    surfaces.sub
+                });
 
-        let mut list = col().w_full().gap_0p5().px_2p5().pb_3().child(nav_item(
+        let mut list = col().w_full().p_3().gap_3p5().child(nav_item(
             "memory-nav-global".into(),
             MemoryScope::Global,
             "全局记忆".into(),
             global_icon,
             global_count,
+            true,
             window,
             cx,
         ));
@@ -477,30 +527,24 @@ impl Workspace {
             .map(|b| (b.id, b.name.clone(), b.agent))
             .collect();
         if !bots.is_empty() {
-            list = list.child(
-                div()
-                    .px_2p5()
-                    .pt_3()
-                    .pb_1()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(surfaces.sub)
-                    .child("Bot"),
-            );
+            let bot_count = bots.len();
+            let mut bot_items = col();
             for (bot_id, bot_name, bot_agent) in bots {
                 let target = MemoryScope::Bot(bot_id);
                 let count = store.count(&target);
                 let icon = agent_icon(bot_agent, cx).with_size(px(14.));
-                list = list.child(nav_item(
+                bot_items = bot_items.child(nav_item(
                     SharedString::from(format!("memory-nav-bot-{bot_id}")),
                     target,
                     bot_name,
                     icon,
                     count,
+                    false,
                     window,
                     cx,
                 ));
             }
+            list = list.child(section_card("Bot", bot_count, bot_items));
         }
 
         let projects: Vec<(String, String)> = self
@@ -512,16 +556,8 @@ impl Workspace {
             .map(|p| (p.memory_key(), p.name()))
             .collect();
         if !projects.is_empty() {
-            list = list.child(
-                div()
-                    .px_2p5()
-                    .pt_3()
-                    .pb_1()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(surfaces.sub)
-                    .child("项目"),
-            );
+            let project_count = projects.len();
+            let mut project_items = col();
             for (key, name) in projects {
                 let target = MemoryScope::Project(key.clone());
                 let active = *current_scope == target;
@@ -529,20 +565,22 @@ impl Workspace {
                 let icon = Icon::new(Asset::Folder)
                     .with_size(px(14.))
                     .text_color(if active { theme.ring } else { surfaces.sub });
-                list = list.child(nav_item(
+                project_items = project_items.child(nav_item(
                     SharedString::from(format!("memory-nav-project-{key}")),
                     target,
                     name,
                     icon,
                     count,
+                    false,
                     window,
                     cx,
                 ));
             }
+            list = list.child(section_card("项目", project_count, project_items));
         }
 
         col()
-            .w(px(220.))
+            .w(px(236.))
             .flex_shrink_0()
             .h_full()
             .min_h_0()
@@ -554,13 +592,14 @@ impl Workspace {
                 row()
                     .flex_shrink_0()
                     .px_4()
-                    .pt_4()
-                    .pb_2p5()
+                    .py_3p5()
                     .gap_2()
                     .items_center()
+                    .border_b_1()
+                    .border_color(surfaces.line)
                     .child(
                         Icon::new(Asset::Brain)
-                            .with_size(px(15.))
+                            .with_size(px(16.))
                             .text_color(theme.primary),
                     )
                     .child(
@@ -834,7 +873,6 @@ impl Workspace {
         cx: &Context<Self>,
     ) -> AnyElement {
         let cancel = Button::new(("memory-cancel-edit", index))
-            .ghost()
             .small()
             .label("取消")
             .on_click(cx.listener(|s, _, w, cx| {
@@ -1194,8 +1232,8 @@ impl Workspace {
                                     "memory-edit-btn-{entry_index}"
                                 )))
                                 .ghost()
+                                .small()
                                 .icon(Asset::Pencil)
-                                .size(px(24.))
                                 .rounded(px(6.))
                                 .accessibility_label("编辑记忆")
                                 .tooltip("编辑")
@@ -1217,8 +1255,8 @@ impl Workspace {
                                         "memory-move-btn-{entry_index}"
                                     )))
                                     .ghost()
-                                    .icon(Asset::ArrowUpRight)
-                                    .size(px(24.))
+                                    .small()
+                                    .icon(Asset::ArrowRightLeft)
                                     .rounded(px(6.))
                                     .accessibility_label("转移记忆归属")
                                     .tooltip("转移归属到其他记忆库")
@@ -1266,8 +1304,8 @@ impl Workspace {
                                     "memory-del-btn-{entry_index}"
                                 )))
                                 .ghost()
+                                .small()
                                 .icon(Asset::Trash)
-                                .size(px(24.))
                                 .rounded(px(6.))
                                 .accessibility_label("删除记忆")
                                 .tooltip("删除")

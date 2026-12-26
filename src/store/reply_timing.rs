@@ -1,13 +1,7 @@
 use super::*;
 use agent_client_protocol::v1::schema::SessionId;
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, io::ErrorKind, time::Duration};
-
-#[derive(Clone, Copy, Serialize, Deserialize)]
-pub struct ReplyTiming {
-    pub completed_at_ms: i64,
-    pub elapsed: Duration,
-}
+use std::{collections::HashMap, io::ErrorKind};
 
 #[derive(Serialize, Deserialize)]
 struct SavedTimings {
@@ -25,7 +19,7 @@ pub struct ReplyTimings {
 
 impl ReplyTimings {
     pub fn load(dir: &Path, slug: &str, session: &SessionId) -> Result<Self> {
-        let name = file_name(slug);
+        let name = session_file_name(slug);
         let path = dir.join(&name);
         let saved: SavedTimings = if path.try_exists()? {
             command::read_json(&path).context("无法读取回复计时")?
@@ -123,14 +117,10 @@ impl ReplyTimings {
         {
             return Err(error).context("无法删除历史图片目录");
         }
-        match fs::remove_file(dir.join(file_name(slug))) {
+        match fs::remove_file(dir.join(session_file_name(slug))) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error).context("无法删除回复计时"),
         }
     }
-}
-
-fn file_name(slug: &str) -> String {
-    format!("{:x}.json", Sha256::digest(slug.as_bytes()))
 }

@@ -1,26 +1,27 @@
-use super::acp_chat::{
-    ScheduledSessionConfig, SessionStatus, groups::Target as GroupTarget, segment_group,
-    segment_pill_item,
+use super::acp_chat::{SessionStatus, segment_group, segment_pill_item};
+use super::navigation::{
+    format_short_time, shows_session_status_icon, sidebar_reveal_panel, sidebar_reveal_progress,
+    status_icon,
 };
 use super::*;
 use crate::{
     agent::Agent,
     schedule::{
-        RunSource, RunStatus, ScheduleDraft, ScheduleRun, ScheduleStore, ScheduleTarget,
-        ScheduleTrigger, ScheduledTask, format_local_display, format_relative_next, parse_hhmm,
-        parse_local_datetime, parse_weekdays,
+        RunStatus, ScheduleDraft, ScheduleTarget, ScheduleTrigger, ScheduledTask,
+        format_local_display, format_relative_next, parse_hhmm,
     },
-    store::{Conversation, SessionLaunch},
+    schedule_commands::{self, Outcome},
+    store::Conversation,
 };
-use anyhow::{Context as _, Result, bail, ensure};
+use anyhow::{Context as _, Result};
 use chrono::{Duration as ChronoDuration, Local};
-use gpui::{
-    assets::IconName as Asset,
-    component::{checkbox::Checkbox, spinner::Spinner},
-};
-use serde_json::{Value, json};
-use std::collections::{HashSet, VecDeque};
-use yi_code::cli::{self, ConfigPair};
+use gpui::{assets::IconName as Asset, component::checkbox::Checkbox};
+use serde_json::Value;
+use std::collections::HashSet;
+use yi_code::cli;
+
+mod runtime;
+pub(super) use runtime::ScheduleRuntime;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TriggerKind {
@@ -70,12 +71,6 @@ impl TargetKind {
             Self::Group => "群聊",
         }
     }
-}
-
-#[derive(Clone, Debug)]
-pub(super) struct PendingScheduleTrigger {
-    pub(super) task_id: Uuid,
-    pub(super) source: RunSource,
 }
 
 #[derive(Default)]
@@ -195,495 +190,7 @@ impl ScheduleEditor {
     }
 }
 
-pub(super) struct ScheduleRuntime {
-    pub(super) store: ScheduleStore,
-    pub(super) hydrated: bool,
-    pub(super) queue: VecDeque<PendingScheduleTrigger>,
-    pub(super) pending_model: Option<(String, String)>,
-}
-
-impl ScheduleRuntime {
-    pub(super) fn load(dir: &std::path::Path) -> (Self, Option<String>) {
-        match ScheduleStore::load(dir) {
-            Ok(store) => (
-                Self {
-                    store,
-                    hydrated: false,
-                    queue: VecDeque::new(),
-                    pending_model: None,
-                },
-                None,
-            ),
-            Err(err) => (
-                Self {
-                    store: ScheduleStore::default(),
-                    hydrated: false,
-                    queue: VecDeque::new(),
-                    pending_model: None,
-                },
-                Some(format!("{err:#}")),
-            ),
-        }
-    }
-}
-
 impl Workspace {
-    pub(super) fn start_schedule_loop(&self, window: &mut Window, cx: &mut Context<Self>) {
-        cx.spawn_in(window, async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                let alive = this.update_in(cx, |s, w, cx| {
-                    s.tick_schedules(w, cx);
-                });
-                if alive.is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
-    }
-
-    pub(super) fn tick_schedules(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.projects_hydrated {
-            return;
-        }
-        let now = Local::now();
-        if !self.schedules.hydrated {
-            self.schedules.hydrated = true;
-            let (changed, catch_up_ids) = self.schedules.store.reconcile_on_startup(now);
-            if changed {
-                self.save_schedules(cx);
-            }
-            for id in catch_up_ids {
-                self.schedules.queue.push_back(PendingScheduleTrigger {
-                    task_id: id,
-                    source: RunSource::Scheduled,
-                });
-            }
-        }
-        let due_ids = self.schedules.store.take_due(now);
-        if !due_ids.is_empty() {
-            self.save_schedules(cx);
-            for id in due_ids {
-                self.schedules.queue.push_back(PendingScheduleTrigger {
-                    task_id: id,
-                    source: RunSource::Scheduled,
-                });
-            }
-            cx.notify();
-        }
-        self.pump_schedule_queue(window, cx);
-    }
-
-    pub(super) fn pump_schedule_queue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.projects_hydrated || self.pending_command.is_some() || self.pending_cli.is_some() {
-            return;
-        }
-        while let Some(trigger) = self.schedules.queue.pop_front() {
-            let needs_backend =
-                self.execute_scheduled_task(trigger.task_id, trigger.source, window, cx);
-            if needs_backend {
-                break;
-            }
-        }
-    }
-
-    pub(super) fn finish_scheduled_model_if_needed(
-        &mut self,
-        slug: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some((pending_slug, model)) = self.schedules.pending_model.as_ref() else {
-            return;
-        };
-        if pending_slug != slug {
-            return;
-        }
-        let model = model.clone();
-        self.schedules.pending_model = None;
-        let (reply, _rx) = tokio::sync::oneshot::channel();
-        self.chats.start_cli_config_job(
-            slug,
-            acp_chat::cli::CliConfigJob {
-                creation: None,
-                sender: None,
-                pending: VecDeque::from([ConfigPair {
-                    key: "model".into(),
-                    value: model,
-                }]),
-                reply,
-                first_message_id: None,
-            },
-        );
-        self.open_chat(slug, window, cx);
-        self.chats.drive_cli_job(slug);
-    }
-
-    fn save_schedules(&mut self, cx: &mut Context<Self>) {
-        if let Err(err) = self.schedules.store.save(&self.ui_state_dir) {
-            self.push_notice(
-                notices::NoticeLevel::Error,
-                format!("保存定时任务失败：{err:#}"),
-                cx,
-            );
-        }
-    }
-
-    /// Returns `true` if a `Command` was dispatched to `Backend` (so caller should pause queue until completion).
-    fn execute_scheduled_task(
-        &mut self,
-        task_id: Uuid,
-        source: RunSource,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let Some(task) = self.schedules.store.get(task_id).cloned() else {
-            return false;
-        };
-        let started_at = Local::now().to_rfc3339();
-        let outcome = self.dispatch_scheduled_target(&task, window, cx);
-        match outcome {
-            Ok(dispatched) => {
-                let run = ScheduleRun {
-                    id: Uuid::new_v4(),
-                    started_at,
-                    source,
-                    status: RunStatus::Launched,
-                    session_id: dispatched.session_id.clone(),
-                    group_id: dispatched.group_id,
-                    round_id: dispatched.round_id,
-                    message_id: dispatched.message_id.clone(),
-                    detail: dispatched.detail.clone(),
-                };
-                self.schedules
-                    .store
-                    .record_run(task.id, run, dispatched.update_last_session);
-                self.save_schedules(cx);
-                let target = dispatched
-                    .session_id
-                    .map(notices::NoticeTarget::Session)
-                    .or_else(|| dispatched.group_id.map(notices::NoticeTarget::Group))
-                    .or(Some(notices::NoticeTarget::Schedules));
-                self.push_notice_with(
-                    notices::NoticeLevel::Info,
-                    Some(format!("定时任务 · {}", task.name)),
-                    format!("{}：{}", source.label(), dispatched.detail),
-                    target,
-                    cx,
-                );
-                cx.notify();
-                dispatched.uses_backend
-            }
-            Err(err) => {
-                let err_text = format!("{err:#}");
-                let run = ScheduleRun {
-                    id: Uuid::new_v4(),
-                    started_at,
-                    source,
-                    status: RunStatus::Failed,
-                    session_id: None,
-                    group_id: None,
-                    round_id: None,
-                    message_id: None,
-                    detail: err_text.clone(),
-                };
-                self.schedules.store.record_run(task.id, run, None);
-                self.save_schedules(cx);
-                self.push_notice_with(
-                    notices::NoticeLevel::Error,
-                    Some(format!("定时任务失败 · {}", task.name)),
-                    err_text,
-                    Some(notices::NoticeTarget::Schedules),
-                    cx,
-                );
-                cx.notify();
-                false
-            }
-        }
-    }
-
-    fn dispatch_scheduled_target(
-        &mut self,
-        task: &ScheduledTask,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Result<DispatchedSchedule> {
-        match &task.target {
-            ScheduleTarget::Group { group_id } => {
-                let (_, group) = self
-                    .view
-                    .library
-                    .group(*group_id)
-                    .context("目标群聊不存在或已被删除")?;
-                let group_name = group.name.clone();
-                let text = task.prompt.trim().to_owned();
-                ensure!(!text.is_empty(), "群聊定时任务的提示词不能为空");
-                let value =
-                    self.group_send(*group_id, None, text, GroupTarget::Auto, window, cx)?;
-                let round_id = value["round_id"]
-                    .as_str()
-                    .and_then(|s| Uuid::parse_str(s).ok());
-                Ok(DispatchedSchedule {
-                    session_id: None,
-                    group_id: Some(*group_id),
-                    round_id,
-                    message_id: None,
-                    update_last_session: None,
-                    detail: format!("已向群聊「{group_name}」发送消息"),
-                    uses_backend: false,
-                })
-            }
-            ScheduleTarget::Session { session_id } => {
-                let (_, _, session) = self
-                    .view
-                    .library
-                    .session_workspace(session_id)
-                    .context("目标会话不存在或已被删除")?;
-                ensure!(!session.archived, "目标会话已归档，请先恢复或更换目标");
-                ensure!(!session.is_group_member(), "群成员会话请改为指向对应群聊");
-                ensure!(
-                    self.settings.can_use_provider(session.agent),
-                    "供应商 {} 当前未启用或不可用",
-                    session.agent.name()
-                );
-                let session_name = session.name.clone();
-                let is_draft = session.can_configure();
-                let text = task.prompt.trim().to_owned();
-                ensure!(!text.is_empty(), "会话定时任务的提示词不能为空");
-                if is_draft {
-                    ensure!(
-                        self.chats.message_queues()?.get(session_id).is_none(),
-                        "目标临时会话已有待发任务"
-                    );
-                    let (msg_id, _) = self
-                        .chats
-                        .message_queues()?
-                        .dispatch(session_id, text, None)?;
-                    self.run(Command::CommitCliDraft(session_id.clone()), cx);
-                    Ok(DispatchedSchedule {
-                        session_id: Some(session_id.clone()),
-                        group_id: None,
-                        round_id: None,
-                        message_id: Some(msg_id.to_string()),
-                        update_last_session: None,
-                        detail: format!("已向会话「{session_name}」发送消息"),
-                        uses_backend: self.pending_command.is_some(),
-                    })
-                } else {
-                    let value = self.cli_send(session_id, text, None, window, cx)?;
-                    let message_id = value["message_id"].as_str().map(str::to_owned);
-                    Ok(DispatchedSchedule {
-                        session_id: Some(session_id.clone()),
-                        group_id: None,
-                        round_id: None,
-                        message_id,
-                        update_last_session: None,
-                        detail: format!("已向会话「{session_name}」发送消息"),
-                        uses_backend: false,
-                    })
-                }
-            }
-            ScheduleTarget::Bot {
-                workspace_id,
-                bot_id,
-                reuse_session,
-            } => {
-                let workspace = self
-                    .view
-                    .library
-                    .workspace_by_id(workspace_id)
-                    .context("目标工作区不存在或已被删除")?;
-                let ws_name = workspace.name.clone();
-                let bot = self
-                    .view
-                    .library
-                    .global_bot(*bot_id)
-                    .context("目标 Bot 不存在或已被删除")?
-                    .clone();
-                ensure!(
-                    self.settings.can_use_provider(bot.agent),
-                    "供应商 {} 当前未启用或不可用",
-                    bot.agent.name()
-                );
-                let prompt = if task.prompt.trim().is_empty() {
-                    bot.prompt.trim().to_owned()
-                } else {
-                    task.prompt.trim().to_owned()
-                };
-                ensure!(!prompt.is_empty(), "任务提示词与 Bot 默认提示词均为空");
-
-                if *reuse_session
-                    && let Some(prev_slug) = task.last_session_id.as_deref()
-                    && let Some((_, prev_ws, prev_sess)) =
-                        self.view.library.session_workspace(prev_slug)
-                    && can_reuse_scheduled_bot_session(prev_ws, prev_sess, workspace_id, &bot)
-                {
-                    let desired = scheduled_bot_config(&bot, &self.settings.chat_defaults);
-                    self.sync_reused_scheduled_session(prev_slug, bot.agent, desired, window, cx);
-                    let value = self.cli_send(prev_slug, prompt, None, window, cx)?;
-                    let message_id = value["message_id"].as_str().map(str::to_owned);
-                    return Ok(DispatchedSchedule {
-                        session_id: Some(prev_slug.to_owned()),
-                        group_id: None,
-                        round_id: None,
-                        message_id,
-                        update_last_session: None,
-                        detail: format!("已在复用会话中触发 Bot「{}」", bot.name),
-                        uses_backend: false,
-                    });
-                }
-
-                let slug = format!("sched-bot-{}", Uuid::new_v4().simple());
-                let (msg_id, _) = self.chats.message_queues()?.dispatch(&slug, prompt, None)?;
-                self.run(
-                    Command::RunGlobalBot(
-                        workspace_id.clone(),
-                        *bot_id,
-                        slug.clone(),
-                        SessionLaunch::Scheduled(task.id),
-                    ),
-                    cx,
-                );
-                if self.pending_command.is_none() {
-                    self.discard_first_prompt(&slug, cx);
-                    bail!("后台工作线程不可用");
-                }
-                let detail = if workspace_id == "scratch" {
-                    format!("已启动 Bot「{}」", bot.name)
-                } else {
-                    format!("已在「{ws_name}」启动 Bot「{}」", bot.name)
-                };
-                Ok(DispatchedSchedule {
-                    session_id: Some(slug.clone()),
-                    group_id: None,
-                    round_id: None,
-                    message_id: Some(msg_id.to_string()),
-                    update_last_session: Some(slug),
-                    detail,
-                    uses_backend: true,
-                })
-            }
-            ScheduleTarget::Agent {
-                workspace_id,
-                agent,
-                reuse_session,
-                model,
-            } => {
-                let workspace = self
-                    .view
-                    .library
-                    .workspace_by_id(workspace_id)
-                    .context("目标工作区不存在或已被删除")?;
-                let ws_name = workspace.name.clone();
-                ensure!(
-                    self.settings.can_use_provider(*agent),
-                    "供应商 {} 当前未启用或不可用",
-                    agent.name()
-                );
-                let prompt = task.prompt.trim().to_owned();
-                ensure!(!prompt.is_empty(), "任务提示词不能为空");
-
-                if *reuse_session
-                    && let Some(prev_slug) = task.last_session_id.as_deref()
-                    && let Some((_, prev_ws, prev_sess)) =
-                        self.view.library.session_workspace(prev_slug)
-                    && can_reuse_scheduled_agent_session(prev_ws, prev_sess, workspace_id, *agent)
-                {
-                    let desired = scheduled_agent_config(
-                        *agent,
-                        model.as_deref(),
-                        &self.settings.chat_defaults,
-                    );
-                    self.sync_reused_scheduled_session(prev_slug, *agent, desired, window, cx);
-                    let value = self.cli_send(prev_slug, prompt, None, window, cx)?;
-                    let message_id = value["message_id"].as_str().map(str::to_owned);
-                    return Ok(DispatchedSchedule {
-                        session_id: Some(prev_slug.to_owned()),
-                        group_id: None,
-                        round_id: None,
-                        message_id,
-                        update_last_session: None,
-                        detail: format!("已在复用会话中触发 {}", agent.name()),
-                        uses_backend: false,
-                    });
-                }
-
-                let slug = format!("sched-{}", Uuid::new_v4().simple());
-                let title = if *reuse_session {
-                    task.name.clone()
-                } else {
-                    format!("{} · {}", task.name, Local::now().format("%m-%d %H:%M"))
-                };
-                let (msg_id, _) = self.chats.message_queues()?.dispatch(&slug, prompt, None)?;
-                if let Some(m) = model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
-                    self.schedules.pending_model = Some((slug.clone(), m.to_owned()));
-                }
-                self.run(
-                    Command::CreateSession(
-                        workspace_id.clone(),
-                        slug.clone(),
-                        title,
-                        *agent,
-                        SessionLaunch::Scheduled(task.id),
-                    ),
-                    cx,
-                );
-                if self.pending_command.is_none() {
-                    self.schedules.pending_model = None;
-                    self.discard_first_prompt(&slug, cx);
-                    bail!("后台工作线程不可用");
-                }
-                let detail = if workspace_id == "scratch" {
-                    format!("已启动 {} 会话", agent.name())
-                } else {
-                    format!("已在「{ws_name}」启动 {} 会话", agent.name())
-                };
-                Ok(DispatchedSchedule {
-                    session_id: Some(slug.clone()),
-                    group_id: None,
-                    round_id: None,
-                    message_id: Some(msg_id.to_string()),
-                    update_last_session: Some(slug),
-                    detail,
-                    uses_backend: true,
-                })
-            }
-        }
-    }
-
-    pub(super) fn trigger_schedule_now(
-        &mut self,
-        id: Uuid,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Result<Value> {
-        ensure!(
-            self.schedules.store.get(id).is_some(),
-            "找不到定时任务 {id}"
-        );
-        if self.pending_command.is_some() || self.pending_cli.is_some() {
-            self.schedules.queue.push_back(PendingScheduleTrigger {
-                task_id: id,
-                source: RunSource::Manual,
-            });
-            cx.notify();
-            return Ok(json!({
-                "id": id,
-                "queued": true,
-                "message": "工作台正在处理其他操作，已排入定时执行队列"
-            }));
-        }
-        self.execute_scheduled_task(id, RunSource::Manual, window, cx);
-        let task = self.schedules.store.get(id);
-        let run = task.and_then(ScheduledTask::last_run);
-        Ok(json!({
-            "id": id,
-            "queued": false,
-            "run": run,
-        }))
-    }
-
     pub(super) fn handle_cli_schedule_action(
         &mut self,
         action: cli::Schedule,
@@ -691,340 +198,37 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<Value> {
-        use cli::Schedule as S;
-        match action {
-            S::List { enabled } => {
-                let items: Vec<Value> = self
-                    .schedules
-                    .store
-                    .tasks()
-                    .iter()
-                    .filter(|t| !enabled || t.enabled)
-                    .map(|t| self.schedule_summary_json(t))
-                    .collect();
-                Ok(Value::Array(items))
-            }
-            S::Show { id, limit } => {
-                let task = self
-                    .schedules
-                    .store
-                    .get(id)
-                    .with_context(|| format!("找不到定时任务 {id}"))?;
-                Ok(self.schedule_detail_json(task, limit.clamp(1, 50)))
-            }
-            S::Save(args) => {
-                let cli::ScheduleSaveArgs {
-                    id,
-                    name,
-                    once,
-                    every,
-                    daily,
-                    weekly,
-                    cron,
-                    workspace,
-                    agent,
-                    model,
-                    bot,
-                    session,
-                    group,
-                    reuse_session,
-                    text,
-                    file: _,
-                    enabled,
-                    catch_up,
-                } = *args;
-                let existing = match id {
-                    Some(id) => Some(
-                        self.schedules
-                            .store
-                            .get(id)
-                            .with_context(|| format!("找不到定时任务 {id}"))?
-                            .clone(),
-                    ),
-                    None => None,
-                };
-                let trigger = build_cli_trigger(
-                    once,
-                    every,
-                    daily,
-                    weekly,
-                    cron,
-                    existing.as_ref().map(|t| &t.trigger),
-                )?;
-                let target = self.build_cli_target(
-                    workspace,
-                    agent,
-                    model,
-                    bot,
-                    session,
-                    group,
-                    reuse_session,
-                    existing.as_ref().map(|t| &t.target),
-                    sender,
-                )?;
-                self.validate_schedule_target(&target, sender)?;
-                let final_name = name
-                    .or_else(|| existing.as_ref().map(|t| t.name.clone()))
-                    .context("请通过 --name 指定任务名称")?;
-                let final_prompt = text
-                    .or_else(|| existing.as_ref().map(|t| t.prompt.clone()))
-                    .unwrap_or_default();
-                let final_enabled =
-                    enabled.unwrap_or_else(|| existing.as_ref().is_none_or(|t| t.enabled));
-                let final_catch_up =
-                    catch_up.unwrap_or_else(|| existing.as_ref().is_some_and(|t| t.catch_up));
-
-                let saved = self.schedules.store.upsert(
-                    ScheduleDraft {
-                        id,
-                        name: final_name,
-                        enabled: final_enabled,
-                        trigger,
-                        target,
-                        prompt: final_prompt,
-                        catch_up: final_catch_up,
-                    },
-                    Local::now(),
-                )?;
-                self.save_schedules(cx);
-                cx.notify();
-                Ok(self.schedule_detail_json(&saved, 5))
-            }
-            S::Enable { id } => {
-                let saved = self.schedules.store.set_enabled(id, true, Local::now())?;
-                self.save_schedules(cx);
-                cx.notify();
-                Ok(self.schedule_summary_json(&saved))
-            }
-            S::Disable { id } => {
-                let saved = self.schedules.store.set_enabled(id, false, Local::now())?;
-                self.save_schedules(cx);
-                cx.notify();
-                Ok(self.schedule_summary_json(&saved))
-            }
-            S::Run { id } => self.trigger_schedule_now(id, window, cx),
-            S::Delete { id, confirm } => {
-                ensure!(confirm, "请使用 --confirm 确认删除定时任务");
-                let removed = self.schedules.store.delete(id)?;
-                if self.schedule_view.selected == Some(id) {
-                    self.schedule_view.selected = None;
+        let outcome = schedule_commands::execute(
+            &mut self.schedules.store,
+            &self.view.library,
+            |agent| self.settings.provider_enabled(agent),
+            action,
+            sender,
+        )?;
+        match &outcome {
+            Outcome::Read(_) => {}
+            Outcome::Run { .. } => self.tick_schedules(window, cx),
+            Outcome::Updated(_) | Outcome::Deleted(..) => {
+                if let Outcome::Deleted(id, _) = &outcome {
+                    if self.schedule_view.selected == Some(*id) {
+                        self.schedule_view.selected = None;
+                    }
+                    self.collapsed_schedules.remove(id);
                 }
-                self.save_schedules(cx);
+                self.arm_schedule_timer(window, cx);
                 cx.notify();
-                Ok(json!({
-                    "deleted": true,
-                    "id": removed.id,
-                    "name": removed.name,
-                }))
             }
         }
+        Ok(outcome.response(&self.schedules.store))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn build_cli_target(
-        &self,
-        workspace: Option<String>,
-        agent: Option<cli::ProviderName>,
-        model: Option<String>,
-        bot: Option<Uuid>,
-        session: Option<String>,
-        group: Option<Uuid>,
-        reuse_session: Option<bool>,
-        existing: Option<&ScheduleTarget>,
-        sender: Option<&str>,
-    ) -> Result<ScheduleTarget> {
-        build_cli_schedule_target(
-            &self.view.library,
-            workspace,
-            agent,
-            model,
-            bot,
-            session,
-            group,
-            reuse_session,
-            existing,
-            sender,
-        )
-    }
-
-    fn default_schedule_workspace(&self, sender: Option<&str>) -> String {
-        resolve_default_schedule_workspace(&self.view.library, sender)
-    }
-
-    fn sync_reused_scheduled_session(
+    fn trigger_schedule_now(
         &mut self,
-        slug: &str,
-        agent: Agent,
-        config: ScheduledSessionConfig,
+        id: Uuid,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        self.open_chat(slug, window, cx);
-        self.chats
-            .apply_scheduled_config(slug, agent, config, &self.ui_state.known_models);
-    }
-
-    fn validate_schedule_target(
-        &self,
-        target: &ScheduleTarget,
-        sender: Option<&str>,
-    ) -> Result<()> {
-        match target {
-            ScheduleTarget::Agent {
-                workspace_id,
-                agent,
-                ..
-            } => {
-                self.view
-                    .library
-                    .workspace_by_id(workspace_id)
-                    .with_context(|| format!("找不到目标工作区：{workspace_id}"))?;
-                ensure!(
-                    self.settings.provider_enabled(*agent),
-                    "供应商 {} 未启用",
-                    agent.name()
-                );
-            }
-            ScheduleTarget::Bot {
-                workspace_id,
-                bot_id,
-                ..
-            } => {
-                self.view
-                    .library
-                    .workspace_by_id(workspace_id)
-                    .with_context(|| format!("找不到目标工作区：{workspace_id}"))?;
-                let bot = self
-                    .view
-                    .library
-                    .global_bot(*bot_id)
-                    .with_context(|| format!("找不到 Bot：{bot_id}"))?;
-                ensure!(
-                    self.settings.provider_enabled(bot.agent),
-                    "Bot 关联的供应商 {} 未启用",
-                    bot.agent.name()
-                );
-            }
-            ScheduleTarget::Session { session_id } => {
-                let (_, _, session) = self
-                    .view
-                    .library
-                    .session_workspace(session_id)
-                    .with_context(|| format!("找不到目标会话：{session_id}"))?;
-                ensure!(!session.archived, "目标会话已归档，请先恢复或更换目标");
-                ensure!(!session.is_group_member(), "群成员会话请改为选择对应群聊");
-            }
-            ScheduleTarget::Group { group_id } => {
-                if let Some(slug) = sender
-                    && let Some(own) = self.view.library.member_group(slug)
-                {
-                    ensure!(
-                        own.id == *group_id,
-                        "托管会话只能为所在群聊配置群聊定时任务"
-                    );
-                }
-                self.view
-                    .library
-                    .group(*group_id)
-                    .with_context(|| format!("找不到目标群聊：{group_id}"))?;
-            }
-        }
-        Ok(())
-    }
-
-    fn schedule_target_label(&self, target: &ScheduleTarget) -> String {
-        match target {
-            ScheduleTarget::Agent {
-                workspace_id,
-                agent,
-                reuse_session,
-                model,
-            } => {
-                let ws_label = self.workspace_display_label(workspace_id);
-                let mut parts = vec![format!("{} · {ws_label}", agent.name())];
-                if let Some(m) = model.as_deref().filter(|m| !m.is_empty()) {
-                    parts.push(m.to_owned());
-                }
-                if *reuse_session {
-                    parts.push("复用会话".into());
-                }
-                parts.join(" · ")
-            }
-            ScheduleTarget::Bot {
-                workspace_id,
-                bot_id,
-                reuse_session,
-            } => {
-                let bot_name = self
-                    .view
-                    .library
-                    .global_bot(*bot_id)
-                    .map_or("已删除的 Bot", |b| b.name.as_str());
-                let ws_label = self.workspace_display_label(workspace_id);
-                if *reuse_session {
-                    format!("Bot「{bot_name}」 · {ws_label} · 复用会话")
-                } else {
-                    format!("Bot「{bot_name}」 · {ws_label}")
-                }
-            }
-            ScheduleTarget::Session { session_id } => {
-                let name = self
-                    .view
-                    .library
-                    .session_workspace(session_id)
-                    .map(|(_, _, s)| s.name.as_str())
-                    .unwrap_or("已删除的会话");
-                format!("会话「{name}」")
-            }
-            ScheduleTarget::Group { group_id } => {
-                let name = self
-                    .view
-                    .library
-                    .group(*group_id)
-                    .map(|(_, g)| g.name.as_str())
-                    .unwrap_or("已删除的群聊");
-                format!("群聊「{name}」")
-            }
-        }
-    }
-
-    fn workspace_display_label(&self, workspace_id: &str) -> String {
-        if workspace_id == "scratch" {
-            return "不绑定工作区".into();
-        }
-        for project in self.view.library.projects.iter().filter(|p| !p.scratch) {
-            if let Some(ws) = project.workspaces.iter().find(|w| w.id == workspace_id) {
-                return format!("{} / {}", project.name(), ws.name);
-            }
-        }
-        format!("工作区({workspace_id})")
-    }
-
-    fn schedule_summary_json(&self, task: &ScheduledTask) -> Value {
-        json!({
-            "id": task.id,
-            "name": task.name,
-            "enabled": task.enabled,
-            "trigger": task.trigger,
-            "trigger_summary": task.trigger.summary(),
-            "target": task.target,
-            "target_summary": self.schedule_target_label(&task.target),
-            "catch_up": task.catch_up,
-            "next_run_at": task.next_run_at,
-            "last_run_at": task.last_run_at,
-            "last_session_id": task.last_session_id,
-            "last_status": task.last_run().map(|r| r.status),
-            "run_count": task.runs.len(),
-        })
-    }
-
-    fn schedule_detail_json(&self, task: &ScheduledTask, limit: usize) -> Value {
-        let mut value = self.schedule_summary_json(task);
-        value["prompt"] = json!(task.prompt);
-        value["created_at"] = json!(task.created_at);
-        value["updated_at"] = json!(task.updated_at);
-        value["runs"] = json!(task.runs.iter().take(limit).collect::<Vec<_>>());
-        value
+    ) -> Result<Value> {
+        self.handle_cli_schedule_action(cli::Schedule::Run { id }, None, window, cx)
     }
 
     // ─── Editor State & Actions ──────────────────────────────────────────────
@@ -1176,7 +380,8 @@ impl Workspace {
                 .chain(Agent::ALL)
                 .find(|agent| self.settings.provider_enabled(*agent))
                 .unwrap_or(self.agent);
-            let default_ws = self.default_schedule_workspace(None);
+            let default_ws =
+                schedule_commands::resolve_default_schedule_workspace(&self.view.library, None);
             let default_bot = self.view.library.global_bots.first().map(|b| b.id);
             let default_group = self
                 .view
@@ -1288,7 +493,11 @@ impl Workspace {
                 ScheduleTarget::Group { group_id }
             }
         };
-        if let Err(err) = self.validate_schedule_target(&target, None) {
+        if let Err(err) = self
+            .view
+            .library
+            .validate_schedule_target(&target, None, |agent| self.settings.provider_enabled(agent))
+        {
             self.error = Some(format!("{err:#}"));
             cx.notify();
             return;
@@ -1304,8 +513,8 @@ impl Workspace {
         };
         match self.schedules.store.upsert(draft, Local::now()) {
             Ok(saved) => {
+                self.arm_schedule_timer(window, cx);
                 self.schedule_view.selected = Some(saved.id);
-                self.save_schedules(cx);
                 let action_msg = if id.is_some() {
                     format!("已更新定时任务「{}」", saved.name)
                 } else {
@@ -1330,10 +539,11 @@ impl Workspace {
     ) {
         match self.schedules.store.delete(id) {
             Ok(removed) => {
+                self.arm_schedule_timer(window, cx);
                 if self.schedule_view.selected == Some(id) {
                     self.schedule_view.selected = None;
                 }
-                self.save_schedules(cx);
+                self.collapsed_schedules.remove(&id);
                 self.close_form(window, cx);
                 self.push_notice(
                     notices::NoticeLevel::Success,
@@ -1349,13 +559,13 @@ impl Workspace {
         }
     }
 
-    fn toggle_schedule_enabled(&mut self, id: Uuid, cx: &mut Context<Self>) {
+    fn toggle_schedule_enabled(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         let Some(current) = self.schedules.store.get(id).map(|t| t.enabled) else {
             return;
         };
         match self.schedules.store.set_enabled(id, !current, Local::now()) {
             Ok(saved) => {
-                self.save_schedules(cx);
+                self.arm_schedule_timer(window, cx);
                 let verb = if saved.enabled {
                     "已启用"
                 } else {
@@ -1374,13 +584,18 @@ impl Workspace {
         }
     }
 
-    fn open_schedule_session(&mut self, slug: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_schedule_session(
+        &mut self,
+        slug: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some((_, _, session)) = self.view.library.session_workspace(&slug) else {
             self.push_notice(notices::NoticeLevel::Warning, "该会话已不存在", cx);
             return;
         };
         if let Some(schedule_id) = session.schedule_id {
-            self.expanded_schedules.insert(schedule_id);
+            self.collapsed_schedules.remove(&schedule_id);
             self.schedule_view.selected = Some(schedule_id);
         }
         self.open_notification_session(slug, window, cx);
@@ -1481,7 +696,7 @@ impl Workspace {
         let tasks = self.schedules.store.tasks();
         let searching = !query.trim().is_empty();
         let query_lower = query.trim().to_lowercase();
-        let active_slug = if self.form.as_ref().is_some_and(|f| !f.is_modal()) {
+        let active_slug = if self.in_schedule_view() {
             None
         } else {
             self.view.library.session().map(|s| s.slug.as_str())
@@ -1496,7 +711,6 @@ impl Workspace {
                 .or_else(|| tasks.first().map(|t| t.id))
         })
         .flatten();
-        let busy = self.is_processing();
 
         let mut cards = Vec::new();
         for task in tasks {
@@ -1506,6 +720,8 @@ impl Workspace {
                 || task.prompt.to_lowercase().contains(&query_lower)
                 || task.trigger.summary().to_lowercase().contains(&query_lower)
                 || self
+                    .view
+                    .library
                     .schedule_target_label(&task.target)
                     .to_lowercase()
                     .contains(&query_lower);
@@ -1521,7 +737,6 @@ impl Workspace {
                 active_slug,
                 selected_detail_id == Some(task.id),
                 searching && session_matches,
-                busy,
                 surfaces,
                 window,
                 cx,
@@ -1654,7 +869,6 @@ impl Workspace {
         active_slug: Option<&str>,
         detail_selected: bool,
         force_expand: bool,
-        busy: bool,
         surfaces: &Surfaces,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1662,7 +876,6 @@ impl Workspace {
         let primary = cx.theme().primary;
         let danger = cx.theme().danger;
         let warning = cx.theme().warning;
-        let ring = cx.theme().ring;
         let foreground = cx.theme().foreground;
         let id = task.id;
         let key = uuid_key(id);
@@ -1830,288 +1043,300 @@ impl Workspace {
             );
 
         let has_sessions = !sessions.is_empty();
-        let expanded = force_expand
-            || (has_sessions && (self.expanded_schedules.contains(&id) || session_active));
+        let expanded =
+            schedule_card_expanded(&self.collapsed_schedules, id, has_sessions, force_expand);
+        let latest_time = sessions.first().and_then(|(session, _, _)| {
+            self.chats
+                .unread_at(&session.slug)
+                .or_else(|| self.chats.last_activity_at(&session.slug))
+                .map(format_short_time)
+        });
         let task_name = task.name.clone();
         let task_enabled = task.enabled;
         let weak = cx.weak_entity();
+        let header_group = SharedString::from(format!("schedule-card-header-{id}"));
 
-        let actions = row()
-            .items_center()
-            .gap_0p5()
-            .flex_shrink_0()
-            .child(
-                Button::new(("sidebar-schedule-run", key))
-                    .ghost()
-                    .size(px(24.))
-                    .px_0()
-                    .rounded(px(6.))
-                    .cursor_pointer()
-                    .tooltip("立即执行一次")
-                    .accessibility_label(format!("立即执行「{task_name}」"))
-                    .child(
-                        Icon::new(Asset::Play)
-                            .with_size(px(12.))
-                            .text_color(surfaces.soft),
-                    )
-                    .on_click(cx.listener(move |s, _, w, cx| {
-                        cx.stop_propagation();
-                        if let Err(err) = s.trigger_schedule_now(id, w, cx) {
-                            s.push_notice(notices::NoticeLevel::Error, format!("{err:#}"), cx);
-                        }
-                    })),
-            )
-            .when(has_sessions, |r| {
-                r.child(
-                    Button::new(("sidebar-schedule-expand", key))
-                        .ghost()
-                        .size(px(24.))
-                        .px_0()
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .tooltip(if expanded {
-                            "收起触发会话"
-                        } else {
-                            "展开触发会话"
-                        })
-                        .accessibility_label(format!(
-                            "{}「{task_name}」的触发会话（{}）",
-                            if expanded { "收起" } else { "展开" },
-                            sessions.len()
-                        ))
-                        .child(
-                            Icon::new(if expanded {
-                                Asset::ChevronDown
-                            } else {
-                                Asset::ChevronRight
-                            })
-                            .with_size(px(13.))
-                            .text_color(surfaces.soft),
-                        )
-                        .on_click(cx.listener(move |s, _, _, cx| {
-                            cx.stop_propagation();
-                            if !s.expanded_schedules.remove(&id) {
-                                s.expanded_schedules.insert(id);
-                            }
-                            cx.notify();
-                        })),
-                )
-            });
+        let run_button = Button::new(("sidebar-schedule-run", key))
+            .ghost()
+            .focus_ring(false)
+            .xsmall()
+            .size(px(24.))
+            .rounded(px(7.))
+            .icon(Asset::Play)
+            .tooltip("立即执行一次")
+            .accessibility_label(format!("立即执行「{task_name}」"))
+            .on_click(cx.listener(move |s, _, w, cx| {
+                cx.stop_propagation();
+                if let Err(err) = s.trigger_schedule_now(id, w, cx) {
+                    s.push_notice(notices::NoticeLevel::Error, format!("{err:#}"), cx);
+                }
+            }));
 
         let mut card = col()
+            .w_full()
             .min_w_0()
             .rounded(px(12.))
-            .bg(card_bg)
             .border_1()
             .border_color(card_border)
-            .p_1p5()
-            .gap_1()
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |s, e: &MouseDownEvent, w, cx| {
-                    cx.stop_propagation();
-                    let weak = weak.clone();
-                    s.show_menu_at(e.position, w, cx, move |menu| {
-                        let w1 = weak.clone();
-                        let w2 = weak.clone();
-                        let w3 = weak.clone();
-                        let w4 = weak.clone();
-                        menu.item(PopupMenuItem::new("立即执行").on_click(move |_, w, cx| {
-                            let _ = w1.update(cx, |s, cx| {
-                                if let Err(err) = s.trigger_schedule_now(id, w, cx) {
-                                    s.push_notice(
-                                        notices::NoticeLevel::Error,
-                                        format!("{err:#}"),
-                                        cx,
-                                    );
-                                }
-                            });
-                        }))
-                        .item(
-                            PopupMenuItem::new(if task_enabled { "暂停" } else { "启用" })
-                                .on_click(move |_, _, cx| {
-                                    let _ = w2.update(cx, |s, cx| {
-                                        s.toggle_schedule_enabled(id, cx);
-                                    });
-                                }),
-                        )
-                        .item(
-                            PopupMenuItem::new("编辑定时任务").on_click(move |_, w, cx| {
-                                let _ = w3.update(cx, |s, cx| {
-                                    if matches!(s.form, Some(Form::Schedules)) {
-                                        s.form_backdrop = Some(Form::Schedules);
-                                    }
-                                    s.click(Click::Form(Form::ScheduleEditor(Some(id))), w, cx);
-                                });
-                            }),
-                        )
-                        .separator()
-                        .item(
-                            PopupMenuItem::new("删除定时任务").on_click(move |_, w, cx| {
-                                let _ = w4.update(cx, |s, cx| {
-                                    if matches!(s.form, Some(Form::Schedules)) {
-                                        s.form_backdrop = Some(Form::Schedules);
-                                    }
-                                    s.click(Click::Form(Form::DeleteSchedule(id)), w, cx);
-                                });
-                            }),
-                        )
-                    });
-                }),
-            )
+            .bg(card_bg)
+            .overflow_hidden()
             .child(
                 row()
-                    .items_center()
-                    .gap_1()
+                    .group(header_group.clone())
+                    .w_full()
                     .min_w_0()
-                    .child(main_click)
-                    .child(actions),
-            );
-
-        if expanded && has_sessions {
-            let mut list = col()
-                .min_w_0()
-                .gap(px(2.))
-                .pl_2()
-                .pt_1()
-                .border_t_1()
-                .border_color(surfaces.line.opacity(0.7));
-            for (idx, (session, status, ws_label)) in sessions.iter().enumerate() {
-                let slug = session.slug.clone();
-                let slug_click = slug.clone();
-                let slug_menu = slug.clone();
-                let session_name = session.name.clone();
-                let active = active_slug == Some(session.slug.as_str());
-                let icon_el: AnyElement = match status {
-                    SessionStatus::Running | SessionStatus::Connecting => Spinner::new()
-                        .icon(Icon::new(Asset::LoaderCircle))
-                        .with_size(px(13.))
-                        .color(ring)
-                        .into_any_element(),
-                    SessionStatus::Approval | SessionStatus::Question | SessionStatus::Failed => {
-                        Icon::new(Asset::CircleAlert)
-                            .with_size(px(13.))
-                            .text_color(surfaces.warning)
-                            .into_any_element()
-                    }
-                    SessionStatus::Unread => Icon::new(Asset::CircleCheck)
-                        .with_size(px(13.))
-                        .text_color(surfaces.positive_badge_fg)
-                        .into_any_element(),
-                    SessionStatus::Queued => Icon::new(Asset::Clock)
-                        .with_size(px(13.))
-                        .text_color(surfaces.soft)
-                        .into_any_element(),
-                    SessionStatus::Ready => Icon::new(Asset::CircleCheck)
-                        .with_size(px(13.))
-                        .text_color(surfaces.soft)
-                        .into_any_element(),
-                    SessionStatus::Offline => Icon::new(Asset::CircleDashed)
-                        .with_size(px(13.))
-                        .text_color(surfaces.soft)
-                        .into_any_element(),
-                };
-                let weak_item = cx.weak_entity();
-                list = list.child(
-                    row()
-                        .id(SharedString::from(format!(
-                            "sidebar-schedule-session-{id}-{idx}"
-                        )))
-                        .h(px(30.))
-                        .px_2()
-                        .gap_1p5()
-                        .items_center()
-                        .rounded(px(8.))
-                        .cursor_pointer()
-                        .when(active, |r| {
-                            r.bg(surfaces.over)
-                                .border_1()
-                                .border_color(surfaces.accent_edge)
-                        })
-                        .when(!active, |r| r.hover(|s| s.bg(surfaces.over.opacity(0.65))))
-                        .on_click(cx.listener(move |s, _, w, cx| {
+                    .items_center()
+                    .px_1p5()
+                    .py_1p5()
+                    .gap_1()
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |s, e: &MouseDownEvent, w, cx| {
                             cx.stop_propagation();
-                            s.open_schedule_session(slug_click.clone(), w, cx);
-                        }))
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(move |s, e: &MouseDownEvent, w, cx| {
-                                cx.stop_propagation();
-                                if busy {
-                                    return;
-                                }
-                                let weak = weak_item.clone();
-                                let slug = slug_menu.clone();
-                                let name = session_name.clone();
-                                s.show_menu_at(e.position, w, cx, move |menu| {
-                                    let w1 = weak.clone();
-                                    let w2 = weak.clone();
-                                    let s1 = slug.clone();
-                                    let s2 = slug.clone();
-                                    let s3 = slug.clone();
-                                    menu.item(PopupMenuItem::new("复制会话 ID").on_click(
-                                        move |_, _, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                s1.clone(),
-                                            ));
-                                        },
-                                    ))
-                                    .item(PopupMenuItem::new("归档会话").on_click(
-                                        move |_, _, cx| {
-                                            let _ = w1.update(cx, |s, cx| {
-                                                s.run(Command::Archive(s2.clone(), true), cx);
-                                            });
-                                        },
-                                    ))
-                                    .separator()
-                                    .item(
-                                        PopupMenuItem::new("删除会话").on_click(move |_, w, cx| {
-                                            let _ = w2.update(cx, |s, cx| {
-                                                s.click(
-                                                    Click::Form(Form::Delete(
-                                                        s3.clone(),
-                                                        name.clone(),
-                                                    )),
-                                                    w,
+                            let weak = weak.clone();
+                            s.show_menu_at(e.position, w, cx, move |menu| {
+                                let w1 = weak.clone();
+                                let w2 = weak.clone();
+                                let w3 = weak.clone();
+                                let w4 = weak.clone();
+                                menu.item(PopupMenuItem::new("立即执行").on_click(
+                                    move |_, w, cx| {
+                                        let _ = w1.update(cx, |s, cx| {
+                                            if let Err(err) = s.trigger_schedule_now(id, w, cx) {
+                                                s.push_notice(
+                                                    notices::NoticeLevel::Error,
+                                                    format!("{err:#}"),
                                                     cx,
                                                 );
+                                            }
+                                        });
+                                    },
+                                ))
+                                .item(
+                                    PopupMenuItem::new(if task_enabled {
+                                        "暂停"
+                                    } else {
+                                        "启用"
+                                    })
+                                    .on_click(
+                                        move |_, w, cx| {
+                                            let _ = w2.update(cx, |s, cx| {
+                                                s.toggle_schedule_enabled(id, w, cx);
                                             });
-                                        }),
-                                    )
-                                });
-                            }),
-                        )
-                        .child(div().flex_shrink_0().child(icon_el))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_xs()
-                                .font_weight(if active {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(if active { foreground } else { surfaces.sub })
-                                .truncate()
-                                .child(session.name.clone()),
-                        )
-                        .when_some(*ws_label, |r, ws| {
-                            r.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .px_1()
-                                    .py(px(1.))
-                                    .rounded(px(4.))
-                                    .bg(surfaces.inset)
-                                    .text_xs()
-                                    .text_color(surfaces.soft)
-                                    .child(ws.to_owned()),
-                            )
+                                        },
+                                    ),
+                                )
+                                .item(PopupMenuItem::new("编辑定时任务").on_click(
+                                    move |_, w, cx| {
+                                        let _ = w3.update(cx, |s, cx| {
+                                            if matches!(s.form, Some(Form::Schedules)) {
+                                                s.form_backdrop = Some(Form::Schedules);
+                                            }
+                                            s.click(
+                                                Click::Form(Form::ScheduleEditor(Some(id))),
+                                                w,
+                                                cx,
+                                            );
+                                        });
+                                    },
+                                ))
+                                .separator()
+                                .item(
+                                    PopupMenuItem::new("删除定时任务").on_click(move |_, w, cx| {
+                                        let _ = w4.update(cx, |s, cx| {
+                                            if matches!(s.form, Some(Form::Schedules)) {
+                                                s.form_backdrop = Some(Form::Schedules);
+                                            }
+                                            s.click(Click::Form(Form::DeleteSchedule(id)), w, cx);
+                                        });
+                                    }),
+                                )
+                            });
                         }),
-                );
+                    )
+                    .child(main_click)
+                    .child(
+                        row()
+                            .items_center()
+                            .flex_shrink_0()
+                            .opacity(0.)
+                            .group_hover(header_group, |s| s.opacity(1.))
+                            .child(run_button),
+                    ),
+            );
+
+        if has_sessions {
+            let reveal_id: ElementId =
+                SharedString::from(format!("schedule-sessions-reveal-{id}")).into();
+            let reveal_progress = sidebar_reveal_progress(reveal_id.clone(), expanded, window, cx);
+            let hover_fg = foreground;
+            let active_fg = primary;
+            let toggle = row()
+                .id(SharedString::from(format!(
+                    "sidebar-schedule-sessions-{id}"
+                )))
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .gap_1p5()
+                .px_2p5()
+                .py_1()
+                .border_t_1()
+                .border_color(surfaces.line.opacity(0.65))
+                .cursor_pointer()
+                .text_xs()
+                .text_color(surfaces.sub)
+                .hover(move |s| s.bg(surfaces.over.opacity(0.5)).text_color(hover_fg))
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    cx.stop_propagation();
+                    if !s.collapsed_schedules.insert(id) {
+                        s.collapsed_schedules.remove(&id);
+                    }
+                    cx.notify();
+                }))
+                .child(
+                    Icon::new(Asset::ChevronRight)
+                        .rotate(percentage(reveal_progress * 0.25))
+                        .with_size(px(11.))
+                        .flex_shrink_0(),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(format!("{} 个会话", sessions.len())),
+                )
+                .when_some(latest_time.filter(|_| !expanded), |d, time| {
+                    d.child(div().flex_shrink_0().text_xs().child(time))
+                });
+            card = card.child(toggle);
+
+            if expanded || reveal_progress > 0. {
+                let session_font_size = window.rem_size() * 0.75;
+                let mut session_rows = Vec::with_capacity(sessions.len());
+                for (session, status, ws_label) in sessions.iter() {
+                    let selected = active_slug == Some(session.slug.as_str());
+                    let slug = session.slug.clone();
+                    let session_time = self
+                        .chats
+                        .unread_at(&session.slug)
+                        .or_else(|| self.chats.last_activity_at(&session.slug))
+                        .map(format_short_time);
+                    let icon: AnyElement = if shows_session_status_icon(*status) {
+                        status_icon(*status, px(13.), cx)
+                    } else {
+                        Icon::new(Asset::MessageSquare)
+                            .with_size(px(12.))
+                            .text_color(if selected { active_fg } else { surfaces.sub })
+                            .into_any_element()
+                    };
+                    let session_weight = if selected {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    };
+                    let session_text = truncated_label(
+                        SharedString::from(format!("schedule-session-label-{slug}")),
+                        session.name.clone(),
+                        session_font_size,
+                        session_weight,
+                        window,
+                        cx,
+                    )
+                    .flex_1()
+                    .text_xs()
+                    .text_color(if selected {
+                        hover_fg
+                    } else {
+                        surfaces.soft
+                    });
+                    let ws_pill = ws_label.map(|ws| {
+                        div()
+                            .flex_shrink_0()
+                            .max_w(relative(0.45))
+                            .px_1p5()
+                            .py(px(1.))
+                            .rounded(px(5.))
+                            .bg(surfaces.on)
+                            .border_1()
+                            .border_color(surfaces.line)
+                            .text_size(px(11.))
+                            .line_height(px(16.))
+                            .text_color(surfaces.sub)
+                            .child(truncated_label(
+                                SharedString::from(format!("schedule-session-ws-{slug}")),
+                                ws.to_owned(),
+                                px(11.),
+                                FontWeight::NORMAL,
+                                window,
+                                cx,
+                            ))
+                    });
+                    session_rows.push(
+                        div()
+                            .relative()
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener({
+                                    let slug = slug.clone();
+                                    move |s, event, w, cx| {
+                                        s.show_session_menu(&slug, false, event, w, cx)
+                                    }
+                                }),
+                            )
+                            .child(
+                                row()
+                                    .id(SharedString::from(format!("schedule-session-row-{slug}")))
+                                    .w_full()
+                                    .min_w_0()
+                                    .h(px(28.))
+                                    .px_2()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .rounded(px(7.))
+                                    .cursor_pointer()
+                                    .when(selected, |r| {
+                                        r.bg(surfaces.over.opacity(0.9))
+                                            .font_weight(FontWeight::MEDIUM)
+                                    })
+                                    .hover(|s| s.bg(surfaces.over.opacity(0.65)))
+                                    .on_click(cx.listener(move |s, _, w, cx| {
+                                        cx.stop_propagation();
+                                        s.open_schedule_session(slug.clone(), w, cx);
+                                    }))
+                                    .child(
+                                        row()
+                                            .size(px(14.))
+                                            .flex_shrink_0()
+                                            .justify_center()
+                                            .child(icon),
+                                    )
+                                    .child(session_text)
+                                    .when_some(ws_pill, |d, pill| d.child(pill))
+                                    .when_some(
+                                        session_time.filter(|_| ws_label.is_none()),
+                                        |d, time| {
+                                            d.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_xs()
+                                                    .text_color(surfaces.sub)
+                                                    .child(time),
+                                            )
+                                        },
+                                    ),
+                            ),
+                    );
+                }
+                card = card.child(sidebar_reveal_panel(
+                    reveal_id,
+                    reveal_progress,
+                    col().px_1p5().pb_1p5().gap_0p5().children(session_rows),
+                    window,
+                    cx,
+                ));
             }
-            card = card.child(list);
         }
 
         card
@@ -2234,7 +1459,7 @@ impl Workspace {
                 if workspace_id == "scratch" {
                     "不绑定工作区（独立运行）".into()
                 } else {
-                    self.workspace_display_label(workspace_id)
+                    self.view.library.workspace_display_label(workspace_id)
                 },
                 Some(if *reuse_session {
                     "复用固定会话"
@@ -2317,7 +1542,10 @@ impl Workspace {
                                             }),
                                     ),
                             )
-                            .child(hint(self.schedule_target_label(&task.target), cx)),
+                            .child(hint(
+                                self.view.library.schedule_target_label(&task.target),
+                                cx,
+                            )),
                     ),
             )
             .child(
@@ -2347,8 +1575,8 @@ impl Workspace {
                             .small()
                             .label(if task.enabled { "暂停" } else { "启用" })
                             .cursor_pointer()
-                            .on_click(cx.listener(move |s, _, _, cx| {
-                                s.toggle_schedule_enabled(id, cx);
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                s.toggle_schedule_enabled(id, w, cx);
                             })),
                     )
                     .child(
@@ -2545,6 +1773,7 @@ impl Workspace {
                                         .label("查看会话")
                                         .cursor_pointer()
                                         .on_click(cx.listener(move |s, _, w, cx| {
+                                            s.collapsed_schedules.remove(&id);
                                             s.open_schedule_session(slug.clone(), w, cx);
                                         })),
                                 )
@@ -2985,7 +2214,6 @@ impl Workspace {
                     .border_color(surfaces.line)
                     .child(
                         Button::new("schedule-cancel")
-                            .ghost()
                             .h(px(ACTION_HEIGHT))
                             .label("取消")
                             .cursor_pointer()
@@ -3071,7 +2299,7 @@ impl Workspace {
         let current_label = if current == "scratch" {
             "不绑定工作区（独立运行）".into()
         } else {
-            self.workspace_display_label(&current)
+            self.view.library.workspace_display_label(&current)
         };
         let mut options: Vec<(String, String)> =
             vec![("scratch".into(), "不绑定工作区（独立运行）".into())];
@@ -3224,7 +2452,13 @@ impl Workspace {
         let current = self.schedule_editor.group_id;
         let current_label = current
             .and_then(|id| self.view.library.group(id))
-            .map(|(ws, g)| format!("{} · {}", g.name, self.workspace_display_label(&ws.id)))
+            .map(|(ws, g)| {
+                format!(
+                    "{} · {}",
+                    g.name,
+                    self.view.library.workspace_display_label(&ws.id)
+                )
+            })
             .unwrap_or_else(|| "请选择目标群聊".into());
         let groups: Vec<(Uuid, String)> = self
             .view
@@ -3278,375 +2512,83 @@ fn uuid_key(id: Uuid) -> u64 {
     (raw as u64) ^ ((raw >> 64) as u64)
 }
 
-struct DispatchedSchedule {
-    session_id: Option<String>,
-    group_id: Option<Uuid>,
-    round_id: Option<Uuid>,
-    message_id: Option<String>,
-    update_last_session: Option<String>,
-    detail: String,
-    uses_backend: bool,
-}
-
-fn build_cli_trigger(
-    once: Option<String>,
-    every: Option<u32>,
-    daily: Option<String>,
-    weekly: Option<String>,
-    cron: Option<String>,
-    existing: Option<&ScheduleTrigger>,
-) -> Result<ScheduleTrigger> {
-    let count = usize::from(once.is_some())
-        + usize::from(every.is_some())
-        + usize::from(daily.is_some())
-        + usize::from(weekly.is_some())
-        + usize::from(cron.is_some());
-    ensure!(
-        count <= 1,
-        "--once、--every、--daily、--weekly 和 --cron 只能指定其中一项"
-    );
-    if let Some(at) = once {
-        let dt = parse_local_datetime(&at)?;
-        return Ok(ScheduleTrigger::Once {
-            at: dt.to_rfc3339(),
-        });
-    }
-    if let Some(every_minutes) = every {
-        return ScheduleTrigger::Interval { every_minutes }.normalize();
-    }
-    if let Some(hhmm) = daily {
-        let (hour, minute) = parse_hhmm(&hhmm)?;
-        return Ok(ScheduleTrigger::Daily { hour, minute });
-    }
-    if let Some(spec) = weekly {
-        let (days_str, time_str) = spec.split_once('@').with_context(|| {
-            format!("--weekly 格式应为「星期@HH:MM」，例如 1,3,5@09:30（实际为「{spec}」）")
-        })?;
-        let days = parse_weekdays(days_str)?;
-        let (hour, minute) = parse_hhmm(time_str)?;
-        return ScheduleTrigger::Weekly { days, hour, minute }.normalize();
-    }
-    if let Some(expression) = cron {
-        return ScheduleTrigger::Cron { expression }.normalize();
-    }
-    existing
-        .cloned()
-        .context("请指定触发规则：--once、--every、--daily、--weekly 或 --cron")
-}
-
-fn resolve_default_schedule_workspace(
-    library: &crate::store::Library,
-    sender: Option<&str>,
-) -> String {
-    if let Some(slug) = sender
-        && let Some((_, workspace, _)) = library.session_workspace(slug)
-    {
-        return workspace.id.clone();
-    }
-    "scratch".into()
-}
-
-fn can_reuse_scheduled_bot_session(
-    workspace: &crate::store::WorkArea,
-    session: &Conversation,
-    workspace_id: &str,
-    bot: &crate::store::Bot,
+fn schedule_card_expanded(
+    collapsed_schedules: &HashSet<Uuid>,
+    task_id: Uuid,
+    has_sessions: bool,
+    force_expand: bool,
 ) -> bool {
-    workspace.id == workspace_id
-        && !session.archived
-        && session.bot_id == Some(bot.id)
-        && session.agent == bot.agent
-}
-
-fn can_reuse_scheduled_agent_session(
-    workspace: &crate::store::WorkArea,
-    session: &Conversation,
-    workspace_id: &str,
-    agent: Agent,
-) -> bool {
-    workspace.id == workspace_id
-        && !session.archived
-        && session.bot_id.is_none()
-        && session.agent == agent
-}
-
-fn scheduled_bot_config(
-    bot: &crate::store::Bot,
-    defaults: &settings::ChatDefaults,
-) -> ScheduledSessionConfig {
-    let model = bot
-        .defaults
-        .model
-        .as_deref()
-        .or_else(|| defaults.default_model(bot.agent))
-        .map(str::trim)
-        .filter(|m| !m.is_empty())
-        .map(str::to_owned);
-    let effort = if bot.defaults.effort != settings::DefaultThoughtLevel::Auto {
-        bot.defaults.effort
-    } else {
-        defaults.default_thought_level
-    };
-    ScheduledSessionConfig {
-        model,
-        effort,
-        fast: bot.defaults.fast,
-        full_access: true,
-    }
-}
-
-fn scheduled_agent_config(
-    agent: Agent,
-    model_override: Option<&str>,
-    defaults: &settings::ChatDefaults,
-) -> ScheduledSessionConfig {
-    let model = model_override
-        .map(str::trim)
-        .filter(|m| !m.is_empty())
-        .or_else(|| {
-            defaults
-                .default_model(agent)
-                .map(str::trim)
-                .filter(|m| !m.is_empty())
-        })
-        .map(str::to_owned);
-    ScheduledSessionConfig {
-        model,
-        effort: defaults.default_thought_level,
-        fast: None,
-        full_access: defaults.default_full_access,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_cli_schedule_target(
-    library: &crate::store::Library,
-    workspace: Option<String>,
-    agent: Option<cli::ProviderName>,
-    model: Option<String>,
-    bot: Option<Uuid>,
-    session: Option<String>,
-    group: Option<Uuid>,
-    reuse_session: Option<bool>,
-    existing: Option<&ScheduleTarget>,
-    sender: Option<&str>,
-) -> Result<ScheduleTarget> {
-    let count = usize::from(agent.is_some())
-        + usize::from(bot.is_some())
-        + usize::from(session.is_some())
-        + usize::from(group.is_some());
-    ensure!(
-        count <= 1,
-        "--agent、--bot、--session 和 --group 只能指定其中一项"
-    );
-    let workspace = workspace
-        .map(|ws| ws.trim().to_owned())
-        .filter(|ws| !ws.is_empty());
-    if let Some(agent) = agent {
-        let ws = workspace.unwrap_or_else(|| resolve_default_schedule_workspace(library, sender));
-        return Ok(ScheduleTarget::Agent {
-            workspace_id: ws,
-            agent: Agent::from(agent),
-            reuse_session: reuse_session.unwrap_or(false),
-            model: model.map(|m| m.trim().to_owned()).filter(|m| !m.is_empty()),
-        });
-    }
-    if let Some(bot_id) = bot {
-        let ws = workspace.unwrap_or_else(|| resolve_default_schedule_workspace(library, sender));
-        return Ok(ScheduleTarget::Bot {
-            workspace_id: ws,
-            bot_id,
-            reuse_session: reuse_session.unwrap_or(false),
-        });
-    }
-    if let Some(session_id) = session {
-        return Ok(ScheduleTarget::Session { session_id });
-    }
-    if let Some(group_id) = group {
-        return Ok(ScheduleTarget::Group { group_id });
-    }
-    if let Some(prev) = existing {
-        let mut next = prev.clone();
-        match &mut next {
-            ScheduleTarget::Agent {
-                workspace_id,
-                reuse_session: r,
-                model: m,
-                ..
-            } => {
-                if let Some(ws) = workspace {
-                    *workspace_id = ws;
-                }
-                if let Some(reuse) = reuse_session {
-                    *r = reuse;
-                }
-                if let Some(model) = model {
-                    let trimmed = model.trim();
-                    *m = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-                }
-            }
-            ScheduleTarget::Bot {
-                workspace_id,
-                reuse_session: r,
-                ..
-            } => {
-                if let Some(ws) = workspace {
-                    *workspace_id = ws;
-                }
-                if let Some(reuse) = reuse_session {
-                    *r = reuse;
-                }
-            }
-            ScheduleTarget::Session { .. } | ScheduleTarget::Group { .. } => {}
-        }
-        return Ok(next);
-    }
-    bail!("请指定执行目标：--agent、--bot、--session 或 --group")
+    force_expand || (has_sessions && !collapsed_schedules.contains(&task_id))
 }
 
 #[cfg(test)]
 mod tests {
+    use super::acp_chat::ScheduledSessionConfig;
+    use super::runtime::scheduled_config;
     use super::*;
-    use crate::store::{Checkout, Store};
+    use crate::schedule::{Catalog, ScheduleStore};
+    use crate::schedule_commands::ScheduleCatalog;
+    use crate::store::{SessionLaunch, Store};
+    use ::core::prelude::v1::test;
 
-    #[::core::prelude::v1::test]
-    fn default_schedule_workspace_uses_sender_workspace_for_hosted_calls_and_preserves_user_default()
-    -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let data = temp.path().join("data");
-        let proj = temp.path().join("proj");
-        std::fs::create_dir(&proj)?;
+    #[gpui::test]
+    fn schedule_cli_retries_after_failed_write(cx: &mut gpui::TestAppContext) {
+        use clap::Parser;
 
-        let mut store = Store::open(data)?;
-        store.create_session(
-            "scratch",
-            "scratch-sender".into(),
-            "独立会话".into(),
-            Agent::CodexChat,
-            SessionLaunch::Background,
-        )?;
-        store.add_with_name(&proj, Some("示例项目".into()))?;
-        let p = store.library.selected.unwrap();
-        store.create_workspace(p, "工作区A".into(), Checkout::Project)?;
-        let ws_a = store.library.workspace().unwrap().id.clone();
-        store.create_session(
-            &ws_a,
-            "ws-a-sender".into(),
-            "A 会话".into(),
-            Agent::CodexChat,
-            SessionLaunch::Background,
-        )?;
-        store.create_workspace(p, "工作区B".into(), Checkout::Project)?;
-        let ws_b = store.library.workspace().unwrap().id.clone();
-        assert_ne!(ws_a, ws_b);
+        cx.update(|cx| {
+            gpui::init(cx);
+            crate::ui::init(cx);
+        });
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let mut store = Store::open(data.clone()).unwrap();
+        store.new_session(0, 0, Agent::CodexChat).unwrap();
+        let slug = store.library.session().unwrap().slug.clone();
+        let unavailable = root.path().join("no-backend");
+        std::fs::write(&unavailable, []).unwrap();
+        let (workspace, cx) = cx.add_window_view(|w, cx| {
+            let mut ws = Workspace::new(unavailable, w, cx);
+            ws.view.library = store.library;
+            ws.ui_state_dir = data.clone();
+            ws.schedules = ScheduleRuntime::load(&data).0;
+            ws
+        });
+        let save = || {
+            let args = cli::Arguments::try_parse_from([
+                "yi",
+                "schedule",
+                "save",
+                "--name",
+                "巡检",
+                "--every",
+                "60",
+                "--session",
+                &slug,
+                "--text",
+                "检查构建",
+            ])
+            .unwrap();
+            let cli::Command::Schedule { action } = args.command else {
+                unreachable!()
+            };
+            action
+        };
+        let path = ScheduleStore::file_path(&data);
+        std::fs::create_dir(&path).unwrap();
+        workspace.update_in(cx, |ws, w, cx| {
+            let error = ws
+                .handle_cli_schedule_action(save(), None, w, cx)
+                .unwrap_err();
+            assert!(error.to_string().contains("保存定时任务"));
+            assert!(ws.schedules.store.tasks().is_empty());
 
-        // Hosted sender in workspace A (even though UI currently selects workspace B)
-        let bot_id = Uuid::new_v4();
-        let agent_target = build_cli_schedule_target(
-            &store.library,
-            None,
-            Some(cli::ProviderName::Codex),
-            Some("gpt-5".into()),
-            None,
-            None,
-            None,
-            Some(true),
-            None,
-            Some("ws-a-sender"),
-        )?;
-        assert_eq!(
-            agent_target,
-            ScheduleTarget::Agent {
-                workspace_id: ws_a.clone(),
-                agent: Agent::CodexChat,
-                reuse_session: true,
-                model: Some("gpt-5".into()),
-            }
-        );
-
-        let bot_target = build_cli_schedule_target(
-            &store.library,
-            Some("   ".into()),
-            None,
-            None,
-            Some(bot_id),
-            None,
-            None,
-            Some(false),
-            None,
-            Some("ws-a-sender"),
-        )?;
-        assert_eq!(
-            bot_target,
-            ScheduleTarget::Bot {
-                workspace_id: ws_a.clone(),
-                bot_id,
-                reuse_session: false,
-            }
-        );
-
-        // Explicit workspace overrides sender workspace
-        let explicit_target = build_cli_schedule_target(
-            &store.library,
-            Some(ws_b.clone()),
-            Some(cli::ProviderName::Codex),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some("ws-a-sender"),
-        )?;
-        assert_eq!(
-            explicit_target,
-            ScheduleTarget::Agent {
-                workspace_id: ws_b,
-                agent: Agent::CodexChat,
-                reuse_session: false,
-                model: None,
-            }
-        );
-
-        // Hosted sender in scratch resolves to scratch
-        assert_eq!(
-            resolve_default_schedule_workspace(&store.library, Some("scratch-sender")),
-            "scratch"
-        );
-
-        // Ordinary user (sender = None) keeps existing default ("scratch")
-        assert_eq!(
-            resolve_default_schedule_workspace(&store.library, None),
-            "scratch"
-        );
-        let user_bot = build_cli_schedule_target(
-            &store.library,
-            None,
-            None,
-            None,
-            Some(bot_id),
-            None,
-            None,
-            None,
-            None,
-            None,
-        )?;
-        assert_eq!(
-            user_bot,
-            ScheduleTarget::Bot {
-                workspace_id: "scratch".into(),
-                bot_id,
-                reuse_session: false,
-            }
-        );
-
-        // Unknown sender safely falls back to scratch
-        assert_eq!(
-            resolve_default_schedule_workspace(&store.library, Some("missing-session")),
-            "scratch"
-        );
-
-        Ok(())
+            std::fs::remove_dir(&path).unwrap();
+            let saved = ws.handle_cli_schedule_action(save(), None, w, cx).unwrap();
+            let id = serde_json::from_value(saved["id"].clone()).unwrap();
+            let loaded = ScheduleStore::load(&data);
+            assert_eq!(loaded.tasks().len(), 1);
+            assert!(loaded.get(id).unwrap().enabled);
+        });
     }
 
     #[::core::prelude::v1::test]
@@ -3684,36 +2626,18 @@ mod tests {
             SessionLaunch::Background,
         )?;
 
-        let (_, bot_ws, bot_sess) = store.library.session_workspace("sched-bot-1").unwrap();
-        assert!(can_reuse_scheduled_bot_session(
-            bot_ws, bot_sess, "scratch", &bot
-        ));
-        // If Bot changed provider/agent, old session must NOT be reused
+        let catalog = ScheduleCatalog {
+            library: &store.library,
+            can_use: |_: Agent| true,
+        };
+        let info = catalog.session("sched-bot-1").unwrap();
+        assert!(info.matches("scratch", bot.agent, Some(bot.id)));
         bot.agent = Agent::AntigravityChat;
-        assert!(!can_reuse_scheduled_bot_session(
-            bot_ws, bot_sess, "scratch", &bot
-        ));
-        // Agent target must NOT reuse a Bot session
-        assert!(!can_reuse_scheduled_agent_session(
-            bot_ws,
-            bot_sess,
-            "scratch",
-            Agent::CodexChat
-        ));
-
-        let (_, agent_ws, agent_sess) = store.library.session_workspace("sched-agent-1").unwrap();
-        assert!(can_reuse_scheduled_agent_session(
-            agent_ws,
-            agent_sess,
-            "scratch",
-            Agent::CodexChat
-        ));
-        assert!(!can_reuse_scheduled_agent_session(
-            agent_ws,
-            agent_sess,
-            "scratch",
-            Agent::AntigravityChat
-        ));
+        assert!(!info.matches("scratch", bot.agent, Some(bot.id)));
+        assert!(!info.matches("scratch", Agent::CodexChat, None));
+        let info = catalog.session("sched-agent-1").unwrap();
+        assert!(info.matches("scratch", Agent::CodexChat, None));
+        assert!(!info.matches("scratch", Agent::AntigravityChat, None));
 
         // Config resolution merges explicit overrides with ChatDefaults
         let mut defaults = settings::ChatDefaults::default();
@@ -3724,9 +2648,25 @@ mod tests {
         defaults.default_thought_level = DefaultThoughtLevel::Medium;
         defaults.default_full_access = true;
 
+        let bot_target = ScheduleTarget::Bot {
+            workspace_id: "scratch".into(),
+            bot_id,
+            reuse_session: true,
+        };
+        let agent_target = |model| ScheduleTarget::Agent {
+            workspace_id: "scratch".into(),
+            agent: Agent::CodexChat,
+            reuse_session: true,
+            model,
+        };
+        let config = |store: &Store, target: &ScheduleTarget| {
+            let (agent, steps) = store.library.scheduled_defaults(target, &defaults).unwrap();
+            assert_eq!(agent, Agent::CodexChat);
+            scheduled_config(steps)
+        };
         bot.agent = Agent::CodexChat;
         assert_eq!(
-            scheduled_bot_config(&bot, &defaults),
+            config(&store, &bot_target),
             ScheduledSessionConfig {
                 model: Some("gpt-5.2".into()),
                 effort: DefaultThoughtLevel::High,
@@ -3738,8 +2678,9 @@ mod tests {
         bot.defaults.model = None;
         bot.defaults.effort = DefaultThoughtLevel::Auto;
         bot.defaults.fast = Some(false);
+        store.save_global_bot(bot)?;
         assert_eq!(
-            scheduled_bot_config(&bot, &defaults),
+            config(&store, &bot_target),
             ScheduledSessionConfig {
                 model: Some("default-codex".into()),
                 effort: DefaultThoughtLevel::Medium,
@@ -3749,7 +2690,7 @@ mod tests {
         );
 
         assert_eq!(
-            scheduled_agent_config(Agent::CodexChat, Some("  gpt-5.3  "), &defaults),
+            config(&store, &agent_target(Some("  gpt-5.3  ".into()))),
             ScheduledSessionConfig {
                 model: Some("gpt-5.3".into()),
                 effort: DefaultThoughtLevel::Medium,
@@ -3758,7 +2699,7 @@ mod tests {
             }
         );
         assert_eq!(
-            scheduled_agent_config(Agent::CodexChat, None, &defaults),
+            config(&store, &agent_target(None)),
             ScheduledSessionConfig {
                 model: Some("default-codex".into()),
                 effort: DefaultThoughtLevel::Medium,
@@ -3768,5 +2709,25 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    #[::core::prelude::v1::test]
+    fn schedule_card_expands_sessions_by_default_and_respects_manual_collapse() {
+        let task_id = Uuid::new_v4();
+        let mut collapsed = HashSet::new();
+
+        // With sessions and no manual collapse, expanded by default
+        assert!(schedule_card_expanded(&collapsed, task_id, true, false));
+        // Without sessions, not expanded
+        assert!(!schedule_card_expanded(&collapsed, task_id, false, false));
+
+        // After manual collapse, hidden unless search forces expansion
+        collapsed.insert(task_id);
+        assert!(!schedule_card_expanded(&collapsed, task_id, true, false));
+        assert!(schedule_card_expanded(&collapsed, task_id, true, true));
+
+        // After un-collapsing, expanded again
+        collapsed.remove(&task_id);
+        assert!(schedule_card_expanded(&collapsed, task_id, true, false));
     }
 }

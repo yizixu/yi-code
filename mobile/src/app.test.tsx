@@ -715,3 +715,124 @@ test("跨工作区隔离新建和续聊草稿，迟到的创建结果不会进�
   const posts = app.requests().filter((request) => request.method === "POST");
   expect(posts.map((request) => request.url)).toEqual([`${workspaceUrl}/sessions`, `${otherUrl}/sessions/${session.id}/messages`]);
 });
+
+test("目录展示工作区状态徽章与筛选，点状态徽章进入对应筛选，读取未读会话后自动标记已读并同步目录", async () => {
+  const unreadSession = { ...session, id: "chat-11111111111111111111111111111111", name: "编译结果", status: "unread" };
+  const runningSession = { ...session, id: "chat-22222222222222222222222222222222", name: "代码审查", status: "running" };
+  const failedSession = { ...session, id: "chat-33333333333333333333333333333333", name: "部署任务", status: "failed", error: "网络请求超时" };
+  let markReadCalls = 0;
+  let directoryReads = 0;
+  const app = await open("./main.tsx", {
+    width: 360, height: 640, clock: {},
+    storage: { workbenchAccess: JSON.stringify({ origin, token: "valid" }) },
+    network: {
+      [`GET ${directoryUrl}`]: () => {
+        directoryReads++;
+        const status: { running?: number; unread?: number; pending?: number } = { running: 1, pending: 1 };
+        if (unreadSession.status === "unread") status.unread = 1;
+        return {
+          body: {
+            projects: [
+              { name: "led-slint-playback", workspaces: [{ id: "workspace", name: "Rust+Slint播控", status }] },
+              { name: "idle-project", workspaces: [{ id: "idle", name: "空闲区" }] },
+            ],
+          },
+        };
+      },
+      [`GET ${workspaceUrl}`]: () => ({
+        body: { id: "workspace", name: "Rust+Slint播控", project: "led-slint-playback", sessions: [unreadSession, runningSession, failedSession] },
+      }),
+      [`GET ${workspaceUrl}/sessions/${unreadSession.id}`]: () => ({
+        body: { ...unreadSession, messages: [{ role: "assistant", text: "编译已完成", truncated: false }] },
+      }),
+      [`POST ${workspaceUrl}/sessions/${unreadSession.id}/read`]: () => {
+        markReadCalls++;
+        unreadSession.status = "ready";
+        return { body: { id: unreadSession.id, status: "ready" } };
+      },
+      [`GET ${workspaceUrl}/sessions/${failedSession.id}`]: () => ({
+        body: { ...failedSession, messages: [{ role: "user", text: "开始部署", truncated: false }] },
+      }),
+    },
+  });
+
+  await app.waitFor("Rust+Slint播控");
+  expect(app.shows("label:Rust+Slint播控 · 进行中 1")).toBe(true);
+  expect(app.shows("label:Rust+Slint播控 · 待处理 1")).toBe(true);
+  expect(app.shows("label:Rust+Slint播控 · 未读 1")).toBe(true);
+  // 目录筛选只显示有未读的工作区
+  await app.press("label:未读");
+  expect(app.shows("Rust+Slint播控")).toBe(true);
+  expect(app.shows("空闲区")).toBe(false);
+  await app.press("label:全部");
+  await app.waitFor("空闲区");
+  // 点未读状态徽章直接以「未读」筛选进入工作区
+  await app.press("label:Rust+Slint播控 · 未读 1");
+  await app.waitFor("编译结果");
+  expect(app.shows("代码审查")).toBe(false);
+  // 打开未读会话，自动标记已读，头部变为「就绪」
+  await app.press("编译结果");
+  await app.waitFor("编译已完成");
+  await app.waitFor("就绪");
+  expect(markReadCalls).toBe(1);
+  // 返回工作区列表，未读列表已清空，切回「全部」可见该会话已为就绪
+  await app.press("label:返回会话列表");
+  await app.waitFor("没有匹配的会话");
+  await app.press("label:全部");
+  await app.waitFor("编译结果");
+  await app.waitFor("网络请求超时");
+  // 打开失败会话展示失败原因
+  await app.press("部署任务");
+  await app.waitFor("网络请求超时");
+  await app.press("label:返回会话列表");
+  // 返回目录后未读徽章已同步消失，且前台 15 秒轮询生效、后台暂停
+  await app.press("label:切换工作区");
+  await app.waitFor("Rust+Slint播控");
+  expect(app.shows("label:Rust+Slint播控 · 未读 1")).toBe(false);
+  expect(app.shows("label:Rust+Slint播控 · 进行中 1")).toBe(true);
+  expect(directoryReads).toBe(1);
+  await app.wait(15100);
+  await app.waitUntil(() => directoryReads === 2);
+  await app.setLifecycle("background");
+  await app.wait(20000);
+  expect(directoryReads).toBe(2);
+  await app.setLifecycle("active");
+  await app.waitUntil(() => directoryReads === 3);
+});
+
+test("上翻浏览历史时收到未读回复不自动已读，滑回底部后才标记已读", async () => {
+  const messages = Array.from({ length: 30 }, (_, i) => ({
+    role: "assistant", text: `历史消息 ${i + 1}`, truncated: false,
+  }));
+  const live = { ...session, status: "running" };
+  let markReadCalls = 0;
+  const app = await open("./main.tsx", {
+    width: 320, height: 640, clock: {},
+    storage: { workbenchAccess: JSON.stringify({ origin, token: "valid" }) },
+    network: {
+      [`GET ${directoryUrl}`]: { body: directory },
+      [`GET ${workspaceUrl}`]: () => ({ body: { id: "workspace", name: "移动端", project: "yi-code", sessions: [live] } }),
+      [`GET ${workspaceUrl}/sessions/${session.id}`]: () => ({ body: { ...live, messages } }),
+      [`POST ${workspaceUrl}/sessions/${session.id}/read`]: () => {
+        markReadCalls++;
+        live.status = "ready";
+        return { body: { id: session.id, status: "ready" } };
+      },
+    },
+  });
+  await app.waitFor("移动端");
+  await app.press("label:移动端");
+  await app.press(session.name);
+  await app.waitFor("智能体正在处理…");
+  await app.scroll("id:message-list", -900);
+  await app.waitFor("label:最新消息");
+  live.status = "unread";
+  messages.push({ role: "assistant", text: "最终答复", truncated: false });
+  await app.wait(2600);
+  await app.waitFor("label:有新消息");
+  expect(markReadCalls).toBe(0);
+  await app.press("label:有新消息");
+  await app.waitFor("最终答复");
+  await app.waitUntil(() => markReadCalls === 1);
+  await app.waitFor("就绪");
+});

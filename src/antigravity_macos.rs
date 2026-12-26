@@ -1,0 +1,84 @@
+use crate::command;
+use anyhow::{Context, Result, ensure};
+use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, process::Command};
+
+#[path = "antigravity_download.rs"]
+mod download;
+pub use download::latest_version;
+
+pub struct Installed {
+    pub path: PathBuf,
+    pub managed: bool,
+}
+
+fn target() -> Result<PathBuf> {
+    Ok(std::env::home_dir()
+        .context("无法定位用户主目录")?
+        .join(".local/bin/agy"))
+}
+
+pub fn installed() -> Result<Installed> {
+    let path = command::executable("agy")?;
+    let managed = path == target()? && !path.is_symlink();
+    Ok(Installed { path, managed })
+}
+
+fn deploy(replace: bool) -> Result<()> {
+    let target = target()?;
+    let bin = target.parent().unwrap();
+    fs::create_dir_all(bin)?;
+    let stage = tempfile::tempdir_in(bin)?;
+    let archive = stage.path().join("agy.tar.gz");
+    download::fetch_verified(&archive, &download::fetch_manifest()?)?;
+    command::run(
+        Command::new("/usr/bin/tar")
+            .arg("-xzf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(stage.path())
+            .arg("antigravity"),
+        None,
+        &[0],
+    )?;
+    let binary = stage.path().join("antigravity");
+    ensure!(
+        binary.symlink_metadata()?.is_file(),
+        "Antigravity CLI 安装包缺少可执行文件"
+    );
+    command::run(
+        Command::new("/usr/bin/codesign")
+            .args([
+                "--verify",
+                "--strict",
+                r#"-R=anchor apple generic and certificate leaf[subject.OU] = "EQHXZ8M8AV""#,
+            ])
+            .arg(&binary),
+        None,
+        &[0],
+    )
+    .context("Antigravity CLI 的 Google 签名验证失败")?;
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755))?;
+    command::run(Command::new(&binary).arg("--version"), None, &[0])?;
+    if replace {
+        fs::rename(binary, target)?;
+    } else {
+        fs::hard_link(binary, target)?;
+    }
+    Ok(())
+}
+
+pub fn install() -> Result<()> {
+    ensure!(installed().is_err(), "已安装 Antigravity CLI");
+    deploy(false)
+}
+
+pub fn update() -> Result<()> {
+    ensure!(installed()?.managed, "请通过原安装渠道更新 Antigravity CLI");
+    deploy(true)
+}
+
+pub fn uninstall() -> Result<()> {
+    let cli = installed()?;
+    ensure!(cli.managed, "请通过原安装渠道卸载 Antigravity CLI");
+    fs::remove_file(cli.path).context("无法卸载 Antigravity CLI")
+}

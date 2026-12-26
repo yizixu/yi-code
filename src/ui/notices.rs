@@ -8,6 +8,27 @@ use std::collections::VecDeque;
 const MAX_NOTICES: usize = 50;
 const TOAST_DURATION: Duration = Duration::from_millis(3500);
 const WARNING_TOAST_DURATION: Duration = Duration::from_millis(5500);
+const TOAST_OPEN_SPRING: Spring = Spring::new(Duration::from_millis(300)).with_epsilon(0.001);
+const TOAST_CLOSE_SPRING: Spring = Spring::new(Duration::from_millis(220)).with_epsilon(0.001);
+const TOAST_SHADOW_BLEED: f32 = 16.;
+const TOAST_MAX_WIDTH: f32 = 360.;
+const TOAST_TEXT_MAX_WIDTH: f32 = 276.;
+const TOAST_VISIBLE_EPSILON: f32 = 0.002;
+const TOAST_SETTLED_THRESHOLD: f32 = 0.998;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ToastPlacement {
+    /// Docked directly to the left of the bottom-right notification bell.
+    RightActivityBar,
+    /// Floating inside the bottom-right corner of a standalone pane (e.g. Settings).
+    BottomRightPane,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+struct MeasuredToast {
+    id: u64,
+    width: f32,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum NoticeLevel {
@@ -45,8 +66,8 @@ pub(super) fn push_global_notice(level: NoticeLevel, message: impl Into<String>,
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum NoticeFilter {
     #[default]
-    All,
     Unread,
+    All,
 }
 
 #[derive(Clone, Debug)]
@@ -65,6 +86,7 @@ pub(super) struct NoticeCenter {
     next_id: u64,
     items: VecDeque<OperationNotice>,
     active_toast_id: Option<u64>,
+    last_toast: Option<OperationNotice>,
     filter: NoticeFilter,
 }
 
@@ -114,6 +136,7 @@ impl NoticeCenter {
         }
         if !read {
             self.active_toast_id = Some(id);
+            self.last_toast = self.items.front().cloned();
         }
         Some(id)
     }
@@ -224,6 +247,10 @@ impl NoticeCenter {
     pub(super) fn active_toast(&self) -> Option<&OperationNotice> {
         let id = self.active_toast_id?;
         self.items.iter().find(|item| item.id == id)
+    }
+
+    pub(super) fn display_toast(&self) -> Option<&OperationNotice> {
+        self.active_toast().or(self.last_toast.as_ref())
     }
 
     pub(super) fn dismiss_toast(&mut self, expected_id: Option<u64>) -> bool {
@@ -416,6 +443,7 @@ impl Workspace {
             && let Some(side_task) = self.active_side_chat_session()
         {
             let slug = side_task.slug.clone();
+            changed |= self.chats.mark_error_read(&slug);
             if self.notices.mark_read_for_session(&slug) {
                 crate::notify::clear_session_toasts(&slug);
                 changed = true;
@@ -426,6 +454,7 @@ impl Workspace {
         {
             let slugs: Vec<String> = group.members.iter().map(|m| m.slug.clone()).collect();
             for slug in slugs {
+                changed |= self.chats.mark_error_read(&slug);
                 if self.notices.mark_read_for_session(&slug) {
                     crate::notify::clear_session_toasts(&slug);
                     changed = true;
@@ -435,6 +464,7 @@ impl Workspace {
         }
         if let Some(task) = acp_chat::task(&self.view) {
             let slug = task.slug.clone();
+            changed |= self.chats.mark_error_read(&slug);
             if self.notices.mark_read_for_session(&slug) {
                 crate::notify::clear_session_toasts(&slug);
                 changed = true;
@@ -487,14 +517,16 @@ impl Workspace {
         }
     }
 
+    #[cfg(windows)]
     pub(super) fn init_desktop_notification_watcher(
         &self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(hwnd) = browser_pane::owner_hwnd_raw(window) {
-            crate::notify::register_main_window(hwnd);
-        }
+        let Some(hwnd) = browser_pane::owner_hwnd_raw(window) else {
+            return;
+        };
+        crate::notify::register_main_window(hwnd);
         let (tx, rx) = async_channel::unbounded::<crate::notify::ToastActivation>();
         crate::notify::set_activation_sender(tx);
         cx.spawn_in(window, async move |this, cx| {
@@ -515,7 +547,27 @@ impl Workspace {
         .detach();
     }
 
-    pub(super) fn activity_notices_button(&self, surfaces: &Surfaces, cx: &Context<Self>) -> Div {
+    pub(super) fn toast_animation_progress(
+        &self,
+        id: &'static str,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> f32 {
+        let open = self.notices.active_toast().is_some();
+        let policy = if open {
+            TOAST_OPEN_SPRING
+        } else {
+            TOAST_CLOSE_SPRING
+        };
+        spring(id, if open { 1.0_f32 } else { 0.0_f32 }, policy, window, cx).clamp(0.0_f32, 1.0_f32)
+    }
+
+    pub(super) fn activity_notices_button(
+        &self,
+        surfaces: &Surfaces,
+        toast_progress: f32,
+        cx: &Context<Self>,
+    ) -> Div {
         let unread = self.notices.unread_count();
         let has_unread = unread > 0;
         let dot_color = if self.notices.has_unread_error() {
@@ -531,6 +583,39 @@ impl Workspace {
         let shadow = Surfaces::pane_shadow(cx);
         let weak_open = cx.weak_entity();
         let weak_content = cx.weak_entity();
+        let toast_progress = toast_progress.clamp(0.0, 1.0);
+        let linked_accent = (toast_progress > TOAST_VISIBLE_EPSILON)
+            .then(|| self.notices.display_toast())
+            .flatten()
+            .map(|toast| level_visual(toast.level, surfaces, cx).1);
+        let icon_color = match linked_accent {
+            Some(accent) => surfaces.soft.blend(accent.opacity(toast_progress)),
+            None => surfaces.soft,
+        };
+        let bell_icon: AnyElement = if let Some(toast) = self.notices.display_toast().filter(|_| {
+            self.notices.active_toast().is_some() || toast_progress > TOAST_VISIBLE_EPSILON
+        }) {
+            let toast_id = toast.id;
+            Icon::new(Asset::Bell)
+                .with_size(px(17.))
+                .text_color(icon_color)
+                .with_animation(
+                    ("notices-bell-ring", toast_id),
+                    Animation::new(Duration::from_millis(520)),
+                    |icon, t| {
+                        let angle_rad = (t * std::f32::consts::TAU * 2.0).sin()
+                            * (1.0 - t).powi(2)
+                            * (16.0_f32.to_radians());
+                        icon.rotate(radians(angle_rad))
+                    },
+                )
+                .into_any_element()
+        } else {
+            Icon::new(Asset::Bell)
+                .with_size(px(17.))
+                .text_color(icon_color)
+                .into_any_element()
+        };
 
         let trigger = Button::new("operation-notices-trigger")
             .ghost()
@@ -538,6 +623,14 @@ impl Workspace {
             .px_0()
             .rounded(px(10.))
             .cursor_pointer()
+            .border_1()
+            .border_color(match linked_accent {
+                Some(accent) => accent.opacity(0.45 * toast_progress),
+                None => transparent_black(),
+            })
+            .when_some(linked_accent, |b, accent| {
+                b.bg(accent.opacity(0.14 * toast_progress))
+            })
             .accessibility_label(if has_unread {
                 format!("通知中心（{unread} 条未读）")
             } else {
@@ -553,12 +646,11 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_color(surfaces.soft)
-                    .child(Icon::new(Asset::Bell).with_size(px(17.))),
+                    .child(bell_icon),
             );
 
         let popover = Popover::new("operation-notices-popover")
-            .anchor(Anchor::LeftCenter)
+            .anchor(Anchor::RightCenter)
             .offset(px(10.))
             .p_0()
             .w(px(364.))
@@ -593,17 +685,24 @@ impl Workspace {
                 }
             });
 
+        let beacon_opacity = if linked_accent.is_some() {
+            (1.0 - toast_progress).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
         div()
+            .debug_selector(|| "activity-notices-slot".into())
             .relative()
             .flex_shrink_0()
             .child(popover)
-            .when(has_unread, |d| {
+            .when(has_unread && beacon_opacity > 0.01, |d| {
                 d.child(
                     div()
                         .absolute()
                         .top(px(5.))
                         .right(px(5.))
-                        .child(effects::pulse_beacon("left-notices-beacon", dot_color, 6.)),
+                        .opacity(beacon_opacity)
+                        .child(effects::pulse_beacon("right-notices-beacon", dot_color, 6.)),
                 )
             })
     }
@@ -611,13 +710,29 @@ impl Workspace {
     pub(super) fn notification_toast(
         &self,
         surfaces: &Surfaces,
-        cx: &Context<Self>,
+        placement: ToastPlacement,
+        progress: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let item = self.notices.active_toast()?;
-        let theme = cx.theme();
+        let progress = progress.clamp(0.0, 1.0);
+        let toast_open = self.notices.active_toast().is_some();
+        if !toast_open && progress <= TOAST_VISIBLE_EPSILON {
+            return None;
+        }
+        let measure_key = match placement {
+            ToastPlacement::RightActivityBar => "operation-notice-toast-measure-workspace",
+            ToastPlacement::BottomRightPane => "operation-notice-toast-measure-settings",
+        };
+        let measured_state =
+            window.use_keyed_state(measure_key, cx, |_, _| MeasuredToast::default());
+        let measured = *measured_state.read(cx);
+        let item = self.notices.display_toast()?;
+        let fg = cx.theme().foreground;
+        let danger = cx.theme().danger;
         let (icon, icon_color) = level_visual(item.level, surfaces, cx);
         let border = match item.level {
-            NoticeLevel::Error => theme.danger.opacity(0.45),
+            NoticeLevel::Error => danger.opacity(0.45),
             NoticeLevel::Warning => surfaces.warning.opacity(0.50),
             NoticeLevel::Info => surfaces.info.opacity(0.42),
             NoticeLevel::Success => surfaces.accent_edge,
@@ -625,7 +740,9 @@ impl Workspace {
         let toast_id = item.id;
         let title = item.title.clone();
         let message = item.message.clone();
-        let target = self.active_notice_target(item.target.as_ref());
+        let target = toast_open
+            .then(|| self.active_notice_target(item.target.as_ref()))
+            .flatten();
         let has_target = target.is_some();
         let display_text = match &title {
             Some(title) => format!("{title} · {message}"),
@@ -635,83 +752,159 @@ impl Workspace {
             Some(target) => format!("{display_text}\n{}", target_hint(target).1),
             None => display_text.clone(),
         };
-        Some(
-            row()
-                .id(("operation-notice-toast", toast_id))
-                .role(Role::Group)
-                .aria_label(display_text.clone())
-                .absolute()
-                .top(px(10.))
-                .right(px(14.))
-                .max_w(px(360.))
-                .h(px(34.))
-                .px_2p5()
-                .gap_2()
-                .rounded(px(10.))
-                .bg(surfaces.floating)
-                .border_1()
-                .border_color(border)
-                .shadow(Surfaces::pane_shadow(cx))
-                .cursor_pointer()
-                .tooltip(move |w, cx| wrapped_tooltip(tip.clone(), w, cx))
-                .on_click(cx.listener(move |s, _, w, cx| {
-                    s.activate_notice(toast_id, target.clone(), w, cx);
-                }))
-                .child(
-                    Icon::new(icon)
-                        .with_size(px(14.))
-                        .text_color(icon_color)
-                        .flex_shrink_0(),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.foreground)
-                        .truncate()
-                        .child(display_text),
-                )
-                .when(has_target, |r| {
-                    r.child(
-                        Icon::new(Asset::ChevronRight)
-                            .with_size(px(12.))
-                            .text_color(surfaces.sub)
-                            .flex_shrink_0(),
-                    )
-                })
-                .child(
-                    Button::new(("dismiss-notice-toast", toast_id))
-                        .ghost()
-                        .xsmall()
-                        .size(px(18.))
-                        .p_0()
-                        .rounded(px(5.))
+
+        let has_measured = measured.id == toast_id && measured.width > 1.0;
+        let settled_open = toast_open && progress >= TOAST_SETTLED_THRESHOLD;
+
+        let (bottom_px, right_px) = match placement {
+            ToastPlacement::RightActivityBar => {
+                // Align vertically with the 34px notification bell at the bottom of the right
+                // activity bar (PANEL_GAP + 4px py_1). Emerge from the bell's left edge
+                // (PANEL_GAP + 5px px + 34px width = 49px) and settle 10px to its left (59px),
+                // matching the notification popover's right edge.
+                let bell_left_from_right = PANEL_GAP + 5. + 34.;
+                (PANEL_GAP + 4., bell_left_from_right + 10. * progress)
+            }
+            ToastPlacement::BottomRightPane => (14., 6. + 8. * progress),
+        };
+
+        let content_opacity = if settled_open {
+            1.0
+        } else if has_measured {
+            ((progress - 0.14) / 0.86).clamp(0.0, 1.0)
+        } else if !toast_open {
+            progress
+        } else {
+            1.0
+        };
+
+        let mut pill = row()
+            .id(("operation-notice-toast", toast_id))
+            .role(Role::Group)
+            .aria_label(display_text.clone())
+            .flex_shrink_0()
+            .max_w(px(TOAST_MAX_WIDTH))
+            .h(px(34.))
+            .px_2p5()
+            .gap_2()
+            .rounded(px(10.))
+            .bg(surfaces.floating)
+            .border_1()
+            .border_color(border)
+            .shadow(Surfaces::pane_shadow(cx))
+            .when(has_measured && !settled_open, |r| r.w(px(measured.width)))
+            .when(toast_open, |r| {
+                let target = target.clone();
+                let tip = tip.clone();
+                r.cursor_pointer()
+                    .tooltip(move |w, cx| wrapped_tooltip(tip.clone(), w, cx))
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        s.activate_notice(toast_id, target.clone(), w, cx);
+                    }))
+            })
+            .child(
+                Icon::new(icon)
+                    .with_size(px(14.))
+                    .text_color(icon_color)
+                    .flex_shrink_0()
+                    .opacity(content_opacity),
+            )
+            .child(
+                div()
+                    .max_w(px(TOAST_TEXT_MAX_WIDTH))
+                    .min_w_0()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(fg)
+                    .whitespace_nowrap()
+                    .truncate()
+                    .opacity(content_opacity)
+                    .child(display_text),
+            )
+            .when(has_target, |r| {
+                r.child(
+                    Icon::new(Asset::ChevronRight)
+                        .with_size(px(12.))
+                        .text_color(surfaces.sub)
                         .flex_shrink_0()
-                        .icon(
-                            Icon::new(Asset::Close)
-                                .with_size(px(11.))
-                                .text_color(surfaces.sub),
-                        )
-                        .accessibility_label("关闭提示")
-                        .on_click(cx.listener(move |s, _, _, cx| {
+                        .opacity(content_opacity),
+                )
+            })
+            .child(
+                Button::new(("dismiss-notice-toast", toast_id))
+                    .ghost()
+                    .xsmall()
+                    .size(px(18.))
+                    .p_0()
+                    .rounded(px(5.))
+                    .flex_shrink_0()
+                    .opacity(content_opacity)
+                    .icon(
+                        Icon::new(Asset::Close)
+                            .with_size(px(11.))
+                            .text_color(surfaces.sub),
+                    )
+                    .accessibility_label("关闭提示")
+                    .when(toast_open, |b| {
+                        b.on_click(cx.listener(move |s, _, _, cx| {
                             cx.stop_propagation();
                             if s.notices.dismiss_toast(Some(toast_id)) {
                                 cx.notify();
                             }
-                        })),
-                )
-                .with_animation(
-                    ("operation-notice-toast-enter", toast_id),
-                    Animation::new(Duration::from_millis(200)),
-                    |el, t| {
-                        let ease = 1. - (1. - t).powi(3);
-                        el.top(px(2. + 8. * ease)).opacity(ease)
-                    },
-                )
-                .into_any_element(),
-        )
+                        }))
+                    }),
+            );
+
+        if settled_open {
+            pill = pill.occlude();
+        }
+
+        let bleed = TOAST_SHADOW_BLEED;
+        let measuring_initial = !has_measured && toast_open && progress < 0.08;
+        let shell_opacity = if settled_open {
+            1.0
+        } else if measuring_initial {
+            // Frame 0 of a freshly arrived toast: measure exact width imperceptibly before
+            // starting the clipped horizontal reveal on Frame 1.
+            0.001
+        } else {
+            (progress * 1.45).clamp(0.0, 1.0)
+        };
+
+        let clip_width = (!settled_open && has_measured)
+            .then(|| px((measured.width * progress).max(0.0) + bleed));
+
+        let measured_for_cb = measured_state.clone();
+        let wrapper = div()
+            .debug_selector(|| "operation-notice-toast-shell".into())
+            .absolute()
+            .bottom(px(bottom_px - bleed))
+            .right(px(right_px))
+            .flex()
+            .flex_row()
+            .justify_start()
+            .py(px(bleed))
+            .pl(px(bleed))
+            .opacity(shell_opacity)
+            .when_some(clip_width, |d, w| d.w(w).overflow_hidden())
+            .on_children_prepainted(move |bounds, window, cx| {
+                if let Some(first) = bounds.first() {
+                    let w = f32::from(first.size.width).ceil();
+                    let cur = *measured_for_cb.read(cx);
+                    if w > 1.0 && (cur.id != toast_id || (cur.width - w).abs() > 0.5) {
+                        measured_for_cb.update(cx, |m, _| {
+                            *m = MeasuredToast {
+                                id: toast_id,
+                                width: w,
+                            };
+                        });
+                        window.request_animation_frame();
+                    }
+                }
+            })
+            .child(pill);
+
+        Some(wrapper.into_any_element())
     }
 
     fn notices_popover_panel(
@@ -831,6 +1024,7 @@ impl Workspace {
                 .when(active, |b| b.bg(surfaces.tint))
                 .child(
                     div()
+                        .debug_selector(move || id.into())
                         .text_xs()
                         .font_weight(if active {
                             FontWeight::SEMIBOLD
@@ -927,6 +1121,7 @@ impl Workspace {
 
                     row()
                         .id(("operation-notice-item", id))
+                        .debug_selector(move || format!("operation-notice-item-{id}"))
                         .role(Role::Group)
                         .aria_label(aria)
                         .w_full()
@@ -1094,14 +1289,14 @@ impl Workspace {
                         .pb_2()
                         .gap_1()
                         .child(filter_tab(
-                            "notices-filter-all",
-                            format!("全部 ({total})"),
-                            NoticeFilter::All,
-                        ))
-                        .child(filter_tab(
                             "notices-filter-unread",
                             format!("未读 ({unread})"),
                             NoticeFilter::Unread,
+                        ))
+                        .child(filter_tab(
+                            "notices-filter-all",
+                            format!("全部 ({total})"),
+                            NoticeFilter::All,
                         )),
                 )
             })
@@ -1116,7 +1311,11 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        MAX_NOTICES, NoticeCenter, NoticeFilter, NoticeLevel, NoticeTarget, TOAST_SHADOW_BLEED,
+        Workspace, session_is_navigable, target_available,
+    };
+    use gpui::px;
 
     #[::core::prelude::v1::test]
     fn notice_center_tracks_unread_read_and_cap() {
@@ -1155,15 +1354,19 @@ mod tests {
     #[::core::prelude::v1::test]
     fn notice_center_filters_unread_items() {
         let mut center = NoticeCenter::default();
+        assert_eq!(center.filter, NoticeFilter::Unread);
+
         let a = center.push(NoticeLevel::Success, "工作区已更新").unwrap();
         let b = center.push(NoticeLevel::Success, "已提交").unwrap();
         center.mark_read(a);
 
-        assert_eq!(center.visible_items().len(), 2);
-        assert!(center.set_filter(NoticeFilter::Unread));
         let unread_only = center.visible_items();
         assert_eq!(unread_only.len(), 1);
         assert_eq!(unread_only[0].id, b);
+        assert!(!center.set_filter(NoticeFilter::Unread));
+
+        assert!(center.set_filter(NoticeFilter::All));
+        assert_eq!(center.visible_items().len(), 2);
     }
 
     #[::core::prelude::v1::test]
@@ -1438,5 +1641,290 @@ mod tests {
                 .read
         );
         Ok(())
+    }
+
+    #[::core::prelude::v1::test]
+    fn notice_center_keeps_last_toast_snapshot_for_collapse_animation() {
+        let mut center = NoticeCenter::default();
+        assert!(center.display_toast().is_none());
+
+        let first = center.push(NoticeLevel::Success, "已保存").unwrap();
+        assert_eq!(center.active_toast().map(|n| n.id), Some(first));
+        assert_eq!(center.display_toast().map(|n| n.id), Some(first));
+
+        // Dismissing clears active_toast immediately, but keeps the display snapshot
+        // so the collapse animation can smoothly retract the pill into the bell icon.
+        assert!(center.dismiss_toast(Some(first)));
+        assert!(center.active_toast().is_none());
+        assert_eq!(center.display_toast().map(|n| n.id), Some(first));
+
+        // Even clearing all items preserves the snapshot until the collapse animation finishes.
+        assert!(center.clear());
+        assert!(center.active_toast().is_none());
+        assert_eq!(center.display_toast().map(|n| n.id), Some(first));
+    }
+
+    #[gpui::test]
+    fn bottom_right_activity_bar_and_linked_toast_geometry(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            gpui::init(cx);
+            crate::ui::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let root = tempfile::tempdir().unwrap();
+        let unavailable = root.path().join("no-backend");
+        std::fs::write(&unavailable, []).unwrap();
+        let (workspace, cx) = cx.add_window_view(|w, cx| {
+            let mut ws = Workspace::new(unavailable, w, cx);
+            ws.error = None;
+            ws.notices.clear();
+            ws
+        });
+        cx.run_until_parked();
+
+        // Quota and Notices buttons live at the bottom of the right activity bar,
+        // opposite the left activity bar's Settings button, with Notices at the bottom.
+        let settings_bounds = cx
+            .debug_bounds("activity-settings-slot")
+            .expect("settings button");
+        let quota_bounds = cx
+            .debug_bounds("activity-quota-slot")
+            .expect("quota button");
+        let notices_bounds = cx
+            .debug_bounds("activity-notices-slot")
+            .expect("notices button");
+
+        assert!(
+            quota_bounds.origin.x > settings_bounds.right() + px(200.),
+            "quota should be in right activity bar: quota={quota_bounds:?} settings={settings_bounds:?}"
+        );
+        assert!(
+            notices_bounds.origin.x > settings_bounds.right() + px(200.),
+            "notices should be in right activity bar: notices={notices_bounds:?} settings={settings_bounds:?}"
+        );
+        assert!(
+            (quota_bounds.origin.x - notices_bounds.origin.x).abs() < px(1.0),
+            "quota and notices should align vertically in right activity bar"
+        );
+        assert!(
+            notices_bounds.origin.y > quota_bounds.origin.y,
+            "notices bell should sit at the bottom below quota"
+        );
+        assert!(
+            (notices_bounds.bottom() - settings_bounds.bottom()).abs() < px(1.0),
+            "bottom-right notices bell should share the same baseline as bottom-left settings"
+        );
+        assert!(cx.debug_bounds("operation-notice-toast-shell").is_none());
+
+        // Pushing a notice mounts the toast aligned to the left of the bottom-right bell.
+        workspace.update(cx, |ws, cx| {
+            ws.push_notice(NoticeLevel::Success, "工作区已同步", cx);
+        });
+        cx.run_until_parked();
+
+        let shell_bounds = cx
+            .debug_bounds("operation-notice-toast-shell")
+            .expect("toast shell should render");
+        // Shell includes TOAST_SHADOW_BLEED padding on top/bottom/left.
+        let toast_bottom = shell_bounds.bottom() - px(TOAST_SHADOW_BLEED);
+        let toast_right = shell_bounds.right();
+        let gap_to_bell = notices_bounds.origin.x - toast_right;
+
+        assert!(
+            (toast_bottom - notices_bounds.bottom()).abs() <= px(1.5),
+            "toast bottom should align with bell bottom: toast_bottom={toast_bottom:?} bell={notices_bounds:?}"
+        );
+        assert!(
+            (gap_to_bell - px(10.)).abs() <= px(1.5),
+            "settled toast should sit 10px to the left of the bell: gap={gap_to_bell:?}"
+        );
+
+        // Dismissing the toast unmounts it cleanly once collapsed.
+        workspace.update(cx, |ws, cx| {
+            assert!(ws.notices.dismiss_toast(None));
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        assert!(cx.debug_bounds("operation-notice-toast-shell").is_none());
+    }
+
+    #[gpui::test]
+    fn linked_toast_animates_expand_and_collapse_smoothly(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            gpui::init(cx);
+            crate::ui::init(cx);
+            cx.set_reduce_motion(false);
+        });
+        let root = tempfile::tempdir().unwrap();
+        let unavailable = root.path().join("no-backend");
+        std::fs::write(&unavailable, []).unwrap();
+        let (workspace, cx) = cx.add_window_view(|w, cx| {
+            let mut ws = Workspace::new(unavailable, w, cx);
+            ws.error = None;
+            ws.notices.clear();
+            ws
+        });
+        cx.run_until_parked();
+
+        let notices_bounds = cx
+            .debug_bounds("activity-notices-slot")
+            .expect("notices button");
+
+        workspace.update(cx, |ws, cx| {
+            ws.push_notice(NoticeLevel::Info, "同步完成，所有更改已保存", cx);
+        });
+        // Frame 0 measures width, then advance partway through the open spring.
+        cx.run_until_parked();
+        cx.background_executor
+            .advance_clock(std::time::Duration::from_millis(16));
+        cx.update(|_, cx| cx.refresh_windows());
+        cx.run_until_parked();
+        cx.background_executor
+            .advance_clock(std::time::Duration::from_millis(64));
+        cx.update(|_, cx| cx.refresh_windows());
+        cx.run_until_parked();
+
+        let mid_open = cx
+            .debug_bounds("operation-notice-toast-shell")
+            .expect("toast should be animating open");
+        let mid_open_w = mid_open.size.width;
+        let mid_open_right = mid_open.right();
+
+        for _ in 0..8 {
+            cx.background_executor
+                .advance_clock(std::time::Duration::from_millis(120));
+            cx.update(|_, cx| cx.refresh_windows());
+            cx.run_until_parked();
+        }
+
+        let full_open = cx
+            .debug_bounds("operation-notice-toast-shell")
+            .expect("toast should be settled open");
+        assert!(
+            full_open.size.width > mid_open_w,
+            "toast should expand horizontally: mid={mid_open_w:?} full={:?} mid_right={mid_open_right:?} full_right={:?} bell_left={:?}",
+            full_open.size.width,
+            full_open.right(),
+            notices_bounds.origin.x
+        );
+        assert!(
+            (notices_bounds.origin.x - full_open.right() - px(10.)).abs() <= px(1.5),
+            "settled toast should rest 10px left of bell"
+        );
+
+        // Dismissing keeps the toast mounted while it retracts back toward the bell.
+        workspace.update(cx, |ws, cx| {
+            assert!(ws.notices.dismiss_toast(None));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.background_executor
+            .advance_clock(std::time::Duration::from_millis(70));
+        cx.update(|_, cx| cx.refresh_windows());
+        cx.run_until_parked();
+
+        let mid_close = cx
+            .debug_bounds("operation-notice-toast-shell")
+            .expect("toast should stay mounted mid-collapse");
+        assert!(
+            mid_close.size.width < full_open.size.width,
+            "toast should retract horizontally during collapse: mid={:?} full={:?}",
+            mid_close.size.width,
+            full_open.size.width
+        );
+        assert!(
+            mid_close.right() > full_open.right(),
+            "collapsing toast should glide back rightward toward the bell: mid_right={:?} full_right={:?}",
+            mid_close.right(),
+            full_open.right()
+        );
+
+        // Once the close spring settles, the toast unmounts completely.
+        for _ in 0..8 {
+            cx.background_executor
+                .advance_clock(std::time::Duration::from_millis(120));
+            cx.update(|_, cx| cx.refresh_windows());
+            cx.run_until_parked();
+        }
+        assert!(cx.debug_bounds("operation-notice-toast-shell").is_none());
+    }
+
+    #[gpui::test]
+    fn notice_popover_defaults_to_unread_tab_ordered_before_all_tab(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            gpui::init(cx);
+            crate::ui::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let root = tempfile::tempdir().unwrap();
+        let unavailable = root.path().join("no-backend");
+        std::fs::write(&unavailable, []).unwrap();
+        let (workspace, cx) = cx.add_window_view(|w, cx| {
+            let mut ws = Workspace::new(unavailable, w, cx);
+            ws.error = None;
+            ws.notices.clear();
+            ws
+        });
+        cx.run_until_parked();
+
+        let (read_id, unread_id) = workspace.update(cx, |ws, cx| {
+            let read_id = ws
+                .notices
+                .push(NoticeLevel::Info, "历史通知")
+                .expect("read notice");
+            ws.notices.mark_read(read_id);
+            let unread_id = ws
+                .notices
+                .push(NoticeLevel::Success, "新未读通知")
+                .expect("unread notice");
+            ws.notices.dismiss_toast(None);
+            cx.notify();
+            (read_id, unread_id)
+        });
+        cx.run_until_parked();
+
+        let bell_bounds = cx
+            .debug_bounds("activity-notices-slot")
+            .expect("notices bell button");
+        cx.simulate_click(bell_bounds.center(), Default::default());
+        for _ in 0..3 {
+            cx.run_until_parked();
+            cx.update(|w, cx| w.draw(cx).clear(cx));
+        }
+
+        let unread_tab = cx
+            .debug_bounds("notices-filter-unread")
+            .expect("unread tab should render");
+        let all_tab = cx
+            .debug_bounds("notices-filter-all")
+            .expect("all tab should render");
+        assert!(
+            unread_tab.right() <= all_tab.origin.x,
+            "unread tab should appear before all tab: unread={unread_tab:?} all={all_tab:?}"
+        );
+
+        let read_selector: &'static str =
+            Box::leak(format!("operation-notice-item-{read_id}").into_boxed_str());
+        let unread_selector: &'static str =
+            Box::leak(format!("operation-notice-item-{unread_id}").into_boxed_str());
+        assert!(
+            cx.debug_bounds(unread_selector).is_some(),
+            "unread item should be visible by default"
+        );
+        assert!(
+            cx.debug_bounds(read_selector).is_none(),
+            "read item should be hidden on default unread tab"
+        );
+
+        cx.simulate_click(all_tab.center(), Default::default());
+        for _ in 0..3 {
+            cx.run_until_parked();
+            cx.update(|w, cx| w.draw(cx).clear(cx));
+        }
+        assert!(
+            cx.debug_bounds(unread_selector).is_some() && cx.debug_bounds(read_selector).is_some(),
+            "switching to all tab should reveal both unread and read notices"
+        );
     }
 }

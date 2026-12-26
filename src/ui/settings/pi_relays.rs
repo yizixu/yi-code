@@ -471,7 +471,7 @@ impl Workspace {
                             )
                             .child(
                                 hint(
-                                    "填写任意兼容 OpenAI / Anthropic / Gemini 的中转站地址与 Key，自动拉取并选择模型，直接写入 ~/.pi/agent/models.json。",
+                                    "兼容 OpenAI / Anthropic / Gemini，写入 ~/.pi/agent/models.json",
                                     cx,
                                 )
                                 .text_xs(),
@@ -561,13 +561,7 @@ impl Workspace {
                         .font_weight(FontWeight::MEDIUM)
                         .child("尚未配置任何自定义中转站"),
                 )
-                .child(
-                    hint(
-                        "添加中转站后，无需手改 JSON，即可在 Pi 会话模型选择器中直接切换中转模型。",
-                        cx,
-                    )
-                    .text_xs(),
-                )
+                .child(hint("添加后即可在 Pi 会话中直接切换模型", cx).text_xs())
                 .child(
                     div().pt_1().child(
                         Button::new("pi-relays-add-empty")
@@ -859,6 +853,7 @@ impl Workspace {
                             .child(field_label("中转站名称"))
                             .child(
                                 Input::new(&editor.name_input)
+                                    .h(px(ACTION_HEIGHT))
                                     .aria_label("中转站名称"),
                             ),
                     )
@@ -870,6 +865,7 @@ impl Workspace {
                             .child(field_label("Base URL"))
                             .child(
                                 Input::new(&editor.base_url_input)
+                                    .h(px(ACTION_HEIGHT))
                                     .aria_label("Base URL"),
                             ),
                     ),
@@ -928,6 +924,7 @@ impl Workspace {
                     .child(field_label("API Key"))
                     .child(
                         Input::new(&editor.api_key_input)
+                            .h(px(ACTION_HEIGHT))
                             .mask_toggle()
                             .aria_label("API Key"),
                     )
@@ -991,12 +988,14 @@ impl Workspace {
                             .child(
                                 div().flex_1().min_w_0().child(
                                     Input::new(&editor.manual_model_input)
+                                        .h(px(32.))
                                         .aria_label("手动添加模型 ID"),
                                 ),
                             )
                             .child(
                                 Button::new("pi-relay-add-manual")
                                     .small()
+                                    .h(px(32.))
                                     .outline()
                                     .rounded(px(8.))
                                     .icon(IconName::Plus)
@@ -1307,7 +1306,6 @@ impl Workspace {
                     .pt_1()
                     .child(
                         Button::new("pi-relay-cancel")
-                            .ghost()
                             .small()
                             .rounded(px(8.))
                             .label("取消")

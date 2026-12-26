@@ -10,7 +10,7 @@ import { createYiClient, GatewayError, sessionIdPattern, validateScope } from '.
 
 const bodyLimit = 64 * 1024;
 const directoryRoute = '/v1/workspaces';
-const workspaceRoute = /^\/v1\/workspaces\/([\w-]+)(\/archived|\/sessions(?:\/([^/]+)(?:\/(messages|tasks|archive|config))?)?)?$/u;
+const workspaceRoute = /^\/v1\/workspaces\/([\w-]+)(\/archived|\/sessions(?:\/([^/]+)(?:\/(messages|tasks|archive|config|read))?)?)?$/u;
 const responseHeaders = {
   'Access-Control-Allow-Origin': '*',
   'Cache-Control': 'no-store',
@@ -84,7 +84,7 @@ export function createGateway({ client, token, pairing, tls }) {
       if (session && !sessionIdPattern.test(session)) throw new GatewayError(404, '找不到指定会话');
       const method = preflight ? request.headers['access-control-request-method'] : request.method;
       const allowed = resource === 'tasks' || resource === 'config' ? ['GET', 'POST'] :
-        exchange || resource === 'messages' || resource === 'archive' || path === '/sessions' ? ['POST'] : ['GET'];
+        exchange || resource === 'messages' || resource === 'archive' || resource === 'read' || path === '/sessions' ? ['POST'] : ['GET'];
       const length = Number(request.headers['content-length'] ?? 0);
       if (length > bodyLimit) throw new GatewayError(413, '请求体超过 64 KiB');
       if ((preflight || !allowed.includes('POST') || method === 'GET') && (length > 0 || request.headers['transfer-encoding'])) {
@@ -127,6 +127,12 @@ export function createGateway({ client, token, pairing, tls }) {
       } else if (resource === 'archive') {
         const payload = await readPayload(request, response);
         sendJson(response, 200, await client.setArchived(workspace, session, payload));
+      } else if (resource === 'read') {
+        const payload = await readPayload(request, response);
+        if (!payload || typeof payload !== 'object' || Array.isArray(payload) || Object.keys(payload).length !== 0) {
+          throw new GatewayError(400, '已读请求体须为空对象');
+        }
+        sendJson(response, 200, await client.markRead(workspace, session));
       } else if (resource === 'config') {
         const result = method === 'GET' ? await client.config(workspace, session)
           : await client.changeConfig(workspace, session, await readPayload(request, response));

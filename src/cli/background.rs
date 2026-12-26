@@ -1,14 +1,18 @@
 use super::{CLI_PATH, Command, DATA_DIR, Group, GroupMember, Session};
 use anyhow::{Context, Result, ensure};
+#[cfg(windows)]
+use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle, process::CommandExt};
+#[cfg(windows)]
+use std::sync::Mutex;
 use std::{
     fs::{self, File},
-    os::windows::{fs::OpenOptionsExt, io::AsRawHandle, process::CommandExt},
     path::{Path, PathBuf},
     process::Stdio,
-    sync::Mutex,
     time::{Duration, Instant},
 };
+#[cfg(windows)]
 use uuid::Uuid;
+#[cfg(windows)]
 use windows_sys::Win32::{
     Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation},
     Storage::FileSystem::FILE_SHARE_READ,
@@ -21,6 +25,12 @@ pub fn is_mcp_worker() -> bool {
     std::env::args_os()
         .nth(1)
         .is_some_and(|arg| arg == MCP_FLAG)
+}
+
+pub fn is_headless() -> bool {
+    std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--headless" || arg == HOST_FLAG)
 }
 
 pub fn is_host() -> bool {
@@ -87,7 +97,7 @@ impl Lease {
         fs::create_dir_all(dir)?;
         let foreground = lock_file(dir, "window.lock")?;
         let owner = lock_file(dir, "controller.lock")?;
-        if is_host() {
+        if is_headless() {
             if !acquire(&owner)? || !acquire(&foreground)? {
                 return Ok(None);
             }
@@ -155,10 +165,13 @@ pub(super) fn start(dir: &Path) -> Result<bool> {
         (PathBuf::from(cli), std::env::current_exe()?)
     } else {
         let cli = std::env::current_exe()?;
-        let path = worker_executable(&cli.with_file_name("yi-code.exe"))?;
+        let path = worker_executable(
+            &cli.with_file_name(format!("yi-code{}", std::env::consts::EXE_SUFFIX)),
+        )?;
         (cli, path)
     };
     drop(controller);
+    #[cfg(windows)]
     for handle in [
         std::io::stdin().as_raw_handle(),
         std::io::stdout().as_raw_handle(),
@@ -166,7 +179,10 @@ pub(super) fn start(dir: &Path) -> Result<bool> {
     ] {
         unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
     }
-    std::process::Command::new(&path)
+    let mut command = std::process::Command::new(&path);
+    #[cfg(windows)]
+    command.creation_flags(0x08000000);
+    command
         .arg(HOST_FLAG)
         .current_dir(path.parent().context("无法定位后台会话目录")?)
         .env(DATA_DIR, std::path::absolute(dir)?)
@@ -175,7 +191,6 @@ pub(super) fn start(dir: &Path) -> Result<bool> {
         .env_remove(super::WORKSPACE_ID)
         .env_remove(super::SKILLS)
         .env_remove(super::TOOLS)
-        .creation_flags(0x08000000)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -184,6 +199,12 @@ pub(super) fn start(dir: &Path) -> Result<bool> {
     Ok(true)
 }
 
+#[cfg(target_os = "macos")]
+pub fn worker_executable(source: &Path) -> Result<PathBuf> {
+    Ok(source.to_owned())
+}
+
+#[cfg(windows)]
 pub fn worker_executable(source: &Path) -> Result<PathBuf> {
     static COPY: Mutex<Option<(PathBuf, File)>> = Mutex::new(None);
     let mut copy = COPY.lock().unwrap();

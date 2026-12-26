@@ -95,6 +95,9 @@ impl BotPicker {
                         "yi-code" => "工作台操作",
                         "yi-orchestration" => "多智能体协作",
                         "yi-code-review" => "代码审查",
+                        "yi-advisor" => "第二意见",
+                        "yi-committee" => "委员会会诊",
+                        "yi-handoff" => "任务交接",
                         other => other,
                     };
                     (name, label, skill.description.as_str())
@@ -400,7 +403,7 @@ impl Workspace {
         let weak = cx.weak_entity();
         let menu = Button::new(label)
             .w_full()
-            .h(px(32.))
+            .h(px(ACTION_HEIGHT))
             .dropdown_caret(true)
             .label(selected)
             .accessibility_label(format!("Bot {label} · {selected}"))
@@ -472,7 +475,7 @@ impl Workspace {
         let busy = self.is_processing();
         let trigger = Button::new(label)
             .w_full()
-            .h(px(32.))
+            .h(px(ACTION_HEIGHT))
             .dropdown_caret(true)
             .accessibility_label(format!("选择 Bot {label}，{summary}"))
             .label(summary)
@@ -641,10 +644,7 @@ impl Workspace {
                     .border_t_1()
                     .border_color(cx.theme().border)
                     .justify_end()
-                    .child(
-                        self.button("cancel-bot", "取消", Click::Cancel, busy, cx)
-                            .ghost(),
-                    )
+                    .child(self.button("cancel-bot", "取消", Click::Cancel, busy, cx))
                     .child(self.action("save-bot", "保存 Bot", Click::Save, cx)),
             )
     }

@@ -16,7 +16,7 @@ use agent_client_protocol::v1::schema::{
 use anyhow::{Context, Result, anyhow, ensure};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::PathBuf,
     process::Stdio,
     sync::{
@@ -441,51 +441,130 @@ fn probe<T>(query: impl AsyncFnOnce(&Rpc) -> Result<T>) -> Result<T> {
         .block_on(probe_async(query))
 }
 
+fn spawn_stderr_collector(
+    stderr: Option<tokio::process::ChildStderr>,
+) -> (
+    Arc<Mutex<VecDeque<String>>>,
+    Option<tokio::task::JoinHandle<()>>,
+) {
+    let tail = Arc::new(Mutex::new(VecDeque::<String>::with_capacity(24)));
+    let handle = stderr.map(|stream| {
+        let tail = tail.clone();
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(stream);
+            let mut buf = Vec::new();
+            loop {
+                buf.clear();
+                match reader.read_until(b'\n', &mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let line = String::from_utf8_lossy(&buf)
+                            .trim_end_matches(['\r', '\n'])
+                            .trim()
+                            .to_owned();
+                        if !line.is_empty() {
+                            let clipped: String = line.chars().take(240).collect();
+                            let mut guard = tail.lock().unwrap();
+                            if guard.len() >= 20 {
+                                guard.pop_front();
+                            }
+                            guard.push_back(clipped);
+                        }
+                    }
+                }
+            }
+        })
+    });
+    (tail, handle)
+}
+
+fn format_codex_stderr(tail: &Mutex<VecDeque<String>>) -> Option<String> {
+    let lines: Vec<String> = {
+        let guard = tail.lock().unwrap();
+        guard
+            .iter()
+            .rev()
+            .filter(|line| !line.trim().is_empty())
+            .take(3)
+            .cloned()
+            .collect()
+    };
+    if lines.is_empty() {
+        return None;
+    }
+    let joined = lines.into_iter().rev().collect::<Vec<_>>().join(" | ");
+    let redacted = command::redact_sensitive_text(&joined);
+    let trimmed = redacted.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.chars().take(280).collect())
+}
+
 async fn probe_async<T>(query: impl AsyncFnOnce(&Rpc) -> Result<T>) -> Result<T> {
     let mut command = command::codex_command()?;
     command.args(["app-server", "--stdio"]);
 
     let job = command::process_job().context("无法创建 Codex 进程作业")?;
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
     let mut child = Command::from(command)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .context("无法启动 Codex app-server")?;
+    #[cfg(unix)]
+    crate::command::assign_job(&job, child.id().context("进程已退出")?)?;
+    #[cfg(windows)]
     command::assign_job(&job, child.raw_handle().context("Codex 进程已退出")?)
         .context("无法将 Codex 进程绑定到探测生命周期")?;
 
     let stdin = child.stdin.take().context("Codex 缺少标准输入")?;
     let stdout = child.stdout.take().context("Codex 缺少标准输出")?;
+    let (stderr_tail, stderr_handle) = spawn_stderr_collector(child.stderr.take());
     let rpc = Arc::new(Rpc::new(stdin));
     let reader_rpc = rpc.clone();
+    let reader_stderr = stderr_tail.clone();
     let reader_handle = tokio::spawn(async move {
-        let mut lines = BufReader::new(stdout).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
-                continue;
-            };
-            if msg.get("method").is_none()
-                && let Some(id) = msg.get("id").and_then(Value::as_i64)
-                && let Some(tx) = reader_rpc.pending.lock().unwrap().remove(&id)
-            {
-                if let Some(err) = msg.get("error") {
-                    let text = err
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("未知错误")
-                        .to_owned();
-                    let _ = tx.send(Err(text));
-                } else {
-                    let _ = tx.send(Ok(msg.get("result").cloned().unwrap_or(Value::Null)));
+        let mut reader = BufReader::new(stdout);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let line = String::from_utf8_lossy(&buf);
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                        continue;
+                    };
+                    if msg.get("method").is_none()
+                        && let Some(id) = msg.get("id").and_then(Value::as_i64)
+                        && let Some(tx) = reader_rpc.pending.lock().unwrap().remove(&id)
+                    {
+                        if let Some(err) = msg.get("error") {
+                            let text = err
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("未知错误")
+                                .to_owned();
+                            let _ = tx.send(Err(text));
+                        } else {
+                            let _ = tx.send(Ok(msg.get("result").cloned().unwrap_or(Value::Null)));
+                        }
+                    }
                 }
             }
         }
+        let reason = match format_codex_stderr(&reader_stderr) {
+            Some(detail) => format!("Codex 进程已关闭（{detail}）"),
+            None => "Codex 进程已关闭".into(),
+        };
         let waiters: Vec<_> = reader_rpc
             .pending
             .lock()
@@ -494,7 +573,7 @@ async fn probe_async<T>(query: impl AsyncFnOnce(&Rpc) -> Result<T>) -> Result<T>
             .map(|(_, tx)| tx)
             .collect();
         for tx in waiters {
-            let _ = tx.send(Err("Codex 进程已关闭".into()));
+            let _ = tx.send(Err(reason.clone()));
         }
     });
 
@@ -505,7 +584,7 @@ async fn probe_async<T>(query: impl AsyncFnOnce(&Rpc) -> Result<T>) -> Result<T>
                 "clientInfo": {
                     "name": "yi-code",
                     "title": "yi-code",
-                    "version": env!("CARGO_PKG_VERSION"),
+                    "version": yi_code::VERSION,
                 },
                 "capabilities": { "experimentalApi": true },
             }),
@@ -518,6 +597,9 @@ async fn probe_async<T>(query: impl AsyncFnOnce(&Rpc) -> Result<T>) -> Result<T>
     .await;
 
     reader_handle.abort();
+    if let Some(handle) = stderr_handle {
+        handle.abort();
+    }
     let _ = child.start_kill();
     probed
 }
@@ -557,75 +639,98 @@ pub(crate) async fn connect(
     }
 
     let job = command::process_job().context("无法创建 Codex 进程作业")?;
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
     let mut child = Command::from(command)
         .current_dir(&cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .context("无法启动 Codex app-server")?;
+    #[cfg(unix)]
+    crate::command::assign_job(&job, child.id().context("进程已退出")?)?;
+    #[cfg(windows)]
     command::assign_job(&job, child.raw_handle().context("Codex 进程已退出")?)
         .context("无法将 Codex 进程绑定到会话生命周期")?;
 
     let stdin = child.stdin.take().context("Codex 缺少标准输入")?;
     let stdout = child.stdout.take().context("Codex 缺少标准输出")?;
+    let (stderr_tail, stderr_handle) = spawn_stderr_collector(child.stderr.take());
     let rpc = Arc::new(Rpc::new(stdin));
     let state = Arc::new(Mutex::new(State::default()));
 
     let reader_rpc = rpc.clone();
     let reader_state = state.clone();
     let reader_events = events.clone();
+    let reader_stderr = stderr_tail.clone();
     let reader_handle = tokio::spawn(async move {
-        let mut lines = BufReader::new(stdout).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
-                continue;
-            };
-            let has_id = msg.get("id").is_some();
-            let method = msg.get("method").and_then(Value::as_str);
-            match (has_id, method) {
-                (true, None) => {
-                    if let Some(id) = msg.get("id").and_then(Value::as_i64)
-                        && let Some(tx) = reader_rpc.pending.lock().unwrap().remove(&id)
-                    {
-                        if let Some(err) = msg.get("error") {
-                            let text = err
-                                .get("message")
-                                .and_then(Value::as_str)
-                                .unwrap_or("未知错误")
-                                .to_owned();
-                            let _ = tx.send(Err(text));
-                        } else {
-                            let _ = tx.send(Ok(msg.get("result").cloned().unwrap_or(Value::Null)));
+        let mut reader = BufReader::new(stdout);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let line = String::from_utf8_lossy(&buf);
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                        continue;
+                    };
+                    let has_id = msg.get("id").is_some();
+                    let method = msg.get("method").and_then(Value::as_str);
+                    match (has_id, method) {
+                        (true, None) => {
+                            if let Some(id) = msg.get("id").and_then(Value::as_i64)
+                                && let Some(tx) = reader_rpc.pending.lock().unwrap().remove(&id)
+                            {
+                                if let Some(err) = msg.get("error") {
+                                    let text = err
+                                        .get("message")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("未知错误")
+                                        .to_owned();
+                                    let _ = tx.send(Err(text));
+                                } else {
+                                    let _ = tx.send(Ok(msg
+                                        .get("result")
+                                        .cloned()
+                                        .unwrap_or(Value::Null)));
+                                }
+                            }
                         }
+                        (true, Some(method)) => {
+                            let id = msg.get("id").cloned().unwrap_or(Value::Null);
+                            let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                            handle_server_request(
+                                method,
+                                id,
+                                params,
+                                &reader_rpc,
+                                &reader_state,
+                                &reader_events,
+                            )
+                            .await;
+                        }
+                        (false, Some(method)) => {
+                            let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                            handle_notification(method, params, &reader_state, &reader_events);
+                        }
+                        (false, None) => {}
                     }
                 }
-                (true, Some(method)) => {
-                    let id = msg.get("id").cloned().unwrap_or(Value::Null);
-                    let params = msg.get("params").cloned().unwrap_or(Value::Null);
-                    handle_server_request(
-                        method,
-                        id,
-                        params,
-                        &reader_rpc,
-                        &reader_state,
-                        &reader_events,
-                    )
-                    .await;
-                }
-                (false, Some(method)) => {
-                    let params = msg.get("params").cloned().unwrap_or(Value::Null);
-                    handle_notification(method, params, &reader_state, &reader_events);
-                }
-                (false, None) => {}
             }
         }
         // Fail any outstanding RPCs when stdout closes.
+        let detail = format_codex_stderr(&reader_stderr);
+        let close_msg = match detail {
+            Some(detail) => format!("Codex 服务连接已关闭（{detail}）"),
+            None => "Codex 服务连接已关闭".into(),
+        };
         let waiters: Vec<_> = reader_rpc
             .pending
             .lock()
@@ -634,9 +739,9 @@ pub(crate) async fn connect(
             .map(|(_, tx)| tx)
             .collect();
         for tx in waiters {
-            let _ = tx.send(Err("Codex 进程已关闭".into()));
+            let _ = tx.send(Err(close_msg.clone()));
         }
-        let _ = reader_events.try_send(Event::Disconnected("Codex 服务连接已关闭".into()));
+        let _ = reader_events.try_send(Event::Disconnected(close_msg));
     });
 
     rpc.request(
@@ -645,7 +750,7 @@ pub(crate) async fn connect(
             "clientInfo": {
                 "name": "yi-code",
                 "title": "yi-code",
-                "version": env!("CARGO_PKG_VERSION"),
+                "version": yi_code::VERSION,
             },
             "capabilities": { "experimentalApi": true },
         }),
@@ -795,7 +900,31 @@ pub(crate) async fn connect(
     let mut selected_effort: Option<String> = None;
     let mut selected_tier: Option<Option<String>> = None;
     let mut pending_host = host;
-    while let Ok(input) = commands.recv().await {
+    loop {
+        let input = tokio::select! {
+            biased;
+            status = child.wait() => {
+                if let Some(handle) = stderr_handle {
+                    let _ = timeout(Duration::from_millis(100), handle).await;
+                }
+                reader_handle.abort();
+                let code = status
+                    .ok()
+                    .and_then(|s| s.code())
+                    .map(|c| format!("退出码 {c}"));
+                let detail = format_codex_stderr(&stderr_tail);
+                match (code, detail) {
+                    (Some(c), Some(d)) => anyhow::bail!("Codex 进程已退出（{c}；{d}）"),
+                    (Some(c), None) => anyhow::bail!("Codex 进程已退出（{c}）"),
+                    (None, Some(d)) => anyhow::bail!("Codex 进程已退出（{d}）"),
+                    (None, None) => anyhow::bail!("Codex 进程已退出，连接已断开"),
+                }
+            }
+            next = commands.recv() => match next {
+                Ok(input) => input,
+                Err(_) => break,
+            }
+        };
         match input {
             Input::Prompt(mut text, attachments) => {
                 if let Some(slash) = parse_codex_slash_command(&text, &custom_prompts) {
@@ -1188,6 +1317,9 @@ pub(crate) async fn connect(
     }
 
     reader_handle.abort();
+    if let Some(handle) = stderr_handle {
+        handle.abort();
+    }
     let _ = child.start_kill();
     Ok(())
 }
@@ -1608,6 +1740,7 @@ fn parse_codex_token_usage(params: &Value) -> Option<acp::ContextUsage> {
         last,
         cost_amount: None,
         cost_currency: None,
+        pending_compact_refresh: false,
     })
 }
 
@@ -1732,6 +1865,38 @@ fn handle_notification(
                 let update =
                     PlanUpdate::new(PlanUpdateContent::markdown(item_id.to_owned(), aggregated));
                 let _ = events.try_send(Event::Update(Box::new(SessionUpdate::PlanUpdate(update))));
+            }
+        }
+        "error" | "turn/error" | "codex/event/error" => {
+            let raw_message = params
+                .get("error")
+                .and_then(|e| e.get("message").or(Some(e)))
+                .and_then(Value::as_str)
+                .or_else(|| params.get("message").and_then(Value::as_str))
+                .unwrap_or("Codex 服务返回错误");
+            let message = command::redact_sensitive_text(raw_message.trim());
+            let will_retry = params
+                .get("willRetry")
+                .or_else(|| params.get("will_retry"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if will_retry {
+                let notice = format!("\n[Codex 出现临时错误，正在重试：{message}]\n");
+                let chunk = ContentChunk::new(ContentBlock::Text(TextContent::new(notice)));
+                let _ = events.try_send(Event::Update(Box::new(SessionUpdate::AgentThoughtChunk(
+                    chunk,
+                ))));
+            } else {
+                let stale: Vec<Uuid> = {
+                    let mut st = state.lock().unwrap();
+                    st.turn_id = None;
+                    st.questions.clear();
+                    st.approvals.drain().map(|(token, _)| token).collect()
+                };
+                for token in stale {
+                    let _ = events.try_send(Event::PermissionClosed(token));
+                }
+                let _ = events.try_send(Event::PromptError(message));
             }
         }
         "turn/started" => {
@@ -1941,7 +2106,7 @@ fn handle_completed_item(
                 ))));
             }
             let chunk = ContentChunk::new(ContentBlock::Text(TextContent::new(
-                "已完成当前会话上下文压缩。",
+                acp::COMPACT_COMPLETED_MESSAGE,
             )));
             let _ = events.try_send(Event::Update(Box::new(SessionUpdate::AgentMessageChunk(
                 chunk,
@@ -2152,7 +2317,7 @@ fn codex_home_dir() -> Option<PathBuf> {
     {
         return Some(PathBuf::from(dir));
     }
-    std::env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join(".codex"))
+    std::env::home_dir().map(|home| home.join(".codex"))
 }
 
 fn parse_custom_prompt_markdown(name: String, raw: &str) -> Option<CodexCustomPrompt> {
@@ -2223,7 +2388,7 @@ fn load_codex_custom_prompts_from(dir: &std::path::Path) -> Vec<CodexCustomPromp
             prompts.push(prompt);
         }
     }
-    prompts.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    prompts.sort_by_key(|prompt| prompt.name.to_lowercase());
     prompts
 }
 
@@ -2345,6 +2510,7 @@ fn has_attachments(attachments: &Attachments) -> bool {
 
 fn clear_turn_buffers(state: &Arc<Mutex<State>>) {
     let mut st = state.lock().unwrap();
+    st.turn_id = None;
     st.streamed_items.clear();
     st.tool_outputs.clear();
     st.plan_deltas.clear();
@@ -2667,6 +2833,26 @@ fn replay_item(item: &Value, events: &async_channel::Sender<Event>) {
                 let _ = events.try_send(Event::Update(Box::new(SessionUpdate::PlanUpdate(update))));
             }
         }
+        "contextCompaction" => {
+            let status = item_status(item);
+            if let Some(call) = tool_call_from_item(item, status) {
+                let _ = events.try_send(Event::Update(Box::new(SessionUpdate::ToolCall(call))));
+            }
+            if let Some(update) = tool_update_from_completed_item(item) {
+                let _ = events.try_send(Event::Update(Box::new(SessionUpdate::ToolCallUpdate(
+                    update,
+                ))));
+            }
+            if status == ToolCallStatus::Completed {
+                let mut chunk = ContentChunk::new(ContentBlock::Text(TextContent::new(
+                    acp::COMPACT_COMPLETED_MESSAGE,
+                )));
+                chunk.message_id = item_id.map(|id| format!("{id}-done").into());
+                let _ = events.try_send(Event::Update(Box::new(SessionUpdate::AgentMessageChunk(
+                    chunk,
+                ))));
+            }
+        }
         _ => {
             if let Some(call) = tool_call_from_item(item, item_status(item)) {
                 let _ = events.try_send(Event::Update(Box::new(SessionUpdate::ToolCall(call))));
@@ -2871,7 +3057,7 @@ fn tool_call_from_item(item: &Value, status: ToolCallStatus) -> Option<ToolCall>
             )
         }
         "contextCompaction" => Some(
-            ToolCall::new(id, "压缩会话上下文")
+            ToolCall::new(id, acp::COMPACT_TOOL_TITLE)
                 .kind(ToolKind::Other)
                 .status(status),
         ),
@@ -3709,6 +3895,33 @@ mod tests {
         assert!(saw_compact_tool);
         assert!(saw_compact_reply);
         assert!(saw_review_reply);
+
+        // Replay should also emit both the compaction tool call and completion message.
+        let (replay_tx, replay_rx) = async_channel::unbounded();
+        replay_item(
+            &json!({"id": "cmp-replay", "type": "contextCompaction", "status": "completed"}),
+            &replay_tx,
+        );
+        let mut replayed_tool = false;
+        let mut replayed_reply = false;
+        while let Ok(event) = replay_rx.try_recv() {
+            if let Event::Update(update) = event {
+                match *update {
+                    SessionUpdate::ToolCall(call) if call.title == acp::COMPACT_TOOL_TITLE => {
+                        replayed_tool = true;
+                    }
+                    SessionUpdate::AgentMessageChunk(chunk) => {
+                        if let ContentBlock::Text(text) = chunk.content
+                            && text.text == acp::COMPACT_COMPLETED_MESSAGE
+                        {
+                            replayed_reply = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(replayed_tool && replayed_reply);
     }
 
     #[test]
@@ -3894,5 +4107,63 @@ mod tests {
             .as_deref(),
             Some("magpie")
         );
+    }
+
+    #[test]
+    fn handles_error_notifications_and_clears_turn_id() {
+        let state = Arc::new(Mutex::new(State {
+            thread_id: "thr-1".into(),
+            turn_id: Some("turn-1".into()),
+            ..State::default()
+        }));
+        let (tx, rx) = async_channel::unbounded();
+
+        // Retryable error emits thought update and keeps turn active.
+        handle_notification(
+            "error",
+            json!({
+                "threadId": "thr-1",
+                "willRetry": true,
+                "error": {"message": "429 rate limited Bearer secret-token-12345"}
+            }),
+            &state,
+            &tx,
+        );
+        assert_eq!(state.lock().unwrap().turn_id.as_deref(), Some("turn-1"));
+        let ev = rx.try_recv().unwrap();
+        match ev {
+            Event::Update(update) => match *update {
+                SessionUpdate::AgentThoughtChunk(chunk) => {
+                    let ContentBlock::Text(text) = chunk.content else {
+                        panic!("expected text thought");
+                    };
+                    assert!(text.text.contains("正在重试"));
+                    assert!(!text.text.contains("secret-token-12345"));
+                }
+                _ => panic!("expected AgentThoughtChunk"),
+            },
+            _ => panic!("expected Update event"),
+        }
+
+        // Fatal error clears turn_id and emits PromptError.
+        handle_notification(
+            "error",
+            json!({
+                "threadId": "thr-1",
+                "willRetry": false,
+                "error": {"message": "upstream connection failed"}
+            }),
+            &state,
+            &tx,
+        );
+        assert_eq!(state.lock().unwrap().turn_id, None);
+        match rx.try_recv().unwrap() {
+            Event::PromptError(msg) => assert!(msg.contains("upstream connection failed")),
+            _ => panic!("expected PromptError"),
+        }
+
+        state.lock().unwrap().turn_id = Some("stale-turn".into());
+        clear_turn_buffers(&state);
+        assert_eq!(state.lock().unwrap().turn_id, None);
     }
 }

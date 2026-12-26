@@ -1,6 +1,4 @@
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
-use sha2::{Digest, Sha512};
 use std::{
     ffi::OsString,
     fs::{self, File, OpenOptions},
@@ -35,60 +33,14 @@ pub fn installed() -> Result<Installed> {
     )
 }
 
-#[derive(Deserialize)]
-struct Manifest {
-    version: String,
-    url: String,
-    sha512: String,
-}
-
-fn manifest_url() -> Result<String> {
-    let platform = match std::env::consts::ARCH {
-        "x86_64" => "windows_amd64",
-        "aarch64" => "windows_arm64",
-        _ => anyhow::bail!("Antigravity CLI 不支持此处理器架构"),
-    };
-    Ok(format!(
-        "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/{platform}.json"
-    ))
-}
-
-fn fetch_manifest() -> Result<Manifest> {
-    let url = manifest_url()?;
-    let mut cmd = download_with_timeout("20")?;
-    cmd.arg(url);
-    serde_json::from_slice(&crate::command::run(&mut cmd, None, &[0])?)
-        .context("无法解析 Antigravity CLI 版本清单")
-}
-
-pub fn latest_version() -> Result<String> {
-    let manifest = fetch_manifest()?;
-    let version = manifest.version.trim().trim_start_matches(['v', 'V']);
-    ensure!(!version.is_empty(), "Antigravity CLI 清单缺少版本号");
-    Ok(version.to_owned())
-}
-
-fn sha512_file(path: &Path) -> Result<String> {
-    let mut hash = Sha512::new();
-    std::io::copy(&mut File::open(path)?, &mut hash)?;
-    Ok(format!("{:x}", hash.finalize()))
-}
+#[path = "antigravity_download.rs"]
+mod download;
+pub use download::latest_version;
+use download::{Manifest, fetch_manifest, sha512_file};
 
 fn download_verified(bin: &Path, manifest: &Manifest) -> Result<tempfile::NamedTempFile> {
     let staged = tempfile::Builder::new().suffix(".exe").tempfile_in(bin)?;
-    crate::command::run(
-        download()?
-            .arg("--output")
-            .arg(staged.path())
-            .arg("--")
-            .arg(&manifest.url),
-        None,
-        &[0],
-    )?;
-    ensure!(
-        sha512_file(staged.path())?.eq_ignore_ascii_case(&manifest.sha512),
-        "Antigravity CLI 校验和不匹配"
-    );
+    download::fetch_verified(staged.path(), manifest)?;
     verify_signature(staged.path(), staged.as_file())?;
     Ok(staged)
 }
@@ -139,31 +91,6 @@ pub fn uninstall() -> Result<()> {
     let path = verified.path.clone();
     drop(verified);
     fs::remove_file(path).context("无法移除 Antigravity CLI，可关闭正在使用它的程序后重试")
-}
-
-fn download() -> Result<std::process::Command> {
-    download_with_timeout("900")
-}
-
-fn download_with_timeout(max_time_secs: &str) -> Result<std::process::Command> {
-    let system = std::env::var_os("SystemRoot").context("无法定位 Windows 系统目录")?;
-    let mut command = crate::command::command(&PathBuf::from(system).join("System32/curl.exe"));
-    command.args([
-        "--disable",
-        "--proto",
-        "=https",
-        "--proto-redir",
-        "=https",
-        "--connect-timeout",
-        "15",
-        "--max-time",
-        max_time_secs,
-        "--fail",
-        "--silent",
-        "--show-error",
-        "--location",
-    ]);
-    Ok(command)
 }
 
 fn local_app_data() -> Result<PathBuf> {

@@ -136,14 +136,17 @@ def clean_run():
         Path(name).chmod(0o700)
         func(name)
 
-    for attempt in range(6):
+    # 分离的 Worker 每 30 秒检查一次所属数据目录的交接记录。
+    (DATA / "ui_state.json").unlink(missing_ok=True)
+    deadline = time.monotonic() + 35
+    while True:
         try:
             shutil.rmtree(RUN, onerror=clear_readonly)
             return
-        except PermissionError:
-            if attempt == 5:
+        except PermissionError as error:
+            if error.winerror != 32 or time.monotonic() >= deadline:
                 raise
-            time.sleep(1)
+            time.sleep(.25)
 
 
 def add_project(path):
@@ -211,8 +214,24 @@ def terminal_text(text):
     grid_key(win32con.VK_RETURN, 0x1c)
 
 
+def mouse_click(item, *, right=False):
+    item.wait("exists enabled", timeout=12)
+    time.sleep(.2)
+    center = item.rectangle().mid_point()
+    pos = win32api.MAKELONG(*win32gui.ScreenToClient(hwnd, (center.x, center.y)))
+    win32gui.SendMessage(hwnd, win32con.WM_MOUSEMOVE, 0, pos)
+    if right:
+        win32gui.SendMessage(hwnd, win32con.WM_RBUTTONDOWN, win32con.MK_RBUTTON, pos)
+        win32gui.SendMessage(hwnd, win32con.WM_RBUTTONUP, 0, pos)
+    else:
+        win32gui.SendMessage(hwnd, win32con.WM_LBUTTONDOWN, win32con.MK_LBUTTON, pos)
+        win32gui.SendMessage(hwnd, win32con.WM_LBUTTONUP, 0, pos)
+    time.sleep(.2)
+
+
 def create_workspace(directory, name):
-    click(f"在 {directory.name} 新建工作区")
+    mouse_click(control(f"项目 · {directory.name}"), right=True)
+    mouse_click(control("新建工作区", "MenuItem"))
     enter("工作区名称", name)
     click("创建工作区")
     control(f"工作区 · {name}").wait("exists enabled")

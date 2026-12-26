@@ -50,6 +50,7 @@ pub enum Command {
     CreateSession(String, String, String, Agent, SessionLaunch),
     ForkSession(String, String, String, Agent, Option<uuid::Uuid>),
     CommitCliDraft(String),
+    #[allow(dead_code)]
     File(git::Change),
     Stage(String, git::Change),
     StageBatch(String, Vec<String>),
@@ -92,6 +93,47 @@ pub enum Command {
     ConfigureSession(String, Agent),
     AssignSessionBot(String, Option<uuid::Uuid>),
 }
+impl Command {
+    pub fn refreshes_git_in_backend(&self) -> bool {
+        matches!(
+            self,
+            Command::RefreshGit
+                | Command::Stage(..)
+                | Command::StageBatch(..)
+                | Command::UnstageBatch(..)
+                | Command::StageAll(_)
+                | Command::UnstageAll(_)
+                | Command::Discard(..)
+                | Command::DiscardBatch(..)
+                | Command::CheckoutBranch(..)
+                | Command::CheckoutRemoteBranch(..)
+                | Command::GitFetch(_)
+                | Command::GitPull(_)
+                | Command::GitPush(_)
+                | Command::Commit(..)
+                | Command::QuickCommit(..)
+                | Command::UndoCommit(_)
+        )
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct GitSnapshot {
+    pub branch: String,
+    pub sync: git::SyncStatus,
+    pub can_undo_commit: bool,
+    pub branches: Vec<String>,
+    pub remote_branches: Vec<git::RemoteBranch>,
+    pub commits: Vec<git::CommitSummary>,
+    pub head: String,
+    pub files: Vec<git::Change>,
+    pub file_stats: HashMap<git::Change, (usize, usize)>,
+    pub file: Option<git::Change>,
+    pub patch: std::sync::Arc<str>,
+    pub git_error: String,
+    pub workspace_error: Option<String>,
+}
+
 #[derive(Clone, Default)]
 pub struct View {
     pub library: Library,
@@ -115,6 +157,37 @@ pub struct View {
     pub patch: std::sync::Arc<str>,
     pub git_error: String,
 }
+
+impl View {
+    pub fn copy_git_state_from(&mut self, other: &View) {
+        self.branch = other.branch.clone();
+        self.sync = other.sync.clone();
+        self.can_undo_commit = other.can_undo_commit;
+        self.branches = other.branches.clone();
+        self.remote_branches = other.remote_branches.clone();
+        self.commits = other.commits.clone();
+        self.head = other.head.clone();
+        self.files = other.files.clone();
+        self.file_stats = other.file_stats.clone();
+        self.file = other.file.clone();
+        self.patch = other.patch.clone();
+        self.git_error = other.git_error.clone();
+    }
+
+    pub fn clear_git_state(&mut self) {
+        self.git_error.clear();
+        self.branch.clear();
+        self.sync = git::SyncStatus::default();
+        self.can_undo_commit = false;
+        self.branches.clear();
+        self.remote_branches.clear();
+        self.commits.clear();
+        self.head.clear();
+        self.files.clear();
+        self.file_stats.clear();
+        self.patch = std::sync::Arc::default();
+    }
+}
 pub struct Backend {
     pub store: Store,
     view: View,
@@ -134,41 +207,43 @@ impl Backend {
             return (self.view.clone(), result.err().map(|e| format!("{e:#}")));
         }
         let refresh_directory = matches!(cmd, Command::Refresh);
-        let refresh_git = matches!(
+        let defer_git_worktree_check = matches!(
             cmd,
-            Command::RefreshGit
-                | Command::Stage(..)
-                | Command::StageBatch(..)
-                | Command::UnstageBatch(..)
-                | Command::StageAll(_)
-                | Command::UnstageAll(_)
-                | Command::Discard(..)
-                | Command::DiscardBatch(..)
-                | Command::CheckoutBranch(..)
-                | Command::CheckoutRemoteBranch(..)
-                | Command::GitFetch(_)
-                | Command::GitPull(_)
-                | Command::GitPush(_)
-                | Command::Commit(..)
-                | Command::QuickCommit(..)
-                | Command::UndoCommit(_)
+            Command::SelectWorkspace(..) | Command::SelectSession(..) | Command::SelectGroup(..)
         );
+        let refresh_git = cmd.refreshes_git_in_backend();
+        let prev_target = self
+            .view
+            .library
+            .project()
+            .and_then(|p| Some((p.dir.clone(), p.workspace()?.worktree.clone(), p.is_git())));
         self.view.undone_commit_message = None;
         let result = self.apply(cmd);
+        let next_target = self
+            .store
+            .library
+            .project()
+            .and_then(|p| Some((p.dir.clone(), p.workspace()?.worktree.clone(), p.is_git())));
         let workspace_changed = self.view.library.workspace().map(|w| &w.id)
             != self.store.library.workspace().map(|w| &w.id)
             || self.view.library.directory() != self.store.library.directory();
+        let same_validated_dir = !refresh_directory
+            && prev_target == next_target
+            && self.view.workspace_error.is_none()
+            && (next_target.is_none() || self.view.work_dir.is_some());
         self.view.library = self.store.library.clone();
-        if workspace_changed || refresh_directory {
+        if refresh_directory || (workspace_changed && !same_validated_dir) {
             let project = self.view.library.project();
             let workspace = project.and_then(|p| Some((p, p.workspace()?)));
             let dir = workspace
                 .map(|(p, w)| {
                     let dir = w.directory(p);
                     ensure!(dir.is_dir(), "工作区目录不存在：{}", dir.display());
-                    check_worktree_membership(p, w)?;
-                    if p.is_git() {
-                        git::check_worktree(dir)?;
+                    if !defer_git_worktree_check {
+                        check_worktree_membership(p, w)?;
+                        if p.is_git() {
+                            git::check_worktree(dir)?;
+                        }
                     }
                     Ok(dir.canonicalize()?)
                 })
@@ -189,17 +264,9 @@ impl Backend {
                 self.view.work_dir = dir;
             }
             self.view.review = None;
-            self.view.git_error.clear();
-            self.view.branch.clear();
-            self.view.sync = git::SyncStatus::default();
-            self.view.can_undo_commit = false;
-            self.view.branches.clear();
-            self.view.remote_branches.clear();
-            self.view.commits.clear();
-            self.view.head.clear();
-            self.view.files.clear();
-            self.view.file_stats.clear();
-            self.view.patch = std::sync::Arc::default();
+            self.view.clear_git_state();
+        } else if workspace_changed {
+            self.view.review = None;
         }
         if refresh_git {
             self.refresh_git();
@@ -568,63 +635,105 @@ impl Backend {
     }
     fn refresh_git(&mut self) {
         let v = &mut self.view;
-        v.git_error.clear();
-        v.branch.clear();
-        v.sync = git::SyncStatus::default();
-        v.can_undo_commit = false;
-        v.branches.clear();
-        v.remote_branches.clear();
-        v.commits.clear();
-        v.head.clear();
-        v.files.clear();
-        v.file_stats.clear();
-        v.patch = std::sync::Arc::default();
+        v.clear_git_state();
         let Some(dir) = v.work_dir.as_deref().filter(|_| v.is_git) else {
             v.file = None;
             v.review = None;
             return;
         };
-        let result = (|| -> Result<()> {
-            v.branch = git::branch(dir)?;
-            v.sync = git::sync_status(dir);
-            v.can_undo_commit = git::can_undo_commit_with_sync(dir, &v.sync);
-            v.branches = git::branches(dir).unwrap_or_default();
-            v.remote_branches = git::remote_branches(dir).unwrap_or_default();
-            v.commits = git::recent_commits(dir, 12).unwrap_or_default();
-            v.head = git::head_summary(dir)?;
-            v.files = git::changes(dir)?;
-            v.file_stats = git::change_stats(dir, &v.files);
-            let chosen = v
-                .file
-                .as_ref()
-                .and_then(|file| {
-                    v.files
-                        .iter()
-                        .find(|f| *f == file)
-                        .or_else(|| v.files.iter().find(|f| f.path == file.path))
-                })
-                .or_else(|| v.files.first());
-            v.file = chosen.cloned();
-            if let Some(f) = chosen {
-                let raw = git::diff(dir, f)?;
-                v.patch = format_patch(&raw);
-            }
+        let snapshot = load_git_snapshot(None, None, dir, v.file.as_ref());
+        v.branch = snapshot.branch;
+        v.sync = snapshot.sync;
+        v.can_undo_commit = snapshot.can_undo_commit;
+        v.branches = snapshot.branches;
+        v.remote_branches = snapshot.remote_branches;
+        v.commits = snapshot.commits;
+        v.head = snapshot.head;
+        v.files = snapshot.files;
+        v.file_stats = snapshot.file_stats;
+        v.file = snapshot.file;
+        v.patch = snapshot.patch;
+        v.git_error = snapshot.git_error;
+    }
+}
+
+pub fn load_git_snapshot(
+    project_dir: Option<&std::path::Path>,
+    worktree: Option<&std::path::Path>,
+    dir: &std::path::Path,
+    preferred_file: Option<&git::Change>,
+) -> GitSnapshot {
+    let mut snapshot = GitSnapshot::default();
+    if let Some(project_dir) = project_dir {
+        let validation = (|| -> Result<()> {
+            check_worktree_membership_paths(project_dir, worktree)?;
+            git::check_worktree(dir)?;
             Ok(())
         })();
-        if let Err(e) = result {
-            v.git_error = format!("{e:#}");
+        if let Err(error) = validation {
+            snapshot.workspace_error = Some(format!("{error:#}"));
+            return snapshot;
         }
     }
+    let result = (|| -> Result<()> {
+        snapshot.branch = git::branch(dir)?;
+        snapshot.sync = git::sync_status(dir);
+        snapshot.can_undo_commit = git::can_undo_commit_with_sync(dir, &snapshot.sync);
+        snapshot.branches = git::branches(dir).unwrap_or_default();
+        snapshot.remote_branches = git::remote_branches(dir).unwrap_or_default();
+        snapshot.commits = git::recent_commits(dir, 12).unwrap_or_default();
+        snapshot.head = git::head_summary(dir)?;
+        snapshot.files = git::changes(dir)?;
+        snapshot.file_stats = git::change_stats(dir, &snapshot.files);
+        let chosen = preferred_file
+            .and_then(|file| {
+                snapshot
+                    .files
+                    .iter()
+                    .find(|f| *f == file)
+                    .or_else(|| snapshot.files.iter().find(|f| f.path == file.path))
+            })
+            .or_else(|| snapshot.files.first());
+        snapshot.file = chosen.cloned();
+        if let Some(f) = chosen {
+            let raw = git::diff(dir, f)?;
+            snapshot.patch = format_patch(&raw);
+        }
+        Ok(())
+    })();
+    if let Err(e) = result {
+        snapshot.git_error = format!("{e:#}");
+    }
+    snapshot
+}
+
+pub fn load_file_diff(
+    project_dir: &std::path::Path,
+    worktree: Option<&std::path::Path>,
+    dir: &std::path::Path,
+    file: &git::Change,
+) -> Result<std::sync::Arc<str>> {
+    check_worktree_membership_paths(project_dir, worktree)?;
+    git::check_worktree(dir)?;
+    let raw = git::diff(dir, file)?;
+    Ok(format_patch(&raw))
 }
 
 fn check_worktree_membership(
     project: &crate::store::Project,
     workspace: &crate::store::WorkArea,
 ) -> Result<()> {
-    if let Some(path) = &workspace.worktree {
+    check_worktree_membership_paths(&project.dir, workspace.worktree.as_deref())
+}
+
+fn check_worktree_membership_paths(
+    project_dir: &std::path::Path,
+    worktree: Option<&std::path::Path>,
+) -> Result<()> {
+    if let Some(path) = worktree {
         let canonical = path.canonicalize().context("工作树目录不存在")?;
         ensure!(
-            git::worktrees(&project.dir)?
+            git::worktrees(project_dir)?
                 .iter()
                 .any(|w| w.dir == canonical),
             "工作树已脱离当前项目"

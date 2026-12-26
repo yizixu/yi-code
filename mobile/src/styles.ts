@@ -25,8 +25,14 @@ export const color = {
   get accentEdge() { return tone("#574CBA38", "#BEB7FF40"); },
   get bubble() { return tone("#DEDCF9", "#303255"); },
   get success() { return tone("#007556", "#72DDBE"); },
+  get successWash() { return tone("#0075561A", "#72DDBE22"); },
+  get successEdge() { return tone("#00755638", "#72DDBE44"); },
   get danger() { return tone("#B53754", "#FF99AE"); },
+  get dangerWash() { return tone("#B537541A", "#FF99AE22"); },
+  get dangerEdge() { return tone("#B5375438", "#FF99AE44"); },
   get warning() { return tone("#93571A", "#EFBC87"); },
+  get warningWash() { return tone("#93571A1A", "#EFBC8724"); },
+  get warningEdge() { return tone("#93571A38", "#EFBC8744"); },
   get shadow() { return tone("#15244918", "#080F234D"); },
 };
 

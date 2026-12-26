@@ -38,16 +38,18 @@ def narrow_sidebar():
     handle = ui.window.handle
     scale = windll.user32.GetDpiForWindow(handle) / 96
     grid = ui.grid().rectangle()
-    x, y = win32gui.ScreenToClient(handle, (grid.left - round(16 * scale), grid.mid_point().y))
+    splitter = ui.window.child_window(title="调整右侧栏宽度").rectangle().mid_point()
+    x, y = win32gui.ScreenToClient(handle, (splitter.x, splitter.y))
     edge = win32api.MAKELONG(x, y)
     end = win32api.MAKELONG(x + round(240 * scale), y)
+    win32gui.SendMessage(handle, win32con.WM_MOUSEMOVE, 0, edge)
     win32gui.SendMessage(handle, win32con.WM_LBUTTONDOWN, win32con.MK_LBUTTON, edge)
     win32gui.SendMessage(handle, win32con.WM_MOUSEMOVE, win32con.MK_LBUTTON, end)
     win32gui.SendMessage(handle, win32con.WM_LBUTTONUP, 0, end)
     ui.wait(lambda: ui.grid().rectangle().width() < grid.width() - 40 * scale)
-    close = ui.control("关闭终端标签").rectangle()
-    add = ui.control("添加面板").rectangle()
-    assert close.right <= add.left < add.right <= ui.window.rectangle().right
+    add = ui.control("新建终端标签").rectangle()
+    expand = ui.control("铺满应用宽度").rectangle()
+    assert add.left < add.right <= expand.left < expand.right <= ui.window.rectangle().right
 
 
 def main():
@@ -57,47 +59,57 @@ def main():
         folder.mkdir()
         ui.init_repo(ui.REPO)
         scratch = ui.DATA / "library" / "scratch"
+        ui.run(ui.GIT, "-C", ui.REPO, "config", "user.name", "Desktop Smoke")
+        ui.run(ui.GIT, "-C", ui.REPO, "config", "user.email", "yi@example.invalid")
+        ui.DATA.mkdir()
+        (ui.DATA / "settings.json").write_text(json.dumps({
+            "theme": "system", "accent": "violet", "font": "Microsoft YaHei UI", "size": 14,
+            "general": {"keep_terminals_in_background": False, "desktop_notifications": False,
+                        "notification_sound": False},
+            "providers": {"codex": False, "antigravity": False, "opencode": False, "codebuddy": False, "pi": False},
+            "updates": {"channel": "local"},
+        }), encoding="utf-8")
         ui.proc, ui.window = ui.open_app()
         ui.click("展开右侧栏")
-        ui.control("打开终端面板").wait("visible")
-        assert not ui.control("打开审查面板").exists(timeout=.1)
+        ui.control("终端").wait("visible enabled")
+        ui.control("审查").wait("visible")
+        assert not ui.control("审查").is_enabled()
         assert not ui.grid().exists(timeout=.1)
-        ui.grid_key(ord("T"), 0x14)
+        ui.grid_key(win32con.VK_F6, 0x40)
         scratch_pid = shell(scratch)
         ui.grid_key(win32con.VK_F6, 0x40)
-        for ch in "echo (20+22) > focus.txt":
+        for ch in "Set-Content -Encoding ascii focus.txt (20+22)":
             win32gui.SendMessage(ui.window.handle, win32con.WM_CHAR, ord(ch), 1)
         ui.grid_key(win32con.VK_RETURN, 0x1c)
         ui.wait(lambda: (scratch / "focus.txt").is_file())
-        assert (scratch / "focus.txt").read_text(encoding="utf-16").strip() == "42"
+        assert (scratch / "focus.txt").read_text(encoding="ascii").strip() == "42"
         ui.add_project(folder)
         ui.create_workspace(folder, "普通工作区")
         ui.click("展开右侧栏")
-        ui.click("打开终端面板")
+        ui.click("终端")
         pid = shell(folder)
         ui.click("收起右侧栏")
         ui.click("展开右侧栏")
         assert_shell(folder, pid)
-        ui.click("关闭终端标签")
-        ui.control("打开终端面板").wait("visible")
+        ui.click("终端")
+        ui.control("展开右侧栏").wait("visible")
         assert not ui.grid().exists(timeout=.1)
-        ui.click("打开终端面板")
+        ui.click("终端")
         assert_shell(folder, pid)
 
         ui.add_project(ui.REPO)
         ui.create_workspace(ui.REPO, "项目目录")
         ui.click("展开右侧栏")
-        ui.click("打开审查面板")
+        ui.click("审查")
         assert not ui.grid().exists(timeout=.1)
-        ui.click("添加面板")
-        ui.click("打开终端面板")
+        ui.click("终端")
         repo_pid = shell(ui.REPO)
         assert len({scratch_pid, pid, repo_pid}) == 3
         ui.terminal_text("Set-Content -Encoding utf8 '终端验证.txt' '中文内容'")
         ui.terminal_text("Set-Content -Encoding utf8 '第二个文件.txt' '另一处修改'")
         ui.wait(lambda: all((ui.REPO / path).is_file()
                             for path in ("终端验证.txt", "第二个文件.txt")))
-        ui.control("审查", "TabItem").select()
+        ui.click("审查")
         ui.click("未跟踪 · 终端验证.txt")
         ui.wait_for_patch("终端验证.txt", "中文内容")
         ui.click("未跟踪 · 第二个文件.txt")
@@ -114,20 +126,30 @@ def main():
         assert not (ui.REPO / "第二个文件.txt").exists()
         ui.click("暂存 · 终端验证.txt")
         ui.enter("审查提交说明", "test: 草稿")
-        ui.click("核对并提交")
-        ui.enter("提交说明", "test: 已修改")
-        (ui.REPO / "终端验证.txt").write_text("再次暂存", encoding="utf-8")
-        ui.run(ui.GIT, "-C", ui.REPO, "add", "终端验证.txt")
-        ui.click("确认提交")
-        ui.click("重新核对")
-        assert ui.control("提交说明", "Edit").get_value() == "test: 已修改"
-        ui.click("取消")
-        assert ui.control("审查提交说明", "Edit").get_value() == "test: 已修改"
-        ui.control("终端", "TabItem").select()
+        ui.enter("审查提交说明", "test: 已修改")
+        path = ui.REPO / "终端验证.txt"
+        head = ui.run(ui.GIT, "-C", ui.REPO, "rev-parse", "HEAD")
+        staged = ui.run(ui.GIT, "-C", ui.REPO, "rev-parse", ":终端验证.txt")
+        path.write_text("未暂存的修改", encoding="utf-8")
+        ui.click("提交")
+        ui.wait(lambda: ui.run(ui.GIT, "-C", ui.REPO, "rev-parse", "HEAD") != head)
+        assert ui.run(ui.GIT, "-C", ui.REPO, "log", "-1", "--format=%s") == "test: 已修改"
+        assert ui.run(ui.GIT, "-C", ui.REPO, "rev-parse", "HEAD:终端验证.txt") == staged
+        assert path.read_text(encoding="utf-8") == "未暂存的修改"
+        ui.wait(lambda: ui.control("审查提交说明", "Edit").get_value() == "")
+        ui.click("撤销提交")
+        ui.wait(lambda: ui.run(ui.GIT, "-C", ui.REPO, "rev-parse", "HEAD") == head)
+        assert ui.run(ui.GIT, "-C", ui.REPO, "rev-parse", ":终端验证.txt") == staged
+        assert path.read_text(encoding="utf-8") == "未暂存的修改"
+        ui.wait(lambda: ui.control("审查提交说明", "Edit").get_value() == "test: 已修改")
+        ui.click("终端")
         assert_shell(ui.REPO, repo_pid)
         narrow_sidebar()
-        ui.click("添加面板")
-        ui.grid_key(win32con.VK_ESCAPE, 0x01)
+        width = ui.grid().rectangle().width()
+        ui.click("铺满应用宽度")
+        ui.wait(lambda: ui.grid().rectangle().width() > width)
+        ui.click("退出铺满")
+        ui.wait(lambda: ui.grid().rectangle().width() == width)
         assert_shell(ui.REPO, repo_pid)
         before = ui.STATE.read_bytes()
         for directory in (folder, ui.REPO):
@@ -137,7 +159,7 @@ def main():
             ui.click("项目 · " + name)
             ui.control("项目工作区 · " + name, "Group").wait("exists")
         assert ui.STATE.read_bytes() == before
-        ui.control("关闭审查标签").wait("exists")
+        ui.control("审查").wait("visible enabled")
         assert_shell(ui.REPO, repo_pid)
 
         # The terminal's subprocess must exit with the workbench too.
@@ -166,7 +188,7 @@ def main():
         ui.STATE.write_text(json.dumps(state), encoding="utf-8")
         ui.proc, ui.window = ui.open_app()
         ui.click("展开右侧栏")
-        ui.click("打开终端面板")
+        ui.click("终端")
         tree_pid = shell(tree)
         assert tree_pid not in (scratch_pid, pid, repo_pid)
         ui.terminal_text("$shared = 'same-worktree'")
@@ -179,20 +201,18 @@ def main():
         ui.control("工作区 · 项目目录").wait_not("exists")
         assert_shell(tree, tree_pid)
         ui.click("项目 · " + ui.REPO.name)
-        ui.click("添加面板")
-        ui.click("打开审查面板")
+        ui.click("审查")
         ui.enter("审查提交说明", "独立工作树草稿")
         ui.click("工作区 · 项目目录")
         ui.click("展开右侧栏")
-        ui.click("打开审查面板")
+        ui.click("审查")
         assert ui.control("审查提交说明", "Edit").get_value() == ""
         ui.enter("审查提交说明", "项目目录草稿")
-        ui.click("添加面板")
-        ui.click("打开终端面板")
+        ui.click("终端")
         assert shell(ui.REPO) != tree_pid
         ui.click("工作区 · 独立工作区")
         assert ui.control("审查提交说明", "Edit").get_value() == "独立工作树草稿"
-        ui.control("终端", "TabItem").select()
+        ui.click("终端")
         assert_shell(tree, tree_pid)
         ui.terminal_text("exit")
         ui.click("重新打开")

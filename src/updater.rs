@@ -6,17 +6,24 @@ use sha2::{Digest, Sha256};
 use std::{
     cmp::Ordering,
     fs::{self, File},
+    path::{Path, PathBuf},
+};
+#[cfg(windows)]
+use std::{
     io::{Read, Write},
     os::windows::process::CommandExt,
-    path::{Path, PathBuf},
 };
 
 pub const GITHUB_REPO: &str = "yizixu/yi-code";
 const GITHUB_RELEASES_URL: &str =
     "https://api.github.com/repos/yizixu/yi-code/releases?per_page=20";
+#[cfg(windows)]
 const MIN_PE_SIZE: u64 = 64 * 1024;
+#[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+#[cfg(windows)]
 const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
 const UPDATE_READY_ENV: &str = "YI_CODE_UPDATE_READY_FILE";
 
@@ -39,6 +46,9 @@ impl Default for UpdateChannel {
 }
 
 impl UpdateChannel {
+    #[cfg(target_os = "macos")]
+    pub const ALL: &'static [Self] = &[Self::Website];
+    #[cfg(windows)]
     pub const ALL: &'static [Self] = if SITE_URL.is_some() && SITE_KEY.is_some() {
         &[Self::Website, Self::Stable, Self::Beta, Self::Local]
     } else {
@@ -56,12 +66,10 @@ impl UpdateChannel {
 
     pub fn description(self) -> &'static str {
         match self {
-            Self::Website => "从局域网官网获取已签名的 Windows x64 更新。",
-            Self::Stable => "从 GitHub Releases（yizixu/yi-code）获取正式发布版本。",
-            Self::Beta => {
-                "从 GitHub Releases（yizixu/yi-code）获取含预发布（Pre-release）在内的最新测试版本。"
-            }
-            Self::Local => "从指定的本地或共享目录检查更新。",
+            Self::Website => "局域网官网更新",
+            Self::Stable => "GitHub Releases 正式版",
+            Self::Beta => "含预发布的测试版",
+            Self::Local => "本地或共享目录",
         }
     }
 }
@@ -76,7 +84,7 @@ pub struct UpdateConfig {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UpdateArtifact {
-    WebsiteZip {
+    WebsitePackage {
         url: String,
         sha256: String,
     },
@@ -157,7 +165,7 @@ struct GitHubAsset {
 }
 
 pub fn current_version() -> &'static str {
-    env!("CARGO_PKG_VERSION")
+    yi_code::VERSION
 }
 
 pub fn acknowledge_update_startup() -> Result<()> {
@@ -213,6 +221,10 @@ pub fn local_dir_fingerprint(dir: &Path) -> Option<String> {
 
 pub fn check_for_updates(config: &UpdateConfig) -> Result<UpdateInfo> {
     let current = current_version();
+    ensure!(
+        UpdateChannel::ALL.contains(&config.channel),
+        "当前构建不支持此更新渠道"
+    );
     match config.channel {
         UpdateChannel::Website => check_website(
             SITE_URL.context("此构建缺少官网地址")?,
@@ -237,8 +249,11 @@ struct SignedRelease {
 
 #[derive(Deserialize)]
 struct WebsiteRelease {
+    #[cfg(target_os = "macos")]
+    file: String,
     version: String,
     published_at: String,
+    #[serde(default)]
     notes: String,
     sha256: String,
 }
@@ -250,9 +265,14 @@ fn website_curl() -> Result<std::process::Command> {
 }
 
 fn check_website(site: &str, key: &str, current: &str) -> Result<UpdateInfo> {
+    let manifest = if cfg!(target_os = "macos") {
+        "mac.json"
+    } else {
+        "update.json"
+    };
     let mut cmd = website_curl()?;
     cmd.args(["--max-time", "10", "--max-filesize", "65536", "--"])
-        .arg(format!("{site}/update.json"));
+        .arg(format!("{site}/{manifest}"));
     let raw = crate::command::run(&mut cmd, None, &[0]).context("无法连接局域网官网")?;
     let signed: SignedRelease = serde_json::from_slice(&raw).context("官网更新清单无效")?;
     UnparsedPublicKey::new(&ED25519, BASE64.decode(key)?)
@@ -265,6 +285,23 @@ fn check_website(site: &str, key: &str, current: &str) -> Result<UpdateInfo> {
         "官网更新包摘要无效"
     );
     let version = release.version;
+    #[cfg(target_os = "macos")]
+    let file = {
+        ensure!(
+            version.split('.').count() == 3
+                && version
+                    .split('.')
+                    .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())),
+            "Mac 版本号无效"
+        );
+        ensure!(
+            release.file == format!("yi-code-{version}-macos-intel.dmg"),
+            "Mac 更新包名称无效"
+        );
+        release.file
+    };
+    #[cfg(windows)]
+    let file = format!("yi-code-{hash}.zip");
     let has_update = compare_versions(&version, current) == Ordering::Greater;
     Ok(UpdateInfo {
         channel: UpdateChannel::Website,
@@ -280,8 +317,8 @@ fn check_website(site: &str, key: &str, current: &str) -> Result<UpdateInfo> {
         } else {
             format!("当前已是最新（官网 v{version}）")
         },
-        artifact: has_update.then(|| UpdateArtifact::WebsiteZip {
-            url: format!("{site}/yi-code-{hash}.zip"),
+        artifact: has_update.then(|| UpdateArtifact::WebsitePackage {
+            url: format!("{site}/{file}"),
             sha256: hash,
         }),
     })
@@ -661,6 +698,30 @@ fn is_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+#[cfg(target_os = "macos")]
+pub fn stage_and_launch_update(info: &UpdateInfo) -> Result<()> {
+    let Some(UpdateArtifact::WebsitePackage { url, sha256 }) = &info.artifact else {
+        bail!("缺少 Mac 更新包");
+    };
+    let downloads = std::env::home_dir()
+        .context("无法定位主目录")?
+        .join("Downloads");
+    fs::create_dir_all(&downloads)?;
+    let temp = tempfile::NamedTempFile::new_in(&downloads)?;
+    let mut cmd = website_curl()?;
+    cmd.arg("--output").arg(temp.path()).arg("--").arg(url);
+    crate::command::run(&mut cmd, None, &[0]).context("下载官网更新包失败")?;
+    verify_sha256(temp.path(), sha256)?;
+    let dmg = downloads.join(format!("yi-code-{}-macos-intel.dmg", info.latest_version));
+    if dmg.exists() {
+        verify_sha256(&dmg, sha256).context("下载目录中存在同名文件，请移走后重试")?;
+    } else {
+        temp.persist_noclobber(&dmg)?;
+    }
+    crate::file_preview::open_default(&dmg)
+}
+
+#[cfg(windows)]
 pub fn stage_and_launch_update(info: &UpdateInfo) -> Result<()> {
     let artifact = info
         .artifact
@@ -704,6 +765,7 @@ fn powershell() -> Result<PathBuf> {
     Ok(PathBuf::from(system).join("System32/WindowsPowerShell/v1.0/powershell.exe"))
 }
 
+#[cfg(windows)]
 fn spawn_update_script(script_path: &Path) -> Result<std::process::Child> {
     let powershell = powershell()?;
     let launch = |flags: u32| {
@@ -732,12 +794,13 @@ fn spawn_update_script(script_path: &Path) -> Result<std::process::Child> {
         .context("无法启动后台更新脚本")
 }
 
+#[cfg(windows)]
 fn stage_artifact(artifact: &UpdateArtifact, staging_dir: &Path) -> Result<()> {
     let staged_exe = staging_dir.join("yi-code.exe");
     let staged_cli = staging_dir.join("yi.exe");
     let staged_zip = staging_dir.join("update.zip");
     match artifact {
-        UpdateArtifact::WebsiteZip { url, sha256 } => {
+        UpdateArtifact::WebsitePackage { url, sha256 } => {
             let mut cmd = website_curl()?;
             cmd.arg("--output").arg(&staged_zip).arg("--").arg(url);
             crate::command::run(&mut cmd, None, &[0]).context("下载官网更新包失败")?;
@@ -827,6 +890,7 @@ try {
     Ok(())
 }
 
+#[cfg(windows)]
 fn verify_windows_pe(path: &Path) -> Result<()> {
     use std::io::{Seek, SeekFrom};
 
@@ -868,6 +932,7 @@ fn verify_windows_pe(path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
 fn ps_quote(path: &Path) -> String {
     let path = path.display().to_string();
     format!(
@@ -878,6 +943,7 @@ fn ps_quote(path: &Path) -> String {
     )
 }
 
+#[cfg(windows)]
 fn write_apply_script(
     script_path: &Path,
     pid: u32,
@@ -1020,6 +1086,7 @@ try {{
     Ok(())
 }
 
+#[cfg(windows)]
 fn cleanup_stale_backup_dir(target_dir: &Path) -> Result<()> {
     const KNOWN_FILES: [&str; 4] = ["workbench.bak", "cli.bak", "workbench.new", "cli.new"];
 
@@ -1095,7 +1162,11 @@ fn find_newest_local_zip(dir: &Path) -> Result<Option<PathBuf>> {
 }
 
 fn curl_command() -> Result<std::process::Command> {
+    #[cfg(target_os = "macos")]
+    let mut command = crate::command::command(Path::new("/usr/bin/curl"));
+    #[cfg(windows)]
     let system = std::env::var_os("SystemRoot").context("无法定位 Windows 系统目录")?;
+    #[cfg(windows)]
     let mut command = crate::command::command(&PathBuf::from(system).join("System32/curl.exe"));
     command.args([
         "--disable",
@@ -1115,6 +1186,7 @@ fn curl_command() -> Result<std::process::Command> {
     Ok(command)
 }
 
+#[cfg(windows)]
 fn download_to_file(url: &str, dest: &Path) -> Result<()> {
     let mut cmd = curl_command()?;
     cmd.arg("--output").arg(dest).arg("--").arg(url);

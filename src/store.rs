@@ -5,22 +5,37 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
     fs::{self, File, OpenOptions},
-    io::Write,
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
 
 mod groups;
 mod helper;
-mod message_queue;
 mod reply_timing;
 use groups::GroupSelection;
 pub use groups::{Group, GroupMember};
 pub use helper::HelperResult;
-pub use message_queue::{
-    Batch, CallbackRequest, Completion, MessageQueues, QueuedMessage, TaskState,
-};
-pub use reply_timing::{ReplyTiming, ReplyTimings};
+pub use reply_timing::ReplyTimings;
+pub(crate) use yi_session::storage::save_json;
+use yi_session::storage::save_json_with_sync;
+pub use yi_session::worker::ReplyTiming;
+pub use yi_session::{Batch, CallbackRequest, Completion, MessageQueues, QueuedMessage, TaskState};
+
+pub fn session_file_name(slug: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}.json", Sha256::digest(slug.as_bytes()))
+}
+
+pub fn session_cache_modified_at(
+    dir: &Path,
+    slug: &str,
+) -> Option<chrono::DateTime<chrono::Local>> {
+    let modified = fs::metadata(dir.join(session_file_name(slug)))
+        .ok()?
+        .modified()
+        .ok()?;
+    Some(chrono::DateTime::<chrono::Local>::from(modified))
+}
 
 #[derive(Clone, Debug)]
 pub enum SessionLaunch {
@@ -219,9 +234,7 @@ impl WorkArea {
     pub fn session(&self) -> Option<&Conversation> {
         self.selected
             .and_then(|i| self.sessions.get(i))
-            .filter(|session| {
-                session.is_open() && !session.is_group_member() && !session.side_chat
-            })
+            .filter(|session| session.is_open_tab())
     }
 
     pub fn open_tabs(&self) -> impl Iterator<Item = &Conversation> {
@@ -231,9 +244,9 @@ impl WorkArea {
     fn restore_selection(&mut self, previous_slug: Option<String>) {
         self.selected = previous_slug
             .and_then(|slug| {
-                self.sessions.iter().position(|s| {
-                    s.slug == slug && s.is_open() && !s.side_chat && !s.is_group_member()
-                })
+                self.sessions
+                    .iter()
+                    .position(|s| s.slug == slug && s.is_open_tab())
             })
             .or_else(|| self.sessions.iter().rposition(Conversation::is_open_tab));
     }
@@ -366,6 +379,8 @@ pub struct Library {
     pub selected: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     group_selection: Option<GroupSelection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scheduled_selection: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub global_bots: Vec<Bot>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -427,19 +442,41 @@ impl Library {
         Some(project.workspace()?.directory(project))
     }
 
+    pub fn selected_scheduled(&self) -> Option<&str> {
+        self.scheduled_selection.as_deref()
+    }
+
     pub fn session(&self) -> Option<&Conversation> {
         let workspace = self.workspace()?;
         if let Some(selection) = &self.group_selection {
             let slug = selection.member.as_deref()?;
             return workspace.sessions.iter().find(|s| s.slug == slug);
         }
+        if let Some(slug) = self.scheduled_selection.as_deref() {
+            return workspace
+                .sessions
+                .iter()
+                .find(|s| s.slug == slug && s.is_open() && s.is_scheduled());
+        }
         workspace.session()
+    }
+
+    fn clear_stale_scheduled_selection(&mut self) {
+        let valid = self.scheduled_selection.as_deref().is_some_and(|slug| {
+            self.workspace()
+                .and_then(|ws| ws.sessions.iter().find(|s| s.slug == slug))
+                .is_some_and(|s| s.is_open() && s.is_scheduled())
+        });
+        if !valid {
+            self.scheduled_selection = None;
+        }
     }
 
     fn activate_workspace(&mut self, project: usize, workspace: usize) {
         self.projects[project].selected = Some(workspace);
         self.selected = Some(project);
         self.group_selection = None;
+        self.scheduled_selection = None;
     }
 
     pub fn workspaces(&self) -> impl Iterator<Item = (&Project, &WorkArea)> {
@@ -605,23 +642,21 @@ impl Store {
                 }],
                 selected: Some(0),
                 group_selection: None,
+                scheduled_selection: None,
                 global_bots: Vec::new(),
                 group_order: Vec::new(),
             }
         };
-        for workspace in library
-            .projects
-            .iter_mut()
-            .flat_map(|p| &mut p.workspaces)
-        {
+        for workspace in library.projects.iter_mut().flat_map(|p| &mut p.workspaces) {
             if workspace
                 .selected
                 .and_then(|i| workspace.sessions.get(i))
-                .is_some_and(|session| session.side_chat)
+                .is_some_and(|session| !session.is_regular())
             {
                 workspace.restore_selection(None);
             }
         }
+        library.clear_stale_scheduled_selection();
         Ok(Self {
             dir,
             library,
@@ -629,7 +664,15 @@ impl Store {
         })
     }
 
-    fn save(&mut self, mut library: Library) -> Result<()> {
+    fn save(&mut self, library: Library) -> Result<()> {
+        self.save_with_durability(library, true)
+    }
+
+    pub(crate) fn save_fast(&mut self, library: Library) -> Result<()> {
+        self.save_with_durability(library, false)
+    }
+
+    fn save_with_durability(&mut self, mut library: Library, sync: bool) -> Result<()> {
         if !library.group_order.is_empty() {
             let valid_groups: HashSet<Uuid> = library
                 .projects
@@ -643,6 +686,7 @@ impl Store {
                 .group_order
                 .retain(|id| valid_groups.contains(id) && seen.insert(*id));
         }
+        library.clear_stale_scheduled_selection();
         let mut persisted = library.clone();
         for workspace in persisted
             .projects
@@ -658,13 +702,17 @@ impl Store {
                 workspace.restore_selection(slug);
             }
         }
-        save_json(&self.dir, "workspace.json", &persisted).context("无法保存工作区状态")?;
+        persisted.clear_stale_scheduled_selection();
+        save_json_with_sync(&self.dir, "workspace.json", &persisted, sync)
+            .context("无法保存工作区状态")?;
         self.library = library;
         Ok(())
     }
 
     pub fn open_message_queues(&self) -> Result<MessageQueues> {
-        MessageQueues::load(&self.dir, &self.library)
+        MessageQueues::load(&self.dir, |slug| {
+            self.library.session_workspace(slug).is_some()
+        })
     }
 
     pub fn reply_timing_dir(&self) -> PathBuf {
@@ -723,6 +771,7 @@ impl Store {
         };
         lib.selected = Some(i);
         lib.group_selection = None;
+        lib.scheduled_selection = None;
         self.save(lib)
     }
 
@@ -801,6 +850,7 @@ impl Store {
         );
         if lib.selected == Some(project) {
             lib.group_selection = None;
+            lib.scheduled_selection = None;
         }
         lib.projects.remove(project);
         lib.selected = match lib.selected {
@@ -901,6 +951,7 @@ impl Store {
         let mut lib = self.library.clone();
         if lib.workspace().is_some_and(|workspace| workspace.id == id) {
             lib.group_selection = None;
+            lib.scheduled_selection = None;
         }
         let project = &mut lib.projects[p];
         project.workspaces.remove(w);
@@ -957,11 +1008,18 @@ impl Store {
     }
 
     pub fn select_workspace(&mut self, project: usize, workspace: usize) -> Result<()> {
-        let mut lib = self.library.clone();
-        let p = lib.projects.get_mut(project).context("项目已变化")?;
+        let p = self.library.projects.get(project).context("项目已变化")?;
         ensure!(workspace < p.workspaces.len(), "工作区已变化");
+        if self.library.selected == Some(project)
+            && p.selected == Some(workspace)
+            && self.library.group_selection.is_none()
+            && self.library.scheduled_selection.is_none()
+        {
+            return Ok(());
+        }
+        let mut lib = self.library.clone();
         lib.activate_workspace(project, workspace);
-        self.save(lib)
+        self.save_fast(lib)
     }
 
     pub fn select_session(&mut self, slug: &str) -> Result<()> {
@@ -976,7 +1034,7 @@ impl Store {
                 lib.activate_workspace(p, w);
             }
             lib.projects[p].workspaces[w].sessions[s].closed = false;
-            return self.save(lib);
+            return self.save_fast(lib);
         }
         lib.activate_workspace(p, w);
         let workspace = &mut lib.projects[p].workspaces[w];
@@ -986,11 +1044,14 @@ impl Store {
                 id: group.id,
                 member: Some(slug.to_owned()),
             });
+        } else if workspace.sessions[s].is_scheduled() {
+            workspace.sessions[s].closed = false;
+            lib.scheduled_selection = Some(slug.to_owned());
         } else {
             workspace.sessions[s].closed = false;
             workspace.selected = Some(s);
         }
-        self.save(lib)
+        self.save_fast(lib)
     }
 
     pub fn close_session(&mut self, slug: &str) -> Result<()> {
@@ -1270,10 +1331,16 @@ impl Store {
         workspace.sessions.push(session);
         let idx = workspace.sessions.len() - 1;
         if activate {
-            if !side_chat {
-                workspace.selected = Some(idx);
+            if is_scheduled {
+                let slug = workspace.sessions[idx].slug.clone();
+                lib.activate_workspace(p, w);
+                lib.scheduled_selection = Some(slug);
+            } else {
+                if !side_chat {
+                    workspace.selected = Some(idx);
+                }
+                lib.activate_workspace(p, w);
             }
-            lib.activate_workspace(p, w);
         } else if !side_chat
             && !is_scheduled
             && (!target_is_active || workspace.session().is_none_or(|s| !s.is_open_tab()))
@@ -1322,8 +1389,12 @@ impl Store {
             workspace.restore_selection(selection);
         } else {
             let is_side_chat = workspace.sessions[s].side_chat;
+            let is_scheduled = workspace.sessions[s].is_scheduled();
             workspace.sessions[s].closed = false;
-            if !is_side_chat {
+            if is_scheduled {
+                lib.activate_workspace(p, w);
+                lib.scheduled_selection = Some(slug.to_owned());
+            } else if !is_side_chat {
                 workspace.selected = Some(s);
                 lib.activate_workspace(p, w);
             } else if lib.selected != Some(p) || lib.projects[p].selected != Some(w) {
@@ -1566,18 +1637,140 @@ fn next_open_selection(
     pick(false).or_else(|| if avoid.is_empty() { pick(true) } else { None })
 }
 
-pub(crate) fn save_json(dir: &Path, name: &str, value: &impl Serialize) -> Result<()> {
-    let mut file = tempfile::NamedTempFile::new_in(dir)?;
-    file.write_all(&serde_json::to_vec_pretty(value)?)?;
-    file.as_file().sync_all()?;
-    file.persist(dir.join(name))?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod script_tests {
-    use super::{ProjectScript, Store};
+    use super::{Checkout, ProjectScript, SessionLaunch, Store, save_json};
+    use crate::agent::Agent;
     use uuid::Uuid;
+
+    #[test]
+    fn scheduled_session_selection_does_not_clobber_workspace_tab_and_repairs_legacy_state() {
+        let data = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let mut store = Store::open(data.path().to_path_buf()).unwrap();
+        store
+            .add_with_name(repo.path(), Some("yi-code".into()))
+            .unwrap();
+        let project = store.library.selected.unwrap();
+        store
+            .create_workspace(project, "开发".into(), Checkout::Project)
+            .unwrap();
+        let ws_id = store.library.workspace().unwrap().id.clone();
+
+        store
+            .create_session(
+                &ws_id,
+                "one".into(),
+                "常规会话 1".into(),
+                Agent::CodexChat,
+                SessionLaunch::Active,
+            )
+            .unwrap();
+        store
+            .create_session(
+                &ws_id,
+                "two".into(),
+                "常规会话 2".into(),
+                Agent::CodexChat,
+                SessionLaunch::Regular { activate: false },
+            )
+            .unwrap();
+        assert_eq!(store.library.session().unwrap().slug, "one");
+
+        // Creating a scheduled session in background keeps regular selection intact
+        let task_id = Uuid::new_v4();
+        store
+            .create_session(
+                &ws_id,
+                "sched-1".into(),
+                "每周四写周报".into(),
+                Agent::CodexChat,
+                SessionLaunch::Scheduled(task_id),
+            )
+            .unwrap();
+        assert!(store.library.selected_scheduled().is_none());
+        assert_eq!(store.library.session().unwrap().slug, "one");
+
+        // Selecting the scheduled session must not overwrite workspace.selected
+        store.select_session("sched-1").unwrap();
+        assert_eq!(store.library.selected_scheduled(), Some("sched-1"));
+        assert_eq!(store.library.session().unwrap().slug, "sched-1");
+        assert_eq!(
+            store.library.workspace().unwrap().session().unwrap().slug,
+            "one"
+        );
+        assert_eq!(
+            store
+                .library
+                .workspace()
+                .unwrap()
+                .open_tabs()
+                .map(|s| s.slug.as_str())
+                .collect::<Vec<_>>(),
+            ["one", "two"]
+        );
+
+        // Reloading preserves scheduled selection while keeping workspace tab intact
+        drop(store);
+        let mut store = Store::open(data.path().to_path_buf()).unwrap();
+        assert_eq!(store.library.selected_scheduled(), Some("sched-1"));
+        assert_eq!(store.library.session().unwrap().slug, "sched-1");
+        assert_eq!(
+            store.library.workspace().unwrap().session().unwrap().slug,
+            "one"
+        );
+
+        // Clicking the host workspace in sidebar returns to its preserved regular tab
+        store.select_workspace(project, 0).unwrap();
+        assert!(store.library.selected_scheduled().is_none());
+        assert_eq!(store.library.session().unwrap().slug, "one");
+
+        // Archiving an active scheduled session clears scheduled_selection and falls back
+        store.select_session("sched-1").unwrap();
+        store.archive("sched-1", true).unwrap();
+        assert!(store.library.selected_scheduled().is_none());
+        assert_eq!(store.library.session().unwrap().slug, "one");
+
+        // Restoring an archived scheduled session selects it via scheduled_selection, not workspace.selected
+        store.archive("sched-1", false).unwrap();
+        assert_eq!(store.library.selected_scheduled(), Some("sched-1"));
+        assert_eq!(store.library.session().unwrap().slug, "sched-1");
+        assert_eq!(
+            store.library.workspace().unwrap().session().unwrap().slug,
+            "one"
+        );
+
+        // Deleting an active scheduled session clears scheduled_selection cleanly
+        store.delete_session("sched-1").unwrap();
+        assert!(store.library.selected_scheduled().is_none());
+        assert_eq!(store.library.session().unwrap().slug, "one");
+
+        // Legacy persisted workspace.json where workspace.selected pointed to a scheduled session is repaired on open
+        store
+            .create_session(
+                &ws_id,
+                "sched-legacy".into(),
+                "历史定时会话".into(),
+                Agent::CodexChat,
+                SessionLaunch::Scheduled(task_id),
+            )
+            .unwrap();
+        let mut corrupted = store.library.clone();
+        let ws = &mut corrupted.projects[project].workspaces[0];
+        let legacy_idx = ws
+            .sessions
+            .iter()
+            .position(|s| s.slug == "sched-legacy")
+            .unwrap();
+        ws.selected = Some(legacy_idx);
+        corrupted.scheduled_selection = None;
+        save_json(&data.path().join("library"), "workspace.json", &corrupted).unwrap();
+        drop(store);
+
+        let reopened = Store::open(data.path().to_path_buf()).unwrap();
+        assert!(reopened.library.selected_scheduled().is_none());
+        assert_eq!(reopened.library.session().unwrap().slug, "two");
+    }
 
     #[test]
     fn project_scripts_crud_validation_and_persistence() {

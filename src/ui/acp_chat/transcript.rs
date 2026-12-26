@@ -11,6 +11,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{cell::RefCell, rc::Rc};
 
+pub(super) mod search;
 pub(super) mod subagents;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -45,9 +46,33 @@ struct MarkdownKey {
     slot: MarkdownSlot,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MarkdownFormat {
+    Streaming,
+    Message,
+    Links,
+}
+
+impl MarkdownFormat {
+    fn prepare(self, text: &SharedString) -> SharedString {
+        let formatted = match self {
+            // Preserve the exact prefix for TextViewState's incremental parser.
+            Self::Streaming => return text.clone(),
+            Self::Message => format_chat_markdown(text),
+            Self::Links => delimit_bare_urls(text),
+        };
+        match formatted {
+            std::borrow::Cow::Borrowed(_) => text.clone(),
+            std::borrow::Cow::Owned(source) => source.into(),
+        }
+    }
+}
+
 struct CachedMarkdown {
     row_index: usize,
     state: Entity<TextViewState>,
+    raw: SharedString,
+    format: MarkdownFormat,
     expected_source: SharedString,
     last_committed_source: SharedString,
     last_rendered_len: usize,
@@ -97,6 +122,8 @@ pub(super) struct Transcript {
     plan_row: Option<usize>,
     plan_revision: u64,
     indexed_entries: usize,
+    // Number of rows still matching the active search snapshot.
+    search_valid_rows: Option<usize>,
     markdown: Rc<RefCell<MarkdownCache>>,
     /// Entries appended during a live turn, keyed by entry index, used to
     /// play a one-off entrance animation for their row.
@@ -131,6 +158,7 @@ impl Default for Transcript {
             plan_row: None,
             plan_revision: 0,
             indexed_entries: 0,
+            search_valid_rows: None,
             markdown,
             fresh: HashMap::new(),
         }
@@ -148,7 +176,7 @@ impl Chats {
         let (Some(chat), Ok(queues)) = (self.tasks.get_mut(slug), &self.queues) else {
             return;
         };
-        if chat.phase.is_opening() {
+        if chat.core.phase.is_opening() {
             return;
         }
         let active = queues
@@ -170,6 +198,7 @@ impl Transcript {
     fn sync_cards(&mut self, ids: impl Iterator<Item = Uuid>) {
         let ids: Vec<_> = ids.collect();
         if self.pending_cards.keys().any(|id| !ids.contains(id)) {
+            self.invalidate_search(0);
             let mut index = 0;
             self.rows.retain(|row| {
                 if let TranscriptRow::Collaboration { id, .. } = row {
@@ -293,12 +322,14 @@ impl Transcript {
         }
         self.indexed_entries = entries.len();
         if self.rows.len() > old_rows {
+            self.invalidate_search(old_rows);
             self.list
                 .splice(old_rows..old_rows, self.rows.len() - old_rows);
             self.list
                 .remeasure_items(old_rows.saturating_sub(1)..self.rows.len());
         }
         for row in remeasure_rows {
+            self.invalidate_search(row);
             if row < self.rows.len() {
                 self.list.remeasure_items(row..row + 1);
             }
@@ -347,8 +378,7 @@ impl Transcript {
         } else if target_count < current_count {
             self.list.splice(target_count..current_count, 0);
             if target_count > 0 {
-                self.list
-                    .remeasure_items((target_count - 1)..target_count);
+                self.list.remeasure_items((target_count - 1)..target_count);
             }
         }
     }
@@ -377,6 +407,7 @@ impl Transcript {
     }
 
     fn remove_plan_row(&mut self, index: usize) {
+        self.invalidate_search(index);
         self.rows.remove(index);
         for row_idx in self.pending_cards.values_mut() {
             if *row_idx > index {
@@ -390,6 +421,7 @@ impl Transcript {
     }
 
     fn insert_plan_row(&mut self, index: usize) {
+        self.invalidate_search(index);
         self.rows.insert(index, TranscriptRow::Plan);
         for row_idx in self.pending_cards.values_mut() {
             if *row_idx >= index {
@@ -404,7 +436,7 @@ impl Transcript {
     }
 
     pub(super) fn row_for_entry(&self, entry_index: usize) -> Option<usize> {
-        self.rows.iter().position(|row| match row {
+        self.rows.iter().rposition(|row| match row {
             TranscriptRow::Entries(range) => range.contains(&entry_index),
             _ => false,
         })
@@ -439,13 +471,6 @@ impl Transcript {
             if row < count {
                 self.list.remeasure_items(row..row + 1);
             }
-        }
-    }
-
-    pub(super) fn remeasure_tail(&self) {
-        let count = self.list.item_count();
-        if count > 0 {
-            self.list.remeasure_items((count - 1)..count);
         }
     }
 
@@ -489,6 +514,25 @@ impl Transcript {
         }
     }
 
+    pub(super) fn remeasure_markdown_image_rows(&mut self, entries: &[Entry]) {
+        for (row_index, row) in self.rows.iter().enumerate() {
+            let TranscriptRow::Entries(range) = row else {
+                continue;
+            };
+            let has_image = entries.get(range.clone()).is_some_and(|slice| {
+                slice.iter().any(|entry| match entry {
+                    Entry::Message(_, _, text, _) | Entry::Thought { text, .. } => {
+                        crate::ui::markdown_image::contains_markdown_image(text)
+                    }
+                    _ => false,
+                })
+            });
+            if has_image && row_index < self.list.item_count() {
+                self.list.remeasure_items(row_index..row_index + 1);
+            }
+        }
+    }
+
     pub(super) fn rows_containing_tools(
         &self,
         entries: &[Entry],
@@ -511,56 +555,6 @@ impl Transcript {
             }
         }
         rows
-    }
-
-    #[cfg(test)]
-    pub(super) fn search_rows(
-        &self,
-        entries: &[Entry],
-        tools: &HashMap<ToolCallId, Tool>,
-        query: &str,
-    ) -> Vec<usize> {
-        self.search_rows_with_subagents(entries, tools, &HashMap::new(), query)
-    }
-
-    pub(super) fn search_rows_with_subagents(
-        &self,
-        entries: &[Entry],
-        tools: &HashMap<ToolCallId, Tool>,
-        subagent_states: &HashMap<ToolCallId, subagents::AntigravitySubagentState>,
-        query: &str,
-    ) -> Vec<usize> {
-        let needle = query.trim().to_lowercase();
-        if needle.is_empty() {
-            return Vec::new();
-        }
-        let mut matched = Vec::new();
-        for (row_index, row) in self.rows.iter().enumerate() {
-            let TranscriptRow::Entries(range) = row else {
-                continue;
-            };
-            let hit = entries[range.clone()].iter().any(|entry| match entry {
-                Entry::Message(_, _, text, _) => text.to_lowercase().contains(&needle),
-                Entry::Thought { text, .. } => text.to_lowercase().contains(&needle),
-                Entry::Tools { ids } => ids.iter().any(|id| {
-                    tools.get(id).is_some_and(|tool| {
-                        tool.title.to_lowercase().contains(&needle)
-                            || tool
-                                .name
-                                .as_ref()
-                                .is_some_and(|name| name.to_lowercase().contains(&needle))
-                            || tool
-                                .yi_action()
-                                .is_some_and(|action| action.contains(&needle))
-                            || tool.subagent_matches(&needle, subagent_states.get(id))
-                    })
-                }),
-            });
-            if hit {
-                matched.push(row_index);
-            }
-        }
-        matched
     }
 }
 
@@ -729,11 +723,47 @@ impl Tool {
         }
     }
 
+    fn plan_tool_kind(&self) -> Option<PlanToolKind> {
+        plan_tool_kind(self.name.as_deref().unwrap_or(&self.title))
+    }
+
+    fn is_code_mode_execute(&self) -> bool {
+        let label = self.name.as_deref().unwrap_or(&self.title).trim();
+        label.eq_ignore_ascii_case("execute") || label.eq_ignore_ascii_case("run execute")
+    }
+
+    fn embedded_todos_plan(&self) -> Option<agent_client_protocol::v1::schema::Plan> {
+        if !self.is_code_mode_execute() {
+            return None;
+        }
+        self.output.as_ref().and_then(plan::embedded_todos_plan)
+    }
+
     pub(super) fn updates_steps(&self) -> bool {
-        matches!(
-            self.name.as_deref().unwrap_or(&self.title).trim(),
-            "update_steps" | "Run update_steps"
-        )
+        self.plan_tool_kind().is_some() || self.embedded_todos_plan().is_some()
+    }
+
+    fn plan_tool_title(&self) -> Option<String> {
+        match self.plan_tool_kind()? {
+            PlanToolKind::ReplaceSteps => Some("更新任务计划".to_owned()),
+            PlanToolKind::TaskCreate => {
+                let subject = self.input.as_ref().and_then(|input| {
+                    let text = input
+                        .get("subject")
+                        .or_else(|| input.get("content"))
+                        .or_else(|| input.get("title"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    text.map(str::to_owned)
+                });
+                Some(match subject {
+                    Some(subject) => format!("创建任务 · {subject}"),
+                    None => "创建任务计划".to_owned(),
+                })
+            }
+            PlanToolKind::TaskUpdate => Some("更新任务计划".to_owned()),
+        }
     }
 
     fn yi_tool_name(&self) -> Option<&str> {
@@ -788,6 +818,57 @@ impl Tool {
     }
     fn recompute_edit_stats(&mut self) {
         self.edit_stats = compute_tool_edit_stats(self);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlanToolKind {
+    ReplaceSteps,
+    TaskCreate,
+    TaskUpdate,
+}
+
+impl PlanToolKind {
+    fn canonical_name(self) -> &'static str {
+        match self {
+            Self::ReplaceSteps => "update_steps",
+            Self::TaskCreate => "TaskCreate",
+            Self::TaskUpdate => "TaskUpdate",
+        }
+    }
+}
+
+fn is_todos_title(label: &str) -> bool {
+    let Some((count, unit)) = label.split_once(' ') else {
+        return false;
+    };
+    !count.is_empty()
+        && count.bytes().all(|b| b.is_ascii_digit())
+        && matches!(unit.trim(), "todo" | "todos")
+}
+
+fn plan_tool_kind(label: &str) -> Option<PlanToolKind> {
+    let label = label.trim();
+    if label.eq_ignore_ascii_case("update_steps")
+        || label.eq_ignore_ascii_case("run update_steps")
+        || label.eq_ignore_ascii_case("todowrite")
+        || label.eq_ignore_ascii_case("todo_write")
+        || label.eq_ignore_ascii_case("run todowrite")
+        || is_todos_title(label)
+    {
+        Some(PlanToolKind::ReplaceSteps)
+    } else if label.eq_ignore_ascii_case("taskcreate")
+        || label.eq_ignore_ascii_case("task_create")
+        || label.eq_ignore_ascii_case("run taskcreate")
+    {
+        Some(PlanToolKind::TaskCreate)
+    } else if label.eq_ignore_ascii_case("taskupdate")
+        || label.eq_ignore_ascii_case("task_update")
+        || label.eq_ignore_ascii_case("run taskupdate")
+    {
+        Some(PlanToolKind::TaskUpdate)
+    } else {
+        None
     }
 }
 
@@ -895,8 +976,22 @@ pub(super) fn apply_user_image(
     attachment: ImageAttachment,
     image: Arc<RenderImage>,
 ) {
-    if let Some(Entry::Message(RoleInChat::User, key, _, details)) = entries.last_mut()
+    apply_message_image(entries, RoleInChat::User, id, attachment, image);
+}
+
+pub(super) fn apply_message_image(
+    entries: &mut Vec<Entry>,
+    role: RoleInChat,
+    id: Option<String>,
+    attachment: ImageAttachment,
+    image: Arc<RenderImage>,
+) {
+    if let Some(Entry::Message(existing_role, key, body, details)) = entries.last_mut()
+        && *existing_role == role
         && *key == id
+        && (role != RoleInChat::User
+            || id.is_some()
+            || acp::parse_slash_command_name(body).is_none())
     {
         let details = details.get_or_insert_with(MessageDetails::default);
         details.images.push(image);
@@ -904,7 +999,7 @@ pub(super) fn apply_user_image(
         return;
     }
     entries.push(Entry::Message(
-        RoleInChat::User,
+        role,
         id,
         String::new(),
         Some(MessageDetails {
@@ -913,6 +1008,64 @@ pub(super) fn apply_user_image(
             ..MessageDetails::default()
         }),
     ));
+}
+
+/// Returns `true` when the latest non-steer user turn in `entries` is `/compact`.
+pub(super) fn last_turn_is_compact(entries: &[Entry]) -> bool {
+    entries.iter().rev().find_map(|entry| match entry {
+        Entry::Message(RoleInChat::User, _, text, details)
+            if details.as_ref().is_none_or(|d| d.steer.is_none()) =>
+        {
+            Some(acp::is_compact_command(text))
+        }
+        _ => None,
+    }) == Some(true)
+}
+
+/// Inserts a completion status message for replayed `/compact` turns that completed
+/// silently on the backend (e.g. Antigravity's internal `CHECKPOINT` step) without
+/// emitting an assistant text reply.
+pub(super) fn insert_silent_compact_completions(entries: &mut Vec<Entry>) {
+    let mut insertions = Vec::new();
+    let mut i = 0;
+    while i < entries.len() {
+        let is_compact = matches!(
+            &entries[i],
+            Entry::Message(RoleInChat::User, _, text, details)
+                if details.as_ref().is_none_or(|d| d.steer.is_none())
+                    && acp::is_compact_command(text)
+        );
+        if !is_compact {
+            i += 1;
+            continue;
+        }
+        let mut next = i + 1;
+        let mut has_agent_reply = false;
+        while next < entries.len() && !is_turn_start_user(&entries[next]) {
+            if matches!(
+                &entries[next],
+                Entry::Message(RoleInChat::Agent, _, text, _) if !text.trim().is_empty()
+            ) {
+                has_agent_reply = true;
+            }
+            next += 1;
+        }
+        if !has_agent_reply {
+            insertions.push(next);
+        }
+        i = next;
+    }
+    for pos in insertions.into_iter().rev() {
+        entries.insert(
+            pos,
+            Entry::Message(
+                RoleInChat::Agent,
+                None,
+                acp::COMPACT_COMPLETED_MESSAGE.to_owned(),
+                None,
+            ),
+        );
+    }
 }
 
 pub(super) fn mark_history_replies(entries: &mut [Entry]) {
@@ -991,6 +1144,12 @@ pub(super) fn apply_message(
     // Explicit message IDs can span intervening tool notifications and mid-turn
     // steered user bubbles within one turn, so an in-flight reply finishes intact
     // above the steer bubble instead of being split mid-sentence.
+    //
+    // For `UserMessageChunk` without a `message_id`, split-chunk replays of a single
+    // turn (e.g. image + text, or mid-sentence text streaming) must still merge,
+    // while a standalone slash command (such as a silent `/compact` turn) followed
+    // by the next user turn's text must start a new user bubble instead of fusing
+    // into `/compact<next message>`.
     let prev_is_image_only_user = matches!(
         entries.last(),
         Some(Entry::Message(RoleInChat::User, None, body, Some(details)))
@@ -1000,7 +1159,30 @@ pub(super) fn apply_message(
         && id.is_none()
         && !prev_is_image_only_user
         && (text.starts_with("[yi-code CLI]\n") || text.starts_with("[yi-code CLI]\r\n"));
-    let previous = if starts_new_prefixed_user {
+    let prev_is_slash_command_boundary = role == RoleInChat::User
+        && id.is_none()
+        && !prev_is_image_only_user
+        && match entries.last() {
+            Some(Entry::Message(RoleInChat::User, None, prev_body, _)) => {
+                if acp::is_compact_command(prev_body) {
+                    !text.starts_with(char::is_whitespace)
+                } else if let Some(cmd) = acp::parse_slash_command_name(prev_body) {
+                    let is_bare_cmd = prev_body.trim().len() == cmd.len() + 1;
+                    is_bare_cmd
+                        && (prev_body.ends_with(char::is_whitespace)
+                            || text.starts_with('/')
+                            || text.chars().next().is_some_and(|ch| {
+                                !ch.is_whitespace()
+                                    && !(ch.is_ascii_alphanumeric()
+                                        || matches!(ch, '-' | '_' | ':'))
+                            }))
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+    let previous = if starts_new_prefixed_user || prev_is_slash_command_boundary {
         None
     } else if id.is_some() && role != RoleInChat::User {
         entries
@@ -1055,8 +1237,10 @@ pub(super) fn apply_tool_update(
     }
     if let Some(name) = f.name {
         tool.name = Some(name);
-    } else if tool.name.is_none() && tool.updates_steps() {
-        tool.name = Some("update_steps".into());
+    } else if tool.name.is_none()
+        && let Some(kind) = tool.plan_tool_kind()
+    {
+        tool.name = Some(kind.canonical_name().into());
     }
     if let Some(status) = f.status {
         tool.status = status;
@@ -1074,9 +1258,12 @@ pub(super) fn apply_tool_update(
             .filter_map(ToolResult::from_content)
             .collect();
     }
+    let plan_kind = tool.plan_tool_kind();
     let steps_ready = tool.status == ToolCallStatus::Completed
-        && tool.updates_steps()
+        && plan_kind.is_some()
         && (!was_completed_plan || (f.raw_input.is_some() && f.raw_input != tool.input));
+    let embedded_output_changed =
+        plan_kind.is_none() && f.raw_output.is_some() && f.raw_output != tool.output;
     if f.raw_input.is_some() {
         tool.input = f.raw_input;
     }
@@ -1084,7 +1271,29 @@ pub(super) fn apply_tool_update(
         tool.output = f.raw_output;
     }
     tool.recompute_edit_stats();
-    if steps_ready && let Some(p) = tool.input.as_ref().and_then(plan::steps_plan) {
+    if steps_ready && let Some(input) = tool.input.as_ref() {
+        let anchor = Some(entries.len());
+        match plan_kind {
+            Some(PlanToolKind::ReplaceSteps) => {
+                if let Some(p) = plan::steps_plan(input) {
+                    plan.apply_plan_at(p, anchor);
+                }
+            }
+            Some(PlanToolKind::TaskCreate) => {
+                if let Some(task) =
+                    plan::parse_task_create(input, tool.output.as_ref(), &tool.content)
+                {
+                    plan.apply_task_create(task, anchor);
+                }
+            }
+            Some(PlanToolKind::TaskUpdate) => {
+                if let Some(action) = plan::parse_task_update(input) {
+                    plan.apply_task_update(action, anchor);
+                }
+            }
+            None => {}
+        }
+    } else if embedded_output_changed && let Some(p) = tool.embedded_todos_plan() {
         plan.apply_plan_at(p, Some(entries.len()));
     }
 }
@@ -1150,22 +1359,61 @@ impl Chat {
         apply_user_image(&mut self.entries, id, attachment, image);
     }
 
+    pub(super) fn agent_image(
+        &mut self,
+        id: Option<String>,
+        attachment: ImageAttachment,
+        image: Arc<RenderImage>,
+    ) {
+        apply_message_image(&mut self.entries, RoleInChat::Agent, id, attachment, image);
+    }
+
     pub(super) fn mark_acp_history_replies(&mut self) {
         mark_history_replies(&mut self.entries);
     }
 
     pub(super) fn message(&mut self, role: RoleInChat, id: Option<String>, text: String) {
-        if let Some(updated_index) =
-            apply_message(&mut self.entries, self.phase.is_opening(), role, id, text)
-            && !self.phase.is_opening()
-            && updated_index + 1 < self.entries.len()
-            && let Some(row) = self.transcript.row_for_entry(updated_index)
+        if let Some(updated_index) = apply_message(
+            &mut self.entries,
+            self.core.phase.is_opening(),
+            role,
+            id,
+            text,
+        ) && !self.core.phase.is_opening()
+            && updated_index < self.transcript.indexed_entries
         {
-            self.transcript.remeasure_rows([row]);
+            let trailing = updated_index + 1 == self.entries.len();
+            if (!trailing || self.transcript.search_valid_rows.is_some())
+                && let Some(row) = self.transcript.row_for_entry(updated_index)
+            {
+                self.transcript.invalidate_search(row);
+                if !trailing {
+                    self.transcript.remeasure_rows([row]);
+                }
+            }
         }
     }
 
     pub(super) fn tool_update(&mut self, update: ToolCallUpdate) {
+        if self.transcript.search_valid_rows.is_some() {
+            // New calls merge into the last tool group or append a fresh entry.
+            let index = if self.tools.contains_key(&update.tool_call_id) {
+                self.entries.iter().rposition(|entry| {
+                    matches!(entry, Entry::Tools { ids } if ids.contains(&update.tool_call_id))
+                })
+            } else {
+                self.entries
+                    .len()
+                    .checked_sub(1)
+                    .filter(|&i| matches!(self.entries[i], Entry::Tools { .. }))
+            };
+            if let Some(index) = index
+                && index < self.transcript.indexed_entries
+                && let Some(row) = self.transcript.row_for_entry(index)
+            {
+                self.transcript.invalidate_search(row);
+            }
+        }
         apply_tool_update(&mut self.entries, &mut self.tools, &mut self.plan, update);
     }
 }
@@ -1250,18 +1498,17 @@ impl Workspace {
                 content,
                 ("transcript-enter", range.start),
                 chat.transcript.fresh_at(range.start),
-            )
-            .into_any_element(),
+            ),
             None => effects::rise_in(content, "transcript-thinking-enter").into_any_element(),
             _ => content.into_any_element(),
         };
         div()
-            .id(SharedString::from(format!("transcript-row-{slug}-{row_index}")))
+            .id(SharedString::from(format!(
+                "transcript-row-{slug}-{row_index}"
+            )))
             .w_full()
             .when(row_index == 0, |d| d.pt_4())
-            .when(is_last, |d| {
-                d.pb(px(self.chats.dock_height(surface) + 12.))
-            })
+            .when(is_last, |d| d.pb_3())
             .child(content)
     }
 
@@ -1502,36 +1749,40 @@ impl Workspace {
                                             .text_color(surfaces.soft)
                                             .child(
                                                 crate::ui::appearance::markdown_accent(
-                                                    TextView::new(
-                                                        &self.markdown_state_with_search(
-                                                            transcript,
-                                                            0,
-                                                            MarkdownKey {
-                                                                entry_index: idx,
-                                                                slot: MarkdownSlot::ForkTurn,
-                                                            },
-                                                            &delimit_bare_urls(&turn.body),
-                                                            None,
-                                                            false,
-                                                            cx,
-                                                        ),
-                                                    )
-                                                    .markdown_extensions(
-                                                        crate::ui::math::extensions(),
-                                                    )
-                                                    .style(
-                                                        TextViewStyle::default()
-                                                            .paragraph_gap(rems(0.4))
-                                                            .table(
-                                                                StyleRefinement::default()
-                                                                    .bg(surfaces.over),
-                                                            )
-                                                            .table_head(
-                                                                crate::ui::appearance::markdown_table_head_style(cx),
+                                                    crate::ui::markdown_image::attach_text_view(
+                                                        TextView::new(
+                                                            &self.markdown_state_with_search(
+                                                                transcript,
+                                                                0,
+                                                                MarkdownKey {
+                                                                    entry_index: idx,
+                                                                    slot: MarkdownSlot::ForkTurn,
+                                                                },
+                                                                &turn.body,
+                                                                MarkdownFormat::Links,
+                                                                None,
+                                                                cx,
                                                             ),
-                                                    )
-                                                    .scrollable(false)
-                                                    .selectable(true),
+                                                        )
+                                                        .markdown_extensions(
+                                                            crate::ui::math::extensions(),
+                                                        )
+                                                        .style(
+                                                            TextViewStyle::default()
+                                                                .paragraph_gap(rems(0.4))
+                                                                .table(
+                                                                    StyleRefinement::default()
+                                                                        .bg(surfaces.over),
+                                                                )
+                                                                .table_head(
+                                                                    crate::ui::appearance::markdown_table_head_style(cx),
+                                                                ),
+                                                        )
+                                                        .scrollable(false)
+                                                        .selectable(true),
+                                                        self.view.work_dir.clone(),
+                                                        Some(self.image_preview_callback(cx)),
+                                                    ),
                                                     cx,
                                                 ),
                                             ),
@@ -1578,7 +1829,6 @@ impl Workspace {
         {
             return self.collaboration_result_card(&batch, index, chat, cx);
         }
-        let text = SharedString::from(text.to_owned());
         let key = SharedString::from(format!("{}-{index}", chat.generation));
         let is_user = role == RoleInChat::User;
         let streaming = !is_user
@@ -1636,69 +1886,111 @@ impl Workspace {
                 )
             })
             .when(!images.is_empty(), |d| {
+                let all_images: Rc<[_]> = images.into();
+                let scale_factor = window.scale_factor().max(1.0);
                 d.child(
                     row()
                         .flex_wrap()
                         .gap_1p5()
                         .children(images.iter().enumerate().map(|(img_idx, preview)| {
-                            let all_images = images.to_vec();
-                            div()
-                                .id(("user-msg-image", index * 16 + img_idx))
-                                .size(px(94.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(13.))
-                                .border_1()
-                                .border_color(surfaces.accent_edge)
-                                .bg(surfaces.card)
-                                .cursor_pointer()
-                                .hover(|s| s.border_color(cx.theme().ring))
-                                .tooltip(|w, cx| Tooltip::new("点击查看大图").build(w, cx))
-                                .on_click(cx.listener(move |s, _, w, cx| {
-                                    let items = all_images
-                                        .iter()
-                                        .enumerate()
-                                        .map(|(i, render)| {
-                                            let sz = render.size(0);
-                                            ImagePreviewItem {
-                                                image: render.clone(),
-                                                title: format!("图片 {}", i + 1),
-                                                dimensions: Some((
-                                                    u32::from(sz.width),
-                                                    u32::from(sz.height),
-                                                )),
-                                            }
-                                        })
-                                        .collect();
-                                    s.click(
-                                        Click::OpenImagePreview(ImagePreview::new(items, img_idx)),
-                                        w,
-                                        cx,
-                                    );
-                                }))
-                                .child(
-                                    img(preview.clone())
-                                        .w(px(88.))
-                                        .h(px(88.))
-                                        .rounded(px(10.))
-                                        .object_fit(gpui::ObjectFit::Cover),
-                                )
+                            let all_images = all_images.clone();
+                            let card_id = if is_user {
+                                ("user-msg-image", index * 16 + img_idx)
+                            } else {
+                                ("agent-msg-image", index * 16 + img_idx)
+                            };
+                            let on_open = cx.listener(move |s, _, w, cx| {
+                                let items = all_images
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, render)| {
+                                        let sz = render.size(0);
+                                        ImagePreviewItem {
+                                            image: render.clone(),
+                                            title: format!("图片 {}", i + 1),
+                                            dimensions: Some((
+                                                u32::from(sz.width),
+                                                u32::from(sz.height),
+                                            )),
+                                        }
+                                    })
+                                    .collect();
+                                s.click(
+                                    Click::OpenImagePreview(ImagePreview::new(items, img_idx)),
+                                    w,
+                                    cx,
+                                );
+                            });
+                            if is_user {
+                                div()
+                                    .id(card_id)
+                                    .size(px(94.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(13.))
+                                    .border_1()
+                                    .border_color(surfaces.accent_edge)
+                                    .bg(surfaces.card)
+                                    .cursor_pointer()
+                                    .hover(|s| s.border_color(cx.theme().ring))
+                                    .tooltip(|w, cx| Tooltip::new("点击查看大图").build(w, cx))
+                                    .on_mouse_down(MouseButton::Left, |_, w, cx| {
+                                        gpui::base::TextSelection::end(w, cx);
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(on_open)
+                                    .child(
+                                        img(preview.clone())
+                                            .w(px(88.))
+                                            .h(px(88.))
+                                            .rounded(px(10.))
+                                            .object_fit(gpui::ObjectFit::Cover),
+                                    )
+                            } else {
+                                let sz = preview.size(0);
+                                let logical_w = (u32::from(sz.width).max(1) as f32) / scale_factor;
+                                let logical_h = (u32::from(sz.height).max(1) as f32) / scale_factor;
+                                let fit = (480.0 / logical_w).min(360.0 / logical_h).min(1.0);
+                                let draw_w = (logical_w * fit).max(1.0);
+                                let draw_h = (logical_h * fit).max(1.0);
+                                div()
+                                    .id(card_id)
+                                    .max_w_full()
+                                    .rounded(px(10.))
+                                    .border_1()
+                                    .border_color(surfaces.line)
+                                    .bg(surfaces.card)
+                                    .overflow_hidden()
+                                    .cursor_pointer()
+                                    .hover(|s| s.border_color(cx.theme().ring))
+                                    .tooltip(|w, cx| Tooltip::new("点击查看大图").build(w, cx))
+                                    .on_mouse_down(MouseButton::Left, |_, w, cx| {
+                                        gpui::base::TextSelection::end(w, cx);
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(on_open)
+                                    .child(
+                                        img(preview.clone())
+                                            .w(px(draw_w))
+                                            .max_w_full()
+                                            .aspect_ratio((draw_w / draw_h).max(0.01))
+                                            .object_fit(gpui::ObjectFit::Contain),
+                                    )
+                            }
                         })),
                 )
             })
             .when(!text.is_empty() || images.is_empty(), |d| {
                 let display = if is_user && search_match.is_none() {
-                    references::display(&text)
+                    references::display(text)
                 } else {
-                    std::borrow::Cow::Borrowed(text.as_ref())
+                    std::borrow::Cow::Borrowed(text)
                 };
-                // Keep streaming replies strictly prefix-monotonic so TextViewState uses
-                // incremental append instead of full re-parse + height invalidation on each newline.
-                let markdown_source = if is_user || !streaming {
-                    format_chat_markdown(&display)
+                let format = if streaming {
+                    MarkdownFormat::Streaming
                 } else {
-                    std::borrow::Cow::Borrowed(display.as_ref())
+                    MarkdownFormat::Message
                 };
                 let md_state = self.markdown_state_with_search(
                     &chat.transcript,
@@ -1707,9 +1999,9 @@ impl Workspace {
                         entry_index: index,
                         slot: MarkdownSlot::Message,
                     },
-                    &markdown_source,
+                    &display,
+                    format,
                     search_match,
-                    true,
                     cx,
                 );
                 let pending_async_parse = !display.trim().is_empty()
@@ -1742,7 +2034,7 @@ impl Workspace {
                         })
                         .id(("acp-message", index))
                         .role(Role::Document)
-                        .aria_label(text.clone())
+                        .aria_label(text.to_owned())
                         .aria_description(if is_user {
                             "用户消息"
                         } else {
@@ -1750,39 +2042,45 @@ impl Workspace {
                         })
                         .min_w_0()
                         .child(crate::ui::appearance::markdown_accent(
-                            TextView::new(&md_state)
-                                .markdown_extensions(crate::ui::math::extensions())
-                                .style(
-                                    TextViewStyle::default()
-                                        .code_block(
-                                            StyleRefinement::default()
-                                                .pl_3()
-                                                .pr_10()
-                                                .py_2p5()
-                                                .rounded(px(12.))
-                                                .bg(surfaces.inset)
-                                                .border_1()
-                                                .border_color(surfaces.line)
-                                                .line_height(rems(1.55)),
-                                        )
-                                        .table(StyleRefinement::default().bg(surfaces.over))
-                                        .table_head(
-                                            crate::ui::appearance::markdown_table_head_style(cx),
-                                        ),
-                                )
-                                .scrollable(false)
-                                .selectable(true)
-                                .stream_fade(streaming)
-                                .code_block_actions(|block, _, _| {
-                                    Clipboard::new("copy-code")
-                                        .value(block.code())
-                                        .small()
-                                        .tooltip("复制代码")
-                                        .accessibility_label("复制代码")
-                                })
-                                .on_link_click(Self::chat_link_handler(cx))
-                                .min_w_0()
-                                .max_w_full(),
+                            crate::ui::markdown_image::attach_text_view(
+                                TextView::new(&md_state)
+                                    .markdown_extensions(crate::ui::math::extensions())
+                                    .style(
+                                        TextViewStyle::default()
+                                            .code_block(
+                                                StyleRefinement::default()
+                                                    .pl_3()
+                                                    .pr_10()
+                                                    .py_2p5()
+                                                    .rounded(px(12.))
+                                                    .bg(surfaces.inset)
+                                                    .border_1()
+                                                    .border_color(surfaces.line)
+                                                    .line_height(rems(1.55)),
+                                            )
+                                            .table(StyleRefinement::default().bg(surfaces.over))
+                                            .table_head(
+                                                crate::ui::appearance::markdown_table_head_style(
+                                                    cx,
+                                                ),
+                                            ),
+                                    )
+                                    .scrollable(false)
+                                    .selectable(true)
+                                    .stream_fade(streaming)
+                                    .code_block_actions(|block, _, _| {
+                                        Clipboard::new("copy-code")
+                                            .value(block.code())
+                                            .small()
+                                            .tooltip("复制代码")
+                                            .accessibility_label("复制代码")
+                                    })
+                                    .on_link_click(Self::chat_link_handler(cx))
+                                    .min_w_0()
+                                    .max_w_full(),
+                                self.session_work_dir(slug),
+                                Some(self.image_preview_callback(cx)),
+                            ),
                             cx,
                         ))
                         .when_some(pending_fallback, |d, fallback| {
@@ -1823,18 +2121,12 @@ impl Workspace {
                 } else if !show_footer || (!is_user && streaming) {
                     d
                 } else {
-                    let copy_text = if is_user {
-                        text
-                    } else {
-                        SharedString::from(turn_agent_text(&chat.entries, index + 1))
-                    };
                     d.child(self.render_message_footer(
                         slug,
                         key,
                         index,
                         index + 1,
                         is_user,
-                        Some(copy_text),
                         footer_timing,
                         chat,
                         &surfaces,
@@ -1853,7 +2145,6 @@ impl Workspace {
         anchor_index: usize,
         row_end: usize,
         is_user: bool,
-        copy_text: Option<SharedString>,
         timing: Option<&MessageDetails>,
         chat: &Chat,
         surfaces: &Surfaces,
@@ -1865,7 +2156,7 @@ impl Workspace {
             cx,
             |_, cx| cx.focus_handle().tab_stop(false),
         );
-        let busy = self.is_processing() || chat.phase.is_opening();
+        let busy = self.is_processing() || chat.core.phase.is_opening();
         let regen_slug = slug.to_owned();
         let fork_slug = slug.to_owned();
         let generation = chat.generation;
@@ -1873,15 +2164,44 @@ impl Workspace {
         let is_latest_reply = !is_user && is_latest_turn_tail(&chat.entries, row_end);
         let keep_visible = is_latest_reply && chat.active_turn.is_none();
         let steer_status = is_user.then(|| timing.and_then(|t| t.steer)).flatten();
-        let copy_text = copy_text.filter(|t| !t.trim().is_empty());
+        let can_copy = if is_user {
+            matches!(&chat.entries[anchor_index], Entry::Message(_, _, text, _) if !text.trim().is_empty())
+        } else {
+            turn_agent_parts(&chat.entries, row_end).next().is_some()
+        };
         let has_time_meta = timing.is_some_and(|t| t.elapsed.is_some() || t.ended_at.is_some());
         let actions = row()
             .items_center()
             .gap_1p5()
-            .when_some(copy_text, |r, value| {
+            .when(can_copy, |r| {
+                let workspace = cx.weak_entity();
+                let slug = slug.to_owned();
                 r.child(
                     Clipboard::new(("copy-message", anchor_index))
-                        .value(value)
+                        .value_fn(move |_, cx| {
+                            let Some(workspace) = workspace.upgrade() else {
+                                return SharedString::default();
+                            };
+                            let Some(chat) = workspace
+                                .read(cx)
+                                .chats
+                                .tasks
+                                .get(&slug)
+                                .filter(|chat| chat.generation == generation)
+                            else {
+                                return SharedString::default();
+                            };
+                            if is_user {
+                                match chat.entries.get(anchor_index) {
+                                    Some(Entry::Message(RoleInChat::User, _, text, _)) => {
+                                        text.clone().into()
+                                    }
+                                    _ => SharedString::default(),
+                                }
+                            } else {
+                                turn_agent_text(&chat.entries, row_end).into()
+                            }
+                        })
                         .tooltip("复制消息")
                         .accessibility_label("复制消息"),
                 )
@@ -2261,7 +2581,6 @@ impl Workspace {
         };
         if show_footer {
             let anchor_index = row_end.saturating_sub(1);
-            let copy_text = SharedString::from(turn_agent_text(&chat.entries, row_end));
             let footer_timing = turn_timing(chat, row_end);
             group = group.child(self.render_message_footer(
                 slug,
@@ -2269,7 +2588,6 @@ impl Workspace {
                 anchor_index,
                 row_end,
                 false,
-                Some(copy_text),
                 footer_timing,
                 chat,
                 &surfaces,
@@ -2304,7 +2622,6 @@ impl Workspace {
         let show_toggle = clipped || expanded;
         let progress = activity_progress(key.clone(), expanded, window, cx);
         let visible_height = preview_height + (full_height - preview_height).max(px(0.)) * progress;
-        let thought_source = delimit_bare_urls(&text);
         let thought_md = self.markdown_state_with_search(
             &chat.transcript,
             row_index,
@@ -2312,38 +2629,46 @@ impl Workspace {
                 entry_index: index,
                 slot: MarkdownSlot::Thought,
             },
-            &thought_source,
+            &text,
+            MarkdownFormat::Links,
             search_match,
-            false,
             cx,
         );
-        let thought = col()
-            .id(("acp-thought", index))
-            .role(Role::Document)
-            .aria_label(text.clone())
-            .min_w_0()
-            .text_sm()
-            .line_height(rems(1.25))
-            .text_color(cx.theme().muted_foreground)
-            .child(activity_content(
-                div().child(crate::ui::appearance::markdown_accent(
-                    TextView::new(&thought_md)
-                        .markdown_extensions(crate::ui::math::extensions())
-                        .style(
-                            TextViewStyle::default()
-                                .table_head(crate::ui::appearance::markdown_table_head_style(cx)),
-                        )
-                        .scrollable(false)
-                        .selectable(true)
-                        .on_link_click(Self::chat_link_handler(cx))
-                        .min_w_0()
-                        .max_w_full(),
-                    cx,
-                )),
-                (progress < 1.).then_some(visible_height),
-                measured,
-            ));
-        let action = Click::Chat(ChatAction::ToggleThought(slug.to_owned(), generation, index));
+        let thought =
+            col()
+                .id(("acp-thought", index))
+                .role(Role::Document)
+                .aria_label(text.clone())
+                .min_w_0()
+                .text_sm()
+                .line_height(rems(1.25))
+                .text_color(cx.theme().muted_foreground)
+                .child(activity_content(
+                    div().child(crate::ui::appearance::markdown_accent(
+                        crate::ui::markdown_image::attach_text_view(
+                            TextView::new(&thought_md)
+                                .markdown_extensions(crate::ui::math::extensions())
+                                .style(TextViewStyle::default().table_head(
+                                    crate::ui::appearance::markdown_table_head_style(cx),
+                                ))
+                                .scrollable(false)
+                                .selectable(true)
+                                .on_link_click(Self::chat_link_handler(cx))
+                                .min_w_0()
+                                .max_w_full(),
+                            self.session_work_dir(slug),
+                            Some(self.image_preview_callback(cx)),
+                        ),
+                        cx,
+                    )),
+                    (progress < 1.).then_some(visible_height),
+                    measured,
+                ));
+        let action = Click::Chat(ChatAction::ToggleThought(
+            slug.to_owned(),
+            generation,
+            index,
+        ));
         col()
             .min_w_0()
             .child(
@@ -2392,10 +2717,10 @@ impl Workspace {
     fn tool_header(&self, tool: &Tool, search_match: Option<bool>, cx: &App) -> (Div, String) {
         use gpui::assets::IconName;
         let subagent = tool.subagent_action();
-        let raw_title = match (tool.yi_action(), subagent) {
-            (Some(action), _) => action.to_owned(),
-            (_, Some(action)) => format!("子代理 · {action}"),
-            _ if tool.updates_steps() => "更新任务计划".to_owned(),
+        let raw_title = match (tool.yi_action(), subagent, tool.plan_tool_title()) {
+            (Some(action), _, _) => action.to_owned(),
+            (_, Some(action), _) => format!("子代理 · {action}"),
+            (_, _, Some(title)) => title,
             _ if tool.title.is_empty() => tool_kind(tool.kind),
             _ => tool.title.clone(),
         };
@@ -2423,8 +2748,8 @@ impl Workspace {
             ToolKind::Execute => IconName::SquareTerminal,
             _ => IconName::Wrench,
         };
-        let title_el: AnyElement = if let Some(query) = self.chats.search_query(cx) {
-            let ranges = find_match_ranges(&title, &query);
+        let title_el: AnyElement = if let Some(query) = &self.chats.search.pattern {
+            let ranges = find_match_ranges(&title, query);
             if ranges.is_empty() {
                 title.clone().into_any_element()
             } else {
@@ -2547,6 +2872,26 @@ impl Workspace {
         node
     }
 
+    pub(super) fn session_work_dir(&self, slug: &str) -> Option<PathBuf> {
+        self.view
+            .library
+            .session_workspace(slug)
+            .map(|(project, workspace, _)| workspace.directory(project).to_path_buf())
+            .or_else(|| self.view.work_dir.clone())
+    }
+
+    pub(super) fn image_preview_callback(
+        &self,
+        cx: &Context<Self>,
+    ) -> crate::ui::markdown_image::PreviewCallback {
+        let weak = cx.weak_entity();
+        Arc::new(move |preview, window, cx| {
+            let _ = weak.update(cx, |workspace, cx| {
+                workspace.click(Click::OpenImagePreview(preview), window, cx);
+            });
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn markdown_state_with_search(
         &self,
@@ -2554,21 +2899,43 @@ impl Workspace {
         row_index: usize,
         key: MarkdownKey,
         text: &str,
+        format: MarkdownFormat,
         search_match: Option<bool>,
-        reveal_active: bool,
         cx: &mut Context<Self>,
     ) -> Entity<TextViewState> {
         let existing = transcript
             .markdown
-            .borrow()
+            .borrow_mut()
             .entries
-            .get(&key)
-            .map(|entry| entry.state.clone());
+            .get_mut(&key)
+            .map(|entry| {
+                entry.row_index = row_index;
+                // Animations redraw visible rows even when their source is unchanged.
+                if entry.format == format && entry.raw.as_ref() == text {
+                    return (entry.state.clone(), None);
+                }
+                entry.raw = text.to_owned().into();
+                entry.format = format;
+                entry.expected_source = format.prepare(&entry.raw);
+                (entry.state.clone(), Some(entry.expected_source.clone()))
+            });
 
-        let state = if let Some(state) = existing {
+        let state = if let Some((state, source)) = existing {
+            if let Some(source) = source {
+                state.update(cx, |s, cx| s.set_text(&source, cx));
+                let rendered = state.read(cx).rendered_text();
+                if let Some(entry) = transcript.markdown.borrow_mut().entries.get_mut(&key) {
+                    if entry.last_committed_source.as_ref() != rendered.source() {
+                        entry.last_committed_source = rendered.source().to_owned().into();
+                    }
+                    entry.last_rendered_len = rendered.len();
+                }
+            }
             state
         } else {
-            let state = cx.new(|cx| TextViewState::markdown(text, cx));
+            let raw = SharedString::from(text.to_owned());
+            let expected_source = format.prepare(&raw);
+            let state = cx.new(|cx| TextViewState::markdown(&expected_source, cx));
             let initial_rendered = state.read(cx).rendered_text();
             let initial_committed = SharedString::from(initial_rendered.source().to_owned());
             let initial_rendered_len = initial_rendered.len();
@@ -2608,7 +2975,9 @@ impl Workspace {
                 CachedMarkdown {
                     row_index,
                     state: state.clone(),
-                    expected_source: SharedString::from(text.to_owned()),
+                    raw,
+                    format,
+                    expected_source,
                     last_committed_source: initial_committed,
                     last_rendered_len: initial_rendered_len,
                     applied_search: None,
@@ -2622,34 +2991,19 @@ impl Workspace {
             state
         };
 
-        state.update(cx, |s, cx| s.set_text(text, cx));
         let rendered = state.read(cx).rendered_text();
-        {
-            let mut guard = transcript.markdown.borrow_mut();
-            if let Some(entry) = guard.entries.get_mut(&key) {
-                entry.row_index = row_index;
-                if entry.expected_source.as_ref() != text {
-                    entry.expected_source = SharedString::from(text.to_owned());
-                }
-                let committed = rendered.source();
-                if entry.last_committed_source.as_ref() != committed {
-                    entry.last_committed_source = SharedString::from(committed.to_owned());
-                }
-                entry.last_rendered_len = rendered.len();
-            }
-        }
 
-        let query = self.chats.search_query(cx);
+        let query = self.chats.search.pattern.as_ref();
         let is_active = search_match == Some(true);
         let bg = query.as_ref().map(|_| search_highlight_bg(is_active, cx));
-        let reveal_seq = if reveal_active && is_active {
+        let reveal_seq = if key.slot == MarkdownSlot::Message && is_active {
             Some(self.chats.search_jump_seq())
         } else {
             None
         };
         let desired = AppliedSearchHighlight {
             rendered: rendered.clone(),
-            query: query.clone().unwrap_or_default(),
+            query: query.map(|q| q.as_str().to_owned()).unwrap_or_default(),
             background: bg,
             reveal_seq,
         };
@@ -2668,18 +3022,26 @@ impl Workspace {
             return state;
         }
         state.update(cx, |s, cx| {
-            if let (Some(q), Some(background)) = (query.as_deref(), bg) {
+            if let (Some(q), Some(background)) = (query, bg) {
                 let ranges = find_match_ranges(rendered.as_str(), q);
-                if let Some(first_range) = ranges.first().cloned() {
+                if !ranges.is_empty() {
+                    let active = reveal_seq.map(|_| self.chats.search.occurrence());
+                    let target = active.and_then(|index| ranges.get(index)).cloned();
+                    let normal = search_highlight_bg(false, cx);
                     let _ = s.set_range_highlights(
-                        ranges
-                            .into_iter()
-                            .map(|r| RangeHighlight::new(r, background)),
+                        ranges.into_iter().enumerate().map(|(i, range)| {
+                            let color = if active.is_some_and(|index| i != index) {
+                                normal
+                            } else {
+                                background
+                            };
+                            RangeHighlight::new(range, color)
+                        }),
                         cx,
                     );
-                    if reveal_seq.is_some()
+                    if let Some(target) = target
                         && reveal_seq != revealed_seq
-                        && s.reveal_range(first_range, cx).is_ok()
+                        && s.reveal_range(target, cx).is_ok()
                     {
                         revealed_seq = reveal_seq;
                     }
@@ -2714,52 +3076,8 @@ fn search_highlight_bg(is_active_row: bool, cx: &App) -> Hsla {
     cx.theme().ring.opacity(alpha)
 }
 
-fn find_match_ranges(haystack: &str, query: &str) -> Vec<std::ops::Range<usize>> {
-    let needle = query.trim().to_lowercase();
-    if needle.is_empty() || haystack.is_empty() {
-        return Vec::new();
-    }
-    if haystack.is_ascii() && needle.is_ascii() {
-        let lower = haystack.to_ascii_lowercase();
-        let mut ranges = Vec::new();
-        let mut offset = 0;
-        while let Some(pos) = lower[offset..].find(&needle) {
-            let start = offset + pos;
-            let end = start + needle.len();
-            ranges.push(start..end);
-            offset = end;
-        }
-        return ranges;
-    }
-    let mut lower = String::with_capacity(haystack.len());
-    let mut byte_map: Vec<(usize, usize)> = Vec::with_capacity(haystack.len());
-    for (orig_start, ch) in haystack.char_indices() {
-        let orig_end = orig_start + ch.len_utf8();
-        for lc in ch.to_lowercase() {
-            let before = lower.len();
-            lower.push(lc);
-            for _ in before..lower.len() {
-                byte_map.push((orig_start, orig_end));
-            }
-        }
-    }
-    let mut ranges = Vec::new();
-    let mut offset = 0;
-    while let Some(pos) = lower[offset..].find(&needle) {
-        let start_in_lower = offset + pos;
-        let end_in_lower = start_in_lower + needle.len();
-        if let (Some(&(orig_start, _)), Some(&(_, orig_end))) = (
-            byte_map.get(start_in_lower),
-            byte_map.get(end_in_lower.saturating_sub(1)),
-        ) && orig_start < orig_end
-            && haystack.is_char_boundary(orig_start)
-            && haystack.is_char_boundary(orig_end)
-        {
-            ranges.push(orig_start..orig_end);
-        }
-        offset = end_in_lower;
-    }
-    ranges
+fn find_match_ranges(haystack: &str, query: &regex::Regex) -> Vec<std::ops::Range<usize>> {
+    query.find_iter(haystack).map(|hit| hit.range()).collect()
 }
 
 const ACTIVITY_CHEVRON_SIZE: Pixels = px(13.);
@@ -2809,30 +3127,20 @@ pub(super) fn activity_branch(content: impl IntoElement, last: bool, cx: &App) -
     let line = cx.theme().border;
     let spine_left = px(7.);
     let branch_width = px(13.);
-    col()
-        .relative()
-        .min_w_0()
-        .pl(spine_left + branch_width)
-        .pb_0p5()
-        .child(
-            div()
-                .absolute()
-                .left(spine_left)
-                .top_0()
-                .w(px(1.))
-                .bg(line)
-                .map(|d| if last { d.h(px(15.)) } else { d.bottom_0() }),
-        )
-        .child(
-            div()
-                .absolute()
-                .left(spine_left)
-                .top(px(14.))
-                .w(branch_width)
-                .h(px(1.))
-                .bg(line),
-        )
-        .child(content)
+    with_rounded_tree_connector(
+        col()
+            .relative()
+            .min_w_0()
+            .pl(spine_left + branch_width)
+            .pb_0p5(),
+        spine_left,
+        px(14.),
+        branch_width,
+        px(10.),
+        line,
+        last,
+    )
+    .child(content)
 }
 
 fn activity_row() -> Div {
@@ -3366,7 +3674,10 @@ fn turn_interrupted(entries: &[Entry], tools: &HashMap<ToolCallId, Tool>, row_en
     let end = row_end.min(entries.len());
     let start = turn_prompt_index(entries, end).map_or(0, |user_index| user_index + 1);
     let slice = &entries[start..end];
-    if super::replies::detect_network_interruption(slice).is_some() {
+    if super::replies::last_agent_reply(slice)
+        .and_then(yi_session::network_interruption)
+        .is_some()
+    {
         return true;
     }
     slice.iter().any(|entry| match entry {
@@ -3377,19 +3688,22 @@ fn turn_interrupted(entries: &[Entry], tools: &HashMap<ToolCallId, Tool>, row_en
     })
 }
 
-fn turn_agent_text(entries: &[Entry], row_end: usize) -> String {
+fn turn_agent_parts(entries: &[Entry], row_end: usize) -> impl Iterator<Item = &str> {
     let end = row_end.min(entries.len());
     let start = turn_prompt_index(entries, end).map_or(0, |user_index| user_index + 1);
-    let mut parts = Vec::new();
-    for entry in &entries[start..end] {
-        if let Entry::Message(RoleInChat::Agent, _, text, _) = entry {
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
-                parts.push(trimmed);
-            }
-        }
-    }
-    parts.join("\n\n")
+    entries[start..end]
+        .iter()
+        .filter_map(|entry| match entry {
+            Entry::Message(RoleInChat::Agent, _, text, _) => Some(text.trim()),
+            _ => None,
+        })
+        .filter(|text| !text.is_empty())
+}
+
+fn turn_agent_text(entries: &[Entry], row_end: usize) -> String {
+    turn_agent_parts(entries, row_end)
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 fn render_steer_status(
@@ -3891,10 +4205,7 @@ fn find_angle_construct_end(bytes: &[u8], start: usize) -> Option<usize> {
     if bytes.get(name_start) == Some(&b'/') || is_decl {
         name_start += 1;
     }
-    if !bytes
-        .get(name_start)
-        .is_some_and(u8::is_ascii_alphabetic)
-    {
+    if !bytes.get(name_start).is_some_and(u8::is_ascii_alphabetic) {
         return None;
     }
     let mut j = name_start + 1;
@@ -4602,17 +4913,23 @@ mod tests {
 
     #[test]
     fn finds_case_insensitive_unicode_match_ranges() {
-        let ranges = super::find_match_ranges("PNG 解码与 base64 解码测试", "解码");
+        let ranges = super::find_match_ranges(
+            "PNG 解码与 base64 解码测试",
+            &super::search::matcher("解码").unwrap(),
+        );
         assert_eq!(ranges.len(), 2);
         assert_eq!(&"PNG 解码与 base64 解码测试"[ranges[0].clone()], "解码");
         assert_eq!(&"PNG 解码与 base64 解码测试"[ranges[1].clone()], "解码");
 
-        let ascii = super::find_match_ranges("Cargo clippy and CARGO test", "cargo");
+        let ascii = super::find_match_ranges(
+            "Cargo clippy and CARGO test",
+            &super::search::matcher("cargo").unwrap(),
+        );
         assert_eq!(ascii, vec![0..5, 17..22]);
 
         // Multi-byte lowercase expansion (Turkish İ -> i + combining dot) must stay on UTF-8 char boundaries.
         let turkish = "İstanbul test";
-        let t_ranges = super::find_match_ranges(turkish, "test");
+        let t_ranges = super::find_match_ranges(turkish, &super::search::matcher("test").unwrap());
         assert_eq!(t_ranges.len(), 1);
         assert_eq!(&turkish[t_ranges[0].clone()], "test");
     }
@@ -4805,7 +5122,6 @@ mod tests {
             first_entry: 1,
             started_at: std::time::Instant::now(),
             finished: Some(timing_with_text),
-            messages: Vec::new(),
         });
         live.entries.push(Entry::Message(
             RoleInChat::Agent,
@@ -4838,7 +5154,6 @@ mod tests {
             first_entry: 4,
             started_at: std::time::Instant::now(),
             finished: Some(timing_activity_only),
-            messages: Vec::new(),
         });
         live.entries.push(Entry::Thought {
             id: None,
@@ -4955,6 +5270,52 @@ mod tests {
     }
 
     #[test]
+    fn agent_message_chunk_preserves_images_in_live_and_replay() -> anyhow::Result<()> {
+        use agent_client_protocol::v1::schema::{
+            ContentBlock, ContentChunk, ImageContent, SessionUpdate,
+        };
+        use image::{DynamicImage, ImageFormat};
+        use std::io::Cursor;
+
+        let mut png = Cursor::new(Vec::new());
+        DynamicImage::new_rgb8(10, 6).write_to(&mut png, ImageFormat::Png)?;
+        let b64 = super::super::composer::encode_base64(&png.into_inner());
+
+        let mut live = Chat::default();
+        live.update(SessionUpdate::AgentMessageChunk(ContentChunk::new(
+            ContentBlock::from("渲染结果："),
+        )));
+        live.update(SessionUpdate::AgentMessageChunk(ContentChunk::new(
+            ContentBlock::Image(ImageContent::new(b64.clone(), "image/png")),
+        )));
+        assert_eq!(live.entries.len(), 1);
+        let Entry::Message(RoleInChat::Agent, _, text, Some(details)) = &live.entries[0] else {
+            panic!("expected agent message with image");
+        };
+        assert_eq!(text, "渲染结果：");
+        assert_eq!(details.images.len(), 1);
+        assert_eq!(details.image_attachments[0].data, b64);
+
+        let mut replay = super::super::replay::ReplayBuffer::default();
+        replay.apply_update(SessionUpdate::AgentMessageChunk(ContentChunk::new(
+            ContentBlock::Image(ImageContent::new(b64.clone(), "image/png")),
+        )));
+        replay.apply_update(SessionUpdate::AgentMessageChunk(ContentChunk::new(
+            ContentBlock::from("上图是实机渲染结果"),
+        )));
+        assert_eq!(replay.entries.len(), 1);
+        let Entry::Message(RoleInChat::Agent, _, replay_text, Some(replay_details)) =
+            &replay.entries[0]
+        else {
+            panic!("expected replayed agent message with image");
+        };
+        assert_eq!(replay_text, "上图是实机渲染结果");
+        assert_eq!(replay_details.images.len(), 1);
+        assert_eq!(replay_details.image_attachments[0].data, b64);
+        Ok(())
+    }
+
+    #[test]
     fn restores_images_for_empty_and_regenerated_replayed_prompts() -> anyhow::Result<()> {
         use super::super::{
             ImageAttachment, Phase, REGENERATE_DISPLAY_PREFIX, REGENERATE_PROMPT_PREFIX, composer,
@@ -4987,7 +5348,7 @@ mod tests {
         }
 
         let mut reopened = Chat {
-            phase: Phase::Connecting,
+            core: yi_session::Session::new(Phase::Connecting),
             ..Chat::default()
         };
         for prompt in prompts {
@@ -5323,7 +5684,11 @@ mod tests {
         chat.message(RoleInChat::Thought, thought_id, "完仓库".into());
         chat.message(RoleInChat::Agent, msg_1, "研**。".into());
         // Post-steer reply has a new message_id and appears below the steer bubble.
-        chat.message(RoleInChat::Agent, msg_2.clone(), "收到规划，重新拆分。".into());
+        chat.message(
+            RoleInChat::Agent,
+            msg_2.clone(),
+            "收到规划，重新拆分。".into(),
+        );
         // A non-steered user message starts a new turn boundary even if an ID repeats.
         chat.entries.push(Entry::Message(
             RoleInChat::User,
@@ -5356,5 +5721,47 @@ mod tests {
                     && id3 == "msg-2"
                     && a3 == "下一轮回复"
         ));
+    }
+
+    #[test]
+    fn consecutive_idless_user_chunks_do_not_merge_command_with_next_message() {
+        use agent_client_protocol::v1::schema::{ContentChunk, SessionUpdate};
+
+        let mut chat = Chat {
+            core: yi_session::Session::new(super::Phase::Connecting),
+            ..Chat::default()
+        };
+        chat.update(SessionUpdate::UserMessageChunk(ContentChunk::new(
+            "/compact".into(),
+        )));
+        chat.update(SessionUpdate::UserMessageChunk(ContentChunk::new(
+            "扫码互动怎么跟运维值守放一块了".into(),
+        )));
+
+        let users: Vec<&str> = chat
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Message(RoleInChat::User, _, text, _) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(users, vec!["/compact", "扫码互动怎么跟运维值守放一块了"]);
+
+        super::insert_silent_compact_completions(&mut chat.entries);
+        assert!(matches!(
+            &chat.entries[..],
+            [
+                Entry::Message(RoleInChat::User, None, u1, None),
+                Entry::Message(RoleInChat::Agent, None, a1, None),
+                Entry::Message(RoleInChat::User, None, u2, None),
+            ] if u1 == "/compact"
+                && a1 == crate::acp::COMPACT_COMPLETED_MESSAGE
+                && u2 == "扫码互动怎么跟运维值守放一块了"
+        ));
+
+        // Idempotent when called again or when a backend already provided a reply.
+        super::insert_silent_compact_completions(&mut chat.entries);
+        assert_eq!(chat.entries.len(), 3);
     }
 }

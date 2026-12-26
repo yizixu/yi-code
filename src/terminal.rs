@@ -1,11 +1,12 @@
 use anyhow::Result;
 use ghostty_vt::{
     Event, RenderState, Terminal, TerminalOptions,
-    render::{CellIterator, RowIterator},
+    render::{CellIterator, Dirty, RowId, RowIterator},
     screen::CellWide,
     style::{Palette, RgbColor},
     terminal::{ColorScheme, Mode, ScrollViewport},
 };
+use std::sync::Arc;
 
 pub const CELL_W: f32 = 8.;
 pub const CELL_H: f32 = 20.;
@@ -17,14 +18,44 @@ pub struct TerminalTheme {
     pub cursor: u32,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScrollState {
+    pub total: u64,
+    pub offset: u64,
+    pub len: u64,
+}
+
+impl ScrollState {
+    pub fn has_scrollback(self) -> bool {
+        self.len > 0 && self.total > self.len
+    }
+
+    pub fn can_scroll(self, delta_lines: i32) -> bool {
+        if !self.has_scrollback() || delta_lines == 0 {
+            return false;
+        }
+        if delta_lines < 0 {
+            self.offset > 0
+        } else {
+            self.offset.saturating_add(self.len) < self.total
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Screen {
     pub background: u32,
     pub cursor: Option<(u16, u16)>,
-    pub lines: Vec<Vec<Span>>,
+    pub scroll: ScrollState,
+    pub lines: Vec<Arc<Line>>,
     pub text: String,
 }
-#[derive(Clone)]
+pub struct Line {
+    id: RowId,
+    pub spans: Vec<Span>,
+    text: String,
+}
+
 pub struct Span {
     pub text: String,
     pub width: u16,
@@ -46,6 +77,8 @@ pub struct Emulator {
     render: RenderState,
     rows: RowIterator,
     cells: CellIterator,
+    lines: Vec<Arc<Line>>,
+    cursor_row: Option<u16>,
 }
 impl Emulator {
     pub fn new(cols: u16, rows: u16, theme: TerminalTheme) -> Result<Self> {
@@ -58,12 +91,15 @@ impl Emulator {
             render: RenderState::new()?,
             rows: RowIterator::new()?,
             cells: CellIterator::new()?,
+            lines: Vec::new(),
+            cursor_row: None,
         };
         emulator.set_theme(theme)?;
         Ok(emulator)
     }
 
     pub fn set_theme(&mut self, theme: TerminalTheme) -> Result<()> {
+        self.lines.clear();
         let mut palette = Palette::default();
         if !theme.dark {
             let ansi = [
@@ -117,6 +153,7 @@ impl Emulator {
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<()> {
         self.terminal
             .resize(cols, rows, CELL_W as u32, CELL_H as u32)?;
+        self.lines.clear();
         Ok(())
     }
 
@@ -139,6 +176,15 @@ impl Emulator {
     }
 
     pub fn screen(&mut self) -> Result<Screen> {
+        let scroll = self
+            .terminal
+            .scrollbar()
+            .map(|sb| ScrollState {
+                total: sb.total,
+                offset: sb.offset,
+                len: sb.len,
+            })
+            .unwrap_or_default();
         let snapshot = self.render.update(&self.terminal)?;
         let cursor = snapshot.cursor()?;
         let colors = snapshot.colors()?;
@@ -147,11 +193,29 @@ impl Emulator {
         let mut screen = Screen {
             background,
             cursor: cursor.viewport.map(|p| (p.x, p.y)),
+            scroll,
             ..Default::default()
         };
+        let redraw_all = snapshot.dirty()? == Dirty::Full;
+        let cursor_row = screen.cursor.filter(|_| cursor.visible).map(|(_, y)| y);
+        let mut glyph = String::new();
         let mut rows = self.rows.update(&snapshot)?;
         while let Some(row) = rows.next() {
             let y = screen.lines.len() as u16;
+            let id = row.id()?;
+            // Cursor colors are baked into spans. Invalidate both positions even
+            // when only the cursor moved and Ghostty kept the cells clean.
+            if !redraw_all
+                && self.cursor_row != Some(y)
+                && cursor_row != Some(y)
+                && !row.dirty()?
+                && let Some(line) = self.lines.get(usize::from(y))
+                && line.id == id
+            {
+                screen.text.push_str(&line.text);
+                screen.lines.push(line.clone());
+                continue;
+            }
             let mut line: Vec<Span> = Vec::new();
             let mut text = String::new();
             let mut cells = self.cells.update(row)?;
@@ -164,7 +228,7 @@ impl Emulator {
                     CellWide::Wide => 2,
                     _ => 1,
                 };
-                let mut glyph = String::new();
+                glyph.clear();
                 cell.graphemes_utf8(&mut glyph)?;
                 let style = cell.style()?;
                 let fg = cell.fg_color()?.map_or(foreground, color);
@@ -184,7 +248,8 @@ impl Emulator {
                         (fg, bg)
                     };
                 if glyph.is_empty() || style.invisible {
-                    glyph = " ".into()
+                    glyph.clear();
+                    glyph.push(' ');
                 }
                 text.push_str(&glyph);
                 if let Some(prev) = line.last_mut()
@@ -196,7 +261,7 @@ impl Emulator {
                     prev.width += width;
                 } else {
                     line.push(Span {
-                        text: glyph,
+                        text: glyph.clone(),
                         width,
                         fg,
                         bg,
@@ -204,11 +269,78 @@ impl Emulator {
                     });
                 }
             }
-            screen.text.push_str(text.trim_end());
-            screen.text.push('\n');
-            screen.lines.push(line);
+            text.truncate(text.trim_end().len());
+            text.push('\n');
+            screen.text.push_str(&text);
+            screen.lines.push(Arc::new(Line {
+                id,
+                spans: line,
+                text,
+            }));
         }
         snapshot.clean()?;
+        self.lines.clone_from(&screen.lines);
+        self.cursor_row = cursor_row;
         Ok(screen)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_theme() -> TerminalTheme {
+        TerminalTheme {
+            dark: true,
+            foreground: 0xffffff,
+            background: 0x101014,
+            cursor: 0xffffff,
+        }
+    }
+
+    #[test]
+    fn incremental_screen_reuses_clean_rows_and_tracks_cursor() -> Result<()> {
+        let mut emu = Emulator::new(40, 6, test_theme())?;
+        emu.feed(b"header\r\nline 2");
+        let before = emu.screen()?;
+        emu.feed(b"!");
+        let edited = emu.screen()?;
+        assert!(Arc::ptr_eq(&before.lines[0], &edited.lines[0]));
+        assert!(edited.text.contains("line 2!"));
+        emu.feed(b"\x1b[3;1H");
+        let moved = emu.screen()?;
+        assert!(moved.lines[1].spans.iter().all(|span| span.bg.is_none()));
+        assert_eq!(moved.lines[2].spans[0].bg, Some(test_theme().cursor));
+        emu.feed(b"\x1b[?25l");
+        let hidden = emu.screen()?;
+        assert!(hidden.lines[2].spans.iter().all(|span| span.bg.is_none()));
+        Ok(())
+    }
+
+    #[test]
+    fn scroll_viewport_updates_screen_and_scroll_state() {
+        let mut emu = Emulator::new(40, 6, test_theme()).unwrap();
+        let mut data = String::new();
+        for i in 1..=20 {
+            data.push_str(&format!("line-{i:02}\r\n"));
+        }
+        let _ = emu.feed(data.as_bytes());
+
+        let bottom = emu.screen().unwrap();
+        assert!(bottom.scroll.has_scrollback());
+        assert!(bottom.scroll.can_scroll(-1));
+        assert!(!bottom.scroll.can_scroll(1));
+        assert!(bottom.text.contains("line-20"));
+
+        emu.scroll(-10);
+        let up = emu.screen().unwrap();
+        assert!(up.scroll.offset < bottom.scroll.offset);
+        assert!(up.scroll.can_scroll(1));
+        assert!(!up.text.contains("line-20"));
+
+        emu.scroll_to_bottom();
+        let restored = emu.screen().unwrap();
+        assert_eq!(restored.scroll.offset, bottom.scroll.offset);
+        assert!(restored.text.contains("line-20"));
     }
 }

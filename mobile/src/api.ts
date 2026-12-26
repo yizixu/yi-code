@@ -5,6 +5,14 @@ export type Session = {
   status: string;
   queued?: number;
   helper?: boolean;
+  updatedAt?: string;
+  error?: string;
+};
+
+export type WorkspaceStatus = {
+  pending?: number;
+  running?: number;
+  unread?: number;
 };
 
 export type QueueEntry = { id: string; text: string; attachments: number; notification: boolean };
@@ -18,7 +26,7 @@ export type Workspace = {
   sessions: Session[];
 };
 
-export type WorkspaceEntry = Pick<Workspace, "id" | "name">;
+export type WorkspaceEntry = Pick<Workspace, "id" | "name"> & { status?: WorkspaceStatus };
 export type Project = { name: string; workspaces: WorkspaceEntry[] };
 
 type Message = {
@@ -44,6 +52,7 @@ export type Client = {
   projects(): Promise<Project[]>;
   workspace(wid: string, archived: boolean): Promise<Workspace>;
   setArchived(wid: string, id: string, archived: boolean): Promise<void>;
+  markRead(wid: string, id: string): Promise<{ id: string; status: string }>;
   read(wid: string, id: string): Promise<Conversation>;
   config(wid: string, id: string, change?: ConfigChange): Promise<SessionConfig>;
   providers(): Promise<Provider[]>;
@@ -96,8 +105,20 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function isPositiveInt(value: unknown): boolean {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+function isWorkspaceStatus(value: unknown): value is WorkspaceStatus {
+  return isRecord(value)
+    && (value.pending === undefined || isPositiveInt(value.pending))
+    && (value.running === undefined || isPositiveInt(value.running))
+    && (value.unread === undefined || isPositiveInt(value.unread));
+}
+
 function isWorkspaceEntry(value: unknown): value is WorkspaceEntry {
-  return isRecord(value) && typeof value.id === "string" && typeof value.name === "string";
+  return isRecord(value) && typeof value.id === "string" && typeof value.name === "string"
+    && (value.status === undefined || isWorkspaceStatus(value.status));
 }
 
 function isProject(value: unknown): value is Project {
@@ -109,7 +130,9 @@ function isSession(value: unknown): value is Session {
   return isRecord(value) && typeof value.id === "string" && typeof value.name === "string"
     && typeof value.agent === "string" && typeof value.status === "string"
     && (value.helper === undefined || typeof value.helper === "boolean")
-    && (value.queued === undefined || (typeof value.queued === "number" && Number.isSafeInteger(value.queued) && value.queued > 0));
+    && (value.queued === undefined || isPositiveInt(value.queued))
+    && (value.updatedAt === undefined || (typeof value.updatedAt === "string" && Number.isFinite(Date.parse(value.updatedAt))))
+    && (value.error === undefined || typeof value.error === "string");
 }
 
 function isQueueEntry(value: unknown): value is QueueEntry {
@@ -258,13 +281,29 @@ export function connect(credentials: Credentials, onUnauthorized: () => void): C
         throw new Error("操作结果未知，请刷新会话列表确认。");
       }
     },
+    async markRead(wid, id) {
+      const data = await request(`${sessionPath(wid, id)}/read`, {});
+      if (!isRecord(data) || data.id !== id || typeof data.status !== "string") {
+        throw new Error("无法确认已读状态。");
+      }
+      return { id: data.id, status: data.status };
+    },
     async read(wid, id) {
       const data = await request(sessionPath(wid, id));
       const messages = isRecord(data) ? data.messages : undefined;
       if (!isSession(data) || !Array.isArray(messages) || !messages.every(isMessage)) {
         throw new Error("服务器返回的会话数据格式无效。");
       }
-      return { id: data.id, name: data.name, agent: data.agent, status: data.status, queued: data.queued, messages };
+      return {
+        id: data.id,
+        name: data.name,
+        agent: data.agent,
+        status: data.status,
+        queued: data.queued,
+        updatedAt: data.updatedAt,
+        error: data.error,
+        messages,
+      };
     },
     async config(wid, id, change) {
       const data = await request(`${sessionPath(wid, id)}/config`, change, change ? 75_000 : REQUEST_TIMEOUT_MS);

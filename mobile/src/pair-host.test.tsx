@@ -47,7 +47,7 @@ test("重新打开后使用已有令牌，网络失败保留授权，重试成�
   expect(app.storage()).toEqual({});
 });
 
-test("授权过期或全局撤销后，启动或进入工作区遇到 401 都清除令牌", async () => {
+test("授权失效或全局撤销后，启动或进入工作区遇到 401 都清除令牌", async () => {
   const denied = { status: 401, body: { error: "令牌失效" } };
   for (const atStartup of [true, false]) {
     const app = await open("./main.tsx", {
@@ -61,7 +61,7 @@ test("授权过期或全局撤销后，启动或进入工作区遇到 401 都清
       await app.waitFor(workspace.name);
       await app.press(`label:${workspace.name}`);
     }
-    await app.waitFor("访问授权已过期或已撤销，请重新配对。");
+    await app.waitFor("访问授权已失效或已撤销，请重新配对。");
     expect(app.storage()).toEqual({});
   }
 });

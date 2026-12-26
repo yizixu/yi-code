@@ -212,6 +212,8 @@
     try {
       if (window.chrome && window.chrome.webview && window.chrome.webview.postMessage) {
         window.chrome.webview.postMessage(JSON.stringify(payload));
+      } else if (window.webkit?.messageHandlers?.yiCode) {
+        window.webkit.messageHandlers.yiCode.postMessage(JSON.stringify(payload));
       }
     } catch (_) {}
   };

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -40,12 +41,13 @@ test('二维码轮换、到期、并发兑换和访问撤销', async t => {
   assert.deepEqual(attempts.map(res => res.status).sort(), [200, 401]);
   const { token } = await attempts.find(res => res.ok).json();
   assert.equal(await visit(token), 200);
-  now += 8 * 3600_000;
-  assert.equal(await visit(token), 401);
+  now += 30 * 24 * 3600_000;
+  assert.equal(await visit(token), 200);
   const manual = pairing.issueToken();
   assert.equal(await visit(manual), 200);
   const unused = pairing.generate();
   pairing.revoke();
+  assert.equal(await visit(token), 401);
   assert.equal(await visit(manual), 401);
   assert.equal((await exchange(unused.code)).status, 401);
   assert.equal((await fetch(`${base}/generate`, { method: 'POST' })).status, 401);
@@ -57,7 +59,7 @@ function authorizationFile(t) {
   return join(dir, 'mobile-authorizations.json');
 }
 
-test('重启恢复扫码和手动授权，保留原到期时间、授权范围及撤销结果', t => {
+test('重启恢复扫码和手动授权，保留授权范围、兼容旧格式并支持撤销', t => {
   let now = Date.now();
   const file = authorizationFile(t);
   const options = { file, origin: 'https://desktop.test', workspace: 'one', now: () => now };
@@ -70,17 +72,25 @@ test('重启恢复扫码和手动授权，保留原到期时间、授权范围�
   for (const value of [token, manual, code]) assert.ok(!saved.includes(value));
   assert.equal(createPairing({ ...options, workspace: undefined }).accepts(token), false);
   assert.equal(createPairing({ ...options, origin: 'https://other.test' }).accepts(token), false);
-  now += 3600_000;
+  now += 30 * 24 * 3600_000;
   const restarted = createPairing(options);
   assert.deepEqual(restarted.status(), { active: 2, expires: 0 });
   assert.throws(() => restarted.redeem(code), { status: 401 });
   assert.ok(restarted.accepts(token));
-  now += 7 * 3600_000 - 1000;
-  assert.equal(restarted.accepts(token), false);
-  assert.deepEqual(createPairing(options).status(), { active: 1, expires: 0 });
   assert.ok(restarted.accepts(manual));
   restarted.revoke();
+  assert.equal(createPairing(options).accepts(token), false);
   assert.equal(createPairing(options).accepts(manual), false);
+  const legacyToken = 'legacy-token';
+  const legacyDigest = createHash('sha256').update(legacyToken).digest('hex');
+  writeFileSync(file, JSON.stringify({
+    origin: options.origin,
+    workspace: options.workspace,
+    devices: [[legacyDigest, now - 1000]],
+  }));
+  const migrated = createPairing(options);
+  assert.deepEqual(migrated.status(), { active: 1, expires: 0 });
+  assert.ok(migrated.accepts(legacyToken));
   writeFileSync(file, '{');
   assert.equal(createPairing(options).status().active, 0);
 });

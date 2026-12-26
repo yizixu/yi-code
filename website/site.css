@@ -41,7 +41,7 @@ nav a:hover, footer a:hover, .controls button:hover, summary:hover { color: var(
 .button[href]:hover, .version:hover { transform: translateY(-2px); }
 .button[href]:active { transform: translateY(1px); }
 .button:not([href]) { opacity: .65; }
-.compact, .secondary, .version { border: 1px solid #ffffff50; backdrop-filter: blur(12px); }
+.compact, .version { border: 1px solid #ffffff50; backdrop-filter: blur(12px); }
 .compact { height: 40px; padding: 0 20px; font-size: 14px; border-radius: 10px; background: #d4dfff13; gap: 8px; }
 .compact:hover, .version:hover { background: #d4dfff30; }
 #menu { display: none; }
@@ -55,27 +55,26 @@ h1 { font-size: clamp(52px, 5.2vw, 88px); line-height: 1.2; font-weight: 700; le
 .primary { background: #fafbff; color: #101624; box-shadow: 0 4px 18px #030c2b2b; }
 .primary:hover { background: #e9edff; }
 .primary svg { width: 17px; height: 17px; }
-.secondary { background: #0816358c; box-shadow: inset 0 0 14px #bed3ff20; }
-.secondary:hover { background: #1b2d56d9; }
-.secondary svg { width: 16px; }
+#watch { display: inline-flex; align-items: center; margin-top: 14px; padding: 8px 14px; gap: 7px; font-size: 14px; background: #08163599; border-radius: 18px; }
+#watch:hover { background: #1b2d56; }
+#watch svg { width: 14px; }
 
 /* 交互演示 */
-#demo { margin-top: clamp(76px, 7.6vw, 146px); }
+#demo { margin-top: clamp(32px, 4vw, 96px); }
 .frame { background: #bfceff21; border-radius: 22px; padding: 8px; border: 1px solid #edf0ff52; box-shadow: 0 32px 85px #02071170; backdrop-filter: blur(18px); }
 .screens { position: relative; }
 #zoom { display: block; width: 100%; border-radius: 14px; overflow: hidden; cursor: zoom-in; }
 #zoom img { width: 100%; height: auto; aspect-ratio: 2078 / 1158; }
 #zoom img[hidden] { display: none; }
 /* 对齐实机截图顶部的三个会话标签 */
-.hotspots { position: absolute; display: flex; left: 21.8%; top: 7.7%; width: 28.6%; height: 4.6%; }
+.hotspots { position: absolute; display: flex; left: 21.6%; top: 7.6%; width: 30.5%; height: 4.6%; }
 .hotspots button { flex: 1; border-radius: 7px; }
-.hotspots button:hover { background-color: #ffffff10; }
+.hotspots button:hover { background-color: #535ee71a; }
 .controls { justify-content: center; gap: 26px; margin-top: 20px; font-size: 14px; }
 .controls button { min-height: 44px; display: flex; align-items: center; justify-content: center; gap: 5px; color: var(--muted); }
 .scenes { display: flex; gap: 4px; }
 .scenes button { padding: 0 16px; border-radius: 10px; }
 .scenes button[aria-pressed=true] { background: #8595ff24; color: #e1e6ff; }
-.providers img { filter: brightness(0) invert(1); }
 #viewer { max-width: 96vw; max-height: 96dvh; padding: 0; border: 0; background: transparent; }
 #viewer::backdrop { background: #030610ed; }
 #viewer form { display: flex; justify-content: end; }
@@ -91,11 +90,12 @@ h2 { font-size: clamp(30px, 3vw, 44px); letter-spacing: -.04em; }
 h3 { font-size: 21px; }
 .section p { color: var(--muted); line-height: 1.95; margin-top: 13px; }
 #features h2 { text-align: center; }
-.features { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6%; margin-top: 62px; }
+.features { display: grid; grid-template-columns: repeat(3, 1fr); gap: 48px 6%; margin-top: 62px; }
+article p { text-wrap: balance; }
 article svg { width: 31px; height: 31px; color: var(--warm); margin-bottom: 19px; }
-.providers { justify-content: space-evenly; margin-top: 60px; gap: 25px; color: #d8e0f0; font-size: 20px; font-weight: 600; }
+.providers { flex-wrap: wrap; justify-content: center; margin-top: 60px; gap: 22px 5%; color: #d8e0f0; font-size: 20px; font-weight: 600; }
 .providers span { gap: 10px; }
-.providers img { width: 26px; height: 26px; }
+.providers img, .providers svg { width: 26px; height: 26px; filter: brightness(0) invert(1); }
 .split { display: grid; grid-template-columns: 36% 1fr; border-top: 1px solid var(--line); gap: 6%; }
 .split > div { min-width: 0; }
 summary { display: flex; align-items: center; justify-content: space-between; min-height: 62px; font-weight: 500; font-size: 19px; }
@@ -105,10 +105,11 @@ details + details { border-top: 1px solid var(--line); }
 details p { padding-bottom: 24px; }
 #start p { margin-top: 0; }
 #release .button { margin: 24px 16px 18px 0; height: 48px; }
-time, #size, #checksum summary { font-size: 14px; color: var(--muted); font-weight: 400; }
+time, #size, #mac-size, #release summary { font-size: 14px; color: var(--muted); font-weight: 400; }
 time { margin-left: 10px; }
-#checksum { border-top: 1px solid var(--line); margin-top: 10px; }
-#hash { overflow-wrap: anywhere; }
+#release details { border-top: 1px solid var(--line); margin-top: 10px; }
+#release code { overflow-wrap: anywhere; }
+.mac-title { margin-top: 32px; }
 footer { border-top: 1px solid var(--line); justify-content: space-between; padding: 35px 0; color: var(--muted); font-size: 14px; }
 footer .brand { font-size: 19px; color: white; }
 footer img { width: 28px; height: 28px; }
@@ -117,8 +118,8 @@ footer img { width: 28px; height: 28px; }
   .sky { height: 660px; }
 }
 @media (max-width: 920px) {
-  .providers { font-size: 16px; }
-  .features { gap: 4%; }
+  .providers { font-size: 16px; column-gap: 3%; }
+  .features { column-gap: 4%; }
   .split { grid-template-columns: 28% 1fr; }
   nav { gap: 18px; font-size: 14px; }
   .hero p { font-size: 16px; }
@@ -150,20 +151,22 @@ footer img { width: 28px; height: 28px; }
   .features { margin-top: 38px; }
   article svg { float: left; margin: 2px 12px 0 0; width: 22px; height: 22px; }
   .section p { font-size: 15px; margin-top: 8px; }
-  .providers { display: grid; grid-template-columns: auto auto; margin-top: 38px; }
+  .providers { margin-top: 38px; column-gap: 20px; }
+  .providers span { gap: 7px; }
+  .providers img, .providers svg { width: 21px; height: 21px; }
   h3, summary { font-size: 18px; }
   .split { gap: 18px; }
-  #size { display: block; }
+  #size, #mac-size { display: block; }
 }
 @media (max-width: 480px) {
   .sky { background-position: center, 80% center; }
   .version { font-size: 12px; }
   .hero p { max-width: 18em; font-size: 15px; }
-  .actions .button { padding-inline: 12px; }
-  #demo { margin-top: 90px; }
+  #demo { margin-top: 42px; }
+  .actions .button { padding-inline: 9px; font-size: 13px; gap: 5px; }
 }
 @media (max-width: 365px) {
-  .actions .button { font-size: 12px; }
+  .actions .button { font-size: 12px; padding-inline: 6px; }
 }
 @media (prefers-reduced-motion: reduce) {
   html { scroll-behavior: auto; }

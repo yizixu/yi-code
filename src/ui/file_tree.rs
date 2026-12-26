@@ -7,7 +7,10 @@ use gpui::component::{
     menu::{ContextMenuExt, PopupMenu},
     scroll::{ScrollableElement, ScrollableMask},
 };
-use std::{collections::HashMap, fs, ops::Range, os::windows::fs::MetadataExt, path::Path};
+#[cfg(windows)]
+use std::os::windows::fs::MetadataExt;
+use std::{collections::HashMap, fs, ops::Range, path::Path};
+#[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
 #[derive(Clone)]
@@ -61,6 +64,7 @@ pub(super) struct FileTree {
     directories: HashMap<Arc<Path>, Directory>,
     expanded: HashSet<Arc<Path>>,
     pub(super) panel_expanded: bool,
+    panel_visible: bool,
     rows: Vec<(usize, FileRow)>,
     scroll: UniformListScrollHandle,
     tab_scroll: ScrollHandle,
@@ -84,6 +88,7 @@ impl FileTree {
             directories: HashMap::new(),
             expanded: HashSet::new(),
             panel_expanded: false,
+            panel_visible: true,
             rows: Vec::new(),
             scroll: UniformListScrollHandle::default(),
             tab_scroll: ScrollHandle::new(),
@@ -124,16 +129,15 @@ impl FileTree {
             .filter(|dir| same_file_path(dir, &path) || dir.starts_with(&path))
             .cloned()
             .collect();
-        if let Some(parent) = path.parent() {
-            if let Some(parent_key) = self
+        if let Some(parent) = path.parent()
+            && let Some(parent_key) = self
                 .directories
                 .keys()
                 .find(|dir| same_file_path(dir, parent))
                 .cloned()
-                && !to_reload.iter().any(|p| same_file_path(p, &parent_key))
-            {
-                to_reload.push(parent_key);
-            }
+            && !to_reload.iter().any(|p| same_file_path(p, &parent_key))
+        {
+            to_reload.push(parent_key);
         }
         if to_reload.is_empty() {
             self.load(self.root.clone(), cx);
@@ -142,10 +146,52 @@ impl FileTree {
         for dir in to_reload {
             self.load(dir, cx);
         }
+        for tab in &self.previews {
+            if path_in_directory(&tab.path, &path) {
+                tab.preview.update(cx, |preview, cx| {
+                    if !preview.is_dirty() {
+                        preview.refresh(cx);
+                    }
+                });
+            }
+        }
     }
 
     pub(super) fn request_tab_reveal(&mut self) {
         self.tab_reveal_epoch = self.tab_reveal_epoch.wrapping_add(1);
+    }
+
+    fn sync_preview_watchers(&self, cx: &mut Context<Self>) {
+        let active_id = if self.panel_visible {
+            self.active_preview
+        } else {
+            None
+        };
+        for tab in &self.previews {
+            let active = active_id == Some(tab.id);
+            tab.preview
+                .update(cx, |preview, cx| preview.set_watch_active(active, cx));
+        }
+    }
+
+    pub(super) fn check_active_preview(&self, cx: &mut Context<Self>) {
+        if let Some(active_id) = self.active_preview
+            && let Some(tab) = self.previews.iter().find(|tab| tab.id == active_id)
+        {
+            tab.preview
+                .update(cx, |preview, cx| preview.check_for_changes(true, cx));
+        }
+    }
+
+    pub(super) fn set_panel_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        self.panel_visible = visible;
+        if !visible {
+            self.pause_all_media(cx);
+        }
+        self.sync_preview_watchers(cx);
+        if visible {
+            self.check_active_preview(cx);
+        }
     }
 
     pub(super) fn pause_all_media(&self, cx: &mut Context<Self>) {
@@ -176,13 +222,16 @@ impl FileTree {
             .iter()
             .find(|tab| same_file_path(&tab.path, &path))
         {
+            let preview = existing.preview.clone();
             self.active_preview = Some(existing.id);
             self.pause_inactive_media(cx);
-            if let Some(line) = line {
-                existing
-                    .preview
-                    .update(cx, |preview, cx| preview.reveal_line(line, cx));
-            }
+            self.sync_preview_watchers(cx);
+            preview.update(cx, |preview, cx| {
+                if let Some(line) = line {
+                    preview.reveal_line(line, cx);
+                }
+                preview.check_for_changes(true, cx);
+            });
             self.request_tab_reveal();
             cx.notify();
             return;
@@ -207,15 +256,20 @@ impl FileTree {
         self.previews.push(PreviewTab { id, path, preview });
         self.active_preview = Some(id);
         self.pause_inactive_media(cx);
+        self.sync_preview_watchers(cx);
         self.request_tab_reveal();
         cx.notify();
     }
 
     fn select_preview_tab(&mut self, id: u64, cx: &mut Context<Self>) {
         if let Some(tab) = self.previews.iter().find(|tab| tab.id == id) {
+            let path = tab.path.clone();
+            let preview = tab.preview.clone();
             self.active_preview = Some(id);
-            self.last_selected = Some(tab.path.clone());
+            self.last_selected = Some(path);
             self.pause_inactive_media(cx);
+            self.sync_preview_watchers(cx);
+            preview.update(cx, |preview, cx| preview.check_for_changes(true, cx));
             self.request_tab_reveal();
             cx.notify();
         }
@@ -225,6 +279,7 @@ impl FileTree {
         if self.active_preview.is_some() {
             self.active_preview = None;
             self.pause_all_media(cx);
+            self.sync_preview_watchers(cx);
             cx.notify();
         }
     }
@@ -233,8 +288,9 @@ impl FileTree {
         let Some(index) = self.previews.iter().position(|tab| tab.id == id) else {
             return;
         };
+        let was_active = self.active_preview == Some(id);
         self.previews.remove(index);
-        if self.active_preview == Some(id) {
+        if was_active {
             self.active_preview = next_tab_after_close(&self.previews, index);
             if let Some(active_id) = self.active_preview
                 && let Some(tab) = self.previews.iter().find(|tab| tab.id == active_id)
@@ -248,6 +304,10 @@ impl FileTree {
         } else {
             self.request_tab_reveal();
         }
+        self.sync_preview_watchers(cx);
+        if was_active {
+            self.check_active_preview(cx);
+        }
         cx.notify();
     }
 
@@ -255,6 +315,7 @@ impl FileTree {
         if self.previews.len() <= 1 {
             return;
         }
+        let prev_active = self.active_preview;
         self.previews.retain(|tab| tab.id == keep_id);
         if let Some(tab) = self.previews.first() {
             self.active_preview = Some(tab.id);
@@ -262,6 +323,10 @@ impl FileTree {
             self.request_tab_reveal();
         } else {
             self.active_preview = None;
+        }
+        self.sync_preview_watchers(cx);
+        if prev_active != self.active_preview {
+            self.check_active_preview(cx);
         }
         cx.notify();
     }
@@ -523,8 +588,6 @@ impl FileTree {
             .flex_shrink_0()
             .gap_1p5()
             .px_3()
-            .rounded_t(PANE_RADIUS - px(1.))
-            .bg(cx.theme().secondary)
             .border_b_1()
             .border_color(surfaces.line)
             .on_children_prepainted(cx.processor(move |tree, _, window, cx| {
@@ -647,6 +710,7 @@ impl FileTree {
             )
             .when_some(active_tab, |r, tab| {
                 let path = tab.path.clone();
+                let preview = tab.preview.downgrade();
                 r.children(FilePreview::save_buttons(&tab.preview, cx))
                     .children(FilePreview::view_mode_button(&tab.preview, cx))
                     .child(
@@ -660,6 +724,18 @@ impl FileTree {
                             .tooltip("文件操作")
                             .accessibility_label("文件操作")
                             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                                let preview = preview.clone();
+                                let menu = menu
+                                    .item(
+                                        PopupMenuItem::new("重新加载")
+                                            .icon(gpui::assets::IconName::RotateCcw)
+                                            .on_click(move |_, _, cx| {
+                                                let _ = preview.update(cx, |view, cx| {
+                                                    view.revert(cx);
+                                                });
+                                            }),
+                                    )
+                                    .separator();
                                 file_menu(menu, &path)
                             }),
                     )
@@ -885,24 +961,20 @@ impl FileTree {
                     }
                 }
             }));
-        container.child(
-            div()
-                .id(menu_id)
-                .size_full()
-                .child(button)
-                .context_menu(move |menu, _, _| {
-                    if is_dir {
-                        folder_menu(
-                            menu,
-                            &path,
-                            directory.then_some(expanded),
-                            Some(tree_handle.clone()),
-                        )
-                    } else {
-                        file_menu(menu, &path)
-                    }
-                }),
-        )
+        container.child(div().id(menu_id).size_full().child(button).context_menu(
+            move |menu, _, _| {
+                if is_dir {
+                    folder_menu(
+                        menu,
+                        &path,
+                        directory.then_some(expanded),
+                        Some(tree_handle.clone()),
+                    )
+                } else {
+                    file_menu(menu, &path)
+                }
+            },
+        ))
     }
 }
 
@@ -917,17 +989,21 @@ pub(super) fn folder_menu(
             let toggle_tree = tree.clone();
             let toggle_path = path.clone();
             menu = menu.item(
-                PopupMenuItem::new(if expanded { "折叠文件夹" } else { "展开文件夹" })
-                    .icon(if expanded {
-                        IconName::ChevronDown
-                    } else {
-                        IconName::ChevronRight
-                    })
-                    .on_click(move |_, _, cx| {
-                        let _ = toggle_tree.update(cx, |tree, cx| {
-                            tree.toggle(toggle_path.clone(), cx);
-                        });
-                    }),
+                PopupMenuItem::new(if expanded {
+                    "折叠文件夹"
+                } else {
+                    "展开文件夹"
+                })
+                .icon(if expanded {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
+                .on_click(move |_, _, cx| {
+                    let _ = toggle_tree.update(cx, |tree, cx| {
+                        tree.toggle(toggle_path.clone(), cx);
+                    });
+                }),
             );
         }
         let refresh_path = path.clone();
@@ -956,19 +1032,21 @@ pub(super) fn folder_menu(
                         .spawn(async move { file_preview::clipboard_file(&path) });
                     let copy = window.spawn(cx, async move |cx| {
                         let result = read.await;
-                        let _ = cx.update(|_, cx| match result.and_then(|payload| {
-                            file_preview::write_clipboard_payload(payload, cx)
-                        }) {
-                            Ok(()) => notices::push_global_notice(
-                                notices::NoticeLevel::Success,
-                                "已复制文件夹到剪贴板",
-                                cx,
-                            ),
-                            Err(err) => notices::push_global_notice(
-                                notices::NoticeLevel::Error,
-                                format!("无法复制文件夹（{err:#}）"),
-                                cx,
-                            ),
+                        let _ = cx.update(|_, cx| {
+                            match result.and_then(|payload| {
+                                file_preview::write_clipboard_payload(payload, cx)
+                            }) {
+                                Ok(()) => notices::push_global_notice(
+                                    notices::NoticeLevel::Success,
+                                    "已复制文件夹到剪贴板",
+                                    cx,
+                                ),
+                                Err(err) => notices::push_global_notice(
+                                    notices::NoticeLevel::Error,
+                                    format!("无法复制文件夹（{err:#}）"),
+                                    cx,
+                                ),
+                            }
                         });
                     });
                     cx.default_global::<PendingFileCopy>().0 = Some(copy);
@@ -1128,13 +1206,12 @@ fn path_tooltip(path: &Path) -> impl Fn(&mut Window, &mut App) -> AnyView + use<
     move |window, cx| Tooltip::new(path.clone()).build(window, cx)
 }
 
+#[cfg(windows)]
 pub(super) fn file_name_sort_key(name: &str) -> Vec<u8> {
     use windows::{
         Win32::{
             Foundation::LPARAM,
-            Globalization::{
-                LCMAP_SORTKEY, LCMapStringEx, NORM_IGNORECASE, SORT_DIGITSASNUMBERS,
-            },
+            Globalization::{LCMAP_SORTKEY, LCMapStringEx, NORM_IGNORECASE, SORT_DIGITSASNUMBERS},
         },
         core::PCWSTR,
     };
@@ -1173,6 +1250,11 @@ pub(super) fn file_name_sort_key(name: &str) -> Vec<u8> {
     unsafe { std::slice::from_raw_parts(dest.as_ptr().cast::<u8>(), written as usize) }.to_vec()
 }
 
+#[cfg(unix)]
+pub(super) fn file_name_sort_key(name: &str) -> Vec<u8> {
+    name.to_lowercase().into_bytes()
+}
+
 fn read_entries(path: &Path) -> std::io::Result<Vec<Entry>> {
     let mut entries = Vec::new();
     for entry in fs::read_dir(path)? {
@@ -1180,6 +1262,9 @@ fn read_entries(path: &Path) -> std::io::Result<Vec<Entry>> {
         let metadata = entry.metadata()?;
         let is_dir = metadata.is_dir();
         // 目录链接仍然显示，展开时只遍历真实目录。
+        #[cfg(unix)]
+        let directory = is_dir && !metadata.is_symlink();
+        #[cfg(windows)]
         let directory = is_dir && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0;
         let name = entry.file_name().to_string_lossy().into_owned();
         let sort_key = file_name_sort_key(&name);
@@ -1214,6 +1299,11 @@ fn same_file_path(a: &Path, b: &Path) -> bool {
     } else {
         a_norm == b_norm
     }
+}
+
+fn path_in_directory(path: &Path, dir: &Path) -> bool {
+    path.ancestors()
+        .any(|ancestor| same_file_path(ancestor, dir))
 }
 
 fn next_tab_after_close(remaining: &[PreviewTab], closed_index: usize) -> Option<u64> {
@@ -1355,7 +1445,11 @@ mod tests {
                 let expected = unsafe {
                     StrCmpLogicalW(PCWSTR(a_wide.as_ptr()), PCWSTR(b_wide.as_ptr())).cmp(&0)
                 };
-                assert_eq!(a_key.cmp(&b_key), expected, "mismatch comparing {a:?} vs {b:?}");
+                assert_eq!(
+                    a_key.cmp(&b_key),
+                    expected,
+                    "mismatch comparing {a:?} vs {b:?}"
+                );
             }
         }
     }
@@ -1426,7 +1520,9 @@ mod tests {
         cx.update(|_, cx| {
             let payload = file_preview::clipboard_contents(&video).unwrap();
             file_preview::write_clipboard_payload(payload, cx).unwrap();
-            let item = cx.read_from_clipboard().expect("clipboard should have video file");
+            let item = cx
+                .read_from_clipboard()
+                .expect("clipboard should have video file");
             let paths = item.entries().iter().find_map(|entry| match entry {
                 ClipboardEntry::ExternalPaths(paths) => Some(paths.paths()),
                 _ => None,
@@ -1434,6 +1530,90 @@ mod tests {
             let paths = paths.expect("expected ExternalPaths entry for video file");
             assert_eq!(paths.len(), 1);
             assert!(same_file_path(&paths[0], &video));
+        });
+    }
+
+    #[gpui::test]
+    fn reopening_switching_and_showing_preview_reloads_modified_files(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui::init(cx);
+            crate::ui::init(cx);
+        });
+        let root = tempfile::tempdir().unwrap();
+        let file_a = root.path().join("a.txt");
+        let file_b = root.path().join("b.txt");
+        fs::write(&file_a, "v1").unwrap();
+        fs::write(&file_b, "b1").unwrap();
+
+        let (tree, cx): (_, &mut VisualTestContext) =
+            cx.add_window_view(|_, cx| FileTree::new(root.path().to_path_buf(), cx));
+        cx.run_until_parked();
+
+        // Open a.txt and verify initial content.
+        tree.update(cx, |tree, cx| {
+            tree.open_preview(file_a.clone().into(), None, cx);
+        });
+        cx.run_until_parked();
+
+        let (a_id, a_preview) = tree.read_with(cx, |tree, cx| {
+            let tab = &tree.previews[0];
+            assert_eq!(tab.preview.read(cx).loaded_text(), Some("v1"));
+            (tab.id, tab.preview.clone())
+        });
+
+        // Modify a.txt in place (same byte length) and re-open it via open_preview.
+        fs::write(&file_a, "v2").unwrap();
+        tree.update(cx, |tree, cx| {
+            tree.open_preview(file_a.clone().into(), None, cx);
+        });
+        cx.run_until_parked();
+        a_preview.read_with(cx, |preview, _| {
+            assert_eq!(preview.loaded_text(), Some("v2"));
+        });
+
+        // Open b.txt, modify a.txt while inactive, then switch back to a.txt tab.
+        tree.update(cx, |tree, cx| {
+            tree.open_preview(file_b.clone().into(), None, cx);
+        });
+        cx.run_until_parked();
+        fs::write(&file_a, "v3-updated").unwrap();
+        tree.update(cx, |tree, cx| {
+            tree.select_preview_tab(a_id, cx);
+        });
+        cx.run_until_parked();
+        a_preview.read_with(cx, |preview, _| {
+            assert_eq!(preview.loaded_text(), Some("v3-updated"));
+        });
+
+        // Hide the Files panel, modify a.txt, then show the panel again.
+        tree.update(cx, |tree, cx| tree.set_panel_visible(false, cx));
+        fs::write(&file_a, "v4-after-panel").unwrap();
+        tree.update(cx, |tree, cx| tree.set_panel_visible(true, cx));
+        cx.run_until_parked();
+        a_preview.read_with(cx, |preview, _| {
+            assert_eq!(preview.loaded_text(), Some("v4-after-panel"));
+        });
+
+        // Dirty edits are preserved and flagged instead of silently overwritten.
+        a_preview.update(cx, |preview, _| preview.set_dirty_for_test(true));
+        fs::write(&file_a, "v5-external").unwrap();
+        a_preview.update(cx, |preview, cx| preview.check_for_changes(true, cx));
+        cx.run_until_parked();
+        a_preview.read_with(cx, |preview, _| {
+            assert!(preview.is_dirty());
+            assert!(preview.is_externally_modified());
+            assert_eq!(preview.loaded_text(), Some("v4-after-panel"));
+        });
+
+        // Explicit revert reloads the external file and clears the warning flag.
+        a_preview.update(cx, |preview, cx| preview.revert(cx));
+        cx.run_until_parked();
+        a_preview.read_with(cx, |preview, _| {
+            assert!(!preview.is_dirty());
+            assert!(!preview.is_externally_modified());
+            assert_eq!(preview.loaded_text(), Some("v5-external"));
         });
     }
 }

@@ -64,6 +64,8 @@ impl PdfObj {
     }
 }
 
+type PageEntry = (ObjId, [f64; 4], Option<HashMap<String, PdfObj>>);
+
 struct PdfDoc {
     objects: HashMap<ObjId, PdfObj>,
 }
@@ -195,7 +197,7 @@ impl PdfDoc {
             .map(|_| out)
     }
 
-    fn page_ids(&self) -> Vec<(ObjId, [f64; 4], Option<HashMap<String, PdfObj>>)> {
+    fn page_ids(&self) -> Vec<PageEntry> {
         let catalog = self.objects.values().find(|obj| {
             obj.as_dict()
                 .and_then(|d| d.get("Type"))
@@ -220,7 +222,7 @@ impl PdfDoc {
         id: ObjId,
         inherited_box: Option<[f64; 4]>,
         inherited_res: Option<HashMap<String, PdfObj>>,
-        out: &mut Vec<(ObjId, [f64; 4], Option<HashMap<String, PdfObj>>)>,
+        out: &mut Vec<PageEntry>,
         depth: usize,
     ) {
         if depth > 32 {
@@ -397,8 +399,7 @@ fn read_font_descriptor(
         .get("Descent")
         .and_then(|v| doc.resolve(v))
         .and_then(PdfObj::as_f64)
-        && d < -10.0
-        && d >= -800.0
+        && (-800.0..-10.0).contains(&d)
     {
         *descent = d;
     }
@@ -591,10 +592,12 @@ fn decode_utf16be(bytes: &[u8]) -> String {
     if slice.len() == 1 {
         return (slice[0] as char).to_string();
     }
-    let units: Vec<u16> = slice
-        .chunks_exact(2)
-        .map(|c| u16::from_be_bytes([c[0], c[1]]))
-        .collect();
+    let units = slice
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(u16::from_be_bytes);
     char::decode_utf16(units)
         .filter_map(Result::ok)
         .filter(|&c| c != '\u{0000}' && c != '\u{FEFF}' && c != '\u{00AD}' && c != '\u{FFFC}')
@@ -978,8 +981,11 @@ impl<'a> PageExtractor<'a> {
 
         let codes: Vec<u16> = if font.two_byte {
             bytes
-                .chunks_exact(2)
-                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(u16::from_be_bytes)
                 .collect()
         } else {
             bytes.iter().map(|&b| u16::from(b)).collect()

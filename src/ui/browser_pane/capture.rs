@@ -119,7 +119,7 @@ struct AnnotationEnvelope {
 pub(super) enum AnnotationMessage {
     Cancel,
     Submit {
-        payload: AnnotationPayload,
+        payload: Box<AnnotationPayload>,
         screenshot_rect: Option<CssRect>,
         target_rects: Vec<CssRect>,
         device_pixel_ratio: f64,
@@ -136,7 +136,7 @@ pub(super) fn parse_annotation_message(raw: &str) -> Option<AnnotationMessage> {
     match env.action.as_str() {
         "cancel" => Some(AnnotationMessage::Cancel),
         "submit" => Some(AnnotationMessage::Submit {
-            payload: env.payload?,
+            payload: Box::new(env.payload?),
             screenshot_rect: env.screenshot_rect,
             target_rects: env.target_rects,
             device_pixel_ratio: env.device_pixel_ratio,
@@ -453,9 +453,6 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.cli_host {
-            return;
-        }
         if !self.panels.open || self.active_side_tab() != Some(SideTab::Browser) {
             self.click(Click::SideTab(SideTab::Browser), window, cx);
         }

@@ -3,11 +3,13 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, TimeZone, Timelike};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
-    io::Write,
+    collections::{BTreeSet, VecDeque},
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
+
+mod dispatch;
+pub use dispatch::{Action, Catalog, Delivery, PendingRun, SessionInfo};
 
 const FILE_NAME: &str = "schedules.json";
 pub const MAX_NAME_CHARS: usize = 80;
@@ -287,9 +289,7 @@ impl ScheduledTask {
         }
         let next = self.trigger.next_after(now)?;
         self.next_run_at = next.map(|dt| dt.to_rfc3339());
-        if self.next_run_at.is_none() && matches!(self.trigger, ScheduleTrigger::Once { .. }) {
-            self.enabled = false;
-        }
+        ensure!(self.next_run_at.is_some(), "该计划没有可用的下次执行时间");
         Ok(())
     }
 }
@@ -311,11 +311,27 @@ struct ScheduleFile {
     version: u32,
     #[serde(default)]
     tasks: Vec<ScheduledTask>,
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    pending: VecDeque<PendingRun>,
 }
 
-#[derive(Clone, Debug, Default)]
+impl ScheduleFile {
+    fn next_due(&self) -> Option<DateTime<Local>> {
+        self.tasks
+            .iter()
+            .filter_map(|task| task.next_run_at.as_deref())
+            .filter_map(|at| parse_local_datetime(at).ok())
+            .min()
+    }
+}
+
 pub struct ScheduleStore {
-    tasks: Vec<ScheduledTask>,
+    dir: PathBuf,
+    file: ScheduleFile,
+    load_error: Option<String>,
+    first_poll: Option<DateTime<Local>>,
+    pending_run_save: bool,
+    next_due: Option<DateTime<Local>>,
 }
 
 impl ScheduleStore {
@@ -323,44 +339,63 @@ impl ScheduleStore {
         dir.join(FILE_NAME)
     }
 
-    pub fn load(dir: &Path) -> Result<Self> {
+    pub fn load(dir: &Path) -> Self {
         let path = Self::file_path(dir);
-        if !path.exists() {
-            return Ok(Self::default());
+        let loaded = match path.try_exists() {
+            Ok(true) => crate::storage::read_json(&path),
+            Ok(false) => Ok(ScheduleFile::default()),
+            Err(err) => Err(err.into()),
+        };
+        let (file, load_error) = match loaded {
+            Ok(file) => (file, None),
+            Err(err) => (
+                ScheduleFile::default(),
+                Some(format!("读取定时任务文件失败：{}：{err:#}", path.display())),
+            ),
+        };
+        Self {
+            dir: dir.to_owned(),
+            next_due: file.next_due(),
+            file,
+            load_error,
+            first_poll: None,
+            pending_run_save: false,
         }
-        let file: ScheduleFile = crate::command::read_json(&path)
-            .with_context(|| format!("读取定时任务文件失败：{}", path.display()))?;
-        Ok(Self { tasks: file.tasks })
     }
 
-    pub fn save(&self, dir: &Path) -> Result<()> {
-        std::fs::create_dir_all(dir)
-            .with_context(|| format!("创建数据目录失败：{}", dir.display()))?;
-        let file = ScheduleFile {
-            version: 1,
-            tasks: self.tasks.clone(),
-        };
-        let bytes = serde_json::to_vec_pretty(&file).context("序列化定时任务失败")?;
-        let mut temp = tempfile::NamedTempFile::new_in(dir)
-            .with_context(|| format!("创建临时定时任务文件失败：{}", dir.display()))?;
-        temp.write_all(&bytes)?;
-        temp.as_file().sync_all()?;
-        temp.persist(Self::file_path(dir))
-            .map_err(|err| err.error)
-            .context("保存定时任务文件失败")?;
+    pub fn ensure_loaded(&self) -> Result<()> {
+        if let Some(error) = &self.load_error {
+            bail!("{error}");
+        }
+        Ok(())
+    }
+
+    fn save(&self, file: &ScheduleFile) -> Result<()> {
+        self.ensure_loaded()?;
+        std::fs::create_dir_all(&self.dir)
+            .with_context(|| format!("创建数据目录失败：{}", self.dir.display()))?;
+        crate::storage::save_json(&self.dir, FILE_NAME, file).context("保存定时任务文件失败")
+    }
+
+    fn commit(&mut self, mut next: ScheduleFile) -> Result<()> {
+        next.version = 1;
+        self.save(&next)?;
+        self.next_due = next.next_due();
+        self.file = next;
+        self.pending_run_save = false;
         Ok(())
     }
 
     pub fn tasks(&self) -> &[ScheduledTask] {
-        &self.tasks
+        &self.file.tasks
     }
 
     pub fn get(&self, id: Uuid) -> Option<&ScheduledTask> {
-        self.tasks.iter().find(|t| t.id == id)
+        self.tasks().iter().find(|t| t.id == id)
     }
 
     pub fn has_recent_failure(&self) -> bool {
-        self.tasks.iter().any(ScheduledTask::last_failed)
+        self.tasks().iter().any(ScheduledTask::last_failed)
     }
 
     pub fn upsert(&mut self, draft: ScheduleDraft, now: DateTime<Local>) -> Result<ScheduledTask> {
@@ -384,8 +419,9 @@ impl ScheduleStore {
         }
 
         let now_str = now.to_rfc3339();
-        if let Some(id) = draft.id {
-            let existing = self
+        let mut next = self.file.clone();
+        let saved = if let Some(id) = draft.id {
+            let existing = next
                 .tasks
                 .iter_mut()
                 .find(|t| t.id == id)
@@ -402,7 +438,7 @@ impl ScheduleStore {
                 existing.last_session_id = None;
             }
             existing.recompute_next(now)?;
-            Ok(existing.clone())
+            existing.clone()
         } else {
             let mut task = ScheduledTask {
                 id: Uuid::new_v4(),
@@ -420,9 +456,11 @@ impl ScheduleStore {
                 runs: Vec::new(),
             };
             task.recompute_next(now)?;
-            self.tasks.insert(0, task.clone());
-            Ok(task)
-        }
+            next.tasks.insert(0, task.clone());
+            task
+        };
+        self.commit(next)?;
+        Ok(saved)
     }
 
     pub fn set_enabled(
@@ -431,7 +469,8 @@ impl ScheduleStore {
         enabled: bool,
         now: DateTime<Local>,
     ) -> Result<ScheduledTask> {
-        let task = self
+        let mut next = self.file.clone();
+        let task = next
             .tasks
             .iter_mut()
             .find(|t| t.id == id)
@@ -445,101 +484,147 @@ impl ScheduleStore {
         task.enabled = enabled;
         task.updated_at = now.to_rfc3339();
         task.recompute_next(now)?;
-        Ok(task.clone())
+        let saved = task.clone();
+        self.commit(next)?;
+        Ok(saved)
     }
 
     pub fn delete(&mut self, id: Uuid) -> Result<ScheduledTask> {
         let index = self
-            .tasks
+            .tasks()
             .iter()
             .position(|t| t.id == id)
             .with_context(|| format!("找不到定时任务 {id}"))?;
-        Ok(self.tasks.remove(index))
+        let mut next = self.file.clone();
+        let removed = next.tasks.remove(index);
+        next.pending.retain(|run| run.task_id != id);
+        self.commit(next)?;
+        Ok(removed)
     }
 
-    /// Reconcile schedules on app startup:
-    /// - Enabled tasks with missing `next_run_at` get computed.
-    /// - Enabled tasks whose `next_run_at <= now`:
-    ///   - If `catch_up` is true, trigger once and advance `next_run_at` past `now`.
-    ///   - If `catch_up` is false, skip missed slots (no storm) and advance `next_run_at` past `now`.
-    ///
-    /// Returns `(changed, catch_up_task_ids)`.
-    pub fn reconcile_on_startup(&mut self, now: DateTime<Local>) -> (bool, Vec<Uuid>) {
-        let mut changed = false;
-        let mut to_run = Vec::new();
-        for task in &mut self.tasks {
-            if !task.enabled {
-                if task.next_run_at.is_some() {
-                    task.next_run_at = None;
-                    changed = true;
-                }
+    pub fn enqueue_manual(&mut self, id: Uuid, now: DateTime<Local>) -> Result<Uuid> {
+        let task = self
+            .get(id)
+            .with_context(|| format!("找不到定时任务 {id}"))?;
+        let run = PendingRun::new(task, RunSource::Manual, now);
+        let id = run.id;
+        let mut next = self.file.clone();
+        next.pending.push_back(run);
+        self.commit(next)?;
+        Ok(id)
+    }
+
+    pub fn pending(&self) -> Option<&PendingRun> {
+        self.file.pending.front()
+    }
+
+    pub fn is_pending(&self, id: Uuid) -> bool {
+        self.file.pending.iter().any(|run| run.id == id)
+    }
+
+    /// 宿主在计划变更后重置计时器，长时间等待时定期校正系统时钟。
+    pub fn wake_after(&self, now: DateTime<Local>) -> Option<std::time::Duration> {
+        if self.pending_run_save || self.pending().is_some() {
+            return Some(std::time::Duration::from_secs(1));
+        }
+        self.next_due.map(|due| {
+            (due - now)
+                .to_std()
+                .unwrap_or_default()
+                .min(std::time::Duration::from_secs(60))
+        })
+    }
+
+    /// 和下次触发时间一起提交待执行项。首次轮询只补跑允许补跑的任务。
+    pub fn poll(&mut self, now: DateTime<Local>) -> Result<Vec<Uuid>> {
+        // 写入失败后重试时，仍以第一次轮询为界判断哪些任务属于补跑。
+        self.ensure_loaded()?;
+        let startup = self.first_poll.is_none();
+        let first_poll = *self.first_poll.get_or_insert(now);
+        if self.pending_run_save {
+            self.flush_runs()?;
+        }
+        if !startup && self.next_due.is_none_or(|at| at > now) {
+            return Ok(Vec::new());
+        }
+        let mut next = None;
+        let mut due_ids = Vec::new();
+        for (index, task) in self.tasks().iter().enumerate() {
+            if !task.enabled && task.next_run_at.is_none() {
                 continue;
             }
             let due = task
                 .next_run_at
                 .as_deref()
                 .and_then(|s| parse_local_datetime(s).ok());
-            match due {
-                Some(dt) if dt <= now => {
-                    changed = true;
-                    if task.catch_up {
-                        to_run.push(task.id);
-                        task.last_run_at = Some(now.to_rfc3339());
-                    }
-                    advance_after_fire(task, now);
-                }
-                None => {
-                    changed = true;
-                    advance_after_fire(task, now);
-                }
-                Some(_) => {}
+            if task.enabled && due.is_some_and(|at| at > now) {
+                continue;
             }
-        }
-        (changed, to_run)
-    }
-
-    /// Advance all due enabled tasks at `now` and return their IDs to execute.
-    pub fn take_due(&mut self, now: DateTime<Local>) -> Vec<Uuid> {
-        let mut due_ids = Vec::new();
-        for task in &mut self.tasks {
+            // 只有需要更新时才复制任务列表。
+            let file = next.get_or_insert_with(|| self.file.clone());
+            let task = &mut file.tasks[index];
             if !task.enabled {
+                task.next_run_at = None;
                 continue;
             }
-            let Some(next) = task
-                .next_run_at
-                .as_deref()
-                .and_then(|s| parse_local_datetime(s).ok())
-            else {
-                advance_after_fire(task, now);
-                continue;
-            };
-            if next <= now {
+            if due.is_some_and(|at| at > first_poll || task.catch_up) {
                 due_ids.push(task.id);
-                task.last_run_at = Some(now.to_rfc3339());
-                advance_after_fire(task, now);
+                file.pending
+                    .push_back(PendingRun::new(task, RunSource::Scheduled, now));
             }
+            advance_after_fire(task, now);
         }
-        due_ids
+        if let Some(file) = next {
+            self.commit(file)?;
+        }
+        Ok(due_ids)
     }
 
-    pub fn record_run(
-        &mut self,
-        id: Uuid,
-        run: ScheduleRun,
-        update_last_session: Option<String>,
-    ) -> bool {
-        let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) else {
-            return false;
-        };
-        task.last_run_at = Some(run.started_at.clone());
-        if let Some(slug) = update_last_session {
-            task.last_session_id = Some(slug);
+    fn flush_runs(&mut self) -> Result<()> {
+        self.save(&self.file)?;
+        self.pending_run_save = false;
+        Ok(())
+    }
+
+    /// 先成功保存执行记录，再允许清除消息队列中的分发回执。
+    pub fn reconcile(&self, queues: &mut crate::MessageQueues) -> Result<()> {
+        self.ensure_loaded()?;
+        if !self.pending_run_save {
+            queues.retain_scheduled(|id| self.is_pending(id))?;
         }
-        task.runs.insert(0, run);
+        Ok(())
+    }
+
+    pub fn complete(&mut self, run_id: Uuid, outcome: Result<Delivery>) -> Result<ScheduleRun> {
+        let pending = self.pending().context("没有待执行的定时任务")?;
+        ensure!(pending.id == run_id, "定时任务执行顺序不匹配");
+        let task_id = pending.task_id;
+        let run = pending.finish(outcome);
+        let task = self
+            .file
+            .tasks
+            .iter_mut()
+            .find(|t| t.id == task_id)
+            .with_context(|| format!("找不到定时任务 {task_id}"))?;
+        let pending = self.file.pending.pop_front().expect("checked front");
+        task.last_run_at = Some(run.started_at.clone());
+        if task.target == pending.target
+            && matches!(
+                task.target,
+                ScheduleTarget::Agent { .. } | ScheduleTarget::Bot { .. }
+            )
+            && let Some(slug) = &run.session_id
+        {
+            task.last_session_id = Some(slug.clone());
+        }
+        task.runs.insert(0, run.clone());
         if task.runs.len() > MAX_RUN_HISTORY {
             task.runs.truncate(MAX_RUN_HISTORY);
         }
-        true
+        // 分发已经发生，落盘失败时保留执行记录，下一次轮询只补写记录。
+        self.pending_run_save = true;
+        self.flush_runs().context("执行记录写入失败，将自动补写")?;
+        Ok(run)
     }
 }
 
@@ -550,9 +635,7 @@ fn advance_after_fire(task: &mut ScheduledTask, now: DateTime<Local>) {
         }
         Ok(None) | Err(_) => {
             task.next_run_at = None;
-            if matches!(task.trigger, ScheduleTrigger::Once { .. }) {
-                task.enabled = false;
-            }
+            task.enabled = false;
         }
     }
 }
@@ -984,10 +1067,104 @@ mod tests {
         );
     }
 
+    fn interval_draft(every_minutes: u32) -> ScheduleDraft {
+        ScheduleDraft {
+            id: None,
+            name: "巡检".into(),
+            enabled: true,
+            trigger: ScheduleTrigger::Interval { every_minutes },
+            target: ScheduleTarget::Session {
+                session_id: "test".into(),
+            },
+            prompt: "检查构建".into(),
+            catch_up: false,
+        }
+    }
+
+    #[test]
+    fn unreadable_schedule_file_is_protected() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = ScheduleStore::file_path(dir.path());
+        std::fs::write(&path, "invalid")?;
+        let mut store = ScheduleStore::load(dir.path());
+        assert!(store.upsert(interval_draft(30), Local::now()).is_err());
+        assert_eq!(std::fs::read_to_string(&path)?, "invalid");
+        Ok(())
+    }
+
+    #[test]
+    fn startup_retry_distinguishes_missed_and_newly_due_tasks() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = ScheduleStore::load(dir.path());
+        let start = dt(2026, 12, 19, 10, 0, 0);
+        let path = ScheduleStore::file_path(dir.path());
+        store.upsert(interval_draft(30), start)?;
+        let later = store.upsert(interval_draft(60), start)?;
+        let backup = dir.path().join("saved.json");
+        std::fs::rename(&path, &backup)?;
+        std::fs::create_dir(&path)?;
+        assert!(store.poll(start + Duration::minutes(45)).is_err());
+        std::fs::remove_dir(&path)?;
+        std::fs::rename(&backup, &path)?;
+        assert_eq!(store.poll(start + Duration::hours(1))?, vec![later.id]);
+        Ok(())
+    }
+
+    #[test]
+    fn schedule_write_failures_preserve_tasks_and_retry_runs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let data = dir.path().join("data");
+        let mut store = ScheduleStore::load(&data);
+        let now = dt(2026, 12, 19, 10, 0, 0);
+        let draft = interval_draft(60);
+        let original = store.upsert(draft.clone(), now)?;
+        let id = original.id;
+        assert!(store.poll(now)?.is_empty());
+        let due = now + Duration::hours(1);
+        let path = ScheduleStore::file_path(&data);
+        let backup = dir.path().join("saved.json");
+        std::fs::rename(&path, &backup)?;
+        std::fs::create_dir(&path)?;
+        let edit = ScheduleDraft {
+            id: Some(id),
+            name: "修改".into(),
+            ..draft
+        };
+        assert!(store.upsert(edit, now).is_err());
+        assert!(store.set_enabled(id, false, now).is_err());
+        assert!(store.delete(id).is_err());
+        assert!(store.poll(due).is_err());
+        assert_eq!(store.get(id), Some(&original));
+
+        std::fs::remove_dir(&path)?;
+        std::fs::rename(&backup, &path)?;
+        assert_eq!(ScheduleStore::load(&data).get(id), Some(&original));
+        assert_eq!(store.poll(due)?, vec![id]);
+        assert!(store.poll(due)?.is_empty());
+
+        let run_id = store.pending().unwrap().id;
+        std::fs::rename(&path, &backup)?;
+        std::fs::create_dir(&path)?;
+        assert!(
+            store
+                .complete(run_id, Ok(Delivery::Session("test".into())))
+                .is_err()
+        );
+        let run = store.get(id).unwrap().last_run().unwrap().clone();
+        assert_eq!(run.id, run_id);
+        assert!(store.pending().is_none());
+        std::fs::remove_dir(&path)?;
+        std::fs::rename(&backup, &path)?;
+        assert!(store.poll(due)?.is_empty());
+        let loaded = ScheduleStore::load(&data);
+        assert_eq!(loaded.get(id).unwrap().runs, vec![run]);
+        Ok(())
+    }
+
     #[test]
     fn store_roundtrip_due_and_catch_up() {
         let dir = tempfile::tempdir().unwrap();
-        let mut store = ScheduleStore::default();
+        let mut store = ScheduleStore::load(dir.path());
         let t0 = dt(2026, 12, 19, 10, 0, 0);
         let task_once = store
             .upsert(
@@ -1029,15 +1206,13 @@ mod tests {
                 t0,
             )
             .unwrap();
-        store.save(dir.path()).unwrap();
 
-        let mut loaded = ScheduleStore::load(dir.path()).unwrap();
+        let mut loaded = ScheduleStore::load(dir.path());
         assert_eq!(loaded.tasks().len(), 2);
 
         // Simulate restart 3 hours later: once (catch_up=false) skips & disables; repeat (catch_up=true) runs once and advances.
         let t1 = dt(2026, 12, 19, 13, 0, 0);
-        let (changed, catch_up_ids) = loaded.reconcile_on_startup(t1);
-        assert!(changed);
+        let catch_up_ids = loaded.poll(t1).unwrap();
         assert_eq!(catch_up_ids, vec![task_repeat.id]);
         assert!(!loaded.get(task_once.id).unwrap().enabled);
         assert_eq!(
@@ -1045,8 +1220,8 @@ mod tests {
             Some(dt(2026, 12, 19, 14, 0, 0).to_rfc3339().as_str())
         );
 
-        // At 14:00, take_due returns task_repeat and advances to 15:00
-        let due = loaded.take_due(dt(2026, 12, 19, 14, 0, 0));
+        // At 14:00, poll returns task_repeat and advances to 15:00
+        let due = loaded.poll(dt(2026, 12, 19, 14, 0, 0)).unwrap();
         assert_eq!(due, vec![task_repeat.id]);
         assert_eq!(
             loaded.get(task_repeat.id).unwrap().next_run_at.as_deref(),

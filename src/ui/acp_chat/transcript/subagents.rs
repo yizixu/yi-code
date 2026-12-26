@@ -77,7 +77,7 @@ struct AgentRow<'a> {
 }
 
 impl Tool {
-    pub(super) fn subagent_input(&self, key: &str) -> Option<&str> {
+    pub(in crate::ui::acp_chat) fn subagent_input(&self, key: &str) -> Option<&str> {
         self.input
             .as_ref()?
             .get(key)?
@@ -85,11 +85,11 @@ impl Tool {
             .filter(|s| !s.is_empty())
     }
 
-    fn subagent_input_any(&self, keys: &[&str]) -> Option<&str> {
+    pub(in crate::ui::acp_chat) fn subagent_input_any(&self, keys: &[&str]) -> Option<&str> {
         keys.iter().find_map(|key| self.subagent_input(key))
     }
 
-    pub(super) fn canonical_tool_name(&self) -> Option<&str> {
+    pub(in crate::ui::acp_chat) fn canonical_tool_name(&self) -> Option<&str> {
         let name = self
             .name
             .as_deref()
@@ -130,50 +130,38 @@ impl Tool {
         })
     }
 
-    pub(super) fn subagent_matches(
+    pub(super) fn append_subagent_search_fields(
         &self,
-        needle: &str,
         tracked: Option<&AntigravitySubagentState>,
-    ) -> bool {
-        self.subagent_action().is_some_and(|action| {
-            format!("原生子代理 · {action}")
-                .to_lowercase()
-                .contains(needle)
-                || [
-                    "prompt",
-                    "Prompt",
-                    "Role",
-                    "role",
-                    "TypeName",
-                    "type_name",
-                    "Message",
-                    "message",
-                ]
-                .iter()
-                .filter_map(|k| self.subagent_input(k))
-                .any(|s| s.to_lowercase().contains(needle))
-                || tracked.is_some_and(|state| {
-                    state
-                        .result
-                        .as_deref()
-                        .is_some_and(|r| r.to_lowercase().contains(needle))
-                        || state
-                            .model
-                            .as_deref()
-                            .is_some_and(|m| m.to_lowercase().contains(needle))
-                })
-                || self
-                    .output
-                    .as_ref()
-                    .and_then(Value::as_object)
-                    .is_some_and(|states| {
-                        states.values().any(|s| {
-                            s["message"]
-                                .as_str()
-                                .is_some_and(|m| m.to_lowercase().contains(needle))
-                        })
-                    })
-        })
+        fields: &mut Vec<String>,
+    ) {
+        let Some(action) = self.subagent_action() else {
+            return;
+        };
+        fields.push(format!("原生子代理 · {action}"));
+        for key in [
+            "prompt",
+            "Prompt",
+            "Role",
+            "role",
+            "TypeName",
+            "type_name",
+            "Message",
+            "message",
+        ] {
+            fields.extend(self.subagent_input(key).map(str::to_owned));
+        }
+        if let Some(state) = tracked {
+            fields.extend(state.result.clone());
+            fields.extend(state.model.clone());
+        }
+        if let Some(states) = self.output.as_ref().and_then(Value::as_object) {
+            fields.extend(
+                states
+                    .values()
+                    .filter_map(|s| s["message"].as_str().map(str::to_owned)),
+            );
+        }
     }
 }
 
@@ -601,9 +589,7 @@ impl<'a> Activity<'a> {
 }
 
 pub(in crate::ui::acp_chat) fn antigravity_brain_dir() -> Option<PathBuf> {
-    let home = std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)?;
+    let home = std::env::home_dir()?;
     Some(home.join(".gemini").join("antigravity-cli").join("brain"))
 }
 
@@ -1186,7 +1172,9 @@ mod tests {
         assert_eq!(activity.agents[0].model, Some("test-model"));
         assert_eq!(activity.agents[0].result, Some("核对完成"));
         assert_eq!(activity.agents[1].status, "失败");
-        assert!(wait.subagent_matches("核对完成", None));
+        let mut fields = Vec::new();
+        wait.append_subagent_search_fields(None, &mut fields);
+        assert!(fields.iter().any(|field| field.contains("核对完成")));
     }
 
     #[test]
@@ -1285,7 +1273,9 @@ mod tests {
             activity.agents[0].result,
             Some("Package: yi-code (36 deps)")
         );
-        assert!(tool.subagent_matches("36 deps", Some(st)));
+        let mut fields = Vec::new();
+        tool.append_subagent_search_fields(Some(st), &mut fields);
+        assert!(fields.iter().any(|field| field.contains("36 deps")));
 
         // Embedded log snippets from read_file must not be misparsed as spawn responses.
         let fake_read = "Showing lines 1-2 of 2\n1: {\"content\":\"Created the following subagent:\\n{\\\"conversationId\\\":\\\"fake\\\"}\"}";

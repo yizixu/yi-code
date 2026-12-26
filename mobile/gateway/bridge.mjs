@@ -40,14 +40,29 @@ console.log('本机配对页 http://127.0.0.1:8788/');
 
 let tunnel;
 let stopping = false;
+function closeTunnel(child) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  try {
+    child.stdin.end('bye\n');
+  } catch {}
+  setTimeout(() => child.kill(), 1_500).unref();
+}
 function stop() {
+  if (stopping) return;
   stopping = true;
-  tunnel?.kill();
+  closeTunnel(tunnel);
   gateway.close();
   page.close();
 }
 process.on('SIGINT', stop);
 process.on('SIGTERM', stop);
+if (!process.stdin.isTTY) {
+  process.stdin.setEncoding('utf8');
+  process.stdin.on('data', chunk => {
+    if (/\bbye\b/.test(chunk)) stop();
+  });
+  process.stdin.unref();
+}
 
 // SSH 断开时重新连接，独立的本机配对页始终留在电脑上。
 while (!stopping) {
@@ -55,8 +70,9 @@ while (!stopping) {
     '-T', '-o', 'BatchMode=yes', '-o', 'ExitOnForwardFailure=yes',
     '-o', 'ServerAliveInterval=20', '-o', 'ServerAliveCountMax=3', '-o', 'ConnectTimeout=30',
     '-R', '127.0.0.1:18787:127.0.0.1:8787', options.ssh,
-    // IAP 断线时服务端 SSH 可能仍占用端口数分钟。超时退出让新隧道接管。
-    `bash -c 'echo ready; while read -r -t 45 ping; do echo pong; done'`,
+    // IAP 断线或工作台重启时，仅 bash 退出不会关闭半开连接上的 sshd 转发。
+    // 收到退出通知或心跳超时后主动结束父进程 sshd-session，立即释放 18787 供新隧道接管。
+    `exec bash -c 'echo ready; while read -r -t 25 ping && [ "$ping" = ping ]; do echo pong; done; kill -TERM $PPID 2>/dev/null || true'`,
   ], { windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'] });
   const child = tunnel;
   let lastReply = Date.now();
@@ -66,14 +82,14 @@ while (!stopping) {
     connected = true;
   });
   const heartbeat = setInterval(() => {
-    if (Date.now() - lastReply > 45_000) child.kill();
+    if (Date.now() - lastReply > 35_000) child.kill();
     else child.stdin.write('ping\n');
-  }, 15_000);
+  }, 10_000);
   await once(child, 'close');
   clearInterval(heartbeat);
   connected = false;
   if (!stopping) {
-    console.error('SSH 隧道已断开，10 秒后重连');
-    await delay(10_000, undefined, { ref: false });
+    console.error('SSH 隧道已断开，5 秒后重连');
+    await delay(5_000, undefined, { ref: false });
   }
 }

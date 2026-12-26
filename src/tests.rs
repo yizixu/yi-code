@@ -901,15 +901,21 @@ fn terminal_renders_split_vt_messages_after_resize() -> Result<()> {
     let frame = emu.screen()?;
     assert_eq!(frame.lines.len(), 6);
     assert!(frame.text.contains("启动\n中文"), "{}", frame.text);
-    assert!(frame.lines.iter().flatten().any(|span| span.fg == 0xff0000
-        && span.bg.is_none()
-        && span.text == "中文"
-        && span.width == 4));
     assert!(
         frame
             .lines
             .iter()
-            .flatten()
+            .flat_map(|line| &line.spans)
+            .any(|span| span.fg == 0xff0000
+                && span.bg.is_none()
+                && span.text == "中文"
+                && span.width == 4)
+    );
+    assert!(
+        frame
+            .lines
+            .iter()
+            .flat_map(|line| &line.spans)
             .any(|span| span.text == "X" && span.bg == Some(0x10161b))
     );
     Ok(())
@@ -939,15 +945,15 @@ fn terminal_recolors_existing_output_when_theme_changes() -> Result<()> {
     assert_eq!(before.text, after.text);
     assert_eq!(before.background, light.background);
     assert_eq!(after.background, dark.background);
-    assert_eq!(before.lines[0][0].fg, light.foreground);
-    assert_eq!(after.lines[0][0].fg, dark.foreground);
-    assert_eq!(after.lines[0][0].bg, None);
-    assert_ne!(before.lines[0][1].fg, after.lines[0][1].fg);
-    assert_eq!(before.lines[0][2].fg, 0x0c2238);
-    assert_eq!(after.lines[0][2].fg, 0x0c2238);
-    assert_eq!(after.lines[0][2].bg, Some(0x4e5a0c));
-    assert_eq!(before.lines[0][3].bg, Some(light.cursor));
-    assert_eq!(after.lines[0][3].bg, Some(dark.cursor));
+    assert_eq!(before.lines[0].spans[0].fg, light.foreground);
+    assert_eq!(after.lines[0].spans[0].fg, dark.foreground);
+    assert_eq!(after.lines[0].spans[0].bg, None);
+    assert_ne!(before.lines[0].spans[1].fg, after.lines[0].spans[1].fg);
+    assert_eq!(before.lines[0].spans[2].fg, 0x0c2238);
+    assert_eq!(after.lines[0].spans[2].fg, 0x0c2238);
+    assert_eq!(after.lines[0].spans[2].bg, Some(0x4e5a0c));
+    assert_eq!(before.lines[0].spans[3].bg, Some(light.cursor));
+    assert_eq!(after.lines[0].spans[3].bg, Some(dark.cursor));
     Ok(())
 }
 
@@ -1623,7 +1629,10 @@ fn backend_cleans_merged_worktree_and_skips_dirty_or_primary() -> Result<()> {
     git_cmd(&repo, &["add", "."])?;
     git_cmd(&repo, &["commit", "-m", "local feat"])?;
     git_cmd(&repo, &["checkout", "main"])?;
-    git_cmd(&repo, &["merge", "--no-ff", "feat/local", "-m", "merge local"])?;
+    git_cmd(
+        &repo,
+        &["merge", "--no-ff", "feat/local", "-m", "merge local"],
+    )?;
     git_cmd(&repo, &["checkout", "feat/local"])?;
     assert!(git::merged_branch_info(&repo).is_some());
 
@@ -1654,10 +1663,7 @@ fn backend_undo_commit_restores_message_and_blocks_after_push() -> Result<()> {
     fs::write(local.join("app.txt"), "v1\n")?;
     git_cmd(&local, &["add", "."])?;
     git_cmd(&local, &["commit", "-m", "initial"])?;
-    git_cmd(
-        &local,
-        &["remote", "add", "origin", bare.to_str().unwrap()],
-    )?;
+    git_cmd(&local, &["remote", "add", "origin", bare.to_str().unwrap()])?;
     git_cmd(&local, &["push", "-u", "origin", "main"])?;
 
     let mut store = Store::open(data)?;
@@ -1713,5 +1719,125 @@ fn backend_undo_commit_restores_message_and_blocks_after_push() -> Result<()> {
     let (_, err) = backend.execute(Command::UndoCommit(wid));
     assert!(err.is_some());
     assert!(err.unwrap().contains("已推送"));
+    Ok(())
+}
+
+#[test]
+fn switching_workspaces_in_same_directory_preserves_git_state_and_persists_selection() -> Result<()>
+{
+    let temp = tempfile::tempdir()?;
+    let repo = temp.path().join("repo");
+    let data = temp.path().join("data");
+    fs::create_dir(&repo)?;
+    git_cmd(&repo, &["init", "-q", "-b", "main"])?;
+    git_cmd(&repo, &["config", "user.name", "Test"])?;
+    git_cmd(&repo, &["config", "user.email", "test@example.invalid"])?;
+    fs::write(repo.join("app.txt"), "v1\n")?;
+    git_cmd(&repo, &["add", "."])?;
+    git_cmd(&repo, &["commit", "-q", "-m", "initial"])?;
+
+    let mut store = Store::open(data.clone())?;
+    store.add(&repo)?;
+    let p = store.library.selected.unwrap();
+    store.create_workspace(p, "111".into(), Checkout::Project)?;
+    store.create_workspace(p, "开发".into(), Checkout::Project)?;
+    store.select_workspace(p, 0)?;
+
+    fs::write(repo.join("app.txt"), "v2\n")?;
+    let mut backend = Backend::new(store);
+    let (_, err) = backend.execute(Command::Refresh);
+    assert!(err.is_none(), "{err:?}");
+    let (before, err) = backend.execute(Command::RefreshGit);
+    assert!(err.is_none(), "{err:?}");
+    assert_eq!(before.branch, "main");
+    assert_eq!(before.files.len(), 1);
+    assert!(!before.patch.is_empty());
+
+    // Stage and open a review on workspace 0, then switch to workspace 1 (same dir).
+    let ws0 = before.library.workspace().unwrap().id.clone();
+    let (_, err) = backend.execute(Command::StageAll(ws0.clone()));
+    assert!(err.is_none(), "{err:?}");
+    let (reviewed, err) = backend.execute(Command::Review(ws0));
+    assert!(err.is_none() && reviewed.review.is_some());
+
+    let (after, err) = backend.execute(Command::SelectWorkspace(p, 1));
+    assert!(err.is_none(), "{err:?}");
+    assert_eq!(after.library.workspace().unwrap().name, "开发");
+    assert_eq!(after.work_dir, reviewed.work_dir);
+    assert_eq!(after.branch, "main");
+    assert_eq!(after.files, reviewed.files);
+    assert_eq!(after.patch, reviewed.patch);
+    assert!(
+        after.review.is_none(),
+        "staged review snapshot should reset across workspaces"
+    );
+
+    // Selection persisted via fast atomic write.
+    drop(backend);
+    let reopened = Store::open(data)?;
+    assert_eq!(reopened.library.workspace().unwrap().name, "开发");
+    Ok(())
+}
+
+#[test]
+fn load_git_snapshot_and_file_diff_validate_worktrees_and_populate_state() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let repo = temp.path().join("repo");
+    let data = temp.path().join("data");
+    fs::create_dir(&repo)?;
+    git_cmd(&repo, &["init", "-q", "-b", "main"])?;
+    git_cmd(&repo, &["config", "user.name", "Test"])?;
+    git_cmd(&repo, &["config", "user.email", "test@example.invalid"])?;
+    fs::write(repo.join("app.txt"), "v1\n")?;
+    git_cmd(&repo, &["add", "."])?;
+    git_cmd(&repo, &["commit", "-q", "-m", "initial"])?;
+
+    let mut store = Store::open(data)?;
+    store.add(&repo)?;
+    let p = store.library.selected.unwrap();
+    store.create_workspace(p, "主目录".into(), Checkout::Project)?;
+    store.create_workspace(p, "隔离".into(), Checkout::NewWorktree)?;
+    let worktree_dir = store.library.projects[p].workspaces[1]
+        .worktree
+        .clone()
+        .unwrap();
+    fs::write(worktree_dir.join("app.txt"), "worktree v2\n")?;
+
+    let mut backend = Backend::new(store);
+    let (_, err) = backend.execute(Command::Refresh);
+    assert!(err.is_none(), "{err:?}");
+    let (main_view, err) = backend.execute(Command::SelectWorkspace(p, 0));
+    assert!(err.is_none(), "{err:?}");
+    assert_eq!(main_view.work_dir, Some(repo.canonicalize()?));
+
+    // Switching to a different worktree resolves canonical work_dir and clears stale git state.
+    let (wt_view, err) = backend.execute(Command::SelectWorkspace(p, 1));
+    assert!(err.is_none(), "{err:?}");
+    assert_eq!(wt_view.work_dir, Some(worktree_dir.canonicalize()?));
+    assert!(wt_view.files.is_empty());
+
+    let snapshot = crate::workspace::load_git_snapshot(
+        Some(&repo),
+        Some(&worktree_dir),
+        wt_view.work_dir.as_deref().unwrap(),
+        None,
+    );
+    assert!(snapshot.workspace_error.is_none());
+    assert!(snapshot.git_error.is_empty());
+    assert_eq!(snapshot.files.len(), 1);
+    let change = snapshot.files[0].clone();
+    let diff = crate::workspace::load_file_diff(
+        &repo,
+        Some(&worktree_dir),
+        wt_view.work_dir.as_deref().unwrap(),
+        &change,
+    )?;
+    assert!(diff.contains("worktree v2"));
+
+    // Detached/non-member worktree directory is caught asynchronously by load_git_snapshot.
+    let outside = temp.path().join("outside");
+    fs::create_dir(&outside)?;
+    let invalid = crate::workspace::load_git_snapshot(Some(&repo), Some(&outside), &outside, None);
+    assert!(invalid.workspace_error.is_some());
     Ok(())
 }

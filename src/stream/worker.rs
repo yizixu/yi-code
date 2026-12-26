@@ -17,14 +17,14 @@ use std::{
     process::Stdio,
     time::Duration,
 };
-use url::Url;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::windows::named_pipe::{ClientOptions, NamedPipeClient, NamedPipeServer},
     sync::mpsc,
     time::{MissedTickBehavior, interval, sleep, timeout},
 };
+use url::Url;
 use uuid::Uuid;
+use yi_code::cli::ipc::{self, ClientStream, ServerStream};
 
 const WORKER_FLAG: &str = "--terminal-worker";
 const START_TIMEOUT: Duration = Duration::from_secs(10);
@@ -65,7 +65,7 @@ pub fn worker_id() -> Option<Uuid> {
 }
 
 pub fn pipe(id: Uuid) -> String {
-    format!(r"\\.\pipe\yi-code-terminal-{id}")
+    ipc::endpoint(&format!("terminal-{id}"))
 }
 
 pub fn is_alive(id: Uuid) -> bool {
@@ -234,8 +234,8 @@ async fn read_tagged(reader: &mut (impl AsyncReadExt + Unpin)) -> Result<(u8, Ve
     Ok((tag, payload))
 }
 
-pub(super) async fn connect_new(id: Uuid, open: Open) -> Result<NamedPipeClient> {
-    let mut child = crate::command::command(&executable()?)
+pub(super) async fn connect_new(id: Uuid, open: Open) -> Result<ClientStream> {
+    let mut child = crate::command::worker_command(&executable()?)
         .arg(WORKER_FLAG)
         .arg(id.to_string())
         .stdin(Stdio::null())
@@ -245,7 +245,7 @@ pub(super) async fn connect_new(id: Uuid, open: Open) -> Result<NamedPipeClient>
         .context("无法启动后台终端进程")?;
     let mut stream = timeout(START_TIMEOUT, async {
         loop {
-            match ClientOptions::new().open(pipe(id)) {
+            match ipc::connect(&pipe(id)).await {
                 Ok(stream) => return Ok(stream),
                 Err(e)
                     if e.raw_os_error() == Some(231)
@@ -262,14 +262,16 @@ pub(super) async fn connect_new(id: Uuid, open: Open) -> Result<NamedPipeClient>
     })
     .await
     .context("连接后台终端超时")??;
+    #[cfg(target_os = "macos")]
+    crate::command::reap_worker(child);
     write_frame(&mut stream, &serde_json::to_vec(&open)?).await?;
     Ok(stream)
 }
 
-pub(super) async fn connect_existing(id: Uuid) -> Result<NamedPipeClient> {
+pub(super) async fn connect_existing(id: Uuid) -> Result<ClientStream> {
     timeout(Duration::from_secs(3), async {
         loop {
-            match ClientOptions::new().open(pipe(id)) {
+            match ipc::connect(&pipe(id)).await {
                 Ok(stream) => return Ok(stream),
                 Err(e) if e.raw_os_error() == Some(231) => {
                     sleep(Duration::from_millis(20)).await;
@@ -531,9 +533,9 @@ fn build_local_services(
             continue;
         }
 
-        let scheme = hint
-            .map(|h| h.scheme.as_str())
-            .unwrap_or(if port == 443 { "https" } else { "http" });
+        let scheme =
+            hint.map(|h| h.scheme.as_str())
+                .unwrap_or(if port == 443 { "https" } else { "http" });
         let host = if entry.addrs.iter().copied().any(is_loopback_or_wildcard) {
             hint.and_then(|h| h.host.as_deref())
                 .unwrap_or("localhost")
@@ -560,7 +562,7 @@ fn build_local_services(
     services
 }
 
-fn detect_job_services(job: &std::os::windows::io::OwnedHandle, ring: &OutputRing) -> Vec<LocalService> {
+fn detect_job_services(job: &crate::command::Job, ring: &OutputRing) -> Vec<LocalService> {
     let Ok(pids) = job_process_ids(job) else {
         return Vec::new();
     };
@@ -619,9 +621,9 @@ pub fn run(id: Uuid) -> Result<()> {
 }
 
 async fn run_async(id: Uuid) -> Result<()> {
-    let mut server = yi_code::cli::make_pipe(&pipe(id), true)?;
+    let mut listener = ipc::Listener::bind(&pipe(id))?;
+    let mut server = timeout(START_TIMEOUT, listener.accept()).await??;
     let open: Open = timeout(START_TIMEOUT, async {
-        server.connect().await?;
         let raw = read_frame(&mut server).await?;
         Result::<Open>::Ok(serde_json::from_slice(&raw)?)
     })
@@ -631,7 +633,7 @@ async fn run_async(id: Uuid) -> Result<()> {
     let job = process_job().context("无法创建终端进程作业")?;
     let pair = native_pty_system()
         .openpty(pty_size(size))
-        .context("无法创建 Windows 伪终端")?;
+        .context("无法创建伪终端")?;
     let mut reader = pair.master.try_clone_reader()?;
     let mut writer = pair.master.take_writer()?;
 
@@ -658,8 +660,11 @@ async fn run_async(id: Uuid) -> Result<()> {
         .spawn_command(command)
         .with_context(|| format!("无法启动 {}", open.shell_name))?;
     drop(pair.slave);
-    if let Err(error) = child
-        .as_raw_handle()
+    #[cfg(windows)]
+    let process = child.as_raw_handle();
+    #[cfg(unix)]
+    let process = child.process_id();
+    if let Err(error) = process
         .with_context(|| format!("缺少 {} 进程句柄", open.shell_name))
         .and_then(|process| {
             assign_job(&job, process).with_context(|| format!("无法管理 {} 进程", open.shell_name))
@@ -700,9 +705,7 @@ async fn run_async(id: Uuid) -> Result<()> {
             AttachOutcome::Terminate => break,
             AttachOutcome::Detached => {}
         }
-        if server.disconnect().is_err() {
-            break;
-        }
+        drop(server);
         let mut exit_tick = interval(Duration::from_millis(200));
         exit_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut check_tick = interval(Duration::from_secs(30));
@@ -711,8 +714,8 @@ async fn run_async(id: Uuid) -> Result<()> {
         check_tick.tick().await;
         let reconnected = loop {
             tokio::select! {
-                connected = server.connect() => {
-                    break connected.is_ok();
+                connected = listener.accept() => {
+                    break connected.ok();
                 }
                 frame = frames.recv(), if !frames_closed => {
                     match frame {
@@ -732,14 +735,13 @@ async fn run_async(id: Uuid) -> Result<()> {
                 }
                 _ = check_tick.tick() => {
                     if !state_keeps_worker(&open.state_path, id) {
-                        break false;
+                        break None;
                     }
                 }
             }
         };
-        if !reconnected {
-            break;
-        }
+        let Some(next) = reconnected else { break };
+        server = next;
     }
 
     drop(frames);
@@ -751,10 +753,10 @@ async fn run_async(id: Uuid) -> Result<()> {
 
 #[allow(clippy::too_many_arguments)]
 async fn run_attached(
-    server: &mut NamedPipeServer,
+    server: &mut ServerStream,
     master: &dyn portable_pty::MasterPty,
     child: &mut dyn portable_pty::Child,
-    job: &std::os::windows::io::OwnedHandle,
+    job: &crate::command::Job,
     frames: &mut mpsc::Receiver<Vec<u8>>,
     frames_closed: &mut bool,
     input_tx: &mpsc::Sender<Vec<u8>>,

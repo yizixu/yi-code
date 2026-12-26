@@ -1,10 +1,20 @@
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+use macos::load_pdf;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::load_pdf_bytes;
+#[cfg(target_os = "macos")]
+pub use macos::{open_default, reveal};
 mod office;
 mod pdf_text;
+#[cfg(windows)]
 mod video;
 
 pub use office::{
     OfficePreview, PageTextLayer, PresentationPreview, SpreadsheetPreview, TextSpan, WordPreview,
 };
+#[cfg(windows)]
 pub use video::VideoPreview;
 
 use anyhow::{Context as _, Result, bail, ensure};
@@ -12,15 +22,22 @@ use encoding_rs::{DecoderResult, Encoding, GB18030, UTF_8, UTF_16BE, UTF_16LE};
 use gpui::{ClipboardItem, RenderImage};
 use image::{DynamicImage, Frame, ImageFormat, ImageReader, Limits};
 use resvg::{tiny_skia, usvg};
+use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
-    io::{self, BufRead, BufReader, Cursor, Read, Seek, SeekFrom},
-    os::windows::ffi::OsStrExt,
+    io::{BufRead, BufReader, Cursor, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    ptr,
     sync::{Arc, OnceLock},
+    time::SystemTime,
+};
+#[cfg(windows)]
+use std::{
+    io,
+    os::windows::{ffi::OsStrExt, fs::MetadataExt},
+    ptr,
     time::Duration,
 };
+#[cfg(windows)]
 use windows::{
     Data::Pdf::{PdfDocument, PdfPageRenderOptions},
     Graphics::Imaging::BitmapEncoder,
@@ -31,6 +48,7 @@ use windows::{
     Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
     core::{HRESULT, HSTRING},
 };
+#[cfg(windows)]
 use windows_sys::Win32::{
     Foundation::{ERROR_WRONG_PASSWORD, GlobalFree},
     System::{
@@ -49,6 +67,7 @@ use windows_sys::Win32::{
 };
 
 const TEXT_LIMIT: usize = 1024 * 1024;
+const HASH_VERIFY_LIMIT: u64 = 256 * 1024;
 const COPY_TEXT_LIMIT: usize = 16 * 1024 * 1024;
 const IMAGE_FILE_LIMIT: u64 = 64 * 1024 * 1024;
 const IMAGE_EDGE: u32 = 3072;
@@ -86,6 +105,7 @@ pub enum Content {
     Image(Arc<RenderImage>),
     Pdf(PdfPreview),
     Office(OfficePreview),
+    #[cfg(windows)]
     Video(VideoPreview),
     Info {
         size: u64,
@@ -95,21 +115,147 @@ pub enum Content {
 
 #[derive(Clone)]
 pub struct PdfPreview {
+    #[cfg(windows)]
     document: PdfDocument,
+    #[cfg(target_os = "macos")]
+    document: Arc<[u8]>,
     pub index: u32,
     pub count: u32,
     pub image: Arc<RenderImage>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileStamp {
+    pub len: u64,
+    pub modified: Option<SystemTime>,
+    #[cfg(windows)]
+    pub written: u64,
+    #[cfg(windows)]
+    pub created: u64,
+    #[cfg(windows)]
+    pub attributes: u32,
+}
+
+impl FileStamp {
+    fn from_metadata(metadata: &fs::Metadata) -> Self {
+        Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            #[cfg(windows)]
+            written: metadata.last_write_time(),
+            #[cfg(windows)]
+            created: metadata.creation_time(),
+            #[cfg(windows)]
+            attributes: metadata.file_attributes(),
+        }
+    }
+
+    pub fn of(path: &Path) -> Option<Self> {
+        let metadata = fs::metadata(path).ok()?;
+        metadata.is_file().then(|| Self::from_metadata(&metadata))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileSignature {
+    pub stamp: FileStamp,
+    pub content_hash: Option<[u8; 32]>,
+}
+
+impl FileSignature {
+    pub fn has_changed(&self, path: &Path, verify_hash: bool) -> bool {
+        let Some(current_stamp) = FileStamp::of(path) else {
+            return true;
+        };
+        if current_stamp != self.stamp {
+            return true;
+        }
+        if verify_hash
+            && current_stamp.len <= HASH_VERIFY_LIMIT
+            && let Some(expected_hash) = self.content_hash
+            && let Some(current_hash) = hash_small_file(path, HASH_VERIFY_LIMIT)
+        {
+            return current_hash != expected_hash;
+        }
+        false
+    }
+}
+
+pub fn file_changed_since(loaded: Option<FileSignature>, path: &Path, verify_hash: bool) -> bool {
+    match loaded {
+        Some(sig) => sig.has_changed(path, verify_hash),
+        None => FileStamp::of(path).is_some(),
+    }
+}
+
+fn hash_small_file(path: &Path, limit: u64) -> Option<[u8; 32]> {
+    let file = File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > limit {
+        return None;
+    }
+    Some(Sha256::digest(&bytes).into())
+}
+
 pub fn read(path: &Path) -> Result<Content> {
-    let metadata = path.metadata().context("无法读取文件信息")?;
-    ensure!(metadata.is_file(), "此路径不是普通文件");
-    let size = metadata.len();
-    let mut file = File::open(path).context("无法读取文件")?;
+    read_with_signature(path).1
+}
+
+pub fn read_with_signature(path: &Path) -> (Option<FileSignature>, Result<Content>) {
+    let metadata = match path.metadata().context("无法读取文件信息") {
+        Ok(metadata) => metadata,
+        Err(err) => return (None, Err(err)),
+    };
+    if !metadata.is_file() {
+        return (None, Err(anyhow::anyhow!("此路径不是普通文件")));
+    }
+    let stamp = FileStamp::from_metadata(&metadata);
+    let mut file = match File::open(path).context("无法读取文件") {
+        Ok(file) => file,
+        Err(err) => {
+            return (
+                Some(FileSignature {
+                    stamp,
+                    content_hash: None,
+                }),
+                Err(err),
+            );
+        }
+    };
     let mut prefix = Vec::new();
-    (&mut file)
+    if let Err(err) = (&mut file)
         .take((TEXT_LIMIT + 1) as u64)
-        .read_to_end(&mut prefix)?;
+        .read_to_end(&mut prefix)
+    {
+        return (
+            Some(FileSignature {
+                stamp,
+                content_hash: None,
+            }),
+            Err(err.into()),
+        );
+    }
+    let content_hash = (stamp.len <= HASH_VERIFY_LIMIT && prefix.len() as u64 == stamp.len)
+        .then(|| Sha256::digest(&prefix).into());
+    let signature = Some(FileSignature {
+        stamp,
+        content_hash,
+    });
+    let content = read_opened(path, stamp.len, file, prefix);
+    (signature, content)
+}
+
+pub(super) fn is_video_extension(extension: &str) -> bool {
+    matches!(
+        extension,
+        "mp4" | "m4v" | "mov" | "webm" | "mkv" | "avi" | "wmv" | "asf"
+    )
+}
+
+fn read_opened(path: &Path, size: u64, mut file: File, mut prefix: Vec<u8>) -> Result<Content> {
     let extension = extension(path);
 
     if prefix.starts_with(b"%PDF-") || extension == "pdf" {
@@ -118,7 +264,10 @@ pub fn read(path: &Path) -> Result<Content> {
     if office::is_office_extension(&extension) {
         return office::read(path, &extension, size, &prefix).map(Content::Office);
     }
-    if video::is_video_extension(&extension) {
+    if is_video_extension(&extension) {
+        #[cfg(target_os = "macos")]
+        return Ok(Content::Info { size, extension });
+        #[cfg(windows)]
         return video::open(path).map(Content::Video);
     }
     if let Some(format) = image_format(&prefix, &extension) {
@@ -152,15 +301,29 @@ pub fn read(path: &Path) -> Result<Content> {
     Ok(Content::Info { size, extension })
 }
 
+#[cfg(test)]
 pub fn write_text(path: &Path, text: &str, format: TextFormat) -> Result<()> {
+    write_text_with_signature(path, text, format).map(|_| ())
+}
+
+pub fn write_text_with_signature(
+    path: &Path,
+    text: &str,
+    format: TextFormat,
+) -> Result<Option<FileSignature>> {
     let normalized = text.replace("\r\n", "\n");
     let content = match format.line_ending {
         LineEnding::Lf => std::borrow::Cow::Borrowed(normalized.as_str()),
         LineEnding::CrLf => std::borrow::Cow::Owned(normalized.replace('\n', "\r\n")),
     };
     let bytes = encode_text(&content, format.encoding);
-    std::fs::write(path, bytes).context("无法写入文件")?;
-    Ok(())
+    std::fs::write(path, &bytes).context("无法写入文件")?;
+    let signature = FileStamp::of(path).map(|stamp| FileSignature {
+        stamp,
+        content_hash: (stamp.len <= HASH_VERIFY_LIMIT && bytes.len() as u64 == stamp.len)
+            .then(|| Sha256::digest(&bytes).into()),
+    });
+    Ok(signature)
 }
 
 fn encode_text(text: &str, encoding: TextEncoding) -> Vec<u8> {
@@ -203,9 +366,7 @@ pub enum ClipboardPayload {
 
 pub fn copies_as_file(path: &Path) -> bool {
     let extension = extension(path);
-    extension == "pdf"
-        || office::is_office_extension(&extension)
-        || video::is_video_extension(&extension)
+    extension == "pdf" || office::is_office_extension(&extension) || is_video_extension(&extension)
 }
 
 pub fn clipboard_file(path: &Path) -> Result<ClipboardPayload> {
@@ -226,7 +387,7 @@ pub fn clipboard_contents(path: &Path) -> Result<ClipboardPayload> {
     if prefix.starts_with(b"%PDF-")
         || extension == "pdf"
         || office::is_office_extension(&extension)
-        || video::is_video_extension(&extension)
+        || is_video_extension(&extension)
     {
         return Ok(ClipboardPayload::File(normalize_clipboard_path(path)?));
     }
@@ -270,14 +431,14 @@ pub fn write_clipboard_payload(payload: ClipboardPayload, cx: &mut gpui::App) ->
             Ok(())
         }
         ClipboardPayload::File(path) => {
-            #[cfg(test)]
+            #[cfg(any(test, unix))]
             {
-                cx.write_to_clipboard(ClipboardItem::from(
-                    gpui::ClipboardEntry::ExternalPaths(gpui::ExternalPaths(vec![path].into())),
-                ));
+                cx.write_to_clipboard(ClipboardItem::from(gpui::ClipboardEntry::ExternalPaths(
+                    gpui::ExternalPaths(vec![path].into()),
+                )));
                 Ok(())
             }
-            #[cfg(not(test))]
+            #[cfg(all(not(test), windows))]
             {
                 let _ = cx;
                 write_files_to_windows_clipboard(&[path])
@@ -292,12 +453,17 @@ fn normalize_clipboard_path(path: &Path) -> Result<PathBuf> {
     } else {
         std::path::absolute(path).context("无法解析文件路径")?
     };
+    #[cfg(unix)]
+    return Ok(absolute);
+    #[cfg(windows)]
     let simplified = dunce::simplified(&absolute);
+    #[cfg(windows)]
     Ok(PathBuf::from(
         simplified.to_string_lossy().replace('/', "\\"),
     ))
 }
 
+#[cfg(windows)]
 #[repr(C)]
 struct DropFilesHeader {
     p_files: u32,
@@ -307,6 +473,7 @@ struct DropFilesHeader {
     f_wide: i32,
 }
 
+#[cfg(windows)]
 fn build_dropfiles_buffer(paths: &[PathBuf]) -> Result<Vec<u8>> {
     ensure!(!paths.is_empty(), "没有可复制的文件路径");
     let header_size = size_of::<DropFilesHeader>();
@@ -322,8 +489,12 @@ fn build_dropfiles_buffer(paths: &[PathBuf]) -> Result<Vec<u8>> {
         wide_len += path.as_os_str().encode_wide().count() + 1;
     }
     let mut buffer = Vec::with_capacity(header_size + wide_len * size_of::<u16>());
-    let header_bytes =
-        unsafe { std::slice::from_raw_parts((&header as *const DropFilesHeader).cast::<u8>(), header_size) };
+    let header_bytes = unsafe {
+        std::slice::from_raw_parts(
+            (&header as *const DropFilesHeader).cast::<u8>(),
+            header_size,
+        )
+    };
     buffer.extend_from_slice(header_bytes);
     for path in paths {
         for unit in path.as_os_str().encode_wide() {
@@ -336,16 +507,14 @@ fn build_dropfiles_buffer(paths: &[PathBuf]) -> Result<Vec<u8>> {
 }
 
 #[cfg_attr(test, allow(dead_code))]
+#[cfg(windows)]
 fn write_files_to_windows_clipboard(paths: &[PathBuf]) -> Result<()> {
     let dropfiles = build_dropfiles_buffer(paths)?;
     let _guard = open_windows_clipboard()?;
     unsafe {
         ensure!(EmptyClipboard() != 0, "清空剪贴板失败");
         set_clipboard_bytes(u32::from(CF_HDROP), &dropfiles)?;
-        let format_name: Vec<u16> = "Preferred DropEffect"
-            .encode_utf16()
-            .chain([0])
-            .collect();
+        let format_name: Vec<u16> = "Preferred DropEffect".encode_utf16().chain([0]).collect();
         let drop_effect_format = RegisterClipboardFormatW(format_name.as_ptr());
         if drop_effect_format != 0 {
             let effect = DROPEFFECT_COPY.to_le_bytes();
@@ -356,8 +525,10 @@ fn write_files_to_windows_clipboard(paths: &[PathBuf]) -> Result<()> {
 }
 
 #[cfg_attr(test, allow(dead_code))]
+#[cfg(windows)]
 struct ClipboardGuard;
 
+#[cfg(windows)]
 impl Drop for ClipboardGuard {
     fn drop(&mut self) {
         unsafe {
@@ -367,6 +538,7 @@ impl Drop for ClipboardGuard {
 }
 
 #[cfg_attr(test, allow(dead_code))]
+#[cfg(windows)]
 fn open_windows_clipboard() -> Result<ClipboardGuard> {
     for attempt in 0..5 {
         if unsafe { OpenClipboard(ptr::null_mut()) } != 0 {
@@ -380,6 +552,7 @@ fn open_windows_clipboard() -> Result<ClipboardGuard> {
 }
 
 #[cfg_attr(test, allow(dead_code))]
+#[cfg(windows)]
 unsafe fn set_clipboard_bytes(format: u32, data: &[u8]) -> Result<()> {
     let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, data.len()) };
     if hmem.is_null() {
@@ -603,6 +776,7 @@ fn render_image(image: DynamicImage) -> Arc<RenderImage> {
     Arc::new(RenderImage::new([Frame::new(bgra)]))
 }
 
+#[cfg(windows)]
 pub fn reveal(path: &Path) -> Result<()> {
     let _apartment = WinRtApartment::new()?;
     let path = shell_path(path);
@@ -624,6 +798,7 @@ pub fn reveal(path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
 pub fn open_default(path: &Path) -> Result<()> {
     let path = shell_path(path);
     let mut info = SHELLEXECUTEINFOW {
@@ -641,6 +816,7 @@ pub fn open_default(path: &Path) -> Result<()> {
     }
 }
 
+#[cfg(windows)]
 fn shell_path(path: &Path) -> Vec<u16> {
     dunce::simplified(path)
         .as_os_str()
@@ -649,6 +825,7 @@ fn shell_path(path: &Path) -> Vec<u16> {
         .collect()
 }
 
+#[cfg(windows)]
 fn load_pdf(path: &Path) -> Result<PdfPreview> {
     const WRONG_PASSWORD: HRESULT = HRESULT::from_win32(ERROR_WRONG_PASSWORD);
     const UNSUPPORTED_ENCRYPTION: HRESULT = HRESULT(0x8004_8040_u32 as i32);
@@ -676,6 +853,7 @@ fn load_pdf(path: &Path) -> Result<PdfPreview> {
     })
 }
 
+#[cfg(windows)]
 impl PdfPreview {
     pub fn page(self, index: u32) -> Result<Self> {
         let _apartment = WinRtApartment::new()?;
@@ -688,6 +866,7 @@ impl PdfPreview {
     }
 }
 
+#[cfg(windows)]
 pub(super) fn load_pdf_bytes(bytes: &[u8]) -> Result<PdfPreview> {
     let _apartment = WinRtApartment::new()?;
     let stream = InMemoryRandomAccessStream::new()?;
@@ -708,6 +887,7 @@ pub(super) fn load_pdf_bytes(bytes: &[u8]) -> Result<PdfPreview> {
     })
 }
 
+#[cfg(windows)]
 fn render_pdf_page(document: &PdfDocument, index: u32) -> Result<Arc<RenderImage>> {
     let page = document.GetPage(index)?;
     let size = page.Size()?;
@@ -728,8 +908,10 @@ fn render_pdf_page(document: &PdfDocument, index: u32) -> Result<Arc<RenderImage
     render_png_bytes(&bytes)
 }
 
+#[cfg(windows)]
 struct WinRtApartment;
 
+#[cfg(windows)]
 impl WinRtApartment {
     fn new() -> Result<Self> {
         // 预览在后台线程执行，每次调用独立初始化 WinRT。
@@ -738,6 +920,7 @@ impl WinRtApartment {
     }
 }
 
+#[cfg(windows)]
 impl Drop for WinRtApartment {
     fn drop(&mut self) {
         unsafe { RoUninitialize() };
@@ -747,9 +930,12 @@ impl Drop for WinRtApartment {
 #[cfg(test)]
 mod tests {
     use super::{
-        ClipboardPayload, Content, DropFilesHeader, LineEnding, TextEncoding, TextFormat,
-        build_dropfiles_buffer, clipboard_contents, clipboard_file, copies_as_file, read, write_text,
+        ClipboardPayload, Content, LineEnding, TextEncoding, TextFormat, clipboard_contents,
+        clipboard_file, copies_as_file, file_changed_since, read, read_with_signature, write_text,
+        write_text_with_signature,
     };
+    #[cfg(windows)]
+    use super::{DropFilesHeader, build_dropfiles_buffer};
     use gpui::ClipboardEntry;
     use image::{DynamicImage, ImageFormat};
     use std::{fs, path::PathBuf};
@@ -765,7 +951,10 @@ mod tests {
             ClipboardPayload::File(path) => {
                 assert!(path.is_absolute());
                 assert!(!path.to_string_lossy().starts_with(r"\\?\"));
-                assert_eq!(path.file_name().and_then(|n| n.to_str()), Some("seam-60.mp4"));
+                assert_eq!(
+                    path.file_name().and_then(|n| n.to_str()),
+                    Some("seam-60.mp4")
+                );
             }
             ClipboardPayload::Item(_) => panic!("expected file clipboard payload for video"),
         }
@@ -773,16 +962,25 @@ mod tests {
         let pdf = dir.path().join("doc.pdf");
         fs::write(&pdf, b"%PDF-1.7\n")?;
         assert!(copies_as_file(&pdf));
-        assert!(matches!(clipboard_contents(&pdf)?, ClipboardPayload::File(_)));
+        assert!(matches!(
+            clipboard_contents(&pdf)?,
+            ClipboardPayload::File(_)
+        ));
 
         let bin = dir.path().join("archive.bin");
         fs::write(&bin, [0u8, 1, 2, 3, 255, 254, 0, 7])?;
         assert!(!copies_as_file(&bin));
-        assert!(matches!(clipboard_contents(&bin)?, ClipboardPayload::File(_)));
+        assert!(matches!(
+            clipboard_contents(&bin)?,
+            ClipboardPayload::File(_)
+        ));
 
         let sub = dir.path().join("artifacts");
         fs::create_dir(&sub)?;
-        assert!(matches!(clipboard_contents(&sub)?, ClipboardPayload::File(_)));
+        assert!(matches!(
+            clipboard_contents(&sub)?,
+            ClipboardPayload::File(_)
+        ));
         assert!(matches!(clipboard_file(&sub)?, ClipboardPayload::File(_)));
 
         let txt = dir.path().join("hello.txt");
@@ -808,16 +1006,20 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn build_dropfiles_buffer_encodes_utf16_header_and_double_nul() -> anyhow::Result<()> {
         let path = PathBuf::from(r"D:\code\yi-code\artifacts\seam-60.mp4");
-        let buf = build_dropfiles_buffer(&[path.clone()])?;
+        let buf = build_dropfiles_buffer(std::slice::from_ref(&path))?;
         assert_eq!(size_of::<DropFilesHeader>(), 20);
         assert_eq!(u32::from_le_bytes(buf[0..4].try_into()?), 20);
         assert_eq!(i32::from_le_bytes(buf[16..20].try_into()?), 1);
 
         let words: Vec<u16> = buf[20..]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
             .collect();
         let expected: Vec<u16> = path
             .to_string_lossy()
@@ -914,6 +1116,44 @@ mod tests {
         assert!(!truncated);
         write_text(&empty_path, "fn main() {}\n", format)?;
         assert_eq!(fs::read_to_string(&empty_path)?, "fn main() {}\n");
+
+        Ok(())
+    }
+
+    #[test]
+    fn file_signature_detects_same_size_overwrite_deletion_and_recreation() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("note.md");
+        fs::write(&path, "aaa")?;
+
+        let (sig, content) = read_with_signature(&path);
+        assert!(sig.is_some());
+        let Content::Text { text, format, .. } = content? else {
+            panic!("expected text content");
+        };
+        assert_eq!(text, "aaa");
+        assert!(!file_changed_since(sig, &path, true));
+
+        // Same-length immediate overwrite (may share the same filesystem timestamp tick).
+        fs::write(&path, "bbb")?;
+        assert!(file_changed_since(sig, &path, true));
+
+        // Self-save returns the exact matching signature so it does not trigger a reload.
+        let saved_sig = write_text_with_signature(&path, "ccc", format)?;
+        assert!(saved_sig.is_some());
+        assert!(!file_changed_since(saved_sig, &path, true));
+
+        // Deletion is detected; once loaded as missing (None), staying missing does not loop.
+        fs::remove_file(&path)?;
+        assert!(file_changed_since(saved_sig, &path, true));
+        let (missing_sig, missing_res) = read_with_signature(&path);
+        assert!(missing_sig.is_none());
+        assert!(missing_res.is_err());
+        assert!(!file_changed_since(missing_sig, &path, true));
+
+        // Recreating the file is detected immediately.
+        fs::write(&path, "restored")?;
+        assert!(file_changed_since(missing_sig, &path, true));
 
         Ok(())
     }

@@ -17,7 +17,7 @@ async function loadRelease() {
   }
 
   byId('version').textContent = `yi-code v${release.version}`;
-  byId('announcement').textContent = `v${release.version} 现已发布`;
+  byId('announcement').textContent = `Windows v${release.version}`;
   byId('notes').textContent = release.notes;
   byId('size').textContent = `x64 · EXE · ${(installer.size / 1024 / 1024).toFixed(1)} MiB`;
   byId('hash').textContent = installer.sha256;
@@ -34,6 +34,33 @@ loadRelease().catch(() => {
   byId('notes').textContent = '暂时无法获取发布包，请刷新页面重试。';
   for (const link of document.querySelectorAll('[data-download]')) {
     link.textContent = '下载暂不可用';
+  }
+});
+
+async function loadMacRelease() {
+  const response = await fetch('/mac.json', { cache: 'no-store' });
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  const release = JSON.parse((await response.json()).payload);
+  if (!/^\d+\.\d+\.\d+$/.test(release.version) ||
+      release.file !== `yi-code-${release.version}-macos-intel.dmg` ||
+      !/^[a-f0-9]{64}$/.test(release.sha256) || !(release.size > 0)) {
+    throw new Error('无效的 Mac 发布清单');
+  }
+  byId('mac-notes').textContent = release.notes;
+  byId('mac-version').textContent = `v${release.version} 预览版`;
+  byId('mac-announcement').textContent = `Mac v${release.version} 预览版`;
+  byId('mac-size').textContent = `Intel · DMG · ${(release.size / 1024 / 1024).toFixed(1)} MiB`;
+  byId('mac-hash').textContent = release.sha256;
+  byId('mac-checksum').hidden = false;
+  for (const link of document.querySelectorAll('[data-mac]')) {
+    link.href = `/${release.file}`;
+    link.download = release.file;
+  }
+}
+loadMacRelease().catch(() => {
+  byId('mac-notes').textContent = '暂时无法获取 Mac 发布包，请刷新页面重试。';
+  for (const link of document.querySelectorAll('[data-mac]')) {
+    link.textContent = 'Mac 下载暂不可用';
   }
 });
 

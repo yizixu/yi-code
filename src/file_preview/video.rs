@@ -51,12 +51,8 @@ const FIRST_FRAME_TIMEOUT: Duration = Duration::from_millis(1800);
 const TICKS_PER_SECOND: f64 = 10_000_000.0;
 const PLAYBACK_RATES: [f64; 5] = [1.0, 1.25, 1.5, 2.0, 0.5];
 
-pub(super) fn is_video_extension(extension: &str) -> bool {
-    matches!(
-        extension,
-        "mp4" | "m4v" | "mov" | "webm" | "mkv" | "avi" | "wmv" | "asf"
-    )
-}
+#[cfg(test)]
+use super::is_video_extension;
 
 #[derive(Clone, Debug)]
 pub struct VideoSnapshot {

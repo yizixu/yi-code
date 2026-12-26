@@ -1,7 +1,10 @@
 use super::*;
+pub(super) use crate::bot_commands::require_terminal_user;
 use crate::{
+    bot_commands::{self, BotCommand},
     codex_chat,
-    store::{Bot, CallbackRequest, Project, WorkArea},
+    session_commands::{self, project_value, workspace_value},
+    store::{CallbackRequest, Project, WorkArea},
 };
 use anyhow::{Context as _, Result, ensure};
 use serde_json::{Value, json};
@@ -47,110 +50,11 @@ enum Outcome {
 }
 
 impl Workspace {
-    fn session_launch(
-        &self,
-        sender: Option<&str>,
-        target_workspace: &str,
-        activate: bool,
-        allow_delegation: bool,
-        standalone: bool,
-        has_callback: bool,
-    ) -> Result<SessionLaunch> {
-        if standalone {
-            ensure!(
-                !allow_delegation,
-                "独立会话本身具备完整权限，不需要 allow_delegation"
-            );
-            ensure!(
-                !has_callback,
-                "独立会话不参与协助回传，请去掉 notify 或 batch"
-            );
-        }
-        let Some(parent) = sender else {
-            ensure!(!allow_delegation, "多层协作需要托管会话发起");
-            if standalone {
-                return Ok(SessionLaunch::Regular { activate });
-            }
-            return Ok(if activate {
-                SessionLaunch::CliActive
-            } else {
-                SessionLaunch::Background
-            });
-        };
-        let (_, sender_workspace, source) = self
-            .view
-            .library
-            .session_workspace(parent)
-            .context("找不到发起会话")?;
-        ensure!(!source.archived, "发起会话已归档");
-        ensure!(
-            source.helper_for.is_none() || source.allow_delegation,
-            "当前协作会话未获准继续创建会话，请由发起会话统一分派"
-        );
-        ensure!(
-            !self.chats.notification_turn(parent),
-            "异步结果汇总轮次不能再次创建协作会话"
-        );
-        if standalone {
-            return Ok(SessionLaunch::Regular { activate });
-        }
-        if activate {
-            return Ok(SessionLaunch::CliActive);
-        }
-        let same_workspace = sender_workspace.id == target_workspace;
-        if !same_workspace && !has_callback && !allow_delegation {
-            return Ok(SessionLaunch::Regular { activate: false });
-        }
-        Ok(SessionLaunch::Helper {
-            parent: parent.to_owned(),
-            allow_delegation,
-            side_chat: same_workspace,
-        })
-    }
-
-    pub(crate) fn watch_cli_host(
-        &self,
-        lease: std::sync::Arc<cli::background::Lease>,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.cli_dir.is_none() {
-            std::process::exit(1);
-        }
-        cx.spawn_in(w, async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(120))
-                    .await;
-                let requested = lease.handoff_requested();
-                let closed = this.update_in(cx, |s, w, _| {
-                    if !s.projects_hydrated || s.pending_command.is_some() || s.chats.handoff_busy()
-                    {
-                        return false;
-                    }
-                    if !requested
-                        && (s.last_cli_call.elapsed() < Duration::from_secs(60)
-                            || s.chats.has_active_turns())
-                    {
-                        return false;
-                    }
-                    s.ui_state_save_task = None;
-                    let (keep_terminals, previous_terminals) = s.prepare_terminal_shutdown();
-                    if let Err(error) = s.detach_chats() {
-                        s.ui_state.background_terminals = previous_terminals;
-                        eprintln!("后台会话交接失败：{error:#}");
-                        return false;
-                    }
-                    s.finish_terminal_shutdown(keep_terminals);
-                    w.remove_window();
-                    true
-                });
-                if closed.unwrap_or(true) {
-                    break;
-                }
-            }
-        })
-        .detach();
+    pub(super) fn reconnecting_sessions(&self) -> bool {
+        self.ui_state
+            .background_sessions
+            .keys()
+            .any(|slug| !self.chats.session_offline(slug))
     }
 
     pub(super) fn start_cli(&mut self, dir: PathBuf, w: &mut Window, cx: &mut Context<Self>) {
@@ -169,9 +73,7 @@ impl Workspace {
                 return;
             }
         };
-        if !self.cli_host {
-            crate::mobile_gateway::start(&dir, cx);
-        }
+        crate::mobile_gateway::start(&dir, cx);
         self.cli_dir = Some(dir);
         cx.spawn_in(w, async move |this, cx| {
             while let Ok(request) = rx.recv().await {
@@ -198,10 +100,7 @@ impl Workspace {
                     .update(cx, |s, _| {
                         !s.projects_hydrated
                             || (dispatching && s.pending_command.is_some())
-                            || s.ui_state
-                                .background_sessions
-                                .keys()
-                                .any(|slug| !s.chats.session_offline(slug))
+                            || s.reconnecting_sessions()
                     })
                     .unwrap_or(false)
                 {
@@ -305,9 +204,7 @@ impl Workspace {
                 let _ = pending.reply.send(Err(anyhow::anyhow!("找不到新建的会话")));
                 return;
             };
-            value["helper_for"] = json!(session.helper_for);
-            value["side_chat"] = json!(session.side_chat);
-            value["allow_delegation"] = json!(session.allow_delegation);
+            session_commands::finish_creation(&mut value, session);
         }
         if let Some(setup) = pending.setup {
             let CliSessionSetup {
@@ -373,21 +270,13 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Result<Outcome> {
         use cli::{Project, Workspace as Work};
-        self.last_cli_call = std::time::Instant::now();
-        ensure!(
-            !self.cli_host || command.background_capable(),
-            "此操作需要打开 yi-code 窗口"
-        );
         let library = &self.view.library;
         let result = match command {
-            Request::Status => Outcome::Now(json!({
-                "project": library.project().map(project_value),
-                "workspace_id": library.workspace().map(|workspace| &workspace.id),
-                "session_id": library.session().map(|session| &session.slug),
-                "group_id": library.active_group(),
-                "background": self.cli_host,
-                "busy": self.pending_command.is_some(),
-            })),
+            Request::Status => Outcome::Now(session_commands::status(
+                library,
+                false,
+                self.pending_command.is_some(),
+            )),
             Request::Catalog { refresh } => return Ok(self.handle_cli_catalog(refresh, cx)),
             Request::Provider {
                 action: cli::Provider::Models { agent, refresh },
@@ -492,17 +381,8 @@ impl Workspace {
                 if new_worktree {
                     require_terminal_user(sender, "创建 Git 工作树")?;
                 }
-                let path = project.canonicalize()?;
-                let index = library
-                    .projects
-                    .iter()
-                    .position(|p| !p.scratch && p.dir.canonicalize().is_ok_and(|dir| dir == path))
-                    .context("请先添加此项目目录")?;
-                let checkout = if new_worktree {
-                    Checkout::NewWorktree
-                } else {
-                    worktree.map_or(Checkout::Project, Checkout::ExistingWorktree)
-                };
+                let (index, checkout) =
+                    session_commands::workspace_target(library, &project, new_worktree, worktree)?;
                 backend(Command::NewWorkspace(index, name, checkout))
             }
             Work::Edit {
@@ -539,63 +419,19 @@ impl Workspace {
     }
 
     fn resolve_cli_session(&self, id: &str) -> Result<String> {
-        let library = &self.view.library;
-        if library.session_workspace(id).is_some() {
-            return Ok(id.to_owned());
-        }
-        let matches: Vec<&str> = library
-            .sessions()
-            .filter(|task| self.chats.session_id(task).as_deref() == Some(id))
-            .map(|task| task.slug.as_str())
-            .collect();
-        match matches.as_slice() {
-            [slug] => Ok((*slug).to_owned()),
-            [] => anyhow::bail!(
-                "找不到指定会话 \"{id}\"（支持 chat-/bot- 会话 ID 或 provider_session_id，可用 `session list --json` 查询）"
-            ),
-            _ => anyhow::bail!(
-                "provider_session_id \"{id}\" 匹配到多个会话：{}，请改用具体会话 ID",
-                matches.join(", ")
-            ),
-        }
+        session_commands::resolve_session(&self.view.library, id, |task| {
+            self.chats.session_id(task)
+        })
     }
 
     fn cli_archive_sessions(&self, ids: Vec<String>, cx: &App) -> Result<Outcome> {
         self.cli_available()?;
-        let mut seen = HashSet::new();
-        let mut archived = Vec::new();
-        let mut skipped = Vec::new();
-        for id in ids {
-            let slug = match self.resolve_cli_session(&id) {
-                Ok(slug) => slug,
-                Err(error) => {
-                    skipped.push(json!({"id": id, "reason": error.to_string()}));
-                    continue;
-                }
-            };
-            let (_, _, session) = self
-                .view
-                .library
-                .session_workspace(&slug)
-                .context("找不到指定会话")?;
-            let reason = if !seen.insert(slug.clone()) {
-                Some("重复的会话 ID")
-            } else if session.is_group_member() {
-                Some("群成员会话请通过 group 命令管理")
-            } else if session.archived {
-                Some("会话已归档")
-            } else if session.draft {
-                Some("尚未发送消息的临时会话")
-            } else {
-                self.session_archive_blocker(&slug, cx)
-            };
-            if let Some(reason) = reason {
-                skipped.push(json!({"id": id, "reason": reason}));
-            } else {
-                archived.push(slug);
-            }
-        }
-        let receipt = json!({"archived": archived, "skipped": skipped});
+        let (archived, receipt) = crate::session_archive::collect(
+            &self.view.library,
+            ids,
+            |task| self.chats.session_id(task),
+            |task| self.session_archive_blocker(&task.slug, cx),
+        )?;
         if archived.is_empty() {
             return Ok(Outcome::Now(receipt));
         }
@@ -612,37 +448,13 @@ impl Workspace {
         notify: bool,
         batch: Option<String>,
     ) -> Result<Option<CallbackRequest>> {
-        if !notify && batch.is_none() {
-            return Ok(None);
-        }
-        let source = sender.context("异步回传需要 yi-code 托管会话身份")?;
-        let (_, _, task) = self
-            .view
-            .library
-            .session_workspace(source)
-            .context("找不到发起会话")?;
-        ensure!(
-            !task.archived && !task.draft && !task.is_group_member(),
-            "异步回传需要有效的独立发起会话"
-        );
-        ensure!(
-            !self.chats.notification_turn(source),
-            "异步结果汇总轮次不能再次登记回传"
-        );
-        if let Some(name) = &batch {
-            ensure!(
-                !name.is_empty()
-                    && name.trim() == name
-                    && name.chars().count() <= 80
-                    && !name.contains(char::is_control),
-                "批次名需为 1 至 80 个字符，首尾不能有空白"
-            );
-        }
-        Ok(Some(CallbackRequest {
-            source: source.to_owned(),
+        session_commands::callback_request(
+            &self.view.library,
+            sender,
+            notify,
             batch,
-            resume: true,
-        }))
+            sender.is_some_and(|source| self.chats.notification_turn(source)),
+        )
     }
 
     fn handle_cli_session(
@@ -663,50 +475,12 @@ impl Workspace {
                 cx.notify();
                 return Ok(Outcome::Now(receipt));
             }
-            S::List {
-                workspace,
-                archived,
-                side_chat,
-                parent,
-                since,
-            } => {
-                if let Some(id) = &workspace {
-                    self.cli_workspace(id)?;
-                }
-                let cutoff = since
-                    .as_deref()
-                    .map(|raw| cli::parse_since_cutoff(raw, chrono::Local::now()))
-                    .transpose()?;
-                let parent = parent.as_deref();
-                let mut rows = library
-                    .workspaces()
-                    .filter(|(_, w)| workspace.as_ref().is_none_or(|id| &w.id == id))
-                    .flat_map(|(_, workspace)| {
-                        workspace
-                            .sessions
-                            .iter()
-                            .filter(|task| !task.is_group_member())
-                            .filter(move |task| archived || !task.archived)
-                            .filter(move |task| !side_chat || task.side_chat)
-                            .filter(move |task| {
-                                parent.is_none_or(|id| task.helper_for.as_deref() == Some(id))
-                            })
-                            .filter_map(|task| {
-                                let updated_at = self.session_updated_at(task);
-                                if let Some(cutoff) = cutoff
-                                    && !updated_at.is_some_and(|time| time >= cutoff)
-                                {
-                                    return None;
-                                }
-                                Some((updated_at, self.cli_session(task, &workspace.id, cx)))
-                            })
-                    })
-                    .collect::<Vec<_>>();
-                if cutoff.is_some() {
-                    rows.sort_by(|(a, _), (b, _)| b.cmp(a));
-                }
-                let sessions = rows.into_iter().map(|(_, value)| value).collect::<Vec<_>>();
-                return Ok(Outcome::Now(json!(sessions)));
+            list @ S::List { .. } => {
+                return Ok(Outcome::Now(session_commands::list(
+                    library,
+                    list,
+                    |task| self.session_info(task, cx),
+                )?));
             }
             S::New {
                 workspace,
@@ -738,8 +512,9 @@ impl Workspace {
                     require_terminal_user(sender, "切换权限模式")?;
                 }
                 let has_callback = notify || batch.is_some();
-                let launch = self.session_launch(
-                    sender,
+                let launch = session_commands::session_launch(
+                    &self.view.library,
+                    sender.map(|id| (id, self.chats.notification_turn(id))),
                     &workspace,
                     activate,
                     allow_delegation,
@@ -748,18 +523,13 @@ impl Workspace {
                 )?;
                 let slug = format!("chat-{}", Uuid::new_v4().simple());
                 let callback = self.callback_request(sender, notify, batch)?;
-                let (first_message_id, mut value) = if let Some(text) = text {
-                    ensure!(!text.trim().is_empty(), "消息内容为空");
-                    let (id, receipt) = self
-                        .chats
-                        .message_queues()?
-                        .dispatch(&slug, text, callback)?;
-                    (Some(id), receipt)
-                } else {
-                    ensure!(callback.is_none(), "登记回传需要首条任务 text 或 file");
-                    (None, json!({"session_id": slug, "notify_registered":false}))
-                };
-                value["workspace_id"] = json!(workspace);
+                let (first_message_id, value) = session_commands::creation_receipt(
+                    self.chats.message_queues()?,
+                    &workspace,
+                    &slug,
+                    text,
+                    callback,
+                )?;
                 let setup = (!pairs.is_empty() || wait).then(|| {
                     Box::new(CliSessionSetup {
                         slug: slug.clone(),
@@ -779,6 +549,7 @@ impl Workspace {
             | S::Read { ref id, .. }
             | S::Wait { ref id, .. }
             | S::Connect { ref id }
+            | S::MarkRead { ref id }
             | S::Open { ref id }
             | S::Close { ref id }
             | S::Restore { ref id }
@@ -903,6 +674,26 @@ impl Workspace {
                 return Ok(Outcome::Now(self.chats.cli_reply_status(&id, *message)?));
             }
             S::Queue { .. } => return Ok(Outcome::Now(self.chats.cli_queue(&id)?)),
+            S::MarkRead { .. } => {
+                require_terminal_user(sender, "标记会话已读")?;
+                ensure!(!session.archived, "会话已归档");
+                let cleared = self.chats.clear_unread(&id);
+                self.notices.mark_read_for_session(&id);
+                crate::notify::clear_session_toasts(&id);
+                let status = self
+                    .view
+                    .library
+                    .session_workspace(&id)
+                    .map_or("offline", |(_, _, session)| {
+                        self.chats.session_status_str(session)
+                    });
+                cx.notify();
+                return Ok(Outcome::Now(json!({
+                    "id": id,
+                    "status": status,
+                    "cleared": cleared,
+                })));
+            }
             _ => {}
         }
         self.cli_available()?;
@@ -936,18 +727,11 @@ impl Workspace {
             } => {
                 ensure_ready()?;
                 let callback = self.callback_request(sender, notify, batch)?;
-                let mut text = text
-                    .filter(|text| !text.trim().is_empty())
-                    .context("消息内容为空")?;
-                if let Some(sender) = sender {
-                    ensure!(sender != id, "请指定另一个会话作为接收方");
-                    let (_, _, source) = library
-                        .session_workspace(sender)
-                        .context("来源会话已关闭或移除")?;
-                    text = format!(
-                        "来自 yi-code 会话「{}」({sender}) 的消息\n\n{text}",
-                        source.name
-                    );
+                let text = session_commands::message_text(library, sender, &id, text)?;
+                if sender.is_none() {
+                    self.chats.clear_unread(&id);
+                    self.notices.mark_read_for_session(&id);
+                    crate::notify::clear_session_toasts(&id);
                 }
                 if session.can_configure() {
                     ensure!(
@@ -971,7 +755,16 @@ impl Workspace {
             }
             S::Steer { message, .. } => {
                 ensure_ready()?;
-                Outcome::Now(self.chats.cli_steer(&id, message)?)
+                let agent = self
+                    .view
+                    .library
+                    .sessions()
+                    .find(|s| s.slug == id)
+                    .map(|s| s.agent)
+                    .context("找不到指定会话")?;
+                let receipt = self.chats.cli_steer(&id, agent, message)?;
+                self.sync_antigravity_subagents(&id, cx);
+                Outcome::Now(receipt)
             }
             S::Resume { .. } => {
                 ensure_ready()?;
@@ -1247,106 +1040,41 @@ impl Workspace {
     }
 
     fn handle_cli_bot(&mut self, action: cli::Bot, sender: Option<&str>) -> Result<Outcome> {
-        use cli::Bot as B;
-        Ok(match action {
-            B::List => Outcome::Now(json!(self.view.library.global_bots)),
-            B::Show { id } => Outcome::Now(json!(
-                self.view.library.global_bot(id).context("找不到指定 Bot")?
-            )),
-            B::Save {
-                id,
-                name,
-                agent,
-                model,
-                effort,
-                fast,
-                skills,
-                tools,
-                text,
-                ..
-            } => {
-                self.cli_available()?;
-                require_terminal_user(sender, "保存 Bot 配置")?;
-                let id = id.unwrap_or_else(Uuid::new_v4);
-                let agent = agent.into();
-                let current = self.view.library.global_bot(id);
-                let mut defaults = current.map(|bot| bot.defaults.clone()).unwrap_or_default();
-                if current.is_some_and(|bot| bot.agent != agent) {
-                    defaults.fast = None;
-                    defaults.model = None;
-                }
-                if model.is_some() {
-                    defaults.model = model;
-                }
-                if let Some(effort) = effort {
-                    defaults.effort =
-                        clap::ValueEnum::from_str(&effort, false).map_err(anyhow::Error::msg)?;
-                }
-                defaults.fast = fast.or(defaults.fast);
-                if let Some(skills) = skills {
-                    let available = yi_code::skills::list(&self.ui_state_dir)?;
-                    defaults.skills =
-                        bot_selection(&skills, |key| available.iter().any(|s| s.name == key))?;
-                }
-                if let Some(tools) = tools {
-                    defaults.tools = bot_selection(&tools, |key| {
-                        yi_code::skills::TOOL_GROUPS
-                            .iter()
-                            .any(|(id, _)| *id == key)
-                    })?;
-                }
-                let bot = Bot {
-                    id,
-                    name,
-                    agent,
-                    prompt: text.context("任务内容为空")?,
-                    defaults,
-                };
+        if !matches!(action, cli::Bot::List | cli::Bot::Show { .. }) {
+            self.cli_available()?;
+        }
+        let library = &self.view.library;
+        let notification_turn = sender.is_some_and(|id| self.chats.notification_turn(id));
+        let command = bot_commands::prepare_bot(
+            library,
+            &self.ui_state_dir,
+            action,
+            sender,
+            notification_turn,
+        )?;
+        Ok(match command {
+            BotCommand::Now(value) => Outcome::Now(value),
+            BotCommand::Save(bot, value) => {
                 self.validate_bot_change(&bot)?;
-                Outcome::Backend(
-                    Command::SaveGlobalBot(bot),
-                    json!({"bot_id": id, "scope": "global"}),
-                    None,
-                )
+                Outcome::Backend(Command::SaveGlobalBot(bot), value, None)
             }
-            B::Delete { id, confirm } => {
-                self.cli_available()?;
-                require_terminal_user(sender, "删除 Bot")?;
-                ensure!(confirm, "请使用 --confirm 确认删除 Bot");
-                backend(Command::DeleteGlobalBot(id))
-            }
-            B::Run {
+            BotCommand::Delete(id) => backend(Command::DeleteGlobalBot(id)),
+            BotCommand::Run {
                 workspace,
                 id,
-                activate,
+                launch,
                 notify,
                 batch,
-                allow_delegation,
             } => {
-                self.cli_available()?;
-                let has_callback = notify || batch.is_some();
-                let launch = self.session_launch(
-                    sender,
-                    &workspace,
-                    activate,
-                    allow_delegation,
-                    false,
-                    has_callback,
-                )?;
                 let callback = self.callback_request(sender, notify, batch)?;
-                let bot = self.view.library.global_bot(id).context("找不到指定 Bot")?;
-                ensure!(
-                    self.settings.can_use_provider(bot.agent),
-                    "供应商当前不可用"
-                );
-                self.cli_workspace(&workspace)?;
-                let slug = format!("bot-{}", Uuid::new_v4().simple());
-                let (_, mut value) =
-                    self.chats
-                        .message_queues()?
-                        .dispatch(&slug, bot.prompt.clone(), callback)?;
-                value["scope"] = json!("global");
-                value["workspace_id"] = json!(workspace);
+                let (slug, _, value) = bot_commands::dispatch_bot(
+                    library,
+                    self.chats.message_queues()?,
+                    &workspace,
+                    id,
+                    callback,
+                    |agent| self.settings.can_use_provider(agent),
+                )?;
                 Outcome::Backend(
                     Command::RunGlobalBot(workspace, id, slug, launch),
                     value,
@@ -1356,224 +1084,20 @@ impl Workspace {
         })
     }
 
-    fn resolve_cli_memory_scope(
-        &self,
-        target: &str,
-        sender: Option<&str>,
-    ) -> Result<crate::memory::MemoryScope> {
-        let trimmed = target.trim();
-        if trimmed.eq_ignore_ascii_case("global") {
-            return Ok(crate::memory::MemoryScope::Global);
-        }
-        if trimmed.eq_ignore_ascii_case("self") {
-            let slug = sender.context("当前调用未关联会话，无法使用 --target self")?;
-            let (_, _, session) = self
-                .view
-                .library
-                .session_workspace(slug)
-                .context("找不到当前会话")?;
-            let bot_id = session.bot_id.context(
-                "当前会话不是 Bot 会话，请指定 --target global、project 或具体 Bot UUID",
-            )?;
-            ensure!(
-                self.view.library.global_bot(bot_id).is_some(),
-                "当前会话关联的 Bot 已移除"
-            );
-            return Ok(crate::memory::MemoryScope::Bot(bot_id));
-        }
-        if trimmed.eq_ignore_ascii_case("project") {
-            let project = sender
-                .and_then(|slug| self.view.library.session_workspace(slug))
-                .map(|(project, _, _)| project)
-                .or_else(|| self.view.library.project())
-                .filter(|project| !project.scratch)
-                .context("当前不在具体项目中，请改用 --target global 或 --target project:<KEY>")?;
-            return Ok(crate::memory::MemoryScope::Project(project.memory_key()));
-        }
-        if let Some(key) = trimmed.strip_prefix("project:") {
-            let key = key.trim();
-            ensure!(
-                self.view.library.project_by_memory_key(key).is_some(),
-                "找不到指定项目（请先用 memory targets 查询可用 project:<KEY>）"
-            );
-            return Ok(crate::memory::MemoryScope::Project(key.to_owned()));
-        }
-        let id = Uuid::parse_str(trimmed).context(
-            "target 必须是 global、self、project、project:<KEY> 或有效的 Bot UUID（可用 memory targets 查询）",
-        )?;
-        ensure!(
-            self.view.library.global_bot(id).is_some(),
-            "找不到指定 Bot（请先用 memory targets 查询可用 ID）"
-        );
-        Ok(crate::memory::MemoryScope::Bot(id))
-    }
-
-    fn memory_actor(&self, sender: Option<&str>) -> (crate::memory::HistorySource, String) {
-        let Some(slug) = sender else {
-            return (crate::memory::HistorySource::Manual, "CLI".into());
-        };
-        if let Some((_, _, session)) = self.view.library.session_workspace(slug) {
-            if let Some(bot_id) = session.bot_id
-                && let Some(bot) = self.view.library.global_bot(bot_id)
-            {
-                return (crate::memory::HistorySource::Agent, bot.name.clone());
-            }
-            return (crate::memory::HistorySource::Agent, session.name.clone());
-        }
-        (crate::memory::HistorySource::Agent, "智能体".into())
-    }
-
     fn handle_cli_memory(
         &mut self,
         action: cli::Memory,
         sender: Option<&str>,
         cx: &mut Context<Self>,
     ) -> Result<Outcome> {
-        use crate::memory::{MemoryScope, MemoryStore};
-        use cli::Memory as M;
-        let store = MemoryStore::new(&self.ui_state_dir);
-        let value = match action {
-            M::Targets => {
-                let global_doc = store.load(&MemoryScope::Global)?;
-                let sender_ctx = sender.and_then(|slug| self.view.library.session_workspace(slug));
-                let self_info = sender_ctx
-                    .and_then(|(_, _, session)| session.bot_id)
-                    .and_then(|bot_id| {
-                        let bot = self.view.library.global_bot(bot_id)?;
-                        let doc = store.load(&MemoryScope::Bot(bot_id)).ok()?;
-                        Some(json!({
-                            "target": "self",
-                            "bot_id": bot_id,
-                            "name": bot.name,
-                            "count": doc.entries.len(),
-                            "lines": doc.line_count,
-                            "max_lines": doc.max_lines,
-                        }))
-                    });
-                let current_project = sender_ctx
-                    .map(|(project, _, _)| project)
-                    .or_else(|| self.view.library.project())
-                    .filter(|project| !project.scratch)
-                    .map(|project| {
-                        let key = project.memory_key();
-                        let doc = store.load(&MemoryScope::Project(key.clone())).ok();
-                        json!({
-                            "target": "project",
-                            "project_target": format!("project:{key}"),
-                            "name": project.name(),
-                            "dir": project.dir,
-                            "count": doc.as_ref().map_or(0, |d| d.entries.len()),
-                            "lines": doc.as_ref().map_or(0, |d| d.line_count),
-                            "max_lines": crate::memory::MAX_MEMORY_LINES,
-                        })
-                    });
-                let bots: Vec<Value> = self
-                    .view
-                    .library
-                    .global_bots
-                    .iter()
-                    .map(|bot| {
-                        let doc = store.load(&MemoryScope::Bot(bot.id)).ok();
-                        json!({
-                            "target": bot.id,
-                            "name": bot.name,
-                            "agent": bot.agent.name(),
-                            "count": doc.as_ref().map_or(0, |d| d.entries.len()),
-                            "lines": doc.as_ref().map_or(0, |d| d.line_count),
-                            "max_lines": crate::memory::MAX_MEMORY_LINES,
-                        })
-                    })
-                    .collect();
-                let projects: Vec<Value> = self
-                    .view
-                    .library
-                    .projects
-                    .iter()
-                    .filter(|project| !project.scratch)
-                    .map(|project| {
-                        let key = project.memory_key();
-                        let doc = store.load(&MemoryScope::Project(key.clone())).ok();
-                        json!({
-                            "target": format!("project:{key}"),
-                            "name": project.name(),
-                            "dir": project.dir,
-                            "count": doc.as_ref().map_or(0, |d| d.entries.len()),
-                            "lines": doc.as_ref().map_or(0, |d| d.line_count),
-                            "max_lines": crate::memory::MAX_MEMORY_LINES,
-                        })
-                    })
-                    .collect();
-                json!({
-                    "global": {
-                        "target": "global",
-                        "label": "全局记忆",
-                        "count": global_doc.entries.len(),
-                        "lines": global_doc.line_count,
-                        "max_lines": global_doc.max_lines,
-                    },
-                    "self": self_info,
-                    "current_project": current_project,
-                    "bots": bots,
-                    "projects": projects,
-                })
-            }
-            M::List { target } => {
-                let scope = self.resolve_cli_memory_scope(&target, sender)?;
-                let doc = store.load(&scope)?;
-                json!({
-                    "target": target,
-                    "file": doc.file_path,
-                    "lines": doc.line_count,
-                    "max_lines": doc.max_lines,
-                    "entries": doc.entries,
-                })
-            }
-            M::Add { target, text } => {
-                let scope = self.resolve_cli_memory_scope(&target, sender)?;
-                let (source, actor) = self.memory_actor(sender);
-                let entry = store.add(&scope, &text, source, &actor)?;
-                let doc = store.load(&scope)?;
-                cx.notify();
-                json!({
-                    "target": target,
-                    "entry": entry,
-                    "lines": doc.line_count,
-                    "max_lines": doc.max_lines,
-                })
-            }
-            M::Update {
-                target,
-                index,
-                text,
-            } => {
-                let scope = self.resolve_cli_memory_scope(&target, sender)?;
-                let (source, actor) = self.memory_actor(sender);
-                let entry = store.update(&scope, index, &text, source, &actor)?;
-                let doc = store.load(&scope)?;
-                cx.notify();
-                json!({
-                    "target": target,
-                    "entry": entry,
-                    "lines": doc.line_count,
-                    "max_lines": doc.max_lines,
-                })
-            }
-            M::Delete { target, index } => {
-                let scope = self.resolve_cli_memory_scope(&target, sender)?;
-                let (source, actor) = self.memory_actor(sender);
-                let removed = store.delete(&scope, index, source, &actor)?;
-                let doc = store.load(&scope)?;
-                cx.notify();
-                json!({
-                    "target": target,
-                    "removed": removed,
-                    "lines": doc.line_count,
-                    "max_lines": doc.max_lines,
-                })
-            }
-        };
+        let editing = !matches!(action, cli::Memory::Targets | cli::Memory::List { .. });
+        let value = bot_commands::memory(&self.view.library, &self.ui_state_dir, action, sender)?;
+        if editing {
+            cx.notify();
+        }
         Ok(Outcome::Now(value))
     }
+
     fn can_probe_codex_models(&self) -> bool {
         self.settings.can_probe_provider(Agent::CodexChat)
     }
@@ -1584,39 +1108,18 @@ impl Workspace {
         config: Option<Value>,
         error: Option<String>,
     ) -> Value {
-        let cli_name = match agent {
-            Agent::CodexChat => "codex",
-            Agent::AntigravityChat => "antigravity",
-            Agent::OpenCodeChat => "opencode",
-            Agent::CodeBuddyChat => "codebuddy",
-            Agent::PiChat => "pi",
-        };
-        let mut entry = json!({
-            "agent": cli_name,
-            "name": agent.name(),
-            "enabled": self.settings.provider_enabled(agent),
-            "available": self.settings.can_use_provider(agent),
-            "cached": config.is_some(),
-            "config": config,
-        });
-        if let Some(error) = error {
-            entry["probe_error"] = json!(error);
-        }
-        entry
+        session_commands::provider_entry(
+            agent,
+            self.settings.provider_enabled(agent),
+            self.settings.can_use_provider(agent),
+            config,
+            error,
+        )
     }
 
     fn handle_cli_catalog(&self, refresh: bool, cx: &mut Context<Self>) -> Outcome {
         let library = &self.view.library;
-        let global_bot_count = library.global_bots.len();
-        let current = json!({
-            "workspace_id": library.workspace().map(|w| &w.id),
-            "session_id": library.session().map(|s| &s.slug),
-            "group_id": library.active_group(),
-        });
-        let workspaces: Vec<Value> = library
-            .workspaces()
-            .map(|(p, w)| workspace_value(p, w))
-            .collect();
+        let mut catalog = session_commands::catalog(library);
         let codex_cached = if refresh {
             None
         } else {
@@ -1635,12 +1138,8 @@ impl Workspace {
             let mut providers = Vec::with_capacity(Agent::ALL.len());
             providers.push(self.provider_model_entry(Agent::CodexChat, codex_cached, None));
             providers.extend(other_entries);
-            return Outcome::Now(json!({
-                "current": current,
-                "global_bot_count": global_bot_count,
-                "workspaces": workspaces,
-                "providers": providers,
-            }));
+            catalog["providers"] = Value::Array(providers);
+            return Outcome::Now(catalog);
         }
         let codex_enabled = self.settings.provider_enabled(Agent::CodexChat);
         let codex_available = self.settings.can_use_provider(Agent::CodexChat);
@@ -1660,26 +1159,18 @@ impl Workspace {
                 }
                 Err(error) => (None, Some(format!("{error:#}"))),
             };
-            let mut codex_entry = json!({
-                "agent": "codex",
-                "name": Agent::CodexChat.name(),
-                "enabled": codex_enabled,
-                "available": codex_available,
-                "cached": config.is_some(),
-                "config": config,
-            });
-            if let Some(error) = probe_error {
-                codex_entry["probe_error"] = json!(error);
-            }
+            let codex_entry = session_commands::provider_entry(
+                Agent::CodexChat,
+                codex_enabled,
+                codex_available,
+                config,
+                probe_error,
+            );
             let mut providers = Vec::with_capacity(other_entries.len() + 1);
             providers.push(codex_entry);
             providers.extend(other_entries);
-            Ok(json!({
-                "current": current,
-                "global_bot_count": global_bot_count,
-                "workspaces": workspaces,
-                "providers": providers,
-            }))
+            catalog["providers"] = Value::Array(providers);
+            Ok(catalog)
         }))
     }
 
@@ -1745,17 +1236,13 @@ impl Workspace {
                 }
                 Err(error) => (None, Some(format!("{error:#}"))),
             };
-            let mut codex_entry = json!({
-                "agent": "codex",
-                "name": Agent::CodexChat.name(),
-                "enabled": codex_enabled,
-                "available": codex_available,
-                "cached": config.is_some(),
-                "config": config,
-            });
-            if let Some(error) = probe_error {
-                codex_entry["probe_error"] = json!(error);
-            }
+            let codex_entry = session_commands::provider_entry(
+                Agent::CodexChat,
+                codex_enabled,
+                codex_available,
+                config,
+                probe_error,
+            );
             if single {
                 Ok(codex_entry)
             } else {
@@ -1770,49 +1257,4 @@ impl Workspace {
 
 fn backend(command: Command) -> Outcome {
     Outcome::Backend(command, json!({"applied": true}), None)
-}
-
-fn bot_selection(value: &str, known: impl Fn(&str) -> bool) -> Result<Option<Vec<String>>> {
-    match value.trim() {
-        "all" => Ok(None),
-        "none" => Ok(Some(Vec::new())),
-        value => {
-            let mut selected = Vec::new();
-            for key in value.split(',').map(str::trim) {
-                ensure!(known(key), "未知技能或工具组：{key}");
-                if !selected.iter().any(|s| s == key) {
-                    selected.push(key.to_owned());
-                }
-            }
-            Ok(Some(selected))
-        }
-    }
-}
-
-pub(super) fn require_terminal_user(sender: Option<&str>, action: &str) -> Result<()> {
-    ensure!(sender.is_none(), "{action}由用户在应用或普通终端中执行");
-    Ok(())
-}
-
-fn project_value(project: &Project) -> Value {
-    json!({"name": project.name(), "path": dunce::simplified(&project.dir), "git": project.is_git(),
-        "workspace_ids": project.workspaces.iter().map(|w| &w.id).collect::<Vec<_>>()})
-}
-
-fn workspace_value(project: &Project, workspace: &WorkArea) -> Value {
-    json!({"id": workspace.id, "name": workspace.name, "project": dunce::simplified(&project.dir),
-        "directory": dunce::simplified(workspace.directory(project)), "worktree": workspace.worktree.as_deref().map(dunce::simplified),
-        "scratch": project.scratch, "sessions": workspace.sessions.len().saturating_sub(workspace.groups.iter().map(|group|group.members.len()).sum()),"groups":workspace.groups.len()})
-}
-
-impl From<cli::ProviderName> for Agent {
-    fn from(value: cli::ProviderName) -> Self {
-        match value {
-            cli::ProviderName::Antigravity => Self::AntigravityChat,
-            cli::ProviderName::Codex => Self::CodexChat,
-            cli::ProviderName::Opencode => Self::OpenCodeChat,
-            cli::ProviderName::Codebuddy => Self::CodeBuddyChat,
-            cli::ProviderName::Pi => Self::PiChat,
-        }
-    }
 }

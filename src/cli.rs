@@ -11,19 +11,22 @@ use std::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions},
     sync::{Semaphore, oneshot},
     time::timeout,
 };
 use uuid::Uuid;
 
 pub mod background;
+pub mod ipc;
+use ipc::ServerStream;
+#[cfg(windows)]
+use tokio::net::windows::named_pipe::ServerOptions;
 pub mod mcp;
 
 #[derive(Parser)]
-#[command(name = "yi", version, about = "控制本机 yi-code 工作台和后台会话")]
+#[command(name = "yi", version = crate::VERSION, about = "控制本机 yi-code 工作台和后台会话")]
 pub struct Arguments {
-    /// 指定应用数据目录，默认使用 YI_CODE_DATA_DIR、程序旁已有 data 目录或 %LOCALAPPDATA%\yi-code\data
+    /// 指定应用数据目录，默认使用 YI_CODE_DATA_DIR、程序旁已有 data 目录或系统应用数据目录
     #[arg(long, global = true)]
     pub data_dir: Option<PathBuf>,
     /// 输出可供脚本读取的 JSON 回执
@@ -89,7 +92,7 @@ pub enum Command {
         #[command(subcommand)]
         action: Memory,
     },
-    /// 操作工作区的 PowerShell 终端
+    /// 操作工作区的终端
     Terminal {
         #[command(subcommand)]
         action: Terminal,
@@ -153,6 +156,18 @@ pub enum ProviderName {
     Opencode,
     Codebuddy,
     Pi,
+}
+
+impl From<ProviderName> for yi_session::agent::Agent {
+    fn from(value: ProviderName) -> Self {
+        match value {
+            ProviderName::Antigravity => Self::AntigravityChat,
+            ProviderName::Codex => Self::CodexChat,
+            ProviderName::Opencode => Self::OpenCodeChat,
+            ProviderName::Codebuddy => Self::CodeBuddyChat,
+            ProviderName::Pi => Self::PiChat,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -451,6 +466,8 @@ pub enum Session {
     },
     /// 后台连接会话，加载已有历史
     Connect { id: String },
+    /// 标记指定会话的未读回复为已读
+    MarkRead { id: String },
     /// 在窗口中打开会话标签
     Open { id: String },
     /// 关闭会话标签
@@ -1141,7 +1158,9 @@ impl HostContext {
         let executable = if background::is_host() {
             PathBuf::from(std::env::var_os(CLI_PATH)?)
         } else {
-            std::env::current_exe().ok()?.with_file_name("yi.exe")
+            std::env::current_exe()
+                .ok()?
+                .with_file_name(format!("yi{}", std::env::consts::EXE_SUFFIX))
         };
         executable.is_file().then(|| Self {
             executable,
@@ -1225,7 +1244,7 @@ impl HostContext {
             self.workspace, self.session
         ));
         if self.skills.as_ref().is_none_or(|skills| !skills.is_empty()) {
-            parts.push("操作工作台或代码审查时，用 yi_skill_list 发现适用技能，按需用 yi_skill_read 读取。用户指定智能体、模型、Bot 协助或要求异步、多线程时，读取 yi-orchestration，使用工作台协作。原生子代理用于当前会话内部工作。".into());
+            parts.push("操作工作台或代码审查时，用 yi_skill_list 发现适用技能，按需用 yi_skill_read 读取。用户指定智能体、模型、Bot 协助或要求异步、多线程时，读取 yi-orchestration，使用工作台协作。要第二意见、两方会诊或交接任务时，分别读取 yi-advisor、yi-committee、yi-handoff。原生子代理用于当前会话内部工作。".into());
         }
         if let Some(section) = memory
             && !section.trim().is_empty()
@@ -1255,6 +1274,7 @@ pub fn user_text(text: &str) -> &str {
         .map_or(text, |(_, rest)| rest)
 }
 
+#[cfg(windows)]
 fn local_app_data_known_folder() -> PathBuf {
     use std::{ffi::OsString, os::windows::ffi::OsStringExt};
     use windows_sys::Win32::{
@@ -1280,6 +1300,13 @@ fn local_app_data_known_folder() -> PathBuf {
     }));
     unsafe { CoTaskMemFree(raw.cast()) };
     path
+}
+
+#[cfg(target_os = "macos")]
+fn local_app_data_known_folder() -> PathBuf {
+    std::env::home_dir()
+        .expect("缺少用户主目录")
+        .join("Library/Application Support")
 }
 
 fn has_legacy_data(dir: &Path) -> bool {
@@ -1392,7 +1419,7 @@ fn pipe_name(dir: &Path) -> Result<String> {
         .canonicalize()
         .context("找不到应用数据目录，请先启动 yi-code")?;
     let digest = Sha256::digest(dir.to_string_lossy().to_lowercase().as_bytes());
-    Ok(format!(r"\\.\pipe\yi-code-{digest:x}"))
+    Ok(ipc::endpoint(&format!("{digest:x}")))
 }
 
 fn read_task_file(path: &Path) -> Result<String> {
@@ -1540,7 +1567,7 @@ async fn call_pipe(dir: &Path, pipe: &str, request: &Request) -> Result<Value> {
         let mut launching = false;
         let start = std::time::Instant::now();
         let mut stream = loop {
-            match ClientOptions::new().open(pipe) {
+            match ipc::connect(pipe).await {
                 Ok(stream) => break stream,
                 Err(error) if error.raw_os_error() == Some(231) => {
                     tokio::time::sleep(Duration::from_millis(50)).await
@@ -1593,7 +1620,7 @@ async fn listen(
     inbox: async_channel::Sender<Invocation>,
     ready: std::sync::mpsc::SyncSender<Result<()>>,
 ) {
-    let mut server = match make_pipe(pipe, true) {
+    let mut server = match ipc::Listener::bind(pipe) {
         Ok(server) => server,
         Err(error) => {
             let _ = ready.send(Err(error));
@@ -1608,13 +1635,9 @@ async fn listen(
         let Ok(slot) = slots.clone().acquire_owned().await else {
             return;
         };
-        if server.connect().await.is_err() {
-            return;
-        }
-        let Ok(next) = make_pipe(pipe, false) else {
+        let Ok(stream) = server.accept().await else {
             return;
         };
-        let stream = std::mem::replace(&mut server, next);
         let inbox = inbox.clone();
         tokio::spawn(async move {
             let _slot = slot;
@@ -1623,7 +1646,8 @@ async fn listen(
     }
 }
 
-pub fn make_pipe(pipe: &str, first: bool) -> Result<NamedPipeServer> {
+#[cfg(windows)]
+pub fn make_pipe(pipe: &str, first: bool) -> Result<ServerStream> {
     use windows_sys::Win32::{
         Foundation::LocalFree,
         Security::{
@@ -1665,10 +1689,7 @@ pub fn make_pipe(pipe: &str, first: bool) -> Result<NamedPipeServer> {
     result.context("无法创建 yi-code CLI 管道")
 }
 
-async fn handle(
-    mut stream: NamedPipeServer,
-    inbox: async_channel::Sender<Invocation>,
-) -> Result<()> {
+async fn handle(mut stream: ServerStream, inbox: async_channel::Sender<Invocation>) -> Result<()> {
     let request: Request = read_packet(&mut stream).await?;
     let (reply, result) = oneshot::channel();
     inbox
@@ -2153,6 +2174,15 @@ mod tests {
                     since: Some(ref value),
                 }
             } if id == "chat-1" && value == "2026-12-14"
+        ));
+        let mark_read =
+            Arguments::try_parse_from(["yi", "session", "mark-read", "chat-1"]).unwrap();
+        assert!(mark_read.command.background_capable());
+        assert!(matches!(
+            mark_read.command,
+            Command::Session {
+                action: Session::MarkRead { ref id }
+            } if id == "chat-1"
         ));
     }
 

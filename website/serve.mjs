@@ -17,6 +17,7 @@ const files = new Map([
   ['/review.webp', join(site, 'review.webp')],
   ['/logo.svg', join(assets, 'yi-code-logo.svg')],
   ['/update.json', join(releases, 'update.json')],
+  ['/mac.json', join(releases, 'mac.json')],
 ]);
 for (const name of ['codex', 'opencode', 'antigravity', 'codebuddy']) {
   files.set(`/${name}.svg`, join(assets, 'icons', `${name}.svg`));
@@ -30,6 +31,7 @@ const types = {
   '.svg': 'image/svg+xml',
   '.zip': 'application/zip',
   '.exe': 'application/vnd.microsoft.portable-executable',
+  '.dmg': 'application/x-apple-diskimage',
 };
 const lan = new BlockList();
 lan.addAddress('127.0.0.1');
@@ -48,7 +50,8 @@ createServer(async (req, res) => {
     }
     const path = (req.url ?? '/').split('?')[0];
     const archive = /^\/yi-code-[a-f0-9]{64}\.zip$/.test(path);
-    const installer = /^\/yi-code-Setup-\d+\.\d+\.\d+\.exe$/.test(path);
+    const installer = /^\/yi-code-Setup-\d+\.\d+\.\d+\.exe$/.test(path) ||
+      /^\/yi-code-\d+\.\d+\.\d+-macos-intel\.dmg$/.test(path);
     const file = archive || installer ? join(releases, path.slice(1)) : files.get(path);
     if (!file) return res.writeHead(404).end();
 
@@ -58,7 +61,7 @@ createServer(async (req, res) => {
     res.setHeader('Content-Length', size);
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Content-Security-Policy', "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'");
-    res.setHeader('Cache-Control', path === '/update.json' ? 'no-store' : 'no-cache');
+    res.setHeader('Cache-Control', path.endsWith('.json') ? 'no-store' : 'no-cache');
     if (archive) {
       res.setHeader('Content-Disposition', 'attachment; filename="yi-code-windows-x64.zip"');
     } else if (installer) {

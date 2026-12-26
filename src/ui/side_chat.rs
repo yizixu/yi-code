@@ -168,21 +168,18 @@ impl Workspace {
                 let ws = weak.clone();
                 let sel = selected.clone();
                 menu = menu.item(
-                    PopupMenuItem::new(format!(
-                        "带入当前协作提问 · {}",
-                        short(&active_name, 14)
-                    ))
-                    .icon(Asset::Network)
-                    .on_click(move |_, w, cx| {
-                        let _ = ws.update(cx, |s, cx| {
-                            s.send_selection_to_side_chat(
-                                Some(active_slug.clone()),
-                                sel.clone(),
-                                w,
-                                cx,
-                            );
-                        });
-                    }),
+                    PopupMenuItem::new(format!("带入当前协作提问 · {}", short(&active_name, 14)))
+                        .icon(Asset::Network)
+                        .on_click(move |_, w, cx| {
+                            let _ = ws.update(cx, |s, cx| {
+                                s.send_selection_to_side_chat(
+                                    Some(active_slug.clone()),
+                                    sel.clone(),
+                                    w,
+                                    cx,
+                                );
+                            });
+                        }),
                 );
                 if can_create {
                     let ws = weak.clone();
@@ -206,17 +203,15 @@ impl Workspace {
                     } else {
                         "新建协作提问"
                     };
-                    menu = menu.item(
-                        PopupMenuItem::new(label)
-                            .icon(Asset::Network)
-                            .on_click(move |_, w, cx| {
-                                let _ = ws.update(cx, |s, cx| {
-                                    s.send_selection_to_side_chat(None, sel.clone(), w, cx);
-                                });
-                            }),
-                    );
+                    menu = menu.item(PopupMenuItem::new(label).icon(Asset::Network).on_click(
+                        move |_, w, cx| {
+                            let _ = ws.update(cx, |s, cx| {
+                                s.send_selection_to_side_chat(None, sel.clone(), w, cx);
+                            });
+                        },
+                    ));
                 }
-                for (slug, name) in other_sides.iter().cloned() {
+                for (slug, name) in other_sides {
                     let ws = weak.clone();
                     let sel = selected.clone();
                     menu = menu.item(
@@ -236,13 +231,14 @@ impl Workspace {
                 }
             }
             let copy_text = selected.clone();
-            menu.separator().item(
-                PopupMenuItem::new("复制")
-                    .icon(Asset::Copy)
-                    .on_click(move |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
-                    }),
-            )
+            menu.separator()
+                .item(
+                    PopupMenuItem::new("复制")
+                        .icon(Asset::Copy)
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+                        }),
+                )
         });
     }
 
@@ -360,9 +356,8 @@ impl Workspace {
                     let parent = session.helper_for.as_deref();
                     parent == current
                         || target
-                        || selected.is_some_and(|s| {
-                            parent.is_some() && parent == s.helper_for.as_deref()
-                        })
+                        || selected
+                            .is_some_and(|s| parent.is_some() && parent == s.helper_for.as_deref())
                 } else {
                     true
                 }
@@ -470,7 +465,11 @@ impl Workspace {
                     .min_w_0()
                     .gap_1p5()
                     .items_center()
-                    .child(agent_icon(session.agent, cx).with_size(px(14.)).flex_shrink_0())
+                    .child(
+                        agent_icon(session.agent, cx)
+                            .with_size(px(14.))
+                            .flex_shrink_0(),
+                    )
                     .child(
                         div()
                             .max_w(px(title_max_w))
@@ -489,19 +488,18 @@ impl Workspace {
             )
             .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
                 menu = menu.scrollable(true).max_h(px(280.));
-                for (item_slug, item_name, item_status, is_current) in switcher_items.iter().cloned()
+                for (item_slug, item_name, item_status, is_current) in
+                    switcher_items.iter().cloned()
                 {
                     let weak = weak_switch.clone();
                     let label = format!("{item_name}  ·  {item_status}");
-                    menu = menu.item(
-                        PopupMenuItem::new(label)
-                            .checked(is_current)
-                            .on_click(move |_, w, cx| {
-                                let _ = weak.update(cx, |s, cx| {
-                                    s.open_side_chat_session(&item_slug, false, w, cx);
-                                });
-                            }),
-                    );
+                    menu = menu.item(PopupMenuItem::new(label).checked(is_current).on_click(
+                        move |_, w, cx| {
+                            let _ = weak.update(cx, |s, cx| {
+                                s.open_side_chat_session(&item_slug, false, w, cx);
+                            });
+                        },
+                    ));
                 }
                 let weak_back = weak_switch.clone();
                 menu.separator().item(
@@ -535,7 +533,11 @@ impl Workspace {
                         .icon(Asset::ArrowUpRight)
                         .on_click(move |_, w, cx| {
                             let _ = weak.update(cx, |s, cx| {
-                                s.click(Click::Run(Command::PromoteSideChat(s_promote.clone())), w, cx);
+                                s.click(
+                                    Click::Run(Command::PromoteSideChat(s_promote.clone())),
+                                    w,
+                                    cx,
+                                );
                             });
                         }),
                 );
@@ -546,7 +548,11 @@ impl Workspace {
                             .icon(Asset::GitBranch)
                             .on_click(move |_, w, cx| {
                                 let _ = weak.update(cx, |s, cx| {
-                                    s.click(Click::Run(Command::SelectSession(origin_slug.clone())), w, cx);
+                                    s.click(
+                                        Click::Run(Command::SelectSession(origin_slug.clone())),
+                                        w,
+                                        cx,
+                                    );
                                 });
                             }),
                     );
@@ -561,7 +567,10 @@ impl Workspace {
                         .on_click(move |_, w, cx| {
                             let _ = weak.update(cx, |s, cx| {
                                 s.click(
-                                    Click::Form(Form::RenameSession(s_rename.clone(), n_rename.clone())),
+                                    Click::Form(Form::RenameSession(
+                                        s_rename.clone(),
+                                        n_rename.clone(),
+                                    )),
                                     w,
                                     cx,
                                 );
@@ -575,7 +584,11 @@ impl Workspace {
                         .icon(Asset::FileText)
                         .on_click(move |_, w, cx| {
                             let _ = weak.update(cx, |s, cx| {
-                                s.click(Click::Chat(ChatAction::ExportMarkdown(s_export.clone())), w, cx);
+                                s.click(
+                                    Click::Chat(ChatAction::ExportMarkdown(s_export.clone())),
+                                    w,
+                                    cx,
+                                );
                             });
                         }),
                 );
@@ -607,7 +620,11 @@ impl Workspace {
                         .icon(Asset::Archive)
                         .on_click(move |_, w, cx| {
                             let _ = weak.update(cx, |s, cx| {
-                                s.click(Click::Run(Command::Archive(s_archive.clone(), true)), w, cx);
+                                s.click(
+                                    Click::Run(Command::Archive(s_archive.clone(), true)),
+                                    w,
+                                    cx,
+                                );
                             });
                         }),
                 );
@@ -706,13 +723,15 @@ impl Workspace {
                             .disabled(busy)
                             .tooltip(format!("切到发起会话 · {origin_name}"))
                             .accessibility_label(format!("切到发起会话 · {origin_name}"))
-                            .on_click(cx.listener(move |s, _, w, cx| {
-                                s.click(
-                                    Click::Run(Command::SelectSession(origin_slug.clone())),
-                                    w,
-                                    cx,
-                                );
-                            })),
+                            .on_click(cx.listener(
+                                move |s, _, w, cx| {
+                                    s.click(
+                                        Click::Run(Command::SelectSession(origin_slug.clone())),
+                                        w,
+                                        cx,
+                                    );
+                                },
+                            )),
                         )
                     })
                     .child(
@@ -753,7 +772,6 @@ impl Workspace {
             .child(self.render_chat_surface(
                 session,
                 ChatSurface::Side,
-                false,
                 width.max(240.),
                 window,
                 cx,
@@ -1097,7 +1115,9 @@ impl Workspace {
         let status = self.chats.session_status(session);
         let status_color = status_accent_color(status, surfaces, cx);
         let identity = self.collaboration_identity(session);
-        let preview = (!archived).then(|| self.chats.side_chat_preview(&slug)).flatten();
+        let preview = (!archived)
+            .then(|| self.chats.side_chat_preview(&slug))
+            .flatten();
         let needs_attention = !archived
             && matches!(
                 status,
@@ -1126,57 +1146,176 @@ impl Workspace {
             format!("{} · {}", session.name, identity)
         };
         let click_slug = slug.clone();
-        let card = col()
-            .id(SharedString::from(format!("side-chat-{slug}")))
-            .role(Role::Button)
-            .aria_label(label)
-            .w_full()
-            .min_w_0()
-            .px_2p5()
-            .py_2()
-            .gap_1()
-            .rounded(px(11.))
-            .border_1()
-            .border_color(card_border)
-            .bg(card_bg)
-            .when(!self.is_processing(), |d| {
-                d.cursor_pointer()
-                    .hover(|s| s.bg(surfaces.over).border_color(surfaces.accent_edge))
-            })
-            .tooltip(move |w, cx| wrapped_tooltip(tip.clone(), w, cx))
-            .on_click(cx.listener(move |s, _, w, cx| {
-                if s.is_processing() {
-                    return;
-                }
-                if archived {
-                    s.click(Click::Run(Command::Archive(click_slug.clone(), false)), w, cx);
-                } else {
+        let card = if archived {
+            let restore_slug = slug.clone();
+            let delete_slug = slug.clone();
+            let delete_name = session.name.clone();
+            row()
+                .id(SharedString::from(format!("side-chat-{slug}")))
+                .debug_selector(|| "archived-side-chat-card".into())
+                .role(Role::Button)
+                .aria_label(label)
+                .w_full()
+                .min_w_0()
+                .px_2p5()
+                .py_2()
+                .gap_2()
+                .items_center()
+                .rounded(px(11.))
+                .border_1()
+                .border_color(card_border)
+                .bg(card_bg)
+                .when(!self.is_processing(), |d| {
+                    d.cursor_pointer()
+                        .hover(|s| s.bg(surfaces.over).border_color(surfaces.accent_edge))
+                })
+                .tooltip(move |w, cx| wrapped_tooltip(tip.clone(), w, cx))
+                .on_click(cx.listener(move |s, _, w, cx| {
+                    if s.is_processing() {
+                        return;
+                    }
+                    s.click(
+                        Click::Run(Command::Archive(click_slug.clone(), false)),
+                        w,
+                        cx,
+                    );
+                }))
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .child(
+                            row()
+                                .w_full()
+                                .min_w_0()
+                                .gap_1p5()
+                                .items_center()
+                                .child(
+                                    agent_icon(session.agent, cx)
+                                        .with_size(px(15.))
+                                        .flex_shrink_0(),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(cx.theme().foreground)
+                                        .truncate()
+                                        .child(session.name.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(surfaces.sub)
+                                .truncate()
+                                .child(identity),
+                        ),
+                )
+                .child(
+                    row()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap_1()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            Button::new(SharedString::from(format!("restore-side-chat-{slug}")))
+                                .ghost()
+                                .xsmall()
+                                .h(px(26.))
+                                .px_2()
+                                .rounded(px(7.))
+                                .icon(Asset::RotateCcw)
+                                .label("恢复")
+                                .disabled(self.is_processing())
+                                .accessibility_label(format!("恢复协作会话 · {}", session.name))
+                                .tooltip("恢复并在右侧打开")
+                                .on_click(cx.listener(move |s, _, w, cx| {
+                                    cx.stop_propagation();
+                                    s.click(
+                                        Click::Run(Command::Archive(restore_slug.clone(), false)),
+                                        w,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("delete-side-chat-{slug}")))
+                                .ghost()
+                                .xsmall()
+                                .size(px(26.))
+                                .rounded(px(7.))
+                                .icon(Asset::Trash)
+                                .disabled(self.is_processing())
+                                .accessibility_label(format!("删除协作会话 · {delete_name}"))
+                                .tooltip("删除协作会话")
+                                .on_click(cx.listener(move |s, _, w, cx| {
+                                    cx.stop_propagation();
+                                    s.confirm_delete_sessions(
+                                        vec![delete_slug.clone()],
+                                        format!("删除协作会话「{delete_name}」？"),
+                                        "将永久删除会话记录和协助结果。".into(),
+                                        w,
+                                        cx,
+                                    );
+                                })),
+                        ),
+                )
+                .into_any_element()
+        } else {
+            col()
+                .id(SharedString::from(format!("side-chat-{slug}")))
+                .role(Role::Button)
+                .aria_label(label)
+                .w_full()
+                .min_w_0()
+                .px_2p5()
+                .py_2()
+                .gap_1()
+                .rounded(px(11.))
+                .border_1()
+                .border_color(card_border)
+                .bg(card_bg)
+                .when(!self.is_processing(), |d| {
+                    d.cursor_pointer()
+                        .hover(|s| s.bg(surfaces.over).border_color(surfaces.accent_edge))
+                })
+                .tooltip(move |w, cx| wrapped_tooltip(tip.clone(), w, cx))
+                .on_click(cx.listener(move |s, _, w, cx| {
+                    if s.is_processing() {
+                        return;
+                    }
                     s.open_session_target(click_slug.clone(), w, cx);
-                }
-            }))
-            .child(
-                row()
-                    .w_full()
-                    .min_w_0()
-                    .gap_1p5()
-                    .items_center()
-                    .child(
-                        agent_icon(session.agent, cx)
-                            .with_size(px(15.))
-                            .flex_shrink_0(),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(cx.theme().foreground)
-                            .truncate()
-                            .child(session.name.clone()),
-                    )
-                    .when(!archived, |r| {
-                        r.child(
+                }))
+                .child(
+                    row()
+                        .w_full()
+                        .min_w_0()
+                        .gap_1p5()
+                        .items_center()
+                        .child(
+                            agent_icon(session.agent, cx)
+                                .with_size(px(15.))
+                                .flex_shrink_0(),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(cx.theme().foreground)
+                                .truncate()
+                                .child(session.name.clone()),
+                        )
+                        .child(
                             row()
                                 .gap_1()
                                 .flex_shrink_0()
@@ -1193,66 +1332,54 @@ impl Workspace {
                                         .text_color(status_color)
                                         .child(status_short_label(status)),
                                 ),
-                        )
-                    })
-                    .when(archived, |r| {
-                        r.child(
-                            row()
-                                .gap_1()
-                                .flex_shrink_0()
-                                .items_center()
-                                .text_xs()
-                                .text_color(surfaces.sub)
-                                .child(Icon::new(Asset::RotateCcw).with_size(px(12.)))
-                                .child("恢复"),
-                        )
-                    }),
-            )
-            .child(
-                row()
-                    .w_full()
-                    .min_w_0()
-                    .gap_1p5()
-                    .items_center()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_xs()
-                            .text_color(surfaces.sub)
-                            .truncate()
-                            .child(identity),
-                    )
-                    .when(!archived && !is_side, |r| {
-                        r.child(
-                            div()
-                                .flex_shrink_0()
-                                .px_1p5()
-                                .rounded(px(5.))
-                                .bg(surfaces.over)
-                                .text_size(px(10.))
-                                .text_color(surfaces.sub)
-                                .child("主区"),
-                        )
-                    }),
-            )
-            .when_some(preview, |c, text| {
-                c.child(
-                    div()
+                        ),
+                )
+                .child(
+                    row()
                         .w_full()
                         .min_w_0()
-                        .text_xs()
-                        .text_color(surfaces.soft)
-                        .truncate()
-                        .child(text),
+                        .gap_1p5()
+                        .items_center()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(surfaces.sub)
+                                .truncate()
+                                .child(identity),
+                        )
+                        .when(!is_side, |r| {
+                            r.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px_1p5()
+                                    .rounded(px(5.))
+                                    .bg(surfaces.over)
+                                    .text_size(px(10.))
+                                    .text_color(surfaces.sub)
+                                    .child("主区"),
+                            )
+                        }),
                 )
-            });
+                .when_some(preview, |c, text| {
+                    c.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(surfaces.soft)
+                            .truncate()
+                            .child(text),
+                    )
+                })
+                .into_any_element()
+        };
 
         row()
             .flex_shrink_0()
             .w_full()
             .min_w_0()
-            .gap_1()
             .items_center()
             .when(!archived, |r| {
                 r.on_mouse_down(
@@ -1264,26 +1391,6 @@ impl Workspace {
                 )
             })
             .child(div().flex_1().min_w_0().child(card))
-            .when(archived, |r| {
-                let name = session.name.clone();
-                r.child(
-                    Button::new(SharedString::from(format!("delete-side-chat-{slug}")))
-                        .ghost()
-                        .xsmall()
-                        .icon(Asset::Trash)
-                        .accessibility_label(format!("删除协作会话 · {name}"))
-                        .tooltip("删除协作会话")
-                        .on_click(cx.listener(move |s, _, w, cx| {
-                            s.confirm_delete_sessions(
-                                vec![slug.clone()],
-                                format!("删除协作会话「{name}」？"),
-                                "将永久删除会话记录和协助结果。".into(),
-                                w,
-                                cx,
-                            );
-                        })),
-                )
-            })
     }
 }
 
@@ -1446,7 +1553,6 @@ mod tests {
             )
             .unwrap();
         let library = store.library.clone();
-        let work_dir = library.directory().map(std::path::Path::to_path_buf);
         let unavailable_dir = temp.path().join("no-backend");
         fs::write(&unavailable_dir, []).unwrap();
 
@@ -1458,7 +1564,8 @@ mod tests {
             let mut ws = Workspace::new(unavailable_dir, w, cx);
             ws.error = None;
             ws.view.library = library;
-            ws.view.work_dir = work_dir;
+            // Exercise the drawer and drafts without launching a live session client.
+            ws.view.work_dir = None;
             ws
         });
 
@@ -1529,10 +1636,7 @@ mod tests {
             merge_selection_quote("先看下这个：", "foo()"),
             "先看下这个：\n\n> foo()\n\n"
         );
-        assert_eq!(
-            merge_selection_quote("   ", "bar()"),
-            "> bar()\n\n"
-        );
+        assert_eq!(merge_selection_quote("   ", "bar()"), "> bar()\n\n");
         assert_eq!(
             selection_session_title("## NavigationStarting 回调"),
             "提问 · NavigationStarting 回调"
@@ -1575,7 +1679,6 @@ mod tests {
             )
             .unwrap();
         let library = store.library.clone();
-        let work_dir = library.directory().map(std::path::Path::to_path_buf);
         let unavailable_dir = temp.path().join("no-backend");
         fs::write(&unavailable_dir, []).unwrap();
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<Command>();
@@ -1589,7 +1692,7 @@ mod tests {
             ws.error = None;
             ws.tx = Some(cmd_tx);
             ws.view.library = library;
-            ws.view.work_dir = work_dir;
+            ws.view.work_dir = None;
             ws
         });
 
@@ -1607,12 +1710,17 @@ mod tests {
             assert!(ws.panels.open);
             assert_eq!(ws.active_side_tab(), Some(SideTab::SideChat));
             assert_eq!(ws.panels.active_side_chat.as_deref(), Some("collab-a"));
-            assert_eq!(ws.chats.side_input.read(cx).value(), "> SetCancel(true)\n\n");
+            assert_eq!(
+                ws.chats.side_input.read(cx).value(),
+                "> SetCancel(true)\n\n"
+            );
             assert_eq!(ws.chats.input.read(cx).value(), "主区草稿不变");
 
             // 2. Send selection to a brand new collaboration session
             ws.send_selection_to_side_chat(None, "NavigationStarting 同步执行".into(), w, cx);
-            let cmd = cmd_rx.try_recv().expect("should emit CreateSession command");
+            let cmd = cmd_rx
+                .try_recv()
+                .expect("should emit CreateSession command");
             match cmd {
                 Command::CreateSession(ws_id, slug, title, _, SessionLaunch::CliActive) => {
                     assert_eq!(ws_id, "scratch");

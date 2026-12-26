@@ -1011,7 +1011,7 @@ mod tests {
             let mut ws = Workspace::new(unavailable, w, cx);
             ws.error = None;
             ws.view.library = store.library;
-            ws.chats.tasks.entry(slug.clone()).or_default().phase = Phase::Idle;
+            ws.chats.tasks.entry(slug.clone()).or_default().core.phase = Phase::Idle;
             for agent in Agent::ALL {
                 ws.ui_state.set_known_models(
                     settings::provider_config_key(agent),
@@ -1154,7 +1154,7 @@ mod tests {
             ws.error = None;
             ws.view.library = store.library;
             ws.view.work_dir = Some(ws_dir.clone());
-            ws.chats.tasks.entry(slug.clone()).or_default().phase = Phase::Idle;
+            ws.chats.tasks.entry(slug.clone()).or_default().core.phase = Phase::Idle;
             let mut group = crate::ui::terminal_pane::TerminalGroup::default();
             group.tabs = vec![
                 crate::ui::terminal_pane::TerminalTab {

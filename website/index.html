@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>yi-code · 多智能体开发工作台</title>
-  <meta name="description" content="在 Windows 本地工作台中调度 Codex、OpenCode、Antigravity 和 CodeBuddy，管理独立 Git 工作树、审查改动并提交代码。">
+  <meta name="description" content="在 Windows 和 Intel Mac 上使用 yi-code，在本地项目中并行运行智能体、打开终端、查看 Git 改动。">
   <link rel="icon" href="/logo.svg">
   <link rel="preload" href="/dusk.webp" as="image">
   <link rel="stylesheet" href="/site.css">
@@ -14,11 +14,15 @@
   <svg xmlns="http://www.w3.org/2000/svg" class="symbols" aria-hidden="true">
     <symbol id="download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></symbol>
     <symbol id="windows" viewBox="0 0 20 20" stroke="none" fill="currentColor"><path d="M0 0h9.2v9.2H0zm10.8 0H20v9.2h-9.2zM0 10.8h9.2V20H0zm10.8 0H20V20h-9.2z"/></symbol>
+    <symbol id="mac" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M1 20h22"/></symbol>
     <symbol id="play" viewBox="0 0 24 24"><path fill="currentColor" d="M6 4.8a1 1 0 0 1 1.5-.86l12 7.2a1 1 0 0 1 0 1.72l-12 7.2A1 1 0 0 1 6 19.2Z"/></symbol>
     <symbol id="arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
     <symbol id="branch" viewBox="0 0 24 24"><circle cx="6" cy="18" r="3"/><circle cx="18" cy="6" r="3"/><path d="M6 3v12m12-6q0 9-9 9"/></symbol>
     <symbol id="chat" viewBox="0 0 24 24"><path d="M3 20l1-5a9 9 0 1 1 5 5Z"/></symbol>
     <symbol id="code" viewBox="0 0 24 24"><path d="m7 6-6 6 6 6m10-12 6 6-6 6M14 3l-4 18"/></symbol>
+    <symbol id="browser" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="18" rx="3"/><path d="M2 9h20M6 6h.1M9 6h.1"/></symbol>
+    <symbol id="clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><path d="M12 6v6l4 2"/></symbol>
+    <symbol id="phone" viewBox="0 0 24 24"><rect x="5.5" y="2" width="13" height="20" rx="2.5"/><path d="M11 18.5h2"/></symbol>
   </svg>
   <div class="sky"></div>
   <header class="wrap">
@@ -27,17 +31,18 @@
     <nav id="nav" aria-label="主导航">
       <a href="#demo">工作台</a><a href="#features">功能亮点</a><a href="#start">快速上手</a><a href="#release">更新日志</a>
     </nav>
-    <a class="compact button" data-download><svg><use href="#download"/></svg>下载</a>
+    <a class="compact button" href="#release"><svg><use href="#download"/></svg>下载</a>
   </header>
   <main>
     <section class="hero">
-      <a class="version" href="#release"><i></i><span id="announcement">查看版本更新</span><svg><use href="#arrow"/></svg></a>
+      <a class="version" href="#release"><i></i><span id="announcement">Windows</span> · <span id="mac-announcement">macOS</span><svg><use href="#arrow"/></svg></a>
       <h1>一个工作台，<wbr>多个智能体<span class="caret"></span></h1>
-      <p>在本地调度 AI 并行开发，<span>从任务分配到代码审查，一处完成。</span></p>
+      <p>让智能体并行写代码、补测试。<span>在同一项目中切换会话，审查改动。</span></p>
       <div class="actions">
         <a class="primary button" data-download><svg><use href="#windows"/></svg>下载 Windows 版</a>
-        <a class="secondary button" href="#demo" id="watch"><svg><use href="#play"/></svg>观看演示</a>
+        <a class="primary button" data-mac><svg><use href="#mac"/></svg>下载 Mac 版 · Intel</a>
       </div>
+      <a href="#demo" id="watch"><svg><use href="#play"/></svg>观看 Windows 版演示</a>
     </section>
 
     <section class="wrap" id="demo" aria-label="工作台实机演示">
@@ -45,7 +50,7 @@
         <div class="screens">
           <button id="zoom" aria-label="放大当前工作台截图" aria-haspopup="dialog">
             <img src="/search.webp" width="2078" height="1158" alt="实时搜索会话，左侧为项目与工作区，中间为操作记录，右侧为未暂存的 Git 差异">
-            <img src="/tests.webp" width="2078" height="1158" alt="单元测试会话，左侧为工作区，中间为测试结果表格，右侧为测试文件预览" hidden>
+            <img src="/tests.webp" width="2078" height="1158" alt="单元测试会话，中间列出三个通过的边界用例，右侧预览测试文件" hidden>
             <img src="/review.webp" width="2078" height="1158" alt="代码审查会话，中间为审查结果和提交说明，右侧为已暂存的两个文件" hidden>
           </button>
           <div class="hotspots" aria-hidden="true">
@@ -71,36 +76,48 @@
     </section>
 
     <section class="wrap section" id="features">
-      <h2>让智能体各司其职</h2>
+      <h2>Windows 工作台功能</h2>
       <div class="features">
-        <article><svg><use href="#chat"/></svg><h3>会话协作</h3><p>让一个智能体实现功能，另一个编写测试。协助会话完成后，结果自动回到发起任务的对话。</p></article>
-        <article><svg><use href="#branch"/></svg><h3>独立工作树</h3><p>为每项需求创建独立的 Git 工作树。切换工作区时，终端进程、打开的文件和提交草稿都在原处。</p></article>
-        <article><svg><use href="#code"/></svg><h3>审查与提交</h3><p>在对话旁逐行查看代码差异，暂存选中的文件。核对分支、变更和提交说明后，再确认提交。</p></article>
+        <article><svg><use href="#chat"/></svg><h3>会话协作</h3><p>在对话里 @ 另一个智能体，请它补测试或审查代码。任务完成后，结果自动回到原对话。</p></article>
+        <article><svg><use href="#branch"/></svg><h3>独立工作树</h3><p>为每项需求创建独立的 Git 工作树。切换工作区时，终端、打开的文件和提交草稿都在原处。</p></article>
+        <article><svg><use href="#code"/></svg><h3>审查与提交</h3><p>在对话旁逐行查看代码差异，暂存选中的文件。让 AI 起草提交说明，核对后再提交。</p></article>
+        <article><svg><use href="#browser"/></svg><h3>内置浏览器</h3><p>按 Ctrl+5 预览本地网页。用 Ctrl+Shift+X 圈出要调整的区域，把标注直接带回对话。</p></article>
+        <article><svg><use href="#clock"/></svg><h3>定时任务</h3><p>让智能体每个工作日汇总提交，或按 Cron 计划向群聊发送任务。工作台运行时自动执行。</p></article>
+        <article><svg><use href="#phone"/></svg><h3>手机接力</h3><p>扫码配对后，在手机上切换工作区、继续对话或调整待发队列。电脑负责运行智能体和处理审批。</p></article>
       </div>
       <div class="providers">
         <span><img loading="lazy" src="/codex.svg" alt="">Codex</span>
         <span><img loading="lazy" src="/opencode.svg" alt="">OpenCode</span>
         <span><img loading="lazy" src="/antigravity.svg" alt="">Antigravity</span>
         <span><img loading="lazy" src="/codebuddy.svg" alt="">CodeBuddy</span>
+        <span><svg viewBox="0 0 24 24" stroke-width="2.2" aria-hidden="true"><path d="M4 6.5h16M9 6.5v11c0 1.4-.6 2.3-1.8 2.8M15 6.5v10.5c0 1.7.9 2.6 2.4 2.6.7 0 1.3-.2 1.8-.5"/></svg>Pi</span>
       </div>
     </section>
     <section class="wrap section split" id="start">
       <h2>快速上手</h2>
       <div>
-        <details open><summary>安装并启动工作台</summary><p>使用 Windows 10 1809 或更新版本的 x64 系统。运行下载的 yi-code-Setup 安装包，无需管理员权限即可安装到 %LOCALAPPDATA%\Programs\yi-code，自动配置开始菜单、桌面快捷方式与用户 PATH 中的 yi 命令，用户数据保存在 %LOCALAPPDATA%\yi-code\data。</p></details>
+        <details open><summary>安装 Windows 版</summary><p>在 Windows 10 1809 或更高版本的 x64 电脑上运行 EXE 安装包，无需管理员权限。安装时可选桌面快捷方式和命令行集成。安装完成后，从开始菜单打开 yi-code。</p></details>
+        <details><summary>在 Intel Mac 上使用预览版</summary><p>需要 macOS 14 或更高版本。打开 DMG，将 yi-code 拖入「应用程序」。按 ⌘O 添加项目，创建工作区后按 ⌘N 新建智能体会话。按 ⌘2 查看 Git 变更，按 ⌘3 打开终端。</p></details>
         <details><summary>连接第一个智能体</summary><p>进入「设置 → 供应商」，选择要使用的智能体，按提示安装并登录。通过 npm 安装的供应商需要先安装 Node.js。</p></details>
         <details><summary>从本地项目开始协作</summary><p>在左侧添加项目，选择代码目录，创建工作区。点击标签栏的「＋」新建会话，为不同任务选择智能体。使用 Git 工作树前，请确认终端能运行 git 命令。</p></details>
-        <details><summary>在应用里接收官网更新</summary><p>接入同一局域网，工作台默认使用「官网」更新渠道，在启动时和每隔 30 分钟自动检查签名清单。出现新版本时，点击「立即更新并重启」即可校验 SHA-256 并同步升级工作台与 yi 命令。</p></details>
+        <details><summary>用手机继续对话</summary><p>首次使用需先配置 SSH 桥接网关。在电脑上打开「设置 → 移动端」，确认云端连接状态和授权范围，点击「生成配对二维码」。两分钟内用手机相机扫码即可进入网页版。使用期间请保持电脑和工作台在线。</p></details>
+        <details><summary>在应用里接收官网更新</summary><p>连接官网所在的局域网，客户端会在启动时和之后每隔 30 分钟检查签名清单。在「设置 → 关于 → 软件更新」中检查新版本。Windows 版选择「官网」，点击「立即更新并重启」即可同步升级桌面端和 yi 命令。Mac 版选择「下载并打开安装包」，校验完成后退出应用，将新版拖入原安装目录。</p></details>
       </div>
     </section>
     <section class="wrap section split" id="release">
-      <h2>更新日志</h2>
+      <h2>下载与更新</h2>
       <div>
-        <h3><span id="version"></span> <time></time></h3>
+        <h3>Windows · <span id="version"></span> <time></time></h3>
         <p id="notes" role="status">正在读取发布信息…</p>
         <a class="primary button" data-download><svg><use href="#windows"/></svg>下载 Windows 版</a>
         <span id="size"></span>
         <details id="checksum" hidden><summary>SHA-256</summary><code id="hash"></code></details>
+        <h3 class="mac-title">macOS · <span id="mac-version">Intel 预览版</span></h3>
+        <p id="mac-notes" role="status">正在读取发布信息…</p>
+        <p>需要 macOS 14 或更高版本，采用本地签名，尚未通过 Apple 公证。</p>
+        <a class="primary button" data-mac><svg><use href="#mac"/></svg>下载 Mac 版</a>
+        <span id="mac-size"></span>
+        <details id="mac-checksum" hidden><summary>SHA-256</summary><code id="mac-hash"></code></details>
       </div>
     </section>
   </main>

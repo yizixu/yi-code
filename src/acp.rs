@@ -14,7 +14,7 @@ use agent_client_protocol::{
         CreateElicitationRequest, CreateElicitationResponse, ElicitationAcceptAction,
         ElicitationAction, ElicitationCapabilities, ElicitationFormCapabilities, ElicitationMode,
         ElicitationScope, EnvVariable, ImageContent, Implementation, InitializeRequest,
-        LoadSessionRequest, McpServer, McpServerStdio, NewSessionRequest, PermissionOptionId,
+        LoadSessionRequest, McpServer, McpServerStdio, Meta, NewSessionRequest, PermissionOptionId,
         PlanCapabilities, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
         RequestPermissionResponse, ResumeSessionRequest, SelectedPermissionOutcome,
         SessionConfigId, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
@@ -26,18 +26,24 @@ use anyhow::{Context, Result, ensure};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     process::Stdio,
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::{process::Command, sync::oneshot, time::timeout};
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    process::Command,
+    sync::oneshot,
+    time::timeout,
+};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use uuid::Uuid;
 use yi_code::cli::HostContext;
 
 pub mod worker;
+pub use yi_session::{ContextUsage, Event, Input, Restore, SavedSession, TokenBreakdown};
 
 #[derive(Serialize, Deserialize)]
 pub struct ChatHost {
@@ -46,6 +52,30 @@ pub struct ChatHost {
 }
 
 impl ChatHost {
+    pub fn new(library: &crate::store::Library, dir: &std::path::Path, slug: &str) -> Option<Self> {
+        let (project, workspace, task) = library.session_workspace(slug)?;
+        let mut cli = yi_code::cli::HostContext::new(dir, &workspace.id, slug)?;
+        let bot = task.bot_id.and_then(|id| library.global_bot(id));
+        if let Some(bot) = bot {
+            cli.set_capabilities(bot.defaults.skills.clone(), bot.defaults.tools.clone());
+            let prompt = bot.prompt.trim();
+            if !prompt.is_empty() {
+                cli = cli.with_persona_section(format!(
+                    "[Bot 角色设定]\n当前身份：{}\n请始终遵循以下角色设定与工作准则响应用户：\n{}",
+                    bot.name, prompt
+                ));
+            }
+        }
+        Some(Self {
+            cli,
+            memory: crate::memory::SessionMemory {
+                store: crate::memory::MemoryStore::new(dir),
+                project: (!project.scratch).then(|| (project.memory_key(), project.name())),
+                bot: bot.map(|bot| (bot.id, bot.name.clone())),
+            },
+        })
+    }
+
     pub fn read_memory(&self, events: &async_channel::Sender<Event>) -> Option<String> {
         match self.memory.prompt_section() {
             Ok(section) => Some(section),
@@ -55,103 +85,6 @@ impl ChatHost {
             }
         }
     }
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub struct SavedSession {
-    pub id: SessionId,
-    pub cwd: PathBuf,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Restore {
-    Unavailable,
-    Load,
-    Resume,
-}
-
-#[derive(Serialize, Deserialize)]
-pub enum Input {
-    Prompt(String, Attachments),
-    Steer {
-        entry: usize,
-        text: String,
-        attachments: Attachments,
-    },
-    SetConfig(
-        SessionConfigId,
-        SessionConfigValueId,
-        SessionConfigOptionCategory,
-    ),
-    Cancel,
-    Decide(Uuid, PermissionOptionId),
-    Answer(Uuid, Answer),
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TokenBreakdown {
-    pub total: u64,
-    pub input: u64,
-    pub cached_input: u64,
-    pub cache_write: u64,
-    pub output: u64,
-    pub reasoning: u64,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct ContextUsage {
-    pub context_used: Option<u64>,
-    pub context_size: Option<u64>,
-    pub total: Option<TokenBreakdown>,
-    pub last: Option<TokenBreakdown>,
-    pub cost_amount: Option<f64>,
-    pub cost_currency: Option<String>,
-}
-
-impl ContextUsage {
-    pub fn merge(&mut self, next: Self) {
-        if let Some(used) = next.context_used {
-            self.context_used = Some(used);
-        }
-        if let Some(size) = next.context_size {
-            self.context_size = Some(size);
-        }
-        if let Some(total) = next.total {
-            self.total = Some(total);
-        }
-        if let Some(last) = next.last {
-            self.last = Some(last);
-        }
-        if let Some(amount) = next.cost_amount {
-            self.cost_amount = Some(amount);
-        }
-        if let Some(currency) = next.cost_currency {
-            self.cost_currency = Some(currency);
-        }
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-pub enum Event {
-    HistoryLoaded,
-    InjectedPrompt(String),
-    Ready(SavedSession, Restore, Option<Vec<SessionConfigOption>>),
-    HistoryReply {
-        id: String,
-        completed_at: Option<chrono::DateTime<chrono::Utc>>,
-        elapsed: Option<Duration>,
-    },
-    ConfigSet(Result<Vec<SessionConfigOption>, String>),
-    SteerResult(usize, Result<(), String>),
-    Update(Box<SessionUpdate>),
-    Usage(ContextUsage),
-    Permission(Uuid, Box<RequestPermissionRequest>),
-    PermissionClosed(Uuid),
-    Question(Uuid, Question),
-    QuestionClosed(Uuid),
-    End(StopReason),
-    PromptError(String),
-    Disconnected(String),
 }
 
 pub struct Connection {
@@ -220,6 +153,41 @@ impl Connection {
 }
 
 pub(crate) const ANTIGRAVITY_FULL_ACCESS: &str = "full-access";
+pub(crate) const COMPACT_TOOL_TITLE: &str = "压缩会话上下文";
+pub(crate) const COMPACT_COMPLETED_MESSAGE: &str = "已完成当前会话上下文压缩。";
+
+/// Extracts the slash command name (without leading `/`) when `text` starts with a
+/// valid slash command token (such as `/compact`, `/review`, `/skill:foo`), ignoring
+/// Unix file paths like `/usr/bin/env`.
+pub(crate) fn parse_slash_command_name(text: &str) -> Option<&str> {
+    let trimmed = text.trim();
+    let rest = trimmed.strip_prefix('/')?;
+    let cmd = rest.split_whitespace().next()?;
+    if cmd.is_empty()
+        || !cmd
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':'))
+    {
+        return None;
+    }
+    Some(cmd)
+}
+
+/// Parses `/compact [instructions]` (case-insensitive), returning the trimmed optional
+/// instructions slice.
+pub(crate) fn parse_compact_command(text: &str) -> Option<&str> {
+    let trimmed = text.trim();
+    let rest = trimmed.strip_prefix('/')?;
+    let (cmd, tail) = match rest.find(char::is_whitespace) {
+        Some(idx) => (&rest[..idx], rest[idx..].trim()),
+        None => (rest, ""),
+    };
+    cmd.eq_ignore_ascii_case("compact").then_some(tail)
+}
+
+pub(crate) fn is_compact_command(text: &str) -> bool {
+    parse_compact_command(text).is_some()
+}
 
 fn is_antigravity_full_access(value: &str) -> bool {
     value.eq_ignore_ascii_case(ANTIGRAVITY_FULL_ACCESS)
@@ -367,9 +335,13 @@ async fn connect(
     loop {
         #[cfg(feature = "acp-smoke")]
         let mut command = {
-            // This target is built separately for Windows GUI acceptance.
+            // Use the fixture only in isolated acceptance builds.
             let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/acp-fixture.py");
-            let mut command = command::command(&command::executable("python.exe")?);
+            let mut command = command::command(&command::executable(if cfg!(windows) {
+                "python.exe"
+            } else {
+                "python3"
+            })?);
             command
                 .arg(script)
                 .env("YI_CODE_ACP_TEST_SESSION", &task.slug);
@@ -392,6 +364,9 @@ async fn connect(
             crate::agent::Agent::OpenCodeChat => {
                 let mut command = command::opencode_command()?;
                 command.arg("acp");
+                let flags =
+                    merge_opencode_todo_flag(std::env::var("OPENCODE_FLAGS").ok().as_deref());
+                command.env("OPENCODE_FLAGS", flags);
                 (command, None)
             }
             crate::agent::Agent::CodeBuddyChat => {
@@ -410,20 +385,53 @@ async fn connect(
             host.cli.configure(&mut command);
         }
         let job = crate::command::process_job().context("无法创建 ACP 进程作业")?;
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
         let mut child = Command::from(command)
             .current_dir(&cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .with_context(|| format!("无法启动 {} ACP", task.agent.name()))?;
         #[cfg(not(feature = "acp-smoke"))]
         drop(_official_guard);
+        #[cfg(unix)]
+        crate::command::assign_job(&job, child.id().context("进程已退出")?)?;
+        #[cfg(windows)]
         crate::command::assign_job(&job, child.raw_handle().context("ACP 进程已退出")?)
             .context("无法将 ACP 进程绑定到会话生命周期")?;
         let stdin = child.stdin.take().context("ACP 缺少标准输入")?;
         let stdout = child.stdout.take().context("ACP 缺少标准输出")?;
+        let stderr_tail = Arc::new(Mutex::new(VecDeque::<String>::with_capacity(24)));
+        let stderr_handle = child.stderr.take().map(|stream| {
+            let tail = stderr_tail.clone();
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stream);
+                let mut buf = Vec::new();
+                loop {
+                    buf.clear();
+                    match reader.read_until(b'\n', &mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            let line = String::from_utf8_lossy(&buf)
+                                .trim_end_matches(['\r', '\n'])
+                                .trim()
+                                .to_owned();
+                            if !line.is_empty() {
+                                let clipped: String = line.chars().take(240).collect();
+                                let mut guard = tail.lock().unwrap();
+                                if guard.len() >= 20 {
+                                    guard.pop_front();
+                                }
+                                guard.push_back(clipped);
+                            }
+                        }
+                    }
+                }
+            })
+        });
         let transport = ByteStreams::new(stdin.compat_write(), stdout.compat());
 
         let route = Arc::new(Mutex::new(Route {
@@ -576,7 +584,7 @@ async fn connect(
             )
             .connect_with(transport, async |wire: sdk::v1::ConnectionTo<sdk::Agent>| {
                 let hello = InitializeRequest::new(ProtocolVersion::V1)
-                    .client_info(Implementation::new("yi-code", env!("CARGO_PKG_VERSION")))
+                    .client_info(Implementation::new("yi-code", yi_code::VERSION))
                     .client_capabilities(
                         ClientCapabilities::new()
                             .elicitation(
@@ -586,12 +594,21 @@ async fn connect(
                     );
                 let init = match timeout(Duration::from_secs(30), wire.send_request(hello).block_task()).await {
                     Ok(Ok(init)) => init,
-                    Ok(Err(error)) => return Ok(Err(protocol_error(agent, "初始化", &error))),
+                    Ok(Err(error)) => {
+                        let summary = format_stderr_summary(&stderr_tail);
+                        return Ok(Err(protocol_error_with_stderr(
+                            agent,
+                            "初始化",
+                            &error,
+                            summary.as_deref(),
+                        )));
+                    }
                     Err(_) => return Ok(Err(anyhow::anyhow!("等待 ACP 初始化超时"))),
                 };
                 if init.protocol_version != ProtocolVersion::V1 {
                     return Ok(Err(anyhow::anyhow!("ACP 协议版本不受支持")));
                 }
+                let use_steering_extension = supports_steering_extension(&init);
                 let caps = init.agent_capabilities;
                 let restore = if caps.load_session {
                     Restore::Load
@@ -752,6 +769,9 @@ async fn connect(
                         return Ok(Ok(SessionExit::Done));
                     }
                 }
+                let _ = events.try_send(Event::SteeringSupported(
+                    use_steering_extension || is_antigravity,
+                ));
 
                 let mut latest_config = config.unwrap_or_default();
                 let mut pending_host = match restart_pending_host {
@@ -874,7 +894,19 @@ async fn connect(
                                 let _ = events.try_send(Event::InjectedPrompt(prefix));
                                 pending_host = None;
                             }
-                            if let Err(error) = prompt(agent, &wire, &id, text, attachments, &commands, events, &route).await {
+                            if let Err(error) = prompt(
+                                agent,
+                                &wire,
+                                &id,
+                                text,
+                                attachments,
+                                use_steering_extension,
+                                &commands,
+                                events,
+                                &route,
+                            )
+                            .await
+                            {
                                 return Ok(Err(error));
                             }
                         }
@@ -887,9 +919,58 @@ async fn connect(
                 }
             });
         let exit = tokio::select! {
-            result = client => result.map_err(|error| protocol_error(agent, "连接", &error))??,
-            _ = child.wait() => anyhow::bail!("ACP 进程已退出，连接已断开"),
+            result = client => {
+                match result {
+                    Ok(Ok(exit)) => exit,
+                    Ok(Err(err)) => {
+                        let exit_status = timeout(Duration::from_millis(200), child.wait())
+                            .await
+                            .ok()
+                            .and_then(Result::ok);
+                        if let Some(handle) = stderr_handle {
+                            let _ = timeout(Duration::from_millis(100), handle).await;
+                        }
+                        let detail = format_exit_and_stderr(exit_status, &stderr_tail);
+                        if let Some(detail) = detail {
+                            let base = format!("{err:#}");
+                            if !base.contains(&detail) {
+                                anyhow::bail!("{base}（{detail}）");
+                            }
+                        }
+                        return Err(err);
+                    }
+                    Err(error) => {
+                        let exit_status = timeout(Duration::from_millis(200), child.wait())
+                            .await
+                            .ok()
+                            .and_then(Result::ok);
+                        if let Some(handle) = stderr_handle {
+                            let _ = timeout(Duration::from_millis(100), handle).await;
+                        }
+                        let summary = format_exit_and_stderr(exit_status, &stderr_tail);
+                        return Err(protocol_error_with_stderr(
+                            agent,
+                            "连接",
+                            &error,
+                            summary.as_deref(),
+                        ));
+                    }
+                }
+            }
+            status = child.wait() => {
+                if let Some(handle) = stderr_handle {
+                    let _ = timeout(Duration::from_millis(100), handle).await;
+                }
+                let detail = format_exit_and_stderr(status.ok(), &stderr_tail);
+                match detail {
+                    Some(detail) => anyhow::bail!("{} ACP 进程已退出（{detail}）", agent.name()),
+                    None => anyhow::bail!("{} ACP 进程已退出，连接已断开", agent.name()),
+                }
+            }
         };
+        if let Some(handle) = stderr_handle {
+            handle.abort();
+        }
         match exit {
             SessionExit::Done => return Ok(()),
             SessionExit::RestartAntigravity {
@@ -929,6 +1010,74 @@ fn build_prompt_blocks(text: String, attachments: Attachments) -> Vec<ContentBlo
     blocks
 }
 
+const SESSION_STEERING_METHOD: &str = "_session/steering";
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionSteeringParams {
+    session_id: SessionId,
+    prompt: Vec<ContentBlock>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionSteeringResponse {
+    #[serde(default)]
+    outcome: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+fn meta_supports_steering(meta: Option<&Meta>) -> bool {
+    meta.and_then(|m| m.get("steering"))
+        .and_then(|v| v.get("supported"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn supports_steering_extension(init: &sdk::v1::schema::InitializeResponse) -> bool {
+    meta_supports_steering(init.meta.as_ref())
+        || meta_supports_steering(init.agent_capabilities.meta.as_ref())
+}
+
+fn interpret_steering_response(
+    agent: crate::agent::Agent,
+    result: Result<serde_json::Value, sdk::Error>,
+) -> Result<(), String> {
+    match result {
+        Ok(value) => {
+            let parsed = serde_json::from_value::<SessionSteeringResponse>(value).ok();
+            match parsed.as_ref().and_then(|r| r.outcome.as_deref()) {
+                Some("injected") | Some("startedNewTurn") | None => Ok(()),
+                Some("promptRequired") => {
+                    let reason = parsed
+                        .as_ref()
+                        .and_then(|r| r.reason.as_deref())
+                        .map(str::trim)
+                        .filter(|r| !r.is_empty());
+                    match reason {
+                        Some("noRunningTurn") | None => Err("本轮已结束".into()),
+                        Some(reason) => Err(format!("{} 当前无法插话（{reason}）", agent.name())),
+                    }
+                }
+                Some("failed") => {
+                    let reason = parsed
+                        .as_ref()
+                        .and_then(|r| r.reason.as_deref())
+                        .map(str::trim)
+                        .filter(|r| !r.is_empty());
+                    match reason {
+                        Some(reason) => Err(format!("{} 插话失败：{reason}", agent.name())),
+                        None => Err(format!("{} 插话失败", agent.name())),
+                    }
+                }
+                Some(other) => Err(format!("{} 未确认插话（{other}）", agent.name())),
+            }
+        }
+        Err(error) => Err(protocol_error(agent, "插话", &error).to_string()),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn prompt(
     agent: crate::agent::Agent,
@@ -936,6 +1085,7 @@ async fn prompt(
     id: &SessionId,
     text: String,
     attachments: Attachments,
+    use_steering_extension: bool,
     commands: &async_channel::Receiver<Input>,
     events: &async_channel::Sender<Event>,
     route: &Mutex<Route>,
@@ -948,13 +1098,36 @@ async fn prompt(
         ));
         async move { (entry, reply.block_task().await) }
     };
+    let steer_request = |entry: usize, text: String, attachments: Attachments| {
+        let message = sdk::UntypedMessage::new(
+            SESSION_STEERING_METHOD,
+            SessionSteeringParams {
+                session_id: id.clone(),
+                prompt: build_prompt_blocks(text, attachments),
+            },
+        );
+        let reply = message.map(|msg| wire.send_request(msg));
+        async move {
+            let result = match reply {
+                Ok(reply) => reply.block_task().await,
+                Err(error) => Err(error),
+            };
+            (entry, interpret_steering_response(agent, result))
+        }
+    };
     let mut replies = FuturesUnordered::new();
+    let mut steers = FuturesUnordered::new();
+    let mut pending_steers = HashSet::new();
     replies.push(request(None, text, attachments));
     let mut cancel_deadline = None;
     let mut newest = None;
     while !replies.is_empty() {
         tokio::select! {
             biased;
+            Some((entry, reported)) = steers.next(), if !steers.is_empty() => {
+                pending_steers.remove(&entry);
+                let _ = events.try_send(Event::SteerResult(entry, reported));
+            }
             Some((entry, result)) = replies.next() => {
                 if let Some(entry) = entry {
                     let reported = match &result {
@@ -987,9 +1160,20 @@ async fn prompt(
                     };
                     if cancel_deadline.is_some() || waiting {
                         let _ = events.try_send(Event::SteerResult(entry, Err("请先处理当前请求或等待取消完成".into())));
-                    } else {
+                    } else if use_steering_extension {
+                        pending_steers.insert(entry);
+                        steers.push(steer_request(entry, text, attachments));
+                    } else if agent == crate::agent::Agent::AntigravityChat {
                         // Antigravity accepts another session/prompt as steering while this session is active.
                         replies.push(request(Some(entry), text, attachments));
+                    } else {
+                        let _ = events.try_send(Event::SteerResult(
+                            entry,
+                            Err(format!(
+                                "{} 当前不支持在回复期间直接插话，请改用排队发送",
+                                agent.name()
+                            )),
+                        ));
                     }
                 }
                 Ok(Input::Cancel) if cancel_deadline.is_none() => {
@@ -1016,6 +1200,23 @@ async fn prompt(
             },
         }
     }
+    if !steers.is_empty() {
+        let drain_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        while !steers.is_empty() {
+            tokio::select! {
+                biased;
+                Some((entry, reported)) = steers.next() => {
+                    pending_steers.remove(&entry);
+                    let _ = events.try_send(Event::SteerResult(entry, reported));
+                }
+                _ = wire.incoming_closed() => break,
+                _ = tokio::time::sleep_until(drain_deadline) => break,
+            }
+        }
+    }
+    for entry in pending_steers {
+        let _ = events.try_send(Event::SteerResult(entry, Err("本轮已结束".into())));
+    }
     end_turn(route);
     let (_, result) = newest.context("ACP 未返回本轮结果")?;
     let event = match result {
@@ -1033,10 +1234,83 @@ fn end_turn(route: &Mutex<Route>) {
     route.questions.clear();
 }
 
+fn format_stderr_summary(tail: &Mutex<VecDeque<String>>) -> Option<String> {
+    let lines: Vec<String> = {
+        let guard = tail.lock().unwrap();
+        guard
+            .iter()
+            .rev()
+            .filter(|line| !line.trim().is_empty())
+            .take(3)
+            .cloned()
+            .collect()
+    };
+    if lines.is_empty() {
+        return None;
+    }
+    let joined = lines.into_iter().rev().collect::<Vec<_>>().join(" | ");
+    let redacted = command::redact_sensitive_text(&joined);
+    let trimmed = redacted.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let clipped: String = trimmed.chars().take(280).collect();
+    Some(clipped)
+}
+
+fn format_exit_status(status: std::process::ExitStatus) -> String {
+    match status.code() {
+        Some(code) if !(0..0x10000).contains(&code) => {
+            format!("退出码 {code} / 0x{:08X}", code as u32)
+        }
+        Some(code) => format!("退出码 {code}"),
+        None => "进程异常终止".to_owned(),
+    }
+}
+
+fn format_exit_and_stderr(
+    status: Option<std::process::ExitStatus>,
+    tail: &Mutex<VecDeque<String>>,
+) -> Option<String> {
+    let exit_str = status.map(format_exit_status);
+    let stderr_str = format_stderr_summary(tail);
+    match (exit_str, stderr_str) {
+        (Some(exit), Some(stderr)) => Some(format!("{exit}；{stderr}")),
+        (Some(exit), None) => Some(exit),
+        (None, Some(stderr)) => Some(stderr),
+        (None, None) => None,
+    }
+}
+
+#[cfg(any(test, not(feature = "acp-smoke")))]
+fn merge_opencode_todo_flag(existing: Option<&str>) -> String {
+    let Some(raw) = existing.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "todo".to_owned();
+    };
+    let mentions_todo = raw
+        .split(',')
+        .map(str::trim)
+        .any(|token| token.eq_ignore_ascii_case("todo") || token.eq_ignore_ascii_case("-todo"));
+    if mentions_todo {
+        raw.to_owned()
+    } else {
+        format!("{raw},todo")
+    }
+}
+
 fn protocol_error(
     agent: crate::agent::Agent,
     operation: &str,
     error: &sdk::Error,
+) -> anyhow::Error {
+    protocol_error_with_stderr(agent, operation, error, None)
+}
+
+fn protocol_error_with_stderr(
+    agent: crate::agent::Agent,
+    operation: &str,
+    error: &sdk::Error,
+    stderr_summary: Option<&str>,
 ) -> anyhow::Error {
     let code = i32::from(error.code);
     if code == -32000 {
@@ -1057,8 +1331,45 @@ fn protocol_error(
         };
         return anyhow::anyhow!("{message}");
     }
-    // Runtime error payloads and stderr may contain authentication details.
-    anyhow::anyhow!("{} {operation}失败（错误码 {code}）", agent.name())
+    if sdk::is_incoming_transport_closed(error) || sdk::is_connection_terminated(error) {
+        return match stderr_summary {
+            Some(detail) => anyhow::anyhow!(
+                "{} {operation}失败：进程连接意外中断（{detail}）",
+                agent.name()
+            ),
+            None => anyhow::anyhow!(
+                "{} {operation}失败：进程在响应前提前退出或关闭连接（错误码 {code}）",
+                agent.name()
+            ),
+        };
+    }
+    let msg = command::redact_sensitive_text(error.message.trim());
+    let useful_msg = (!msg.is_empty()
+        && !msg.eq_ignore_ascii_case("internal error")
+        && !msg.eq_ignore_ascii_case("incoming transport closed")
+        && !msg.eq_ignore_ascii_case("connection terminated"))
+    .then_some(msg);
+    match (useful_msg, stderr_summary) {
+        (Some(msg), Some(detail)) => {
+            let clipped: String = msg.chars().take(180).collect();
+            anyhow::anyhow!(
+                "{} {operation}失败（错误码 {code}）：{clipped}（{detail}）",
+                agent.name()
+            )
+        }
+        (Some(msg), None) => {
+            let clipped: String = msg.chars().take(200).collect();
+            anyhow::anyhow!(
+                "{} {operation}失败（错误码 {code}）：{clipped}",
+                agent.name()
+            )
+        }
+        (None, Some(detail)) => anyhow::anyhow!(
+            "{} {operation}失败（错误码 {code}）：{detail}",
+            agent.name()
+        ),
+        (None, None) => anyhow::anyhow!("{} {operation}失败（错误码 {code}）", agent.name()),
+    }
 }
 
 #[cfg(test)]
@@ -1129,5 +1440,264 @@ mod tests {
         );
         assert!(has_model_config(&options));
         assert!(!has_model_config(&options[1..]));
+    }
+
+    #[test]
+    fn parses_slash_and_compact_commands_without_matching_paths() {
+        assert_eq!(parse_compact_command("/compact"), Some(""));
+        assert_eq!(parse_compact_command("  /COMPACT   "), Some(""));
+        assert_eq!(
+            parse_compact_command("/compact 保留关键决策"),
+            Some("保留关键决策")
+        );
+        assert!(is_compact_command("/compact"));
+        assert!(!is_compact_command("请帮我 /compact"));
+        assert!(!is_compact_command("/compact-extra"));
+
+        assert_eq!(parse_slash_command_name("/compact"), Some("compact"));
+        assert_eq!(parse_slash_command_name("/status"), Some("status"));
+        assert_eq!(
+            parse_slash_command_name("/skill:review-pr"),
+            Some("skill:review-pr")
+        );
+        assert_eq!(parse_slash_command_name("/usr/bin/env"), None);
+        assert_eq!(parse_slash_command_name("/path/to/file.rs"), None);
+        assert_eq!(parse_slash_command_name("normal text"), None);
+    }
+
+    #[test]
+    fn context_usage_tracks_and_clears_pending_compact_refresh() {
+        let mut usage = ContextUsage {
+            context_used: Some(226_926),
+            context_size: Some(1_048_576),
+            cost_amount: Some(0.12),
+            cost_currency: Some("USD".into()),
+            ..Default::default()
+        };
+
+        usage.mark_compacted_pending_refresh();
+        assert_eq!(usage.context_used, None);
+        assert_eq!(usage.context_size, Some(1_048_576));
+        assert_eq!(usage.cost_amount, Some(0.12));
+        assert!(usage.pending_compact_refresh);
+
+        // Merging size/cost-only updates preserves pending_compact_refresh.
+        usage.merge(ContextUsage {
+            context_size: Some(1_048_576),
+            cost_amount: Some(0.15),
+            ..Default::default()
+        });
+        assert_eq!(usage.context_used, None);
+        assert!(usage.pending_compact_refresh);
+        assert_eq!(usage.cost_amount, Some(0.15));
+
+        // Next real turn's usage clears pending_compact_refresh.
+        usage.merge(ContextUsage {
+            context_used: Some(25_985),
+            context_size: Some(1_048_576),
+            ..Default::default()
+        });
+        assert_eq!(usage.context_used, Some(25_985));
+        assert!(!usage.pending_compact_refresh);
+
+        // Merging a replayed pending-compact usage clears stale cached context_used.
+        usage.merge(ContextUsage {
+            context_size: Some(1_048_576),
+            pending_compact_refresh: true,
+            ..Default::default()
+        });
+        assert_eq!(usage.context_used, None);
+        assert!(usage.pending_compact_refresh);
+    }
+
+    #[test]
+    fn detects_steering_extension_capability_from_init_meta() {
+        let mut init = sdk::v1::schema::InitializeResponse::new(ProtocolVersion::V1);
+        assert!(!supports_steering_extension(&init));
+
+        init.meta = serde_json::json!({ "steering": { "supported": true } })
+            .as_object()
+            .cloned();
+        assert!(supports_steering_extension(&init));
+
+        let mut cap_init = sdk::v1::schema::InitializeResponse::new(ProtocolVersion::V1);
+        cap_init.agent_capabilities.meta = serde_json::json!({ "steering": { "supported": true } })
+            .as_object()
+            .cloned();
+        assert!(supports_steering_extension(&cap_init));
+
+        let mut disabled = sdk::v1::schema::InitializeResponse::new(ProtocolVersion::V1);
+        disabled.meta = serde_json::json!({ "steering": { "supported": false } })
+            .as_object()
+            .cloned();
+        assert!(!supports_steering_extension(&disabled));
+    }
+
+    #[test]
+    fn interprets_session_steering_outcomes_and_errors() {
+        let agent = crate::agent::Agent::OpenCodeChat;
+        assert_eq!(
+            interpret_steering_response(agent, Ok(serde_json::json!({ "outcome": "injected" }))),
+            Ok(())
+        );
+        assert_eq!(
+            interpret_steering_response(
+                agent,
+                Ok(serde_json::json!({ "outcome": "startedNewTurn" }))
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            interpret_steering_response(
+                agent,
+                Ok(serde_json::json!({
+                    "outcome": "promptRequired",
+                    "reason": "noRunningTurn"
+                }))
+            ),
+            Err("本轮已结束".into())
+        );
+        assert_eq!(
+            interpret_steering_response(
+                agent,
+                Ok(serde_json::json!({
+                    "outcome": "failed",
+                    "reason": "queue full"
+                }))
+            ),
+            Err("OpenCode 插话失败：queue full".into())
+        );
+        let rpc_err =
+            interpret_steering_response(agent, Err(sdk::Error::internal_error().data("boom")));
+        assert!(rpc_err.is_err());
+    }
+
+    #[tokio::test]
+    async fn prompt_uses_session_steering_extension_without_concurrent_prompt() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (client_read, client_write) = tokio::io::split(client_io);
+        let (server_read, mut server_write) = tokio::io::split(server_io);
+
+        let server = tokio::spawn(async move {
+            let mut lines = tokio::io::BufReader::new(server_read).lines();
+            let mut active_prompt_id: Option<serde_json::Value> = None;
+            let mut saw_steering = false;
+
+            while let Ok(Some(line)) = lines.next_line().await {
+                let msg: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                let id = msg.get("id").cloned();
+                match method {
+                    "session/prompt" => {
+                        assert!(
+                            active_prompt_id.is_none(),
+                            "must not send concurrent session/prompt when steering extension is enabled"
+                        );
+                        assert_eq!(msg["params"]["sessionId"], "ses_test");
+                        active_prompt_id = id;
+                    }
+                    "_session/steering" => {
+                        assert_eq!(msg["params"]["sessionId"], "ses_test");
+                        assert_eq!(msg["params"]["prompt"][0]["text"], "请先别改代码");
+                        saw_steering = true;
+                        let resp = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id.unwrap(),
+                            "result": { "outcome": "injected" }
+                        });
+                        server_write
+                            .write_all(format!("{resp}\n").as_bytes())
+                            .await
+                            .unwrap();
+                        server_write.flush().await.unwrap();
+
+                        let prompt_resp = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": active_prompt_id.take().unwrap(),
+                            "result": { "stopReason": "end_turn" }
+                        });
+                        server_write
+                            .write_all(format!("{prompt_resp}\n").as_bytes())
+                            .await
+                            .unwrap();
+                        server_write.flush().await.unwrap();
+                        break;
+                    }
+                    other => panic!("unexpected ACP method: {other}"),
+                }
+            }
+            assert!(saw_steering);
+        });
+
+        let (cmd_tx, cmd_rx) = async_channel::unbounded();
+        let (ev_tx, ev_rx) = async_channel::unbounded();
+        let route = Mutex::new(Route::default());
+        let transport = ByteStreams::new(client_write.compat_write(), client_read.compat());
+
+        let client_result = sdk::Client
+            .v1()
+            .connect_with(
+                transport,
+                async |wire: sdk::v1::ConnectionTo<sdk::Agent>| {
+                    let steer_sender = cmd_tx.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        let _ = steer_sender
+                            .send(Input::Steer {
+                                entry: 3,
+                                text: "请先别改代码".into(),
+                                attachments: Attachments::default(),
+                            })
+                            .await;
+                    });
+                    prompt(
+                        crate::agent::Agent::OpenCodeChat,
+                        &wire,
+                        &SessionId::new("ses_test"),
+                        "模拟任务计划".into(),
+                        Attachments::default(),
+                        true,
+                        &cmd_rx,
+                        &ev_tx,
+                        &route,
+                    )
+                    .await
+                    .map_err(|e| sdk::Error::internal_error().data(e.to_string()))
+                },
+            )
+            .await;
+
+        assert!(client_result.is_ok(), "client failed: {client_result:?}");
+        server.await.unwrap();
+
+        let first = ev_rx.recv().await.unwrap();
+        assert!(matches!(first, Event::SteerResult(3, Ok(()))));
+        let second = ev_rx.recv().await.unwrap();
+        assert!(matches!(second, Event::End(StopReason::EndTurn)));
+    }
+
+    #[test]
+    fn merge_opencode_todo_flag_enables_todo_while_preserving_existing_overrides() {
+        assert_eq!(merge_opencode_todo_flag(None), "todo");
+        assert_eq!(merge_opencode_todo_flag(Some("")), "todo");
+        assert_eq!(merge_opencode_todo_flag(Some("   ")), "todo");
+        assert_eq!(merge_opencode_todo_flag(Some("todo")), "todo");
+        assert_eq!(merge_opencode_todo_flag(Some("all")), "all,todo");
+        assert_eq!(
+            merge_opencode_todo_flag(Some("machines, artifacts")),
+            "machines, artifacts,todo"
+        );
+        // Preserve explicit opt-out or already-present token without duplicating.
+        assert_eq!(merge_opencode_todo_flag(Some("-todo")), "-todo");
+        assert_eq!(
+            merge_opencode_todo_flag(Some("machines, -todo")),
+            "machines, -todo"
+        );
+        assert_eq!(
+            merge_opencode_todo_flag(Some("machines, todo")),
+            "machines, todo"
+        );
     }
 }

@@ -205,7 +205,7 @@ impl Render for MobilePage {
             } else {
                 (
                     "本机网关未连接",
-                    "在工作台数据目录配置 mobile-gateway.json，重启工作台后即可自动连接。".into(),
+                    "在数据目录配置 mobile-gateway.json 并重启即可连接。".into(),
                 )
             };
             return page
@@ -239,21 +239,27 @@ impl Render for MobilePage {
                 .child(option_row_with_hint(
                     "工作台地址",
                     gateway.origin.clone(),
-                    row().gap_2().child(dot(online, cx)).child(status),
+                    row()
+                        .gap_2()
+                        .whitespace_nowrap()
+                        .child(dot(online, cx))
+                        .child(status),
                     cx,
                 ))
                 .child(
-                    option_row_with_hint(
-                        "授权范围",
-                        gateway.workspace.clone(),
-                        hint(
-                            "可查看、新建、连接、归档及恢复会话，调整模型参数，发送消息、中断任务及管理待发队列",
+                    col()
+                        .w_full()
+                        .min_w_0()
+                        .py_3()
+                        .gap_1()
+                        .text_sm()
+                        .border_t_1()
+                        .border_color(cx.theme().border)
+                        .child(option_label("授权范围"))
+                        .child(hint(
+                            format!("{} · 可管理会话、调整模型与收发消息", gateway.workspace),
                             cx,
-                        ),
-                        cx,
-                    )
-                    .border_t_1()
-                    .border_color(cx.theme().border),
+                        )),
                 ),
         )
         .child(
@@ -264,15 +270,12 @@ impl Render for MobilePage {
                 .when(online, |c| {
                     c.when_some(self.qr.clone(), |c, qr| {
                         c.child(img(qr).size(px(224.))).child(hint(
-                            format!("仅可使用一次，{} 秒后过期", gateway.seconds_left()),
+                            format!("单次有效，{} 秒后过期", gateway.seconds_left()),
                             cx,
                         ))
                     })
                 })
-                .child(hint(
-                    "在手机 yi-code 中点「扫描配对二维码」，或用系统相机扫码打开网页版。",
-                    cx,
-                ))
+                .child(hint("用手机 yi-code 或系统相机扫码配对", cx))
                 .child(
                     row()
                         .gap_2()
@@ -303,7 +306,7 @@ impl Render for MobilePage {
         .child(
             card().child(option_row_with_hint(
                 "访问授权",
-                format!("{} 个有效令牌，每个令牌有效期 8 小时。", gateway.active),
+                format!("{} 个有效令牌 · 撤销前持续有效", gateway.active),
                 Button::new("mobile-revoke")
                     .outline()
                     .label("撤销全部授权")

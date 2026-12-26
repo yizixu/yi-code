@@ -1502,7 +1502,11 @@ impl Workspace {
                             .text_color(surfaces.soft)
                             .into_any_element()
                     })
-                    .child(if undoing { "撤销中…" } else { "撤销提交" }),
+                    .child(if undoing {
+                        "撤销中…"
+                    } else {
+                        "撤销提交"
+                    }),
             )
             .on_click(cx.listener(move |s, _, w, cx| {
                 s.click(Click::Run(Command::UndoCommit(wid.clone())), w, cx);
@@ -1657,7 +1661,7 @@ impl Workspace {
         if file.path.is_empty() {
             return;
         }
-        let full_path: Arc<std::path::Path> = work_dir.join(file.path.replace('/', "\\")).into();
+        let full_path: Arc<std::path::Path> = work_dir.join(&file.path).into();
         let metadata = std::fs::metadata(&full_path).ok();
         let is_file = metadata.as_ref().is_some_and(|m| m.is_file());
         let is_dir = metadata.as_ref().is_some_and(|m| m.is_dir());
@@ -1741,18 +1745,17 @@ impl Workspace {
                 file_tree::folder_menu(menu, &full_path, None, None)
             } else {
                 let copy_path = dunce::simplified(&full_path).display().to_string();
-                let mut menu = menu.item(
-                    PopupMenuItem::new("复制路径")
-                        .icon(Asset::Link)
-                        .on_click(move |_, _, cx| {
+                let mut menu =
+                    menu.item(PopupMenuItem::new("复制路径").icon(Asset::Link).on_click(
+                        move |_, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(copy_path.clone()));
                             notices::push_global_notice(
                                 notices::NoticeLevel::Success,
                                 "已复制路径到剪贴板",
                                 cx,
                             );
-                        }),
-                );
+                        },
+                    ));
                 if let Some(parent) = full_path
                     .parent()
                     .filter(|parent| parent.exists())
@@ -1763,9 +1766,9 @@ impl Workspace {
                             .icon(Asset::FolderOpen)
                             .on_click(move |_, window, cx| {
                                 let parent = parent.clone();
-                                let task = cx
-                                    .background_executor()
-                                    .spawn(async move { crate::file_preview::open_default(&parent) });
+                                let task = cx.background_executor().spawn(async move {
+                                    crate::file_preview::open_default(&parent)
+                                });
                                 window
                                     .spawn(cx, async move |cx| {
                                         if let Err(err) = task.await {

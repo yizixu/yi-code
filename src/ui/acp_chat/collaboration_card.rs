@@ -237,13 +237,15 @@ impl Workspace {
             .map(|&(slug, message)| {
                 let result = message.and_then(|id| {
                     let chat = self.chats.tasks.get(slug)?;
-                    chat.message_replies
+                    chat.core
+                        .replies
                         .completion(id, chat.models.as_ref().map(|m| m.current_name()))
                 });
                 self.collaboration_task(slug, message, result.as_ref())
             })
             .collect();
-        let mut card = composer_panel(surfaces, cx).child(collaboration_header(&tasks, surfaces, cx));
+        let mut card =
+            composer_panel(surfaces, cx).child(collaboration_header(&tasks, surfaces, cx));
         for (i, task) in tasks.iter().enumerate() {
             card = card.child(task.render(("helper", i), tasks.len() == 1, false, surfaces, cx));
         }

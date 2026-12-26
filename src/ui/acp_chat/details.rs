@@ -159,9 +159,10 @@ impl TranscriptStats {
 fn session_history_is_loaded(task: &Conversation, chat: Option<&Chat>) -> bool {
     task.acp.is_none()
         || chat.is_some_and(|chat| {
-            !chat.phase.is_opening()
+            !chat.core.phase.is_opening()
                 && (!chat.entries.is_empty()
-                    || (chat.phase != Phase::Offline && chat.restore != Some(acp::Restore::Resume)))
+                    || (chat.core.phase != Phase::Offline
+                        && chat.restore != Some(acp::Restore::Resume)))
         })
 }
 
@@ -660,12 +661,14 @@ impl Workspace {
         let slug = task.slug.clone();
         let chat = self.chats.tasks.get(&task.slug);
         let usage_pct = chat.and_then(|chat| usage_percent(&chat.usage));
+        let compact_pending = chat.is_some_and(|chat| chat.usage.pending_compact_refresh);
         let tooltip = match usage_pct {
             Some((pct, used, size)) => format!(
                 "会话详情 · 上下文 {pct:.0}% ({} / {})",
                 format_tokens(used),
                 format_tokens(size),
             ),
+            None if compact_pending => "会话详情 · 上下文已压缩，发送下条消息后更新占用".to_owned(),
             None => "会话详情 · 上下文、配置与提示词".to_owned(),
         };
         let icon_color = usage_pct.and_then(|(pct, _, _)| {
@@ -832,6 +835,12 @@ impl Workspace {
         {
             if let Some((pct, used, size)) = usage_percent(usage) {
                 lines.push(format!("- 上下文窗口：{used} / {size} tokens ({pct:.1}%)"));
+            } else if usage.pending_compact_refresh {
+                let limit = usage
+                    .context_size
+                    .filter(|&size| size > 0)
+                    .map_or(String::new(), |size| format!("（窗口上限 {size} tokens）"));
+                lines.push(format!("- 上下文窗口：已压缩，等待下轮消息刷新{limit}"));
             }
             if let Some(total) = &usage.total {
                 lines.push(format!(
@@ -883,11 +892,11 @@ impl Workspace {
             .ok_or("找不到要导出的会话")?;
         let chat = self.chats.tasks.get(&task.slug);
         if !session_history_is_loaded(task, chat) {
-            if chat.is_some_and(|chat| chat.phase.is_opening()) {
+            if chat.is_some_and(|chat| chat.core.phase.is_opening()) {
                 return Err("会话历史正在加载，请稍后再导出");
             }
             if chat.is_some_and(|chat| {
-                chat.phase != Phase::Offline && chat.restore == Some(acp::Restore::Resume)
+                chat.core.phase != Phase::Offline && chat.restore == Some(acp::Restore::Resume)
             }) {
                 return Err("供应商仅支持续接，当前没有可导出的本地会话记录");
             }
@@ -1145,6 +1154,7 @@ impl Workspace {
                             .items_center()
                             .justify_center()
                             .text_xs()
+                            .line_height(relative(1.45))
                             .cursor_pointer()
                             .when(selected, |d| {
                                 d.bg(surfaces.tint)
@@ -1229,7 +1239,7 @@ impl Workspace {
         surfaces: &Surfaces,
         cx: &App,
     ) -> Div {
-        let phase = chat.map_or(&Phase::Offline, |c| &c.phase);
+        let phase = chat.map_or(&Phase::Offline, |c| &c.core.phase);
         let usage = chat.map(|c| &c.usage);
         let saved = task
             .acp
@@ -1315,6 +1325,30 @@ impl Workspace {
                                 ))
                             }),
                     );
+                }
+            } else if let Some(usage) = usage.filter(|u| u.pending_compact_refresh) {
+                let subtitle = match usage.context_size.filter(|&size| size > 0) {
+                    Some(size) => format!("已压缩 · 窗口上限 {}", format_tokens(size)),
+                    None => "已压缩 · 待刷新".to_owned(),
+                };
+                card = card
+                    .child(section_title("上下文窗口", Some(subtitle), surfaces))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(surfaces.mut_fg)
+                            .child("已完成上下文压缩，旧占用已失效；发送下一条消息后将自动刷新压缩后的实际占用。"),
+                    );
+                if let Some(amount) = usage.cost_amount {
+                    card = card.child(div().text_size(px(11.)).text_color(surfaces.mut_fg).child(
+                        format!(
+                            "费用 {}",
+                            format_cost(amount, usage.cost_currency.as_deref())
+                        ),
+                    ));
+                }
+                if let Some(total) = usage.total.as_ref() {
+                    card = card.child(token_breakdown_grid("会话累计消耗", total, surfaces, cx));
                 }
             } else if let Some(breakdown) = usage.and_then(|u| u.total.as_ref().or(u.last.as_ref()))
             {
@@ -1530,8 +1564,8 @@ impl Workspace {
             });
 
         // 4. Activity stats
-        let pending_approvals = chat.map_or(0, |c| c.permissions.len());
-        let pending_questions = chat.map_or(0, |c| c.questions.len());
+        let pending_approvals = chat.map_or(0, |c| c.core.permissions().len());
+        let pending_questions = chat.map_or(0, |c| c.core.questions().len());
         let queued_count = queue.map_or(0, VecDeque::len);
         let tool_value = if stats.tool_failed > 0 {
             format!("{} ({} 失败)", stats.tool_total, stats.tool_failed)
@@ -1974,12 +2008,6 @@ impl Workspace {
         let mut container = col();
 
         // 1. System / Host injected prompt
-        let injection_mode = match task.agent {
-            Agent::CodexChat => "系统指令与应用上下文",
-            Agent::AntigravityChat | Agent::OpenCodeChat | Agent::CodeBuddyChat | Agent::PiChat => {
-                "首条前缀"
-            }
-        };
         let host_expanded = self
             .chats
             .details_expanded
@@ -2004,22 +2032,12 @@ impl Workspace {
                         .justify_between()
                         .gap_2()
                         .child(
-                            row()
-                                .min_w_0()
+                            div()
                                 .flex_shrink_0()
-                                .gap_1p5()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(surfaces.sub)
-                                        .child("宿主注入提示词"),
-                                )
-                                .child(status_pill(
-                                    injection_mode.to_owned(),
-                                    cx.theme().ring,
-                                    surfaces,
-                                )),
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(surfaces.sub)
+                                .child("宿主注入提示词"),
                         )
                         .child(
                             row()
@@ -2087,7 +2105,7 @@ impl Workspace {
                     div()
                         .text_xs()
                         .text_color(surfaces.mut_fg)
-                        .child("未检测到同目录 yi.exe CLI 宿主上下文，本次会话无宿主提示词注入。"),
+                        .child("未检测到同目录 yi CLI 宿主上下文，本次会话无宿主提示词注入。"),
                 );
         }
         container = container.child(system_card);
@@ -2369,7 +2387,10 @@ impl Workspace {
 
         // 4. Current composer draft
         let draft = if let Some(surface) = self.surface_for_slug(&task.slug) {
-            self.chat_surface_input(surface).read(cx).value().to_string()
+            self.chat_surface_input(surface)
+                .read(cx)
+                .value()
+                .to_string()
         } else {
             chat.map(|c| c.draft.clone()).unwrap_or_default()
         };
@@ -2422,33 +2443,37 @@ fn render_prompt_markdown(
         .line_height(rems(1.5))
         .text_color(surfaces.soft)
         .child(crate::ui::appearance::markdown_accent(
-            TextView::markdown(id, super::transcript::delimit_bare_urls(&text).into_owned())
-                .markdown_extensions(crate::ui::math::extensions())
-                .style(
-                    TextViewStyle::default()
-                        .paragraph_gap(rems(0.45))
-                        .code_block(
-                            StyleRefinement::default()
-                                .pl_2p5()
-                                .pr_8()
-                                .py_2()
-                                .rounded(px(8.))
-                                .bg(surfaces.over)
-                                .border_1()
-                                .border_color(surfaces.line)
-                                .text_xs()
-                                .line_height(rems(1.45)),
-                        )
-                        .table(StyleRefinement::default().bg(surfaces.over))
-                        .table_head(crate::ui::appearance::markdown_table_head_style(cx)),
-                )
-                .scrollable(false)
-                .selectable(true)
-                .code_block_actions(|block, _, _| {
-                    Clipboard::new("copy-prompt-code")
-                        .value(block.code())
-                        .small()
-                }),
+            crate::ui::markdown_image::attach_text_view(
+                TextView::markdown(id, super::transcript::delimit_bare_urls(&text).into_owned())
+                    .markdown_extensions(crate::ui::math::extensions())
+                    .style(
+                        TextViewStyle::default()
+                            .paragraph_gap(rems(0.45))
+                            .code_block(
+                                StyleRefinement::default()
+                                    .pl_2p5()
+                                    .pr_8()
+                                    .py_2()
+                                    .rounded(px(8.))
+                                    .bg(surfaces.over)
+                                    .border_1()
+                                    .border_color(surfaces.line)
+                                    .text_xs()
+                                    .line_height(rems(1.45)),
+                            )
+                            .table(StyleRefinement::default().bg(surfaces.over))
+                            .table_head(crate::ui::appearance::markdown_table_head_style(cx)),
+                    )
+                    .scrollable(false)
+                    .selectable(true)
+                    .code_block_actions(|block, _, _| {
+                        Clipboard::new("copy-prompt-code")
+                            .value(block.code())
+                            .small()
+                    }),
+                None,
+                None,
+            ),
             cx,
         ))
 }
@@ -2710,7 +2735,7 @@ mod tests {
         assert!(unloaded.contains("- 对话统计：会话历史尚未加载"));
         assert!(!unloaded.contains("0 条提问"));
 
-        chat.phase = Phase::LoadingConfig;
+        chat.core.phase = Phase::LoadingConfig;
         let loading = Workspace::build_session_summary_markdown(
             &task,
             None,
@@ -2722,6 +2747,20 @@ mod tests {
         assert!(!loading.contains("## 用户提示词"));
         assert!(!loading.contains("累计 Token"));
         assert!(!loading.contains("Git 分支"));
+
+        chat.core.phase = Phase::Idle;
+        chat.usage.mark_compacted_pending_refresh();
+        let compacted = Workspace::build_session_summary_markdown(
+            &task,
+            Some("模拟工作区"),
+            Some(&worktree),
+            Some(&chat),
+            None,
+        );
+        assert!(
+            compacted.contains("- 上下文窗口：已压缩，等待下轮消息刷新（窗口上限 40 tokens）"),
+            "compacted markdown should explain pending refresh: {compacted}"
+        );
     }
 
     #[test]
@@ -2779,9 +2818,11 @@ mod tests {
                 ..MessageDetails::default()
             }),
         ));
-        let mut tool = Tool::default();
-        tool.title = "Read".into();
-        tool.status = ToolCallStatus::Completed;
+        let tool = Tool {
+            title: "Read".into(),
+            status: ToolCallStatus::Completed,
+            ..Tool::default()
+        };
         chat.tools.insert(ToolCallId::from("t1"), tool);
         let stats = TranscriptStats::from_chat(Some(&chat));
         assert_eq!(stats.user_messages, 1);

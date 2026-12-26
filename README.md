@@ -14,7 +14,7 @@ Windows x64 本地开发工作台，使用 Rust 2024 和 GPUI/gpui-kit。每个�
 
 运行环境需要支持 ConPTY 的 Windows 10 1809 或更新版本。侧栏终端使用系统自带的 Windows PowerShell。Git 项目需要在 PATH 中提供 `git.exe`。Codex 支持 PATH 中的 `codex.exe`，以及 Windows npm 安装的 `codex.cmd`、官方 JS 入口和 `node.exe`。实测 Codex CLI 0.174.0。登录、信任目录和审批沿用 Codex 自身设置。
 
-在 **设置 → 供应商** 查看安装状态、启用供应商并登录。Codex、OpenCode 和 CodeBuddy 的一键安装需要 npm，对应的包名为 `@openai/codex`、`opencode-ai` 和 `@tencent-ai/codebuddy-code`。OpenCode 使用 `opencode acp`，通过 `opencode auth login` 配置模型源。CodeBuddy 使用 `codebuddy --acp`，在官方交互窗口中完成登录。Antigravity 的安装和认证步骤见下文。
+在 **设置 → 供应商** 查看安装状态、启用供应商并登录。Codex、OpenCode 和 CodeBuddy 的一键安装需要 npm，对应的包名为 `@openai/codex`、`@opencode/cli` 和 `@tencent-ai/codebuddy-code`。OpenCode 使用 `opencode acp`，通过 `opencode auth login` 配置模型源。CodeBuddy 使用 `codebuddy --acp`，在官方交互窗口中完成登录。Antigravity 的安装和认证步骤见下文。
 
 ## 命令行控制
 
@@ -81,11 +81,37 @@ MCP 单条派发可调用 `yi_session_send` 并传入 `{"id":"目标会话ID","t
 
 发起会话空闲时自动开始新一轮，忙碌时依序排队。关闭标签或归档后保留通知，重新打开或手动恢复时继续投递。删除发起会话会终止它的回调。关窗期间的结果在后台控制器或工作台接回后处理。
 
+## 无窗口运行会话与定时任务
+
+启动 `yi-code.exe --headless` 后，Tokio 直接处理本机命令和 Worker 事件。宿主独占指定的数据目录，首次运行可直接创建项目和工作区。使用同一目录启动桌面时，宿主交出运行中和空闲的会话并退出。单独运行时宿主常驻。
+
+在包含 `yi.exe` 和 `yi-code.exe` 的目录中执行以下命令。示例使用内置的 `scratch` 工作区和已登录的 Codex。
+
+```powershell
+$env:YI_CODE_DATA_DIR = Join-Path $env:LOCALAPPDATA 'yi-code-headless'
+$process = Start-Process .\yi-code.exe -ArgumentList '--headless' -PassThru
+$deadline = (Get-Date).AddSeconds(15)
+do {
+    if ($process.HasExited -or (Get-Date) -gt $deadline) { throw '无窗口宿主启动失败' }
+    Start-Sleep -Milliseconds 200
+    .\yi.exe workspace list --json 2>$null | Out-Null
+} until ($LASTEXITCODE -eq 0)
+$first = (.\yi.exe session new scratch --agent codex --text '回复收到' --json | ConvertFrom-Json).result
+.\yi.exe session wait $first.session_id $first.message_id --timeout 120 --json
+$next = (.\yi.exe session send $first.session_id --text '上一条消息是什么' --json | ConvertFrom-Json).result
+.\yi.exe session wait $next.session_id $next.message_id --timeout 120 --json
+Start-Process .\yi-code.exe
+```
+
+其他前端可调用 `yi --json`，通过 `session_id` 和 `message_id` 查询消息进度，通过 `group_id` 和 `round_id` 查询群聊轮次。托管 MCP 和 CLI 共用会话、协助回传、批次汇总、Bot、记忆、群聊和定时任务。协助会话自动归档后仍可用原 ID 执行 `session wait` 和 `session read`。需要人工审批或回答提问时，打开桌面接管。
+
+`--headless` 和按需唤醒的 `--cli-host` 均在 GPUI 初始化前进入同一服务循环。当前可执行文件仍链接 GPUI。需要持续按时触发任务时，保持桌面或 `--headless` 宿主运行。
+
 ## 关窗后继续工作
 
 关闭窗口后，普通会话、Bot 和群聊成员已开始的轮次由独立进程继续执行。下次启动时使用同一个数据目录，工作台会自动接回这些会话，包括已生成的内容、工具调用、待审批操作和提问。修改界面时可以关窗、重新构建 `yi-code.exe` 和 `yi.exe`，然后启动新版本。
 
-关窗后，只要该数据目录中还有后台会话，执行 `yi status`、`session`、`group`、`bot`、`memory` 或 `catalog` 命令就会按需启动后台控制器。将 `yi.exe` 和 `yi-code.exe` 放在同一目录，使用原来的 `YI_CODE_DATA_DIR` 或 `--data-dir`。`status` 的 `background` 为 `true` 表示由后台控制器响应。可以继续查询、发消息、管理队列、等待结果和取消任务。打开界面后，工作台自动接管。全部会话空闲且最近 60 秒没有 CLI 调用时，控制器会退出。
+关窗后，只要该数据目录中还有后台会话，执行 `yi status`、`session`、`group`、`bot`、`memory`、`schedule` 或 `catalog` 命令就会按需启动后台控制器。将 `yi.exe` 和 `yi-code.exe` 放在同一目录，使用原来的 `YI_CODE_DATA_DIR` 或 `--data-dir`。`status` 的 `background` 为 `true` 表示由后台控制器响应。可以继续查询、发消息、管理队列、等待结果和取消任务。打开界面后，工作台自动接管。全部会话空闲且最近 60 秒没有 CLI 调用时，控制器会退出。
 
 关窗时已经开始的轮次会继续运行。待发队列和群聊后续轮次在后台控制器或界面接回后继续调度。打开面板、切换界面、`--activate`、审批确认和回答提问需要打开工作台窗口。强制结束后台进程、注销或重启系统会中断后台会话。
 
@@ -139,7 +165,7 @@ CLI 示例为 `yi bot save --name 秘书 --agent codex --text "整理待办" --m
 | 定时任务 `schedule` | `yi_schedule_list`、`yi_schedule_show`、`yi_schedule_save`、`yi_schedule_toggle`、`yi_schedule_run`、`yi_schedule_delete` |
 | 记忆 `memory` | `yi_memory_search`、`yi_memory_write` |
 
-工作台内置 `yi-code`（工作台操作）、`yi-orchestration`（多智能体协作）和 `yi-code-review`（代码审查）。启用技能后，模型可以用 `yi_skill_list` 查询摘要，按需用 `yi_skill_read` 读取正文。支持技能扩展的 MCP 客户端可用 `skills/list`、`skills/get` 和 `resources/read`。工具返回结构化结果，列表放在 `items`，执行失败时返回 `isError`。
+工作台内置 `yi-code`（工作台操作）、`yi-orchestration`（多智能体协作）、`yi-code-review`（代码审查）、`yi-advisor`（第二意见：派一个不同智能体只做分析）、`yi-committee`（委员会会诊：两个不同智能体并行做根因分析，再比对分歧）和 `yi-handoff`（任务交接：按固定模板把上下文、失败尝试和验收标准交给新会话）。启用技能后，模型可以用 `yi_skill_list` 查询摘要，按需用 `yi_skill_read` 读取正文。支持技能扩展的 MCP 客户端可用 `skills/list`、`skills/get` 和 `resources/read`。工具返回结构化结果，列表放在 `items`，执行失败时返回 `isError`。
 
 在普通终端中管理技能。安装来源为单个 UTF-8 Markdown 文件，或仅包含 `SKILL.md` 的目录。文件开头的 YAML 需包含 `name` 和 `description`。自装技能保存在数据目录的 `skills\<name>\SKILL.md`，通过导出文件分享。安装和导出需要使用新名称或新文件。技能目录在建立 MCP 连接时读取。
 
@@ -220,12 +246,13 @@ $groupId = (.\yi.exe group create $workspaceId --name '复核组' --agent codex 
 
 ## 定时任务
 
-点击左侧活动栏顶部的 **定时任务**（时钟图标）切换到专属定时任务侧边栏。工作台运行期间会按计划自动触发任务，任务定义与最近 30 条执行记录原子保存在数据目录的 `schedules.json` 中。
+点击左侧活动栏顶部的 **定时任务**（时钟图标）切换到专属定时任务侧边栏。桌面或无窗口宿主运行期间会按计划自动触发任务，任务定义、待执行项与每个任务最近 30 条执行记录原子保存在数据目录的 `schedules.json` 中。
 
 - **独立边栏与会话隔离**：定时任务默认**不绑定工作区（独立运行）**，也可按需绑定具体项目工作区；触发出来的会话统一归属在左侧定时任务条目下展开查看，不会占用项目工作区标签栏、「对话」或 Bot 话题列表。绑定工作区后，打开触发会话仍可使用该工作区的文件、审查和终端面板。
 - **五种触发计划**：一次性（指定日期时间，执行后自动暂停）、固定间隔（1 至 10080 分钟）、每天（`HH:MM`）、每周（指定星期几与 `HH:MM`）和标准 5 字段 Cron 表达式（`分 时 日 月 周`，如 `0 9 * * 1-5`）。编辑器会实时预览下一次触发时间。
 - **四种执行目标**：智能体（可选绑定工作区、模型及“复用固定会话”）、全局 Bot（可选绑定工作区，留空提示词默认沿用 Bot 人设提示词，可选复用会话）、向已有会话发消息、向群聊发消息。
 - **防风暴与补跑**：默认跳过关窗/休眠期间错过的历史槽位，避免重启瞬间重复触发；勾选“错过计划时下次打开补跑一次”后，仅补跑一次并推进到下一次计划时间。
+- **中断恢复**会用到触发时一并保存的执行 ID 和下次计划时间。重启后按顺序继续已排队的任务，即使未勾选补跑也会恢复。已投递到消息队列或群聊的任务按回执补写执行记录。编辑任务只影响后续触发，删除任务会取消尚未分发的待执行项。
 - **执行记录与通知**：点击定时任务查看详情与最近执行记录，点击展开的触发会话或通知中心提醒可直接跳转进入对应会话或群聊。
 
 ```powershell
@@ -236,6 +263,8 @@ $groupId = (.\yi.exe group create $workspaceId --name '复核组' --agent codex 
 .\yi.exe schedule enable $scheduleId --json
 .\yi.exe schedule delete $scheduleId --confirm --json
 ```
+
+手动触发会返回本次的 `run_id`。当 `queued` 为 `true` 时，用 `yi schedule show <任务 ID> --json` 在 `runs` 中按该 ID 查询。`launched` 表示消息已投递到会话队列或群聊。使用记录中的 `message_id` 或 `round_id` 等待实际回复。
 
 ## 记忆和更新
 
@@ -280,14 +309,28 @@ Git 使用选中工作区的目录，区分已暂存、工作区和未跟踪变�
 
 本地提交使用 Git for Windows 2.55 或更新版的配置式 hook。应用以当前仓库的身份和 hooks 执行 `git commit -F -`。确认页从固定的 HEAD 和暂存树读取文件清单，执行时检查工作区、分支及暂存树。Git 锁定分支引用后，应用通过仅对本次命令生效的 `reference-transaction` hook 核对候选提交的树。即使另一个终端或 pre-commit hook 在执行期间重新暂存，内容不符也会中止分支更新。[Git hook](https://git-scm.com/docs/git-hook) · [引用事务](https://git-scm.com/docs/githooks#_reference_transaction)
 
+## 接入会话引擎
+
+`yi-session` 是独立的 Rust 库。只运行引擎测试需要 Rust 工具链，Cargo 会单独编译会话库及其依赖。
+
+```sh
+cargo test --locked -p yi-session
+```
+
+Rust 宿主为每个会话维护一个 `Session`，调用 `submit` 校验并投递命令，用 `worker::turn::Turn::apply` 依次处理 Worker 投递，恢复审批、提问和回执。历史回放期间暂停队列推进，实时事件返回可推进时再检查配置和队列。`MessageQueues` 负责持久化待发消息和协作结果。[无窗口接入示例](crates/session/tests/session.rs)
+
+调度宿主实现 `schedule::Catalog`，提供工作区、会话、Bot 和供应商信息。启动时调用 `ScheduleStore::poll`，根据 `wake_after` 安排下一次唤醒，修改计划后重置计时器。用 `dispatch_next` 驱动队首，创建或配置完成后更新宿主状态并继续。投递成功或失败时调用 `complete`，再调用 `reconcile` 清理已记账的回执。宿主重启时根据 `MessageQueues::scheduled_heads` 恢复自动发送。[无窗口调度与中断恢复示例](crates/session/tests/schedule.rs)
+
+跨进程宿主可在 Tokio 双向流上使用 `worker::relay` 和 `Worker::attached`。连接建立后，Worker 先发送一个小端 u64 表示历史记录条数，随后双方用小端 u32 长度和 UTF-8 JSON 传输 `Request` 与 `Record`。前端按顺序还原历史，再处理当前轮次。工作台负责启动供应商进程、配置工作区和建立本地连接。Web 与移动端通过宿主调用业务命令。[前端接管示例](crates/session/tests/worker.rs) · [传输实现](crates/session/src/worker.rs)
+
 ## 构建和复验
 
 构建需要 Rust MSVC、Visual Studio C++ Build Tools、Windows SDK 的 `fxc.exe`。本机使用 `rustc 1.98.1` 和 `cargo 1.98.1`。在本目录执行：
 
 ```powershell
-cargo fmt --check
-cargo clippy --all-targets --locked -- -D warnings
-cargo test --locked
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked -- --test-threads=2
 cargo build --release --locked --bins
 python .\scripts\desktop-smoke.py
 ```
@@ -296,16 +339,20 @@ python .\scripts\desktop-smoke.py
 
 桌面烟测需要 Python 3.11 或更新版、pywinauto、pywin32 和 Pillow。脚本在独立 Windows 桌面和临时数据目录中运行。`desktop-smoke.py` 默认使用普通 Release，验证本地 PowerShell、Git 审查、工作树侧栏共享和退出时的进程清理。
 
-以下命令用 Debug 构建连接本地模拟 ACP，依次验证 CLI、文件输入与长回复截断、跨项目记忆与 Bot、群聊和完整聊天交互。`acp-smoke.py` 会在系统临时目录保存截图和验收报告。发布时使用普通 Release 构建。
+以下命令用 Debug 构建连接本地模拟 ACP，依次验证 CLI、文件输入与长回复截断、跨项目记忆与 Bot、群聊、定时任务恢复、MCP 和完整聊天交互。`acp-smoke.py` 会在系统临时目录保存截图和验收报告。发布时使用普通 Release 构建。
 
 ```powershell
 cargo build --locked --features acp-smoke --bins
 python .\scripts\cli-smoke.py --app .\target\debug\yi-code.exe
+python .\scripts\cli-smoke.py --app .\target\debug\yi-code.exe --headless
+python .\scripts\cli-smoke.py --app .\target\debug\yi-code.exe --handoff
 python .\scripts\cli-smoke.py --app .\target\debug\yi-code.exe --notify
 python .\scripts\cli-smoke.py --app .\target\debug\yi-code.exe --session-file
 python .\scripts\cli-smoke.py --app .\target\debug\yi-code.exe --memory-bot
 python .\scripts\cli-smoke.py --app .\target\debug\yi-code.exe --group
+python .\scripts\cli-smoke.py --app .\target\debug\yi-code.exe --schedule
 python .\scripts\mcp-smoke.py --app .\target\debug\yi-code.exe
+python .\scripts\mcp-smoke.py --app .\target\debug\yi-code.exe --headless
 $env:YI_CODE_TEST_EXE = (Resolve-Path .\target\debug\yi-code.exe).Path
 python .\scripts\acp-smoke.py
 Remove-Item Env:YI_CODE_TEST_EXE

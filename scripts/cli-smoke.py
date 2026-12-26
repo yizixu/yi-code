@@ -1,18 +1,15 @@
-"""用独立 Windows 桌面和临时数据目录验收模拟 ACP 版 CLI。"""
+"""用临时数据目录验收模拟 ACP 版 CLI 的桌面、无窗口宿主和双向交接。"""
 
 import argparse
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor
+from importlib import import_module
 from pathlib import Path
 import subprocess
 import tempfile
 import time
-
-from pywinauto import Application
-import win32con
-import win32gui
-from smoke_desktop import release_background_sessions, run_isolated
+import uuid
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,6 +28,9 @@ def wait_for(read, label):
 
 
 def stop_app(app, handle, log):
+    import win32con
+    import win32gui
+
     if handle and win32gui.IsWindow(handle):
         win32gui.PostMessage(handle, win32con.WM_CLOSE, 0, 0)
     try:
@@ -40,6 +40,195 @@ def stop_app(app, handle, log):
         app.wait(timeout=8)
         raise
     assert code == 0, ("工作台未正常退出", code, log.read_text(encoding="utf-8", errors="replace")[-8000:])
+
+
+def check_headless_config(run, yi, history):
+    new = ("session", "new", "scratch", "--agent", "antigravity")
+    created = yi(*new, "--wait", "--model", "deep", "--effort", "high", "--speed", "priority")
+    slug = created["session_id"]
+    assert {slot["key"]: slot["current"] for slot in created["config"]} == {
+        "test-provider": "deep", "thought_level": "high", "speed": "priority", "mode": "ask",
+    }, created
+    config = ("session", "config", slug)
+    code, failure = run(*config, "--permission", "full-access", sender=slug)
+    assert code != 0 and "由用户在应用或普通终端中执行" in failure["error"], failure
+    updated = yi(*config, "--model", "fast", "--effort", "low", "--speed", "default")
+    assert updated["accepted"] and updated["session_id"] == slug, updated
+    assert run(*config, "--model", "nonexistent")[0] != 0
+    assert yi("session", "show", slug)["config"] == updated["config"]
+    sent = yi("session", "send", slug, "--text", "切换配置后发送")
+    reply = yi("session", "wait", slug, sent["message_id"], "--timeout", "8")
+    assert reply["state"] == "completed" and reply["replies"][-1].endswith("切换配置后发送"), reply
+    frame, = [entry for entry in history(slug) if "prompt_model" in entry]
+    assert [frame[key] for key in ("prompt_model", "thought_level", "speed", "mode")] == [
+        "fast", "low", "default", "ask",
+    ], frame
+    print("会话创建配置、运行时修改、权限限制及模拟 ACP 实际配置通过。", flush=True)
+
+
+def check_busy_schedule(yi, fixture, history, prompts):
+    bot = ("bot", "save", "--agent", "antigravity", "--name", "复用模型检查", "--text", "检查模型")
+    bot_id = yi(*bot, "--model", "fast")["bot_id"]
+    task = yi("schedule", "save", "--name", "复用忙碌会话", "--every", "60", "--bot", bot_id,
+              "--reuse-session", "true", "--text", "合成流式回复")
+    gate = fixture / "continue-stream"
+    try:
+        first = yi("schedule", "run", task["id"])["run_id"]
+        run, = wait_for(lambda: yi("schedule", "show", task["id"])["runs"], "定时会话未创建")
+        slug = run["session_id"]
+        wait_for(lambda: prompts(slug) == ["合成流式回复"], "定时任务首轮未开始")
+        yi(*bot, "--id", bot_id, "--model", "deep")
+        second = yi("schedule", "run", task["id"])["run_id"]
+        wait_for(lambda: yi("schedule", "show", task["id"])["run_count"] == 2, "复用任务未入队")
+        assert yi("session", "wait", slug, second, "--timeout", "0")["state"] == "queued"
+    finally:
+        gate.touch()
+    for message in (first, second):
+        assert yi("session", "wait", slug, message, "--timeout", "8")["state"] == "completed"
+    models = [frame["prompt_model"] for frame in history(slug) if "prompt_model" in frame]
+    assert models == ["fast", "deep"], models
+    print("复用忙碌的 Bot 会话时，下一轮使用更新后的默认模型。", flush=True)
+
+
+def check_handoff(project, data, fixture, run, yi, history, prompts, start_app, open_app, restart_app, cli, env):
+    import win32gui
+    import win32process
+
+    host = pending = approval = None
+
+    def check_windows():
+        windows = []
+
+        def inspect(hwnd, _):
+            if win32process.GetWindowThreadProcessId(hwnd)[1] == host.pid:
+                name = win32gui.GetClassName(hwnd)
+                if name in ("Zed::Window", "Zed::PlatformWindow"):
+                    windows.append((name, win32gui.GetWindowText(hwnd)))
+
+        # GPUI 的平台窗口和隐藏的工作台窗口也在顶层窗口列表中。
+        win32gui.EnumWindows(inspect, None)
+        assert not windows, ("无窗口宿主创建了 GPUI 窗口", host.pid, windows)
+        assert host.poll() is None, ("无窗口宿主提前退出", host.returncode)
+
+    def reply(receipt, timeout="8"):
+        return yi("session", "wait", receipt["session_id"], receipt["message_id"], "--timeout", timeout)
+
+    def host_ready():
+        check_windows()
+        # workspace list 只连接已有宿主，避免启动中的竞态唤醒自动控制器。
+        code, body = run("workspace", "list")
+        return code == 0 and any(row["scratch"] for row in body["result"])
+
+    def run_headless():
+        nonlocal host, pending, approval
+        host = start_app("--headless")
+        wait_for(host_ready, "无窗口宿主 CLI 未就绪")
+        status = yi("status")
+        check_windows()
+        assert status["background"], status
+        assert start_app("--headless").wait(timeout=5) != 0
+        assert reply(in_flight, "0")["state"] == "running"
+        queued = yi("session", "send", original, "--text", "接管后排队")
+        assert reply(queued, "0")["state"] == "queued"
+        (fixture / "continue-stream").touch()
+        assert reply(in_flight)["state"] == "completed"
+        assert reply(queued)["replies"][-1] == "流式后段 · 接管后排队"
+        approval = yi("session", "send", original, "--text", "取消审批")
+        assert reply(approval)["state"] == "awaiting_approval"
+        details = yi("session", "show", original)
+        assert details["pending_approvals"] == 1 and len(details["approvals"]) == 1, details
+        to_resume = yi("session", "send", original, "--text", "手动恢复")
+        yi("session", "cancel", original)
+        assert reply(approval)["state"] == "cancelled"
+        assert reply(to_resume, "0")["state"] == "queued"
+        yi("session", "resume", original)
+        assert reply(to_resume)["state"] == "completed"
+
+        state = data / "library" / "workspace.json"
+        previous = json.loads(state.read_text(encoding="utf-8"))
+        assert run(*new, "--model", "denied", "--text", "配置失败禁止发送")[0] != 0
+        assert json.loads(state.read_text(encoding="utf-8")) == previous
+        assert run("session", "new", workspace, "--agent", "codex")[0] != 0
+        created = yi(*new, "--model", "deep", "--wait", "--text", "无窗口首轮")
+        assert created["config"][0]["current"] == "deep", created
+        session = created["session_id"]
+        assert created["workspace_id"] == workspace, created
+        first = reply(created)
+        assert first["state"] == "completed" and first["replies"][-1] == "流式后段 · 无窗口首轮", first
+        sessions = yi("session", "list", "--workspace", workspace, "--since", "1h")
+        provider = next(row["provider_session_id"] for row in sessions if row["id"] == session)
+        sent = yi("session", "send", provider, "--text", "无窗口续聊")
+        second = reply(sent)
+        assert second["state"] == "completed" and second["replies"][-1] == "流式后段 · 无窗口续聊", second
+        pending = yi("session", "send", session, "--text", "队列等待")
+        wait_for(lambda: prompts(session)[-1:] == ["队列等待"], "模拟端未收到接管消息")
+        assert reply(pending, "0")["state"] == "running"
+        check_windows()
+
+    try:
+        assert not (data / "workspace.lock").exists()
+        host = start_app("--headless")
+        wait_for(host_ready, "无窗口宿主冷启动失败")
+        yi("project", "add", str(project))
+        workspace = yi("workspace", "create", str(project), "--name", "审查")["id"]
+        assert yi("workspace", "show", workspace)["name"] == "审查"
+        new = ("session", "new", workspace, "--agent", "antigravity")
+        cold = yi(*new, "--text", "冷启动")
+        assert reply(cold)["state"] == "completed"
+        source = cold["session_id"]
+        with import_module("mcp-smoke").open_mcp(cli, data.parent, env, workspace, source) as mcp:
+            assert mcp.call("yi_status")["status"]["background"]
+            assert mcp.call("yi_catalog") == yi("catalog")
+            mcp.rejected("yi_session_send", id=source, text="自发自收", reason="另一个会话")
+            created = mcp.call("yi_session_create", agent="antigravity", standalone=True,
+                               model="deep", text="MCP 首轮")
+            target = created["session_id"]
+            assert target in {row["id"] for row in mcp.items("yi_session_list", workspace=workspace)}
+            assert reply(created)["replies"][-1] == "流式后段 · MCP 首轮"
+            sent = mcp.call("yi_session_send", id=target, text="跨端续聊")
+            result = mcp.call("yi_session_wait", id=target, message_id=sent["message_id"], timeout=8)
+            assert result == reply(sent, "0"), result
+            assert result["state"] == "completed" and source in result["replies"][-1], result
+            assert result["replies"][-1].endswith("跨端续聊"), result
+        failed = yi("session", "send", target, "--text", "模拟错误")
+        failure = reply(failed)
+        assert failure["state"] == "failed" and failure["error"] == yi("session", "show", target)["error"]
+        lost = yi("session", "send", target, "--text", "模拟断开")
+        assert reply(lost)["state"] == "failed"
+        yi("session", "connect", target)
+        resumed = yi("session", "send", target, "--text", "断线后重连")
+        assert reply(resumed)["state"] == "completed"
+        assert reply(lost, "0")["state"] == "failed"
+        check_windows()
+        open_app()
+        assert host.wait(timeout=8) == 0
+        assert reply(cold, "0")["state"] == "completed"
+        in_flight = yi(*new, "--text", "合成流式回复")
+        original = in_flight["session_id"]
+        wait_for(lambda: prompts(original) == ["合成流式回复"], "桌面未发出接管消息")
+        restart_app(run_headless)
+        code = host.wait(timeout=8)
+        assert code == 0, ("桌面接管时无窗口宿主异常退出", code)
+        assert not yi("status")["background"]
+        assert reply(pending, "0")["state"] == "running"
+    finally:
+        (fixture / "continue-stream").touch()
+        (fixture / "continue-queue").touch()
+        if host and host.poll() is None:
+            host.terminate()
+            host.wait(timeout=8)
+
+    result = reply(pending)
+    assert result["state"] == "completed" and result["message_id"] == pending["message_id"], result
+    assert result["replies"] == ["流式前段 · ", "流式后段 · 队列等待"], result
+    session = pending["session_id"]
+    assert prompts(session) == ["无窗口首轮", "无窗口续聊", "队列等待"]
+    assert len({event["pid"] for event in history(session)}) == 1
+    assert reply(in_flight, "0")["state"] == "completed"
+    assert reply(approval, "0")["state"] == "cancelled"
+    assert prompts(original) == ["合成流式回复", "接管后排队", "取消审批", "手动恢复"]
+    assert len({event["pid"] for event in history(original)}) == 1
+    print("无窗口宿主创建、续聊、取消、队列、配置回滚和双向交接通过，模拟 ACP 进程未重启。", flush=True)
 
 
 def check_session_file(root, fixture, run, yi, history):
@@ -253,8 +442,8 @@ def check_helper_archive(data, fixture, workspace, source, bot, yi, run, prompts
     assert show(empty)["status"] == "ready"
     yi("session", "open", empty)
     reply(yi("session", "send", empty, "--text", "正在查看的协助", sender=source))
-    assert yi("status")["session_id"] == empty and show(empty)["status"] == "ready"
-    yi("session", "open", source)
+    assert yi("status")["session_id"] == source and show(empty)["status"] == "ready"
+    yi("session", "open", visible["session_id"])
     archived(empty)
     assert show(visible["session_id"])["status"] != "archived"
     print("失败、审批、取消、显式前台会话保留和正在查看时延后归档通过。", flush=True)
@@ -325,7 +514,7 @@ def check_helper_archive(data, fixture, workspace, source, bot, yi, run, prompts
     print("手动归档、混合批量跳过、失败结果、重启读取及恢复清理通过。", flush=True)
 
 
-def check_notifications(data, fixture, run, yi, prompts, restart_app):
+def check_notifications(data, fixture, run, yi, prompts, restart_app=None):
     new = ("session", "new", "scratch", "--agent", "antigravity")
     source = yi(*new, "--wait", "--name", "异步发起人")["session_id"]
     target = yi(*new, "--wait", "--name", "独立目标")["session_id"]
@@ -367,6 +556,37 @@ def check_notifications(data, fixture, run, yi, prompts, restart_app):
     wait_for(lambda: show(configured["session_id"])["status"] == "archived", "协助会话未自动归档")
     wait(configured)
     print("异步回传来源、已有会话、带配置创建、自动唤醒和归档回执通过。", flush=True)
+
+    if restart_app is None:
+        batch = "无窗口混合协作"
+        bot = yi("bot", "save", "--name", "复核员", "--agent", "antigravity", "--text", "队列等待",
+                 "--model", "deep", "--effort", "high", "--fast")["bot_id"]
+        helper = yi(*new, "--text", "检查接口", "--batch", batch, sender=source)
+        wait(helper)
+        gate = fixture / "continue-queue"
+        try:
+            bot_job = yi("bot", "run", "scratch", bot, "--batch", batch, sender=source)
+            wait_for(lambda: prompts(bot_job["session_id"]) == ["队列等待"], "批次 Bot 未收到任务")
+            assert helper["helper_for"] == bot_job["helper_for"] == source
+            assert run("session", "batch-close", batch, sender=target)[0] != 0
+            closed = yi("session", "batch-close", batch, sender=source)
+            assert closed["closed"] and closed["task_count"] == 2, closed
+            assert closed["notification_id"] == helper["notification_id"] == bot_job["notification_id"]
+            assert run("session", "batch-close", batch, sender=source)[0] != 0
+            assert not any(event["event_id"] == closed["notification_id"] for event in events())
+        finally:
+            gate.touch()
+        summary = verify(helper)
+        assert summary == verify(bot_job) and summary["batch"] == batch, summary
+        assert [task["message_id"] for task in summary["tasks"]] == [helper["message_id"], bot_job["message_id"]]
+        for job, text in ((helper, "检查接口"), (bot_job, "队列等待")):
+            slug = job["session_id"]
+            wait_for(lambda: show(slug)["status"] == "archived", f"助手未归档 {slug}")
+            assert wait(job)["replies"][-1] == "流式后段 · " + text
+            last, = yi("session", "read", slug, "--limit", "1", sender=source)
+            assert last["role"] == "assistant" and last["text"].endswith(text), last
+        print("普通助手先完成、Bot 收批后完成、单次汇总及归档 wait/read 通过。", flush=True)
+        return
 
     hold = fixture / "hold-notification"
     hold.touch()
@@ -567,6 +787,8 @@ def check_notifications(data, fixture, run, yi, prompts, restart_app):
 
 
 def check_memory_bot(root, data, run, yi, history, restart_app):
+    from pywinauto import Application
+
     def memory(target="global", sender=None):
         return yi("memory", "list", "--target", target, sender=sender)
 
@@ -606,7 +828,8 @@ def check_memory_bot(root, data, run, yi, history, restart_app):
         workspaces.append(yi("workspace", "create", str(directory), "--name", name)["id"])
     workspace_a, workspace_b = workspaces
     source_a = yi("session", "new", workspace_a, "--agent", "antigravity", "--name", "甲会话")["session_id"]
-    source_b = yi("session", "new", workspace_b, "--agent", "antigravity", "--name", "乙会话", "--activate")["session_id"]
+    source_b = yi("session", "new", workspace_b, "--agent", "antigravity", "--name", "乙会话",
+                  "--standalone", "--activate")["session_id"]
     assert yi("status")["session_id"] == source_b
     target_a = yi("memory", "targets", sender=source_a)["current_project"]["project_target"]
     target_b = yi("memory", "targets", sender=source_b)["current_project"]["project_target"]
@@ -760,6 +983,9 @@ def check_memory_bot(root, data, run, yi, history, restart_app):
 
 
 def check_group(project, data, fixture, run, yi, history, restart_app):
+    import win32con
+    import win32gui
+
     def rejected(*args, error, sender=None):
         code, body = run("group", *args, sender=sender)
         assert code == 1 and body["ok"] is False and error in body["error"], (args, code, body)
@@ -1170,15 +1396,134 @@ def check_group(project, data, fixture, run, yi, history, restart_app):
     print("群聊运行中删除保护、指定停止、全群停止、移除和删除通过。", flush=True)
 
 
+def check_schedule(yi, prompts, data, restart_app=None):
+    def check_run(task, source):
+        task_id = task["id"]
+        direct = None
+        if source == "manual":
+            receipt = yi("schedule", "run", task_id)
+            direct = receipt.get("run")
+            assert direct or receipt.get("queued") is True, receipt
+
+        def latest():
+            current = yi("schedule", "show", task_id)
+            return current if current["run_count"] > task["run_count"] else None
+
+        current = wait_for(latest, f"{task['name']} 未产生新的运行记录")
+        record = current["runs"][0]
+        assert current["runs"][1:] == task["runs"], current
+        assert record["source"] == source and record["status"] == "launched", record
+        if source == "manual":
+            assert receipt["run_id"] == record["id"], receipt
+        assert record["id"] == record["message_id"], record
+        if direct:
+            assert direct == record, (direct, record)
+        session = record["session_id"]
+        count = sum(run["session_id"] == session for run in current["runs"])
+        wait_for(lambda: prompts(session).count(task["prompt"]) >= count, f"模拟端未收到定时任务 {record}")
+        reply = yi("session", "wait", session, record["message_id"], "--timeout", "8")
+        assert reply["state"] == "completed" and reply["replies"][-1] == "流式后段 · " + task["prompt"], reply
+        return current
+
+    def check_manual(name, reuse):
+        task = yi("schedule", "save", "--name", name, "--every", "60", "--agent", "antigravity",
+                  "--reuse-session", str(reuse).lower(), "--model", "deep", "--text", name)
+        first = check_run(task, "manual")
+        second = check_run(first, "manual")
+        newest, previous = second["runs"]
+        assert newest["id"] != previous["id"] and newest["message_id"] != previous["message_id"], second
+        assert (newest["session_id"] == previous["session_id"]) == reuse, second
+        assert prompts(newest["session_id"]) == [name] * (2 if reuse else 1), second
+        return newest["session_id"]
+
+    check_manual("每次新建" * 20, False)
+    session = check_manual("复用会话", True)
+    once = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 4))
+    task = yi("schedule", "save", "--name", "指定会话", "--once", once, "--session", session, "--text", "自动触发")
+    fired = check_run(task, "scheduled")
+    assert fired["runs"][0]["session_id"] == session and fired["run_count"] == 1, fired
+    assert not fired["enabled"] and fired["next_run_at"] is None, fired
+    print("手动触发、指定模型、新建与复用会话、一次性自动触发通过。", flush=True)
+
+    if restart_app is not None:
+        check_schedule_recovery(yi, prompts, data, restart_app, task, fired, session)
+
+    invalid = yi("schedule", "save", "--name", "配置失败", "--every", "60", "--agent", "antigravity",
+                 "--model", "denied", "--text", "配置失败时不可发送")
+    receipt = yi("schedule", "run", invalid["id"])
+    failed, = wait_for(lambda: yi("schedule", "show", invalid["id"])["runs"], "配置失败未记录")
+    assert failed["id"] == receipt["run_id"] and failed["status"] == "failed", failed
+    assert not prompts("sched-" + failed["id"].replace("-", ""))
+
+    bot = yi("bot", "save", "--name", "巡检员", "--agent", "antigravity", "--text", "协助检查")
+    bot_task = yi("schedule", "save", "--name", "定时助手", "--every", "60", "--bot", bot["bot_id"], "--text", "复核")
+    receipt = yi("schedule", "run", bot_task["id"])
+    run, = wait_for(lambda: yi("schedule", "show", bot_task["id"])["runs"], "Bot 未触发")
+    assert run["status"] == "launched" and run["id"] == run["message_id"] == receipt["run_id"], run
+    reply = yi("session", "wait", run["session_id"], run["message_id"], "--timeout", "8")
+    assert reply["state"] == "completed" and "复核" in reply["replies"][-1], reply
+
+    group = yi("group", "create", "scratch", "--name", "定时群聊", "--agent", "antigravity", "--member", "甲")
+    group_id = group["group_id"]
+    task = yi("schedule", "save", "--name", "定时讨论", "--every", "60", "--group", group_id, "--text", "进度汇总")
+    receipt = yi("schedule", "run", task["id"])
+    run, = wait_for(lambda: yi("schedule", "show", task["id"])["runs"], "群聊未触发")
+    assert run["status"] == "launched" and run["group_id"] == group_id, run
+    assert run["id"] == run["round_id"] == receipt["run_id"], run
+    assert yi("group", "wait", group_id, run["round_id"], "--timeout", "8")["state"] == "completed"
+    latest, = yi("group", "read", group_id, "--limit", "1")
+    assert latest["id"] == run["round_id"] and latest["text"] == "进度汇总", latest
+    assert latest["replies"][0]["text"].endswith("流式后段 · 进度汇总"), latest
+    print("模型配置失败阻止投递、Bot 和群聊定时分发通过。", flush=True)
+
+
+def check_schedule_recovery(yi, prompts, data, restart_app, task, fired, session):
+    # 在独立数据目录还原两个退出时点。第一项已出队但未记账，第二项刚推进计划。
+    delivered = fired["runs"][0]
+    pending_id = str(uuid.uuid4())
+    queues_file = data / "library" / "queued-messages.json"
+
+    def interrupt():
+        path = data / "schedules.json"
+        schedules = json.loads(path.read_text(encoding="utf-8"))
+        saved = next(item for item in schedules["tasks"] if item["id"] == task["id"])
+        saved["runs"].clear()
+        snapshot = dict(task_id=task["id"], name=task["name"], target=task["target"],
+                        source="scheduled", started_at=delivered["started_at"])
+        schedules["pending"] = [dict(snapshot, id=delivered["id"], prompt=task["prompt"]),
+                                dict(snapshot, id=pending_id, prompt="中断后继续")]
+        path.write_text(json.dumps(schedules), encoding="utf-8")
+        queues = json.loads(queues_file.read_text(encoding="utf-8"))
+        queues["scheduled_receipts"] = {delivered["id"]: session}
+        queues_file.write_text(json.dumps(queues), encoding="utf-8")
+
+    restart_app(interrupt)
+    wait_for(lambda: yi("schedule", "show", task["id"])["run_count"] == 2, "恢复运行记录")
+    recovered = yi("schedule", "show", task["id"])["runs"]
+    assert [r["id"] for r in recovered] == [pending_id, delivered["id"]], recovered
+    assert yi("session", "wait", session, pending_id, "--timeout", "8")["state"] == "completed"
+    assert prompts(session).count(task["prompt"]) == prompts(session).count("中断后继续") == 1
+    assert not json.loads(queues_file.read_text(encoding="utf-8")).get("scheduled_receipts")
+    print("重启后补写已投递消息的记录，未投递任务只执行一次。", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--app", type=Path, default=APP, help="启用 acp-smoke 的程序")
     scope = parser.add_mutually_exclusive_group()
+    scope.add_argument("--headless", action="store_true", help="使用无窗口宿主验收配置、协作、通知、归档和调度")
+    scope.add_argument("--handoff", action="store_true", help="验收无窗口宿主和桌面的双向接管")
     scope.add_argument("--group", action="store_true", help="只验收群聊 CLI")
+    scope.add_argument("--schedule", action="store_true", help="只验收定时任务 CLI")
     scope.add_argument("--notify", action="store_true", help="只验收异步协作与汇总")
     scope.add_argument("--memory-bot", action="store_true", help="只验收记忆与 Bot")
     scope.add_argument("--session-file", action="store_true", help="只验收会话文件输入、回复截断和等待")
     options = parser.parse_args()
+    if not options.headless:
+        from pywinauto import Application
+        from smoke_desktop import release_background_sessions, run_isolated
+
+        run_isolated()
     exe = options.app.resolve(strict=True)
     cli = exe.with_name("yi.exe").resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="yi-cli-smoke-") as directory:
@@ -1195,7 +1540,7 @@ def main():
             "updates": {"channel": "local"},
             "providers": {"codex": False, "antigravity": True, "opencode": False, "codebuddy": False, "pi": False},
         }
-        if options.group or options.session_file or options.notify:
+        if options.headless or options.handoff or options.group or options.session_file or options.notify or options.schedule:
             settings["general"] = {"desktop_notifications": False, "notification_sound": False}
         (data / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
         (project / "guide.md").write_text("# 验收\n", encoding="utf-8", newline="\n")
@@ -1205,7 +1550,8 @@ def main():
         def git(*args):
             subprocess.run(["git.exe", "-C", project, *args], env=env, check=True, capture_output=True,
                            creationflags=subprocess.CREATE_NO_WINDOW, timeout=10)
-        if not (options.group or options.memory_bot or options.session_file or options.notify):
+        if not (options.headless or options.handoff or options.group or options.memory_bot or options.session_file
+                or options.notify or options.schedule):
             git("init", "-b", "main")
             git("config", "user.name", "yi-cli smoke")
             git("config", "user.email", "yi-cli@example.invalid")
@@ -1234,10 +1580,13 @@ def main():
             return [event["request"]["params"]["prompt"][0]["text"] for event in history(session)
                     if event.get("request", {}).get("method") == "session/prompt"]
 
+        def start_app(*args):
+            with (root / "app.log").open("ab") as log:
+                return subprocess.Popen([exe, *args], cwd=root, env=env, stdout=log, stderr=log)
+
         def open_app():
             nonlocal app, handle
-            with (root / "app.log").open("ab") as log:
-                app = subprocess.Popen([exe], cwd=root, env=env, stdout=log, stderr=log)
+            app = start_app()
             client = Application(backend="uia").connect(process=app.pid, timeout=10)
             window = client.window(title="yi-code · 本地开发工作台")
             window.wait("exists enabled", timeout=12)
@@ -1257,8 +1606,27 @@ def main():
                 open_app()
             return handle
 
+        if options.headless:
+            (fixture / "bot-defaults").touch()
+            with import_module("mcp-smoke").headless_host(exe, root, env):
+                assert yi("status")["background"] is True
+                check_headless_config(run, yi, history)
+                check_notifications(data, fixture, run, yi, prompt_texts)
+                check_schedule(yi, prompt_texts, data)
+                check_busy_schedule(yi, fixture, history, prompt_texts)
+                assert yi("status")["background"] is True
+            print("CLI 无窗口验收通过。", flush=True)
+            return
+
         try:
+            if options.handoff:
+                check_handoff(project, data, fixture, run, yi, history, prompt_texts,
+                              start_app, open_app, restart_app, cli, env)
+                return
             open_app()
+            if options.schedule:
+                check_schedule(yi, prompt_texts, data, restart_app)
+                return
             if options.notify:
                 check_notifications(data, fixture, run, yi, prompt_texts, restart_app)
                 return
@@ -1283,7 +1651,8 @@ def main():
             assert yi("git", "commit", workspace, "--message", "test: CLI", "--reviewed", review["reviewed"])["commit"]
             assert not yi("git", "status", workspace)["changes"]
             assert yi("settings", "set", "compact_mode", "true")["general"]["compact_mode"]
-            source = yi("session", "new", workspace, "--agent", "antigravity", "--name", "发件人", "--activate")["session_id"]
+            source = yi("session", "new", workspace, "--agent", "antigravity", "--name", "发件人",
+                        "--standalone", "--activate")["session_id"]
             permissions = ("settings", "set", "default_full_access")
             assert not yi(*permissions, "false")["chat_defaults"]["default_full_access"]
             assert run(*permissions, "true", sender=source)[0] != 0
@@ -1506,5 +1875,4 @@ def main():
 
 
 if __name__ == "__main__":
-    run_isolated()
     main()

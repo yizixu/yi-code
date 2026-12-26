@@ -2,7 +2,11 @@ use super::*;
 use crate::providers::{self, Action, Installation, Status};
 use gpui::component::{progress::Progress, skeleton::Skeleton, spinner::Spinner};
 use providers::ResetCredit;
-use std::{cell::RefCell, rc::Rc, time::Instant};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    time::Instant,
+};
 use terminal_pane::TerminalTarget;
 
 pub(in crate::ui) struct ProviderTerminalSession {
@@ -12,12 +16,14 @@ pub(in crate::ui) struct ProviderTerminalSession {
     pub(super) session: Session,
     pub(super) updates: TerminalUpdate,
     _watcher: Task<()>,
+    _auth_watcher: Option<Task<()>>,
     saw_busy: bool,
 }
 
 pub(in crate::ui) struct ProviderTerminalPane {
     pub(in crate::ui) focus: FocusHandle,
     pub(in crate::ui) marked: Rc<RefCell<String>>,
+    pub(in crate::ui) scroll_remainder: Cell<f32>,
     pub(super) active: Option<ProviderTerminalSession>,
 }
 
@@ -32,6 +38,7 @@ impl ProviderTerminalPane {
         Self {
             focus,
             marked: Default::default(),
+            scroll_remainder: Cell::new(0.),
             active: None,
         }
     }
@@ -47,6 +54,13 @@ impl ProviderTerminalPane {
         self.active
             .as_ref()
             .is_some_and(|active| active.session.channel.same_session(channel))
+    }
+
+    pub(in crate::ui) fn scroll_state(&self) -> crate::terminal::ScrollState {
+        self.active
+            .as_ref()
+            .and_then(|active| active.updates.screen.as_deref())
+            .map_or_default(|g| g.scroll)
     }
 }
 
@@ -74,7 +88,9 @@ fn provider_setup_command_spec(
     missing: bool,
 ) -> Option<(&'static str, &'static str, Option<&'static str>)> {
     match (agent, missing) {
-        (Agent::OpenCodeChat, true) => Some(("npm i -g opencode-ai", "npm i -g opencode-ai", None)),
+        (Agent::OpenCodeChat, true) => {
+            Some(("npm i -g @opencode/cli", "npm i -g @opencode/cli", None))
+        }
         (Agent::OpenCodeChat, false) => Some(("opencode auth login", "opencode auth login", None)),
         (Agent::CodeBuddyChat, true) => Some((
             "npm i -g @tencent-ai/codebuddy-code",
@@ -100,6 +116,28 @@ fn provider_setup_command_spec(
     }
 }
 
+fn provider_terminal_hint_for_signed_in(
+    agent: Agent,
+    signed_in: Option<bool>,
+) -> Option<&'static str> {
+    match (agent, signed_in) {
+        (Agent::CodeBuddyChat, Some(true)) => Some("已登录 · 在终端中输入 /logout 退出登录"),
+        (Agent::CodeBuddyChat, Some(false)) => Some("在终端中输入 /login 完成认证"),
+        (Agent::PiChat, Some(true)) => Some("已配置模型源 · 在终端中输入 /logout 移除认证"),
+        (Agent::PiChat, Some(false)) => Some("在终端中输入 /login 配置模型源"),
+        _ => None,
+    }
+}
+
+fn should_refresh_inline_auth(
+    last: &providers::AuthSnapshot,
+    current: &providers::AuthSnapshot,
+    card_signed_in: Option<bool>,
+) -> bool {
+    current != last || (current.signed_in.is_some() && current.signed_in != card_signed_in)
+}
+
+const PROVIDER_AUTH_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(800);
 const QUOTA_LABEL_HEIGHT: f32 = 1.4;
 const QUOTA_DATE_HEIGHT: f32 = 1.25;
 const QUOTA_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(180);
@@ -126,6 +164,13 @@ fn quota_color(remaining: f32, dimmed: bool, surfaces: &Surfaces, cx: &App) -> H
     } else {
         cx.theme().ring
     }
+}
+
+pub(super) fn format_relative_updated_public(
+    updated_at: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> String {
+    format_relative_updated(updated_at, now)
 }
 
 fn format_relative_updated(
@@ -194,21 +239,41 @@ fn format_quota_reset(
 }
 
 fn is_transient_quota_failure(agent: Agent, next: &Status) -> bool {
-    agent.supports_quota()
-        && next.installation != Installation::Missing
-        && next.signed_in != Some(false)
-        && !matches!(
+    if !agent.supports_quota()
+        || next.installation == Installation::Missing
+        || next.signed_in == Some(false)
+        || !next.groups.is_empty()
+        || next.quota_note.is_some()
+    {
+        return false;
+    }
+    if agent != Agent::OpenCodeChat
+        && matches!(
             next.identity,
             Some(providers::Identity::ApiKey | providers::Identity::Label(_))
         )
-        && next.groups.is_empty()
+    {
+        return false;
+    }
+    true
 }
 
 #[derive(Debug, PartialEq)]
-enum QuotaCacheUpdate {
+pub(super) enum QuotaCacheUpdate {
     None,
-    Save(state_store::CachedProviderQuota),
+    Save(Box<state_store::CachedProviderQuota>),
     Remove,
+}
+
+pub(super) fn apply_probe_status_public(
+    card: &mut ProviderCard,
+    agent: Agent,
+    next: Status,
+    action: Option<Action>,
+    now_instant: std::time::Instant,
+    now_utc: chrono::DateTime<chrono::Utc>,
+) -> QuotaCacheUpdate {
+    apply_probe_status(card, agent, next, action, now_instant, now_utc)
 }
 
 fn apply_probe_status(
@@ -235,16 +300,18 @@ fn apply_probe_status(
     let persist = if !agent.supports_quota() {
         QuotaCacheUpdate::None
     } else if next.signed_in == Some(true) && !next.groups.is_empty() {
-        QuotaCacheUpdate::Save(state_store::CachedProviderQuota {
+        QuotaCacheUpdate::Save(Box::new(state_store::CachedProviderQuota {
             status: next.clone(),
             updated_at: now_utc,
-        })
+        }))
     } else if next.installation == Installation::Missing
         || next.signed_in == Some(false)
-        || matches!(
-            next.identity,
-            Some(providers::Identity::ApiKey | providers::Identity::Label(_))
-        )
+        || next.quota_note.is_some()
+        || (agent != Agent::OpenCodeChat
+            && matches!(
+                next.identity,
+                Some(providers::Identity::ApiKey | providers::Identity::Label(_))
+            ))
     {
         QuotaCacheUpdate::Remove
     } else {
@@ -269,6 +336,7 @@ fn usage_placeholder(agent: Agent, cx: &App) -> Div {
     } else {
         1
     };
+    let window_count = if agent == Agent::OpenCodeChat { 3 } else { 2 };
     col()
         .border_t_1()
         .border_color(Surfaces::new(cx).line)
@@ -283,31 +351,28 @@ fn usage_placeholder(agent: Agent, cx: &App) -> Div {
                         .flex_shrink_0()
                         .child(Skeleton::new().w_3_4().h_3().rounded_md()),
                 )
-                .child(
-                    row()
-                        .flex_1()
-                        .min_w_0()
-                        .flex_wrap()
-                        .gap_5()
-                        .children((0..2).map(|_| {
-                            col()
-                                .flex_grow_1()
-                                .flex_basis(rems(9.))
-                                .min_w_0()
-                                .gap_1p5()
-                                .child(
-                                    row()
-                                        .h(rems(QUOTA_LABEL_HEIGHT))
-                                        .justify_between()
-                                        .child(Skeleton::new().h_3().w_1_3().rounded_md())
-                                        .child(Skeleton::new().h_3().w_8().rounded_md()),
-                                )
-                                .child(Skeleton::new().h(px(6.)).rounded_full())
-                                .child(row().h(rems(QUOTA_DATE_HEIGHT)).child(
+                .child(row().flex_1().min_w_0().flex_wrap().gap_5().children(
+                    (0..window_count).map(|_| {
+                        col()
+                            .flex_grow_1()
+                            .flex_basis(rems(9.))
+                            .min_w_0()
+                            .gap_1p5()
+                            .child(
+                                row()
+                                    .h(rems(QUOTA_LABEL_HEIGHT))
+                                    .justify_between()
+                                    .child(Skeleton::new().h_3().w_1_3().rounded_md())
+                                    .child(Skeleton::new().h_3().w_8().rounded_md()),
+                            )
+                            .child(Skeleton::new().h(px(6.)).rounded_full())
+                            .child(
+                                row().h(rems(QUOTA_DATE_HEIGHT)).child(
                                     Skeleton::new().w_1_2().h_2().rounded_md().opacity(0.75),
-                                ))
-                        })),
-                )
+                                ),
+                            )
+                    }),
+                ))
         }))
         .when(agent == Agent::CodexChat, |body| {
             body.child(
@@ -337,12 +402,12 @@ fn quota_meter(
     id: String,
     name: &str,
     quota: &providers::Quota,
-    dimmed: bool,
-    checking: bool,
+    card: &ProviderCard,
     now: chrono::DateTime<chrono::Utc>,
     surfaces: &Surfaces,
     cx: &App,
 ) -> Div {
+    let dimmed = card.is_dimmed();
     let percent = format_quota_percent(quota.remaining);
     let color = quota_color(quota.remaining, dimmed, surfaces, cx);
     let label_color = if dimmed {
@@ -397,7 +462,7 @@ fn quota_meter(
                     surfaces.sub
                 })
                 .when_some(quota.resets_at, |row, time| {
-                    let (label, _) = format_quota_reset(time, now, dimmed, checking, true);
+                    let (label, _) = format_quota_reset(time, now, dimmed, card.checking, true);
                     row.child(label)
                 }),
         )
@@ -421,6 +486,8 @@ fn provider_usage(
         .when(info.groups.is_empty(), |body| {
             let message = if card.checking {
                 "正在刷新额度…"
+            } else if let Some(note) = info.quota_note.as_deref() {
+                note
             } else if matches!(info.identity, Some(providers::Identity::ApiKey)) {
                 "API Key 用量请在供应商控制台查看"
             } else {
@@ -447,16 +514,7 @@ fn provider_usage(
                 .child(row().flex_1().min_w_0().flex_wrap().gap_5().children(
                     group.windows.iter().enumerate().map(|(position, quota)| {
                         let id = format!("quota-{}-{index}-{position}", agent.name());
-                        quota_meter(
-                            id,
-                            &group.name,
-                            quota,
-                            dimmed,
-                            card.checking,
-                            now,
-                            &surfaces,
-                            cx,
-                        )
+                        quota_meter(id, &group.name, quota, card, now, &surfaces, cx)
                     }),
                 ))
         }))
@@ -517,42 +575,81 @@ fn provider_usage(
         })
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
-pub(super) struct ProviderPreferences {
-    #[serde(default = "default_true")]
-    codex: bool,
-    #[serde(default = "default_true")]
-    antigravity: bool,
-    #[serde(default = "default_true")]
-    opencode: bool,
-    #[serde(default = "default_true")]
-    codebuddy: bool,
-    #[serde(default = "default_true")]
-    pi: bool,
+const PROVIDER_BUSY_FEEDBACK: &str = "有会话正在使用此供应商，请结束本轮后重试。";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BatchUpdateSkip {
+    SessionBusy,
+    Checking,
+    AccountBusy,
+    ActionInProgress,
 }
 
-impl Default for ProviderPreferences {
-    fn default() -> Self {
-        Self {
-            codex: true,
-            antigravity: true,
-            opencode: true,
-            codebuddy: true,
-            pi: true,
+impl BatchUpdateSkip {
+    fn single_message(self, agent: Agent) -> String {
+        let detail = match self {
+            Self::SessionBusy => PROVIDER_BUSY_FEEDBACK,
+            Self::Checking => "正在刷新状态，请稍后重试。",
+            Self::AccountBusy => "正在切换或添加账号，请稍后重试。",
+            Self::ActionInProgress => "正在处理其他操作，请稍后重试。",
+        };
+        format!("{} · {detail}", agent.name())
+    }
+
+    fn short_reason(self) -> &'static str {
+        match self {
+            Self::SessionBusy => "有活跃会话",
+            Self::Checking => "正在刷新状态",
+            Self::AccountBusy => "账号操作中",
+            Self::ActionInProgress => "正在处理中",
+        }
+    }
+}
+
+fn summarize_batch_update_skips(
+    started: usize,
+    skipped: &[(Agent, BatchUpdateSkip)],
+) -> Option<(notices::NoticeLevel, String)> {
+    match (started, skipped) {
+        (_, []) => None,
+        (0, [(agent, reason)]) => {
+            Some((notices::NoticeLevel::Warning, reason.single_message(*agent)))
+        }
+        (0, many) => {
+            let details = many
+                .iter()
+                .map(|(agent, reason)| format!("{}（{}）", agent.name(), reason.short_reason()))
+                .collect::<Vec<_>>()
+                .join("、");
+            Some((
+                notices::NoticeLevel::Warning,
+                format!("暂无法更新：{details}"),
+            ))
+        }
+        (started, many) => {
+            let details = many
+                .iter()
+                .map(|(agent, reason)| format!("{}（{}）", agent.name(), reason.short_reason()))
+                .collect::<Vec<_>>()
+                .join("、");
+            Some((
+                notices::NoticeLevel::Warning,
+                format!("已开始更新 {started} 个供应商；已跳过：{details}"),
+            ))
         }
     }
 }
 
 #[derive(Default)]
 pub(super) struct ProviderCard {
-    status: Option<Status>,
+    pub(super) status: Option<Status>,
     checked_at: Option<std::time::Instant>,
     updated_at: Option<chrono::DateTime<chrono::Utc>>,
-    checking: bool,
+    pub(super) checking: bool,
     stale: bool,
     refresh_failed: bool,
     activity_refresh_gen: u64,
-    action: Option<Action>,
+    pub(super) action: Option<Action>,
     feedback: Option<Result<String, String>>,
     latest_version: Option<String>,
     version_checking: bool,
@@ -616,6 +713,24 @@ impl ProviderCard {
         self.version_error = None;
         self.version_check_gen = self.version_check_gen.wrapping_add(1);
     }
+
+    fn needs_initial_probe(&self) -> bool {
+        !self.checking
+            && self.action.is_none()
+            && !self.refresh_failed
+            && (self.status.is_none() || self.checked_at.is_none())
+    }
+
+    fn needs_initial_version_check(&self) -> bool {
+        !self.checking
+            && !self.version_checking
+            && self.action.is_none()
+            && !self.refresh_failed
+            && self.is_installed()
+            && self.latest_version.is_none()
+            && self.version_checked_at.is_none()
+            && self.version_error.is_none()
+    }
 }
 
 impl Settings {
@@ -642,17 +757,13 @@ impl Settings {
         }
     }
     pub(in crate::ui) fn provider_enabled(&self, agent: Agent) -> bool {
-        match agent {
-            Agent::CodexChat => self.providers.codex,
-            Agent::AntigravityChat => self.providers.antigravity,
-            Agent::OpenCodeChat => self.providers.opencode,
-            Agent::CodeBuddyChat => self.providers.codebuddy,
-            Agent::PiChat => self.providers.pi,
-        }
+        self.providers.enabled(agent)
     }
 
     pub(in crate::ui) fn can_use_provider(&self, agent: Agent) -> bool {
-        self.provider_enabled(agent) && self.provider_cards[agent as usize].action.is_none()
+        self.provider_enabled(agent)
+            && self.provider_cards[agent as usize].action.is_none()
+            && !(agent == Agent::AntigravityChat && self.account_busy())
     }
 
     pub(in crate::ui) fn can_probe_provider(&self, agent: Agent) -> bool {
@@ -661,6 +772,14 @@ impl Settings {
                 .status
                 .as_ref()
                 .is_none_or(|status| status.installation != Installation::Missing)
+    }
+
+    pub(in crate::ui) fn reject_codebuddy_token(&mut self) {
+        providers::reject_codebuddy_token();
+        if let Some(status) = &mut self.provider_cards[Agent::CodeBuddyChat as usize].status {
+            status.signed_in = Some(false);
+            status.identity = None;
+        }
     }
 
     pub(in crate::ui) fn provider_login_state(&self, agent: Agent) -> (bool, bool) {
@@ -808,6 +927,15 @@ impl Workspace {
         .detach();
     }
 
+    pub(super) fn apply_quota_cache_update_public(
+        &mut self,
+        agent: Agent,
+        update: QuotaCacheUpdate,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_quota_cache_update(agent, update, cx);
+    }
+
     fn apply_quota_cache_update(
         &mut self,
         agent: Agent,
@@ -818,7 +946,7 @@ impl Workspace {
             QuotaCacheUpdate::None => false,
             QuotaCacheUpdate::Save(snapshot) => self
                 .ui_state
-                .set_provider_quota(agent.name(), Some(snapshot)),
+                .set_provider_quota(agent.name(), Some(*snapshot)),
             QuotaCacheUpdate::Remove => self.ui_state.set_provider_quota(agent.name(), None),
         };
         if changed {
@@ -830,6 +958,42 @@ impl Workspace {
         Agent::ALL
             .into_iter()
             .any(|agent| self.settings.provider_cards[agent as usize].has_update())
+    }
+
+    pub(super) fn on_enter_providers_page(&mut self, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        if !self.settings.antigravity_accounts.loaded {
+            self.reload_antigravity_accounts();
+        }
+        if !self.settings.pi_relays.loaded {
+            self.reload_pi_relays();
+        }
+        self.ensure_providers_loaded(cx);
+        if self.settings.selected_provider == Agent::CodexChat
+            && !self
+                .ui_state
+                .known_models
+                .contains_key(provider_config_key(Agent::CodexChat))
+        {
+            self.probe_codex_models(cx);
+        }
+    }
+
+    pub(super) fn ensure_providers_loaded(&mut self, cx: &mut Context<Self>) {
+        for agent in Agent::ALL {
+            let (needs_probe, needs_version) = {
+                let card = &self.settings.provider_cards[agent as usize];
+                (
+                    card.needs_initial_probe(),
+                    card.needs_initial_version_check(),
+                )
+            };
+            if needs_probe {
+                self.run_provider_action(agent, None, cx);
+            } else if needs_version {
+                self.check_provider_version(agent, false, cx);
+            }
+        }
     }
 
     pub(super) fn refresh_providers(&mut self, cx: &mut Context<Self>) {
@@ -923,20 +1087,46 @@ impl Workspace {
     }
 
     fn update_all_providers(&mut self, cx: &mut Context<Self>) {
-        let targets: Vec<Agent> = Agent::ALL
-            .into_iter()
-            .filter(|&agent| {
-                let card = &self.settings.provider_cards[agent as usize];
-                card.can_one_click_update() && !card.checking && card.action.is_none()
-            })
-            .collect();
-        for agent in targets {
+        let mut ready = Vec::new();
+        let mut skipped = Vec::new();
+        let mut updated_feedback = false;
+        let antigravity_account_busy = self.settings.account_busy();
+
+        for agent in Agent::ALL {
+            let card = &mut self.settings.provider_cards[agent as usize];
+            if !card.can_one_click_update() {
+                continue;
+            }
+            if card.action.is_some() {
+                skipped.push((agent, BatchUpdateSkip::ActionInProgress));
+            } else if card.checking {
+                skipped.push((agent, BatchUpdateSkip::Checking));
+            } else if agent == Agent::AntigravityChat && antigravity_account_busy {
+                skipped.push((agent, BatchUpdateSkip::AccountBusy));
+            } else if self.chats.provider_busy(&self.view.library, agent) {
+                card.feedback = Some(Err(PROVIDER_BUSY_FEEDBACK.into()));
+                updated_feedback = true;
+                skipped.push((agent, BatchUpdateSkip::SessionBusy));
+            } else {
+                ready.push(agent);
+            }
+        }
+
+        let started = ready.len();
+        for agent in ready {
             self.run_provider_action(agent, Some(Action::Update), cx);
+        }
+
+        if let Some((level, message)) = summarize_batch_update_skips(started, &skipped) {
+            self.push_notice(level, message, cx);
+        }
+        if updated_feedback {
+            cx.notify();
         }
     }
 
     pub(in crate::ui) fn start_quota_prewarm(&mut self, cx: &mut Context<Self>) {
-        if cfg!(test) || self.cli_host {
+        if cfg!(test) {
             return;
         }
         cx.spawn(async move |this, cx| {
@@ -947,15 +1137,12 @@ impl Workspace {
     }
 
     pub(in crate::ui) fn note_quota_activity(&mut self, agent: Agent, cx: &mut Context<Self>) {
-        if cfg!(test)
-            || self.cli_host
-            || !agent.supports_quota()
-            || !self.settings.provider_enabled(agent)
-        {
+        if cfg!(test) || !agent.supports_quota() || !self.settings.provider_enabled(agent) {
             return;
         }
+        let account_busy = agent == Agent::AntigravityChat && self.settings.account_busy();
         let card = &mut self.settings.provider_cards[agent as usize];
-        if card.checking || card.action.is_some() {
+        if card.checking || card.action.is_some() || account_busy {
             return;
         }
         if card
@@ -1062,6 +1249,8 @@ impl Workspace {
         };
         let weak_refresh = weak.clone();
         let weak_reset = weak.clone();
+        #[cfg(windows)]
+        let weak_agy = weak.clone();
         let popover_reset = popover.clone();
         let weak_manage = weak;
 
@@ -1207,6 +1396,8 @@ impl Workspace {
                         Some(info) if info.groups.is_empty() => {
                             let message = if card.checking {
                                 "正在刷新额度…"
+                            } else if let Some(note) = info.quota_note.as_deref() {
+                                note
                             } else if matches!(info.identity, Some(providers::Identity::ApiKey)) {
                                 "API Key 用量请在供应商控制台查看"
                             } else {
@@ -1389,6 +1580,17 @@ impl Workspace {
                                 })
                         }
                     })
+                    .map(|section| {
+                        #[cfg(windows)]
+                        if agent == Agent::AntigravityChat {
+                            return section.children(self.quota_popover_agy_switcher(
+                                weak_agy.clone(),
+                                &surfaces,
+                                cx,
+                            ));
+                        }
+                        section
+                    })
             }))
         };
 
@@ -1472,13 +1674,7 @@ impl Workspace {
 
     fn toggle_provider(&mut self, agent: Agent, enabled: bool, cx: &mut Context<Self>) {
         let old = self.settings.providers;
-        match agent {
-            Agent::CodexChat => self.settings.providers.codex = enabled,
-            Agent::AntigravityChat => self.settings.providers.antigravity = enabled,
-            Agent::OpenCodeChat => self.settings.providers.opencode = enabled,
-            Agent::CodeBuddyChat => self.settings.providers.codebuddy = enabled,
-            Agent::PiChat => self.settings.providers.pi = enabled,
-        }
+        self.settings.providers.set_enabled(agent, enabled);
         let result = self
             .settings
             .save(self.settings.appearance.clone(), self.settings.general);
@@ -1509,13 +1705,13 @@ impl Workspace {
             self.run_provider_action(prev.agent, None, cx);
         }
         self.settings.provider_terminal.marked.borrow_mut().clear();
+        self.settings.provider_terminal.scroll_remainder.set(0.);
 
         let theme = terminal_pane::terminal_theme(cx);
         let preferred = self.settings.general.terminal_shell;
         let shell = self.settings.resolve_terminal_shell();
         let state_path = UiState::path(&self.ui_state_dir);
-        let dir = std::env::var_os("USERPROFILE")
-            .map(PathBuf::from)
+        let dir = std::env::home_dir()
             .or_else(|| self.view.work_dir.clone())
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(std::env::temp_dir);
@@ -1597,6 +1793,85 @@ impl Workspace {
         })
         .detach();
 
+        let auth_watcher = providers::supports_auth_watch(agent).then(|| {
+            cx.spawn(async move |this, cx| {
+                let (watch_key, mut last) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let key = providers::auth_watch_key(agent);
+                        let snap = providers::auth_snapshot(agent, key.as_deref());
+                        (key, snap)
+                    })
+                    .await;
+                let mut pending_refresh = this
+                    .update(cx, |s, _| {
+                        let card_signed_in = s.settings.provider_cards[agent as usize]
+                            .status
+                            .as_ref()
+                            .and_then(|st| st.signed_in);
+                        should_refresh_inline_auth(&last, &last, card_signed_in)
+                    })
+                    .unwrap_or(false);
+                loop {
+                    if !pending_refresh {
+                        cx.background_executor()
+                            .timer(PROVIDER_AUTH_WATCH_INTERVAL)
+                            .await;
+                    }
+                    let key_for_poll = watch_key.clone();
+                    let current = cx
+                        .background_executor()
+                        .spawn(
+                            async move { providers::auth_snapshot(agent, key_for_poll.as_deref()) },
+                        )
+                        .await;
+                    let keep = this.update(cx, |s, cx| {
+                        let Some(active) = s.settings.provider_terminal.active.as_ref() else {
+                            return false;
+                        };
+                        if active.session.worker_id != worker_id
+                            || matches!(active.updates.status, TerminalStatus::Exited(_))
+                        {
+                            return false;
+                        }
+                        let card = &s.settings.provider_cards[agent as usize];
+                        let card_signed_in = card.status.as_ref().and_then(|st| st.signed_in);
+                        let needs_refresh = pending_refresh
+                            || should_refresh_inline_auth(&last, &current, card_signed_in);
+                        if needs_refresh {
+                            if card.checking || card.action.is_some() {
+                                pending_refresh = true;
+                            } else {
+                                // Inline login bypasses the normal login action. Idle ACP
+                                // workers still hold the credentials they started with.
+                                if agent == Agent::CodeBuddyChat
+                                    && current.signed_in == Some(true)
+                                    && (current != last || card_signed_in == Some(false))
+                                {
+                                    s.chats.release_provider(&s.view.library, agent);
+                                }
+                                last = current;
+                                pending_refresh = false;
+                                if agent == Agent::PiChat {
+                                    s.reload_pi_relays();
+                                }
+                                s.run_provider_action(agent, None, cx);
+                            }
+                        }
+                        true
+                    });
+                    if !matches!(keep, Ok(true)) {
+                        break;
+                    }
+                    if pending_refresh {
+                        cx.background_executor()
+                            .timer(PROVIDER_AUTH_WATCH_INTERVAL)
+                            .await;
+                    }
+                }
+            })
+        });
+
         self.settings.provider_terminal.active = Some(ProviderTerminalSession {
             agent,
             command,
@@ -1604,6 +1879,7 @@ impl Workspace {
             session,
             updates: initial,
             _watcher: watcher,
+            _auth_watcher: auth_watcher,
             saw_busy: false,
         });
         self.settings.provider_terminal.focus.focus(w, cx);
@@ -1620,6 +1896,7 @@ impl Workspace {
             return;
         };
         self.settings.provider_terminal.marked.borrow_mut().clear();
+        self.settings.provider_terminal.scroll_remainder.set(0.);
         if let Some(window) = return_focus {
             self.settings.focus.focus(window, cx);
         }
@@ -1683,14 +1960,20 @@ impl Workspace {
         action: Option<Action>,
         cx: &mut Context<Self>,
     ) {
+        let account_busy = agent == Agent::AntigravityChat && self.settings.account_busy();
         let card = &mut self.settings.provider_cards[agent as usize];
-        if card.checking || card.action.is_some() {
+        if card.checking || card.action.is_some() || account_busy {
             return;
         }
         let previous_version = card.current_version().map(str::to_owned);
         if let Some(action) = action {
             if self.chats.provider_busy(&self.view.library, agent) {
-                card.feedback = Some(Err("有会话正在使用此供应商，请结束本轮后重试。".into()));
+                card.feedback = Some(Err(PROVIDER_BUSY_FEEDBACK.into()));
+                self.push_notice(
+                    notices::NoticeLevel::Warning,
+                    format!("{} · {PROVIDER_BUSY_FEEDBACK}", agent.name()),
+                    cx,
+                );
                 cx.notify();
                 return;
             }
@@ -1727,10 +2010,10 @@ impl Workspace {
                             }
                             Action::Uninstall => status.installation == Installation::Missing,
                             Action::Login => {
-                                !agent.supports_quota() || status.signed_in == Some(true)
+                                !agent.uses_browser_login() || status.signed_in == Some(true)
                             }
                             Action::Logout => {
-                                !agent.supports_quota() || status.signed_in == Some(false)
+                                !agent.uses_browser_login() || status.signed_in == Some(false)
                             }
                         };
                         anyhow::ensure!(confirmed, "CLI 返回后未能确认状态已更新");
@@ -1770,17 +2053,15 @@ impl Workspace {
                 } else if matches!(action, Some(Action::Install | Action::Update))
                     && action_succeeded
                     && let Some(ver) = status.version.as_deref()
-                {
-                    if card
+                    && card
                         .latest_version
                         .as_deref()
                         .is_none_or(|lat| !providers::is_newer_version(lat, ver))
-                    {
-                        card.latest_version = Some(ver.to_owned());
-                        card.version_checked_at = Some(std::time::Instant::now());
-                        card.version_checked_local = Some(chrono::Local::now());
-                        card.version_error = None;
-                    }
+                {
+                    card.latest_version = Some(ver.to_owned());
+                    card.version_checked_at = Some(std::time::Instant::now());
+                    card.version_checked_local = Some(chrono::Local::now());
+                    card.version_error = None;
                 }
                 let should_check_version = action.is_none()
                     && s.settings.open
@@ -1788,8 +2069,9 @@ impl Workspace {
                     && status.installation != Installation::Missing
                     && card.version_check_stale()
                     && !card.version_checking;
+                let signed_in_now = status.signed_in;
                 let login_succeeded = action == Some(Action::Login)
-                    && status.signed_in == Some(true)
+                    && signed_in_now == Some(true)
                     && card.feedback.as_ref().is_none_or(Result::is_ok);
                 let login_failure = if action == Some(Action::Login) && !s.settings.open {
                     card.feedback
@@ -1798,6 +2080,10 @@ impl Workspace {
                 } else {
                     None
                 };
+                #[cfg(windows)]
+                let agy_sync_status = (agent == Agent::AntigravityChat
+                    && matches!(signed_in_now, Some(true) | Some(false)))
+                .then(|| status.clone());
                 let cache_update = apply_probe_status(
                     card,
                     agent,
@@ -1806,8 +2092,19 @@ impl Workspace {
                     std::time::Instant::now(),
                     chrono::Utc::now(),
                 );
+                if let Some(active) = s.settings.provider_terminal.active.as_mut()
+                    && active.agent == agent
+                    && let Some(updated_hint) =
+                        provider_terminal_hint_for_signed_in(agent, signed_in_now)
+                {
+                    active.hint = Some(updated_hint);
+                }
                 s.apply_quota_cache_update(agent, cache_update, cx);
-                if login_succeeded {
+                #[cfg(windows)]
+                if let Some(agy_status) = agy_sync_status {
+                    s.sync_antigravity_account_from_status(&agy_status, cx);
+                }
+                if login_succeeded || signed_in_now == Some(true) {
                     s.chats.clear_auth_errors(&s.view.library, agent);
                 } else if let Some(error) = login_failure {
                     s.chats
@@ -1920,6 +2217,8 @@ impl Workspace {
                                     .label("刷新全部")
                                     .accessibility_label("刷新全部供应商状态与版本")
                                     .on_click(cx.listener(|s, _, _, cx| {
+                                        #[cfg(windows)]
+                                        s.reload_antigravity_accounts();
                                         s.reload_pi_relays();
                                         s.refresh_providers(cx);
                                         s.check_all_provider_versions(true, cx);
@@ -2003,6 +2302,19 @@ impl Workspace {
         } else {
             0
         };
+        #[cfg(unix)]
+        let agy_account_count: usize = 0;
+        #[cfg(windows)]
+        let agy_account_count = if agent == Agent::AntigravityChat {
+            self.settings.antigravity_accounts.count()
+        } else {
+            0
+        };
+        let feedback_error = card
+            .feedback
+            .as_ref()
+            .and_then(|result| result.as_ref().err())
+            .cloned();
 
         Button::new(("provider-nav", agent as usize))
             .ghost()
@@ -2097,6 +2409,19 @@ impl Workspace {
                                                 .py_0p5()
                                                 .child(format!("{pi_relay_count} 中转")),
                                         )
+                                    })
+                                    .when(enabled && !has_update && agy_account_count >= 2, |r| {
+                                        r.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(px(10.))
+                                                .text_color(cx.theme().ring)
+                                                .bg(surfaces.tint)
+                                                .rounded(px(5.))
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .child(format!("{agy_account_count} 账号")),
+                                        )
                                     }),
                             )
                             .child(
@@ -2118,7 +2443,24 @@ impl Workspace {
                                             .text_xs()
                                             .text_color(surfaces.soft)
                                             .child(status_text),
-                                    ),
+                                    )
+                                    .when_some(feedback_error, |r, err| {
+                                        r.child(
+                                            div()
+                                                .id(("provider-rail-err", agent as usize))
+                                                .flex_shrink_0()
+                                                .tooltip(move |window, cx| {
+                                                    Tooltip::new(err.clone()).build(window, cx)
+                                                })
+                                                .child(
+                                                    Icon::new(
+                                                        gpui::assets::IconName::TriangleAlert,
+                                                    )
+                                                    .with_size(px(12.))
+                                                    .text_color(surfaces.warning),
+                                                ),
+                                        )
+                                    }),
                             ),
                     ),
             )
@@ -2166,13 +2508,22 @@ impl Workspace {
                         });
                     })
                 };
-                let weak_check = weak.clone();
-                let mut menu =
-                    menu.item(PopupMenuItem::new("检测更新").on_click(move |_, _, cx| {
-                        let _ = weak_check.update(cx, |s, cx| {
+                let weak_refresh = weak.clone();
+                let mut menu = menu.item(PopupMenuItem::new("刷新状态与版本").on_click(
+                    move |_, _, cx| {
+                        let _ = weak_refresh.update(cx, |s, cx| {
+                            #[cfg(windows)]
+                            if agent == Agent::AntigravityChat {
+                                s.reload_antigravity_accounts();
+                            }
+                            if agent == Agent::PiChat {
+                                s.reload_pi_relays();
+                            }
+                            s.run_provider_action(agent, None, cx);
                             s.check_provider_version(agent, true, cx);
                         });
-                    }));
+                    },
+                ));
                 if installation == Some(Installation::Managed) {
                     let weak_update = weak.clone();
                     menu = menu.item(PopupMenuItem::new("更新到最新").on_click(
@@ -2250,7 +2601,9 @@ impl Workspace {
             Agent::CodeBuddyChat => "ACP · codebuddy",
             Agent::PiChat => "RPC · pi",
         };
-        let disabled = card.checking || card.action.is_some();
+        let disabled = card.checking
+            || card.action.is_some()
+            || (agent == Agent::AntigravityChat && self.settings.account_busy());
         let current_version_tag = card.current_version().map(providers::format_version_tag);
         let latest_version_tag = card
             .latest_version
@@ -2333,40 +2686,21 @@ impl Workspace {
                                     }),
                             ),
                     )
-                    .child(
-                        row()
-                            .gap_1p5()
-                            .items_center()
-                            .flex_shrink_0()
-                            .child(
-                                Button::new(("provider-recheck-version", agent as usize))
-                                    .ghost()
-                                    .small()
-                                    .rounded(px(8.))
-                                    .icon(IconName::RefreshCw)
-                                    .loading(card.version_checking)
-                                    .disabled(disabled || card.version_checking)
-                                    .tooltip("重新检测最新版本")
-                                    .accessibility_label(format!("重新检测 {} 版本", agent.name()))
-                                    .on_click(cx.listener(move |s, _, _, cx| {
-                                        s.check_provider_version(agent, true, cx);
-                                    })),
-                            )
-                            .when(can_one_click_update, |r| {
-                                r.child(
-                                    Button::new(("provider-one-click-update", agent as usize))
-                                        .primary()
-                                        .small()
-                                        .rounded(px(8.))
-                                        .label("一键更新")
-                                        .accessibility_label(format!("一键更新 {}", agent.name()))
-                                        .disabled(disabled)
-                                        .on_click(cx.listener(move |s, _, w, cx| {
-                                            s.request_provider_action(agent, Action::Update, w, cx);
-                                        })),
-                                )
-                            }),
-                    ),
+                    .when(can_one_click_update, |r| {
+                        r.child(
+                            Button::new(("provider-one-click-update", agent as usize))
+                                .primary()
+                                .small()
+                                .rounded(px(8.))
+                                .flex_shrink_0()
+                                .label("一键更新")
+                                .accessibility_label(format!("一键更新 {}", agent.name()))
+                                .disabled(disabled)
+                                .on_click(cx.listener(move |s, _, w, cx| {
+                                    s.request_provider_action(agent, Action::Update, w, cx);
+                                })),
+                        )
+                    }),
             )
         } else {
             let checked_suffix = card
@@ -2461,23 +2795,25 @@ impl Workspace {
                     .items_center()
                     .gap_3()
                     .child(left)
-                    .child(
-                        Button::new(("provider-check-version", agent as usize))
-                            .outline()
-                            .small()
-                            .rounded(px(8.))
-                            .icon(IconName::RefreshCw)
-                            .loading(card.version_checking)
-                            .disabled(disabled || card.version_checking)
-                            .label(if card.version_checking {
-                                "检测中…"
-                            } else {
-                                "检测更新"
-                            })
-                            .accessibility_label(format!("检测 {} 最新版本", agent.name()))
-                            .on_click(cx.listener(move |s, _, _, cx| {
-                                s.check_provider_version(agent, true, cx);
-                            })),
+                    .when(
+                        card.version_error.is_some() && !card.version_checking,
+                        |r| {
+                            r.child(
+                                Button::new(("provider-check-version", agent as usize))
+                                    .ghost()
+                                    .small()
+                                    .rounded(px(8.))
+                                    .disabled(disabled)
+                                    .label("重试")
+                                    .accessibility_label(format!(
+                                        "重新检测 {} 最新版本",
+                                        agent.name()
+                                    ))
+                                    .on_click(cx.listener(move |s, _, _, cx| {
+                                        s.check_provider_version(agent, true, cx);
+                                    })),
+                            )
+                        },
                     ),
             )
         };
@@ -2608,24 +2944,6 @@ impl Workspace {
                                 })
                             })
                             .child(
-                                Button::new(("provider-refresh-one", agent as usize))
-                                    .ghost()
-                                    .size(px(30.))
-                                    .rounded(px(8.))
-                                    .icon(IconName::RefreshCw)
-                                    .loading(card.checking)
-                                    .disabled(disabled)
-                                    .accessibility_label(format!("刷新 {} 状态", agent.name()))
-                                    .tooltip("刷新当前供应商状态与版本")
-                                    .on_click(cx.listener(move |s, _, _, cx| {
-                                        if agent == Agent::PiChat {
-                                            s.reload_pi_relays();
-                                        }
-                                        s.run_provider_action(agent, None, cx);
-                                        s.check_provider_version(agent, true, cx);
-                                    })),
-                            )
-                            .child(
                                 Switch::new(("enable-provider", agent as usize))
                                     .accessibility_label(format!("启用 {}", agent.name()))
                                     .checked(enabled)
@@ -2655,7 +2973,7 @@ impl Workspace {
                             .pt_2p5()
                             .child(hint(
                                 if action == Action::Login {
-                                    if agent.supports_quota() {
+                                    if agent.uses_browser_login() {
                                         "请在供应商打开的浏览器中完成登录。".into()
                                     } else {
                                         "请在弹出的终端窗口中完成登录配置，认证成功后将自动关闭终端并刷新状态。"
@@ -2714,8 +3032,14 @@ impl Workspace {
                         .child(provider_usage(agent, info, card, disabled, cx)),
                 );
             }
+            #[cfg(windows)]
+            if agent == Agent::AntigravityChat && is_installed {
+                panel = panel.child(self.antigravity_accounts_card(surfaces, cx));
+            }
             panel = panel.child(self.provider_default_model_card(agent, surfaces, cx));
-            if status.is_some_and(|info| info.signed_in != Some(true)) {
+            if !agent.uses_browser_login()
+                || status.is_some_and(|info| info.signed_in != Some(true))
+            {
                 panel = panel.child(self.provider_setup_card(
                     agent,
                     installation,
@@ -2859,13 +3183,13 @@ impl Workspace {
             .child(dropdown);
 
         let subtitle = if choices.is_empty() {
-            if is_codex {
-                "尚未缓存模型列表，可点击刷新按钮获取"
+            Some(if is_codex {
+                "点击刷新获取模型列表"
             } else {
-                "打开一次该供应商会话后自动载入可选模型"
-            }
+                "打开一次会话后自动载入"
+            })
         } else {
-            "新建该供应商会话时自动切换为所选模型"
+            None
         };
 
         col()
@@ -2887,7 +3211,7 @@ impl Workspace {
                             .min_w_0()
                             .gap_1()
                             .child(heading("默认模型").text_base())
-                            .child(hint(subtitle, cx).text_sm()),
+                            .when_some(subtitle, |c, text| c.child(hint(text, cx).text_sm())),
                     )
                     .child(right_controls),
             )
@@ -2903,45 +3227,26 @@ impl Workspace {
     ) -> Div {
         let missing = installation == Some(Installation::Missing);
         let (title, summary) = match (agent, missing) {
-            (Agent::AntigravityChat, true) => (
-                "安装与登录说明",
-                "Antigravity 提供 Gemini / Claude 等多模型代理能力。点击右上角「安装」即可安装本机 CLI 并登录账号。",
-            ),
-            (Agent::AntigravityChat, false) => (
-                "登录说明",
-                "本机 CLI 已就绪，点击右上角「登录」在浏览器中完成 Google 账号授权后，即可查看额度并创建 Antigravity 会话。",
-            ),
-            (Agent::CodexChat, true) => (
-                "安装与登录说明",
-                "Codex 通过 App Server 提供 GPT / Codex 系列模型与原生子代理能力。点击右上角「安装」即可安装。",
-            ),
-            (Agent::CodexChat, false) => (
-                "登录说明",
-                "本机 Codex CLI 已安装，点击右上角「登录」完成 ChatGPT 账号授权后即可查看额度并使用。",
-            ),
-            (Agent::OpenCodeChat, true) => (
-                "接入说明",
-                "通过标准 ACP（opencode acp）接入多模型源。点击右上角「安装」或下方命令即可在内置终端安装 opencode-ai。",
-            ),
-            (Agent::OpenCodeChat, false) => (
-                "接入与模型源",
-                "已检测到 OpenCode CLI。点击下方命令即可直接用已配置的终端在此登录管理内置模型源。",
-            ),
-            (Agent::CodeBuddyChat, true) => (
-                "接入说明",
-                "通过标准 ACP（codebuddy --acp）接入腾讯 CodeBuddy。点击右上角「安装」或下方命令即可在内置终端安装官方 CLI。",
-            ),
-            (Agent::CodeBuddyChat, false) => (
-                "接入与认证说明",
-                "已检测到 CodeBuddy CLI。点击下方命令即可直接用已配置的终端启动，并输入 /login 完成认证。",
-            ),
-            (Agent::PiChat, true) => (
-                "Pi CLI 与内置登录",
-                "通过 Pi RPC（pi --mode rpc）接入 DeepSeek、Anthropic、OpenAI 及上方自定义中转站。请先点击右上角「安装」或下方命令安装 Pi CLI。",
-            ),
+            (Agent::AntigravityChat, true) => {
+                ("安装与登录", "点击右上角「安装」后登录 Google 账号。")
+            }
+            (Agent::AntigravityChat, false) => ("登录", "点击右上角「登录」完成 Google 账号授权。"),
+            (Agent::CodexChat, true) => ("安装与登录", "点击右上角「安装」后登录 ChatGPT 账号。"),
+            (Agent::CodexChat, false) => ("登录", "点击右上角「登录」完成 ChatGPT 账号授权。"),
+            (Agent::OpenCodeChat, true) => {
+                ("安装", "点击右上角「安装」或下方命令安装 OpenCode CLI。")
+            }
+            (Agent::OpenCodeChat, false) => {
+                ("登录与模型源", "点击下方命令在内置终端登录管理模型源。")
+            }
+            (Agent::CodeBuddyChat, true) => {
+                ("安装", "点击右上角「安装」或下方命令安装 CodeBuddy CLI。")
+            }
+            (Agent::CodeBuddyChat, false) => ("登录", "点击下方命令启动后输入 /login 完成认证。"),
+            (Agent::PiChat, true) => ("安装", "点击右上角「安装」或下方命令安装 Pi CLI。"),
             (Agent::PiChat, false) => (
-                "Pi CLI 与内置登录",
-                "除上方中转站外，Pi 也支持通过下方内置终端运行 /login 登录官方模型源，或直接读取 DEEPSEEK_API_KEY 等系统环境变量。保存中转站后，下次新建或切换 Pi 会话时将自动加载新模型。",
+                "内置登录",
+                "除上方中转站外，也可运行 /login 登录官方源或使用系统 API Key 环境变量。",
             ),
         };
         let command_spec = provider_setup_command_spec(agent, missing);
@@ -3190,7 +3495,7 @@ impl Workspace {
                                         ),
                                 ),
                         )
-                        .child(col().w_full().h(px(340.)).child(grid)),
+                        .child(col().w_full().h(px(420.)).child(grid)),
                 )
             })
     }
@@ -3219,6 +3524,7 @@ mod tests {
                     resets_at: None,
                 }],
             }],
+            quota_note: None,
             credits: None,
             reset_credits: 0,
             resets: Vec::new(),
@@ -3251,6 +3557,7 @@ mod tests {
             identity: None,
             plan: None,
             groups: Vec::new(),
+            quota_note: None,
             credits: None,
             reset_credits: 0,
             resets: Vec::new(),
@@ -3313,6 +3620,7 @@ mod tests {
             identity: None,
             plan: None,
             groups: Vec::new(),
+            quota_note: None,
             credits: None,
             reset_credits: 0,
             resets: Vec::new(),
@@ -3375,7 +3683,7 @@ mod tests {
         );
         assert_eq!(
             super::provider_setup_command_spec(Agent::OpenCodeChat, true),
-            Some(("npm i -g opencode-ai", "npm i -g opencode-ai", None))
+            Some(("npm i -g @opencode/cli", "npm i -g @opencode/cli", None))
         );
         assert_eq!(
             super::provider_setup_command_spec(Agent::CodeBuddyChat, false).map(|(d, c, _)| (d, c)),
@@ -3413,6 +3721,64 @@ mod tests {
     }
 
     #[test]
+    fn inline_provider_auth_watch_tracks_changes_and_updates_hints() {
+        let t1 = std::time::UNIX_EPOCH + std::time::Duration::from_secs(100);
+        let t2 = std::time::UNIX_EPOCH + std::time::Duration::from_secs(200);
+        let logged_out = providers::AuthSnapshot {
+            signed_in: Some(false),
+            modified: Some(t1),
+        };
+        let logged_in = providers::AuthSnapshot {
+            signed_in: Some(true),
+            modified: Some(t2),
+        };
+        let relogged_in = providers::AuthSnapshot {
+            signed_in: Some(true),
+            modified: Some(t2 + std::time::Duration::from_secs(10)),
+        };
+
+        assert!(!super::should_refresh_inline_auth(
+            &logged_out,
+            &logged_out,
+            Some(false)
+        ));
+        assert!(super::should_refresh_inline_auth(
+            &logged_out,
+            &logged_in,
+            Some(false)
+        ));
+        // Card still shows stale signed_in=false even if auth file was already updated before terminal opened.
+        assert!(super::should_refresh_inline_auth(
+            &logged_in,
+            &logged_in,
+            Some(false)
+        ));
+        // Account switch updates mtime even while signed_in stays true.
+        assert!(super::should_refresh_inline_auth(
+            &logged_in,
+            &relogged_in,
+            Some(true)
+        ));
+
+        assert_eq!(
+            super::provider_terminal_hint_for_signed_in(Agent::CodeBuddyChat, Some(true)),
+            Some("已登录 · 在终端中输入 /logout 退出登录")
+        );
+        assert_eq!(
+            super::provider_terminal_hint_for_signed_in(Agent::CodeBuddyChat, Some(false)),
+            Some("在终端中输入 /login 完成认证")
+        );
+        assert_eq!(
+            super::provider_terminal_hint_for_signed_in(Agent::PiChat, Some(true)),
+            Some("已配置模型源 · 在终端中输入 /logout 移除认证")
+        );
+        assert_eq!(
+            super::provider_terminal_hint_for_signed_in(Agent::CodexChat, Some(true)),
+            None
+        );
+    }
+
+    #[test]
     fn provider_card_detects_managed_and_external_updates() {
         let mut card = ProviderCard {
             status: Some(Status {
@@ -3422,6 +3788,7 @@ mod tests {
                 identity: None,
                 plan: None,
                 groups: Vec::new(),
+                quota_note: None,
                 credits: None,
                 reset_credits: 0,
                 resets: Vec::new(),
@@ -3449,5 +3816,226 @@ mod tests {
         card.clear_version_check();
         assert!(!card.has_update());
         assert!(card.latest_version.is_none());
+    }
+
+    #[test]
+    fn batch_update_skip_summary_covers_single_multi_and_partial_skips() {
+        use super::{BatchUpdateSkip, notices::NoticeLevel, summarize_batch_update_skips};
+
+        assert_eq!(summarize_batch_update_skips(2, &[]), None);
+
+        assert_eq!(
+            summarize_batch_update_skips(
+                0,
+                &[(Agent::AntigravityChat, BatchUpdateSkip::SessionBusy)]
+            ),
+            Some((
+                NoticeLevel::Warning,
+                "Antigravity · 有会话正在使用此供应商，请结束本轮后重试。".to_owned(),
+            ))
+        );
+
+        assert_eq!(
+            summarize_batch_update_skips(0, &[(Agent::AntigravityChat, BatchUpdateSkip::Checking)]),
+            Some((
+                NoticeLevel::Warning,
+                "Antigravity · 正在刷新状态，请稍后重试。".to_owned(),
+            ))
+        );
+
+        assert_eq!(
+            summarize_batch_update_skips(
+                0,
+                &[
+                    (Agent::AntigravityChat, BatchUpdateSkip::SessionBusy),
+                    (Agent::CodexChat, BatchUpdateSkip::Checking),
+                ]
+            ),
+            Some((
+                NoticeLevel::Warning,
+                "暂无法更新：Antigravity（有活跃会话）、Codex（正在刷新状态）".to_owned(),
+            ))
+        );
+
+        assert_eq!(
+            summarize_batch_update_skips(
+                1,
+                &[(Agent::AntigravityChat, BatchUpdateSkip::AccountBusy)]
+            ),
+            Some((
+                NoticeLevel::Warning,
+                "已开始更新 1 个供应商；已跳过：Antigravity（账号操作中）".to_owned(),
+            ))
+        );
+    }
+
+    #[test]
+    fn provider_card_only_triggers_initial_load_once() {
+        let t0 = std::time::Instant::now();
+        let utc0 = chrono::DateTime::from_timestamp(1_765_000_000, 0).unwrap();
+
+        // Unprobed card needs an initial status probe and defers version check until status arrives.
+        let mut card = ProviderCard::default();
+        assert!(card.needs_initial_probe());
+        assert!(!card.needs_initial_version_check());
+
+        // Hydrated disk cache without a live check in this session still runs one initial probe.
+        card.status = Some(sample_quota_status(70.));
+        card.updated_at = Some(utc0);
+        card.stale = true;
+        assert!(card.needs_initial_probe());
+
+        // Once probed (e.g. via startup prewarm or first visit), re-entering does not re-probe status,
+        // and only runs a one-time version check if not checked yet.
+        let _ = apply_probe_status(
+            &mut card,
+            Agent::CodexChat,
+            sample_quota_status(70.),
+            None,
+            t0,
+            utc0,
+        );
+        assert!(!card.needs_initial_probe());
+        assert!(card.needs_initial_version_check());
+
+        // After version check completes (or errors), re-entering triggers neither probe nor version check.
+        card.latest_version = Some("0.179.0".into());
+        card.version_checked_at = Some(t0);
+        assert!(!card.needs_initial_probe());
+        assert!(!card.needs_initial_version_check());
+
+        card.latest_version = None;
+        card.version_checked_at = None;
+        card.version_error = Some("network error".into());
+        assert!(!card.needs_initial_version_check());
+
+        // Transient probe failure does not auto-retry on every page entry.
+        let failed = Status {
+            installation: Installation::Managed,
+            version: Some("0.179.0".into()),
+            signed_in: None,
+            identity: None,
+            plan: None,
+            groups: Vec::new(),
+            quota_note: None,
+            credits: None,
+            reset_credits: 0,
+            resets: Vec::new(),
+        };
+        card.version_error = None;
+        let _ = apply_probe_status(&mut card, Agent::CodexChat, failed, None, t0, utc0);
+        assert!(card.refresh_failed);
+        assert!(!card.needs_initial_probe());
+        assert!(!card.needs_initial_version_check());
+
+        // Missing CLI does not need a remote version check after initial probe.
+        let mut missing = ProviderCard::default();
+        let _ = apply_probe_status(
+            &mut missing,
+            Agent::PiChat,
+            Status {
+                installation: Installation::Missing,
+                version: None,
+                signed_in: None,
+                identity: None,
+                plan: None,
+                groups: Vec::new(),
+                quota_note: None,
+                credits: None,
+                reset_credits: 0,
+                resets: Vec::new(),
+            },
+            None,
+            t0,
+            utc0,
+        );
+        assert!(!missing.needs_initial_probe());
+        assert!(!missing.needs_initial_version_check());
+    }
+
+    #[test]
+    fn opencode_go_quota_preserves_snapshot_on_transient_error_and_clears_without_subscription() {
+        let mut card = ProviderCard::default();
+        let t0 = std::time::Instant::now();
+        let utc0 = chrono::DateTime::from_timestamp(1_765_000_000, 0).unwrap();
+
+        let go_ok = Status {
+            installation: Installation::External,
+            version: Some("2.6.7".into()),
+            signed_in: Some(true),
+            identity: Some(providers::Identity::ApiKey),
+            plan: Some("OpenCode Go".into()),
+            groups: vec![providers::QuotaGroup {
+                name: "OpenCode Go".into(),
+                windows: vec![providers::Quota {
+                    label: "5 小时".into(),
+                    remaining: 70.,
+                    resets_at: None,
+                }],
+            }],
+            quota_note: None,
+            credits: None,
+            reset_credits: 0,
+            resets: Vec::new(),
+        };
+        let update = apply_probe_status(&mut card, Agent::OpenCodeChat, go_ok, None, t0, utc0);
+        assert!(matches!(update, QuotaCacheUpdate::Save(_)));
+        assert!(!card.refresh_failed);
+
+        // Transient network error for API-key Go user preserves the last valid snapshot.
+        let transient = Status {
+            installation: Installation::External,
+            version: Some("2.6.7".into()),
+            signed_in: Some(true),
+            identity: Some(providers::Identity::ApiKey),
+            plan: None,
+            groups: Vec::new(),
+            quota_note: None,
+            credits: None,
+            reset_credits: 0,
+            resets: Vec::new(),
+        };
+        let update = apply_probe_status(
+            &mut card,
+            Agent::OpenCodeChat,
+            transient,
+            None,
+            t0,
+            utc0 + ChronoDuration::minutes(1),
+        );
+        assert_eq!(update, QuotaCacheUpdate::None);
+        assert!(card.refresh_failed);
+        assert_eq!(
+            card.status.as_ref().unwrap().groups[0].windows[0].remaining,
+            70.
+        );
+
+        // Definitive non-Go subscription (quota_note set) clears stale cache without error state.
+        let no_sub = Status {
+            installation: Installation::External,
+            version: Some("2.6.7".into()),
+            signed_in: Some(true),
+            identity: Some(providers::Identity::Email("dev@example.com".into())),
+            plan: None,
+            groups: Vec::new(),
+            quota_note: Some(
+                "当前账号未开通 OpenCode Go 订阅（仅 Go 订阅支持官方额度查询）".into(),
+            ),
+            credits: None,
+            reset_credits: 0,
+            resets: Vec::new(),
+        };
+        let update = apply_probe_status(
+            &mut card,
+            Agent::OpenCodeChat,
+            no_sub,
+            None,
+            t0,
+            utc0 + ChronoDuration::minutes(2),
+        );
+        assert_eq!(update, QuotaCacheUpdate::Remove);
+        assert!(!card.refresh_failed);
+        assert!(card.status.as_ref().unwrap().groups.is_empty());
+        assert!(card.status.as_ref().unwrap().quota_note.is_some());
     }
 }

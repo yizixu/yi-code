@@ -30,6 +30,17 @@ impl Agent {
     }
 
     pub fn supports_quota(self) -> bool {
+        matches!(
+            self,
+            Self::AntigravityChat | Self::CodexChat | Self::OpenCodeChat
+        )
+    }
+
+    pub fn uses_browser_login(self) -> bool {
         matches!(self, Self::AntigravityChat | Self::CodexChat)
+    }
+
+    pub fn supports_builtin_steer(self) -> bool {
+        matches!(self, Self::AntigravityChat | Self::CodexChat | Self::PiChat)
     }
 }

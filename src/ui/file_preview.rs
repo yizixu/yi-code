@@ -1,9 +1,11 @@
 use super::*;
+#[cfg(windows)]
+use crate::file_preview::VideoPreview;
 use crate::{
     attachment::ContextAttachment,
     file_preview::{
         self, Content, OfficePreview, PageTextLayer, PdfPreview, PresentationPreview,
-        SpreadsheetPreview, TextSpan, VideoPreview, WordPreview,
+        SpreadsheetPreview, TextSpan, WordPreview,
     },
 };
 use gpui::{
@@ -27,6 +29,8 @@ use url::Url;
 const WHEEL_PIXEL_THRESHOLD: f32 = 40.0;
 const WHEEL_PIXEL_COOLDOWN: Duration = Duration::from_millis(160);
 const WHEEL_PIXEL_RESET_GAP: Duration = Duration::from_millis(320);
+const FILE_WATCH_INTERVAL: Duration = Duration::from_secs(1);
+const RECENT_LOAD_HASH_WINDOW: Duration = Duration::from_secs(2);
 
 pub(super) const MIN_ZOOM: f32 = 0.25;
 pub(super) const MAX_ZOOM: f32 = 5.0;
@@ -331,9 +335,19 @@ pub(super) struct FilePreview {
     line: Option<u32>,
     task: Option<Task<()>>,
     loading: bool,
+    loaded_sig: Option<file_preview::FileSignature>,
+    loaded_at: Option<Instant>,
+    externally_modified: bool,
+    checking: bool,
+    check_task: Option<Task<()>>,
+    watch_active: bool,
+    watch_task: Option<Task<()>>,
     wheel_pager: WheelPager,
+    #[cfg(windows)]
     video_frame: Option<Arc<RenderImage>>,
+    #[cfg(windows)]
     video_task: Option<Task<()>>,
+    #[cfg(windows)]
     seek_bounds: Rc<Cell<Bounds<Pixels>>>,
     focus: FocusHandle,
     viewport_bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -383,9 +397,19 @@ impl FilePreview {
             line,
             task: None,
             loading: false,
+            loaded_sig: None,
+            loaded_at: None,
+            externally_modified: false,
+            checking: false,
+            check_task: None,
+            watch_active: false,
+            watch_task: None,
             wheel_pager: WheelPager::default(),
+            #[cfg(windows)]
             video_frame: None,
+            #[cfg(windows)]
             video_task: None,
+            #[cfg(windows)]
             seek_bounds: Rc::new(Cell::new(Bounds::default())),
             focus: cx.focus_handle(),
             viewport_bounds: Rc::new(Cell::new(Bounds::default())),
@@ -424,6 +448,24 @@ impl FilePreview {
         self.dirty
     }
 
+    #[cfg(test)]
+    pub(super) fn loaded_text(&self) -> Option<&str> {
+        match &self.content {
+            Some(Ok(Content::Text { text, .. })) => Some(text.as_str()),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_externally_modified(&self) -> bool {
+        self.externally_modified
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_dirty_for_test(&mut self, dirty: bool) {
+        self.dirty = dirty;
+    }
+
     pub(super) fn can_edit_text(&self) -> bool {
         matches!(
             self.content,
@@ -457,16 +499,21 @@ impl FilePreview {
             .unwrap_or_else(|| "文件".into());
         self.saving = true;
         self.save_error = None;
+        self.check_task = None;
+        self.checking = false;
         let saved_snapshot = text.clone();
         let write = cx
             .background_executor()
-            .spawn(async move { file_preview::write_text(&path, &text, format) });
+            .spawn(async move { file_preview::write_text_with_signature(&path, &text, format) });
         self.save_task = Some(cx.spawn(async move |this, cx| {
             let result = write.await;
             let _ = this.update(cx, |view, cx| {
                 view.saving = false;
                 match result {
-                    Ok(()) => {
+                    Ok(sig) => {
+                        view.loaded_sig = sig;
+                        view.loaded_at = Some(Instant::now());
+                        view.externally_modified = false;
                         view.saved_text = saved_snapshot.clone();
                         view.save_error = None;
                         if let Some(Ok(Content::Text { text, .. })) = &mut view.content {
@@ -503,6 +550,7 @@ impl FilePreview {
             return;
         }
         self.dirty = false;
+        self.externally_modified = false;
         self.save_error = None;
         self.refresh(cx);
     }
@@ -616,7 +664,7 @@ impl FilePreview {
 
     fn markdown(&self, state: &Entity<TextViewState>, cx: &Context<Self>) -> impl IntoElement {
         let base_url = Url::from_file_path(dunce::simplified(&self.path)).ok();
-        let image_base = base_url.clone();
+        let image_dir = self.path.parent().map(Path::to_path_buf);
         let preview = cx.weak_entity();
         div()
             .id("markdown-preview")
@@ -628,78 +676,157 @@ impl FilePreview {
             .min_w_0()
             .px(px(SIDE_PANEL_INSET))
             .child(super::appearance::markdown_accent(
-                TextView::new(state)
-                    .markdown_extensions(super::math::extensions())
-                    .min_w_0()
-                    .overflow_hidden()
-                    .py_3()
-                    .scrollable(true)
-                    .selectable(true)
-                    .style(
-                        TextViewStyle::default()
-                            .table(StyleRefinement::default().bg(cx.theme().secondary))
-                            .table_head(super::appearance::markdown_table_head_style(cx)),
-                    )
-                    .code_block_actions(|block, _, _| {
-                        Clipboard::new("copy-markdown-code")
-                            .value(block.code())
-                            .small()
-                            .tooltip("复制代码")
-                            .accessibility_label("复制代码")
-                    })
-                    .image_source(move |source| {
-                        let url = Url::options()
-                            .base_url(image_base.as_ref())
-                            .parse(source)
-                            .ok();
-                        if let Some(url) = url {
+                super::markdown_image::attach_text_view(
+                    TextView::new(state)
+                        .markdown_extensions(super::math::extensions())
+                        .min_w_0()
+                        .overflow_hidden()
+                        .py_3()
+                        .scrollable(true)
+                        .selectable(true)
+                        .style(
+                            TextViewStyle::default()
+                                .table(StyleRefinement::default().bg(cx.theme().secondary))
+                                .table_head(super::appearance::markdown_table_head_style(cx)),
+                        )
+                        .code_block_actions(|block, _, _| {
+                            Clipboard::new("copy-markdown-code")
+                                .value(block.code())
+                                .small()
+                                .tooltip("复制代码")
+                                .accessibility_label("复制代码")
+                        })
+                        .on_link_click(move |target, _, _, cx| {
+                            let Ok(url) = Url::options().base_url(base_url.as_ref()).parse(target)
+                            else {
+                                return;
+                            };
                             match url.scheme() {
-                                "file" => {
+                                "http" | "https" => cx.open_url(url.as_str()),
+                                "file" if !target.starts_with('#') => {
                                     if let Ok(path) = url.to_file_path() {
-                                        return ImageSource::from(path);
+                                        let _ =
+                                            preview.update(cx, |_, cx| cx.emit(OpenPreview(path)));
                                     }
                                 }
-                                "http" | "https" => return ImageSource::from(url.to_string()),
                                 _ => {}
                             }
-                        }
-                        ImageSource::from(|_: &mut Window, _: &mut App| None)
-                    })
-                    .on_link_click(move |target, _, _, cx| {
-                        let Ok(url) = Url::options().base_url(base_url.as_ref()).parse(target)
-                        else {
-                            return;
-                        };
-                        match url.scheme() {
-                            "http" | "https" => cx.open_url(url.as_str()),
-                            "file" if !target.starts_with('#') => {
-                                if let Ok(path) = url.to_file_path() {
-                                    let _ = preview.update(cx, |_, cx| cx.emit(OpenPreview(path)));
-                                }
-                            }
-                            _ => {}
-                        }
-                    }),
+                        }),
+                    image_dir,
+                    None,
+                ),
                 cx,
             ))
     }
 
     pub(super) fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.wheel_pager.reset();
-        self.zoom.reset();
-        self.pan_drag = None;
-        self.stop_video_loop(cx);
-        let path = self.path.clone();
-        self.load(move || file_preview::read(&path), cx);
+        self.reload_from_disk(true, cx);
     }
 
-    pub(super) fn pause_media(&mut self, cx: &mut Context<Self>) {
+    fn reload_from_disk(&mut self, reset_zoom: bool, cx: &mut Context<Self>) {
+        self.check_task = None;
+        self.checking = false;
+        self.externally_modified = false;
+        self.wheel_pager.reset();
+        if reset_zoom {
+            self.zoom.reset();
+        }
+        self.pan_drag = None;
+        #[cfg(windows)]
+        self.stop_video_loop(cx);
+        let path = self.path.clone();
+        self.loading = true;
+        let task = cx
+            .background_executor()
+            .spawn(async move { file_preview::read_with_signature(&path) });
+        self.task = Some(cx.spawn(async move |this, cx| {
+            let (sig, result) = task.await;
+            let content = result.map_err(|err| format!("{err:#}"));
+            let _ = this.update(cx, |view, cx| {
+                view.apply_loaded_content(Some(sig), content, true, cx);
+            });
+        }));
+        cx.notify();
+    }
+
+    pub(super) fn set_watch_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        if self.watch_active == active {
+            return;
+        }
+        self.watch_active = active;
+        if !active {
+            self.watch_task = None;
+            return;
+        }
+        self.watch_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(FILE_WATCH_INTERVAL).await;
+                let keep_going = this.update(cx, |view, cx| {
+                    if !view.watch_active {
+                        return false;
+                    }
+                    view.check_for_changes(false, cx);
+                    true
+                });
+                if !matches!(keep_going, Ok(true)) {
+                    break;
+                }
+            }
+        }));
+    }
+
+    pub(super) fn check_for_changes(&mut self, force_hash: bool, cx: &mut Context<Self>) {
+        if self.loading || self.saving || self.checking || self.content.is_none() {
+            return;
+        }
+        if self.dirty && self.externally_modified {
+            return;
+        }
+        let verify_hash = force_hash
+            || self
+                .loaded_at
+                .is_some_and(|at| at.elapsed() < RECENT_LOAD_HASH_WINDOW);
+        let path = self.path.clone();
+        let loaded_sig = self.loaded_sig;
+        self.checking = true;
+        let check = cx
+            .background_executor()
+            .spawn(async move { file_preview::file_changed_since(loaded_sig, &path, verify_hash) });
+        self.check_task = Some(cx.spawn(async move |this, cx| {
+            let changed = check.await;
+            let _ = this.update(cx, |view, cx| {
+                view.checking = false;
+                view.check_task = None;
+                if view.loading || view.saving {
+                    return;
+                }
+                if !changed {
+                    if view.line.is_some() {
+                        cx.notify();
+                    }
+                    return;
+                }
+                if view.dirty {
+                    if !view.externally_modified {
+                        view.externally_modified = true;
+                        cx.notify();
+                    }
+                } else {
+                    view.reload_from_disk(false, cx);
+                }
+            });
+        }));
+    }
+
+    pub(super) fn pause_media(&mut self, _cx: &mut Context<Self>) {
+        #[cfg(windows)]
         if let Some(Ok(Content::Video(video))) = &self.content {
             video.pause();
-            cx.notify();
+            _cx.notify();
         }
     }
 
+    #[cfg(windows)]
     fn stop_video_loop(&mut self, cx: &mut Context<Self>) {
         self.video_task = None;
         if let Some(old) = self.video_frame.take() {
@@ -707,7 +834,9 @@ impl FilePreview {
         }
     }
 
+    #[cfg(windows)]
     fn start_video_loop(&mut self, video: &VideoPreview, cx: &mut Context<Self>) {
+        #[cfg(windows)]
         self.stop_video_loop(cx);
         if let Some(frame) = video.take_frame() {
             self.video_frame = Some(frame);
@@ -721,9 +850,10 @@ impl FilePreview {
                     let recv = rx.recv();
                     let tick = cx.background_executor().timer(Duration::from_millis(200));
                     futures_util::pin_mut!(recv, tick);
-                    match futures_util::future::select(recv, tick).await {
-                        futures_util::future::Either::Left((Err(_), _)) => break,
-                        _ => {}
+                    if let futures_util::future::Either::Left((Err(_), _)) =
+                        futures_util::future::select(recv, tick).await
+                    {
+                        break;
                     }
                 } else if rx.recv().await.is_err() {
                     break;
@@ -930,34 +1060,55 @@ impl FilePreview {
         self.task = Some(cx.spawn(async move |this, cx| {
             let content = task.await.map_err(|err| format!("{err:#}"));
             let _ = this.update(cx, |view, cx| {
-                let video = match &content {
-                    Ok(Content::Video(video)) => Some(video.clone()),
-                    _ => None,
-                };
-                view.content = Some(content);
-                view.loading = false;
-                view.editor = None;
-                view.editor_sub = None;
-                view.saved_text.clear();
-                view.dirty = false;
-                view.saving = false;
-                view.save_task = None;
-                view.save_error = None;
-                view.markdown = None;
-                view.office_markdown = None;
-                view.office_markdown_sub = None;
-                view.reset_annotation_state();
-                view.zoom.pan = (0.0, 0.0);
-                view.pan_drag = None;
-                view.page_bounds.set(Bounds::default());
-                if let Some(video) = video {
-                    view.start_video_loop(&video, cx);
-                } else {
-                    view.stop_video_loop(cx);
-                }
-                cx.notify();
+                view.apply_loaded_content(None, content, false, cx);
             });
         }));
+        cx.notify();
+    }
+
+    fn apply_loaded_content(
+        &mut self,
+        disk_sig: Option<Option<file_preview::FileSignature>>,
+        content: Result<Content, String>,
+        from_disk: bool,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(windows)]
+        let video = match &content {
+            Ok(Content::Video(video)) => Some(video.clone()),
+            _ => None,
+        };
+        let previous = self.content.replace(content);
+        if from_disk && let Some(Ok(old)) = previous {
+            drop_content_images(old, cx);
+        }
+        if let Some(sig) = disk_sig {
+            self.loaded_sig = sig;
+            self.loaded_at = Some(Instant::now());
+            self.externally_modified = false;
+        }
+        self.loading = false;
+        self.editor = None;
+        self.editor_sub = None;
+        self.saved_text.clear();
+        self.dirty = false;
+        self.saving = false;
+        self.save_task = None;
+        self.save_error = None;
+        self.markdown = None;
+        self.office_markdown = None;
+        self.office_markdown_sub = None;
+        self.reset_annotation_state();
+        self.zoom.pan = (0.0, 0.0);
+        self.pan_drag = None;
+        self.page_bounds.set(Bounds::default());
+        #[cfg(windows)]
+        if let Some(video) = video {
+            self.start_video_loop(&video, cx);
+        } else {
+            #[cfg(windows)]
+            self.stop_video_loop(cx);
+        }
         cx.notify();
     }
 
@@ -1020,9 +1171,7 @@ impl FilePreview {
         self.annotation_needs_focus = true;
         self.annotation_submitting = false;
         self.annotation_task = None;
-        if reset_comment
-            && let Some(input) = &self.annotation_input
-        {
+        if reset_comment && let Some(input) = &self.annotation_input {
             input.update(cx, |i, cx| i.set_value("", window, cx));
         }
         cx.notify();
@@ -1042,17 +1191,20 @@ impl FilePreview {
                 .submit_on_enter(true)
                 .placeholder("描述修改意见或标注说明…")
         });
-        let sub = cx.subscribe_in(&input, window, |view, _, event: &InputEvent, window, cx| {
-            match event {
-                InputEvent::PressEnter { shift: false, .. } => {
-                    view.submit_office_annotation(window, cx);
-                }
-                InputEvent::Change => {
-                    cx.notify();
-                }
-                _ => {}
-            }
-        });
+        let sub =
+            cx.subscribe_in(
+                &input,
+                window,
+                |view, _, event: &InputEvent, window, cx| match event {
+                    InputEvent::PressEnter { shift: false, .. } => {
+                        view.submit_office_annotation(window, cx);
+                    }
+                    InputEvent::Change => {
+                        cx.notify();
+                    }
+                    _ => {}
+                },
+            );
         self.annotation_input = Some(input.clone());
         self.annotation_input_sub = Some(sub);
         input
@@ -1201,9 +1353,9 @@ impl FilePreview {
                 let highlight_rgba = hsla_to_rgba_u8(cx.theme().ring, 0.28);
                 self.annotation_submitting = true;
                 cx.notify();
-                let crop_task = cx
-                    .background_executor()
-                    .spawn(async move { crop_office_selection_png(&image, &rects, highlight_rgba) });
+                let crop_task = cx.background_executor().spawn(async move {
+                    crop_office_selection_png(&image, &rects, highlight_rgba)
+                });
                 self.annotation_task = Some(cx.spawn_in(window, async move |this, cx| {
                     let screenshot_png = crop_task.await;
                     let _ = this.update(cx, |view, cx| {
@@ -1437,8 +1589,7 @@ impl FilePreview {
             .px_2()
             .rounded(px(6.))
             .when(annotating, |b| {
-                b.bg(theme.primary.opacity(0.14))
-                    .text_color(theme.ring)
+                b.bg(theme.primary.opacity(0.14)).text_color(theme.ring)
             })
             .icon(Asset::MessageSquare)
             .label("标注带入")
@@ -1509,10 +1660,9 @@ impl FilePreview {
                         .annotation_input
                         .as_ref()
                         .is_none_or(|i| i.read(cx).value().is_empty())
+                    && view.copy_selected_office_text(cx)
                 {
-                    if view.copy_selected_office_text(cx) {
-                        cx.stop_propagation();
-                    }
+                    cx.stop_propagation();
                 }
             }))
             .child(
@@ -1872,56 +2022,59 @@ impl FilePreview {
                     }
                 }),
             )
-            .on_mouse_move(cx.listener(move |view, event: &MouseMoveEvent, window, cx| {
-                if let Some((btn, start_pos, start_pan)) = view.pan_drag {
-                    if event.pressed_button == Some(btn) {
-                        let dx = f32::from(event.position.x - start_pos.x);
-                        let dy = f32::from(event.position.y - start_pos.y);
-                        let container = view.viewport_bounds.get();
-                        let (base_w, base_h) = view.zoom_base_size(container);
-                        if view.zoom.set_pan_clamped(
-                            (start_pan.0 + dx, start_pan.1 + dy),
-                            container,
-                            base_w,
-                            base_h,
-                        ) {
+            .on_mouse_move(
+                cx.listener(move |view, event: &MouseMoveEvent, window, cx| {
+                    if let Some((btn, start_pos, start_pan)) = view.pan_drag {
+                        if event.pressed_button == Some(btn) {
+                            let dx = f32::from(event.position.x - start_pos.x);
+                            let dy = f32::from(event.position.y - start_pos.y);
+                            let container = view.viewport_bounds.get();
+                            let (base_w, base_h) = view.zoom_base_size(container);
+                            if view.zoom.set_pan_clamped(
+                                (start_pan.0 + dx, start_pan.1 + dy),
+                                container,
+                                base_w,
+                                base_h,
+                            ) {
+                                cx.notify();
+                            }
+                            return;
+                        }
+                        view.pan_drag = None;
+                        cx.notify();
+                    }
+                    if !selectable || !view.selecting_text {
+                        return;
+                    }
+                    if event.pressed_button != Some(MouseButton::Left) {
+                        view.selecting_text = false;
+                        if view.selected_office_text().is_some() {
+                            view.open_office_annotation(true, window, cx);
+                        } else if view.text_selection.take().is_some() {
                             cx.notify();
                         }
                         return;
                     }
-                    view.pan_drag = None;
-                    cx.notify();
-                }
-                if !selectable || !view.selecting_text {
-                    return;
-                }
-                if event.pressed_button != Some(MouseButton::Left) {
-                    view.selecting_text = false;
-                    if view.selected_office_text().is_some() {
-                        view.open_office_annotation(true, window, cx);
-                    } else if view.text_selection.take().is_some() {
+                    let Some(mut sel) = view.text_selection else {
+                        return;
+                    };
+                    let rect = view.page_bounds.get();
+                    let Some((nx, ny)) = point_in_image_normalized(rect, event.position, true)
+                    else {
+                        return;
+                    };
+                    let Some(layer) = view.current_office_text_layer().cloned() else {
+                        return;
+                    };
+                    if let Some(pos) = hit_test_text(&layer, nx, ny)
+                        && sel.focus != pos
+                    {
+                        sel.focus = pos;
+                        view.text_selection = Some(sel);
                         cx.notify();
                     }
-                    return;
-                }
-                let Some(mut sel) = view.text_selection else {
-                    return;
-                };
-                let rect = view.page_bounds.get();
-                let Some((nx, ny)) = point_in_image_normalized(rect, event.position, true) else {
-                    return;
-                };
-                let Some(layer) = view.current_office_text_layer().cloned() else {
-                    return;
-                };
-                if let Some(pos) = hit_test_text(&layer, nx, ny)
-                    && sel.focus != pos
-                {
-                    sel.focus = pos;
-                    view.text_selection = Some(sel);
-                    cx.notify();
-                }
-            }))
+                }),
+            )
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|view, _, window, cx| {
@@ -1978,14 +2131,9 @@ impl FilePreview {
         &self,
         id_prefix: &'static str,
         label: String,
-        prev_label: &'static str,
-        next_label: &'static str,
-        has_prev: bool,
-        has_next: bool,
-        on_prev: impl Fn(&mut Self, &mut Context<Self>) + 'static,
-        on_next: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+        (prev_label, next_label): (&'static str, &'static str),
+        (index, count): (usize, usize),
         selectable: bool,
-        extra: Vec<Button>,
         cx: &Context<Self>,
     ) -> Div {
         let prev_btn = Button::new(SharedString::from(format!("{id_prefix}-previous")))
@@ -1994,16 +2142,20 @@ impl FilePreview {
             .icon(IconName::ChevronLeft)
             .tooltip(prev_label)
             .accessibility_label(prev_label)
-            .disabled(self.loading || !has_prev)
-            .on_click(cx.listener(move |view, _, _, cx| on_prev(view, cx)));
+            .disabled(self.loading || step_index(index, count, -1).is_none())
+            .on_click(cx.listener(|view, _, _, cx| {
+                view.step_page(-1, cx);
+            }));
         let next_btn = Button::new(SharedString::from(format!("{id_prefix}-next")))
             .ghost()
             .small()
             .icon(IconName::ChevronRight)
             .tooltip(next_label)
             .accessibility_label(next_label)
-            .disabled(self.loading || !has_next)
-            .on_click(cx.listener(move |view, _, _, cx| on_next(view, cx)));
+            .disabled(self.loading || step_index(index, count, 1).is_none())
+            .on_click(cx.listener(|view, _, _, cx| {
+                view.step_page(1, cx);
+            }));
         row()
             .justify_center()
             .items_center()
@@ -2017,121 +2169,41 @@ impl FilePreview {
             .child(hint(label, cx))
             .child(next_btn)
             .child(self.zoom_controls(selectable, cx))
-            .children(extra)
     }
 
     fn pdf_pager(&self, pdf: &PdfPreview, cx: &Context<Self>) -> Div {
-        let prev = pdf.index.checked_sub(1);
-        let next = (pdf.index + 1 < pdf.count).then_some(pdf.index + 1);
-        let pdf_prev = pdf.clone();
-        let pdf_next = pdf.clone();
         self.page_controls(
             "pdf",
             format!("第 {} 页，共 {} 页", pdf.index + 1, pdf.count),
-            "上一页",
-            "下一页",
-            prev.is_some(),
-            next.is_some(),
-            move |view, cx| {
-                if let Some(index) = prev {
-                    let pdf = pdf_prev.clone();
-                    view.load(move || pdf.page(index).map(Content::Pdf), cx);
-                }
-            },
-            move |view, cx| {
-                if let Some(index) = next {
-                    let pdf = pdf_next.clone();
-                    view.load(move || pdf.page(index).map(Content::Pdf), cx);
-                }
-            },
+            ("上一页", "下一页"),
+            (pdf.index as usize, pdf.count as usize),
             false,
-            Vec::new(),
             cx,
         )
     }
 
     fn word_pager(&self, word: &WordPreview, cx: &Context<Self>) -> Div {
-        let prev = word.pdf.index.checked_sub(1);
-        let next = (word.pdf.index + 1 < word.pdf.count).then_some(word.pdf.index + 1);
-        let word_prev = word.clone();
-        let word_next = word.clone();
         self.page_controls(
             "word",
             format!("第 {} 页，共 {} 页", word.pdf.index + 1, word.pdf.count),
-            "上一页",
-            "下一页",
-            prev.is_some(),
-            next.is_some(),
-            move |view, cx| {
-                if let Some(index) = prev {
-                    let word = word_prev.clone();
-                    view.load(
-                        move || {
-                            word.page(index)
-                                .map(|w| Content::Office(OfficePreview::Word(w)))
-                        },
-                        cx,
-                    );
-                }
-            },
-            move |view, cx| {
-                if let Some(index) = next {
-                    let word = word_next.clone();
-                    view.load(
-                        move || {
-                            word.page(index)
-                                .map(|w| Content::Office(OfficePreview::Word(w)))
-                        },
-                        cx,
-                    );
-                }
-            },
+            ("上一页", "下一页"),
+            (word.pdf.index as usize, word.pdf.count as usize),
             true,
-            self.office_selection_buttons(cx),
             cx,
         )
+        .children(self.office_selection_buttons(cx))
     }
 
     fn presentation_pager(&self, deck: &PresentationPreview, cx: &Context<Self>) -> Div {
-        let prev = deck.index.checked_sub(1);
-        let next = (deck.index + 1 < deck.count).then_some(deck.index + 1);
-        let deck_prev = deck.clone();
-        let deck_next = deck.clone();
         self.page_controls(
             "pptx",
             format!("第 {} 张，共 {} 张", deck.index + 1, deck.count),
-            "上一张",
-            "下一张",
-            prev.is_some(),
-            next.is_some(),
-            move |view, cx| {
-                if let Some(index) = prev {
-                    let deck = deck_prev.clone();
-                    view.load(
-                        move || {
-                            deck.slide(index)
-                                .map(|d| Content::Office(OfficePreview::Presentation(d)))
-                        },
-                        cx,
-                    );
-                }
-            },
-            move |view, cx| {
-                if let Some(index) = next {
-                    let deck = deck_next.clone();
-                    view.load(
-                        move || {
-                            deck.slide(index)
-                                .map(|d| Content::Office(OfficePreview::Presentation(d)))
-                        },
-                        cx,
-                    );
-                }
-            },
+            ("上一张", "下一张"),
+            (deck.index, deck.count),
             true,
-            self.office_selection_buttons(cx),
             cx,
         )
+        .children(self.office_selection_buttons(cx))
     }
 
     fn spreadsheet_tabs(&self, sheet: &SpreadsheetPreview, cx: &Context<Self>) -> Div {
@@ -2203,6 +2275,7 @@ impl FilePreview {
             .children(self.office_selection_buttons(cx))
     }
 
+    #[cfg(windows)]
     fn render_video(&self, video: &VideoPreview, cx: &Context<Self>) -> Div {
         let snapshot = video.snapshot();
         if let Some(error) = &snapshot.error {
@@ -2546,6 +2619,9 @@ impl Render for FilePreview {
                                 if view.dirty != dirty || view.save_error.is_some() {
                                     view.dirty = dirty;
                                     view.save_error = None;
+                                    if !dirty && view.externally_modified {
+                                        view.check_for_changes(true, cx);
+                                    }
                                     cx.notify();
                                 }
                             }
@@ -2554,7 +2630,10 @@ impl Render for FilePreview {
                         self.editor_sub = Some(sub);
                     }
                     let editor = self.editor.as_ref().expect("editor initialized").clone();
-                    if let Some(line) = self.line.take() {
+                    if !self.loading
+                        && !self.checking
+                        && let Some(line) = self.line.take()
+                    {
                         let line = line.min(text.lines().count().saturating_sub(1) as u32);
                         let editor_jump = editor.clone();
                         window.defer(cx, move |window, cx| {
@@ -2596,6 +2675,34 @@ impl Render for FilePreview {
                                 .border_t_1()
                                 .border_color(cx.theme().border)
                                 .child(error_message("file-save-error", err, cx)),
+                        )
+                    })
+                    .when(self.externally_modified && self.dirty, |d| {
+                        d.child(
+                            row()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .px_3()
+                                .py_1p5()
+                                .border_t_1()
+                                .border_color(cx.theme().border)
+                                .bg(cx.theme().secondary.opacity(0.6))
+                                .child(hint("文件已在外部修改，当前保留未保存改动", cx))
+                                .child(
+                                    Button::new("preview-external-reload")
+                                        .ghost()
+                                        .xsmall()
+                                        .h(px(24.))
+                                        .px_2()
+                                        .rounded(px(6.))
+                                        .icon(Asset::RotateCcw)
+                                        .label("重新加载")
+                                        .disabled(self.saving)
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.revert(cx);
+                                        })),
+                                ),
                         )
                     })
                     .when(is_truncated, |d| {
@@ -2763,8 +2870,26 @@ impl Render for FilePreview {
                     })
                     .child(self.spreadsheet_tabs(sheet, cx))
             }
+            #[cfg(windows)]
             Some(Ok(Content::Video(video))) => self.render_video(video, cx),
         }
+    }
+}
+
+fn drop_content_images(content: Content, cx: &mut App) {
+    match content {
+        Content::Image(image) => cx.drop_image(image, None),
+        Content::Pdf(pdf) => cx.drop_image(pdf.image, None),
+        Content::Office(OfficePreview::Word(word)) => cx.drop_image(word.pdf.image, None),
+        Content::Office(OfficePreview::Presentation(deck)) => cx.drop_image(deck.image, None),
+        Content::Office(OfficePreview::Spreadsheet(sheet)) => {
+            if let Some(image) = sheet.image {
+                cx.drop_image(image, None);
+            }
+        }
+        #[cfg(windows)]
+        Content::Video(_) => {}
+        Content::Text { .. } | Content::Info { .. } => {}
     }
 }
 
@@ -2970,6 +3095,7 @@ fn extract_selected_text(layer: &PageTextLayer, sel: PageTextSelection) -> Strin
     out
 }
 
+#[cfg(windows)]
 fn seek_fraction_at(bounds: Bounds<Pixels>, x: Pixels) -> Option<f64> {
     let width = f32::from(bounds.size.width);
     if width <= 1.0 {
@@ -2979,6 +3105,7 @@ fn seek_fraction_at(bounds: Bounds<Pixels>, x: Pixels) -> Option<f64> {
     Some(f64::from(rel.clamp(0.0, 1.0)))
 }
 
+#[cfg(windows)]
 fn format_media_time(duration: Duration) -> String {
     let total = duration.as_secs();
     let hours = total / 3600;
@@ -2991,6 +3118,7 @@ fn format_media_time(duration: Duration) -> String {
     }
 }
 
+#[cfg(windows)]
 fn format_playback_rate(rate: f64) -> String {
     if (rate - rate.round()).abs() < 0.01 {
         format!("{}×", rate.round() as u32)
@@ -3210,18 +3338,10 @@ fn crop_office_selection_png(
             if !rx0.is_finite() || !ry0.is_finite() || !rx1.is_finite() || !ry1.is_finite() {
                 continue;
             }
-            let px0 = ((rx0.min(rx1).clamp(0.0, 1.0) * fw).floor() as u32)
-                .clamp(cx0, cx1)
-                - cx0;
-            let py0 = ((ry0.min(ry1).clamp(0.0, 1.0) * fh).floor() as u32)
-                .clamp(cy0, cy1)
-                - cy0;
-            let px1 = ((rx0.max(rx1).clamp(0.0, 1.0) * fw).ceil() as u32)
-                .clamp(cx0, cx1)
-                - cx0;
-            let py1 = ((ry0.max(ry1).clamp(0.0, 1.0) * fh).ceil() as u32)
-                .clamp(cy0, cy1)
-                - cy0;
+            let px0 = ((rx0.min(rx1).clamp(0.0, 1.0) * fw).floor() as u32).clamp(cx0, cx1) - cx0;
+            let py0 = ((ry0.min(ry1).clamp(0.0, 1.0) * fh).floor() as u32).clamp(cy0, cy1) - cy0;
+            let px1 = ((rx0.max(rx1).clamp(0.0, 1.0) * fw).ceil() as u32).clamp(cx0, cx1) - cx0;
+            let py1 = ((ry0.max(ry1).clamp(0.0, 1.0) * fh).ceil() as u32).clamp(cy0, cy1) - cy0;
             for py in py0..py1 {
                 let row_base = py as usize * crop_w as usize * 4;
                 for px in px0..px1 {

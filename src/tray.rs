@@ -96,16 +96,16 @@ mod windows_tray {
                 WindowsAndMessaging::{
                     AllowSetForegroundWindow, AppendMenuW, CreateIconFromResourceEx,
                     CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-                    DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW,
-                    GetSystemMetrics, GetWindowLongPtrW, GetWindowThreadProcessId, HICON,
-                    IDI_APPLICATION, IMAGE_ICON, IsWindow, LR_DEFAULTCOLOR, LoadIconW, LoadImageW,
-                    LookupIconIdFromDirectoryEx, MF_SEPARATOR, MF_STRING, MSG, PostMessageW,
-                    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SM_CXSMICON,
-                    SM_CYSMICON, SW_HIDE, SetForegroundWindow, SetMenuDefaultItem,
+                    DestroyWindow, DispatchMessageW, FindWindowW, GWLP_USERDATA, GetCursorPos,
+                    GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowThreadProcessId,
+                    HICON, IDI_APPLICATION, IMAGE_ICON, IsWindow, LR_DEFAULTCOLOR, LoadIconW,
+                    LoadImageW, LookupIconIdFromDirectoryEx, MF_SEPARATOR, MF_STRING, MSG,
+                    PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
+                    SM_CXSMICON, SM_CYSMICON, SW_HIDE, SetForegroundWindow, SetMenuDefaultItem,
                     SetWindowLongPtrW, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
                     TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, WINDOW_EX_STYLE, WM_APP,
                     WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
-                    WM_NULL, WM_RBUTTONUP, WNDCLASSEXW, WS_OVERLAPPED, GWLP_USERDATA,
+                    WM_NULL, WM_RBUTTONUP, WNDCLASSEXW, WS_OVERLAPPED,
                 },
             },
         },
@@ -189,7 +189,7 @@ mod windows_tray {
             let cy = GetSystemMetrics(SM_CYSMICON).max(16);
             if let Ok(handle) = LoadImageW(
                 Some(hmodule),
-                PCWSTR(1usize as *const u16),
+                PCWSTR(std::ptr::without_provenance(1)),
                 IMAGE_ICON,
                 cx,
                 cy,
@@ -207,13 +207,8 @@ mod windows_tray {
 
     unsafe fn load_embedded_ico(cx: i32, cy: i32) -> Option<HICON> {
         unsafe {
-            let offset = LookupIconIdFromDirectoryEx(
-                APP_ICON_BYTES.as_ptr(),
-                true,
-                cx,
-                cy,
-                LR_DEFAULTCOLOR,
-            );
+            let offset =
+                LookupIconIdFromDirectoryEx(APP_ICON_BYTES.as_ptr(), true, cx, cy, LR_DEFAULTCOLOR);
             if offset <= 0 {
                 return None;
             }
@@ -278,10 +273,7 @@ mod windows_tray {
     }
 
     pub(super) fn shutdown() {
-        let handle = tray_slot()
-            .lock()
-            .ok()
-            .and_then(|mut guard| guard.take());
+        let handle = tray_slot().lock().ok().and_then(|mut guard| guard.take());
         let Some(handle) = handle else {
             return;
         };

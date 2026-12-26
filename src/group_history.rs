@@ -1,18 +1,20 @@
-use crate::store::{Group, GroupMember, TaskState as State};
+use crate::store::{Group, GroupMember, Library, TaskState as State};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
+use yi_session::{ReplyOutcome, Session, SessionStatus};
 
 #[derive(Clone, Copy)]
-pub(in crate::ui) enum Target<'a> {
+pub(crate) enum Target<'a> {
     Auto,
     All,
     Member(&'a str),
     User,
 }
 
-pub(super) fn user_message(text: &str) -> Option<&str> {
+pub(crate) fn user_message(text: &str) -> Option<&str> {
     let rest = text.trim().strip_prefix("@我")?;
     if !rest.starts_with(char::is_whitespace) && !rest.starts_with(['：', ':', '，', ',']) {
         return None;
@@ -22,10 +24,10 @@ pub(super) fn user_message(text: &str) -> Option<&str> {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-pub(in crate::ui::acp_chat) struct Reply {
+pub(crate) struct Reply {
     pub slug: String,
     pub name: String,
-    pub(super) state: State,
+    pub state: State,
     pub text: String,
     pub error: Option<String>,
     pub seen: usize,
@@ -47,7 +49,7 @@ impl Reply {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-pub(in crate::ui::acp_chat) struct Round {
+pub(crate) struct Round {
     pub id: Uuid,
     pub sender: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -63,6 +65,16 @@ pub(in crate::ui::acp_chat) struct Round {
 }
 
 impl Round {
+    pub fn ready(&self, index: usize) -> bool {
+        self.replies[index].state == State::Queued
+            && !(self.sequential && self.replies[..index].iter().any(|r| r.state.active()))
+    }
+
+    pub fn receipt(&self, group_id: Uuid) -> Value {
+        let members = self.replies.iter().map(|r| &r.slug).collect::<Vec<_>>();
+        json!({"group_id":group_id,"round_id":self.id,"members":members})
+    }
+
     pub fn message(&self) -> String {
         match &self.mentions {
             Some(prefix) => format!("{prefix} {}", self.text),
@@ -71,10 +83,33 @@ impl Round {
     }
 }
 
+pub(crate) struct GroupResult {
+    pub id: Uuid,
+    pub text: String,
+    pub state: State,
+    pub error: Option<String>,
+}
+
+impl GroupResult {
+    pub fn from_outcome(id: Uuid, text: String, outcome: &ReplyOutcome) -> Self {
+        let (state, error) = outcome.status();
+        Self {
+            id,
+            text,
+            state,
+            error: error.map(str::to_owned),
+        }
+    }
+}
+
 #[derive(Default, Clone, Serialize, Deserialize)]
-pub(super) struct History {
+pub(crate) struct History {
     pub rounds: Vec<Round>,
     pub sequence: usize,
+}
+
+pub(crate) fn directory(root: &Path) -> PathBuf {
+    root.join("group-chats")
 }
 
 impl History {
@@ -87,12 +122,12 @@ impl History {
         if !path.try_exists()? {
             return Ok(Self::default());
         }
-        let mut log: Self = crate::command::read_json(&path).context("读取群聊历史失败")?;
+        let mut log: Self = yi_session::storage::read_json(&path).context("读取群聊历史失败")?;
         let continuing = log
             .rounds
             .iter()
             .flat_map(|r| &r.replies)
-            .any(|r| r.state == State::Running && background.contains_key(&r.slug));
+            .any(|r| r.state.active() && background.contains_key(&r.slug));
         for round in &mut log.rounds {
             for reply in &mut round.replies {
                 if reply.state.active()
@@ -128,7 +163,183 @@ impl History {
         })
     }
 
-    pub fn member_round(
+    pub fn running(&self, slug: &str) -> Option<Uuid> {
+        let (i, j) = self.pending(slug)?;
+        let round = &self.rounds[i];
+        (round.replies[j].state == State::Running).then_some(round.id)
+    }
+
+    pub fn start(&mut self, group: &Group, i: usize, j: usize) -> (Uuid, String, String) {
+        let prompt = self.prompt(group, i, j);
+        let round = &mut self.rounds[i];
+        let display = format!(
+            "[群聊 · {}] {}：{}",
+            group.name,
+            round.sender,
+            round.message()
+        );
+        round.replies[j].state = State::Running;
+        round.replies[j].seen = self.sequence;
+        (round.id, prompt, display)
+    }
+
+    pub fn fail_dispatch(&mut self, group: &Group, i: usize, j: usize, error: String) {
+        let reply = &mut self.rounds[i].replies[j];
+        reply.state = State::Failed;
+        reply.error = Some(error);
+        self.maybe_summarize(group, i);
+    }
+
+    // Ignore stale Worker results after cancellation or replay of a completed turn.
+    pub fn finish(&mut self, group: &Group, slug: &str, result: GroupResult) -> Option<bool> {
+        let (i, j) = self.pending(slug)?;
+        let round = &mut self.rounds[i];
+        let reply = &mut round.replies[j];
+        if round.id != result.id || reply.state != State::Running {
+            return None;
+        }
+        self.sequence += 1;
+        reply.finished = self.sequence;
+        reply.text = result.text;
+        reply.state = result.state;
+        reply.error = result.error;
+        let to_user = reply.state == State::Completed && user_message(&reply.text).is_some();
+        if !to_user {
+            self.route_reply(group, i, slug);
+        }
+        self.maybe_summarize(group, i);
+        Some(to_user)
+    }
+
+    pub fn cancel(&mut self, member: Option<&str>, stream: impl Fn(&str) -> String) {
+        for reply in self.rounds.iter_mut().flat_map(|r| &mut r.replies) {
+            if reply.state.active() && member.is_none_or(|slug| slug == reply.slug) {
+                if reply.state == State::Running {
+                    reply.text = stream(&reply.slug);
+                }
+                reply.state = State::Cancelled;
+            }
+        }
+    }
+
+    pub fn status(&self, group: &Group, status: impl Fn(&str) -> Option<SessionStatus>) -> Value {
+        let members = group
+            .members
+            .iter()
+            .map(|m| {
+                let state = match status(&m.slug) {
+                    Some(SessionStatus::Approval) => "awaiting_approval",
+                    Some(SessionStatus::Question) => "awaiting_answer",
+                    _ => match self
+                        .pending(&m.slug)
+                        .map(|(i, j)| self.rounds[i].replies[j].state)
+                    {
+                        Some(State::Queued) => "queued",
+                        Some(State::Running) => "running",
+                        _ => "idle",
+                    },
+                };
+                json!({"member_id":m.slug,"name":m.name,"state":state})
+            })
+            .collect::<Vec<_>>();
+        json!({"group_id":group.id,"members":members,"rounds":self.rounds.len()})
+    }
+
+    pub fn round_status<'a>(
+        &self,
+        id: Uuid,
+        round_id: Uuid,
+        session: impl Fn(&str) -> Option<&'a Session>,
+        stream: impl Fn(&str) -> String,
+    ) -> Result<Value> {
+        let round = self
+            .rounds
+            .iter()
+            .find(|r| r.id == round_id)
+            .context("找不到指定群聊轮次")?;
+        let mut rounds = vec![round.clone()];
+        rounds.extend(
+            self.rounds
+                .iter()
+                .filter(|r| r.delegated_by == Some(round_id))
+                .cloned(),
+        );
+        let mut state = (0, "completed");
+        for reply in rounds.iter_mut().flat_map(|r| &mut r.replies) {
+            let current = match reply.state {
+                State::Running => {
+                    reply.text = stream(&reply.slug);
+                    match session(&reply.slug) {
+                        Some(core) if !core.permissions().is_empty() => (7, "awaiting_approval"),
+                        Some(core) if !core.questions().is_empty() => (6, "awaiting_answer"),
+                        _ => (5, "running"),
+                    }
+                }
+                State::Queued => (4, "queued"),
+                State::Failed => (3, "failed"),
+                State::Interrupted => (2, "interrupted"),
+                State::Cancelled => (1, "cancelled"),
+                State::Completed => (0, "completed"),
+            };
+            state = state.max(current);
+        }
+        Ok(
+            json!({"group_id":id, "round_id":round_id, "state":state.1, "replies":rounds[0].replies, "related":&rounds[1..]}),
+        )
+    }
+
+    pub fn read(&self, limit: usize, stream: impl Fn(&str) -> String) -> Result<Value> {
+        let mut recent = self.rounds[self.rounds.len().saturating_sub(limit)..].to_vec();
+        for reply in recent
+            .iter_mut()
+            .flat_map(|r| &mut r.replies)
+            .filter(|r| r.state == State::Running)
+        {
+            reply.text = stream(&reply.slug);
+        }
+        Ok(serde_json::to_value(recent)?)
+    }
+
+    pub fn sent_round(
+        &self,
+        library: &Library,
+        group: &Group,
+        sender: Option<&str>,
+        text: &str,
+        target: Target<'_>,
+        active: impl FnOnce(&str) -> Option<Uuid>,
+    ) -> Result<Round> {
+        if let Some(sender) = sender.filter(|slug| group.members.iter().any(|m| m.slug == *slug)) {
+            let parent = active(sender).context("请在当前群聊轮次内点名其他成员")?;
+            let origin = self
+                .rounds
+                .iter()
+                .find(|r| r.id == parent)
+                .context("找不到当前群聊轮次")?;
+            self.member_round(group, origin, sender, text, target)
+        } else {
+            let author = sender
+                .and_then(|slug| library.session_workspace(slug))
+                .map(|(_, _, session)| format!("会话「{}」", session.name));
+            new_round(group, author.as_deref().unwrap_or("我"), text, target)
+        }
+    }
+
+    pub fn scheduled_round(
+        &self,
+        group: &Group,
+        run_id: Uuid,
+        text: &str,
+    ) -> Result<Option<Round>> {
+        if self.rounds.iter().any(|round| round.id == run_id) {
+            return Ok(None);
+        }
+        let mut round = new_round(group, "我", text, Target::Auto)?;
+        round.id = run_id;
+        Ok(Some(round))
+    }
+
+    fn member_round(
         &self,
         group: &Group,
         origin: &Round,
@@ -177,7 +388,7 @@ impl History {
         Ok(round)
     }
 
-    pub fn route_reply(&mut self, group: &Group, index: usize, slug: &str) {
+    fn route_reply(&mut self, group: &Group, index: usize, slug: &str) {
         let origin = &self.rounds[index];
         let Some(reply) = origin.replies.iter().find(|r| r.slug == slug) else {
             return;
@@ -192,7 +403,7 @@ impl History {
         }
     }
 
-    pub fn maybe_summarize(&mut self, group: &Group, index: usize) {
+    fn maybe_summarize(&mut self, group: &Group, index: usize) {
         let Some(host) = group.host.as_deref() else {
             return;
         };
@@ -241,7 +452,7 @@ impl History {
         }
     }
 
-    pub fn prompt(&self, group: &Group, i: usize, j: usize) -> String {
+    fn prompt(&self, group: &Group, i: usize, j: usize) -> String {
         let round = &self.rounds[i];
         let member = &round.replies[j];
         let (last_request, seen) = self.rounds[..i]
@@ -333,7 +544,7 @@ impl History {
     }
 }
 
-pub(super) fn mention<'a>(group: &'a Group, body: &str) -> Option<&'a str> {
+pub(crate) fn mention<'a>(group: &'a Group, body: &str) -> Option<&'a str> {
     let rest = body.strip_prefix('@')?;
     group
         .members
@@ -347,12 +558,7 @@ pub(super) fn mention<'a>(group: &'a Group, body: &str) -> Option<&'a str> {
         .max_by_key(|name| name.len())
 }
 
-pub(super) fn new_round(
-    group: &Group,
-    sender: &str,
-    text: &str,
-    target: Target<'_>,
-) -> Result<Round> {
+fn new_round(group: &Group, sender: &str, text: &str, target: Target<'_>) -> Result<Round> {
     ensure!(!group.members.is_empty(), "群聊没有成员");
     let text = text.trim();
     let mut body = text;
@@ -461,6 +667,29 @@ mod tests {
         assert_eq!(all.message(), "@讨论 核对");
         assert!(all.sequential);
         assert_eq!(all.replies.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn scheduled_round_deduplicates_by_run_id_after_reload() -> Result<()> {
+        let group = group();
+        let dir = tempfile::tempdir()?;
+        let mut history = History::default();
+        let run_id = Uuid::new_v4();
+        let text = "@小甲 助手 复核";
+        let round = history.scheduled_round(&group, run_id, text)?.unwrap();
+        assert_eq!(round.id, run_id);
+        assert_eq!(round.replies[0].slug, "b");
+        history.push(round);
+        history.save(dir.path(), group.id)?;
+
+        let loaded = History::load(dir.path(), group.id, &Default::default())?;
+        assert!(loaded.scheduled_round(&group, run_id, "")?.is_none());
+        assert!(
+            loaded
+                .scheduled_round(&group, Uuid::new_v4(), text)?
+                .is_some()
+        );
         Ok(())
     }
 
@@ -584,6 +813,52 @@ mod tests {
         assert!(history.rounds[3].summary);
         let prompt = history.prompt(&group, 3, 0);
         assert!(prompt.contains("原始问题") && prompt.contains("检查完毕"));
+        Ok(())
+    }
+
+    #[test]
+    fn rejoining_discussion_advances_once_and_ignores_late_results() -> Result<()> {
+        let group = group();
+        let dir = tempfile::tempdir()?;
+        let mut history = History::default();
+        history.push(new_round(&group, "我", "@讨论 复核", Target::Auto)?);
+        let (id, _, _) = history.start(&group, 0, 0);
+        history.save(dir.path(), group.id)?;
+        let background = [("a".to_owned(), Uuid::new_v4())].into();
+        let mut history = History::load(dir.path(), group.id, &background)?;
+        assert_eq!(history.running("a"), Some(id));
+        assert!(!history.rounds[0].ready(0));
+        assert!(!history.rounds[0].ready(1));
+        let result =
+            || GroupResult::from_outcome(id, "第一项已核对".into(), &ReplyOutcome::Completed);
+        assert_eq!(history.finish(&group, "a", result()), Some(false));
+        assert_eq!(history.finish(&group, "a", result()), None);
+        assert!(history.rounds[0].ready(1));
+        let (_, prompt, _) = history.start(&group, 0, 1);
+        assert!(prompt.contains("小甲：第一项已核对"));
+        let progress = history.round_status(group.id, id, |_| None, |_| "检查中".into())?;
+        assert_eq!(progress["state"], "running");
+        assert_eq!(progress["replies"][1]["text"], "检查中");
+        history.cancel(Some("b"), |_| "检查中".into());
+        assert_eq!(history.finish(&group, "b", result()), None);
+        let stopped = history.round_status(group.id, id, |_| None, |_| String::new())?;
+        assert_eq!(stopped["state"], "cancelled");
+        assert_eq!(stopped["replies"][1]["text"], "检查中");
+        Ok(())
+    }
+
+    #[test]
+    fn handoff_while_members_connect_preserves_queued_discussion() -> Result<()> {
+        let group = group();
+        let dir = tempfile::tempdir()?;
+        let mut history = History::default();
+        history.push(new_round(&group, "我", "@讨论 复核", Target::Auto)?);
+        history.save(dir.path(), group.id)?;
+        let background = [("a".to_owned(), Uuid::new_v4())].into();
+        let restored = History::load(dir.path(), group.id, &background)?;
+        assert!(restored.rounds[0].ready(0));
+        assert!(!restored.rounds[0].ready(1));
+        assert_eq!(restored.rounds[0].replies[1].state, State::Queued);
         Ok(())
     }
 

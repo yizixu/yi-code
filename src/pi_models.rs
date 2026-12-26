@@ -489,9 +489,13 @@ pub(crate) fn fetch_remote_models(
 ) -> Result<Vec<FetchedModel>> {
     let urls = candidate_models_urls(base_url, api)?;
     let api_key = resolve_api_key_value(raw_api_key)?;
+    #[cfg(windows)]
     let system = std::env::var_os("SystemRoot").context("找不到 SystemRoot")?;
+    #[cfg(windows)]
     let curl = PathBuf::from(system).join("System32/curl.exe");
-    ensure!(curl.is_file(), "找不到系统 curl.exe");
+    #[cfg(target_os = "macos")]
+    let curl = PathBuf::from("/usr/bin/curl");
+    ensure!(curl.is_file(), "找不到系统 curl");
 
     let mut last_error: Option<anyhow::Error> = None;
     for url in urls {
@@ -514,7 +518,7 @@ pub(crate) fn fetch_remote_models(
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .context("无法启动系统 curl.exe")?;
+            .context("无法启动系统 curl")?;
         if let Some(mut stdin) = child.stdin.take() {
             stdin.write_all(stdin_cfg.as_bytes())?;
         }
@@ -614,7 +618,7 @@ pub(crate) fn parse_models_response(body: &str) -> Result<Vec<FetchedModel>> {
             reasoning: explicit_reasoning.unwrap_or_else(|| infer_reasoning_model(cleaned)),
         });
     }
-    out.sort_by(|a, b| a.id.to_ascii_lowercase().cmp(&b.id.to_ascii_lowercase()));
+    out.sort_by_key(|model| model.id.to_ascii_lowercase());
     Ok(out)
 }
 

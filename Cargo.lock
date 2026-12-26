@@ -9881,7 +9881,7 @@ dependencies = [
 
 [[package]]
 name = "yi-code"
-version = "0.3.0"
+version = "0.3.7"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -9900,9 +9900,11 @@ dependencies = [
  "futures-util",
  "ghostty-vt",
  "gpui-kit",
+ "gpui-pre-macos",
  "gpui-pre-windows",
  "image",
  "latex-rust",
+ "libc",
  "mermaid-rs-renderer",
  "percent-encoding",
  "portable-pty",
@@ -9927,6 +9929,22 @@ dependencies = [
  "windows 0.62.2",
  "windows-sys 0.61.2",
  "winreg 0.56.0",
+ "yi-session",
+]
+
+[[package]]
+name = "yi-session"
+version = "0.1.0"
+dependencies = [
+ "agent-client-protocol",
+ "anyhow",
+ "async-channel",
+ "chrono",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

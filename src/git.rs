@@ -3,9 +3,11 @@ use anyhow::{Context, Result, ensure};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
+#[cfg(windows)]
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
 fn git(dir: &Path) -> Result<Command> {
@@ -37,7 +39,9 @@ fn read<const N: usize>(dir: &Path, args: [&str; N]) -> Result<String> {
 
 pub fn root(dir: &Path) -> Result<PathBuf> {
     let path = read(dir, ["rev-parse", "--show-toplevel"])?;
-    Ok(PathBuf::from(path.replace('/', "\\")))
+    Ok(PathBuf::from(
+        path.replace('/', std::path::MAIN_SEPARATOR_STR),
+    ))
 }
 
 pub fn branch(dir: &Path) -> Result<String> {
@@ -397,6 +401,13 @@ fn check_discard_parent(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+fn plain_file(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    return metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0;
+    #[cfg(unix)]
+    !metadata.is_symlink()
+}
+
 fn discard_target(base: &Path, file: &Change) -> Result<PathBuf> {
     let path = &file.path;
     ensure!(
@@ -418,7 +429,7 @@ fn discard_target(base: &Path, file: &Change) -> Result<PathBuf> {
             Err(error) => return Err(error).with_context(|| format!("无法检查文件 {path}")),
         };
         ensure!(
-            metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+            plain_file(&metadata),
             "不能丢弃重解析链接或经由链接访问的文件 {path}"
         );
         if parts.peek().is_some() {
@@ -691,14 +702,13 @@ fn branch_or_origin_exists(dir: &Path, name: &str) -> bool {
 }
 
 pub fn main_branch(dir: &Path) -> Option<String> {
-    if let Ok(symref) = read(dir, ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"]) {
-        if let Some(name) = symref.trim().strip_prefix("refs/remotes/origin/")
-            && !name.is_empty()
-            && name != "HEAD"
-            && branch_or_origin_exists(dir, name)
-        {
-            return Some(name.to_owned());
-        }
+    if let Ok(symref) = read(dir, ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"])
+        && let Some(name) = symref.trim().strip_prefix("refs/remotes/origin/")
+        && !name.is_empty()
+        && name != "HEAD"
+        && branch_or_origin_exists(dir, name)
+    {
+        return Some(name.to_owned());
     }
 
     let mut candidates: Vec<String> = vec!["main".into(), "master".into()];
@@ -1372,7 +1382,8 @@ mod tests {
         fs::create_dir_all(dir.join("linked"))?;
         fs::create_dir(&outside)?;
         init_repo(&dir, "--object-format=sha1")?;
-        fs::write(dir.join("linked/data.txt"), "index contents")?;
+        // 长度不同，即使写入时间相同，Git 也能识别联接目标的内容变化。
+        fs::write(dir.join("linked/data.txt"), "original index contents")?;
         fs::write(outside.join("data.txt"), "outside target")?;
         stage_all(&dir)?;
         fs::remove_file(dir.join("linked/data.txt"))?;
@@ -1678,17 +1689,29 @@ mod tests {
         fs::create_dir(&bare)?;
         fs::create_dir(&main_dir)?;
 
-        run(git(&bare)?.args(["init", "--bare", "-b", "main"]), None, &[0])?;
+        run(
+            git(&bare)?.args(["init", "--bare", "-b", "main"]),
+            None,
+            &[0],
+        )?;
         init_repo(&main_dir, "--object-format=sha1")?;
         fs::write(main_dir.join("base.txt"), "v1\n")?;
         run(git(&main_dir)?.args(["add", "."]), None, &[0])?;
-        run(git(&main_dir)?.args(["commit", "-m", "initial"]), None, &[0])?;
+        run(
+            git(&main_dir)?.args(["commit", "-m", "initial"]),
+            None,
+            &[0],
+        )?;
         run(
             git(&main_dir)?.args(["remote", "add", "origin", bare.to_str().unwrap()]),
             None,
             &[0],
         )?;
-        run(git(&main_dir)?.args(["push", "-u", "origin", "main"]), None, &[0])?;
+        run(
+            git(&main_dir)?.args(["push", "-u", "origin", "main"]),
+            None,
+            &[0],
+        )?;
 
         // Main branch itself is never reported as merged.
         assert_eq!(merged_branch_info(&main_dir), None);
@@ -1699,7 +1722,11 @@ mod tests {
         assert_eq!(merged_branch_info(&wt_fresh), None);
 
         fs::write(main_dir.join("base.txt"), "v2\n")?;
-        run(git(&main_dir)?.args(["commit", "-am", "main advance"]), None, &[0])?;
+        run(
+            git(&main_dir)?.args(["commit", "-am", "main advance"]),
+            None,
+            &[0],
+        )?;
         assert_eq!(merged_branch_info(&wt_fresh), None);
         run(
             git(&wt_fresh)?.args(["merge", "--ff-only", "main"]),
@@ -1715,7 +1742,11 @@ mod tests {
         worktree(&main_dir, &wt_merge, "yi/merge123456")?;
         fs::write(wt_merge.join("merge.txt"), "from merge\n")?;
         run(git(&wt_merge)?.args(["add", "."]), None, &[0])?;
-        run(git(&wt_merge)?.args(["commit", "-m", "merge feat"]), None, &[0])?;
+        run(
+            git(&wt_merge)?.args(["commit", "-m", "merge feat"]),
+            None,
+            &[0],
+        )?;
         assert_eq!(merged_branch_info(&wt_merge), None);
 
         run(
@@ -1775,9 +1806,17 @@ mod tests {
         worktree(&main_dir, &wt_squash, "yi/squash12345")?;
         fs::write(wt_squash.join("squash.txt"), "part 1\n")?;
         run(git(&wt_squash)?.args(["add", "."]), None, &[0])?;
-        run(git(&wt_squash)?.args(["commit", "-m", "squash 1"]), None, &[0])?;
+        run(
+            git(&wt_squash)?.args(["commit", "-m", "squash 1"]),
+            None,
+            &[0],
+        )?;
         fs::write(wt_squash.join("squash.txt"), "part 1 + 2\n")?;
-        run(git(&wt_squash)?.args(["commit", "-am", "squash 2"]), None, &[0])?;
+        run(
+            git(&wt_squash)?.args(["commit", "-am", "squash 2"]),
+            None,
+            &[0],
+        )?;
         assert_eq!(merged_branch_info(&wt_squash), None);
 
         run(
@@ -1785,7 +1824,11 @@ mod tests {
             None,
             &[0],
         )?;
-        run(git(&main_dir)?.args(["commit", "-m", "squashed"]), None, &[0])?;
+        run(
+            git(&main_dir)?.args(["commit", "-m", "squashed"]),
+            None,
+            &[0],
+        )?;
         assert_eq!(
             merged_branch_info(&wt_squash),
             Some(MergedBranchInfo {
@@ -1805,7 +1848,11 @@ mod tests {
         worktree(&main_dir, &wt_remote, "feat/remote-pr")?;
         fs::write(wt_remote.join("pr.txt"), "pr change\n")?;
         run(git(&wt_remote)?.args(["add", "."]), None, &[0])?;
-        run(git(&wt_remote)?.args(["commit", "-m", "pr commit"]), None, &[0])?;
+        run(
+            git(&wt_remote)?.args(["commit", "-m", "pr commit"]),
+            None,
+            &[0],
+        )?;
         run(
             git(&wt_remote)?.args(["push", "origin", "feat/remote-pr"]),
             None,
@@ -1819,7 +1866,11 @@ mod tests {
             None,
             &[0],
         )?;
-        run(git(&peer)?.args(["config", "user.name", "Peer"]), None, &[0])?;
+        run(
+            git(&peer)?.args(["config", "user.name", "Peer"]),
+            None,
+            &[0],
+        )?;
         run(
             git(&peer)?.args(["config", "user.email", "peer@example.invalid"]),
             None,

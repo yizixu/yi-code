@@ -162,6 +162,7 @@ pub(super) fn clipboard_sources(item: Option<&ClipboardItem>) -> Result<Vec<Atta
     }
     // GPUI's Windows backend recognizes CF_DIB, but may miss a CF_DIBV5-only
     // clipboard or prepend the wrong BMP offset for extended bitmap headers.
+    #[cfg(windows)]
     if image.is_none_or(|image| image.format == GpuiImageFormat::Bmp)
         && let Some(bytes) = clipboard_bitmap()?
     {
@@ -190,6 +191,7 @@ pub(super) fn clipboard_sources(item: Option<&ClipboardItem>) -> Result<Vec<Atta
     )])
 }
 
+#[cfg(windows)]
 fn clipboard_bitmap() -> Result<Option<Vec<u8>>> {
     use windows_sys::Win32::System::{
         DataExchange::{
@@ -478,7 +480,7 @@ impl Workspace {
         (self.form.is_none()
             && !self.is_processing()
             && self.settings.can_use_provider(task.agent)
-            && chat.phase.accepts_draft())
+            && chat.core.phase.accepts_draft())
         .then(|| (task.slug.clone(), chat.generation))
     }
 
@@ -553,12 +555,7 @@ impl Workspace {
                     sources.push(AttachmentSource::EncodedImage(bytes, ImageFormat::Png));
                 }
                 sources.push(AttachmentSource::Context(context));
-                self.import_chat_attachments(
-                    slug,
-                    generation,
-                    std::future::ready(Ok(sources)),
-                    cx,
-                );
+                self.import_chat_attachments(slug, generation, std::future::ready(Ok(sources)), cx);
                 return Ok(if has_image {
                     format!("已将{label}与截图带入会话框")
                 } else {
@@ -578,9 +575,7 @@ impl Workspace {
                     GpuiImageFormat::Png,
                     bytes,
                 )));
-                return Ok(format!(
-                    "已将{label}带入会话框（选区截图已复制到剪贴板）"
-                ));
+                return Ok(format!("已将{label}带入会话框（选区截图已复制到剪贴板）"));
             }
             return Ok(format!("已将{label}带入会话框"));
         }
@@ -910,11 +905,7 @@ impl Workspace {
                             .flex_shrink_0()
                             .justify_center()
                             .bg(theme.primary.opacity(0.12))
-                            .child(
-                                Icon::new(icon)
-                                    .with_size(px(13.))
-                                    .text_color(theme.primary),
-                            ),
+                            .child(Icon::new(icon).with_size(px(13.)).text_color(theme.primary)),
                     )
                     .child(
                         div()
@@ -1102,6 +1093,8 @@ impl Workspace {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|s, _, w, cx| {
+                        gpui::base::TextSelection::end(w, cx);
+                        cx.stop_propagation();
                         s.click(Click::CloseImagePreview, w, cx);
                     }),
                 )
@@ -1646,7 +1639,13 @@ mod tests {
             workspace.view.library = store.library.clone();
             workspace.view.work_dir = store.library.directory().map(Path::to_path_buf);
             workspace.chats.attachment_dir = root.path().join("attachments");
-            workspace.chats.tasks.entry(slug.clone()).or_default().phase = Phase::Idle;
+            workspace
+                .chats
+                .tasks
+                .entry(slug.clone())
+                .or_default()
+                .core
+                .phase = Phase::Idle;
             workspace
         });
         let mut png = Cursor::new(Vec::new());
@@ -1703,7 +1702,13 @@ mod tests {
             workspace.view.library = store.library.clone();
             workspace.view.work_dir = store.library.directory().map(Path::to_path_buf);
             workspace.chats.attachment_dir = root.path().join("attachments");
-            workspace.chats.tasks.entry(slug.clone()).or_default().phase = Phase::Offline;
+            workspace
+                .chats
+                .tasks
+                .entry(slug.clone())
+                .or_default()
+                .core
+                .phase = Phase::Offline;
             workspace
         });
 
@@ -1728,7 +1733,7 @@ mod tests {
             (Phase::RestoringMode, (22, 16)),
         ] {
             workspace.update(cx, |workspace, cx| {
-                workspace.chats.tasks.get_mut(&slug).unwrap().phase = phase;
+                workspace.chats.tasks.get_mut(&slug).unwrap().core.phase = phase;
                 cx.notify();
             });
             cx.run_until_parked();
@@ -1749,8 +1754,8 @@ mod tests {
         workspace.update(cx, |workspace, _| {
             workspace.chats.reset_preserving_drafts(&slug);
             let chat = workspace.chats.tasks.get_mut(&slug).unwrap();
-            assert_eq!(chat.phase, Phase::Offline);
-            chat.phase = Phase::Connecting;
+            assert_eq!(chat.core.phase, Phase::Offline);
+            chat.core.phase = Phase::Connecting;
         });
 
         workspace.read_with(cx, |workspace, _| {

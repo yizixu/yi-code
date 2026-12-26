@@ -1,3 +1,8 @@
+#[cfg(windows)]
+const INSTALL_LABEL: &str = "立即更新并重启";
+#[cfg(target_os = "macos")]
+const INSTALL_LABEL: &str = "下载并打开安装包";
+
 use super::*;
 use crate::updater::{self, UpdateChannel, UpdateConfig, UpdateInfo};
 use gpui::component::{
@@ -32,7 +37,7 @@ fn update_notification_key(info: &UpdateInfo) -> String {
             format!("{sha256}|{cli_sha256}")
         }
         Some(updater::UpdateArtifact::LocalZip { sha256, .. }) => sha256.clone(),
-        Some(updater::UpdateArtifact::WebsiteZip { url, .. })
+        Some(updater::UpdateArtifact::WebsitePackage { url, .. })
         | Some(updater::UpdateArtifact::RemoteBinary { url, .. })
         | Some(updater::UpdateArtifact::RemoteZip { url, .. }) => url.clone(),
         _ => info.detail.clone(),
@@ -458,6 +463,12 @@ impl Workspace {
         }
         let info = info.clone();
         let generation = self.settings.updates.check_generation;
+        #[cfg(target_os = "macos")]
+        let detail = format!(
+            "将下载并校验 v{}。打开磁盘映像后，请退出 yi-code，再将新版拖入应用程序文件夹。",
+            info.latest_version
+        );
+        #[cfg(windows)]
         let detail = format!(
             "将从「{}」更新至 {}，完成后自动重启 yi-code。\n请确保当前没有正在进行中的关键任务。",
             info.channel.label(),
@@ -465,7 +476,7 @@ impl Workspace {
         );
         let answer = w.prompt(
             PromptLevel::Info,
-            "安装更新并重启？",
+            INSTALL_LABEL,
             Some(&detail),
             &["取消", "立即更新"],
             cx,
@@ -503,6 +514,17 @@ impl Workspace {
                 s.settings.updates.installing = false;
                 match result {
                     Ok(()) => {
+                        #[cfg(target_os = "macos")]
+                        {
+                            let _ = w;
+                            s.push_notice(
+                                notices::NoticeLevel::Success,
+                                "已打开安装包，请退出后拖动安装新版",
+                                cx,
+                            );
+                            cx.notify();
+                        }
+                        #[cfg(windows)]
                         if s.flush_ui_state_on_close(w, cx) {
                             s.exiting = true;
                             crate::tray::shutdown();
@@ -541,7 +563,7 @@ impl Workspace {
                         .border_1()
                         .border_color(surfaces.accent_edge)
                         .disabled(true)
-                        .tooltip("正在下载并安装更新，完成后将自动重启 yi-code")
+                        .tooltip("正在下载并校验更新包")
                         .accessibility_label("正在更新")
                         .child(
                             row()
@@ -658,7 +680,7 @@ impl Workspace {
         let notes = popover_release_notes(info).map(str::to_owned);
         let version_line = popover_version_summary(info);
         let subtitle = if !can_install {
-            Some("该版本暂未提供 Windows 安装包".to_owned())
+            Some("该版本暂未提供安装包".to_owned())
         } else {
             info.published_at.as_deref().map(|time| {
                 let verb = if info.channel == UpdateChannel::Local {
@@ -766,7 +788,7 @@ impl Workspace {
                                 .primary()
                                 .small()
                                 .rounded(px(8.))
-                                .label("立即更新并重启")
+                                .label(INSTALL_LABEL)
                                 .disabled(busy)
                                 .on_click(move |_, window, cx| {
                                     let _ = popover_install.update(cx, |state, cx| {
@@ -873,9 +895,9 @@ impl Workspace {
                         .label(if updates.installing {
                             "正在更新…"
                         } else {
-                            "立即更新并重启"
+                            INSTALL_LABEL
                         })
-                        .accessibility_label("立即更新并重启")
+                        .accessibility_label(INSTALL_LABEL)
                         .on_click(cx.listener(|s, _, w, cx| s.install_available_update(w, cx))),
                 )
             })
@@ -908,7 +930,7 @@ impl Workspace {
                         .gap_1()
                         .child(option_label("本地更新目录"))
                         .child(hint(
-                            "目录可包含更新清单、yi-code*.zip，或配套的 yi-code.exe 和 yi.exe。",
+                            "支持更新清单、yi-code*.zip 或 yi-code.exe / yi.exe",
                             cx,
                         )),
                 )
@@ -920,7 +942,7 @@ impl Workspace {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .child(Input::new(&updates.local_dir_input)),
+                                .child(Input::new(&updates.local_dir_input).h(px(34.))),
                         )
                         .child(
                             Button::new("browse-update-dir")
@@ -967,7 +989,7 @@ impl Workspace {
                         div()
                             .text_xs()
                             .text_color(surfaces.sub)
-                            .child("正在准备并校验工作台和配套 CLI，完成后将自动重启…"),
+                            .child("正在下载并校验更新包…"),
                     ),
             )
         } else {
@@ -1059,7 +1081,7 @@ impl Workspace {
                                                         .primary()
                                                         .small()
                                                         .rounded(px(8.))
-                                                        .label("立即更新并重启")
+                                                        .label(INSTALL_LABEL)
                                                         .disabled(busy)
                                                         .on_click(cx.listener(|s, _, w, cx| {
                                                             s.install_available_update(w, cx)

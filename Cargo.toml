@@ -1,14 +1,19 @@
 [package]
 name = "yi-code"
-version = "0.3.0"
+version = "0.3.7"
 edition = "2024"
 publish = false
 default-run = "yi-code"
+
+[workspace]
+members = ["crates/session"]
+default-members = [".", "crates/session"]
 
 [features]
 acp-smoke = []
 
 [dependencies]
+yi-session = { path = "crates/session" }
 agent-client-protocol = "5.7"
 anyhow = "1"
 base64 = "0.22"
@@ -48,6 +53,12 @@ ureq = { version = "3.6", default-features = false }
 uuid = { version = "1", features = ["v4"] }
 tempfile = "3"
 fs2 = "0.4"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui-pre-macos = { version = "=0.3.10", default-features = false, features = ["runtime_shaders"] }
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
 webview2-com = "0.39"
 windows = { version = "0.62", features = [
     "Data_Pdf",
@@ -65,6 +76,7 @@ windows = { version = "0.62", features = [
     "Win32_Globalization",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
@@ -87,6 +99,7 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_Security_Cryptography_Sip",
     "Win32_Security_WinTrust",
     "Win32_Security_Authorization",
+    "Win32_Security_Credentials",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_DataExchange",
@@ -100,7 +113,7 @@ windows-sys = { version = "0.61.2", features = [
 ] }
 winreg = "0.56"
 
-[dev-dependencies]
+[target.'cfg(windows)'.dev-dependencies]
 gpui-pre-windows = { version = "=0.3.10", features = ["test-support"] }
 
 [profile.dev]

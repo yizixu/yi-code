@@ -101,6 +101,7 @@ impl Workspace {
                             json!({"kind": "office", "format": "xlsx", "path": dunce::simplified(&path), "sheets": sheets})
                         }
                     },
+                    #[cfg(windows)]
                     file_preview::Content::Video(video) => {
                         let snap = video.snapshot();
                         json!({
@@ -184,7 +185,7 @@ impl Workspace {
             Ok(Outcome::Background(cx.spawn(async move |this, cx| {
                 let result = task.await;
                 if result.is_ok() {
-                    let _ = this.update(cx, |s, _| s.run_silent(Command::RefreshGit));
+                    let _ = this.update(cx, |s, cx| s.refresh_git_async(cx));
                 }
                 result
             })))

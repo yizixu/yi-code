@@ -1,4 +1,4 @@
-"""在独立 Windows 桌面用临时工作台和模拟 ACP 验收 yi.exe MCP。"""
+"""用临时数据目录和模拟 ACP 验收 yi.exe MCP 的桌面或无窗口宿主。"""
 
 import argparse
 from contextlib import contextmanager
@@ -158,6 +158,69 @@ def log_tail(path):
 
 
 @contextmanager
+def headless_host(app_path, root, env):
+    log_path = root / "app.log"
+    with log_path.open("wb") as log:
+        host = subprocess.Popen([app_path, "--headless"], cwd=root, env=env, stdout=log, stderr=log,
+                                creationflags=subprocess.CREATE_NO_WINDOW)
+
+    def ready():
+        assert host.poll() is None, ("无窗口宿主提前退出", host.returncode)
+        # workspace list 只连接已有宿主，启动期间用 status 探测可能唤醒另一个控制器。
+        probe = subprocess.run([app_path.with_name("yi.exe"), "--json", "workspace", "list"],
+                               cwd=root, env=env, capture_output=True, encoding="utf-8", timeout=10,
+                               creationflags=subprocess.CREATE_NO_WINDOW)
+        return probe.returncode == 0 and any(row["scratch"] for row in json.loads(probe.stdout)["result"])
+
+    try:
+        wait_for(ready, "无窗口宿主 CLI 未就绪")
+        yield
+        assert host.poll() is None, ("无窗口宿主提前退出", host.returncode)
+    except Exception:
+        print(log_tail(log_path), flush=True)
+        raise
+    finally:
+        if host.poll() is None:
+            host.terminate()
+        host.wait(timeout=8)
+
+
+@contextmanager
+def desktop_host(app_path, root, env):
+    from pywinauto import Application
+    import win32con
+    import win32gui
+    from smoke_desktop import release_background_sessions
+
+    app_log = root / "app.log"
+    handle = None
+    with app_log.open("wb") as log:
+        app = subprocess.Popen([app_path], cwd=root, env=env, stdout=log, stderr=log)
+    try:
+        window = Application(backend="uia").connect(process=app.pid, timeout=10).window(
+            title="yi-code · 本地开发工作台")
+        window.wait("exists enabled", timeout=12)
+        handle = window.handle
+        yield
+    except Exception:
+        print(log_tail(app_log), flush=True)
+        raise
+    finally:
+        if handle and win32gui.IsWindow(handle):
+            win32gui.PostMessage(handle, win32con.WM_CLOSE, 0, 0)
+        if handle is None and app.poll() is None:
+            app.terminate()
+        try:
+            app.wait(timeout=12)
+        except subprocess.TimeoutExpired:
+            app.kill()
+            app.wait(timeout=5)
+            raise
+        assert app.returncode == 0, (app.returncode, log_tail(app_log))
+        release_background_sessions(root / "数据", app_log)
+
+
+@contextmanager
 def open_mcp(cli, root, env, workspace, session, server=None):
     mcp_env = {key: value for key, value in env.items() if not key.upper().startswith("YI_CODE_")}
     mcp_env.update(YI_CODE_CLI=str(cli), YI_CODE_DATA_DIR=env["YI_CODE_DATA_DIR"],
@@ -191,14 +254,14 @@ def open_mcp(cli, root, env, workspace, session, server=None):
         assert process.returncode == 0, (process.returncode, log_tail(stderr_path))
 
 
-def check_identity(mcp, yi, workspace, session):
+def check_identity(mcp, yi, workspace, session, headless):
     status = mcp.call("yi_status")
     assert status["identity"] == {"workspace_id": workspace, "session_id": session}, status
-    window = status["status"]
+    host = status["status"]
     current = yi("status")
     for key in ("workspace_id", "session_id", "group_id", "project"):
-        assert window[key] == current[key], status
-    assert window["background"] is False and isinstance(window["busy"], bool), status
+        assert host[key] == current[key], status
+    assert host["background"] is current["background"] is headless and isinstance(host["busy"], bool), status
 
 
 def check_bot_selection(yi, cli, root, env, workspace, fixture):
@@ -210,7 +273,7 @@ def check_bot_selection(yi, cli, root, env, workspace, fixture):
     assert exported.read_bytes() == source.read_bytes()
     bot = yi("bot", "save", "--name", "简报助手", "--agent", "antigravity", "--text", "生成简报",
              "--tools", "memory", "--skills", "briefing")["bot_id"]
-    run = yi("bot", "run", workspace, bot, "--activate")
+    run = yi("bot", "run", workspace, bot)
     slug = run["session_id"]
     assert yi("session", "wait", slug, run["message_id"], "--timeout", "10")["state"] == "completed"
     trace = [json.loads(line) for line in (fixture / f"{slug}.jsonl").read_text(encoding="utf-8").splitlines()]
@@ -235,7 +298,7 @@ def check_bot_selection(yi, cli, root, env, workspace, fixture):
     print("托管 MCP 后台进程、Bot 工具组和技能筛选、技能安装导出卸载通过。", flush=True)
 
 
-def check_sessions(mcp, yi, fixture, workspace, source, scratch):
+def check_sessions(mcp, yi, fixture, workspace, source, scratch, bot, bot_text):
     def reply(receipt, timeout=8):
         result = mcp.call("yi_session_wait", id=receipt["session_id"],
                           message_id=receipt["message_id"], timeout=timeout)
@@ -353,16 +416,51 @@ def check_sessions(mcp, yi, fixture, workspace, source, scratch):
     assert solo["notify_registered"]
     wait_for(lambda: len(notifications()) == 1, "MCP 独立回传未唤醒")
     assert notifications()[0]["tasks"][0]["message_id"] == solo["message_id"]
-    wait_for(lambda: yi("session", "show", source)["status"] == "ready", "回传未结束")
+    wait_for(lambda: yi("session", "show", source)["status"] in ("ready", "unread"), "回传未结束")
     fast = mcp.call("yi_session_create", agent="antigravity", model="deep", text="快速任务", batch="MCP 验收")
     assert reply(fast)["state"] == "completed" and len(notifications()) == 1
+    bot_job = mcp.call("yi_bot_run", id=bot, batch="MCP 验收")
     another = mcp.call("yi_session_send", id=independent, text="另一个任务", batch="MCP 验收")
+    jobs = [fast, bot_job, another]
+    assert len(notifications()) == 1, "收批前已收到批次通知"
     closed = mcp.call("yi_session_batch_close", batch="MCP 验收")
-    assert closed["task_count"] == 2 and closed["notification_id"] == fast["notification_id"] == another["notification_id"]
+    assert closed["closed"] and closed["task_count"] == len(jobs), closed
+    assert all(job["notify_registered"] and job["notification_id"] == closed["notification_id"] for job in jobs), jobs
     wait_for(lambda: len(notifications()) == 2, "MCP 批次未唤醒")
-    assert [row["message_id"] for row in notifications()[1]["tasks"]] == [fast["message_id"], another["message_id"]]
+    wait_for(lambda: yi("session", "show", source)["status"] in ("ready", "unread"), "批次汇总未结束")
+    _, event = notifications()
+    assert event["event_id"] == closed["notification_id"] and event["source_session_id"] == source, event
+    assert event["batch"] == "MCP 验收" and event["event"] == "yi.session.result", event
+    assert [(task["session_id"], task["message_id"], task["state"]) for task in event["tasks"]] == [
+        (job["session_id"], job["message_id"], "completed") for job in jobs
+    ], event
     mcp.rejected("yi_session_batch_close", batch="MCP 验收")
-    print("MCP 单条通知、带配置任务与已有会话混合收批、只唤醒一次通过。", flush=True)
+    for job, text in ((fast, "快速任务"), (bot_job, bot_text)):
+        slug = job["session_id"]
+        assert job["helper_for"] == source and job["side_chat"], job
+        wait_for(lambda: yi("session", "show", slug)["status"] == "archived", f"批次助手未归档 {slug}")
+        saved = reply(job, timeout=0)
+        assert saved["state"] == "completed" and saved["replies"][-1] == "流式后段 · " + text, saved
+        last, = mcp.items("yi_session_read", id=slug, limit=1)
+        assert last["role"] == "assistant" and last["text"].endswith(text), last
+    assert len(notifications()) == 2
+    print("MCP 单条通知、普通助手与 Bot 和已有会话混合收批、单次汇总和归档回读通过。", flush=True)
+
+
+def check_schedule(mcp, workspace):
+    task = mcp.call("yi_schedule_save", name="MCP 定时巡检", every=60, agent="antigravity", text="检查进度")
+    task_id = task["id"]
+    assert task["target"]["workspace_id"] == workspace, task
+    assert not mcp.call("yi_schedule_toggle", id=task_id, enabled=False)["enabled"]
+    assert not mcp.items("yi_schedule_list", enabled=True)
+    receipt = mcp.call("yi_schedule_run", id=task_id)
+    record, = wait_for(lambda: mcp.call("yi_schedule_show", id=task_id)["runs"], "MCP 定时任务未分发")
+    assert record["id"] == receipt["run_id"] and record["status"] == "launched", record
+    result = mcp.call("yi_session_wait", id=record["session_id"], message_id=record["message_id"], timeout=8)
+    assert result["state"] == "completed" and "检查进度" in result["replies"][-1], result
+    assert mcp.call("yi_schedule_delete", id=task_id)["deleted"]
+    assert not mcp.items("yi_schedule_list")
+    print("MCP 定时任务沿用托管会话工作区，暂停、手动执行、结果和删除通过。", flush=True)
 
 
 def check_memory_bot(mcp, workspace, bot, bot_text, source):
@@ -438,14 +536,13 @@ def check_group(mcp, yi, fixture, workspace, scratch, group_id, first, second, o
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--app", type=Path, default=APP, help="启用 acp-smoke 且同目录有 yi.exe 的工作台")
+    parser.add_argument("--headless", action="store_true", help="使用无窗口宿主运行 MCP 验收")
     options = parser.parse_args()
 
-    from pywinauto import Application
-    import win32con
-    import win32gui
-    from smoke_desktop import release_background_sessions, run_isolated
+    if not options.headless:
+        from smoke_desktop import run_isolated
 
-    run_isolated()
+        run_isolated()
     app_path = options.app.resolve(strict=True)
     cli = app_path.with_name("yi.exe").resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="yi-mcp-smoke-") as directory:
@@ -456,6 +553,7 @@ def main():
         settings = {
             "theme": "system", "accent": "violet", "font": "Microsoft YaHei UI", "size": 14,
             "updates": {"channel": "local"},
+            "chat_defaults": {"default_full_access": False},
             "providers": {"codex": False, "antigravity": True, "opencode": False, "codebuddy": False, "pi": False},
             "general": {"desktop_notifications": False, "notification_sound": False},
         }
@@ -476,29 +574,28 @@ def main():
             assert body["ok"] is True, (args, body)
             return body["result"]
 
-        app_log = root / "app.log"
-        handle = None
-        with app_log.open("wb") as log:
-            app = subprocess.Popen([app_path], cwd=root, env=env, stdout=log, stderr=log)
-        try:
-            window = Application(backend="uia").connect(process=app.pid, timeout=10).window(
-                title="yi-code · 本地开发工作台")
-            window.wait("exists enabled", timeout=12)
-            handle = window.handle
+        host = headless_host if options.headless else desktop_host
+        with host(app_path, root, env):
             wait_for(lambda: (process := run("status")).returncode == 0 and
                      not json.loads(process.stdout)["result"]["busy"], "工作台 CLI 未就绪")
+            assert yi("status")["background"] is options.headless
             catalog = yi("catalog")
             assert [row["agent"] for row in catalog["providers"] if row["enabled"]] == ["antigravity"], catalog
             scratch = next(row["id"] for row in catalog["workspaces"] if row["scratch"])
             yi("project", "add", str(project))
             workspace = yi("workspace", "create", str(project), "--name", "MCP 验收")["id"]
-            assert not yi("settings", "set", "default_full_access", "false")["chat_defaults"]["default_full_access"]
+            if not options.headless:
+                assert not yi("settings", "set", "default_full_access", "false")["chat_defaults"]["default_full_access"]
+                main_session = yi("session", "new", workspace, "--agent", "antigravity", "--name", "主标签页",
+                                  "--standalone", "--activate")["session_id"]
+            activate = [] if options.headless else ["--activate"]
             seed = yi("session", "new", workspace, "--agent", "antigravity", "--name", "MCP 发件人",
-                      "--text", "MCP 模拟身份验收", "--activate")
+                      "--text", "MCP 模拟身份验收", *activate)
             source = seed["session_id"]
             seeded = yi("session", "wait", source, seed["message_id"], "--timeout", "8")
             assert seeded["state"] == "completed" and seeded["replies"][-1] == "流式后段 · MCP 模拟身份验收", seeded
-            assert yi("status")["session_id"] == source
+            if not options.headless:
+                assert source != main_session and yi("status")["session_id"] == main_session
             bot_text = "MCP Bot 首条消息"
             bot = yi("bot", "save", "--name", "MCP 模拟 Bot", "--agent", "antigravity", "--text", bot_text)["bot_id"]
             group = yi("group", "create", workspace, "--name", "MCP 验收群", "--agent", "antigravity", "--member", "甲")
@@ -508,7 +605,7 @@ def main():
 
             with open_mcp(cli, root, env, workspace, source) as mcp:
                 mcp.check_tools()
-                check_identity(mcp, yi, workspace, source)
+                check_identity(mcp, yi, workspace, source, options.headless)
                 catalog = mcp.call("yi_catalog")
                 assert catalog == yi("catalog"), catalog
                 assert any(row["id"] == workspace for row in catalog["workspaces"]) and catalog["global_bot_count"] == 1, catalog
@@ -517,8 +614,9 @@ def main():
                 skill = mcp.call("yi_skill_read", name="yi-code")
                 assert skill["name"] == "yi-code" and "yi_session_create" in skill["content"], skill
                 mcp.rejected("yi_skill_read", name="missing-mcp-smoke-skill")
-                check_sessions(mcp, yi, fixture, workspace, source, scratch)
+                check_sessions(mcp, yi, fixture, workspace, source, scratch, bot, bot_text)
                 check_memory_bot(mcp, workspace, bot, bot_text, source)
+                check_schedule(mcp, workspace)
                 listed_groups = {row["group_id"] for row in mcp.items("yi_group_list", workspace=workspace)}
                 assert {group_id, other_group}.issubset(listed_groups), listed_groups
                 created_group = mcp.call(
@@ -547,26 +645,10 @@ def main():
                 yi("group", "delete", managed_group, "--confirm")
 
             with open_mcp(cli, root, env, workspace, first) as mcp:
-                check_identity(mcp, yi, workspace, first)
+                check_identity(mcp, yi, workspace, first, options.headless)
                 check_group(mcp, yi, fixture, workspace, scratch, group_id, first, second, other_group)
             check_bot_selection(yi, cli, root, env, workspace, fixture)
-        except Exception:
-            print(log_tail(app_log), flush=True)
-            raise
-        finally:
-            if handle and win32gui.IsWindow(handle):
-                win32gui.PostMessage(handle, win32con.WM_CLOSE, 0, 0)
-            if handle is None and app.poll() is None:
-                app.terminate()
-            try:
-                app.wait(timeout=12)
-            except subprocess.TimeoutExpired:
-                app.kill()
-                app.wait(timeout=5)
-                raise
-            assert app.returncode == 0, (app.returncode, log_tail(app_log))
-            release_background_sessions(data, app_log)
-    print("MCP 独立桌面验收通过。", flush=True)
+    print("MCP 无窗口验收通过。" if options.headless else "MCP 独立桌面验收通过。", flush=True)
 
 
 if __name__ == "__main__":

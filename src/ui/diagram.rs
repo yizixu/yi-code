@@ -151,7 +151,7 @@ fn is_closed_code_fence(source: &str) -> bool {
     let Some(first) = lines.next() else {
         return false;
     };
-    let Some(last) = lines.last() else {
+    let Some(last) = lines.next_back() else {
         return false;
     };
     let open = strip_blockquote_prefix(first);
@@ -539,7 +539,7 @@ fn render_diagram_block(node: &MarkdownNode, _: &mut Window, cx: &mut App) -> An
                     .spawn(async move { render_mermaid_uncached(&mermaid, dark) })
                     .await;
                 store_rendered(key, rendered);
-                let _ = cx.update(|cx| {
+                cx.update(|cx| {
                     if let Some(global) = cx.try_global::<DiagramNotifierGlobal>() {
                         let entity = global.0.clone();
                         entity.update(cx, |_, cx| cx.notify());

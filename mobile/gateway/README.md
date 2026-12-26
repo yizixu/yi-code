@@ -33,7 +33,7 @@ node gateway/bridge.mjs --yi $yi --all-workspaces --ssh gcp --origin https://dev
 
 电脑上的 `127.0.0.1:8787` 提供业务接口，SSH 将云端回环端口转发到这里。`127.0.0.1:8788` 单独提供本机二维码和授权管理。SSH 隧道断线会自动重连。工作台使用自定义数据目录时，先在启动终端设置同一个 `YI_CODE_DATA_DIR`。
 
-桥接网关在工作台数据目录的 `mobile-authorizations.json` 中保存工作台地址、工作区范围、令牌的 SHA-256 摘要和到期时间。重启时仅恢复地址和授权范围匹配且仍在 8 小时有效期内的授权。一次性二维码仅在内存中保留 2 分钟，网关重启后失效。
+桥接网关在工作台数据目录的 `mobile-authorizations.json` 中保存工作台地址、工作区范围和令牌的 SHA-256 摘要。重启时恢复地址和授权范围匹配的授权，令牌在撤销前持续有效。一次性二维码仅在内存中保留 2 分钟，网关重启后失效。
 
 ## HTTP 接口
 
@@ -43,10 +43,11 @@ node gateway/bridge.mjs --yi $yi --all-workspaces --ssh gcp --origin https://dev
 | --- | --- | --- |
 | `POST /v1/pair` | `{code}` | `200` `{token}`，过期或重复兑换返回 `401` |
 | `GET /v1/providers` | 无 | `200` `[{agent,name,model,effort,speed}]`，三个参数各为 `[{value,title}]` |
-| `GET /v1/workspaces` | 无 | `200` `{projects:[{name,workspaces:[{id,name}]}]}` |
-| `GET /v1/workspaces/:wid` | 无 | `200` `{id,name,project,sessions:[{id,name,agent,status}]}` |
+| `GET /v1/workspaces` | 无 | `200` `{projects:[{name,workspaces:[{id,name,status?}]}]}`，`status` 仅含非零的 `pending`/`running`/`unread` 计数 |
+| `GET /v1/workspaces/:wid` | 无 | `200` `{id,name,project,sessions:[{id,name,agent,status,queued?,updatedAt?,error?}]}` |
 | `GET /v1/workspaces/:wid/archived` | 无 | `200` 同工作区结构，列表仅含已归档会话，协助会话标记 `helper: true` |
 | `POST /v1/workspaces/:wid/sessions/:id/archive` | `{action}`，取 `archive` 或 `restore` | `200` `{id,archived}`，工作台跳过归档时返回 `409` |
+| `POST /v1/workspaces/:wid/sessions/:id/read` | `{}` | `200` `{id,status}`，清除该会话的未读回复状态并同步桌面端 |
 | `GET /v1/workspaces/:wid/sessions/:id` | 无 | `200` `{id,name,agent,status,messages:[{role,text,truncated,timestamp?}]}` |
 | `GET /v1/workspaces/:wid/sessions/:id/config` | 无 | `200` `{id,name,agent,status,version,editable,fields:[{field,current,options:[{value,title}]}]}` |
 | `POST /v1/workspaces/:wid/sessions/:id/config` | `{version,field,value}` 或 `{action:"connect"}` | `200` 最新会话配置，配置冲突返回 `409` |

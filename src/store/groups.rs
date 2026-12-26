@@ -210,7 +210,7 @@ impl Store {
         } else {
             lib.group_selection = None;
         }
-        self.save(lib)
+        self.save_fast(lib)
     }
 
     pub fn save_group(

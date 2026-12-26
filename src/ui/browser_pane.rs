@@ -8,12 +8,93 @@ use std::{
     rc::Rc,
 };
 use url::Url;
+#[cfg(windows)]
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment;
 
 mod capture;
+#[cfg_attr(target_os = "macos", path = "browser_pane/macos.rs")]
 mod native;
 pub(in crate::ui) use capture::merge_composer_text;
-use native::{BrowserShortcut, NativeBrowserEvent, NativeCreateParams, NativeWebView};
+#[cfg(windows)]
+use native::NativeCreateParams;
+use native::NativeWebView;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BrowserShortcut {
+    NewTab,
+    CloseTab,
+    NextTab,
+    PrevTab,
+    FocusAddress,
+    Reload,
+    DevTools,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    ToggleLeftSidebar,
+    ToggleRightSidebarExpand,
+    FocusSearch,
+    OpenNextPending,
+    OpenSettings,
+    SwitchSideTab(u8),
+    CaptureRegion,
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum NativeBrowserEvent {
+    NavigationStarting {
+        tab_id: Uuid,
+        url: String,
+    },
+    SourceChanged {
+        tab_id: Uuid,
+        url: String,
+    },
+    HistoryChanged {
+        tab_id: Uuid,
+        can_go_back: bool,
+        can_go_forward: bool,
+    },
+    NavigationCompleted {
+        tab_id: Uuid,
+        url: String,
+        success: bool,
+        status: i32,
+        can_go_back: bool,
+        can_go_forward: bool,
+    },
+    TitleChanged {
+        tab_id: Uuid,
+        title: String,
+    },
+    NavigationBlocked {
+        tab_id: Uuid,
+        url: String,
+        reason: String,
+    },
+    NewWindowRequested {
+        source_url: String,
+        url: String,
+        is_user_initiated: bool,
+    },
+    CloseRequested {
+        tab_id: Uuid,
+    },
+    ZoomChanged {
+        tab_id: Uuid,
+        zoom: f64,
+    },
+    Shortcut(BrowserShortcut),
+    WebMessage {
+        tab_id: Uuid,
+        message: String,
+    },
+    ProcessFailed {
+        tab_id: Uuid,
+        reason: String,
+    },
+}
+#[cfg(windows)]
 pub(super) use native::{clear_tooltip_cutout, owner_hwnd_raw, update_tooltip_cutout};
 
 const MAX_BROWSER_HISTORY: usize = 16;
@@ -363,13 +444,13 @@ pub(super) fn normalize_address_input(raw: &str) -> Option<String> {
         return Some(parsed.to_string());
     }
 
-    // Windows local absolute path (including Explorer "Copy as path" quoted strings)
+    // Local absolute path, including quoted paths from the file manager.
     let unquoted = trimmed
         .strip_prefix('"')
         .and_then(|s| s.strip_suffix('"'))
         .unwrap_or(trimmed);
     let path_candidate = Path::new(unquoted);
-    if looks_like_windows_path(unquoted)
+    if (looks_like_windows_path(unquoted) || cfg!(unix) && path_candidate.is_absolute())
         && let Ok(url) = Url::from_file_path(dunce::simplified(path_candidate))
     {
         return Some(url.to_string());
@@ -541,6 +622,7 @@ fn browser_theme_rgba(cx: &App) -> (bool, (u8, u8, u8, u8)) {
     )
 }
 
+#[cfg(windows)]
 enum EnvState {
     Uninitialized,
     Initializing,
@@ -766,6 +848,7 @@ pub(super) struct BrowserPane {
     tab_reveal: BrowserTabReveal,
     tab_reveal_epoch: u64,
     profile_dir: PathBuf,
+    #[cfg(windows)]
     env_state: EnvState,
     event_tx: async_channel::Sender<NativeBrowserEvent>,
     event_rx: Option<async_channel::Receiver<NativeBrowserEvent>>,
@@ -833,6 +916,7 @@ impl BrowserPane {
             tab_reveal: BrowserTabReveal::default(),
             tab_reveal_epoch: 0,
             profile_dir,
+            #[cfg(windows)]
             env_state: EnvState::Uninitialized,
             event_tx,
             event_rx: Some(event_rx),
@@ -941,6 +1025,7 @@ impl BrowserPane {
         }
     }
 
+    #[cfg(windows)]
     pub(super) fn notify_parent_window_position_changed(&self) {
         for group in self.groups.values() {
             for tab in &group.tabs {
@@ -1049,6 +1134,7 @@ impl Element for BrowserSurfaceElement {
         window: &mut Window,
         _: &mut App,
     ) -> Self::PrepaintState {
+        #[cfg(windows)]
         self.webview.begin_frame();
         let clip = window.content_mask().bounds;
         if self
@@ -1076,6 +1162,7 @@ impl Element for BrowserSurfaceElement {
         window: &mut Window,
         _: &mut App,
     ) {
+        #[cfg(windows)]
         self.webview.end_frame();
         let active_bounds = hitbox.as_ref().map(|h| h.bounds).unwrap_or(bounds);
         let webview = self.webview.clone();
@@ -1154,8 +1241,7 @@ impl Workspace {
     }
 
     fn sync_browser_service_watcher(&mut self, cx: &mut Context<Self>) {
-        let browser_open =
-            !self.cli_host && self.panels.open && self.active_side_tab() == Some(SideTab::Browser);
+        let browser_open = self.panels.open && self.active_side_tab() == Some(SideTab::Browser);
         if !browser_open {
             self.browser.service_watcher = None;
             return;
@@ -1170,10 +1256,7 @@ impl Workspace {
                     .timer(Duration::from_millis(500))
                     .await;
                 let keep = this.update(cx, |s, cx| {
-                    if s.cli_host
-                        || !s.panels.open
-                        || s.active_side_tab() != Some(SideTab::Browser)
-                    {
+                    if !s.panels.open || s.active_side_tab() != Some(SideTab::Browser) {
                         s.browser.service_watcher = None;
                         return false;
                     }
@@ -1192,9 +1275,6 @@ impl Workspace {
     }
 
     pub(super) fn init_browser_watcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.cli_host {
-            return;
-        }
         let Some(rx) = self.browser.event_rx.take() else {
             return;
         };
@@ -1261,8 +1341,7 @@ impl Workspace {
     }
 
     pub(super) fn browser_surface_allowed(&self, right_progress: f32) -> bool {
-        !self.cli_host
-            && !self.settings.open
+        !self.settings.open
             && self.panels.open
             && right_progress > 0.02
             && self.active_side_tab() == Some(SideTab::Browser)
@@ -1280,9 +1359,6 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.cli_host {
-            return;
-        }
         let scope = self.browser_scope();
         let (active_id, active_url, needs_hydrate) = self
             .browser
@@ -1323,8 +1399,9 @@ impl Workspace {
         }
     }
 
+    #[cfg(windows)]
     fn ensure_browser_environment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.cli_host || !matches!(self.browser.env_state, EnvState::Uninitialized) {
+        if !matches!(self.browser.env_state, EnvState::Uninitialized) {
             return;
         }
         if let Err(err) = native::parent_hwnd_from_window(window) {
@@ -1362,9 +1439,6 @@ impl Workspace {
     }
 
     fn hydrate_active_browser_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.cli_host {
-            return;
-        }
         let scope = self.browser_scope();
         let Some((tab_id, url, zoom)) = self
             .browser
@@ -1379,11 +1453,35 @@ impl Workspace {
             return;
         };
 
+        #[cfg(target_os = "macos")]
+        {
+            let (dark, bg) = browser_theme_rgba(cx);
+            let result = NativeWebView::new(
+                window,
+                tab_id,
+                self.browser.event_tx.clone(),
+                &self.browser.profile_dir,
+            )
+            .and_then(|wv| {
+                wv.set_theme(dark, bg);
+                wv.set_zoom(zoom)?;
+                wv.navigate(&url)?;
+                Ok(wv)
+            });
+            if let Some((_, tab)) = self.browser.find_tab_mut(tab_id) {
+                tab.native = match result {
+                    Ok(wv) => NativeTabSlot::Ready(Rc::new(wv)),
+                    Err(err) => NativeTabSlot::Failed(format!("{err:#}")),
+                };
+            }
+            cx.notify();
+        }
+        #[cfg(windows)]
         match &self.browser.env_state {
             EnvState::Uninitialized => {
                 self.ensure_browser_environment(window, cx);
             }
-            EnvState::Initializing => return,
+            EnvState::Initializing => {}
             EnvState::Failed(err) => {
                 let err = err.clone();
                 if let Some((_, tab)) = self.browser.find_tab_mut(tab_id) {
@@ -1669,6 +1767,7 @@ impl Workspace {
                 self.sidebar_search.focus_handle(cx).focus(window, cx);
                 cx.notify();
             }
+            BrowserShortcut::OpenNextPending => self.open_next_pending(window, cx),
             BrowserShortcut::OpenSettings => {
                 if self.tx.is_some() {
                     self.open_settings_dialog(window, cx);
@@ -2052,6 +2151,7 @@ impl Workspace {
             }
             NativeTabSlot::Failed(_) | NativeTabSlot::Idle => {
                 tab.native = NativeTabSlot::Idle;
+                #[cfg(windows)]
                 if matches!(self.browser.env_state, EnvState::Failed(_)) {
                     self.browser.env_state = EnvState::Uninitialized;
                 }
@@ -2071,11 +2171,11 @@ impl Workspace {
             );
             return;
         }
-        let scope = self.browser_scope();
+        #[cfg(windows)]
         if let Some(tab) = self
             .browser
             .groups
-            .get(&scope)
+            .get(&self.browser_scope())
             .and_then(BrowserGroup::active_tab)
             && let Some(wv) = tab.ready_native()
         {
@@ -2157,7 +2257,7 @@ impl Workspace {
         } else {
             self.push_notice(
                 notices::NoticeLevel::Info,
-                "打开任意网页后即可清空 WebView2 缓存与 Cookie",
+                "打开任意网页后即可清空浏览器缓存与 Cookie",
                 cx,
             );
         }
@@ -2672,8 +2772,6 @@ impl Workspace {
             .flex_shrink_0()
             .gap_1p5()
             .px_3()
-            .rounded_t(PANE_RADIUS - px(1.))
-            .bg(cx.theme().secondary)
             .border_b_1()
             .border_color(surfaces.line)
             .on_children_prepainted(cx.processor(move |s, _, window, cx| {
@@ -3156,6 +3254,7 @@ impl Workspace {
             return container.child(self.browser_start_page(detected_services, surfaces, cx));
         }
 
+        #[cfg(windows)]
         if let EnvState::Failed(err) = &self.browser.env_state {
             return container.child(self.browser_error_view(err, &tab.url, surfaces, cx));
         }
@@ -3503,7 +3602,10 @@ impl Workspace {
         surfaces: &Surfaces,
         cx: &mut Context<Self>,
     ) -> Div {
+        #[cfg(windows)]
         let missing_runtime = native::webview2_runtime_version().is_none();
+        #[cfg(target_os = "macos")]
+        let missing_runtime = false;
         let ext_url = url.to_owned();
         col()
             .flex_1()
