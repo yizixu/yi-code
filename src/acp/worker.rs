@@ -1,17 +1,19 @@
-use super::{ChatHost, Connection, Conversation, Event, Input};
+#[cfg(test)]
+use super::Input;
+use super::{ChatHost, Connection, Conversation, Event};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::{
-    path::PathBuf,
-    process::Stdio,
-    sync::mpsc,
-    time::{Duration, Instant},
-};
+use std::{path::PathBuf, process::Stdio, time::Duration};
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 use yi_code::cli::ipc::{self, ClientStream};
-pub use yi_session::worker::{Delivery, Posted, Record};
-use yi_session::worker::{Request, Worker, read, relay, write};
+#[cfg(test)]
+use yi_session::worker::Request;
+use yi_session::worker::{Worker, read, relay, write};
+use yi_session::{
+    Session,
+    worker::{Delivery, Record},
+};
 
 const WORKER_FLAG: &str = "--session-worker";
 const START_TIMEOUT: Duration = Duration::from_secs(10);
@@ -44,91 +46,49 @@ struct Open {
     state_path: PathBuf,
 }
 
-pub struct Client {
-    pub id: Uuid,
-    requests: async_channel::Sender<Request>,
-    detached: mpsc::Receiver<()>,
+pub fn open(
+    task: Conversation,
+    directory: PathBuf,
+    host: Option<ChatHost>,
+    state_path: PathBuf,
+    resume: Option<Uuid>,
+) -> Result<(Session, async_channel::Receiver<Delivery>)> {
+    let id = resume.unwrap_or_else(Uuid::new_v4);
+    let (session, inbox, ack) = Session::connected(id);
+    let (events, output) = async_channel::unbounded();
+    std::thread::Builder::new()
+        .name("session-client".into())
+        .spawn(move || {
+            let result = runtime().and_then(|rt| {
+                rt.block_on(async {
+                    let open = resume.is_none().then_some(Open {
+                        task,
+                        directory,
+                        host,
+                        state_path,
+                    });
+                    let client = timeout(START_TIMEOUT, connect(id, open))
+                        .await
+                        .context("连接后台会话超时")??;
+                    relay(client, inbox, &events, ack).await
+                })
+            });
+            if let Err(error) = result {
+                let _ = events.try_send(Delivery {
+                    previous: false,
+                    record: Record::Event(Event::Disconnected(format!(
+                        "后台会话连接失败：{error:#}"
+                    ))),
+                });
+            }
+        })?;
+    Ok((session, output))
 }
 
-impl Client {
-    pub fn open(
-        task: Conversation,
-        directory: PathBuf,
-        host: Option<ChatHost>,
-        state_path: PathBuf,
-        resume: Option<Uuid>,
-    ) -> Result<(Self, async_channel::Receiver<Delivery>)> {
-        let id = resume.unwrap_or_else(Uuid::new_v4);
-        let (requests, inbox) = async_channel::unbounded();
-        let (events, output) = async_channel::unbounded();
-        let (ack, detached) = mpsc::channel();
-        std::thread::Builder::new()
-            .name("session-client".into())
-            .spawn(move || {
-                let result = runtime().and_then(|rt| {
-                    rt.block_on(async {
-                        let open = resume.is_none().then_some(Open {
-                            task,
-                            directory,
-                            host,
-                            state_path,
-                        });
-                        let client = timeout(START_TIMEOUT, connect(id, open))
-                            .await
-                            .context("连接后台会话超时")??;
-                        relay(client, inbox, &events, ack).await
-                    })
-                });
-                if let Err(error) = result {
-                    let _ = events.try_send(Delivery {
-                        previous: false,
-                        record: Record::Event(Event::Disconnected(format!(
-                            "后台会话连接失败：{error:#}"
-                        ))),
-                    });
-                }
-            })?;
-        Ok((
-            Self {
-                id,
-                requests,
-                detached,
-            },
-            output,
-        ))
-    }
-
-    pub fn send(&self, input: Input, posted: Option<Posted>) -> bool {
-        self.requests
-            .try_send(Request::Send(input, posted.map(Box::new)))
-            .is_ok()
-    }
-
-    pub fn detach(&self, park: bool) {
-        let _ = self
-            .requests
-            .try_send(if park { Request::Park } else { Request::Detach });
-    }
-
-    pub fn wait_detached(&self, deadline: Instant) -> bool {
-        self.detached
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .is_ok()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_client() -> (Self, TestInbox) {
-        let (requests, inbox) = async_channel::unbounded();
-        let (_ack, detached) = mpsc::channel();
-        (
-            Self {
-                id: Uuid::new_v4(),
-                requests,
-                detached,
-            },
-            TestInbox(inbox),
-        )
-    }
+#[cfg(test)]
+pub(crate) fn test_session() -> (Session, TestInbox) {
+    let (session, inbox, _) = Session::connected(Uuid::new_v4());
+    (session, TestInbox(inbox))
 }
 
 #[cfg(test)]

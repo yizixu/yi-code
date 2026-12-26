@@ -1,12 +1,20 @@
 use super::*;
-use crate::question::{AnswerValue, FieldKind, OtherOption, QuestionField};
+use crate::question::{AnswerValue, FieldKind, QuestionField};
 use gpui::{
     base::{Tab as BaseTab, Tabs as BaseTabs},
     component::{checkbox::Checkbox, radio::Radio},
 };
 
-pub(super) struct QuestionCard {
-    pub(super) token: Uuid,
+#[derive(Clone, Copy)]
+pub(in crate::ui) enum QuestionAction {
+    Tab(usize),
+    Select(usize, usize),
+    Submit,
+    Decline,
+}
+
+pub(in crate::ui) struct QuestionCard {
+    pub(in crate::ui) token: Uuid,
     question: Arc<Question>,
     fields: Vec<FieldState>,
     active: usize,
@@ -21,11 +29,11 @@ struct FieldState {
 }
 
 impl QuestionCard {
-    pub(super) fn new(
+    pub(in crate::ui) fn new<T: 'static>(
         token: Uuid,
         question: Arc<Question>,
         w: &mut Window,
-        cx: &mut Context<Workspace>,
+        cx: &mut Context<T>,
     ) -> Self {
         let fields = question
             .fields
@@ -104,7 +112,7 @@ impl QuestionCard {
         }
     }
 
-    pub(super) fn set_active(&mut self, index: usize, cx: &mut Context<Workspace>) {
+    fn set_active<T: 'static>(&mut self, index: usize, cx: &mut Context<T>) {
         if let Some(clamped) = clamp_active_index(index, self.question.fields.len())
             && self.active != clamped
         {
@@ -114,12 +122,12 @@ impl QuestionCard {
         }
     }
 
-    pub(super) fn select(
+    pub(super) fn select<T: 'static>(
         &mut self,
         index: usize,
         option: usize,
         w: &mut Window,
-        cx: &mut Context<Workspace>,
+        cx: &mut Context<T>,
     ) {
         let field = &self.question.fields[index];
         let state = &mut self.fields[index];
@@ -148,7 +156,22 @@ impl QuestionCard {
         cx.notify();
     }
 
-    pub(super) fn answer(&mut self, cx: &mut Context<Workspace>) -> Option<Answer> {
+    pub(in crate::ui) fn handle<T: 'static>(
+        &mut self,
+        action: QuestionAction,
+        w: &mut Window,
+        cx: &mut Context<T>,
+    ) -> Option<Answer> {
+        match action {
+            QuestionAction::Tab(index) => self.set_active(index, cx),
+            QuestionAction::Select(index, option) => self.select(index, option, w, cx),
+            QuestionAction::Submit => return self.answer(cx),
+            QuestionAction::Decline => return Some(Answer::Decline),
+        }
+        None
+    }
+
+    fn answer<T: 'static>(&mut self, cx: &mut Context<T>) -> Option<Answer> {
         let mut content = Vec::new();
         let mut first_error = None;
         for (index, (field, state)) in self
@@ -159,10 +182,6 @@ impl QuestionCard {
             .enumerate()
         {
             state.error = match state.answer(field, cx) {
-                Ok(_) if !state.is_answered(field, cx) => {
-                    first_error.get_or_insert(index);
-                    Some(state.missing_answer_error(field).to_owned())
-                }
                 Ok(values) => {
                     content.extend(values);
                     None
@@ -185,10 +204,6 @@ impl QuestionCard {
 
 fn clamp_active_index(index: usize, count: usize) -> Option<usize> {
     (count > 0).then(|| index.min(count - 1))
-}
-
-fn can_submit_question(answered_count: usize, total: usize) -> bool {
-    answered_count == total
 }
 
 fn tab_label_fallback(label: &str, index: usize) -> String {
@@ -239,14 +254,6 @@ impl FieldState {
         }
     }
 
-    fn missing_answer_error(&self, field: &QuestionField) -> &'static str {
-        if self.input.is_some() && !matches!(field.kind, FieldKind::Choice { .. }) {
-            "请输入答案"
-        } else {
-            "请选择答案"
-        }
-    }
-
     fn answer(
         &self,
         field: &QuestionField,
@@ -259,176 +266,76 @@ impl FieldState {
                 .read(cx)
                 .value()
         };
-        let build_other_answer = |other: &OtherOption| -> Result<(String, AnswerValue), String> {
-            let value = input();
-            let trimmed = value.trim();
-            if trimmed.is_empty() {
-                return Err("请输入其他答案".into());
-            }
-            let count = trimmed.chars().count() as u64;
-            check_range(
-                count,
-                other.min.map(u64::from),
-                other.max.map(u64::from),
-                "字符数",
-            )?;
-            Ok(match &other.field_id {
-                Some(field_id) => (field_id.clone(), AnswerValue::Text(trimmed.to_owned())),
-                None => (field.id.clone(), AnswerValue::Note(trimmed.to_owned())),
-            })
-        };
-        let entries = match &field.kind {
+        use serde_json::json;
+        let mut custom = None;
+        let value = match &field.kind {
             FieldKind::Choice {
                 options,
-                multiple: true,
+                multiple,
                 other,
-                min,
-                max,
                 ..
             } => {
-                let other_index = options.len();
-                let other_selected = other.is_some() && self.selected.contains(&other_index);
-                let selected_values: Vec<String> = options
+                if other.is_some() && self.selected.contains(&options.len()) {
+                    custom = Some(json!(input().as_str()));
+                }
+                let mut selected = self
+                    .selected
                     .iter()
-                    .enumerate()
-                    .filter(|(index, _)| self.selected.contains(index))
-                    .map(|(_, option)| option.value.clone())
-                    .collect();
-                let other_entry = if let (true, Some(other)) = (other_selected, other) {
-                    Some(build_other_answer(other)?)
+                    .filter_map(|&index| options.get(index))
+                    .map(|option| option.value.as_str());
+                if *multiple {
+                    Some(json!(selected.collect::<Vec<_>>()))
                 } else {
-                    None
-                };
-                let count = (selected_values.len() + usize::from(other_entry.is_some())) as u64;
-                if count == 0 && !field.required {
-                    return Ok(Vec::new());
-                }
-                if let Some(min) = min.filter(|&min| count < min) {
-                    return Err(format!("请至少选择 {min} 项"));
-                }
-                if let Some(max) = max.filter(|&max| count > max) {
-                    return Err(format!("最多可选择 {max} 项"));
-                }
-                let mut entries = Vec::new();
-                if !selected_values.is_empty() {
-                    entries.push((field.id.clone(), AnswerValue::Many(selected_values)));
-                }
-                if let Some(entry) = other_entry {
-                    entries.push(entry);
-                }
-                entries
-            }
-            FieldKind::Choice { options, other, .. } => match self.selected.first().copied() {
-                Some(index) if index == options.len() => {
-                    if let Some(other) = other {
-                        vec![build_other_answer(other)?]
-                    } else {
-                        Vec::new()
-                    }
-                }
-                Some(index) => vec![(
-                    field.id.clone(),
-                    AnswerValue::Text(options[index].value.clone()),
-                )],
-                None => Vec::new(),
-            },
-            FieldKind::Text { min, max, note, .. } => {
-                let value = input();
-                if value.is_empty() || (*note && value.trim().is_empty()) {
-                    Vec::new()
-                } else {
-                    let count = value.chars().count() as u64;
-                    check_range(count, min.map(u64::from), max.map(u64::from), "字符数")?;
-                    let answer = if *note {
-                        AnswerValue::Note(value.trim().into())
-                    } else {
-                        AnswerValue::Text(value.to_string())
-                    };
-                    vec![(field.id.clone(), answer)]
+                    selected.next().map(|value| json!(value))
                 }
             }
-            FieldKind::Integer { min, max, .. } => {
-                let value = input();
-                if value.trim().is_empty() {
-                    Vec::new()
-                } else {
-                    let integer = value
-                        .trim()
-                        .parse::<i64>()
-                        .map_err(|_| "请输入有效的整数")?;
-                    check_range(integer, *min, *max, "数值")?;
-                    vec![(field.id.clone(), AnswerValue::Integer(integer))]
-                }
+            FieldKind::Text { .. } => Some(json!(input().as_str())),
+            FieldKind::Integer { .. } | FieldKind::Number { .. } if input().trim().is_empty() => {
+                None
             }
-            FieldKind::Number { min, max, .. } => {
-                let value = input();
-                if value.trim().is_empty() {
-                    Vec::new()
-                } else {
-                    let number = value
-                        .trim()
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|n| n.is_finite())
-                        .ok_or("请输入有效的数字")?;
-                    check_range(number, *min, *max, "数值")?;
-                    vec![(field.id.clone(), AnswerValue::Number(number))]
-                }
-            }
-            FieldKind::Toggle { .. } => self
-                .selected
-                .first()
-                .map(|value| (field.id.clone(), AnswerValue::Bool(*value == 0)))
-                .into_iter()
-                .collect(),
+            FieldKind::Integer { .. } => Some(json!(
+                input()
+                    .trim()
+                    .parse::<i64>()
+                    .map_err(|_| "请输入有效的整数")?
+            )),
+            FieldKind::Number { .. } => Some(json!(
+                input()
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|value| value.is_finite())
+                    .ok_or("请输入有效的数字")?
+            )),
+            FieldKind::Toggle { .. } => self.selected.first().map(|&index| json!(index == 0)),
         };
-        if entries.is_empty() && field.required {
-            return Err(self.missing_answer_error(field).into());
-        }
-        Ok(entries)
+        field
+            .answer_from_json(value.as_ref(), custom.as_ref())
+            .map_err(|error| error.to_string())
     }
 }
 
-fn check_range<T: PartialOrd + std::fmt::Display>(
-    value: T,
-    min: Option<T>,
-    max: Option<T>,
-    label: &str,
-) -> Result<(), String> {
-    if let Some(min) = min.filter(|min| &value < min) {
-        return Err(format!("{label}不能小于 {min}"));
-    }
-    if let Some(max) = max.filter(|max| &value > max) {
-        return Err(format!("{label}不能大于 {max}"));
-    }
-    Ok(())
-}
-
-impl Workspace {
-    pub(super) fn question_card(
+impl QuestionCard {
+    pub(in crate::ui) fn panel<T: 'static>(
         &self,
-        card: &QuestionCard,
-        chat: &Chat,
-        task: &Conversation,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
+        pending: usize,
+        disabled: bool,
+        surfaces: &Surfaces,
+        cx: &Context<T>,
+        on_action: impl Fn(&mut T, QuestionAction, &mut Window, &mut Context<T>) + Clone + 'static,
+    ) -> AnyElement {
+        let card = self;
         let theme = cx.theme();
-        let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
-        let answer = |skip| {
-            Click::Chat(ChatAction::SubmitAnswer(
-                task.slug.clone(),
-                chat.generation,
-                card.token,
-                skip,
-            ))
-        };
-        let select_tab = |index| {
-            Click::Chat(ChatAction::SelectQuestionTab(
-                task.slug.clone(),
-                chat.generation,
-                card.token,
-                index,
-            ))
+        let button = |id: &'static str, label: &'static str, action| {
+            let on_action = on_action.clone();
+            Button::new(id)
+                .label(label)
+                .h(px(ACTION_HEIGHT))
+                .px_4()
+                .rounded(px(8.))
+                .font_weight(FontWeight::MEDIUM)
+                .disabled(disabled)
+                .on_click(cx.listener(move |s, _, w, cx| on_action(s, action, w, cx)))
         };
         let title = if card.question.source.is_empty() {
             "智能体提问".to_owned()
@@ -437,14 +344,15 @@ impl Workspace {
         };
         let total = card.question.fields.len();
         let active = clamp_active_index(card.active, total).unwrap_or(0);
-        let answered_count = card
-            .question
-            .fields
-            .iter()
-            .zip(&card.fields)
-            .filter(|(field, state)| state.is_answered(field, cx))
-            .count();
-        let can_submit = can_submit_question(answered_count, total);
+        let mut answered_count = 0;
+        let mut can_submit = true;
+        for (field, state) in card.question.fields.iter().zip(&card.fields) {
+            if state.is_answered(field, cx) {
+                answered_count += 1;
+            } else if field.required {
+                can_submit = false;
+            }
+        }
         let hover_bg = surfaces.over;
         let hover_fg = theme.foreground;
 
@@ -519,7 +427,7 @@ impl Workspace {
                                     })
                                     .child(format!("{}", index + 1))
                             };
-                            let tab_action = select_tab(index);
+                            let on_action = on_action.clone();
                             BaseTab::new(("question-tab", index))
                                 .selected(is_active)
                                 .set_position(index + 1, total)
@@ -568,7 +476,7 @@ impl Workspace {
                                         .hover(move |style| style.bg(hover_bg).text_color(hover_fg))
                                 })
                                 .on_click(cx.listener(move |s, _, w, cx| {
-                                    s.click(tab_action.clone(), w, cx)
+                                    on_action(s, QuestionAction::Tab(index), w, cx)
                                 }))
                                 .child(badge)
                                 .child(
@@ -632,7 +540,14 @@ impl Workspace {
                             .text_color(theme.muted_foreground),
                     )
                 })
-                .child(self.question_field(card, chat, task, active, field, state, cx))
+                .child(Self::question_field(
+                    active,
+                    field,
+                    state,
+                    disabled,
+                    cx,
+                    on_action.clone(),
+                ))
                 .when_some(state.error.clone(), |d, error| {
                     d.child(
                         label("question-error", error)
@@ -649,27 +564,13 @@ impl Workspace {
         let footer = if total > 1 {
             let has_prev = active > 0;
             let has_next = active + 1 < total;
-            let next_btn = self.button(
-                "next-question",
-                "下一题",
-                select_tab(active + 1),
-                self.is_processing(),
-                cx,
-            );
+            let next_btn = button("next-question", "下一题", QuestionAction::Tab(active + 1));
             let next_btn = if can_submit {
                 next_btn.ghost()
             } else {
                 next_btn.primary()
             };
-            let submit_btn = self
-                .button(
-                    "submit-answer",
-                    "提交答案",
-                    answer(false),
-                    self.is_processing(),
-                    cx,
-                )
-                .primary();
+            let submit_btn = button("submit-answer", "提交答案", QuestionAction::Submit).primary();
             panel_footer()
                 .child(
                     hint(
@@ -685,26 +586,10 @@ impl Workspace {
                     .flex_1()
                     .min_w_0(),
                 )
-                .child(
-                    self.button(
-                        "skip-question",
-                        "跳过",
-                        answer(true),
-                        self.is_processing(),
-                        cx,
-                    )
-                    .ghost(),
-                )
+                .child(button("skip-question", "跳过", QuestionAction::Decline).ghost())
                 .when(has_prev, |d| {
                     d.child(
-                        self.button(
-                            "prev-question",
-                            "上一题",
-                            select_tab(active - 1),
-                            self.is_processing(),
-                            cx,
-                        )
-                        .ghost(),
+                        button("prev-question", "上一题", QuestionAction::Tab(active - 1)).ghost(),
                     )
                 })
                 .when(has_next, |d| d.child(next_btn))
@@ -712,33 +597,15 @@ impl Workspace {
         } else {
             panel_footer()
                 .justify_end()
-                .child(
-                    self.button(
-                        "skip-question",
-                        "跳过",
-                        answer(true),
-                        self.is_processing(),
-                        cx,
-                    )
-                    .ghost(),
-                )
+                .child(button("skip-question", "跳过", QuestionAction::Decline).ghost())
                 .when(can_submit, |d| {
-                    d.child(
-                        self.button(
-                            "submit-answer",
-                            "提交答案",
-                            answer(false),
-                            self.is_processing(),
-                            cx,
-                        )
-                        .primary(),
-                    )
+                    d.child(button("submit-answer", "提交答案", QuestionAction::Submit).primary())
                 })
         };
 
         let dark = cx.theme().is_dark();
-        let base_border = composer_glass_border(&surfaces, theme.ring, 0., dark);
-        let card_panel = composer_panel(&surfaces, cx)
+        let base_border = composer_glass_border(surfaces, theme.ring, 0., dark);
+        let card_panel = composer_panel(surfaces, cx)
             .id(SharedString::from(format!("question-{}", card.token)))
             .role(Role::Group)
             .aria_label(title.clone())
@@ -755,11 +622,8 @@ impl Workspace {
                             .truncate()
                             .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
                     })
-                    .when(chat.core.questions().len() > 1, |d| {
-                        d.child(hint(
-                            format!("{} 组待回答", chat.core.questions().len()),
-                            cx,
-                        ))
+                    .when(pending > 1, |d| {
+                        d.child(hint(format!("{} 组待回答", pending), cx))
                     }),
             )
             .when(total > 0 && !card.question.message.is_empty(), |d| {
@@ -798,36 +662,29 @@ impl Workspace {
             )),
             SharedString::from(format!("question-enter-{}", card.token)),
         )
+        .into_any_element()
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn question_field(
-        &self,
-        card: &QuestionCard,
-        chat: &Chat,
-        task: &Conversation,
+    fn question_field<T: 'static>(
         index: usize,
         field: &QuestionField,
         state: &FieldState,
-        cx: &Context<Self>,
+        disabled: bool,
+        cx: &Context<T>,
+        on_action: impl Fn(&mut T, QuestionAction, &mut Window, &mut Context<T>) + Clone + 'static,
     ) -> Div {
         let theme = cx.theme();
         let input = |name: String| {
             Input::new(state.input.as_ref().expect("question input"))
                 .aria_label(name)
-                .disabled(self.is_processing())
+                .disabled(disabled)
         };
         let choice = |option, title: String, description: Option<&str>, multiple| {
             let selected = state.selected.contains(&option);
-            let action = ChatAction::SelectAnswer(
-                task.slug.clone(),
-                chat.generation,
-                card.token,
-                index,
-                option,
-            );
-            let on_change =
-                cx.listener(move |s, _: &bool, w, cx| s.chat_action(action.clone(), w, cx));
+            let on_action = on_action.clone();
+            let on_change = cx.listener(move |s, _: &bool, w, cx| {
+                on_action(s, QuestionAction::Select(index, option), w, cx);
+            });
             let body = col()
                 .gap_0p5()
                 .min_w_0()
@@ -856,7 +713,7 @@ impl Workspace {
                     .checked(selected)
                     .accessibility_label(title)
                     .on_change(on_change)
-                    .disabled(self.is_processing())
+                    .disabled(disabled)
                     .w_full()
                     .min_h(px(34.))
                     .px_2()
@@ -872,7 +729,7 @@ impl Workspace {
                     .checked(selected)
                     .accessibility_label(title)
                     .on_change(on_change)
-                    .disabled(self.is_processing())
+                    .disabled(disabled)
                     .w_full()
                     .min_h(px(34.))
                     .px_2()
@@ -946,7 +803,7 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::{can_submit_question, clamp_active_index, tab_label_fallback};
+    use super::{clamp_active_index, tab_label_fallback};
 
     #[test]
     fn clamp_active_index_bounds() {
@@ -954,16 +811,6 @@ mod tests {
         assert_eq!(clamp_active_index(0, 3), Some(0));
         assert_eq!(clamp_active_index(2, 3), Some(2));
         assert_eq!(clamp_active_index(5, 3), Some(2));
-    }
-
-    #[test]
-    fn can_submit_only_when_all_questions_answered() {
-        assert!(can_submit_question(0, 0));
-        assert!(!can_submit_question(0, 1));
-        assert!(can_submit_question(1, 1));
-        assert!(!can_submit_question(0, 2));
-        assert!(!can_submit_question(1, 2));
-        assert!(can_submit_question(2, 2));
     }
 
     #[test]

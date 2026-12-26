@@ -1,9 +1,21 @@
 use super::*;
+use crate::collaboration::{self as shared, CallbackSession, Notification, SessionState};
 use anyhow::{Result, anyhow};
 
 impl Chat {
+    fn collaboration_state(&self) -> SessionState<'_> {
+        SessionState {
+            core: Some(&self.core),
+            active_turn: self.active_turn.is_some(),
+            configuring: self.cli_job.is_some(),
+            has_error: self.error.is_some(),
+            helper_finished: self.helper_finished,
+            ..Default::default()
+        }
+    }
+
     pub(super) fn can_receive_notification(&self) -> bool {
-        self.core.can_receive_notification() && self.active_turn.is_none() && self.cli_job.is_none()
+        self.collaboration_state().notification() == Some(Notification::Resume)
     }
 }
 
@@ -20,6 +32,18 @@ impl Chats {
 }
 
 impl Workspace {
+    pub(super) fn collaboration_state(&self, slug: &str) -> SessionState<'_> {
+        SessionState {
+            rejoining: self.ui_state.background_sessions.contains_key(slug),
+            ..self
+                .chats
+                .tasks
+                .get(slug)
+                .map(Chat::collaboration_state)
+                .unwrap_or_default()
+        }
+    }
+
     pub(in crate::ui) fn resume_pending_dispatches(
         &mut self,
         w: &mut Window,
@@ -28,21 +52,12 @@ impl Workspace {
         let Ok(queues) = &self.chats.queues else {
             return;
         };
-        let pending: Vec<_> =
-            queues
-                .pending_callbacks()
-                .filter(|task| task.should_resume(queues))
-                .map(|task| &task.session_id)
-                .filter(|target| {
-                    !self.ui_state.background_sessions.contains_key(*target)
-                        && self.view.library.session_workspace(target).is_some_and(
-                            |(_, _, session)| {
-                                !session.archived && self.settings.can_use_provider(session.agent)
-                            },
-                        )
-                })
-                .cloned()
-                .collect();
+        let pending = shared::pending_dispatches(
+            queues,
+            &self.view.library,
+            |agent| self.settings.can_use_provider(agent),
+            |slug| self.collaboration_state(slug),
+        );
         for target in pending {
             self.resume_cli_queue(&target, w, cx);
         }
@@ -52,31 +67,22 @@ impl Workspace {
         let Ok(queues) = &mut self.chats.queues else {
             return Ok(());
         };
-        let results = queues
-            .pending_callbacks()
-            .filter(|task| {
-                !self
-                    .ui_state
-                    .background_sessions
-                    .contains_key(&task.session_id)
-            })
-            .filter_map(|task| {
-                let result = match self.chats.tasks.get_mut(&task.session_id) {
-                    Some(chat) => {
-                        let model = chat.models.as_ref().map(|m| m.current_name());
-                        let startup_error = if chat.cli_job.is_none() {
-                            chat.error.as_deref()
-                        } else {
-                            None
-                        };
-                        task.completion(queues, Some(&mut chat.core), model, startup_error)
-                    }
-                    None => task.completion(queues, None, None, None),
-                };
-                result.map(|result| (task.message_id, result))
-            })
-            .collect();
-        queues.complete_callbacks(results)
+        shared::save_callback_results(
+            queues,
+            &self.ui_state.background_sessions,
+            &mut self.chats.tasks,
+            |chat| {
+                Some(CallbackSession {
+                    core: &mut chat.core,
+                    model: chat.models.as_ref().map(|m| m.current_name()),
+                    startup_error: if chat.cli_job.is_none() {
+                        chat.error.as_deref()
+                    } else {
+                        None
+                    },
+                })
+            },
+        )
     }
 
     pub(in crate::ui) fn drive_notifications(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -107,21 +113,16 @@ impl Workspace {
         let Ok(queues) = &self.chats.queues else {
             return;
         };
-        for source in queues.ready_notifications() {
-            let Some((_, _, task)) = self.view.library.session_workspace(&source) else {
-                continue;
-            };
-            if !task.is_open()
-                || !self.settings.can_use_provider(task.agent)
-                || self.ui_state.background_sessions.contains_key(&source)
-            {
-                continue;
-            }
-            let chat = self.chats.tasks.get(&source);
-            if chat.is_none_or(|chat| chat.core.phase == Phase::Offline && chat.error.is_none()) {
-                self.open_chat(&source, w, cx);
-            } else if chat.is_some_and(Chat::can_receive_notification) {
-                self.resume_cli_queue(&source, w, cx);
+        let notifications = shared::notifications(
+            queues,
+            &self.view.library,
+            |agent| self.settings.can_use_provider(agent),
+            |slug| self.collaboration_state(slug),
+        );
+        for (source, action) in notifications {
+            match action {
+                Notification::Open => self.open_chat(&source, w, cx),
+                Notification::Resume => self.resume_cli_queue(&source, w, cx),
             }
         }
     }

@@ -1,20 +1,130 @@
 use super::{Delivery, Record};
+use crate::question::Question;
 use crate::{Event, Phase, ReplyOutcome, Session};
 use agent_client_protocol::v1::schema::{ContentBlock, MessageId, SessionUpdate};
-use std::mem;
+use std::{mem, sync::Arc};
 
-/// Collects worker replies for one session. Live input goes through [Session::submit].
+/// State changes that need a frontend reaction in addition to rendering the record.
+pub enum Effect {
+    None,
+    Permission,
+    Question(Arc<Question>),
+    Steer(SteerOutcome),
+    Finished(ReplyOutcome),
+}
+
+pub enum SteerOutcome {
+    Accepted,
+    Cancelled,
+    Rejected(String),
+}
+
+impl Session {
+    pub fn delivery_phase(&self, delivery: &Delivery) -> &Phase {
+        if delivery.previous {
+            &self.replay_phase
+        } else {
+            &self.phase
+        }
+    }
+
+    /// Use the host's existing transcript for receipts. No second copy of the stream is needed.
+    pub fn apply<'a>(
+        &mut self,
+        delivery: &Delivery,
+        replies: impl DoubleEndedIterator<Item = &'a str> + Clone,
+    ) -> Effect {
+        if !delivery.previous {
+            return self.apply_record(&delivery.record, replies);
+        }
+        // Completed turns must never surface historical approvals or questions as pending.
+        if matches!(
+            delivery.record,
+            Record::Event(Event::Permission(..) | Event::Question(..))
+        ) {
+            return Effect::None;
+        }
+        // Historical turns have a private phase. Never make a replaying session sendable.
+        self.phase = mem::take(&mut self.replay_phase);
+        let effect = self.apply_record(&delivery.record, replies);
+        self.replay_phase = mem::replace(&mut self.phase, Phase::Connecting);
+        effect
+    }
+
+    fn apply_record<'a>(
+        &mut self,
+        record: &Record,
+        replies: impl DoubleEndedIterator<Item = &'a str> + Clone,
+    ) -> Effect {
+        match record {
+            Record::Posted(post) => {
+                if post.steer.is_none() {
+                    self.phase = Phase::Prompting;
+                }
+                if self.phase.is_running()
+                    && let Some(id) = post.message
+                {
+                    self.record_message(id, post.steer);
+                }
+            }
+            Record::Cancelling if self.phase == Phase::Prompting => self.cancelling(),
+            Record::Idle | Record::Event(Event::Ready(..)) => self.phase = Phase::Idle,
+            Record::Event(Event::SteerResult(entry, result)) => {
+                let outcome = match result {
+                    Ok(()) => SteerOutcome::Accepted,
+                    Err(error) if self.phase == Phase::Cancelling || error == "本轮已取消" => {
+                        SteerOutcome::Cancelled
+                    }
+                    Err(error) => {
+                        self.replies.confirm_steer(*entry, Some(error));
+                        return Effect::Steer(SteerOutcome::Rejected(error.clone()));
+                    }
+                };
+                self.replies.confirm_steer(*entry, None);
+                return Effect::Steer(outcome);
+            }
+            Record::Event(Event::Permission(token, request)) => {
+                if self.request_permission(*token, request.clone()) {
+                    return Effect::Permission;
+                }
+            }
+            Record::Event(Event::PermissionClosed(token)) => self.close_permission(*token),
+            Record::Event(Event::Question(token, question)) => {
+                if let Some(question) = self.ask(*token, question.clone()) {
+                    return Effect::Question(question);
+                }
+            }
+            Record::Event(Event::QuestionClosed(token)) => self.close_question(*token),
+            Record::Finished(event, _) | Record::Event(event) => {
+                let outcome = match event {
+                    Event::End(reason) if self.phase.is_running() => {
+                        let last = replies.clone().rfind(|text| !text.trim().is_empty());
+                        ReplyOutcome::from_stop(*reason, self.phase == Phase::Cancelling, last)
+                    }
+                    Event::PromptError(error) => ReplyOutcome::Failed(error.clone()),
+                    Event::Disconnected(error) => ReplyOutcome::Disconnected(error.clone()),
+                    _ => return Effect::None,
+                };
+                self.finish(replies, outcome.clone());
+                return Effect::Finished(outcome);
+            }
+            Record::Cancelling | Record::Detached => {}
+        }
+        Effect::None
+    }
+}
+
+/// Text-only hosts can collect replies here instead of maintaining a rich transcript.
 #[derive(Default)]
 pub struct Turn {
     pub last_error: Option<String>,
     pub finished: Option<(ReplyOutcome, Vec<String>)>,
-    replay_phase: Phase,
     replies: Vec<(Option<MessageId>, String)>,
     continuing_anonymous: bool,
 }
 
 impl Turn {
-    pub fn replies(&self) -> impl Iterator<Item = &str> {
+    pub fn replies(&self) -> impl DoubleEndedIterator<Item = &str> + Clone {
         self.replies.iter().map(|(_, text)| text.as_str())
     }
 
@@ -27,74 +137,30 @@ impl Turn {
 
     /// Only a live Ready or a successfully finished live turn can advance the queue.
     pub fn apply(&mut self, core: &mut Session, delivery: Delivery) -> bool {
-        if !delivery.previous {
-            return self.apply_record(core, delivery.record);
+        let effect = core.apply(&delivery, self.replies());
+        if let Effect::Finished(outcome) = effect {
+            let advance = !delivery.previous
+                && matches!(delivery.record, Record::Finished(..))
+                && outcome == ReplyOutcome::Completed;
+            self.last_error = outcome.status().1.map(str::to_owned);
+            self.finished = Some((
+                outcome,
+                self.replies.drain(..).map(|(_, text)| text).collect(),
+            ));
+            self.continuing_anonymous = false;
+            return advance;
         }
-
-        // Rebuild receipts using the same transitions while the host stays Connecting.
-        core.phase = mem::take(&mut self.replay_phase);
-        self.apply_record(core, delivery.record);
-        self.replay_phase = mem::replace(&mut core.phase, Phase::Connecting);
-        false
-    }
-
-    fn apply_record(&mut self, core: &mut Session, record: Record) -> bool {
-        let finished = matches!(record, Record::Finished(..));
-        match record {
+        let running = core.delivery_phase(&delivery).is_running();
+        match delivery.record {
             Record::Posted(post) => {
                 if post.steer.is_none() {
                     self.last_error = None;
-                    core.phase = Phase::Prompting;
                 }
                 self.continuing_anonymous = false;
-                if let Some(id) = post.message {
-                    core.record_message(id, post.steer);
-                }
             }
-            Record::Cancelling if core.phase == Phase::Prompting => core.cancelling(),
-            Record::Idle => core.phase = Phase::Idle,
-            Record::Event(Event::Ready(..)) => {
-                core.phase = Phase::Idle;
-                return true;
-            }
-            Record::Event(Event::Update(update)) if core.phase.is_running() => self.update(*update),
-            Record::Event(Event::SteerResult(entry, result)) => {
-                core.replies.confirm_steer(entry, result.err().as_deref());
-            }
-            Record::Event(Event::Permission(token, request)) => {
-                core.request_permission(token, request);
-            }
-            Record::Event(Event::PermissionClosed(token)) => core.close_permission(token),
-            Record::Event(Event::Question(token, question)) => {
-                core.ask(token, question);
-            }
-            Record::Event(Event::QuestionClosed(token)) => core.close_question(token),
-            Record::Finished(event, _) | Record::Event(event) => {
-                let outcome = match event {
-                    Event::End(reason) if core.phase.is_running() => {
-                        let last = self
-                            .replies
-                            .iter()
-                            .rev()
-                            .map(|(_, text)| text.as_str())
-                            .find(|text| !text.trim().is_empty());
-                        ReplyOutcome::from_stop(reason, core.phase == Phase::Cancelling, last)
-                    }
-                    Event::PromptError(error) => ReplyOutcome::Failed(error),
-                    Event::Disconnected(error) => ReplyOutcome::Disconnected(error),
-                    _ => return false,
-                };
-                let advance = finished && outcome == ReplyOutcome::Completed;
-                self.last_error = outcome.status().1.map(str::to_owned);
-                core.finish(self.replies(), outcome.clone());
-                self.finished = Some((
-                    outcome,
-                    self.replies.drain(..).map(|(_, text)| text).collect(),
-                ));
-                self.continuing_anonymous = false;
-                return advance;
-            }
-            Record::Cancelling | Record::Detached => {}
+            Record::Event(Event::Ready(..)) => return !delivery.previous,
+            Record::Event(Event::Update(update)) if running => self.update(*update),
+            _ => {}
         }
         false
     }
@@ -248,6 +314,36 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn cancelled_steer_keeps_the_turn_receipt_across_replay() {
+        let mut session = Session::new(Phase::Connecting);
+        let mut turn = Turn::default();
+        let prompt = Uuid::new_v4();
+        let steer = Uuid::new_v4();
+        for record in [
+            posted(prompt, None),
+            posted(steer, Some(1)),
+            chunk("a", "部分回复"),
+            Record::Cancelling,
+            Record::Event(Event::SteerResult(1, Err("请求中止".into()))),
+            end(),
+        ] {
+            assert!(!turn.apply(
+                &mut session,
+                Delivery {
+                    record,
+                    previous: true
+                }
+            ));
+            assert_eq!(session.phase, Phase::Connecting);
+        }
+        for message in [prompt, steer] {
+            let receipt = session.reply_status("s", message).unwrap();
+            assert_eq!(receipt["state"], "cancelled");
+            assert_eq!(receipt["replies"], json!(["部分回复"]));
+        }
     }
 
     #[test]

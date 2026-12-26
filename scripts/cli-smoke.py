@@ -4,10 +4,13 @@ import argparse
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from importlib import import_module
 from pathlib import Path
+from queue import Empty, Queue
 import subprocess
 import tempfile
+from threading import Thread
 import time
 import uuid
 
@@ -40,6 +43,454 @@ def stop_app(app, handle, log):
         app.wait(timeout=8)
         raise
     assert code == 0, ("工作台未正常退出", code, log.read_text(encoding="utf-8", errors="replace")[-8000:])
+
+
+@contextmanager
+def watch_session(cli, env, slug):
+    process = subprocess.Popen([cli, "session", "watch", slug, "--json"], env=env,
+                               stdout=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW)
+    lines = Queue()
+
+    def read_stdout():
+        try:
+            for line in process.stdout:
+                lines.put(line)
+        finally:
+            lines.put(None)
+
+    last = None
+
+    def read(label, matches=None):
+        nonlocal last
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            try:
+                line = lines.get(timeout=max(0, deadline - time.monotonic()))
+            except Empty:
+                break
+            assert line and line.endswith(b"\n"), (label, "订阅提前结束", process.poll(), line, last)
+            body = json.loads(line.decode("utf-8"))
+            assert body["ok"] is True, (label, body)
+            snapshot = body["result"]
+            assert snapshot["session_id"] == slug and isinstance(snapshot["name"], str), snapshot
+            assert isinstance(snapshot["status"], str), snapshot
+            for key in ("messages", "queue", "approvals", "questions", "active_messages"):
+                assert isinstance(snapshot[key], list), snapshot
+            assert snapshot != last, (label, "重复推送相同快照", snapshot)
+            last = snapshot
+            if matches is None or matches(snapshot):
+                return snapshot
+        raise AssertionError((label, "等待订阅超时", process.poll(), last))
+
+    reader = Thread(target=read_stdout, daemon=True)
+    reader.start()
+    try:
+        yield read
+        assert process.poll() is None, ("订阅提前退出", process.returncode, last)
+    finally:
+        if process.poll() is None:
+            process.terminate()
+        process.wait(timeout=5)
+        reader.join(timeout=2)
+        assert not reader.is_alive(), "订阅读取线程未退出"
+        process.stdout.close()
+
+
+@contextmanager
+def watch_window(start_app, slug, log):
+    if start_app is None:
+        yield (lambda snapshot: None), None, None
+        return
+
+    import win32gui
+    import win32process
+    from pywinauto import Application
+
+    app = start_app("--watch-session", slug)
+    prefix = f"yi-code · 会话 · {slug}"
+    handle = None
+
+    def find_window():
+        assert app.poll() is None, ("订阅窗口提前退出", app.returncode)
+        windows = []
+
+        def inspect(hwnd, _):
+            if (win32process.GetWindowThreadProcessId(hwnd)[1] == app.pid and win32gui.IsWindowVisible(hwnd)
+                    and win32gui.GetWindowText(hwnd).startswith(prefix)):
+                windows.append(hwnd)
+
+        win32gui.EnumWindows(inspect, None)
+        return next(iter(windows), None)
+
+    def check_title(snapshot):
+        tail = snapshot["messages"][-1]["text"][-16:] if snapshot["messages"] else ""
+        title = (f"{prefix} · {snapshot['status']} · {len(snapshot['queue'])} · "
+                 f"{len(snapshot['approvals'])} · {tail}")
+
+        def matches():
+            assert app.poll() is None, ("订阅窗口提前退出", app.returncode, title)
+            return win32gui.GetWindowText(handle) == title
+
+        wait_for(matches, f"等待订阅窗口标题 {title!r}")
+
+    try:
+        handle = wait_for(find_window, f"未找到订阅窗口 {prefix}")
+        window = Application(backend="uia").connect(handle=handle).window(handle=handle)
+
+        def control(label, kind="Button"):
+            item = window.child_window(title=label, control_type=kind)
+            item.wait("exists enabled", timeout=8)
+            return item
+
+        def click(label):
+            control(label).invoke()
+
+        yield check_title, click, control
+    finally:
+        if handle:
+            stop_app(app, handle, log)
+        elif app.poll() is None:
+            app.terminate()
+            app.wait(timeout=5)
+
+
+def check_search(yi, slug, keyword, expected, *options):
+    rows = yi("session", "read", slug, "--search", keyword, *options)
+    actual = [(row["role"], row["text"]) for row in rows]
+    assert actual == expected, (slug, keyword, expected, rows)
+
+
+def check_watch(fixture, run, yi, prompts, cli, env, start_app=None):
+    headless = start_app is not None
+    assert yi("status")["background"] is headless
+    code, error = run("session", "watch", "missing-session-id")
+    assert code != 0 and error["ok"] is False and "找不到指定会话" in error["error"], error
+    slug = yi("session", "new", "scratch", "--agent", "antigravity", "--name", "订阅验收", "--wait")["session_id"]
+    stream_gate = fixture / "continue-stream"
+    queue_gate = fixture / "continue-queue"
+    stream_gate.unlink(missing_ok=True)
+    queue_gate.unlink(missing_ok=True)
+
+    def send(text):
+        return yi("session", "send", slug, "--text", text)["message_id"]
+
+    def reply(message, state, timeout="8"):
+        result = yi("session", "wait", slug, message, "--timeout", timeout)
+        assert result["state"] == state and result["message_id"] == message, result
+        return result
+
+    def messages(snapshot):
+        return [(item["role"], item["text"]) for item in snapshot["messages"]]
+
+    front = "流式前段 · "
+    back = "流式后段 · "
+    intro = "订阅窗口标题只保留最后十六个字符🌏"
+    expected = [("user", intro), ("assistant", front), ("assistant", back + intro)]
+    try:
+        with (
+            watch_session(cli, env, slug) as read,
+            watch_window(start_app, slug, fixture.parent / "app.log") as (check_title, click, _),
+        ):
+            initial = read("首次订阅")
+            assert initial["name"] == "订阅验收" and initial["status"] == "ready", initial
+            assert not any(initial[key] for key in ("messages", "queue", "approvals", "questions", "active_messages")), initial
+            check_title(initial)
+            previous = send(intro)
+            done = read("首轮完成", lambda s: s["status"] in ("ready", "unread") and messages(s) == expected)
+            check_title(done)
+
+            approval = send("取消审批")
+            expected.append(("user", "取消审批"))
+            pending = read("待审批", lambda s: s["status"] == "awaiting_approval")
+            assert pending["active_messages"] == [approval] and messages(pending) == expected, pending
+            request, = pending["approvals"]
+            uuid.UUID(request["id"])
+            assert request["tool_call"]["title"] == "写入合成文件" and request["options"], request
+            assert pending["approvals"] == yi("session", "show", slug)["approvals"], pending
+            check_title(pending)
+            code, stale = run("session", "cancel", slug, "--message", previous)
+            assert code != 0 and "已离开当前轮" in stale["error"], stale
+            reply(approval, "awaiting_approval", "0")
+            first = send("合成流式回复")
+            queued = read("审批期间入队", lambda s: s["queue"])
+            assert queued["queue"][0]["id"] == first and queued["approvals"] == pending["approvals"], queued
+            check_title(queued)
+            if click:
+                click("取消当前轮")
+            else:
+                yi("session", "cancel", slug, "--message", approval)
+            reply(approval, "cancelled")
+            cleared = read("审批清除", lambda s: not s["approvals"] and not s["active_messages"])
+            assert cleared["status"] == yi("session", "show", slug)["status"], cleared
+            check_title(cleared)
+
+            reply(first, "queued", "0")
+            if click:
+                click("恢复队列")
+            else:
+                yi("session", "resume", slug)
+            expected.extend([("user", "合成流式回复"), ("assistant", front)])
+            streaming = read("流式前段", lambda s: messages(s) == expected)
+            assert streaming["status"] == "running" and streaming["active_messages"] == [first], streaming
+            assert not streaming["queue"] and not streaming["approvals"], streaming
+            check_search(yi, slug, "十六个字符", [("user", intro), ("assistant", back + intro)])
+            check_search(yi, slug, "十六个字符", [("assistant", back + intro)], "--limit", "1")
+            check_search(yi, slug, "流式前段", [("assistant", front)] * 2)
+            check_search(yi, slug, "后段 · 合成", [])
+            check_title(streaming)
+            with watch_session(cli, env, slug) as joined:
+                assert joined("中途加入") == streaming
+                probe = send("将移除的消息")
+                queued = read("临时消息入队", lambda s: s["queue"])
+                assert [item["id"] for item in queued["queue"]] == [probe], queued
+                assert joined("中途加入后收到队列更新") == queued
+                check_title(queued)
+            if click:
+                click("移除")
+            else:
+                yi("session", "dequeue", slug, probe)
+            restored = read("另一订阅者退出后移除消息", lambda s: not s["queue"])
+            assert restored == streaming, restored
+            check_title(restored)
+            second = send("队列等待")
+            queued = read("消息入队", lambda s: s["queue"])
+            item, = queued["queue"]
+            assert item["id"] == second and item["text"] == "队列等待", queued
+            assert queued["active_messages"] == [first] and messages(queued) == expected, queued
+            check_title(queued)
+            assert yi("status")["background"] is headless
+
+        # 所有订阅者都已退出，再放行当前轮。下一轮停在第二个 gate，便于核对原消息 ID。
+        reply(first, "running", "0")
+        reply(second, "queued", "0")
+        stream_gate.touch()
+        assert reply(first, "completed")["replies"] == [front, back + "合成流式回复"]
+        wait_for(lambda: prompts(slug)[-1:] == ["队列等待"], "订阅退出后队列未推进")
+        reply(second, "running", "0")
+        expected.extend([("assistant", back + "合成流式回复"), ("user", "队列等待"), ("assistant", front)])
+        with watch_session(cli, env, slug) as read:
+            resumed = read("重新订阅排队中的下一轮", lambda s: messages(s) == expected)
+            assert resumed["active_messages"] == [second] and resumed["status"] == "running", resumed
+            assert not resumed["queue"] and not resumed["approvals"], resumed
+            queue_gate.touch()
+            expected.append(("assistant", back + "队列等待"))
+            final = read("排队消息完成", lambda s: s["status"] in ("ready", "unread") and messages(s) == expected)
+            assert not final["queue"] and not final["approvals"] and not final["active_messages"], final
+            assert final["status"] == yi("session", "show", slug)["status"], final
+            assert reply(second, "completed")["replies"] == [front, back + "队列等待"]
+            check_search(yi, slug, "流式前段", [("assistant", front)] * 3)
+            check_search(yi, slug, "后段 · 合成", [("assistant", back + "合成流式回复")])
+        trace = prompts(slug)
+        assert trace == [intro, "取消审批", "合成流式回复", "队列等待"], trace
+        assert yi("status")["background"] is headless
+    finally:
+        stream_gate.touch()
+        queue_gate.touch()
+    print(("无窗口宿主和订阅窗口" if headless else "桌面宿主") + "的会话订阅验收通过。", flush=True)
+
+
+def check_watch_attachments(root, run, yi, history, env):
+    from base64 import b64decode
+    from io import BytesIO
+    from urllib.parse import urlsplit
+    from urllib.request import url2pathname
+    from PIL import Image
+
+    body = root / "消息 正文.md"
+    document = root / "附件 说明.txt"
+    picture = root / "示例 图片.png"
+    image = Image.new("RGB", (3, 2), (31, 87, 161))
+    image.save(picture)
+    directory = Path(env["YI_CODE_DATA_DIR"]) / "attachments"
+    before = set(directory.glob("*"))
+    document.write_text("投递失败", encoding="utf-8")
+    code, failure = run("session", "send", "missing-session-id", "--attach", document)
+    assert code != 0 and "找不到指定会话" in failure["error"], failure
+    assert set(directory.glob("*")) == before
+
+    def send(command, text):
+        body.write_bytes(text.encode("utf-8"))
+        document.write_text("文件内容 · " + text, encoding="utf-8", newline="")
+        receipt = yi(*command, "--file", body.name, "--attach", document.name, "--attach", picture.name, cwd=root)
+        document.unlink()
+        result = yi("session", "wait", receipt["session_id"], receipt["message_id"], "--timeout", "8")
+        assert result["state"] == "completed" and result["replies"] == ["已收到附件消息"], result
+        return receipt["session_id"]
+
+    first = "验收附件 · 首轮\r\n保留正文和尾部空格  \n"
+    second = "验收附件 · 续聊\n第二行 🌏"
+    slug = send(("session", "new", "scratch", "--agent", "antigravity"), first)
+    assert send(("session", "send", slug), second) == slug
+    prompts = [event["request"]["params"]["prompt"] for event in history(slug)
+               if event.get("request", {}).get("method") == "session/prompt"]
+    for blocks, text in zip(prompts, (first, second), strict=True):
+        content, inline = blocks
+        prefix = f"{text}\n\n附件：\n- [{document.name}](<"
+        assert content["type"] == "text" and content["text"].startswith(prefix) and content["text"].endswith(">)"), content
+        uri = urlsplit(content["text"][len(prefix):-2])
+        assert uri.scheme == "file", uri
+        copy = Path(url2pathname(uri.path))
+        assert copy.is_relative_to(directory), copy
+        assert copy.name == document.name and copy.read_bytes() == ("文件内容 · " + text).encode("utf-8"), copy
+        assert inline["type"] == "image" and inline["mimeType"] == "image/png", inline
+        with Image.open(BytesIO(b64decode(inline["data"], validate=True))) as decoded:
+            assert decoded.format == "PNG" and decoded.size == image.size
+            assert decoded.convert("RGB").tobytes() == image.tobytes()
+    receipt = yi("session", "send", slug, "--attach", picture)
+    result = yi("session", "wait", slug, receipt["message_id"], "--timeout", "8")
+    assert result["state"] == "completed" and result["replies"] == ["已收到附件消息"], result
+    return slug
+
+
+def check_question(question):
+    assert set(question) == {"id", "source", "message", "fields"}, question
+    assert question["source"] == "" and question["message"] == "请确认本次构建参数。", question
+    fields = question["fields"]
+    assert isinstance(fields, list) and len(fields) == 5, fields
+    by_id = {field["id"]: field for field in fields}
+
+    def field(key, label, required, kind):
+        assert by_id[key] == {
+            "id": key, "label": label, "description": None, "required": required, "kind": kind,
+        }, by_id[key]
+
+    field("channel", "发布渠道", True, {"Choice": {
+        "options": [
+            {"value": "stable", "label": "稳定版", "description": "面向正式环境"},
+            {"value": "beta", "label": "试用版", "description": "先在测试环境验证"},
+        ],
+        "multiple": False, "other": None, "default": [], "min": None, "max": None,
+    }})
+    field("jobs", "并行任务数", True, {"Integer": {"default": None, "min": 1, "max": None}})
+    field("targets", "目标平台", True, {"Choice": {
+        "options": [{"value": name, "label": name, "description": None} for name in ("Windows", "Linux")],
+        "multiple": True, "other": None, "default": [], "min": 1, "max": None,
+    }})
+    field("report", "生成报告", False, {"Toggle": {"default": None}})
+    field("note", "备注", False, {"Text": {
+        "secret": False, "default": "", "min": None, "max": None, "note": False,
+    }})
+
+
+def check_watch_inputs(root, run, yi, history, cli, env, start_app=None):
+    sender = check_watch_attachments(root, run, yi, history, env)
+    slug = yi("session", "new", "scratch", "--agent", "antigravity", "--wait")["session_id"]
+    terminal = "普通终端"
+
+    def check_show(snapshot):
+        details = yi("session", "show", slug)
+        for key in ("approvals", "questions"):
+            assert details[key] == snapshot[key] and details["pending_" + key] == len(snapshot[key]), details
+
+    def pending(text, state, key):
+        message = yi("session", "send", slug, "--text", text)["message_id"]
+        snapshot = read(text, lambda s: s["status"] == state and s["active_messages"] == [message])
+        request, = snapshot[key]
+        uuid.UUID(request["id"])
+        check_show(snapshot)
+        result = yi("session", "wait", slug, message, "--timeout", "0")
+        assert result["state"] == state, result
+        return message, snapshot, request
+
+    def rejected(*args, sender=None, error=""):
+        code, failure = run("session", *args, sender=sender)
+        assert code != 0 and failure["ok"] is False and error in failure["error"], (args, failure)
+
+    def complete(message, snapshot, command, reply, stdin=None):
+        check_show(snapshot)
+        accepted = yi("session", *command, stdin=stdin)
+        assert accepted["accepted"] and accepted["request_id"] == command[2], accepted
+        result = yi("session", "wait", slug, message, "--timeout", "8")
+        assert result["state"] == "completed" and result["replies"] == [reply], result
+        done = read(reply, lambda s: not s["active_messages"] and s["messages"][-1]["text"] == reply)
+        assert not done["approvals"] and not done["questions"], done
+        check_show(done)
+        code, failure = run("session", *command, stdin=stdin)
+        assert code != 0 and failure["ok"] is False, failure
+
+    with watch_session(cli, env, slug) as read:
+        initial = read("等待人工操作前的快照")
+        assert not initial["approvals"] and not initial["questions"], initial
+        check_show(initial)
+        message, snapshot, approval = pending("允许写入", "awaiting_approval", "approvals")
+        assert approval["tool_call"]["title"] == "写入合成文件", approval
+        option, = [item["optionId"] for item in approval["options"] if item["kind"] == "allow_once"]
+        approve = ("approve", slug, approval["id"], option)
+        rejected(*approve, error="--confirm")
+        rejected(*approve, "--confirm", sender=sender, error=terminal)
+        rejected("approve", sender, approval["id"], option, "--confirm")
+        rejected("approve", slug, message, option, "--confirm")
+        rejected("approve", slug, approval["id"], "unknown-option", "--confirm")
+        complete(message, snapshot, (*approve, "--confirm"), "模拟写入完成")
+        outcomes = [event["request"]["result"]["outcome"] for event in history(slug)
+                    if str(event.get("request", {}).get("id", "")).startswith("permission-")]
+        assert outcomes == [{"outcome": "selected", "optionId": "fixture-allow"}], outcomes
+
+        path = root / "构建 参数.json"
+        values = {"channel": "stable", "jobs": 3, "targets": ["Windows", "Linux"], "report": False, "note": "仅测试"}
+        message, snapshot, question = pending("回答表单", "awaiting_answer", "questions")
+        check_question(question)
+        answer = ("answer", slug, question["id"])
+        rejected("answer", sender, question["id"], "--decline")
+        rejected("answer", slug, message, "--cancel")
+        for invalid, error in (
+            ([values], "JSON 对象"),
+            ({"channel": "stable"}, "jobs"),
+            ({**values, "jobs": 0}, "jobs"),
+            ({**values, "channel": "unknown"}, "channel"),
+            ({**values, "targets": ["Windows", "Windows"]}, "targets"),
+            ({**values, "report": {"Bool": False}}, "report"),
+            ({**values, "extra": 1}, "extra"),
+        ):
+            path.write_text(json.dumps(invalid, ensure_ascii=False), encoding="utf-8")
+            rejected(*answer, "--file", path, error=error)
+            check_show(snapshot)
+        path.write_text(json.dumps(values, ensure_ascii=False), encoding="utf-8")
+        rejected(*answer, "--file", path, sender=sender, error=terminal)
+        complete(message, snapshot, (*answer, "--file", path), "表单已提交")
+
+        for text, flag, reply in (("跳过表单", "--decline", "表单已跳过"), ("仅取消提问", "--cancel", "提问已取消")):
+            message, snapshot, question = pending(text, "awaiting_answer", "questions")
+            check_question(question)
+            command = ("answer", slug, question["id"], flag)
+            rejected(*command, sender=sender, error=terminal)
+            complete(message, snapshot, command, reply)
+        answers = [event["answered"] for event in history(slug) if "answered" in event]
+        assert answers == [{"action": "accept", "content": values}, {"action": "decline"}, {"action": "cancel"}], answers
+        message, snapshot, question = pending("回答表单", "awaiting_answer", "questions")
+        minimal = {"channel": "beta", "jobs": 1, "targets": ["Linux"]}
+        complete(message, snapshot, ("answer", slug, question["id"], "--file", "-"), "表单已提交", json.dumps(minimal))
+        answers.append({"action": "accept", "content": minimal})
+        assert [event["answered"] for event in history(slug) if "answered" in event] == answers
+        if start_app:
+            with watch_window(start_app, slug, root / "app.log") as (check_title, click, control):
+                message, snapshot, approval = pending("拒绝写入", "awaiting_approval", "approvals")
+                check_title(snapshot)
+                click("拒绝一次")
+                read("独立窗口拒绝审批", lambda s: not s["active_messages"] and s["messages"][-1]["text"] == "模拟拒绝完成")
+                message, snapshot, question = pending("回答表单", "awaiting_answer", "questions")
+                check_title(snapshot)
+                control("稳定版", "RadioButton").wrapper_object().iface_selection_item.Select()
+                for name, value in (("并行任务数", "0"), ("备注", "仅测试")):
+                    click("下一题")
+                    edit = control(name, "Edit")
+                    edit.set_edit_text(value)
+                    wait_for(lambda: edit.get_value() == value, name)
+                click("下一题")
+                control("否", "RadioButton").wrapper_object().iface_selection_item.Select()
+                click("下一题")
+                for name in ("Windows", "Linux"):
+                    item = control(name, "CheckBox")
+                    item.wrapper_object().iface_toggle.Toggle()
+                    wait_for(lambda: item.wrapper_object().iface_toggle.CurrentToggleState, name)
+                click("提交答案")
+                edit = control("并行任务数", "Edit")
+                edit.set_edit_text("3")
+                wait_for(lambda: edit.get_value() == "3", "更正数字")
+                click("提交答案")
+                read("独立窗口提交表单", lambda s: not s["active_messages"] and s["messages"][-1]["text"] == "表单已提交")
+                assert [event["answered"] for event in history(slug) if "answered" in event] == answers + [answers[0]]
+    print("附件与正文、人工审批、表单回答、跳过和取消提问验收通过。", flush=True)
 
 
 def check_headless_config(run, yi, history):
@@ -90,6 +541,13 @@ def check_busy_schedule(yi, fixture, history, prompts):
     print("复用忙碌的 Bot 会话时，下一轮使用更新后的默认模型。", flush=True)
 
 
+def headless_ready(run, host):
+    assert host.poll() is None, ("无窗口宿主提前退出", host.returncode)
+    # workspace list 只连接已有宿主，避免启动中的竞态唤醒自动控制器。
+    code, body = run("workspace", "list")
+    return code == 0 and any(row["scratch"] for row in body["result"])
+
+
 def check_handoff(project, data, fixture, run, yi, history, prompts, start_app, open_app, restart_app, cli, env):
     import win32gui
     import win32process
@@ -113,11 +571,16 @@ def check_handoff(project, data, fixture, run, yi, history, prompts, start_app, 
     def reply(receipt, timeout="8"):
         return yi("session", "wait", receipt["session_id"], receipt["message_id"], "--timeout", timeout)
 
+    def check_stream(receipt, previous_turns):
+        slug = receipt["session_id"]
+        with watch_session(cli, env, slug) as read:
+            read("接管后恢复流式前段", lambda s: s["active_messages"] == [receipt["message_id"]]
+                 and s["messages"] and s["messages"][-1]["text"] == "流式前段 · ")
+        check_search(yi, slug, "流式前段", [("assistant", "流式前段 · ")] * (previous_turns + 1))
+
     def host_ready():
         check_windows()
-        # workspace list 只连接已有宿主，避免启动中的竞态唤醒自动控制器。
-        code, body = run("workspace", "list")
-        return code == 0 and any(row["scratch"] for row in body["result"])
+        return headless_ready(run, host)
 
     def run_headless():
         nonlocal host, pending, approval
@@ -128,11 +591,20 @@ def check_handoff(project, data, fixture, run, yi, history, prompts, start_app, 
         assert status["background"], status
         assert start_app("--headless").wait(timeout=5) != 0
         assert reply(in_flight, "0")["state"] == "running"
+        check_stream(in_flight, 0)
+        check_search(yi, original, "原回复", [("assistant", "原回复正在进行")])
+        check_search(yi, original, "流式后段", [])
         queued = yi("session", "send", original, "--text", "接管后排队")
         assert reply(queued, "0")["state"] == "queued"
         (fixture / "continue-stream").touch()
-        assert reply(in_flight)["state"] == "completed"
+        completed = reply(in_flight)
+        assert completed["state"] == "completed" and completed["message_id"] == in_flight["message_id"], completed
+        assert completed["replies"] == ["流式前段 · ", "流式后段 · 合成流式回复"], completed
+        assert reply(cancelled, "0") == cancelled
         assert reply(queued)["replies"][-1] == "流式后段 · 接管后排队"
+        check_search(yi, original, "流式后段", [
+            ("assistant", "流式后段 · 合成流式回复"), ("assistant", "流式后段 · 接管后排队"),
+        ])
         approval = yi("session", "send", original, "--text", "取消审批")
         assert reply(approval)["state"] == "awaiting_approval"
         details = yi("session", "show", original)
@@ -199,18 +671,44 @@ def check_handoff(project, data, fixture, run, yi, history, prompts, start_app, 
         resumed = yi("session", "send", target, "--text", "断线后重连")
         assert reply(resumed)["state"] == "completed"
         assert reply(lost, "0")["state"] == "failed"
+        check_search(yi, target, "模拟断开", [("user", "模拟断开"), ("assistant", "历史回放 · 模拟断开")])
+        check_search(yi, target, "断线后重连", [("user", "断线后重连"), ("assistant", "流式后段 · 断线后重连")])
         check_windows()
-        open_app()
+        window = open_app()
         assert host.wait(timeout=8) == 0
         assert reply(cold, "0")["state"] == "completed"
-        in_flight = yi(*new, "--text", "合成流式回复")
-        original = in_flight["session_id"]
-        wait_for(lambda: prompts(original) == ["合成流式回复"], "桌面未发出接管消息")
+
+        # 从订阅取得桌面输入框生成的消息 ID，在已有部分回复时取消，再直接发送下一轮。
+        original = yi(*new, "--standalone", "--activate", "--wait")["session_id"]
+        field = window.child_window(title="聊天消息", control_type="Edit")
+        field.wait("exists enabled", timeout=8)
+        field.set_edit_text("插话验收")
+        wait_for(lambda: field.get_value() == "插话验收", "桌面输入框未更新")
+        send = window.child_window(title="发送消息", control_type="Button")
+        send.wait("exists enabled", timeout=8)
+        send.invoke()
+        with watch_session(cli, env, original) as read:
+            partial = read("桌面首轮部分回复",
+                           lambda s: s["messages"] and s["messages"][-1]["text"] == "原回复正在进行")
+            first_id, = partial["active_messages"]
+            yi("session", "cancel", original, "--message", first_id)
+            cancelled = yi("session", "wait", original, first_id, "--timeout", "8")
+            assert cancelled["state"] == "cancelled" and cancelled["message_id"] == first_id, cancelled
+            assert cancelled["replies"] == ["原回复正在进行"], cancelled
+            in_flight = yi("session", "send", original, "--text", "合成流式回复")
+            assert in_flight["message_id"] != first_id, in_flight
+            streaming = read("取消后续发", lambda s: s["messages"] and s["messages"][-1]["text"] == "流式前段 · ")
+            assert streaming["active_messages"] == [in_flight["message_id"]], streaming
         restart_app(run_headless)
         code = host.wait(timeout=8)
         assert code == 0, ("桌面接管时无窗口宿主异常退出", code)
         assert not yi("status")["background"]
         assert reply(pending, "0")["state"] == "running"
+        check_stream(pending, 2)
+        check_search(yi, pending["session_id"], "无窗口首轮", [
+            ("user", "无窗口首轮"), ("assistant", "流式后段 · 无窗口首轮"),
+        ])
+        check_search(yi, pending["session_id"], "队列等待", [("user", "队列等待")])
     finally:
         (fixture / "continue-stream").touch()
         (fixture / "continue-queue").touch()
@@ -222,11 +720,14 @@ def check_handoff(project, data, fixture, run, yi, history, prompts, start_app, 
     assert result["state"] == "completed" and result["message_id"] == pending["message_id"], result
     assert result["replies"] == ["流式前段 · ", "流式后段 · 队列等待"], result
     session = pending["session_id"]
+    check_search(yi, session, "队列等待", [("user", "队列等待"), ("assistant", "流式后段 · 队列等待")])
+    check_search(yi, session, "流式前段", [("assistant", "流式前段 · ")] * 3)
     assert prompts(session) == ["无窗口首轮", "无窗口续聊", "队列等待"]
     assert len({event["pid"] for event in history(session)}) == 1
+    assert reply(cancelled, "0") == cancelled
     assert reply(in_flight, "0")["state"] == "completed"
     assert reply(approval, "0")["state"] == "cancelled"
-    assert prompts(original) == ["合成流式回复", "接管后排队", "取消审批", "手动恢复"]
+    assert prompts(original) == ["插话验收", "合成流式回复", "接管后排队", "取消审批", "手动恢复"]
     assert len({event["pid"] for event in history(original)}) == 1
     print("无窗口宿主创建、续聊、取消、队列、配置回滚和双向交接通过，模拟 ACP 进程未重启。", flush=True)
 
@@ -514,6 +1015,40 @@ def check_helper_archive(data, fixture, workspace, source, bot, yi, run, prompts
     print("手动归档、混合批量跳过、失败结果、重启读取及恢复清理通过。", flush=True)
 
 
+def notification_events(prompts, session):
+    return [json.loads(text.splitlines()[-1]) for text in prompts(session)
+            if text.startswith("[yi-code 异步协作结果]")]
+
+
+def start_mixed_batch(yi, prompts, source, batch):
+    bot = yi("bot", "save", "--name", "复核员", "--agent", "antigravity", "--text", "队列等待",
+             "--model", "deep", "--effort", "high", "--fast")["bot_id"]
+    helper = yi("session", "new", "scratch", "--agent", "antigravity", "--text", "检查接口",
+                "--batch", batch, sender=source)
+    result = yi("session", "wait", helper["session_id"], helper["message_id"], "--timeout", "8")
+    assert result["state"] == "completed", result
+    wait_for(lambda: not yi("status")["busy"], "普通助手完成后宿主仍忙碌")
+    bot_job = yi("bot", "run", "scratch", bot, "--batch", batch, sender=source)
+    wait_for(lambda: prompts(bot_job["session_id"]) == ["队列等待"], "批次 Bot 未收到任务")
+    assert helper["helper_for"] == bot_job["helper_for"] == source
+    return helper, bot_job
+
+
+def check_archived_helper(yi, source, job, text):
+    slug = job["session_id"]
+
+    def archived():
+        session = yi("session", "show", slug)
+        return session if session["status"] == "archived" else None
+
+    saved = wait_for(archived, f"助手未归档 {slug}")
+    assert saved["helper_for"] == source and saved["side_chat"], saved
+    result = yi("session", "wait", slug, job["message_id"], "--timeout", "8")
+    assert result["state"] == "completed" and result["replies"][-1] == "流式后段 · " + text, result
+    last, = yi("session", "read", slug, "--limit", "1", sender=source)
+    assert last["role"] == "assistant" and last["text"].endswith(text), last
+
+
 def check_notifications(data, fixture, run, yi, prompts, restart_app=None):
     new = ("session", "new", "scratch", "--agent", "antigravity")
     source = yi(*new, "--wait", "--name", "异步发起人")["session_id"]
@@ -523,8 +1058,7 @@ def check_notifications(data, fixture, run, yi, prompts, restart_app=None):
         return yi("session", "show", session)
 
     def events(session=source):
-        return [json.loads(text.splitlines()[-1]) for text in prompts(session)
-                if text.startswith("[yi-code 异步协作结果]")]
+        return notification_events(prompts, session)
 
     def verify(receipt, state="completed", owner=source):
         assert receipt["notify_registered"], receipt
@@ -559,15 +1093,9 @@ def check_notifications(data, fixture, run, yi, prompts, restart_app=None):
 
     if restart_app is None:
         batch = "无窗口混合协作"
-        bot = yi("bot", "save", "--name", "复核员", "--agent", "antigravity", "--text", "队列等待",
-                 "--model", "deep", "--effort", "high", "--fast")["bot_id"]
-        helper = yi(*new, "--text", "检查接口", "--batch", batch, sender=source)
-        wait(helper)
         gate = fixture / "continue-queue"
         try:
-            bot_job = yi("bot", "run", "scratch", bot, "--batch", batch, sender=source)
-            wait_for(lambda: prompts(bot_job["session_id"]) == ["队列等待"], "批次 Bot 未收到任务")
-            assert helper["helper_for"] == bot_job["helper_for"] == source
+            helper, bot_job = start_mixed_batch(yi, prompts, source, batch)
             assert run("session", "batch-close", batch, sender=target)[0] != 0
             closed = yi("session", "batch-close", batch, sender=source)
             assert closed["closed"] and closed["task_count"] == 2, closed
@@ -580,11 +1108,7 @@ def check_notifications(data, fixture, run, yi, prompts, restart_app=None):
         assert summary == verify(bot_job) and summary["batch"] == batch, summary
         assert [task["message_id"] for task in summary["tasks"]] == [helper["message_id"], bot_job["message_id"]]
         for job, text in ((helper, "检查接口"), (bot_job, "队列等待")):
-            slug = job["session_id"]
-            wait_for(lambda: show(slug)["status"] == "archived", f"助手未归档 {slug}")
-            assert wait(job)["replies"][-1] == "流式后段 · " + text
-            last, = yi("session", "read", slug, "--limit", "1", sender=source)
-            assert last["role"] == "assistant" and last["text"].endswith(text), last
+            check_archived_helper(yi, source, job, text)
         print("普通助手先完成、Bot 收批后完成、单次汇总及归档 wait/read 通过。", flush=True)
         return
 
@@ -1396,6 +1920,23 @@ def check_group(project, data, fixture, run, yi, history, restart_app):
     print("群聊运行中删除保护、指定停止、全群停止、移除和删除通过。", flush=True)
 
 
+def save_once(yi, name, target, value, text):
+    once = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 4))
+    return yi("schedule", "save", "--name", name, "--once", once, target, value, "--text", text)
+
+
+def wait_schedule_run(yi, task, source):
+    def latest():
+        current = yi("schedule", "show", task["id"])
+        return current if current["run_count"] > task["run_count"] else None
+
+    current = wait_for(latest, f"{task['name']} 未产生新的运行记录")
+    record = current["runs"][0]
+    assert current["runs"][1:] == task["runs"], current
+    assert record["source"] == source and record["status"] == "launched", record
+    return current
+
+
 def check_schedule(yi, prompts, data, restart_app=None):
     def check_run(task, source):
         task_id = task["id"]
@@ -1405,14 +1946,8 @@ def check_schedule(yi, prompts, data, restart_app=None):
             direct = receipt.get("run")
             assert direct or receipt.get("queued") is True, receipt
 
-        def latest():
-            current = yi("schedule", "show", task_id)
-            return current if current["run_count"] > task["run_count"] else None
-
-        current = wait_for(latest, f"{task['name']} 未产生新的运行记录")
+        current = wait_schedule_run(yi, task, source)
         record = current["runs"][0]
-        assert current["runs"][1:] == task["runs"], current
-        assert record["source"] == source and record["status"] == "launched", record
         if source == "manual":
             assert receipt["run_id"] == record["id"], receipt
         assert record["id"] == record["message_id"], record
@@ -1438,8 +1973,7 @@ def check_schedule(yi, prompts, data, restart_app=None):
 
     check_manual("每次新建" * 20, False)
     session = check_manual("复用会话", True)
-    once = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 4))
-    task = yi("schedule", "save", "--name", "指定会话", "--once", once, "--session", session, "--text", "自动触发")
+    task = save_once(yi, "指定会话", "--session", session, "自动触发")
     fired = check_run(task, "scheduled")
     assert fired["runs"][0]["session_id"] == session and fired["run_count"] == 1, fired
     assert not fired["enabled"] and fired["next_run_at"] is None, fired
@@ -1475,6 +2009,131 @@ def check_schedule(yi, prompts, data, restart_app=None):
     assert latest["id"] == run["round_id"] and latest["text"] == "进度汇总", latest
     assert latest["replies"][0]["text"].endswith("流式后段 · 进度汇总"), latest
     print("模型配置失败阻止投递、Bot 和群聊定时分发通过。", flush=True)
+
+
+def check_schedule_handoff(fixture, run, yi, history, prompts, start_app, restart_app):
+    # 定时会话和首位群成员共用流式闸门，只有批次 Bot 在无窗口宿主上放行。
+    stream_gate = fixture / "continue-stream"
+    bot_gate = fixture / "continue-queue"
+    (fixture / "bot-defaults").touch()
+    host = discussion = None
+    batch = "定时复核"
+    text = "合成流式回复"
+    group = yi("group", "create", "scratch", "--name", "交接讨论", "--agent", "antigravity", "--member", "甲")
+    group_id = group["group_id"]
+    first = group["member_id"]
+    second = yi("group", "add", group_id, "--agent", "antigravity", "--member", "乙")["member_id"]
+
+    def check_once(fired):
+        current = yi("schedule", "show", fired["id"])
+        assert current["run_count"] == 1 and current["runs"] == fired["runs"], current
+        assert not current["enabled"] and current["next_run_at"] is None, current
+
+    def check_running(job):
+        slug = job["session_id"]
+        wait_for(lambda: yi("session", "show", slug)["status"] == "running", f"会话未进入运行状态 {slug}")
+        result = yi("session", "wait", slug, job["message_id"], "--timeout", "0")
+        assert result["state"] == "running", result
+        partial = wait_for(lambda: yi("session", "read", slug, "--search", "流式前段"), f"未接回流式前段 {slug}")
+        assert [(row["role"], row["text"]) for row in partial] == [("assistant", "流式前段 · ")], partial
+
+    def check_pending():
+        check_once(fired)
+        check_once(discussion)
+        check_running(record)
+        pending, = yi("session", "queue", source)
+        assert pending["notification"] and pending["id"] == notification, pending
+        assert prompts(source) == [text], prompts(source)
+        round_id = discussion["runs"][0]["id"]
+
+        def streaming():
+            progress = yi("group", "wait", group_id, round_id, "--timeout", "0")
+            return progress if "流式前段" in progress["replies"][0]["text"] else None
+
+        progress = wait_for(streaming, f"群聊首位成员未恢复流式回复 {round_id}")
+        assert progress["state"] == "running", progress
+        states = [(r["slug"], r["state"]) for r in progress["replies"]]
+        assert states == [(first, "running"), (second, "queued")], progress
+        assert prompts(first) == [text] and not prompts(second)
+
+    def run_headless():
+        nonlocal host, discussion
+        host = start_app("--headless")
+        wait_for(lambda: headless_ready(run, host), "无窗口宿主接管失败")
+        assert yi("status")["background"]
+        check_running(record)
+        check_running(bot_job)
+        assert not yi("session", "queue", source), "Bot 完成前已回传"
+        bot_gate.touch()
+        wait_for(lambda: yi("session", "queue", source), "批次结果未排入定时会话")
+        for job, prompt in jobs:
+            check_archived_helper(yi, source, job, prompt)
+
+        task = save_once(yi, "无窗口定时讨论", "--group", group_id, "@讨论 " + text)
+        discussion = wait_schedule_run(yi, task, "scheduled")
+        launched, = discussion["runs"]
+        assert launched["group_id"] == group_id and launched["round_id"] == launched["id"], launched
+        check_pending()
+        print("无窗口宿主接管定时会话，批次回传已排队，定时讨论首位成员正在回复。", flush=True)
+
+    try:
+        assert not yi("status")["background"]
+        task = save_once(yi, "桌面定时分派", "--agent", "antigravity", text)
+        fired = wait_schedule_run(yi, task, "scheduled")
+        record, = fired["runs"]
+        assert record["id"] == record["message_id"], record
+        source = record["session_id"]
+        wait_for(lambda: prompts(source) == [text], "桌面定时会话未开始")
+        helper, bot_job = start_mixed_batch(yi, prompts, source, batch)
+        jobs = ((helper, "检查接口"), (bot_job, "队列等待"))
+        check_archived_helper(yi, source, helper, "检查接口")
+        closed = yi("session", "batch-close", batch, sender=source)
+        notification = closed["notification_id"]
+        assert closed["closed"] and closed["task_count"] == len(jobs), closed
+        assert notification == helper["notification_id"] == bot_job["notification_id"], closed
+        check_running(record)
+        check_running(bot_job)
+        restart_app(run_headless)
+        assert host.wait(timeout=8) == 0
+        assert not yi("status")["background"]
+        check_pending()
+    finally:
+        bot_gate.touch()
+        stream_gate.touch()
+        if host and host.poll() is None:
+            host.terminate()
+            host.wait(timeout=8)
+
+    reply = yi("session", "wait", source, record["id"], "--timeout", "8")
+    assert reply["state"] == "completed" and reply["replies"] == ["流式前段 · ", "流式后段 · " + text], reply
+    summary = yi("session", "wait", source, notification, "--timeout", "8")
+    assert summary["state"] == "completed" and summary["replies"] == ["已汇总协作结果"], summary
+    round_id = discussion["runs"][0]["id"]
+    result = yi("group", "wait", group_id, round_id, "--timeout", "8")
+    assert result["state"] == "completed", result
+    item, = yi("group", "read", group_id)
+    assert item["id"] == round_id and item["sequential"] and item["text"] == text, item
+    assert [r["slug"] for r in item["replies"]] == [first, second], item
+    for reply in item["replies"]:
+        assert reply["state"] == "completed" and reply["text"].endswith("流式后段 · " + text), reply
+        assert prompts(reply["slug"]) == [text], reply
+    context, = [e["group_context"] for e in history(second) if "group_context" in e]
+    assert "甲：流式前段 · " in context, context
+
+    event, = notification_events(prompts, source)
+    assert event["event"] == "yi.session.result" and event["event_id"] == notification, event
+    assert event["source_session_id"] == source and event["batch"] == batch, event
+    assert [t["message_id"] for t in event["tasks"]] == [job["message_id"] for job, _ in jobs], event
+    for (job, prompt), entry in zip(jobs, event["tasks"], strict=True):
+        assert entry["session_id"] == job["session_id"] and entry["state"] == "completed", entry
+        assert entry["summary"].endswith(prompt) and prompts(job["session_id"]) == [prompt], entry
+        check_archived_helper(yi, source, job, prompt)
+    assert len(prompts(source)) == 2 and not yi("session", "queue", source)
+    for slug in (source, bot_job["session_id"], first):
+        assert len({e["pid"] for e in history(slug)}) == 1, f"交接时模拟 ACP 重启 {slug}"
+    check_once(fired)
+    check_once(discussion)
+    print("定时任务双向交接、各触发一次、单轮顺序讨论、单次批次回传和助手归档回读通过。", flush=True)
 
 
 def check_schedule_recovery(yi, prompts, data, restart_app, task, fired, session):
@@ -1513,8 +2172,10 @@ def main():
     scope = parser.add_mutually_exclusive_group()
     scope.add_argument("--headless", action="store_true", help="使用无窗口宿主验收配置、协作、通知、归档和调度")
     scope.add_argument("--handoff", action="store_true", help="验收无窗口宿主和桌面的双向接管")
+    scope.add_argument("--watch", action="store_true", help="验收无窗口和桌面宿主的会话订阅及独立观察窗口")
     scope.add_argument("--group", action="store_true", help="只验收群聊 CLI")
     scope.add_argument("--schedule", action="store_true", help="只验收定时任务 CLI")
+    scope.add_argument("--schedule-handoff", action="store_true", help="验收定时会话、群聊与批次协作执行中的双向交接")
     scope.add_argument("--notify", action="store_true", help="只验收异步协作与汇总")
     scope.add_argument("--memory-bot", action="store_true", help="只验收记忆与 Bot")
     scope.add_argument("--session-file", action="store_true", help="只验收会话文件输入、回复截断和等待")
@@ -1540,8 +2201,11 @@ def main():
             "updates": {"channel": "local"},
             "providers": {"codex": False, "antigravity": True, "opencode": False, "codebuddy": False, "pi": False},
         }
-        if options.headless or options.handoff or options.group or options.session_file or options.notify or options.schedule:
+        if (options.headless or options.handoff or options.watch or options.group or options.session_file
+                or options.notify or options.schedule or options.schedule_handoff):
             settings["general"] = {"desktop_notifications": False, "notification_sound": False}
+        if options.watch:
+            settings["chat_defaults"] = {"default_full_access": False}
         (data / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
         (project / "guide.md").write_text("# 验收\n", encoding="utf-8", newline="\n")
         env = {key: value for key, value in os.environ.items() if not key.startswith("YI_CODE_")}
@@ -1550,8 +2214,8 @@ def main():
         def git(*args):
             subprocess.run(["git.exe", "-C", project, *args], env=env, check=True, capture_output=True,
                            creationflags=subprocess.CREATE_NO_WINDOW, timeout=10)
-        if not (options.headless or options.handoff or options.group or options.memory_bot or options.session_file
-                or options.notify or options.schedule):
+        if not (options.headless or options.handoff or options.watch or options.group or options.memory_bot
+                or options.session_file or options.notify or options.schedule or options.schedule_handoff):
             git("init", "-b", "main")
             git("config", "user.name", "yi-cli smoke")
             git("config", "user.email", "yi-cli@example.invalid")
@@ -1559,11 +2223,11 @@ def main():
             git("commit", "-m", "test: seed isolated CLI project")
         app = handle = None
 
-        def run(*args, sender=None, cwd=None):
+        def run(*args, sender=None, cwd=None, stdin=None):
             child_env = env.copy()
             if sender:
                 child_env["YI_CODE_SESSION_ID"] = sender
-            process = subprocess.run([cli, "--json", *args], cwd=cwd, env=child_env, capture_output=True,
+            process = subprocess.run([cli, "--json", *args], cwd=cwd, env=child_env, input=stdin, capture_output=True,
                                      encoding="utf-8", timeout=12, creationflags=subprocess.CREATE_NO_WINDOW)
             return process.returncode, json.loads(process.stdout) if process.stdout else {"error": process.stderr}
 
@@ -1593,6 +2257,7 @@ def main():
             handle = window.handle
             wait_for(lambda: (result := run("status"))[0] == 0 and not result[1]["result"]["busy"], "CLI 未就绪")
             assert [item["agent"] for item in yi("catalog")["providers"] if item["enabled"]] == ["antigravity"]
+            return window
 
         def restart_app(after_close=None):
             nonlocal app, handle
@@ -1619,11 +2284,22 @@ def main():
             return
 
         try:
+            if options.watch:
+                with import_module("mcp-smoke").headless_host(exe, root, env):
+                    check_watch(fixture, run, yi, prompt_texts, cli, env, start_app)
+                    check_watch_inputs(root, run, yi, history, cli, env, start_app)
+                open_app()
+                check_watch(fixture, run, yi, prompt_texts, cli, env)
+                check_watch_inputs(root, run, yi, history, cli, env)
+                return
             if options.handoff:
                 check_handoff(project, data, fixture, run, yi, history, prompt_texts,
                               start_app, open_app, restart_app, cli, env)
                 return
             open_app()
+            if options.schedule_handoff:
+                check_schedule_handoff(fixture, run, yi, history, prompt_texts, start_app, restart_app)
+                return
             if options.schedule:
                 check_schedule(yi, prompt_texts, data, restart_app)
                 return

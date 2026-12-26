@@ -11,6 +11,7 @@ impl Host {
             command,
             sender,
             reply,
+            watch,
         } = request;
         if cli::background::is_host() && !command.background_capable() {
             let _ = reply.send(Err(anyhow::anyhow!("此命令需要打开 yi-code 窗口")));
@@ -60,6 +61,14 @@ impl Host {
             Command::Session {
                 action: Action::Archive { ids },
             } => self.archive(ids),
+            Command::Session {
+                action: Action::Watch { id },
+            } => commands::watch_target(&self.store.library, &id, |task| self.provider_id(task))
+                .and_then(|task| {
+                    let client = watch.context("缺少会话订阅通道")?;
+                    let initial = session::snapshot(task, self.chats.get(&task.slug), &self.queues);
+                    Ok(self.watches.subscribe(&task.slug, client, initial))
+                }),
             Command::Session { action } => self.session(action, sender.as_deref()),
             Command::Status => Ok(commands::status(&self.store.library, true, false)),
             Command::Catalog { refresh: false } => {
@@ -168,15 +177,7 @@ impl Host {
     pub(super) fn info(&self, task: &Conversation) -> commands::SessionInfo<'_> {
         let chat = self.chats.get(&task.slug);
         let queue_count = self.queues.get(&task.slug).map_or(0, |q| q.len());
-        let status = if task.archived {
-            "archived"
-        } else if let Some(chat) = chat {
-            chat.status(queue_count > 0)
-        } else if queue_count > 0 {
-            "queued"
-        } else {
-            "offline"
-        };
+        let status = session::status(task, chat, queue_count > 0);
         let updated_at = chat
             .and_then(|c| c.updated_at)
             .or_else(|| {
@@ -220,7 +221,7 @@ impl Host {
             permission,
             configs,
             wait,
-            text,
+            message,
             activate,
             standalone,
             notify,
@@ -263,7 +264,7 @@ impl Host {
         let callback = self.callback_request(sender, notify, batch)?;
         let slug = format!("chat-{}", Uuid::new_v4().simple());
         let (first, mut receipt) =
-            commands::creation_receipt(&mut self.queues, &workspace, &slug, text, callback)?;
+            commands::creation_receipt(&mut self.queues, &workspace, &slug, *message, callback)?;
         if let Err(error) = self
             .store
             .create_session(&workspace, slug.clone(), name, agent, launch)
@@ -312,11 +313,12 @@ impl Host {
                 Err(cleanup) => error.context(format!("清理新会话失败：{cleanup:#}")),
             };
             let _ = job.reply.send(Err(error));
-        } else {
+        } else if chat.core.phase != Phase::Offline {
             let message = format!("{error:#}");
             chat.rejoining = false;
             chat.turn.last_error = Some(message.clone());
-            chat.core.finish([], ReplyOutcome::Disconnected(message));
+            chat.core
+                .finish(chat.turn.replies(), ReplyOutcome::Disconnected(message));
         }
     }
 
@@ -378,6 +380,8 @@ impl Host {
                 return commands::list(&self.store.library, action, |task| self.info(task));
             }
             Action::Read { id, .. }
+            | Action::Approve { id, .. }
+            | Action::Answer { id, .. }
             | Action::Steer { id, .. }
             | Action::Restore { id }
             | Action::Delete { id, .. }
@@ -387,7 +391,7 @@ impl Host {
             | Action::Wait { id, .. }
             | Action::Queue { id }
             | Action::Connect { id }
-            | Action::Cancel { id }
+            | Action::Cancel { id, .. }
             | Action::Resume { id }
             | Action::Dequeue { id, .. }
             | Action::MoveToFront { id, .. } => id,
@@ -423,7 +427,12 @@ impl Host {
                     .remove(&message)
                     .with_context(|| format!("此会话中找不到消息 {message}"));
             }
-            Action::Read { limit, since, .. } => {
+            Action::Read {
+                limit,
+                since,
+                search,
+                ..
+            } => {
                 let cutoff = since
                     .as_deref()
                     .map(|raw| cli::parse_since_cutoff(raw, chrono::Local::now()))
@@ -434,11 +443,16 @@ impl Host {
                         saved.messages,
                         limit,
                         cutoff,
+                        search.as_deref(),
                     )));
                 }
                 if let Some(chat) = self.chats.get(&slug) {
                     ensure!(!chat.core.phase.is_opening(), "会话正在连接或加载历史");
-                    return Ok(Value::Array(chat.recent_messages(limit, cutoff)));
+                    return Ok(Value::Array(chat.search_messages(
+                        limit,
+                        cutoff,
+                        search.as_deref(),
+                    )));
                 }
                 return session_messages::read_cached_messages(
                     &self.store.session_cache_dir(),
@@ -446,6 +460,7 @@ impl Host {
                     task.acp.as_ref().map(|s| &s.id),
                     limit,
                     cutoff,
+                    search.as_deref(),
                 )
                 .context(if task.archived {
                     "会话已归档"
@@ -478,20 +493,22 @@ impl Host {
                 )
             }
             Action::Send {
-                text,
+                message,
                 notify,
                 batch,
                 ..
             } => {
                 let mut callback = self.callback_request(sender, notify, batch)?;
-                let text = commands::message_text(&self.store.library, sender, &slug, text)?;
+                let (text, attachments) =
+                    commands::outgoing_message(&self.store.library, sender, &slug, *message)?;
                 let chat = self.connect(&slug)?;
                 if let Some(callback) = &mut callback {
                     callback.resume = !chat.core.phase.is_running();
                 }
                 let empty = self.queues.get(&slug).is_none();
                 ensure!(!draft || empty, "该临时会话已有待发任务");
-                let (message, mut receipt) = self.queues.dispatch(&slug, text, callback)?;
+                let (message, mut receipt) =
+                    self.queues.dispatch(&slug, text, attachments, callback)?;
                 if draft && let Err(error) = self.store.commit_draft(&slug, None) {
                     self.queues.rollback_dispatch(&slug, message)?;
                     return Err(error);
@@ -532,12 +549,15 @@ impl Host {
                 self.connect(&slug)?;
                 Ok(json!({"accepted":true}))
             }
-            Action::Cancel { .. } => {
-                self.chats
-                    .get_mut(&slug)
-                    .context("会话尚未连接")?
-                    .cancel()?;
+            Action::Cancel { message, .. } => {
+                let chat = self.chats.get_mut(&slug).context("会话尚未连接")?;
+                chat.core.check_cancel(message)?;
+                chat.cancel()?;
                 Ok(json!({"accepted":true}))
+            }
+            Action::Approve { .. } | Action::Answer { .. } => {
+                let chat = self.chats.get_mut(&slug).context("会话尚未连接")?;
+                commands::respond(&mut chat.core, sender, action)
             }
             Action::Resume { .. } => {
                 if self.queues.get(&slug).is_some() {

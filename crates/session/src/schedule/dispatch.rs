@@ -48,7 +48,7 @@ pub struct PendingRun {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum Action {
+pub enum Preparation {
     Create {
         workspace: String,
         slug: String,
@@ -61,6 +61,11 @@ pub enum Action {
         bot_id: Uuid,
     },
     CommitDraft(String),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Action {
+    Prepare(Preparation),
     Configure {
         slug: String,
         model: String,
@@ -184,7 +189,9 @@ impl ScheduleStore {
                 );
                 if session.draft {
                     ensure!(queues.get(session_id).is_none(), "目标临时会话已有待发任务");
-                    return Ok(Action::CommitDraft(session_id.clone()));
+                    return Ok(Action::Prepare(Preparation::CommitDraft(
+                        session_id.clone(),
+                    )));
                 }
                 return run.enqueue(queues, session_id, text, false);
             }
@@ -234,18 +241,18 @@ impl ScheduleStore {
         {
             (last.as_str(), true)
         } else if let Some(bot_id) = bot {
-            return Ok(Action::RunBot {
+            return Ok(Action::Prepare(Preparation::RunBot {
                 workspace: workspace.clone(),
                 slug: created,
                 bot_id,
-            });
+            }));
         } else {
-            return Ok(Action::Create {
+            return Ok(Action::Prepare(Preparation::Create {
                 workspace: workspace.clone(),
                 slug: created,
                 title: run.title(reuse),
                 agent,
-            });
+            }));
         };
         if let Some(model) = model.map(str::trim).filter(|m| !m.is_empty())
             && configured != Some(slug)

@@ -1,5 +1,5 @@
 use super::*;
-use acp::worker::{Delivery, Posted, Record};
+use agent_client_protocol::v1::schema::StopReason;
 
 impl Workspace {
     pub(in crate::ui) fn detach_chats(&mut self) -> anyhow::Result<()> {
@@ -16,9 +16,17 @@ impl Workspace {
                     .and_then(|task| task.acp.as_ref());
                 self.chats.save_session_cache(slug, saved);
             }
-            if (chat.active_turn.is_some() || self.ui_state.background_sessions.contains_key(slug))
-                && let Some(client) = &chat.connection
-            {
+            // 群成员可能还在连接或应用配置，已落盘的排队轮次也需要接管。
+            let Some(client) = chat.core.connection() else {
+                continue;
+            };
+            let preparing_member = chat.core.phase != Phase::Idle
+                && self
+                    .view
+                    .library
+                    .member_group(slug)
+                    .is_some_and(|group| self.groups.ready(group.id, slug));
+            if chat.active_turn.is_some() || active.contains_key(slug) || preparing_member {
                 active.insert(slug.clone(), client.id);
                 clients.push(client);
             }
@@ -55,7 +63,7 @@ impl Workspace {
             }
         }
         for chat in self.chats.tasks.values_mut() {
-            chat.connection = None;
+            chat.core.release();
         }
         self.ui_state.background_sessions.clear();
         self.chats.flush_session_cache();
@@ -79,6 +87,14 @@ impl Workspace {
             return;
         };
         if delivery.previous {
+            if matches!(
+                delivery.record,
+                Record::Event(acp::Event::HistoryReply { .. })
+            ) {
+                self.chat_event(slug, generation, delivery, w, cx);
+                return;
+            }
+            let effect = chat.apply_delivery(&delivery);
             match delivery.record {
                 Record::Event(acp::Event::Ready(session, restore, config)) => {
                     chat.session = Some(session);
@@ -96,35 +112,23 @@ impl Workspace {
                 Record::Event(acp::Event::SteeringSupported(supported)) => {
                     chat.runtime_steering_supported = Some(supported)
                 }
-                Record::Event(event @ acp::Event::HistoryReply { .. }) => {
-                    self.chat_event(slug, generation, event, w, cx);
-                }
-                Record::Event(acp::Event::SteerResult(index, result)) => {
-                    let _ = chat.apply_steer_result(index, result);
+                Record::Event(acp::Event::SteerResult(index, _)) => {
+                    if let Effect::Steer(outcome) = effect {
+                        let _ = chat.apply_steer_result(index, outcome);
+                    }
                 }
                 Record::Posted(post) => chat.restore_post(post, true),
-                Record::Cancelling if chat.active_turn.is_some() => {
-                    chat.core.phase = Phase::Cancelling
-                }
-                Record::Finished(event, timing) => {
+                Record::Finished(_, timing) => {
                     chat.notification_turn = None;
-                    if let Some(turn) = chat.active_turn.take() {
-                        let cancelling = chat.core.phase == Phase::Cancelling;
-                        if cancelling {
-                            chat.core.phase = Phase::Connecting;
-                        }
-                        let last_reply =
-                            replies::last_agent_reply(&chat.entries[turn.first_entry..]);
-                        let has_agent_reply = last_reply.is_some();
-                        let outcome = match event {
-                            acp::Event::End(reason) => {
-                                ReplyOutcome::from_stop(reason, cancelling, last_reply)
-                            }
-                            acp::Event::PromptError(error) | acp::Event::Disconnected(error) => {
-                                ReplyOutcome::Failed(error)
-                            }
-                            _ => return,
+                    if chat.active_turn.take().is_some() {
+                        let Effect::Finished(outcome) = effect else {
+                            return;
                         };
+                        // 停放的 Worker 会把最后一轮作为历史回放，接管后仍需结算协助会话。
+                        chat.helper_finished = outcome == ReplyOutcome::Completed
+                            && self.view.library.session_workspace(slug).is_some_and(
+                                |(_, _, task)| task.helper_for.is_some() && task.side_chat,
+                            );
                         let interrupt_label = replies::interrupt_label(&outcome);
                         if let Some(error) = outcome.status().1 {
                             chat.set_error(error.to_owned());
@@ -135,27 +139,7 @@ impl Workspace {
                         } else {
                             chat.clear_error();
                         }
-                        if matches!(outcome, ReplyOutcome::Completed)
-                            && !has_agent_reply
-                            && let Some(Entry::Message(RoleInChat::User, _, prompt_text, _)) = turn
-                                .first_entry
-                                .checked_sub(1)
-                                .and_then(|idx| chat.entries.get(idx))
-                            && acp::is_compact_command(prompt_text)
-                        {
-                            chat.usage.mark_compacted_pending_refresh();
-                            chat.entries.push(Entry::Message(
-                                RoleInChat::Agent,
-                                None,
-                                acp::COMPACT_COMPLETED_MESSAGE.to_owned(),
-                                None,
-                            ));
-                        }
                         chat.interrupt_tools(interrupt_label);
-                        chat.core.finish(
-                            replies::agent_replies(&chat.entries[turn.first_entry..]),
-                            outcome,
-                        );
                     }
                     if let Some(Entry::Message(RoleInChat::Agent, _, _, details)) =
                         chat.entries.last_mut()
@@ -198,28 +182,20 @@ impl Workspace {
                 writer.save_chat(slug, chat, saved_acp);
             }
         }
+        if matches!(delivery.record, Record::Event(_) | Record::Finished(..)) {
+            if rejoining && let Record::Event(acp::Event::Disconnected(error)) = &delivery.record {
+                self.background_member_lost(slug, error, w, cx);
+                self.schedule_ui_state_save(cx);
+            }
+            self.chat_event(slug, generation, delivery, w, cx);
+            if rejoining {
+                self.sync_antigravity_subagents(slug, cx);
+            }
+            return;
+        }
+        let parked = matches!(delivery.record, Record::Idle);
+        chat.apply_delivery(&delivery);
         match delivery.record {
-            Record::Finished(event, timing) => {
-                if let Some(turn) = &mut chat.active_turn {
-                    turn.finished = Some(timing);
-                }
-                self.chat_event(slug, generation, event, w, cx);
-                if rejoining {
-                    self.sync_antigravity_subagents(slug, cx);
-                }
-                return;
-            }
-            Record::Event(event) => {
-                if rejoining && let acp::Event::Disconnected(error) = &event {
-                    self.background_member_lost(slug, error, w, cx);
-                    self.schedule_ui_state_save(cx);
-                }
-                self.chat_event(slug, generation, event, w, cx);
-                if rejoining {
-                    self.sync_antigravity_subagents(slug, cx);
-                }
-                return;
-            }
             Record::Posted(post) => {
                 let stopped = post.group.is_some_and(|round| {
                     !self
@@ -236,12 +212,10 @@ impl Workspace {
             }
             Record::Cancelling => {
                 if chat.active_turn.is_some() {
-                    chat.core.cancelling();
                     chat.question_cards.clear();
                 }
             }
             Record::Idle => {
-                chat.core.phase = Phase::Idle;
                 chat.notification_turn = None;
                 chat.interrupt_tools("已中断");
                 if !chat.entries.is_empty() && chat.error.is_none() {
@@ -262,13 +236,28 @@ impl Workspace {
                     chat.drive_defaults();
                 }
             }
-            Record::Detached => return,
+            Record::Event(_) | Record::Finished(..) | Record::Detached => return,
         }
         chat.sync_transcript();
         if rejoining {
+            let helper_finished = chat.helper_finished;
             self.sync_antigravity_subagents(slug, cx);
             self.schedule_ui_state_save(cx);
+            if parked {
+                self.drive_member(slug, w, cx);
+                if self
+                    .chats
+                    .queues
+                    .as_ref()
+                    .is_ok_and(|queues| queues.has_target(slug))
+                {
+                    self.resume_pending_dispatches(w, cx);
+                }
+            }
             self.drive_notifications(w, cx);
+            if helper_finished {
+                self.archive_finished_helpers(cx);
+            }
         }
         cx.notify();
     }
@@ -299,7 +288,6 @@ impl Chat {
             self.helper_finished = false;
             self.helper_retry_after = None;
             if !previous {
-                self.core.phase = Phase::Prompting;
                 self.group_turn = post.group;
             }
             let elapsed = (chrono::Utc::now() - post.at).to_std().unwrap_or_default();
@@ -311,10 +299,50 @@ impl Chat {
                 finished: None,
             });
         }
-        if let Some(id) = post.message
-            && self.active_turn.is_some()
+    }
+
+    pub(super) fn apply_delivery(&mut self, delivery: &Delivery) -> Effect {
+        if matches!(
+            delivery.record,
+            Record::Finished(acp::Event::End(StopReason::EndTurn), _)
+                | Record::Event(acp::Event::End(StopReason::EndTurn))
+        ) && *self.core.delivery_phase(delivery) == Phase::Prompting
         {
-            self.core.record_message(id, post.steer);
+            self.complete_silent_command(delivery.previous);
         }
+        let entries = self
+            .active_turn
+            .as_ref()
+            .map_or(&[][..], |turn| &self.entries[turn.first_entry..]);
+        self.core.apply(delivery, replies::agent_replies(entries))
+    }
+
+    // Silent command completions are part of both the transcript and the message receipt.
+    fn complete_silent_command(&mut self, previous: bool) {
+        let Some(turn) = &self.active_turn else {
+            return;
+        };
+        let Some(Entry::Message(RoleInChat::User, _, prompt, _)) = turn
+            .first_entry
+            .checked_sub(1)
+            .and_then(|index| self.entries.get(index))
+        else {
+            return;
+        };
+        let entries = &self.entries[turn.first_entry..];
+        let text =
+            if acp::is_compact_command(prompt) && replies::last_agent_reply(entries).is_none() {
+                self.usage.mark_compacted_pending_refresh();
+                acp::COMPACT_COMPLETED_MESSAGE.to_owned()
+            } else if !previous
+                && entries.is_empty()
+                && let Some(cmd) = acp::parse_slash_command_name(prompt)
+            {
+                format!("命令 `/{cmd}` 已执行完成。")
+            } else {
+                return;
+            };
+        self.entries
+            .push(Entry::Message(RoleInChat::Agent, None, text, None));
     }
 }

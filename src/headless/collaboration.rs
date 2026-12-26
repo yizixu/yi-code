@@ -1,4 +1,5 @@
 use super::*;
+use crate::collaboration::{self as shared, CallbackSession, SessionState};
 use crate::store::CallbackRequest;
 
 impl Host {
@@ -20,67 +21,69 @@ impl Host {
         )
     }
 
+    pub(super) fn collaboration_state(&self, slug: &str) -> SessionState<'_> {
+        let chat = self.chats.get(slug);
+        SessionState {
+            core: chat.map(|chat| &chat.core),
+            rejoining: self.handoff.background_sessions.contains_key(slug)
+                || chat.is_some_and(|chat| chat.rejoining),
+            active_turn: false,
+            configuring: chat.is_some_and(|chat| chat.config_job.is_some()),
+            has_error: chat.is_some_and(|chat| chat.turn.last_error.is_some()),
+            helper_finished: chat.is_some_and(|chat| chat.helper_finished),
+        }
+    }
+
     pub(super) fn resume_pending_dispatches(&mut self) {
-        let pending: Vec<_> = self
-            .queues
-            .pending_callbacks()
-            .filter(|task| task.should_resume(&self.queues))
-            .filter(|task| {
-                !self.chats.contains_key(&task.session_id)
-                    && self.available(&task.session_id).is_ok()
-            })
-            .map(|task| task.session_id.clone())
-            .collect();
+        let pending = shared::pending_dispatches(
+            &self.queues,
+            &self.store.library,
+            |agent| self.settings.providers.enabled(agent),
+            |slug| self.collaboration_state(slug),
+        );
         for slug in pending {
-            match self.connect(&slug) {
-                Ok(chat) => chat.send_on_connect = true,
-                Err(error) => eprintln!("恢复协助任务 {slug} 失败：{error:#}"),
+            if let Err(error) = self.resume_collaboration(&slug) {
+                eprintln!("恢复协助任务 {slug} 失败：{error:#}");
             }
         }
     }
 
-    pub(super) fn save_callback_results(&mut self) -> Result<()> {
-        let results = self
-            .queues
-            .pending_callbacks()
-            .filter(|task| {
-                !self
-                    .handoff
-                    .background_sessions
-                    .contains_key(&task.session_id)
-            })
-            .filter_map(|task| {
-                let result = match self.chats.get_mut(&task.session_id) {
-                    Some(chat) => {
-                        let model = chat.config.models.as_ref().map(|m| m.current_name());
-                        task.completion(
-                            &self.queues,
-                            Some(&mut chat.core),
-                            model,
-                            chat.turn.last_error.as_deref(),
-                        )
-                    }
-                    None => task.completion(&self.queues, None, None, None),
-                };
-                result.map(|result| (task.message_id, result))
-            })
-            .collect();
-        self.queues.complete_callbacks(results)
+    fn resume_collaboration(&mut self, slug: &str) -> Result<()> {
+        self.connect(slug)?;
+        self.chats
+            .get_mut(slug)
+            .context("找不到协助会话")?
+            .resume(slug, &mut self.queues)
+    }
+
+    pub(super) fn collect_callback_results(&mut self) -> Result<()> {
+        shared::save_callback_results(
+            &mut self.queues,
+            &self.handoff.background_sessions,
+            &mut self.chats,
+            |chat| {
+                if chat.rejoining {
+                    return None;
+                }
+                Some(CallbackSession {
+                    core: &mut chat.core,
+                    model: chat.config.models.as_ref().map(|m| m.current_name()),
+                    startup_error: chat.turn.last_error.as_deref(),
+                })
+            },
+        )
     }
 
     pub(super) fn drive_notifications(&mut self) -> Result<()> {
-        self.save_callback_results()?;
-        for source in self.queues.ready_notifications() {
-            if !self.available(&source).is_ok_and(|task| task.is_open()) {
-                continue;
-            }
-            match self.chats.get_mut(&source) {
-                None => self.connect(&source)?.send_on_connect = true,
-                Some(chat) if chat.core.can_receive_notification() && chat.config_job.is_none() => {
-                    chat.resume(&source, &mut self.queues)?;
-                }
-                _ => {}
-            }
+        self.collect_callback_results()?;
+        let notifications = shared::notifications(
+            &self.queues,
+            &self.store.library,
+            |agent| self.settings.providers.enabled(agent),
+            |slug| self.collaboration_state(slug),
+        );
+        for (source, _) in notifications {
+            self.resume_collaboration(&source)?;
         }
         self.archive_finished_helpers()
     }

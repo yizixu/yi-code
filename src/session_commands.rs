@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 use yi_code::cli;
+use yi_session::{Input, Session, attachment::Attachments, question::Answer};
 
 pub fn status(library: &Library, background: bool, busy: bool) -> Value {
     json!({
@@ -60,15 +61,19 @@ pub fn creation_receipt(
     queues: &mut MessageQueues,
     workspace: &str,
     slug: &str,
-    text: Option<String>,
+    message: cli::SessionMessage,
     callback: Option<CallbackRequest>,
 ) -> Result<(Option<Uuid>, Value)> {
-    let (first_message_id, mut value) = if let Some(text) = text {
-        ensure!(!text.trim().is_empty(), "消息内容为空");
-        let (id, receipt) = queues.dispatch(slug, text, callback)?;
+    let (first_message_id, mut value) = if message.text.is_some() || !message.attachments.is_empty()
+    {
+        let (text, attachments) = message_parts(message)?;
+        let (id, receipt) = queues.dispatch(slug, text, attachments, callback)?;
         (Some(id), receipt)
     } else {
-        ensure!(callback.is_none(), "登记回传需要首条任务 text 或 file");
+        ensure!(
+            callback.is_none(),
+            "登记回传需要首条任务 text、file 或 attach"
+        );
         (None, json!({"session_id": slug, "notify_registered":false}))
     };
     value["workspace_id"] = json!(workspace);
@@ -151,19 +156,150 @@ impl SessionInfo<'_> {
 
         if let (Some(core), Some(config)) = (self.core, config) {
             result["config"] = config;
-            result["approvals"] = json!(
-                core.permissions()
-                    .iter()
-                    .map(|permission| json!({
-                        "id": permission.token,
-                        "tool_call": permission.request.tool_call,
-                        "options": permission.request.options,
-                    }))
-                    .collect::<Vec<_>>()
-            );
+            result["approvals"] = approvals(core);
+            result["questions"] = questions(core);
         }
         result
     }
+}
+
+fn approvals(core: &yi_session::Session) -> Value {
+    Value::Array(
+        core.permissions()
+            .iter()
+            .map(|permission| {
+                json!({
+                    "id": permission.token,
+                    "tool_call": permission.request.tool_call,
+                    "options": permission.request.options,
+                })
+            })
+            .collect(),
+    )
+}
+
+fn questions(core: &Session) -> Value {
+    Value::Array(
+        core.questions()
+            .iter()
+            .map(|(token, question)| {
+                let mut item = json!(question.redacted());
+                item["id"] = json!(token);
+                item
+            })
+            .collect(),
+    )
+}
+
+pub fn respond(core: &mut Session, sender: Option<&str>, action: cli::Session) -> Result<Value> {
+    use cli::Session as Action;
+    crate::bot_commands::require_terminal_user(sender, "审批和回答问题")?;
+    let (request, input) = match action {
+        Action::Approve {
+            request,
+            option,
+            confirm,
+            ..
+        } => {
+            ensure!(confirm, "请核对审批内容和选项后使用 --confirm 确认");
+            (
+                request,
+                Input::Decide(
+                    request,
+                    agent_client_protocol::v1::schema::PermissionOptionId::new(option),
+                ),
+            )
+        }
+        Action::Answer {
+            request,
+            values,
+            decline,
+            cancel,
+            ..
+        } => {
+            let (_, question) = core
+                .questions()
+                .front()
+                .filter(|(id, _)| *id == request)
+                .context("当前问题已变化，请重新读取会话")?;
+            let answer = match (values, decline, cancel) {
+                (Some(values), false, false) => question.answer_from_json(&values)?,
+                (None, true, false) => Answer::Decline,
+                (None, false, true) => Answer::Cancel,
+                _ => anyhow::bail!("请指定 --file、--decline 或 --cancel 之一"),
+            };
+            (request, Input::Answer(request, answer))
+        }
+        _ => unreachable!("只处理审批或回答问题"),
+    };
+    ensure!(
+        core.send(input, None)?,
+        "请求已结束或选项已变化，请重新读取会话"
+    );
+    Ok(json!({"accepted": true, "request_id": request}))
+}
+
+pub fn watch_target<'a>(
+    library: &'a Library,
+    id: &str,
+    provider_id: impl Fn(&Conversation) -> Option<String>,
+) -> Result<&'a Conversation> {
+    let slug = resolve_session(library, id, provider_id)?;
+    let (_, _, task) = library.session_workspace(&slug).context("找不到指定会话")?;
+    ensure!(
+        !task.is_group_member() && library.member_group(&slug).is_none(),
+        "群成员会话请通过 group 命令访问"
+    );
+    ensure!(!task.archived, "会话已归档");
+    Ok(task)
+}
+
+/// Keep the live end of a long response visible. Attachments stay in the host.
+pub fn snapshot<'a>(
+    task: &Conversation,
+    core: Option<&yi_session::Session>,
+    status: &str,
+    error: Option<&str>,
+    queues: &MessageQueues,
+    messages: impl DoubleEndedIterator<Item = crate::session_messages::RawMessage<'a>>,
+) -> Value {
+    let mut recent: Vec<_> = messages
+        .rev()
+        .take(20)
+        .map(|message| {
+            let start = message
+                .text
+                .ceil_char_boundary(message.text.len().saturating_sub(24 * 1024));
+            json!({
+                "role": if message.is_user { "user" } else { "assistant" },
+                "text": &message.text[start..],
+                "truncated": start != 0,
+            })
+        })
+        .collect();
+    recent.reverse();
+    let queue = queues.get(&task.slug).into_iter().flatten().map(|item| {
+        let attachments = &item.attachments;
+        json!({
+            "id": item.id,
+            "text": yi_session::short(&item.text, 512),
+            "notification": item.notification,
+            "attachment_count": attachments.images.len() + attachments.files.len() + attachments.contexts.len(),
+        })
+    }).collect();
+    let mut snapshot = json!({
+        "session_id": task.slug,
+        "name": task.name,
+        "agent": task.agent.name(),
+        "status": status,
+        "error": error,
+        "active_messages": core.map_or(&[][..], yi_session::Session::active_messages),
+    });
+    snapshot["messages"] = Value::Array(recent);
+    snapshot["queue"] = Value::Array(queue);
+    snapshot["approvals"] = core.map_or_else(|| json!([]), approvals);
+    snapshot["questions"] = core.map_or_else(|| json!([]), questions);
+    snapshot
 }
 
 pub fn list<'a>(
@@ -309,15 +445,22 @@ pub fn session_launch(
     })
 }
 
-pub fn message_text(
+fn message_parts(message: cli::SessionMessage) -> Result<(String, Attachments)> {
+    let text = message.text.unwrap_or_default();
+    ensure!(
+        !text.trim().is_empty() || !message.attachments.is_empty(),
+        "消息内容为空"
+    );
+    Ok((text, message.attachments))
+}
+
+pub fn outgoing_message(
     library: &Library,
     sender: Option<&str>,
     id: &str,
-    text: Option<String>,
-) -> Result<String> {
-    let mut text = text
-        .filter(|text| !text.trim().is_empty())
-        .context("消息内容为空")?;
+    message: cli::SessionMessage,
+) -> Result<(String, Attachments)> {
+    let (mut text, attachments) = message_parts(message)?;
     if let Some(sender) = sender {
         ensure!(sender != id, "请指定另一个会话作为接收方");
         let (_, _, source) = library
@@ -328,7 +471,7 @@ pub fn message_text(
             source.name
         );
     }
-    Ok(text)
+    Ok((text, attachments))
 }
 
 pub fn provider_entry(

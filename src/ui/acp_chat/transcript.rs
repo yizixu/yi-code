@@ -1150,39 +1150,13 @@ pub(super) fn apply_message(
     // while a standalone slash command (such as a silent `/compact` turn) followed
     // by the next user turn's text must start a new user bubble instead of fusing
     // into `/compact<next message>`.
-    let prev_is_image_only_user = matches!(
-        entries.last(),
-        Some(Entry::Message(RoleInChat::User, None, body, Some(details)))
-            if body.is_empty() && !details.images.is_empty()
-    );
-    let starts_new_prefixed_user = role == RoleInChat::User
+    let starts_new_user = role == RoleInChat::User
         && id.is_none()
-        && !prev_is_image_only_user
-        && (text.starts_with("[yi-code CLI]\n") || text.starts_with("[yi-code CLI]\r\n"));
-    let prev_is_slash_command_boundary = role == RoleInChat::User
-        && id.is_none()
-        && !prev_is_image_only_user
-        && match entries.last() {
-            Some(Entry::Message(RoleInChat::User, None, prev_body, _)) => {
-                if acp::is_compact_command(prev_body) {
-                    !text.starts_with(char::is_whitespace)
-                } else if let Some(cmd) = acp::parse_slash_command_name(prev_body) {
-                    let is_bare_cmd = prev_body.trim().len() == cmd.len() + 1;
-                    is_bare_cmd
-                        && (prev_body.ends_with(char::is_whitespace)
-                            || text.starts_with('/')
-                            || text.chars().next().is_some_and(|ch| {
-                                !ch.is_whitespace()
-                                    && !(ch.is_ascii_alphanumeric()
-                                        || matches!(ch, '-' | '_' | ':'))
-                            }))
-                } else {
-                    false
-                }
-            }
-            _ => false,
-        };
-    let previous = if starts_new_prefixed_user || prev_is_slash_command_boundary {
+        && matches!(entries.last(),
+            Some(Entry::Message(RoleInChat::User, None, body, details))
+            if !(body.is_empty() && details.as_ref().is_some_and(|d| !d.images.is_empty()))
+                && crate::session_messages::starts_user_message(body, &text));
+    let previous = if starts_new_user {
         None
     } else if id.is_some() && role != RoleInChat::User {
         entries

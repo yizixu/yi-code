@@ -5,8 +5,9 @@ use yi_session::{
     MessageQueues,
     agent::Agent,
     schedule::{
-        Action, Catalog, Delivery, RunSource, RunStatus, ScheduleDraft, ScheduleStore,
-        ScheduleTarget, ScheduleTrigger, SessionInfo,
+        Action, Catalog, Delivery, Preparation, Resources, RunSource, RunStatus, Runtime,
+        ScheduleDraft, ScheduleHost, ScheduleRun, ScheduleStore, ScheduleTarget, ScheduleTrigger,
+        SessionInfo, drive,
     },
 };
 
@@ -84,7 +85,9 @@ fn restart_after_advancing_and_after_dispatch_preserves_one_delivery() -> Result
     assert_eq!(store.pending().unwrap().id, id);
     let mut queues = MessageQueues::load(dir, |_| false)?;
     let mut host = Host::default();
-    let Action::Create { slug, title, .. } = store.dispatch_next(&host, &mut queues, None)? else {
+    let Action::Prepare(Preparation::Create { slug, title, .. }) =
+        store.dispatch_next(&host, &mut queues, None)?
+    else {
         panic!("应先创建会话")
     };
     assert_eq!(title.chars().count(), 80);
@@ -185,7 +188,9 @@ fn manual_queue_keeps_order_and_original_target_across_edits_and_restart() -> Re
         ..Host::default()
     };
     assert!(store.complete(second, Err(anyhow!("乱序"))).is_err());
-    let Action::RunBot { slug, .. } = store.dispatch_next(&host, &mut queues, None)? else {
+    let Action::Prepare(Preparation::RunBot { slug, .. }) =
+        store.dispatch_next(&host, &mut queues, None)?
+    else {
         panic!("应先运行原 Bot")
     };
     host.session = Some(slug.clone());
@@ -201,7 +206,7 @@ fn manual_queue_keeps_order_and_original_target_across_edits_and_restart() -> Re
     host.draft = true;
     assert_eq!(
         store.dispatch_next(&host, &mut queues, None)?,
-        Action::CommitDraft("draft".into())
+        Action::Prepare(Preparation::CommitDraft("draft".into()))
     );
     assert!(queues.get("draft").is_none());
     let run = store.complete(second, Err(anyhow!("提交失败")))?;
@@ -211,5 +216,121 @@ fn manual_queue_keeps_order_and_original_target_across_edits_and_restart() -> Re
     store.enqueue_manual(task.id, now)?;
     store.delete(task.id)?;
     assert!(ScheduleStore::load(temp.path()).pending().is_none());
+    Ok(())
+}
+
+struct ReconnectingHost {
+    scheduler: Runtime,
+    queues: MessageQueues,
+    slug: Option<String>,
+    configuring: Option<Uuid>,
+    wakes: Vec<String>,
+}
+
+impl ScheduleHost for ReconnectingHost {
+    fn resources(&mut self) -> Result<Resources<'_, impl Catalog>> {
+        Ok(Resources {
+            runtime: &mut self.scheduler,
+            queues: &mut self.queues,
+            catalog: Host {
+                session: self.slug.clone(),
+                ..Host::default()
+            },
+        })
+    }
+
+    fn blocked(&self) -> bool {
+        self.configuring.is_some()
+    }
+
+    fn prepare(&mut self, _: Uuid, _: Uuid, action: Preparation) -> Result<()> {
+        let Preparation::Create { slug, .. } = action else {
+            panic!("仅预期创建会话")
+        };
+        assert!(self.slug.replace(slug).is_none());
+        Ok(())
+    }
+
+    fn configure(&mut self, id: Uuid, slug: &str, model: String) -> Result<bool> {
+        assert_eq!(self.slug.as_deref(), Some(slug));
+        assert_eq!(model, "deep");
+        assert!(self.configuring.replace(id).is_none());
+        Ok(false)
+    }
+
+    fn group(&mut self, _: Uuid, _: Uuid, _: String) -> Result<()> {
+        unreachable!()
+    }
+
+    fn resume(&mut self, slug: &str, wake: bool, reused: bool) {
+        assert!(wake && !reused);
+        self.wakes.push(slug.to_owned());
+    }
+
+    fn completed(&mut self, _: String, run: ScheduleRun) {
+        assert_eq!(run.status, RunStatus::Launched);
+    }
+}
+
+#[test]
+fn due_during_replay_survives_handoff_and_waits_for_configuration() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let open = |slug| -> Result<ReconnectingHost> {
+        Ok(ReconnectingHost {
+            scheduler: Runtime::load(temp.path()),
+            queues: MessageQueues::load(temp.path(), |_| true)?,
+            slug,
+            configuring: None,
+            wakes: Vec::new(),
+        })
+    };
+    let start = Local::now();
+    let due = start + Duration::minutes(1);
+    let mut host = open(None)?;
+    let task = host.scheduler.store.upsert(
+        ScheduleDraft {
+            trigger: ScheduleTrigger::Once {
+                at: due.to_rfc3339(),
+            },
+            ..draft(ScheduleTarget::Agent {
+                workspace_id: "scratch".into(),
+                agent: Agent::CodexChat,
+                reuse_session: false,
+                model: Some("deep".into()),
+            })
+        },
+        start,
+    )?;
+    assert!(!drive(&mut host, start, false)?);
+    assert!(drive(&mut host, due, false)?);
+    assert!(host.slug.is_none());
+    let id = host.scheduler.store.pending().unwrap().id;
+    drop(host);
+
+    let mut host = open(None)?;
+    assert!(!drive(&mut host, due, true)?);
+    let slug = host.slug.clone().unwrap();
+    assert_eq!(host.configuring, Some(id));
+    drive(&mut host, due, true)?;
+    assert!(host.queues.get(&slug).is_none());
+    host.configuring = None;
+    host.scheduler.configured(id, slug.clone());
+    drive(&mut host, due, true)?;
+    assert_eq!(host.wakes, [slug.as_str()]);
+    assert_eq!(host.queues.scheduled_target(id), None);
+    drop(host);
+
+    let mut host = open(Some(slug.clone()))?;
+    drive(&mut host, due, false)?;
+    assert!(host.wakes.is_empty());
+    drive(&mut host, due, true)?;
+    drive(&mut host, due, true)?;
+    assert_eq!(host.wakes, [slug.as_str()]);
+    let queue = host.queues.get(&slug).unwrap();
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue[0].id, id);
+    let runs = &host.scheduler.store.get(task.id).unwrap().runs;
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].id, id);
     Ok(())
 }

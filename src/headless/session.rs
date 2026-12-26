@@ -1,19 +1,19 @@
 use super::*;
 use crate::{
-    acp::worker::{Posted, Record},
     session_config::{Config, DefaultConfigStep, default_steps},
     session_messages::{RawMessage, format_recent_messages},
     session_settings::ChatDefaults,
     store::{Bot, PermissionMode},
 };
-use agent_client_protocol::v1::schema::{
-    ContentBlock, SessionConfigOptionCategory as Category, SessionUpdate,
-};
+use agent_client_protocol::v1::schema::{SessionConfigOptionCategory as Category, SessionUpdate};
 use anyhow::bail;
 use chrono::{DateTime, Local};
 use serde_json::json;
 use std::collections::VecDeque;
-use yi_session::{Event, Input, ReplyOutcome, Restore, Session, worker::turn::Turn};
+use yi_session::{
+    Event, Input, ReplyOutcome, Restore, Session,
+    worker::{Posted, turn::Turn},
+};
 
 pub(super) struct ConfigJob {
     pub receipt: Value,
@@ -22,14 +22,9 @@ pub(super) struct ConfigJob {
     pub reply: tokio::sync::oneshot::Sender<Result<Value>>,
 }
 
-struct Message {
-    is_user: bool,
-    text: String,
-    timestamp: Option<DateTime<Local>>,
-}
+mod history;
 
 pub(super) struct Chat {
-    pub client: Client,
     pub core: Session,
     pub rejoining: bool,
     pub notification_turn: bool,
@@ -44,7 +39,7 @@ pub(super) struct Chat {
     pub group_result: Option<(Uuid, ReplyOutcome, String)>,
     pub helper_finished: bool,
     pub unread: bool,
-    history: VecDeque<Message>,
+    history: history::History,
     steering: bool,
     next_entry: usize,
     pub defaults: VecDeque<DefaultConfigStep>,
@@ -53,9 +48,36 @@ pub(super) struct Chat {
     restore: Option<Restore>,
 }
 
+pub(super) fn status(task: &Conversation, chat: Option<&Chat>, queued: bool) -> &'static str {
+    if task.archived {
+        "archived"
+    } else if let Some(chat) = chat {
+        chat.status(queued)
+    } else if queued {
+        "queued"
+    } else {
+        "offline"
+    }
+}
+
+pub(super) fn snapshot(task: &Conversation, chat: Option<&Chat>, queues: &MessageQueues) -> Value {
+    let messages = chat
+        .into_iter()
+        .filter(|chat| !chat.core.phase.is_opening())
+        .flat_map(Chat::messages);
+    commands::snapshot(
+        task,
+        chat.map(|chat| &chat.core),
+        status(task, chat, queues.get(&task.slug).is_some()),
+        chat.and_then(|chat| chat.turn.last_error.as_deref()),
+        queues,
+        messages,
+    )
+}
+
 impl Chat {
     pub fn new(
-        client: Client,
+        core: Session,
         task: &Conversation,
         defaults: &ChatDefaults,
         bot: Option<&Bot>,
@@ -73,8 +95,7 @@ impl Chat {
             VecDeque::new()
         };
         Self {
-            client,
-            core: Session::new(Phase::Connecting),
+            core,
             rejoining,
             notification_turn: false,
             config_job: None,
@@ -88,7 +109,7 @@ impl Chat {
             group_result: None,
             helper_finished: false,
             unread: false,
-            history: VecDeque::new(),
+            history: history::History::default(),
             steering: task.agent.supports_builtin_steer(),
             next_entry: 0,
             defaults: steps,
@@ -121,34 +142,27 @@ impl Chat {
             .as_str()
     }
 
-    fn remember(&mut self, is_user: bool, text: String, timestamp: Option<DateTime<Local>>) {
-        if self.history.len() == 100 {
-            self.history.pop_front();
-        }
-        self.history.push_back(Message {
-            is_user,
-            text,
-            timestamp,
-        });
-    }
-
-    pub fn recent_messages(&self, limit: usize, since: Option<DateTime<Local>>) -> Vec<Value> {
-        let saved = self.history.iter().map(|msg| RawMessage {
-            is_user: msg.is_user,
-            text: &msg.text,
-            timestamp: msg.timestamp,
-        });
+    fn messages(&self) -> impl DoubleEndedIterator<Item = RawMessage<'_>> + Clone {
         let streaming = self.turn.replies().map(|text| RawMessage {
             is_user: false,
             text,
             timestamp: None,
         });
-        format_recent_messages(saved.chain(streaming).collect(), limit, since)
+        self.history.messages().chain(streaming)
+    }
+
+    pub fn search_messages(
+        &self,
+        limit: usize,
+        cutoff: Option<DateTime<Local>>,
+        search: Option<&str>,
+    ) -> Vec<Value> {
+        format_recent_messages(self.messages(), limit, cutoff, search)
     }
 
     fn posted(&mut self, post: Posted) {
         self.updated_at = Some(post.at.with_timezone(&Local));
-        self.remember(true, post.display, self.updated_at);
+        self.history.push(true, post.display, self.updated_at, None);
         if let Some(entry) = post.steer {
             self.next_entry = self.next_entry.max(entry + 1);
         } else {
@@ -161,14 +175,11 @@ impl Chat {
     }
 
     pub fn submit(&mut self, input: Input, post: Option<Posted>) -> Result<()> {
-        let message = post.as_ref().and_then(|p| p.message);
-        let display = post.clone();
-        let accepted = self.core.submit(input, message, |input| {
-            ensure!(self.client.send(input, post), "会话连接已断开");
-            Ok(())
-        })?;
-        ensure!(accepted, "当前会话状态不允许该操作");
-        if let Some(post) = display {
+        ensure!(
+            self.core.send(input, post.clone())?,
+            "当前会话状态不允许该操作"
+        );
+        if let Some(post) = post {
             self.posted(post);
         }
         Ok(())
@@ -215,15 +226,12 @@ impl Chat {
             steer.is_some(),
             self.core.can_receive_notification(),
             |message| {
-                let post = Posted {
-                    display: message.attachments.prompt_text(&message.text).into_owned(),
-                    notification: message.notification,
-                    images: Vec::new(),
-                    message: Some(message.id),
-                    group: None,
+                let post = Posted::new(
+                    message.attachments.prompt_text(&message.text).into_owned(),
+                    Some((message.id, message.notification)),
+                    None,
                     steer,
-                    at: chrono::Utc::now(),
-                };
+                );
                 let text = message.text.clone();
                 let attachments = message.attachments.clone();
                 let input = match steer {
@@ -282,22 +290,18 @@ impl Chat {
                     configuring = true;
                 }
             }
+            Record::Event(Event::HistoryReply {
+                id,
+                completed_at: Some(time),
+                ..
+            }) if self.provider_id.is_none() => {
+                self.history.set_reply_time(id, time.with_timezone(&Local));
+            }
             Record::Event(Event::Update(update)) => match update.as_ref() {
                 SessionUpdate::ConfigOptionUpdate(update) => {
                     self.config = Config::new(&update.config_options)
                 }
-                SessionUpdate::UserMessageChunk(chunk)
-                | SessionUpdate::AgentMessageChunk(chunk)
-                    if self.provider_id.is_none() =>
-                {
-                    if let ContentBlock::Text(text) = &chunk.content {
-                        self.remember(
-                            matches!(update.as_ref(), SessionUpdate::UserMessageChunk(_)),
-                            text.text.clone(),
-                            None,
-                        );
-                    }
-                }
+                update if self.provider_id.is_none() => self.history.replay(update),
                 _ => {}
             },
             Record::Event(Event::ConfigSet(result)) => {
@@ -347,7 +351,7 @@ impl Chat {
                 self.group_result = Some((round, outcome, text));
             }
             for text in replies {
-                self.remember(false, text, self.updated_at);
+                self.history.push(false, text, self.updated_at, None);
             }
         }
         if !live {

@@ -33,7 +33,7 @@ impl MessageQueues {
                 if self.get(target).is_none() {
                     next.scheduled_heads.insert(target.to_owned(), run_id);
                 }
-                next.enqueue(target, run_id, text);
+                next.enqueue(target, run_id, text, Default::default());
                 target
             }
         };
@@ -126,7 +126,7 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let load = || MessageQueues::load(temp.path(), |_| true);
         let mut queues = load()?;
-        let (prior, _) = queues.dispatch("paused", "用户消息".into(), None)?;
+        let (prior, _) = queues.dispatch("paused", "用户消息".into(), Default::default(), None)?;
         let run = Uuid::new_v4();
         queues.dispatch_scheduled("paused", "任务".into(), run)?;
         queues.remove("paused", prior)?;
@@ -137,7 +137,8 @@ mod tests {
         assert!(queues.get("other").is_none());
 
         queues.dispatch_scheduled("reordered", "任务".into(), Uuid::new_v4())?;
-        let (user, _) = queues.dispatch("reordered", "用户消息".into(), None)?;
+        let (user, _) =
+            queues.dispatch("reordered", "用户消息".into(), Default::default(), None)?;
         queues.move_message("reordered", user, 0)?;
         queues.remove("reordered", user)?;
         assert!(load()?.scheduled_heads().is_empty());

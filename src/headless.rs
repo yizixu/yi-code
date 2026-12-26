@@ -1,9 +1,6 @@
 //! Single writer for the CLI and Worker streams. No window or UI event loop.
 use crate::{
-    acp::{
-        ChatHost,
-        worker::{Client, Delivery},
-    },
+    acp::{ChatHost, worker},
     session_commands as commands,
     session_settings::SessionSettings,
     store::{Conversation, MessageQueues, Store},
@@ -25,6 +22,7 @@ use yi_code::cli::{self, background::Lease};
 use yi_session::{
     Phase,
     storage::{read_json, save_json},
+    worker::{Delivery, Record},
 };
 
 mod archive;
@@ -56,8 +54,10 @@ struct Host {
     queues: MessageQueues,
     settings: SessionSettings,
     groups: groups::Groups,
-    schedules: schedules::Schedules,
+    schedules: crate::schedule::Runtime,
+    configuring_schedule: Option<(Uuid, String)>,
     handoff: Handoff,
+    watches: yi_session::watch::Subscriptions,
     chats: HashMap<String, Chat>,
     events: SelectAll<LocalBoxStream<'static, (String, Uuid, Delivery)>>,
 }
@@ -72,18 +72,22 @@ pub fn run(dir: PathBuf) -> Result<()> {
     } else {
         Handoff::default()
     };
+    let schedules = crate::schedule::Runtime::load(&dir);
+    schedules.store.ensure_loaded()?;
     let mut host = Host {
         groups: groups::Groups::new(
             crate::group_history::directory(&dir),
             &store,
             &handoff.background_sessions,
         )?,
-        schedules: schedules::Schedules::new(&dir)?,
+        schedules,
+        configuring_schedule: None,
         settings: SessionSettings::load(&dir)?,
         queues: store.open_message_queues()?,
         store,
         dir,
         handoff,
+        watches: Default::default(),
         chats: HashMap::new(),
         events: SelectAll::new(),
     };
@@ -113,17 +117,20 @@ impl Host {
         lease: &Lease,
     ) -> Result<()> {
         let mut check = tokio::time::interval(Duration::from_millis(120));
+        let mut publish = tokio::time::interval(yi_session::watch::UPDATE_INTERVAL);
+        publish.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut changed = false;
         let automatic = cli::background::is_host();
         let mut last_call = Instant::now();
         let mut wake = Instant::now();
         let mut dirty = true;
         let mut handing_off = lease.handoff_requested();
-        self.resume_pending_dispatches();
+        let mut restore_dispatches = true;
         loop {
             let ready = !self.chats.values().any(|chat| chat.rejoining);
-            if ready && (dirty || Instant::now() >= wake) {
+            if dirty || Instant::now() >= wake {
                 dirty = false;
-                // 交接期间仍需保存刚结束的群聊轮次，避免重接时误判为中断。
+                changed = true;
                 let mut retry = false;
                 let mut report = |result: Result<()>| {
                     if let Err(error) = result {
@@ -131,9 +138,17 @@ impl Host {
                         retry = true;
                     }
                 };
-                report(self.drive_groups());
-                if !handing_off {
-                    report(self.drive_schedules());
+                if ready && !handing_off && restore_dispatches {
+                    self.resume_pending_dispatches();
+                    restore_dispatches = false;
+                }
+                // 回放和交接期间先持久化到期项，接管完成后再投递。
+                report(self.drive_schedules(ready && !handing_off));
+                // 先保存定时投递记录，再推进群聊。交接前也要结算刚结束的成员轮次。
+                if ready {
+                    report(self.drive_groups());
+                }
+                if ready && !handing_off {
                     report(self.drive_notifications());
                 }
                 let delay = if retry {
@@ -145,10 +160,12 @@ impl Host {
             }
             let idle_exit = automatic
                 && last_call.elapsed() >= Duration::from_secs(60)
+                && self.watches.is_empty()
                 && !self.chats.values().any(|chat| chat.core.phase.is_running());
             if (handing_off || idle_exit) && ready && !self.chats.values().any(Chat::starting) {
                 match self
-                    .save_callback_results()
+                    .collect_callback_results()
+                    .and_then(|_| self.archive_finished_helpers())
                     .and_then(|_| self.save_handoff())
                 {
                     Ok(()) => return self.detach(),
@@ -156,9 +173,14 @@ impl Host {
                 }
             }
             tokio::select! {
+                _ = publish.tick(), if changed && !self.watches.is_empty() => {
+                    self.publish_sessions();
+                    changed = false;
+                }
                 _ = check.tick() => {
+                    self.watches.prune();
                     let requested = lease.handoff_requested();
-                    dirty |= handing_off && !requested;
+                    dirty |= handing_off != requested;
                     handing_off = requested;
                 }
                 request = inbox.recv(), if !handing_off && ready => {
@@ -167,8 +189,15 @@ impl Host {
                     dirty = true;
                 }
                 Some((slug, id, delivery)) = self.events.next(), if !self.events.is_empty() => {
-                    let Some(chat) = self.chats.get_mut(&slug).filter(|chat| chat.client.id == id && chat.core.phase != Phase::Offline) else { continue };
-                    dirty |= !delivery.previous && !matches!(delivery.record, crate::acp::worker::Record::Event(yi_session::Event::Update(_)));
+                    let Some(chat) = self.chats.get_mut(&slug)
+                        .filter(|chat| chat.core.connection().is_some_and(|connection| connection.id == id))
+                    else {
+                        continue;
+                    };
+                    if !delivery.previous {
+                        changed = true;
+                        dirty |= chat.rejoining || !matches!(delivery.record, Record::Event(yi_session::Event::Update(_)));
+                    }
                     if let Err(error) = chat.deliver(&slug, delivery, &mut self.store, &mut self.queues) {
                         self.fail(&slug, error);
                         dirty = true;
@@ -176,6 +205,16 @@ impl Host {
                 }
             }
         }
+    }
+
+    fn publish_sessions(&mut self) {
+        self.watches.publish(|slug| {
+            let (_, _, task) = self.store.library.session_workspace(slug)?;
+            if task.archived {
+                return None;
+            }
+            Some(session::snapshot(task, self.chats.get(slug), &self.queues))
+        });
     }
 
     fn available(&self, slug: &str) -> Result<&Conversation> {
@@ -202,7 +241,7 @@ impl Host {
             let (project, workspace, task) = self.store.library.session_workspace(slug).unwrap();
             let host = ChatHost::new(&self.store.library, &self.dir, slug);
             let resume = self.handoff.background_sessions.get(slug).copied();
-            let (client, events) = Client::open(
+            let (core, events) = worker::open(
                 crate::session_config::worker_task(
                     &self.store.library,
                     task,
@@ -214,10 +253,10 @@ impl Host {
                 resume,
             )?;
             self.handoff.background_sessions.remove(slug);
-            let id = client.id;
+            let id = core.connection().context("会话未连接")?.id;
             let key = slug.to_owned();
             let mut chat = Chat::new(
-                client,
+                core,
                 task,
                 &self.settings.chat_defaults,
                 task.bot_id.and_then(|id| self.store.library.global_bot(id)),
@@ -241,31 +280,32 @@ impl Host {
 
     fn save_handoff(&mut self) -> Result<()> {
         for (slug, chat) in &self.chats {
-            if chat.core.phase == Phase::Offline {
-                self.handoff.background_sessions.remove(slug);
-            } else {
+            if let Some(connection) = chat.core.connection() {
                 self.handoff
                     .background_sessions
-                    .insert(slug.clone(), chat.client.id);
+                    .insert(slug.clone(), connection.id);
+            } else {
+                self.handoff.background_sessions.remove(slug);
             }
         }
         save_json(&self.dir, STATE_FILE, &self.handoff)
     }
 
     fn detach(&self) -> Result<()> {
-        let active = self
-            .chats
-            .values()
-            .filter(|chat| chat.core.phase != Phase::Offline);
-        for chat in active.clone() {
-            chat.client.detach(chat.core.phase == Phase::Idle);
+        let active = self.chats.values().filter_map(|chat| {
+            chat.core
+                .connection()
+                .map(|conn| (conn, chat.core.phase == Phase::Idle))
+        });
+        for (connection, park) in active.clone() {
+            connection.detach(park);
         }
         let deadline = Instant::now() + Duration::from_secs(5);
-        for chat in active {
+        for (connection, _) in active {
             ensure!(
-                chat.client.wait_detached(deadline),
+                connection.wait_detached(deadline),
                 "Worker {} 未确认交接",
-                chat.client.id
+                connection.id
             );
         }
         Ok(())

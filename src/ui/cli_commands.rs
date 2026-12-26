@@ -75,6 +75,23 @@ impl Workspace {
         };
         crate::mobile_gateway::start(&dir, cx);
         self.cli_dir = Some(dir);
+        cx.observe_self(|s, cx| {
+            if s.watch_update_pending || s.session_watches.is_empty() {
+                return;
+            }
+            s.watch_update_pending = true;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(yi_session::watch::UPDATE_INTERVAL)
+                    .await;
+                let _ = this.update(cx, |s, _| {
+                    s.watch_update_pending = false;
+                    s.publish_sessions();
+                });
+            })
+            .detach();
+        })
+        .detach();
         cx.spawn_in(w, async move |this, cx| {
             while let Ok(request) = rx.recv().await {
                 let dispatching = matches!(
@@ -119,6 +136,16 @@ impl Workspace {
         .detach();
     }
 
+    pub(super) fn publish_sessions(&mut self) {
+        self.session_watches.publish(|slug| {
+            let (_, _, task) = self.view.library.session_workspace(slug)?;
+            if task.archived {
+                return None;
+            }
+            self.chats.session_snapshot(task).ok()
+        });
+    }
+
     fn dispatch_cli(
         &mut self,
         invocation: cli::Invocation,
@@ -129,7 +156,23 @@ impl Workspace {
             command,
             sender,
             reply,
+            watch,
         } = invocation;
+        if let Request::Session {
+            action: cli::Session::Watch { id },
+        } = command
+        {
+            let result = session_commands::watch_target(&self.view.library, &id, |task| {
+                self.chats.session_id(task)
+            })
+            .and_then(|task| {
+                let client = watch.context("缺少会话订阅通道")?;
+                let initial = self.chats.session_snapshot(task)?;
+                Ok(self.session_watches.subscribe(&task.slug, client, initial))
+            });
+            let _ = reply.send(result);
+            return;
+        }
         match self.handle_cli(command, sender.as_deref(), w, cx) {
             Ok(Outcome::Now(value)) => {
                 let _ = reply.send(Ok(value));
@@ -492,7 +535,7 @@ impl Workspace {
                 permission,
                 configs,
                 wait,
-                text,
+                message,
                 standalone,
                 notify,
                 batch,
@@ -527,7 +570,7 @@ impl Workspace {
                     self.chats.message_queues()?,
                     &workspace,
                     &slug,
-                    text,
+                    *message,
                     callback,
                 )?;
                 let setup = (!pairs.is_empty() || wait).then(|| {
@@ -545,6 +588,7 @@ impl Workspace {
                 ));
             }
             S::Archive { ids } => return self.cli_archive_sessions(ids, cx),
+            S::Watch { .. } => unreachable!("订阅已在命令入口处理"),
             S::Show { ref id }
             | S::Read { ref id, .. }
             | S::Wait { ref id, .. }
@@ -560,8 +604,9 @@ impl Workspace {
             | S::MoveToFront { ref id, .. }
             | S::Steer { ref id, .. }
             | S::Resume { ref id }
-            | S::Cancel { ref id }
+            | S::Cancel { ref id, .. }
             | S::Config { ref id, .. }
+            | S::Answer { ref id, .. }
             | S::Approve { ref id, .. } => id.clone(),
         };
         let id = self.resolve_cli_session(&id)?;
@@ -586,7 +631,12 @@ impl Workspace {
                         },
                     )));
                 }
-                S::Read { limit, since, .. } => {
+                S::Read {
+                    limit,
+                    since,
+                    search,
+                    ..
+                } => {
                     let cutoff = since
                         .as_deref()
                         .map(|raw| cli::parse_since_cutoff(raw, chrono::Local::now()))
@@ -600,6 +650,7 @@ impl Workspace {
                                     saved.messages,
                                     limit,
                                     cutoff,
+                                    search.as_deref(),
                                 )))
                             },
                         )));
@@ -619,6 +670,7 @@ impl Workspace {
                                     expected_session.as_ref(),
                                     limit,
                                     cutoff,
+                                    search.as_deref(),
                                 )
                             {
                                 return Ok(messages);
@@ -638,15 +690,24 @@ impl Workspace {
                     cx,
                 )));
             }
-            S::Read { limit, since, .. } => {
+            S::Read {
+                limit,
+                since,
+                search,
+                ..
+            } => {
                 let cutoff = since
                     .as_deref()
                     .map(|raw| cli::parse_since_cutoff(raw, chrono::Local::now()))
                     .transpose()?;
-                if let Some(messages) = self.chats.cli_read_loaded(&id, *limit, cutoff)? {
+                if let Some(messages) =
+                    self.chats
+                        .cli_read_loaded(&id, *limit, cutoff, search.as_deref())?
+                {
                     return Ok(Outcome::Now(messages));
                 }
                 let limit = *limit;
+                let search = search.clone();
                 let cache_dir = self.chats.session_cache_dir();
                 let flush_rx = self.chats.session_cache_flush_handle();
                 let expected_session = session.acp.as_ref().map(|saved| saved.id.clone());
@@ -662,6 +723,7 @@ impl Workspace {
                                 expected_session.as_ref(),
                                 limit,
                                 cutoff,
+                                search.as_deref(),
                             )
                         {
                             return Ok(messages);
@@ -720,14 +782,15 @@ impl Workspace {
                 Outcome::Now(json!({"accepted": true}))
             }
             S::Send {
-                text,
+                message,
                 notify,
                 batch,
                 ..
             } => {
                 ensure_ready()?;
                 let callback = self.callback_request(sender, notify, batch)?;
-                let text = session_commands::message_text(library, sender, &id, text)?;
+                let (text, attachments) =
+                    session_commands::outgoing_message(library, sender, &id, *message)?;
                 if sender.is_none() {
                     self.chats.clear_unread(&id);
                     self.notices.mark_read_for_session(&id);
@@ -738,10 +801,13 @@ impl Workspace {
                         self.chats.message_queues()?.get(&id).is_none(),
                         "该临时会话已有待发任务"
                     );
-                    let (_, value) = self.chats.message_queues()?.dispatch(&id, text, callback)?;
+                    let (_, value) =
+                        self.chats
+                            .message_queues()?
+                            .dispatch(&id, text, attachments, callback)?;
                     Outcome::Backend(Command::CommitCliDraft(id), value, None)
                 } else {
-                    Outcome::Now(self.cli_send(&id, text, callback, window, cx)?)
+                    Outcome::Now(self.cli_send(&id, text, attachments, callback, window, cx)?)
                 }
             }
             S::Dequeue { message, .. } => {
@@ -771,7 +837,7 @@ impl Workspace {
                 self.resume_cli_queue(&id, window, cx);
                 Outcome::Now(json!({"accepted": true}))
             }
-            S::Cancel { .. } => Outcome::Now(self.chats.cli_cancel(&id)?),
+            S::Cancel { message, .. } => Outcome::Now(self.chats.cli_cancel(&id, message)?),
             S::Config { options, .. } => {
                 ensure_ready()?;
                 let pairs = options.resolve()?;
@@ -783,11 +849,9 @@ impl Workspace {
                 }
                 Outcome::Deferred(self.chats.cli_config_batch(&id, pairs, sender)?)
             }
-            S::Approve {
-                request, option, ..
-            } => {
-                require_terminal_user(sender, "会话审批")?;
-                Outcome::Now(self.request_cli_approval(&id, request, &option, window, cx)?)
+            S::Approve { .. } | S::Answer { .. } => {
+                ensure!(!session.archived, "会话已归档");
+                Outcome::Now(self.chats.cli_respond(&id, sender, action)?)
             }
             _ => unreachable!("已处理的会话查询"),
         };

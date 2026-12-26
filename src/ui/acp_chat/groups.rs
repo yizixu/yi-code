@@ -8,7 +8,7 @@ mod mentions;
 mod panel;
 pub(super) use history::GroupResult;
 pub(in crate::ui) use history::Target;
-use history::{History, Reply};
+use history::{Execution, GroupHost, History, Reply};
 pub(super) use mentions::mention_items;
 
 pub(in crate::ui) struct Groups {
@@ -118,16 +118,24 @@ impl Groups {
         self.log(id).map_or(&[], |log| &log.rounds)
     }
 
-    fn replace(&mut self, id: Uuid, log: History) -> Result<()> {
-        log.save(&self.dir, id)?;
-        self.logs.insert(id, Ok(log));
-        Ok(())
+    fn log_mut(&mut self, id: Uuid) -> Result<(&std::path::Path, &mut History)> {
+        let log = self
+            .logs
+            .get_mut(&id)
+            .context("群聊已移除")?
+            .as_mut()
+            .map_err(|e| anyhow!("{e}"))?;
+        Ok((&self.dir, log))
     }
 
     fn pending(&self, id: Uuid, slug: &str) -> Option<&Reply> {
         let log = self.log(id).ok()?;
         let (i, j) = log.pending(slug)?;
         Some(&log.rounds[i].replies[j])
+    }
+
+    pub(super) fn ready(&self, id: Uuid, slug: &str) -> bool {
+        self.log(id).is_ok_and(|log| log.ready(slug).is_some())
     }
 
     pub(super) fn running(&self, id: Uuid, slug: &str) -> Option<Uuid> {
@@ -166,12 +174,7 @@ impl Workspace {
             && let Some(id) = self.groups.running(group.id, slug)
             && let Some(chat) = self.chats.tasks.get_mut(slug)
         {
-            chat.group_result = Some(GroupResult {
-                id,
-                text: String::new(),
-                state: State::Interrupted,
-                error: Some(error.to_owned()),
-            });
+            chat.group_result = Some(GroupResult::interrupted(id, String::new(), error));
             self.drive_member(slug, w, cx);
         }
     }
@@ -443,12 +446,12 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Result<()> {
         let (_, group) = self.view.library.group(group_id).context("找不到群聊")?;
-        let log = self.groups.log(group_id)?;
-        let Some(round) = log.scheduled_round(group, run_id, &text)? else {
-            return Ok(());
-        };
-        self.ensure_group_send_ready()?;
-        self.send_group_round(group_id, log.clone(), round, None, w, cx)?;
+        let ready = self.ensure_group_send_ready();
+        let (dir, log) = self.groups.log_mut(group_id)?;
+        if let Some(round) = log.enqueue_scheduled(dir, group, run_id, &text, ready)? {
+            Self::reset_offline(&mut self.chats, round);
+            self.start_group(group_id, w, cx);
+        }
         Ok(())
     }
 
@@ -467,36 +470,33 @@ impl Workspace {
         let round = log.sent_round(&self.view.library, group, sender, &text, target, |slug| {
             self.chats.tasks.get(slug).and_then(|chat| chat.group_turn)
         })?;
-        self.send_group_round(id, log.clone(), round, sender, w, cx)
+        let (dir, log) = self.groups.log_mut(id)?;
+        let round = log.enqueue(dir, id, round)?;
+        let receipt = round.receipt(id);
+        Self::reset_offline(&mut self.chats, round);
+        if round.mentions.as_deref() == Some("@我")
+            && let Some(sender) = sender
+        {
+            self.group_mention(id, sender, w, cx);
+        }
+        self.start_group(id, w, cx);
+        Ok(receipt)
     }
 
-    fn send_group_round(
-        &mut self,
-        id: Uuid,
-        mut log: History,
-        round: history::Round,
-        member: Option<&str>,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Result<Value> {
-        let to_user = round.mentions.as_deref() == Some("@我");
-        let receipt = round.receipt(id);
+    fn reset_offline(chats: &mut Chats, round: &history::Round) {
         for reply in &round.replies {
-            if let Some(chat) = self.chats.tasks.get_mut(&reply.slug)
+            if let Some(chat) = chats.tasks.get_mut(&reply.slug)
                 && chat.core.phase == Phase::Offline
             {
                 chat.clear_error();
             }
         }
-        log.push(round);
-        self.groups.replace(id, log)?;
-        if let Some(sender) = member.filter(|_| to_user) {
-            self.group_mention(id, sender, w, cx);
-        }
+    }
+
+    fn start_group(&mut self, id: Uuid, w: &mut Window, cx: &mut Context<Self>) {
         self.drive_group(id, w, cx);
         self.follow_group(id, true, cx);
         cx.notify();
-        Ok(receipt)
     }
 
     fn group_mention(&mut self, id: Uuid, sender: &str, w: &mut Window, cx: &mut Context<Self>) {
@@ -521,18 +521,15 @@ impl Workspace {
             member.is_none_or(|slug| group.members.iter().any(|m| m.slug == slug)),
             "找不到指定群成员"
         );
-        let mut log = self.groups.log(id)?.clone();
-        log.cancel(member, |slug| self.group_stream(slug));
-        self.groups.replace(id, log)?;
-        for m in &group.members {
-            if member.is_none_or(|slug| slug == m.slug)
-                && let Some(chat) = self.chats.tasks.get_mut(&m.slug)
-                && chat.group_turn.take().is_some()
-                && chat.core.phase == Phase::Prompting
-            {
-                chat.send(acp::Input::Cancel);
-            }
-        }
+        history::stop(
+            &mut Desktop {
+                workspace: self,
+                w,
+                cx,
+            },
+            id,
+            member,
+        )?;
         self.drive_group(id, w, cx);
         cx.notify();
         Ok(())
@@ -548,32 +545,17 @@ impl Workspace {
             return;
         };
         let id = group.id;
-        if let Some(result) = self
-            .chats
-            .tasks
-            .get_mut(slug)
-            .and_then(|chat| chat.group_result.take())
-        {
-            let Some(Ok(log)) = self.groups.logs.get_mut(&id) else {
-                return;
-            };
-            let Some(to_user) = log.finish(group, slug, result) else {
-                return;
-            };
-            if let Err(e) = log.save(&self.groups.dir, id) {
-                self.push_notice(notices::NoticeLevel::Error, format!("{e:#}"), cx);
-                return;
-            }
-            if to_user {
-                self.group_mention(id, slug, w, cx);
-            }
-            self.drive_group(id, w, cx);
-        } else if let Some(reply) = self.groups.pending(id, slug) {
-            if reply.state == State::Queued {
-                self.drive_group(id, w, cx);
-            }
-        } else {
+        let pending = self.groups.pending(id, slug);
+        let chat = self.chats.tasks.get(slug);
+        let finished = chat.is_some_and(|chat| chat.group_result.is_some());
+        if pending.is_none() && !finished {
             return;
+        }
+        if finished
+            || pending.is_some_and(|reply| reply.state == State::Queued)
+            || chat.is_none_or(|chat| !chat.core.phase.is_running())
+        {
+            self.drive_group(id, w, cx);
         }
         self.follow_group(id, false, cx);
     }
@@ -583,83 +565,120 @@ impl Workspace {
             return;
         };
         let group = group.clone();
-        loop {
-            let mut advanced = false;
-            for member in &group.members {
-                match self.dispatch_member(&group, &member.slug, w, cx) {
-                    Ok(()) => {}
-                    Err(error) => {
-                        let Some(Ok(log)) = self.groups.logs.get_mut(&id) else {
-                            return;
-                        };
-                        let Some((i, j)) = log.pending(&member.slug) else {
-                            return;
-                        };
-                        log.fail_dispatch(&group, i, j, format!("{error:#}"));
-                        if let Err(error) = log.save(&self.groups.dir, id) {
-                            self.push_notice(notices::NoticeLevel::Error, format!("{error:#}"), cx);
-                            return;
-                        }
-                        advanced = true;
-                    }
-                }
-            }
-            if !advanced {
-                break;
-            }
+        let mut host = Desktop {
+            workspace: self,
+            w,
+            cx,
+        };
+        if let Err(error) = history::drive(&mut host, &group) {
+            self.push_notice(notices::NoticeLevel::Error, format!("{error:#}"), cx);
         }
     }
+}
 
-    fn dispatch_member(
-        &mut self,
-        group: &Group,
-        slug: &str,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Result<()> {
-        let log = self.groups.log(group.id)?;
-        let Some((i, j)) = log.pending(slug) else {
-            return Ok(());
-        };
-        if !log.rounds[i].ready(j) {
-            return Ok(());
+struct Desktop<'a, 'app> {
+    workspace: &'a mut Workspace,
+    w: &'a mut Window,
+    cx: &'a mut Context<'app, Workspace>,
+}
+
+impl GroupHost for Desktop<'_, '_> {
+    fn history(&mut self, id: Uuid) -> Result<(&std::path::Path, &mut History)> {
+        self.workspace.groups.log_mut(id)
+    }
+
+    fn execution(&self, slug: &str) -> Execution<'_> {
+        let workspace = &self.workspace;
+        let chat = workspace.chats.tasks.get(slug);
+        if workspace.ui_state.background_sessions.contains_key(slug) {
+            return Execution::Rejoining;
         }
-        let (_, _, task) = self
+        if let Some(chat) = chat {
+            if let Some(result) = &chat.group_result {
+                return Execution::Finished(result.clone());
+            }
+            if let Some(id) = chat.group_turn
+                && chat.core.phase.is_running()
+            {
+                return Execution::Running(id);
+            }
+        }
+        Execution::Inactive(chat.and_then(|chat| chat.error.as_deref()))
+    }
+
+    fn stream(&self, slug: &str) -> String {
+        self.workspace.group_stream(slug)
+    }
+
+    fn acknowledge(&mut self, id: Uuid, slug: &str, to_user: bool) -> Result<()> {
+        if let Some(chat) = self.workspace.chats.tasks.get_mut(slug) {
+            chat.group_result = None;
+        }
+        if to_user {
+            self.workspace.group_mention(id, slug, self.w, self.cx);
+        }
+        Ok(())
+    }
+
+    fn cancel(&mut self, slug: &str) -> Result<()> {
+        let chat = self
+            .workspace
+            .chats
+            .tasks
+            .get_mut(slug)
+            .context("成员会话已移除")?;
+        chat.group_turn = None;
+        if chat.core.phase == Phase::Prompting {
+            chat.send(acp::Input::Cancel);
+        }
+        Ok(())
+    }
+
+    fn prepare(&mut self, slug: &str) -> Result<bool> {
+        let workspace = &mut *self.workspace;
+        let (_, _, task) = workspace
             .view
             .library
             .session_workspace(slug)
             .context("成员会话已移除")?;
         ensure!(
-            self.settings.can_use_provider(task.agent),
+            workspace.settings.can_use_provider(task.agent),
             "供应商不可用，请检查设置"
         );
-        if self
+        if workspace
             .chats
             .tasks
             .get(slug)
             .is_none_or(|c| c.core.phase == Phase::Offline && c.error.is_none())
         {
-            self.open_chat(slug, w, cx);
+            workspace.open_chat(slug, self.w, self.cx);
         }
-        let chat = self.chats.tasks.get_mut(slug).context("无法打开成员会话")?;
-        match chat.core.phase {
-            Phase::Offline => {
-                return Err(anyhow!(
-                    "{}",
-                    chat.error.as_deref().unwrap_or("成员连接失败")
-                ));
-            }
-            Phase::Idle if chat.cli_job.is_none() => {}
-            _ => return Ok(()),
-        }
-        let log = self
-            .groups
-            .logs
-            .get_mut(&group.id)
-            .and_then(|log| log.as_mut().ok())
-            .context("无法读取群聊历史")?;
-        let (round_id, prompt, display) = log.start(group, i, j);
-        log.save(&self.groups.dir, group.id)?;
+        let chat = workspace
+            .chats
+            .tasks
+            .get(slug)
+            .context("无法打开成员会话")?;
+        ensure!(
+            chat.core.phase != Phase::Offline,
+            "{}",
+            chat.error.as_deref().unwrap_or("成员连接失败")
+        );
+        Ok(chat.core.phase == Phase::Idle && chat.cli_job.is_none())
+    }
+
+    fn submit(
+        &mut self,
+        slug: &str,
+        round_id: Uuid,
+        prompt: String,
+        display: String,
+    ) -> Result<()> {
+        let chat = self
+            .workspace
+            .chats
+            .tasks
+            .get_mut(slug)
+            .context("成员会话已移除")?;
         if !chat.start_prompt_with_display(
             prompt,
             display,

@@ -1,6 +1,6 @@
 use super::Host;
 use crate::{
-    schedule::{Action, Delivery, ScheduleStore},
+    schedule::{self, Catalog, Preparation, Resources, ScheduleHost, ScheduleRun},
     schedule_commands::{self, ScheduleCatalog},
     session_config::DefaultConfigStep,
     session_settings::match_full_access_choice,
@@ -9,28 +9,10 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use chrono::Local;
 use serde_json::Value;
-use std::{path::Path, time::Duration};
+use std::time::Duration;
 use uuid::Uuid;
 use yi_code::cli;
 use yi_session::Phase;
-
-pub(super) struct Schedules {
-    store: ScheduleStore,
-    restored: bool,
-    configuring: Option<(Uuid, String)>,
-}
-
-impl Schedules {
-    pub fn new(dir: &Path) -> Result<Self> {
-        let store = ScheduleStore::load(dir);
-        store.ensure_loaded()?;
-        Ok(Self {
-            store,
-            restored: false,
-            configuring: None,
-        })
-    }
-}
 
 impl Host {
     pub(super) fn schedule(
@@ -50,98 +32,100 @@ impl Host {
 
     pub(super) fn schedule_wake_after(&self) -> Duration {
         self.schedules
-            .store
             .wake_after(Local::now())
             .unwrap_or(Duration::from_secs(60))
     }
 
-    pub(super) fn drive_schedules(&mut self) -> Result<()> {
-        self.schedules.store.poll(Local::now())?;
-        if !self.schedules.restored {
-            for slug in self.queues.scheduled_heads() {
-                if self.available(&slug).is_ok()
-                    && let Err(error) = self.resume_scheduled_session(&slug, true, false)
-                {
-                    eprintln!("恢复定时会话 {slug} 失败：{error:#}");
-                }
-            }
-            self.schedules.restored = true;
-        }
-        while let Some(run) = self.schedules.store.pending() {
-            let id = run.id;
-            let Some(delivery) = self.dispatch_schedule(id, run.task_id).transpose() else {
-                break;
-            };
-            self.schedules.configuring = None;
-            self.schedules.store.complete(id, delivery)?;
-        }
-        self.schedules.store.reconcile(&mut self.queues)
+    pub(super) fn drive_schedules(&mut self, ready: bool) -> Result<()> {
+        schedule::drive(self, Local::now(), ready).map(|_| ())
     }
 
-    fn dispatch_schedule(&mut self, run_id: Uuid, task_id: Uuid) -> Result<Option<Delivery>> {
-        let mut configured = None;
-        loop {
-            let catalog = ScheduleCatalog {
+    fn resume_scheduled_session(&mut self, slug: &str, wake: bool, reused: bool) -> Result<()> {
+        self.connect(slug)?;
+        let chat = self.chats.get_mut(slug).context("找不到定时会话")?;
+        if reused
+            && let Some(run) = self.schedules.store.pending()
+            && let Some((_, mut steps)) = self
+                .store
+                .library
+                .scheduled_defaults(&run.target, &self.settings.chat_defaults)
+        {
+            if chat.config.modes.as_ref().is_some_and(|slot| {
+                match_full_access_choice(&slot.choices).is_some_and(|value| value == slot.current)
+            }) {
+                steps.retain(|step| !matches!(step, DefaultConfigStep::FullAccess));
+            }
+            chat.defaults = steps;
+        }
+        if wake {
+            chat.resume(slug, &mut self.queues)?;
+        }
+        Ok(())
+    }
+}
+
+impl ScheduleHost for Host {
+    fn resources(&mut self) -> Result<Resources<'_, impl Catalog>> {
+        Ok(Resources {
+            runtime: &mut self.schedules,
+            queues: &mut self.queues,
+            catalog: ScheduleCatalog {
                 library: &self.store.library,
                 can_use: |agent| self.settings.providers.enabled(agent),
-            };
-            let action = self.schedules.store.dispatch_next(
-                &catalog,
-                &mut self.queues,
-                configured.as_deref(),
-            )?;
-            let launch = SessionLaunch::Scheduled(task_id);
-            match action {
-                Action::Create {
-                    workspace,
-                    slug,
-                    title,
-                    agent,
-                } => {
-                    self.store
-                        .create_session(&workspace, slug, title, agent, launch)?;
-                }
-                Action::RunBot {
-                    workspace,
-                    slug,
-                    bot_id,
-                } => {
-                    self.store
-                        .run_global_bot(&workspace, bot_id, slug, launch)?;
-                }
-                Action::CommitDraft(slug) => self.store.commit_draft(&slug, None)?,
-                Action::Configure { slug, model } => {
-                    if !self.configure_schedule(run_id, &slug, model)? {
-                        return Ok(None);
-                    }
-                    configured = Some(slug);
-                }
-                Action::Group { group_id, text } => {
-                    self.send_scheduled_group(group_id, run_id, text)?;
-                    return Ok(Some(Delivery::Group(group_id)));
-                }
-                Action::Recorded(slug) => return Ok(Some(Delivery::Session(slug))),
-                Action::Queued { slug, wake, reused } => {
-                    // 此时消息和回执已一起落盘。唤醒失败时保留队首，重启后可继续发送。
-                    if (wake || reused)
-                        && let Err(error) = self.resume_scheduled_session(&slug, wake, reused)
-                    {
-                        eprintln!("唤醒定时会话 {slug} 失败：{error:#}");
-                    }
-                    return Ok(Some(Delivery::Session(slug)));
-                }
+            },
+        })
+    }
+
+    fn blocked(&self) -> bool {
+        false
+    }
+
+    fn prepare(&mut self, _run: Uuid, task: Uuid, action: Preparation) -> Result<()> {
+        let launch = SessionLaunch::Scheduled(task);
+        match action {
+            Preparation::Create {
+                workspace,
+                slug,
+                title,
+                agent,
+            } => {
+                self.store
+                    .create_session(&workspace, slug, title, agent, launch)?;
             }
+            Preparation::RunBot {
+                workspace,
+                slug,
+                bot_id,
+            } => {
+                self.store
+                    .run_global_bot(&workspace, bot_id, slug, launch)?;
+            }
+            Preparation::CommitDraft(slug) => self.store.commit_draft(&slug, None)?,
+        }
+        Ok(())
+    }
+
+    fn group(&mut self, group: Uuid, run: Uuid, text: String) -> Result<()> {
+        self.send_scheduled_group(group, run, text)
+    }
+
+    fn resume(&mut self, slug: &str, wake: bool, reused: bool) {
+        if let Err(error) = self.resume_scheduled_session(slug, wake, reused) {
+            eprintln!("唤醒定时会话 {slug} 失败：{error:#}");
         }
     }
 
-    fn configure_schedule(&mut self, run_id: Uuid, slug: &str, model: String) -> Result<bool> {
+    fn completed(&mut self, _name: String, _run: ScheduleRun) {
+        self.configuring_schedule = None;
+    }
+
+    fn configure(&mut self, run_id: Uuid, slug: &str, model: String) -> Result<bool> {
         let pair = cli::ConfigPair {
             key: "model".into(),
             value: model,
         };
         if self
-            .schedules
-            .configuring
+            .configuring_schedule
             .as_ref()
             .is_some_and(|(id, target)| *id == run_id && target == slug)
         {
@@ -167,30 +151,7 @@ impl Host {
         if chat.core.phase == Phase::Idle && !chat.configure()? {
             return Ok(true);
         }
-        self.schedules.configuring = Some((run_id, slug.to_owned()));
+        self.configuring_schedule = Some((run_id, slug.to_owned()));
         Ok(false)
-    }
-
-    fn resume_scheduled_session(&mut self, slug: &str, wake: bool, reused: bool) -> Result<()> {
-        self.connect(slug)?;
-        let chat = self.chats.get_mut(slug).context("找不到定时会话")?;
-        if reused
-            && let Some(run) = self.schedules.store.pending()
-            && let Some((_, mut steps)) = self
-                .store
-                .library
-                .scheduled_defaults(&run.target, &self.settings.chat_defaults)
-        {
-            if chat.config.modes.as_ref().is_some_and(|slot| {
-                match_full_access_choice(&slot.choices).is_some_and(|value| value == slot.current)
-            }) {
-                steps.retain(|step| !matches!(step, DefaultConfigStep::FullAccess));
-            }
-            chat.defaults = steps;
-        }
-        if wake {
-            chat.resume(slug, &mut self.queues)?;
-        }
-        Ok(())
     }
 }

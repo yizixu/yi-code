@@ -7,12 +7,13 @@ use sha2::{Digest, Sha256};
 use std::{
     io::Read,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    sync::{Semaphore, oneshot},
-    time::timeout,
+    sync::{OwnedSemaphorePermit, Semaphore, oneshot},
+    time::{Instant, timeout, timeout_at},
 };
 use uuid::Uuid;
 
@@ -376,6 +377,22 @@ pub enum Workspace {
     },
 }
 
+#[derive(clap::Args, Default, Serialize, Deserialize)]
+pub struct SessionMessage {
+    #[arg(long, conflicts_with = "file")]
+    pub text: Option<String>,
+    /// 从 UTF-8 文件读取消息正文
+    #[arg(long)]
+    #[serde(skip)]
+    pub file: Option<PathBuf>,
+    /// 附加图片或文件，可重复指定
+    #[arg(long, value_name = "PATH")]
+    #[serde(skip)]
+    pub attach: Vec<PathBuf>,
+    #[arg(skip)]
+    pub attachments: yi_session::attachment::Attachments,
+}
+
 #[derive(Subcommand, Serialize, Deserialize)]
 pub enum Session {
     /// 列出会话及其状态
@@ -399,13 +416,18 @@ pub enum Session {
         )]
         since: Option<String>,
     },
-    /// 显示会话状态、模型选项和待审批操作
+    /// 显示会话状态、模型选项、待审批操作和问题
     Show { id: String },
+    /// 订阅运行中宿主的会话，立即输出完整快照，之后每次变化输出一行 JSON
+    Watch { id: String },
     /// 读取会话消息（支持已加载会话、本地磁盘缓存或已归档协助记录）
     Read {
         id: String,
         #[arg(long, default_value_t = 20)]
         limit: usize,
+        /// 按正文子串搜索，忽略大小写
+        #[arg(long)]
+        search: Option<String>,
         #[arg(
             long,
             value_name = "TIME",
@@ -438,10 +460,8 @@ pub enum Session {
         /// 等待会话就绪并返回当前配置快照（传入任意配置项时自动启用）
         #[arg(long)]
         wait: bool,
-        #[arg(long, conflicts_with = "file")]
-        text: Option<String>,
-        #[arg(long)]
-        file: Option<PathBuf>,
+        #[command(flatten)]
+        message: Box<SessionMessage>,
         #[arg(long)]
         activate: bool,
         #[arg(
@@ -488,10 +508,8 @@ pub enum Session {
     /// 向指定会话发送消息，忙碌时排队
     Send {
         id: String,
-        #[arg(long, required_unless_present = "file", conflicts_with = "file")]
-        text: Option<String>,
-        #[arg(long)]
-        file: Option<PathBuf>,
+        #[command(flatten)]
+        message: Box<SessionMessage>,
         #[arg(long, help = "消息执行结束后自动唤醒调用会话")]
         notify: bool,
         #[arg(
@@ -521,18 +539,43 @@ pub enum Session {
     /// 继续发送待发队列
     Resume { id: String },
     /// 中断正在执行的一轮
-    Cancel { id: String },
+    Cancel {
+        id: String,
+        /// 仅当该消息仍在当前轮时取消
+        #[arg(long)]
+        message: Option<Uuid>,
+    },
     /// 设置运行时提供的模型、思考程度、速度或权限选项
     Config {
         id: String,
         #[command(flatten)]
         options: ConfigOptions,
     },
-    /// 在窗口中确认待审批操作
+    /// 确认当前审批选项（仅终端用户可用）
     Approve {
         id: String,
         request: Uuid,
         option: String,
+        /// 已核对工具调用和选项
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// 回答当前问题（仅终端用户可用）
+    Answer {
+        id: String,
+        request: Uuid,
+        /// UTF-8 JSON 对象，按字段 ID 填值，传 - 从标准输入读取
+        #[arg(long, conflicts_with_all = ["decline", "cancel"])]
+        #[serde(skip)]
+        file: Option<PathBuf>,
+        /// 跳过问题
+        #[arg(long, conflicts_with = "cancel")]
+        decline: bool,
+        /// 取消本次提问
+        #[arg(long)]
+        cancel: bool,
+        #[arg(skip)]
+        values: Option<Value>,
     },
 }
 
@@ -1403,6 +1446,7 @@ pub struct Invocation {
     pub command: Command,
     pub sender: Option<String>,
     pub reply: oneshot::Sender<Result<Value>>,
+    pub watch: Option<async_channel::Sender<Arc<Value>>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1410,6 +1454,46 @@ struct Request {
     command: Command,
     sender: Option<String>,
 }
+
+impl Request {
+    fn new(command: Command) -> Self {
+        Self {
+            command,
+            sender: std::env::var(SESSION_ID).ok(),
+        }
+    }
+
+    fn is_watch(&self) -> bool {
+        matches!(
+            self.command,
+            Command::Session {
+                action: Session::Watch { .. }
+            }
+        )
+    }
+
+    async fn invoke(
+        self,
+        inbox: async_channel::Sender<Invocation>,
+        watch: Option<async_channel::Sender<Arc<Value>>>,
+    ) -> Result<Result<Value>> {
+        let (reply, result) = oneshot::channel();
+        inbox
+            .send(Invocation {
+                command: self.command,
+                sender: self.sender,
+                reply,
+                watch,
+            })
+            .await
+            .context("应用已关闭")?;
+        // A handoff can drop the host before it replies. Close the pipe so a
+        // waiting client can reconnect. Only command errors go on the wire.
+        result.await.context("命令没有返回结果")
+    }
+}
+
+type Reply = std::result::Result<Value, String>;
 
 const MAX_PACKET: usize = 16 * 1024 * 1024;
 const DEADLINE: Duration = Duration::from_secs(65);
@@ -1457,13 +1541,67 @@ pub fn call(dir: Option<&Path>, command: Command) -> Result<Value> {
         .block_on(dispatch(dir, command))
 }
 
+/// 在调用线程持续接收完整会话快照，回调返回错误时断开订阅。
+pub fn watch(dir: &Path, id: String, mut on_event: impl FnMut(Value) -> Result<()>) -> Result<()> {
+    let pipe = pipe_name(dir)?;
+    let request = Request::new(Command::Session {
+        action: Session::Watch { id },
+    });
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let (mut stream, mut reply) = timeout(DEADLINE, async {
+                let mut stream = open_request(dir, &pipe, &request).await?;
+                let reply: Reply = read_packet(&mut stream).await?;
+                Result::<_>::Ok((stream, reply))
+            })
+            .await
+            .context("等待会话首份快照超时")??;
+            loop {
+                on_event(reply.map_err(anyhow::Error::msg)?)?;
+                // 消费完才确认，慢客户端等待期间只保留最新的待发快照。
+                stream.write_u8(1).await?;
+                reply = read_packet(&mut stream).await.context("会话订阅已断开")?;
+            }
+        })
+}
+
 async fn dispatch(dir: &Path, mut command: Command) -> Result<Value> {
     let pipe = pipe_name(dir)?;
+    let mut staged = Vec::new();
     match &mut command {
         Command::Session {
-            action: Session::New { text, file, .. } | Session::Send { text, file, .. },
+            action: Session::New { message, .. } | Session::Send { message, .. },
+        } => {
+            if let Some(path) = message.file.take() {
+                message.text = Some(read_task_file(&path)?);
+            }
+            if !message.attach.is_empty() {
+                (message.attachments, staged) =
+                    crate::attachment::stage_paths(&message.attach, &dir.join("attachments"))?;
+            }
         }
-        | Command::Bot {
+        Command::Session {
+            action: Session::Answer { file, values, .. },
+        } => {
+            if let Some(path) = file.take() {
+                let text = if path == Path::new("-") {
+                    const LIMIT: u64 = 1024 * 1024;
+                    let mut text = String::new();
+                    std::io::stdin().take(LIMIT + 1).read_to_string(&mut text)?;
+                    ensure!(text.len() as u64 <= LIMIT, "回答超过 1 MiB");
+                    text
+                } else {
+                    read_task_file(&path)?
+                };
+                *values = Some(
+                    serde_json::from_str(text.trim_start_matches('\u{feff}'))
+                        .context("回答必须是 JSON 对象")?,
+                );
+            }
+        }
+        Command::Bot {
             action: Bot::Save { text, file, .. },
         } => {
             if let Some(path) = file.take() {
@@ -1508,12 +1646,9 @@ async fn dispatch(dir: &Path, mut command: Command) -> Result<Value> {
         } => Duration::from_secs(u64::from(*timeout)),
         _ => Duration::ZERO,
     };
-    let request = Request {
-        command,
-        sender: std::env::var(SESSION_ID).ok(),
-    };
+    let request = Request::new(command);
     if wait.is_zero() {
-        call_pipe(dir, &pipe, &request).await
+        call_pipe(dir, &pipe, &request, staged).await
     } else {
         wait_for_reply(dir, &pipe, &request, wait).await
     }
@@ -1528,7 +1663,7 @@ async fn wait_for_reply(
     let mut latest = None;
     let followed = timeout(wait, async {
         loop {
-            let status = match call_pipe(dir, pipe, request).await {
+            let status = match call_pipe(dir, pipe, request, Vec::new()).await {
                 Err(error)
                     if error.downcast_ref::<std::io::Error>().is_some_and(|e| {
                         matches!(
@@ -1562,38 +1697,58 @@ async fn wait_for_reply(
     }
 }
 
-async fn call_pipe(dir: &Path, pipe: &str, request: &Request) -> Result<Value> {
-    timeout(DEADLINE, async {
-        let mut launching = false;
-        let start = std::time::Instant::now();
-        let mut stream = loop {
-            match ipc::connect(pipe).await {
-                Ok(stream) => break stream,
-                Err(error) if error.raw_os_error() == Some(231) => {
-                    tokio::time::sleep(Duration::from_millis(50)).await
-                }
-                Err(error)
-                    if error.kind() == std::io::ErrorKind::NotFound
-                        && request.command.background_capable()
-                        && start.elapsed() < Duration::from_secs(12) =>
-                {
-                    if !launching {
-                        launching = background::start(dir)?;
-                    }
-                    tokio::time::sleep(Duration::from_millis(40)).await;
-                }
-                Err(error) => {
-                    return Err(error).context("无法连接 yi-code，请确认该数据目录的窗口正在运行");
-                }
-            }
-        };
-        write_packet(&mut stream, request).await?;
-        let reply: std::result::Result<Value, String> = read_packet(&mut stream).await?;
+async fn call_pipe(
+    dir: &Path,
+    pipe: &str,
+    request: &Request,
+    staged: Vec<tempfile::TempDir>,
+) -> Result<Value> {
+    let mut submitted = false;
+    let result = timeout(DEADLINE, async {
+        let mut stream = open_request(dir, pipe, request).await?;
+        submitted = true;
+        let reply: Reply = read_packet(&mut stream).await?;
+        submitted = reply.is_ok();
         stream.write_u8(1).await?;
         reply.map_err(anyhow::Error::msg)
     })
-    .await
-    .context("命令结果等待超时，请先查询状态再决定是否重试")?
+    .await;
+    // 请求写完后丢失回执时，宿主可能已持久化消息，必须保留附件。
+    if submitted {
+        for directory in staged {
+            let _ = directory.keep();
+        }
+    }
+    result.context("命令结果等待超时，请先查询状态再决定是否重试")?
+}
+
+async fn open_request(dir: &Path, pipe: &str, request: &Request) -> Result<ipc::ClientStream> {
+    let mut launching = false;
+    let start = Instant::now();
+    let mut stream = loop {
+        match ipc::connect(pipe).await {
+            Ok(stream) => break stream,
+            Err(error) if error.raw_os_error() == Some(231) => {
+                tokio::time::sleep(Duration::from_millis(50)).await
+            }
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && !request.is_watch()
+                    && request.command.background_capable()
+                    && start.elapsed() < Duration::from_secs(12) =>
+            {
+                if !launching {
+                    launching = background::start(dir)?;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+            Err(error) => {
+                return Err(error).context("无法连接 yi-code，请确认该数据目录的窗口正在运行");
+            }
+        }
+    };
+    write_packet(&mut stream, request).await?;
+    Ok(stream)
 }
 
 pub fn serve(dir: &Path, inbox: async_channel::Sender<Invocation>) -> Result<()> {
@@ -1630,7 +1785,7 @@ async fn listen(
     if ready.send(Ok(())).is_err() {
         return;
     }
-    let slots = std::sync::Arc::new(Semaphore::new(16));
+    let slots = Arc::new(Semaphore::new(16));
     loop {
         let Ok(slot) = slots.clone().acquire_owned().await else {
             return;
@@ -1640,8 +1795,7 @@ async fn listen(
         };
         let inbox = inbox.clone();
         tokio::spawn(async move {
-            let _slot = slot;
-            let _ = timeout(DEADLINE + Duration::from_secs(2), handle(stream, inbox)).await;
+            let _ = handle(stream, inbox, slot).await;
         });
     }
 }
@@ -1689,24 +1843,45 @@ pub fn make_pipe(pipe: &str, first: bool) -> Result<ServerStream> {
     result.context("无法创建 yi-code CLI 管道")
 }
 
-async fn handle(mut stream: ServerStream, inbox: async_channel::Sender<Invocation>) -> Result<()> {
-    let request: Request = read_packet(&mut stream).await?;
-    let (reply, result) = oneshot::channel();
-    inbox
-        .send(Invocation {
-            command: request.command,
-            sender: request.sender,
-            reply,
+async fn handle(
+    mut stream: ServerStream,
+    inbox: async_channel::Sender<Invocation>,
+    slot: OwnedSemaphorePermit,
+) -> Result<()> {
+    let deadline = Instant::now() + DEADLINE + Duration::from_secs(2);
+    let request: Request = timeout_at(deadline, read_packet(&mut stream)).await??;
+    if !request.is_watch() {
+        return timeout_at(deadline, async {
+            let result = request.invoke(inbox, None).await?;
+            send_reply(&mut stream, result).await
         })
-        .await
-        .context("应用已关闭")?;
-    let result = result
-        .await
-        .context("命令没有返回结果")?
-        .map_err(|error| format!("{error:#}"));
-    write_packet(&mut stream, &result).await?;
+        .await?;
+    }
+
+    drop(slot);
+    let (watch, updates) = async_channel::bounded(1);
+    // 客户端只在收到完整帧后确认。等待快照期间读到 EOF 即可释放订阅。
+    let initial = tokio::select! {
+        _ = stream.read_u8() => return Ok(()),
+        result = request.invoke(inbox, Some(watch)) => result?,
+    };
+    send_reply(&mut stream, initial).await?;
+    loop {
+        tokio::select! {
+            _ = stream.read_u8() => return Ok(()),
+            update = updates.recv() => {
+                let Ok(snapshot) = update else { return Ok(()) };
+                send_reply(&mut stream, Ok(snapshot.as_ref())).await?;
+            }
+        }
+    }
+}
+
+async fn send_reply(stream: &mut ServerStream, result: Result<impl Serialize>) -> Result<()> {
+    let packet = result.as_ref().map_err(|error| format!("{error:#}"));
+    write_packet(stream, &packet).await?;
     stream.read_u8().await?;
-    Ok(())
+    result.map(drop)
 }
 
 async fn write_packet(
@@ -1731,6 +1906,32 @@ async fn read_packet<T: DeserializeOwned>(stream: &mut (impl AsyncReadExt + Unpi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn handoff_closes_the_pipe_while_command_errors_reach_the_client() -> Result<()> {
+        for handoff in [true, false] {
+            let path = ipc::endpoint(&format!("test-{}", Uuid::new_v4()));
+            let mut listener = ipc::Listener::bind(&path)?;
+            let (inbox, requests) = async_channel::bounded(1);
+            let slot = Arc::new(Semaphore::new(1)).acquire_owned().await?;
+            let server =
+                tokio::spawn(async move { handle(listener.accept().await?, inbox, slot).await });
+            let mut stream = ipc::connect(&path).await?;
+            write_packet(&mut stream, &Request::new(Command::Status)).await?;
+            let request = requests.recv().await?;
+            if handoff {
+                drop(request);
+                assert_eq!(stream.read(&mut [0]).await?, 0);
+            } else {
+                let _ = request.reply.send(Err(anyhow::anyhow!("会话已归档")));
+                let reply: Reply = read_packet(&mut stream).await?;
+                assert_eq!(reply.unwrap_err(), "会话已归档");
+                stream.write_u8(1).await?;
+            }
+            assert!(server.await?.is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn reads_utf8_task_file_with_optional_signature() {
@@ -1791,7 +1992,7 @@ mod tests {
                     speed,
                     permission,
                     configs,
-                    text,
+                    message,
                     ..
                 },
         } = parsed.command
@@ -1799,7 +2000,7 @@ mod tests {
             panic!("expected session new");
         };
         assert_eq!(workspace, "ws-1");
-        assert_eq!(text.as_deref(), Some("hello"));
+        assert_eq!(message.text.as_deref(), Some("hello"));
         let pairs = collect_configs(model, effort, speed, permission, configs);
         assert_eq!(
             pairs,
@@ -2172,6 +2373,7 @@ mod tests {
                     ref id,
                     limit: 50,
                     since: Some(ref value),
+                    search: None,
                 }
             } if id == "chat-1" && value == "2026-12-14"
         ));

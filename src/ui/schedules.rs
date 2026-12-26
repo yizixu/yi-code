@@ -21,7 +21,7 @@ use std::collections::HashSet;
 use yi_code::cli;
 
 mod runtime;
-pub(super) use runtime::ScheduleRuntime;
+pub(super) use runtime::ScheduleUi;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TriggerKind {
@@ -2550,7 +2550,7 @@ mod tests {
             let mut ws = Workspace::new(unavailable, w, cx);
             ws.view.library = store.library;
             ws.ui_state_dir = data.clone();
-            ws.schedules = ScheduleRuntime::load(&data).0;
+            ws.schedules = crate::schedule::Runtime::load(&data);
             ws
         });
         let save = || {

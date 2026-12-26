@@ -51,10 +51,7 @@ impl Command {
             } => true,
             Self::Session { action } => !matches!(
                 action,
-                Session::Open { .. }
-                    | Session::Close { .. }
-                    | Session::Approve { .. }
-                    | Session::New { activate: true, .. }
+                Session::Open { .. } | Session::Close { .. } | Session::New { activate: true, .. }
             ),
             Self::Group { action } => !matches!(
                 action,

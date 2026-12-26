@@ -7,6 +7,7 @@ mod antigravity;
 mod antigravity_accounts;
 mod bot_commands;
 mod codex_chat;
+mod collaboration;
 mod command;
 mod commit_message;
 mod editors;
@@ -67,6 +68,21 @@ fn main() {
         return;
     }
     let dir = default_data_dir();
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--watch-session")
+    {
+        let Some(id) = std::env::args_os()
+            .nth(2)
+            .and_then(|arg| arg.into_string().ok())
+            .filter(|id| !id.trim().is_empty())
+        else {
+            eprintln!("请提供会话 ID，例如 yi-code --watch-session chat-...");
+            std::process::exit(2);
+        };
+        ui::session_view::run(dir, id);
+        return;
+    }
     if background::is_headless() {
         if let Err(error) = headless::run(dir) {
             eprintln!("无法运行无窗口宿主：{error:#}");

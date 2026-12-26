@@ -228,6 +228,7 @@ impl MessageQueues {
         &mut self,
         target: &str,
         text: String,
+        attachments: crate::attachment::Attachments,
         request: Option<CallbackRequest>,
     ) -> Result<(Uuid, Value)> {
         let mut next = self.state.clone();
@@ -240,7 +241,7 @@ impl MessageQueues {
             receipt["batch"] = json!(request.batch);
             receipt["notification_id"] = json!(next.register(request, target, message_id));
         }
-        next.enqueue(target, message_id, text);
+        next.enqueue(target, message_id, text, attachments);
         self.save(next)?;
         Ok((message_id, receipt))
     }
@@ -368,7 +369,12 @@ mod tests {
             dir: temp.path().to_owned(),
             state: Default::default(),
         };
-        let (id, receipt) = queues.dispatch("target", "任务".into(), request("source", None))?;
+        let (id, receipt) = queues.dispatch(
+            "target",
+            "任务".into(),
+            Default::default(),
+            request("source", None),
+        )?;
         queues.replace("target", VecDeque::new())?;
         queues.dir = temp.path().join("missing");
         assert!(queues.complete_callbacks(completed(id)).is_err());
@@ -398,8 +404,18 @@ mod tests {
             dir: temp.path().to_owned(),
             state: Default::default(),
         };
-        let (one, first) = queues.dispatch("target", "甲".into(), request("a", Some("check")))?;
-        let (two, second) = queues.dispatch("target", "乙".into(), request("b", Some("check")))?;
+        let (one, first) = queues.dispatch(
+            "target",
+            "甲".into(),
+            Default::default(),
+            request("a", Some("check")),
+        )?;
+        let (two, second) = queues.dispatch(
+            "target",
+            "乙".into(),
+            Default::default(),
+            request("b", Some("check")),
+        )?;
         assert_ne!(first["notification_id"], second["notification_id"]);
         queues.complete_callbacks(completed(two))?;
         queues.complete_callbacks(completed(one))?;

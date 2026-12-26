@@ -76,6 +76,7 @@ struct ReadSession {
     id: String,
     limit: Option<usize>,
     since: Option<String>,
+    search: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -404,13 +405,15 @@ impl Workbench {
             speed: p.speed,
             standalone: p.standalone,
             allow_delegation: p.allow_delegation,
-            text: p.text,
+            message: Box::new(super::SessionMessage {
+                text: p.text,
+                ..Default::default()
+            }),
             notify: p.notify,
             batch: p.batch,
             configs: vec![],
             permission: None,
             wait: false,
-            file: None,
             activate: false,
         })
         .await
@@ -422,10 +425,12 @@ impl Workbench {
     async fn yi_session_send(&self, Parameters(p): Parameters<SendMessage>) -> CallToolResult {
         self.session(Session::Send {
             id: p.id,
-            text: Some(p.text),
+            message: Box::new(super::SessionMessage {
+                text: Some(p.text),
+                ..Default::default()
+            }),
             notify: p.notify,
             batch: p.batch,
-            file: None,
         })
         .await
     }
@@ -441,13 +446,14 @@ impl Workbench {
     }
 
     #[tool(
-        description = "读取最近的会话消息（支持已加载会话、离线本地缓存或已归档协助记录），默认 20 条。可用 since（如 7d、2026-12-14 或 RFC3339）筛选指定时间之后的消息"
+        description = "读取最近的会话消息（支持已加载会话、离线本地缓存或已归档协助记录），默认 20 条。可用 search 按正文子串搜索，since（如 7d、2026-12-14 或 RFC3339）筛选指定时间之后的消息"
     )]
     async fn yi_session_read(&self, Parameters(p): Parameters<ReadSession>) -> CallToolResult {
         self.session(Session::Read {
             id: p.id,
             limit: p.limit.unwrap_or(20),
             since: p.since,
+            search: p.search,
         })
         .await
     }

@@ -1,12 +1,11 @@
 use super::*;
 use crate::{
-    acp::worker::Posted,
-    group_history::{GroupResult, History, Round, Target},
-    store::{Group, GroupMember, TaskState as State},
+    group_history::{self as history, Execution, GroupHost, GroupResult, History, Round, Target},
+    store::{Group, GroupMember},
 };
 use serde_json::json;
-use std::collections::HashSet;
-use yi_session::Input;
+use std::{collections::HashSet, path::Path};
+use yi_session::{Input, worker::Posted};
 
 mod commands;
 
@@ -22,7 +21,7 @@ impl Groups {
         let mut active = HashSet::new();
         for (_, _, group) in store.library.groups() {
             let log = History::load(&dir, group.id, background)?;
-            if group.members.iter().any(|m| log.pending(&m.slug).is_some()) {
+            if log.has_pending(group) {
                 active.insert(group.id);
             }
             logs.insert(group.id, log);
@@ -30,10 +29,9 @@ impl Groups {
         Ok(Self { dir, logs, active })
     }
 
-    fn replace(&mut self, id: Uuid, log: History) -> Result<()> {
-        log.save(&self.dir, id)?;
-        self.logs.insert(id, log);
-        Ok(())
+    fn log_mut(&mut self, id: Uuid) -> Result<(&Path, &mut History)> {
+        let log = self.logs.get_mut(&id).context("群聊已移除")?;
+        Ok((&self.dir, log))
     }
 
     pub fn pending(&self, id: Uuid, slug: &str) -> bool {
@@ -55,34 +53,43 @@ impl Host {
             .library
             .group(group_id)
             .context("找不到指定群聊")?;
-        if let Some(round) = self.groups.logs[&group_id].scheduled_round(group, run_id, &text)? {
-            self.enqueue_group(group_id, round)?;
+        let (dir, log) = self.groups.log_mut(group_id)?;
+        if let Some(round) = log.enqueue_scheduled(dir, group, run_id, &text, Ok(()))? {
+            Self::reset_offline(&mut self.chats, round);
+            self.groups.active.insert(group_id);
         }
         Ok(())
     }
 
     fn enqueue_group(&mut self, id: Uuid, round: Round) -> Result<Value> {
+        let (dir, log) = self.groups.log_mut(id)?;
+        let round = log.enqueue(dir, id, round)?;
         let receipt = round.receipt(id);
-        let to_user = round.mentions.as_deref() == Some("@我");
+        if round.mentions.as_deref() == Some("@我") {
+            self.mark_group_mention(id)?;
+        } else {
+            Self::reset_offline(&mut self.chats, round);
+            self.groups.active.insert(id);
+            self.drive_groups()?;
+        }
+        Ok(receipt)
+    }
+
+    fn mark_group_mention(&mut self, id: Uuid) -> Result<()> {
+        if self.handoff.unread_group_mentions.insert(id) {
+            save_json(&self.dir, STATE_FILE, &self.handoff)?;
+        }
+        Ok(())
+    }
+
+    fn reset_offline(chats: &mut HashMap<String, Chat>, round: &Round) {
         for reply in &round.replies {
-            if let Some(chat) = self.chats.get_mut(&reply.slug)
+            if let Some(chat) = chats.get_mut(&reply.slug)
                 && chat.core.phase == Phase::Offline
             {
                 chat.turn.last_error = None;
             }
         }
-        let mut log = self.groups.logs[&id].clone();
-        log.push(round);
-        self.groups.replace(id, log)?;
-        if to_user {
-            if self.handoff.unread_group_mentions.insert(id) {
-                save_json(&self.dir, STATE_FILE, &self.handoff)?;
-            }
-        } else {
-            self.groups.active.insert(id);
-            self.drive_groups()?;
-        }
-        Ok(receipt)
     }
 
     fn group_stream(&self, slug: &str) -> String {
@@ -94,134 +101,102 @@ impl Host {
     }
 
     fn stop_group(&mut self, id: Uuid, member: Option<&str>) -> Result<Value> {
-        let mut log = self.groups.logs[&id].clone();
-        log.cancel(member, |slug| self.group_stream(slug));
-        self.groups.replace(id, log)?;
+        history::stop(self, id, member)?;
         self.drive_groups()?;
         Ok(json!({"accepted":true}))
     }
 
     pub fn drive_groups(&mut self) -> Result<()> {
-        // A live Posted can arrive after the previous host persisted a cancellation.
-        for (slug, chat) in &mut self.chats {
-            if chat.rejoining || (chat.group_round.is_none() && chat.group_result.is_none()) {
-                continue;
-            }
-            let Some(group) = self.store.library.member_group(slug) else {
-                continue;
-            };
-            let log = &self.groups.logs[&group.id];
-            if let Some((id, outcome, text)) = &chat.group_result {
-                let result = GroupResult::from_outcome(*id, text.clone(), outcome);
-                let mut next = log.clone();
-                if let Some(to_user) = next.finish(group, slug, result) {
-                    self.groups.replace(group.id, next)?;
-                    if to_user && self.handoff.unread_group_mentions.insert(group.id) {
-                        save_json(&self.dir, STATE_FILE, &self.handoff)?;
-                    }
-                }
-                chat.group_result = None;
-                chat.group_round = None;
-            } else if chat.group_round != log.running(slug) {
-                if chat.core.phase == Phase::Prompting {
-                    chat.cancel()?;
-                }
-                chat.group_round = None;
+        // 已取消的群可能不在 active 中，仍要核对重接时收到的 Posted 和结果。
+        for (slug, chat) in &self.chats {
+            if !chat.rejoining
+                && (chat.group_round.is_some() || chat.group_result.is_some())
+                && let Some(group) = self.store.library.member_group(slug)
+            {
+                self.groups.active.insert(group.id);
             }
         }
         for id in self.groups.active.iter().copied().collect::<Vec<_>>() {
             let (_, group) = self.store.library.group(id).context("找不到指定群聊")?;
             let group = group.clone();
-            loop {
-                let mut advanced = false;
-                for member in &group.members {
-                    advanced |= self.drive_group_member(&group, &member.slug)?;
-                }
-                if !advanced {
-                    break;
-                }
-            }
-            if !group
-                .members
-                .iter()
-                .any(|m| self.groups.pending(id, &m.slug))
-            {
+            history::drive(self, &group)?;
+            if !self.groups.logs[&id].has_pending(&group) {
                 self.groups.active.remove(&id);
             }
         }
         Ok(())
     }
+}
 
-    fn drive_group_member(&mut self, group: &Group, slug: &str) -> Result<bool> {
-        let id = group.id;
-        let log = &self.groups.logs[&id];
-        let Some((i, j)) = log.pending(slug) else {
-            return Ok(false);
-        };
-        let round = &log.rounds[i];
-        if round.replies[j].state == State::Running {
-            let round_id = round.id;
-            let chat = self.chats.get(slug);
-            if chat.is_some_and(|c| {
-                c.rejoining || (c.group_round == Some(round_id) && c.core.phase.is_running())
-            }) {
-                return Ok(false);
+impl GroupHost for Host {
+    fn history(&mut self, id: Uuid) -> Result<(&Path, &mut History)> {
+        self.groups.log_mut(id)
+    }
+
+    fn execution(&self, slug: &str) -> Execution<'_> {
+        let chat = self.chats.get(slug);
+        if let Some(chat) = chat {
+            if chat.rejoining {
+                return Execution::Rejoining;
             }
-            let error = chat
-                .and_then(|c| c.turn.last_error.clone())
-                .unwrap_or_else(|| "群成员会话已中断".into());
-            let mut next = log.clone();
-            next.finish(
-                group,
-                slug,
-                GroupResult {
-                    id: round_id,
-                    text: self.group_stream(slug),
-                    state: State::Interrupted,
-                    error: Some(error),
-                },
-            );
-            self.groups.replace(id, next)?;
-            return Ok(true);
-        }
-        if !round.ready(j) {
-            return Ok(false);
-        }
-        let connection = match self.chats.get(slug) {
-            Some(chat) if chat.core.phase == Phase::Offline && chat.turn.last_error.is_some() => {
-                chat.check_connection()
+            if let Some((id, outcome, text)) = &chat.group_result {
+                return Execution::Finished(GroupResult::from_outcome(*id, text.clone(), outcome));
             }
-            _ => self.connect(slug).map(|_| ()),
-        };
-        let result = match connection {
-            Ok(_) => {
-                let chat = &self.chats[slug];
-                if chat.core.phase != Phase::Idle || chat.config_job.is_some() {
-                    return Ok(false);
-                }
-                let mut next = self.groups.logs[&id].clone();
-                let (round_id, prompt, display) = next.start(group, i, j);
-                self.groups.replace(id, next)?;
-                let post = Posted {
-                    display,
-                    notification: false,
-                    images: Vec::new(),
-                    message: None,
-                    group: Some(round_id),
-                    steer: None,
-                    at: chrono::Utc::now(),
-                };
-                let chat = self.chats.get_mut(slug).context("成员会话已移除")?;
-                chat.submit(Input::Prompt(prompt, Default::default()), Some(post))
+            if let Some(id) = chat.group_round
+                && chat.core.phase.is_running()
+            {
+                return Execution::Running(id);
             }
-            Err(error) => Err(error),
-        };
-        if let Err(error) = result {
-            let mut next = self.groups.logs[&id].clone();
-            next.fail_dispatch(group, i, j, format!("{error:#}"));
-            self.groups.replace(id, next)?;
-            return Ok(true);
         }
-        Ok(false)
+        Execution::Inactive(chat.and_then(|chat| chat.turn.last_error.as_deref()))
+    }
+
+    fn stream(&self, slug: &str) -> String {
+        self.group_stream(slug)
+    }
+
+    fn acknowledge(&mut self, id: Uuid, slug: &str, to_user: bool) -> Result<()> {
+        if let Some(chat) = self.chats.get_mut(slug) {
+            chat.group_result = None;
+            if !chat.core.phase.is_running() {
+                chat.group_round = None;
+            }
+        }
+        if to_user {
+            self.mark_group_mention(id)?;
+        }
+        Ok(())
+    }
+
+    fn cancel(&mut self, slug: &str) -> Result<()> {
+        let chat = self.chats.get_mut(slug).context("成员会话已移除")?;
+        if chat.core.phase == Phase::Prompting {
+            chat.cancel()?;
+        }
+        chat.group_round = None;
+        Ok(())
+    }
+
+    fn prepare(&mut self, slug: &str) -> Result<bool> {
+        if let Some(chat) = self.chats.get(slug)
+            && chat.core.phase == Phase::Offline
+            && chat.turn.last_error.is_some()
+        {
+            chat.check_connection()?;
+        }
+        let chat = self.connect(slug)?;
+        Ok(!chat.rejoining && chat.core.phase == Phase::Idle && chat.config_job.is_none())
+    }
+
+    fn submit(
+        &mut self,
+        slug: &str,
+        round_id: Uuid,
+        prompt: String,
+        display: String,
+    ) -> Result<()> {
+        let post = Posted::new(display, None, Some(round_id), None);
+        let chat = self.chats.get_mut(slug).context("成员会话已移除")?;
+        chat.submit(Input::Prompt(prompt, Default::default()), Some(post))
     }
 }

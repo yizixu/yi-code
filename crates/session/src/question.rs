@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
+mod submit;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Question {
     /// Who is asking, e.g. an MCP server name. Empty when it is the agent itself.
@@ -241,6 +243,25 @@ fn merge_companion_other_fields(fields: &mut Vec<QuestionField>) {
 }
 
 impl Question {
+    /// Return a copy suitable for display without exposing secret defaults.
+    pub fn redacted(&self) -> Self {
+        let mut question = self.clone();
+        for field in &mut question.fields {
+            match &mut field.kind {
+                FieldKind::Text {
+                    secret: true,
+                    default,
+                    ..
+                } => default.clear(),
+                FieldKind::Choice {
+                    other: Some(other), ..
+                } if other.secret => other.default.clear(),
+                _ => {}
+            }
+        }
+        question
+    }
+
     /// Map a form-mode elicitation schema. Fields the client cannot render are
     /// dropped; if a required one is dropped the question cannot be answered.
     pub fn from_schema(
@@ -487,7 +508,7 @@ impl Question {
 }
 
 impl AnswerValue {
-    fn to_json(&self) -> Value {
+    pub fn to_json(&self) -> Value {
         match self {
             Self::Text(text) | Self::Note(text) => json!(text),
             Self::Integer(n) => json!(n),
@@ -602,13 +623,27 @@ mod tests {
             FieldKind::Text { secret: true, .. }
         ));
 
-        let answer = Answer::Submit(vec![
-            ("db".into(), AnswerValue::Text("Postgres".into())),
-            ("token".into(), AnswerValue::Note("abc".into())),
-        ]);
+        let answer = q
+            .answer_from_json(&json!({"db": "Postgres", "token": " abc "}))
+            .unwrap();
         assert_eq!(
             codex_user_input_response(&answer),
             json!({"answers": {"db": {"answers": ["Postgres"]}, "token": {"answers": ["user_note: abc"]}}})
+        );
+        let custom = q
+            .answer_from_json(&json!({"db": " MySQL ", "token": "abc"}))
+            .unwrap();
+        assert_eq!(
+            codex_user_input_response(&custom)["answers"]["db"]["answers"],
+            json!(["user_note: MySQL"])
+        );
+        assert!(
+            q.answer_from_json(&json!({"db": "  ", "token": "abc"}))
+                .is_err()
+        );
+        assert!(
+            q.answer_from_json(&json!({"db": "SQLite", "token": "  "}))
+                .is_err()
         );
         assert_eq!(
             codex_user_input_response(&Answer::Decline),
@@ -658,17 +693,162 @@ mod tests {
             "note"
         );
 
-        let answer = Answer::Submit(vec![
-            ("env".into(), AnswerValue::Text("prod".into())),
-            ("replicas".into(), AnswerValue::Integer(3)),
-            ("regions".into(), AnswerValue::Many(vec!["eu".into()])),
-        ]);
+        let answer = q
+            .answer_from_json(&json!({
+                "env": "prod", "replicas": 3, "regions": ["eu"], "notify": false
+            }))
+            .unwrap();
         assert_eq!(
             codex_mcp_response(&answer),
-            json!({"action": "accept", "content": {"env": "prod", "replicas": 3, "regions": ["eu"]}})
+            json!({"action": "accept", "content": {"env": "prod", "replicas": 3, "regions": ["eu"], "notify": false}})
         );
         assert_eq!(codex_mcp_response(&Answer::Decline)["action"], "decline");
         assert!(Question::from_codex_mcp(&json!({"mode": "url", "url": "x"})).is_none());
+    }
+
+    #[test]
+    fn validates_flat_answers_by_field_type_and_range() {
+        let q = Question::from_codex_mcp(&json!({
+            "mode": "form",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "env": {"type": "string", "oneOf": [{"const": "dev", "title": "开发"}]},
+                    "name": {"type": "string", "minLength": 2, "maxLength": 3},
+                    "count": {"type": "integer", "minimum": -1, "maximum": 2, "default": 1},
+                    "ratio": {"type": "number", "minimum": 0, "maximum": 1},
+                    "notify": {"type": "boolean", "default": true}
+                },
+                "required": ["name"]
+            }
+        }))
+        .unwrap();
+        let answer = q
+            .answer_from_json(&json!({"name": "中文", "count": -1, "ratio": 1}))
+            .unwrap();
+        let Answer::Submit(entries) = answer else {
+            panic!("submit expected")
+        };
+        assert_eq!(
+            entries,
+            vec![
+                ("count".into(), AnswerValue::Integer(-1)),
+                ("name".into(), AnswerValue::Text("中文".into())),
+                ("ratio".into(), AnswerValue::Number(1.0)),
+            ]
+        );
+        let answer = q
+            .answer_from_json(&json!({"name": " 字 ", "count": 2, "ratio": 0.5}))
+            .unwrap();
+        assert_eq!(
+            codex_mcp_response(&answer)["content"],
+            json!({"name": " 字 ", "count": 2, "ratio": 0.5})
+        );
+        for invalid in [
+            json!([]),
+            json!({}),
+            json!({"name": null}),
+            json!({"name": ""}),
+            json!({"name": "字"}),
+            json!({"name": "abcd"}),
+            json!({"name": "ab", "extra": 1}),
+            json!({"name": "ab", "env": "开发"}),
+            json!({"name": "ab", "env": ["dev"]}),
+            json!({"name": "ab", "notify": "false"}),
+            json!({"name": "ab", "count": 1.5}),
+            json!({"name": "ab", "count": "1"}),
+            json!({"name": "ab", "count": -2}),
+            json!({"name": "ab", "count": 3}),
+            json!({"name": "ab", "ratio": "0.5"}),
+            json!({"name": "ab", "ratio": -0.1}),
+            json!({"name": "ab", "ratio": 1.1}),
+        ] {
+            assert!(q.answer_from_json(&invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn validates_companion_answers_and_counts_them_in_multi_select() {
+        let q = Question::from_codex_mcp(&json!({
+            "mode": "form",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "db": {"type": "string", "enum": ["pg", "sqlite"]},
+                    "db_other": {"type": "string", "minLength": 2, "maxLength": 3},
+                    "zones": {"type": "array", "minItems": 2, "maxItems": 2,
+                              "items": {"type": "string", "enum": ["us", "eu"]}},
+                    "zones_other": {"type": "string"}
+                },
+                "required": ["db", "zones"]
+            }
+        }))
+        .unwrap();
+        let answer = q
+            .answer_from_json(&json!({
+                "db_other": " 自选 ", "zones": ["eu"], "zones_other": " asia "
+            }))
+            .unwrap();
+        assert_eq!(
+            codex_mcp_response(&answer)["content"],
+            json!({
+                "db_other": "自选", "zones": ["eu"], "zones_other": "asia"
+            })
+        );
+        let answer = q
+            .answer_from_json(&json!({"db": "pg", "zones": ["eu", "us"]}))
+            .unwrap();
+        assert_eq!(
+            codex_mcp_response(&answer)["content"]["zones"],
+            json!(["us", "eu"])
+        );
+        for invalid in [
+            json!({"db": "pg", "db_other": "自选", "zones": ["us", "eu"]}),
+            json!({"db": "自选", "zones": ["us", "eu"]}),
+            json!({"db_other": "  ", "zones": ["us", "eu"]}),
+            json!({"db_other": " a ", "zones": ["us", "eu"]}),
+            json!({"db_other": "abcd", "zones": ["us", "eu"]}),
+            json!({"db_other": false, "zones": ["us", "eu"]}),
+            json!({"db": "pg", "zones": "us"}),
+            json!({"db": "pg", "zones": []}),
+            json!({"db": "pg", "zones": ["eu", 1]}),
+            json!({"db": "pg", "zones": ["eu", "asia"]}),
+            json!({"db": "pg", "zones": ["eu", "eu"]}),
+            json!({"db": "pg", "zones": ["eu"]}),
+            json!({"db": "pg", "zones_other": "asia"}),
+            json!({"db": "pg", "zones": ["eu", "us"], "zones_other": "asia"}),
+        ] {
+            assert!(q.answer_from_json(&invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn redacts_only_secret_defaults_on_a_copy() {
+        let mut q = Question::from_codex_user_input(&json!({"questions": [
+            {"id": "token", "isSecret": true},
+            {"id": "key", "isSecret": true, "isOther": true, "options": [{"label": "A"}]},
+            {"id": "name"},
+            {"id": "db", "isOther": true, "options": [{"label": "B"}]}
+        ]}))
+        .unwrap();
+        let mut expected = q.clone();
+        for (question, secret) in [(&mut q, "hidden"), (&mut expected, "")] {
+            for field in &mut question.fields {
+                let (private, default) = match &mut field.kind {
+                    FieldKind::Text {
+                        secret, default, ..
+                    } => (*secret, default),
+                    FieldKind::Choice {
+                        other: Some(other), ..
+                    } => (other.secret, &mut other.default),
+                    _ => unreachable!(),
+                };
+                *default = if private { secret } else { "visible" }.into();
+            }
+        }
+        let original = q.clone();
+        assert_eq!(q.redacted(), expected);
+        assert_eq!(q, original);
     }
 
     #[test]
@@ -736,6 +916,13 @@ mod tests {
         ));
         let note = q.fields.iter().find(|f| f.id == "note").unwrap();
         assert!(matches!(note.kind, FieldKind::Text { .. }));
+        let answer = q
+            .answer_from_json(&json!({"q1": [], "q1_other": " 66 秒 ", "note": ""}))
+            .unwrap();
+        assert_eq!(
+            codex_mcp_response(&answer)["content"],
+            json!({"q1_other": "66 秒"})
+        );
     }
 
     #[test]

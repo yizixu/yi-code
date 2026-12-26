@@ -8,6 +8,7 @@ use yi_session::{
     Batch, CallbackRequest, Event, Input, MessageQueues, Phase, ReplyOutcome, Session,
     SessionStatus,
     question::{Answer, Question},
+    worker::{Delivery, Posted, Record, turn::Effect},
 };
 
 fn permission() -> Box<RequestPermissionRequest> {
@@ -39,7 +40,12 @@ fn queued_prompt_approval_and_callback_round_trip_without_a_window() -> Result<(
         batch: None,
         resume: true,
     };
-    let (id, receipt) = queues.dispatch("worker", "检查项目".into(), Some(request))?;
+    let (id, receipt) = queues.dispatch(
+        "worker",
+        "检查项目".into(),
+        Default::default(),
+        Some(request),
+    )?;
     let mut session = Session::new(Phase::Idle);
     let mut worker = Vec::new();
     let mut send = |input: Input| {
@@ -122,6 +128,56 @@ fn cancellation_clears_pending_inputs_and_late_actions_are_ignored() -> Result<(
 }
 
 #[test]
+fn replay_skips_old_interactions_and_restores_the_current_question() {
+    let (mut session, inbox, _) = Session::connected(Uuid::new_v4());
+    let token = Uuid::new_v4();
+    let post = || {
+        Record::Posted(Posted::new(
+            "检查".into(),
+            Some((Uuid::new_v4(), false)),
+            None,
+            None,
+        ))
+    };
+    for record in [
+        post(),
+        Record::Event(Event::Permission(token, permission())),
+        Record::Event(Event::Question(token, question())),
+        Record::Event(Event::End(StopReason::EndTurn)),
+    ] {
+        session.apply(
+            &Delivery {
+                record,
+                previous: true,
+            },
+            std::iter::empty(),
+        );
+        assert_eq!(session.phase, Phase::Connecting);
+        assert!(session.permissions().is_empty() && session.questions().is_empty());
+    }
+    session.apply(
+        &Delivery {
+            record: post(),
+            previous: false,
+        },
+        std::iter::empty(),
+    );
+    let current = Event::Question(token, question()).into();
+    assert!(matches!(
+        session.apply(&current, std::iter::empty()),
+        Effect::Question(_)
+    ));
+    assert!(inbox.is_empty());
+    drop(inbox);
+    assert!(
+        session
+            .send(Input::Answer(token, Answer::Decline), None)
+            .is_err()
+    );
+    assert_eq!(session.questions().front().unwrap().0, token);
+}
+
+#[test]
 fn disconnect_keeps_pending_queue_and_retry_targets_the_selected_message() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut queues = MessageQueues::load(dir.path(), |_| true)?;
@@ -129,8 +185,8 @@ fn disconnect_keeps_pending_queue_and_retry_targets_the_selected_message() -> Re
     let id = Uuid::new_v4();
     let prompt = Input::Prompt("开始".into(), Default::default());
     session.submit(prompt, Some(id), |_| Ok(()))?;
-    let (first, _) = queues.dispatch("s", "第一条".into(), None)?;
-    let (second, _) = queues.dispatch("s", "第二条".into(), None)?;
+    let (first, _) = queues.dispatch("s", "第一条".into(), Default::default(), None)?;
+    let (second, _) = queues.dispatch("s", "第二条".into(), Default::default(), None)?;
     session.finish(["部分回复"], ReplyOutcome::Disconnected("断线".into()));
     assert_eq!(
         session.reply_status("s", id).unwrap()["replies"][0],
@@ -168,8 +224,8 @@ fn callback_distinguishes_startup_failure_from_a_removed_task() -> Result<()> {
             resume: true,
         })
     };
-    let (id, _) = queues.dispatch("s", "自动唤醒".into(), request())?;
-    let (removed, _) = queues.dispatch("s", "待移除".into(), request())?;
+    let (id, _) = queues.dispatch("s", "自动唤醒".into(), Default::default(), request())?;
+    let (removed, _) = queues.dispatch("s", "待移除".into(), Default::default(), request())?;
     queues.remove("s", removed)?;
     let mut tasks = queues.pending_callbacks();
     let first = tasks.next().unwrap();

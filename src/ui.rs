@@ -47,6 +47,7 @@ mod review;
 mod schedules;
 mod scripts;
 mod scroll_edges;
+pub(crate) mod session_view;
 mod settings;
 mod side_chat;
 mod side_panels;
@@ -424,6 +425,8 @@ pub struct Workspace {
     pending_command: Option<PendingCommand>,
     pending_cli: Option<cli_commands::Pending>,
     cli_dir: Option<PathBuf>,
+    session_watches: yi_session::watch::Subscriptions,
+    watch_update_pending: bool,
     tray_enabled: bool,
     hidden_to_tray: bool,
     exiting: bool,
@@ -438,7 +441,8 @@ pub struct Workspace {
     bot_editor: BotEditor,
     group_editor: group_editor::GroupEditor,
     script_editor: scripts::ScriptEditorState,
-    schedules: schedules::ScheduleRuntime,
+    schedules: crate::schedule::Runtime,
+    schedule_ui: schedules::ScheduleUi,
     schedule_view: schedules::ScheduleViewState,
     schedule_editor: schedules::ScheduleEditor,
     groups: acp_chat::groups::Groups,
@@ -599,13 +603,15 @@ impl Workspace {
         })
         .detach();
         let browser = BrowserPane::new(dir.join("browser-profile"), &ui_state.browser, window, cx);
-        let (schedules, schedule_load_err) = schedules::ScheduleRuntime::load(&dir);
+        let schedules = crate::schedule::Runtime::load(&dir);
         let mut this = Self {
             view: View::default(),
             tx: None,
             pending_command: None,
             pending_cli: None,
             cli_dir: None,
+            session_watches: Default::default(),
+            watch_update_pending: false,
             tray_enabled: false,
             hidden_to_tray: false,
             exiting: false,
@@ -621,6 +627,7 @@ impl Workspace {
             group_editor: group_editor::GroupEditor::new(window, cx),
             script_editor: scripts::ScriptEditorState::new(window, cx),
             schedules,
+            schedule_ui: Default::default(),
             schedule_view: schedules::ScheduleViewState::default(),
             schedule_editor: schedules::ScheduleEditor::new(window, cx),
             groups: acp_chat::groups::Groups::new(
@@ -692,8 +699,8 @@ impl Workspace {
             diff_load_task: None,
         };
         cx.set_global(notices::ActiveNoticeWorkspace(Some(cx.weak_entity())));
-        if let Some(err) = schedule_load_err {
-            this.push_notice(notices::NoticeLevel::Error, err, cx);
+        if let Err(err) = this.schedules.store.ensure_loaded() {
+            this.push_notice(notices::NoticeLevel::Error, err.to_string(), cx);
         }
         this.init_browser_watcher(window, cx);
         #[cfg(windows)]
@@ -1034,6 +1041,7 @@ impl Workspace {
                         if error.is_none() {
                             match &cmd {
                                 Command::Archive(slug, true) | Command::Delete(slug) => {
+                                    s.publish_sessions();
                                     s.chats.archive(slug);
                                 }
                                 Command::ConfigureSession(slug, ..)
@@ -1043,6 +1051,7 @@ impl Workspace {
                                 Command::ArchiveSessions(slugs, true)
                                 | Command::ArchiveWithResults { slugs, .. }
                                 | Command::DeleteSessions(slugs) => {
+                                    s.publish_sessions();
                                     for slug in slugs {
                                         s.chats.archive(slug);
                                     }

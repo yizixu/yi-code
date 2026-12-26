@@ -24,7 +24,7 @@ TOOLS = {
     "yi_session_create": ("agent", "workspace name text model effort speed standalone notify batch allow_delegation"),
     "yi_session_send": ("id text", "notify batch"),
     "yi_session_batch_close": ("batch", ""),
-    "yi_session_read": ("id", "limit since"),
+    "yi_session_read": ("id", "limit since search"),
     "yi_session_wait": ("id message_id", "timeout"),
     "yi_bot_list": ("", ""),
     "yi_bot_run": ("id", "workspace notify batch allow_delegation"),
@@ -371,6 +371,8 @@ def check_sessions(mcp, yi, fixture, workspace, source, scratch, bot, bot_text):
     message, = mcp.items("yi_session_read", id=target, limit=1, since="1d")
     assert message["role"] == "assistant" and message["text"].endswith(forwarded), message
     assert message.get("timestamp"), message
+    assert mcp.items("yi_session_read", id=target, search=forwarded, limit=1) == [message]
+    assert not mcp.items("yi_session_read", id=target, search="不存在的归档内容")
     assert not mcp.items("yi_session_read", id=target, since="2099-01-01")
 
     trace = [json.loads(line) for line in (fixture / f"{target}.jsonl").read_text(encoding="utf-8").splitlines()]

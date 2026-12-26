@@ -3,24 +3,21 @@ use super::*;
 use crate::attachment::{Attachments, ContextAttachment, FileAttachment, ImageAttachment};
 use anyhow::{Context as _, Result, anyhow, ensure};
 use gpui::{ClipboardEntry, ClipboardItem, ImageFormat as GpuiImageFormat, RenderImage};
-use image::{
-    DynamicImage, Frame, ImageDecoder, ImageFormat, ImageReader, Limits, codecs::bmp::BmpDecoder,
-    imageops::FilterType,
-};
+use image::{DynamicImage, Frame, ImageDecoder, ImageFormat, codecs::bmp::BmpDecoder};
 use std::{
     fs::File,
-    io::{self, BufReader, Cursor, Read, Write},
+    io::{Cursor, Read},
     path::{Path, PathBuf},
     sync::Arc,
 };
 use tempfile::TempDir;
-use url::Url;
 use uuid::Uuid;
+use yi_code::attachment::{
+    MAX_FILE_BYTES, PreparedAttachment, check_count, decode, image_limits, prepare_image,
+    prepare_path, resize_image,
+};
 
-const MAX_ATTACHMENTS: usize = 8;
-const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
 const MAX_BITMAP_BYTES: usize = 128 * 1024 * 1024;
-const MAX_IMAGE_EDGE: u32 = 2048;
 
 pub(super) struct DraftAttachment {
     pub(super) id: Uuid,
@@ -249,24 +246,21 @@ pub(super) fn prepare(
     let mut drafts = Vec::new();
     let mut errors = Vec::new();
     for source in sources {
-        if existing + drafts.len() >= MAX_ATTACHMENTS {
-            errors.push(format!("每条消息最多添加 {MAX_ATTACHMENTS} 个附件"));
+        let number = existing + drafts.len() + 1;
+        if let Err(error) = check_count(number) {
+            errors.push(error.to_string());
             break;
         }
-        let paste_name = || format!("粘贴图片-{}.png", existing + drafts.len() + 1);
+        let paste_name = || format!("粘贴图片-{number}.png");
         let result = match source {
-            AttachmentSource::File(path) => {
-                let name = path
-                    .file_name()
-                    .unwrap_or(path.as_os_str())
-                    .to_string_lossy();
-                prepare_file(&path, directory).with_context(|| format!("无法添加「{name}」"))
-            }
+            AttachmentSource::File(path) => prepare_path(&path, directory).map(DraftKind::from),
             AttachmentSource::EncodedImage(bytes, format) => decode(Cursor::new(bytes), format)
                 .and_then(|image| prepare_image(paste_name(), image))
+                .map(DraftKind::from)
                 .context("无法解码剪贴板图片"),
             AttachmentSource::Bitmap(bytes) => decode_bitmap(&bytes)
                 .and_then(|image| prepare_image(paste_name(), image))
+                .map(DraftKind::from)
                 .context("无法解码剪贴板位图"),
             AttachmentSource::Context(ctx) => Ok(DraftKind::Context(ctx)),
         };
@@ -278,51 +272,19 @@ pub(super) fn prepare(
     (drafts, (!errors.is_empty()).then(|| errors.join("\n")))
 }
 
-fn prepare_file(path: &Path, directory: &Path) -> Result<DraftKind> {
-    ensure!(path.is_file(), "请选择文件");
-    let filename = path.file_name().context("无法获得文件名")?;
-    let name = filename.to_string_lossy().into_owned();
-    let file = File::open(path)?;
-    ensure!(file.metadata()?.len() <= MAX_FILE_BYTES, "文件超过 20 MiB");
-
-    let reader = BufReader::new(file);
-    if let Some(format) = ImageFormat::from_path(path).ok().filter(|format| {
-        matches!(
-            format,
-            ImageFormat::Png
-                | ImageFormat::Jpeg
-                | ImageFormat::WebP
-                | ImageFormat::Gif
-                | ImageFormat::Bmp
-                | ImageFormat::Tiff
-                | ImageFormat::Ico
-        )
-    }) {
-        return prepare_image(name, decode(reader, format)?);
+impl From<PreparedAttachment> for DraftKind {
+    fn from(attachment: PreparedAttachment) -> Self {
+        match attachment {
+            PreparedAttachment::Image(image, pixels) => Self::Image(image, preview(pixels)),
+            PreparedAttachment::File(file, dir) => Self::File(file, Some(dir)),
+        }
     }
-
-    std::fs::create_dir_all(directory)?;
-    let dir = tempfile::tempdir_in(directory)?;
-    let destination = dir.path().join(filename);
-    let mut output = File::create_new(&destination)?;
-    let size = io::copy(&mut reader.take(MAX_FILE_BYTES + 1), &mut output)?;
-    ensure!(size <= MAX_FILE_BYTES, "文件超过 20 MiB");
-    output.flush()?;
-    let path = dunce::canonicalize(destination)?;
-    let uri = Url::from_file_path(path).map_err(|_| anyhow!("无法生成附件链接"))?;
-    Ok(DraftKind::File(
-        FileAttachment {
-            name,
-            uri: uri.into(),
-        },
-        Some(dir),
-    ))
 }
 
 pub(super) fn render_image(attachment: &ImageAttachment) -> Option<Arc<RenderImage>> {
     let bytes = decode_base64(&attachment.data)?;
     let image = decode_message_image(&bytes, &attachment.mime_type)?;
-    Some(preview(&image))
+    Some(preview(image))
 }
 
 pub(super) fn read_message_image(
@@ -339,7 +301,7 @@ pub(super) fn read_message_image(
             width: image.width(),
             height: image.height(),
         },
-        preview(&image),
+        preview(image),
     ))
 }
 
@@ -365,7 +327,7 @@ pub(super) fn load_message_image(path: &Path) -> Option<(ImageAttachment, Arc<Re
             width: image.width(),
             height: image.height(),
         },
-        preview(&image),
+        preview(image),
     ))
 }
 
@@ -389,54 +351,12 @@ pub(super) fn decode_attachment_image_bytes(
     Some((ext, bytes))
 }
 
-fn prepare_image(name: String, image: DynamicImage) -> Result<DraftKind> {
-    let image = if image.width() > MAX_IMAGE_EDGE || image.height() > MAX_IMAGE_EDGE {
-        image.resize(MAX_IMAGE_EDGE, MAX_IMAGE_EDGE, FilterType::CatmullRom)
-    } else {
-        image
-    };
-    let mut png = Cursor::new(Vec::new());
-    image
-        .write_to(&mut png, ImageFormat::Png)
-        .context("无法编码 PNG 图片")?;
-    Ok(DraftKind::Image(
-        ImageAttachment {
-            name,
-            mime_type: "image/png".into(),
-            data: encode_base64(png.get_ref()),
-            width: image.width(),
-            height: image.height(),
-        },
-        preview(&image),
-    ))
-}
-
-fn preview(image: &DynamicImage) -> Arc<RenderImage> {
-    let mut bgra = if image.width() > MAX_IMAGE_EDGE || image.height() > MAX_IMAGE_EDGE {
-        image
-            .resize(MAX_IMAGE_EDGE, MAX_IMAGE_EDGE, FilterType::CatmullRom)
-            .into_rgba8()
-    } else {
-        image.to_rgba8()
-    };
+fn preview(image: DynamicImage) -> Arc<RenderImage> {
+    let mut bgra = resize_image(image).into_rgba8();
     for pixel in bgra.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
     Arc::new(RenderImage::new([Frame::new(bgra)]))
-}
-
-fn image_limits() -> Limits {
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(16_384);
-    limits.max_image_height = Some(16_384);
-    limits.max_alloc = Some(512 * 1024 * 1024);
-    limits
-}
-
-fn decode<R: io::BufRead + io::Seek>(reader: R, format: ImageFormat) -> Result<DynamicImage> {
-    let mut reader = ImageReader::with_format(reader, format);
-    reader.limits(image_limits());
-    Ok(reader.decode()?)
 }
 
 fn decode_bitmap(bytes: &[u8]) -> Result<DynamicImage> {
@@ -1530,11 +1450,12 @@ impl Workspace {
 mod tests {
     use super::{
         Agent, AttachmentSource, ClipboardItem, Cursor, DraftKind, DynamicImage, GpuiImageFormat,
-        ImageFormat, Path, Phase, Store, Url, Workspace, decode_base64, keep, payload, prepare,
+        ImageFormat, Path, Phase, Store, Workspace, decode_base64, keep, payload, prepare,
         render_image,
     };
     use gpui::{ClipboardEntry, ExternalPaths, Focusable as _, component::input::Paste};
     use image::Rgba;
+    use url::Url;
 
     #[test]
     fn decodes_a_windows_dib_v5_screenshot() {

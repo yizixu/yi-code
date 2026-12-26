@@ -4744,6 +4744,7 @@ fn build_session_menu_items(
         Asset::Pencil,
         Click::Form(Form::RenameSession(slug_owned.clone(), name.clone())),
     ))
+    .item(session_view::menu_item(weak.clone(), slug_owned.clone()))
     .item(item(
         "导出 Markdown",
         Asset::Download,

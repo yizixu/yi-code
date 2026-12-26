@@ -47,16 +47,7 @@ impl SearchRow {
     }
 }
 
-pub(super) fn matcher(query: &str) -> Option<regex::Regex> {
-    let query = query.trim();
-    if query.is_empty() {
-        return None;
-    }
-    regex::RegexBuilder::new(&regex::escape(query))
-        .case_insensitive(true)
-        .build()
-        .ok()
-}
+pub(super) use crate::session_messages::matcher;
 
 #[derive(Default)]
 pub(in crate::ui::acp_chat) struct ChatSearch {

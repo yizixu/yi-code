@@ -78,6 +78,8 @@ impl SessionStatus {
 pub struct Session {
     pub phase: Phase,
     pub replies: MessageReplies,
+    pub(crate) worker: Option<crate::worker::Connection>,
+    pub(crate) replay_phase: Phase,
     permissions: Vec<Permission>,
     questions: VecDeque<(Uuid, Arc<Question>)>,
     active_messages: Vec<Uuid>,
@@ -91,8 +93,21 @@ impl Session {
         }
     }
 
+    pub fn check_cancel(&self, message: Option<Uuid>) -> Result<()> {
+        anyhow::ensure!(self.phase == Phase::Prompting, "会话没有正在执行的一轮");
+        anyhow::ensure!(
+            message.is_none_or(|id| self.active_messages.contains(&id)),
+            "消息已离开当前轮，请刷新会话"
+        );
+        Ok(())
+    }
+
     pub fn permissions(&self) -> &[Permission] {
         &self.permissions
+    }
+
+    pub fn active_messages(&self) -> &[Uuid] {
+        &self.active_messages
     }
 
     pub fn questions(&self) -> &VecDeque<(Uuid, Arc<Question>)> {
@@ -246,7 +261,7 @@ impl Session {
         self.questions.clear();
         if let ReplyOutcome::Disconnected(error) = &outcome {
             self.replies.disconnect(error);
-            self.phase = Phase::Offline;
+            self.release();
         } else if self.phase.is_running() {
             self.phase = Phase::Idle;
         }

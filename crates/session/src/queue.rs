@@ -41,7 +41,13 @@ struct QueueState {
 }
 
 impl QueueState {
-    fn enqueue(&mut self, target: &str, id: Uuid, text: String) {
+    fn enqueue(
+        &mut self,
+        target: &str,
+        id: Uuid,
+        text: String,
+        attachments: crate::attachment::Attachments,
+    ) {
         self.by_session
             .entry(target.to_owned())
             .or_default()
@@ -49,7 +55,7 @@ impl QueueState {
                 id,
                 text,
                 notification: false,
-                attachments: Default::default(),
+                attachments,
             });
     }
 }
@@ -219,7 +225,7 @@ mod tests {
     fn failed_dequeue_write_keeps_message_and_skips_worker() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let mut queues = MessageQueues::load(temp.path(), |_| true)?;
-        let (id, _) = queues.dispatch("target", "任务".into(), None)?;
+        let (id, _) = queues.dispatch("target", "任务".into(), Default::default(), None)?;
         queues.dir = temp.path().join("missing");
         let result = queues.send_queued("target", 0, false, true, |_| panic!("出队写入失败仍分发"));
         assert!(result.is_err());
@@ -232,9 +238,9 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let load = || MessageQueues::load(temp.path(), |_| true);
         let mut queues = load()?;
-        let (first, _) = queues.dispatch("target", "甲".into(), None)?;
-        let (middle, _) = queues.dispatch("target", "乙".into(), None)?;
-        let (last, _) = queues.dispatch("target", "丙".into(), None)?;
+        let (first, _) = queues.dispatch("target", "甲".into(), Default::default(), None)?;
+        let (middle, _) = queues.dispatch("target", "乙".into(), Default::default(), None)?;
+        let (last, _) = queues.dispatch("target", "丙".into(), Default::default(), None)?;
         let ids = |queues: &MessageQueues| {
             queues
                 .get("target")

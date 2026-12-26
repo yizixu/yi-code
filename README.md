@@ -83,7 +83,7 @@ MCP 单条派发可调用 `yi_session_send` 并传入 `{"id":"目标会话ID","t
 
 ## 无窗口运行会话与定时任务
 
-启动 `yi-code.exe --headless` 后，Tokio 直接处理本机命令和 Worker 事件。宿主独占指定的数据目录，首次运行可直接创建项目和工作区。使用同一目录启动桌面时，宿主交出运行中和空闲的会话并退出。单独运行时宿主常驻。
+启动 `yi-code.exe --headless` 后，Tokio 直接处理本机命令和 Worker 事件。宿主独占指定的数据目录，首次运行可直接创建项目和工作区。使用同一目录启动完整工作台时，宿主交出运行中和空闲的会话并退出。单独运行时宿主常驻。
 
 在包含 `yi.exe` 和 `yi-code.exe` 的目录中执行以下命令。示例使用内置的 `scratch` 工作区和已登录的 Codex。
 
@@ -103,9 +103,50 @@ $next = (.\yi.exe session send $first.session_id --text '上一条消息是什�
 Start-Process .\yi-code.exe
 ```
 
-其他前端可调用 `yi --json`，通过 `session_id` 和 `message_id` 查询消息进度，通过 `group_id` 和 `round_id` 查询群聊轮次。托管 MCP 和 CLI 共用会话、协助回传、批次汇总、Bot、记忆、群聊和定时任务。协助会话自动归档后仍可用原 ID 执行 `session wait` 和 `session read`。需要人工审批或回答提问时，打开桌面接管。
+其他前端可调用 `yi --json`，通过 `session_id` 和 `message_id` 查询消息进度，通过 `group_id` 和 `round_id` 查询群聊轮次。托管 MCP 和 CLI 共用会话、协助回传、批次汇总、Bot、记忆、群聊和定时任务。协助会话自动归档后仍可用原 ID 执行 `session wait` 和 `session read`。普通会话的审批和提问可在工作台、独立窗口或普通终端中处理。
 
 `--headless` 和按需唤醒的 `--cli-host` 均在 GPUI 初始化前进入同一服务循环。当前可执行文件仍链接 GPUI。需要持续按时触发任务时，保持桌面或 `--headless` 宿主运行。
+
+### 在多个前端查看同一会话
+
+右键会话标签或打开协作会话的更多操作，选择 **在独立窗口查看**。独立窗口通过本地 IPC 订阅当前宿主，可查看流式回复、确认或拒绝审批、填写或跳过表单、取消当前轮、移除待发消息或恢复队列。关闭独立窗口后，宿主继续执行当前轮并处理队列。
+
+两个入口都可连接同一数据目录中正在运行的完整工作台或无窗口宿主。使用 `session list` 返回的会话 ID。离线会话可先执行 `session connect` 加载历史。
+
+```powershell
+$id = 'chat-实际会话ID'
+Start-Process .\yi-code.exe -ArgumentList '--watch-session', $id
+.\yi.exe session watch $id --json
+```
+
+其他前端可逐行解析标准输出的 UTF-8 JSON。首行立即返回当前快照，后续每次用 `result` 替换旧快照。宿主按 50 毫秒合并更新，慢客户端收到最新状态。`ok` 为 `false` 时读取 `error`。宿主退出或交接后，连接会断开，可在新宿主就绪后重新订阅。
+
+- `session_id`、`name`、`agent`、`status` 和 `error` 描述会话。`active_messages` 是当前轮的消息 ID 列表。使用 `yi session cancel <会话ID> --message <消息ID>` 可避免误取消已经开始的下一轮。
+- `messages` 包含最近 20 条已加载的用户与助手消息。每条保留末尾最多 24 KiB 的完整 UTF-8 字符，`truncated` 表示前文已截去。
+- `approvals` 提供审批请求 ID、工具调用和选项。`queue` 按待发顺序提供消息 ID、文本预览、通知标记和附件数。完整队列可用 `session queue` 读取。
+- `questions` 按提问顺序提供 `id`、`source`、`message` 和 `fields`。每个字段有标识、标签、说明、必填标记和类型。标为 `secret` 的文本及自定义选项会清空默认值。连接中的客户端可在 `session show` 读取相同的审批和提问列表。
+
+### 从本地前端发送附件、处理请求和搜索历史
+
+`session new` 和 `session send` 支持重复指定 `--attach`，可单独发送附件，也可搭配 `--text` 或 `--file` 发送正文。相对路径从调用目录解析。普通文件复制到当前数据目录的 `attachments` 后以链接发送，图片按比例缩放至最长边 2048 像素以内并内嵌为 PNG。每条消息最多 8 个附件，每个源文件最多 20 MiB，包含图片编码的整条 IPC 请求上限为 16 MiB。
+
+```powershell
+.\yi.exe session send $id --text '请核对变更' --attach .\截图.png --attach .\说明.md --json
+.\yi.exe session show $id --json
+.\yi.exe session read $id --search '变更' --limit 10 --json
+```
+
+普通终端和本地用户界面可按请求 ID 提交操作。前端先展示请求详情和选项，用户选定后再发送命令。托管会话无权代答或审批。宿主接受操作后返回 `accepted` 和 `request_id`，重复或过期请求会报错。原消息可继续用 `session wait` 查询。
+
+| 操作 | 命令 |
+| --- | --- |
+| 提交审批选项 | `yi session approve <会话ID> <审批ID> <optionId> --confirm` |
+| 回答队首问题 | `yi session answer <会话ID> <问题ID> --file <答案.json>`，使用 `--file -` 可从标准输入读取 |
+| 跳过或取消提问 | `yi session answer <会话ID> <问题ID> --decline` 或 `--cancel` |
+
+答案使用 UTF-8 JSON 对象，例如 `{"channel":"stable","jobs":3,"targets":["Windows","Linux"],"report":false}`。键为字段 ID，单选填选项的 `value`，多选填值数组。数字和开关使用 JSON 数字与布尔值。自定义答案使用 `other.field_id`，缺省时使用原字段 ID。可选字段可以省略。校验失败后可用原问题 ID 更正。
+
+`session read --search` 和 MCP 的 `yi_session_read` 参数 `search` 在正文中按字面子串匹配，忽略大小写并去除关键词两端的空白。可结合 `--since` 筛选，按时间顺序返回最近的匹配消息，最多 100 条。长消息截取包含命中位置的片段。无窗口宿主保留最近 100 条和 16 MiB 历史预算内的更早记录。离线查询使用本地缓存或已保存的协助结果。恢复连接时，等 `status` 离开 `connecting` 后再检索，正在生成的回复也可搜索。
 
 ## 关窗后继续工作
 
@@ -113,7 +154,7 @@ Start-Process .\yi-code.exe
 
 关窗后，只要该数据目录中还有后台会话，执行 `yi status`、`session`、`group`、`bot`、`memory`、`schedule` 或 `catalog` 命令就会按需启动后台控制器。将 `yi.exe` 和 `yi-code.exe` 放在同一目录，使用原来的 `YI_CODE_DATA_DIR` 或 `--data-dir`。`status` 的 `background` 为 `true` 表示由后台控制器响应。可以继续查询、发消息、管理队列、等待结果和取消任务。打开界面后，工作台自动接管。全部会话空闲且最近 60 秒没有 CLI 调用时，控制器会退出。
 
-关窗时已经开始的轮次会继续运行。待发队列和群聊后续轮次在后台控制器或界面接回后继续调度。打开面板、切换界面、`--activate`、审批确认和回答提问需要打开工作台窗口。强制结束后台进程、注销或重启系统会中断后台会话。
+关窗时已经开始的轮次会继续运行。待发队列和群聊后续轮次在后台控制器或界面接回后继续调度。打开面板、切换界面、`--activate` 和群成员审批需要打开工作台窗口。强制结束后台进程、注销或重启系统会中断后台会话。
 
 ## Antigravity 原生聊天
 
@@ -253,6 +294,7 @@ $groupId = (.\yi.exe group create $workspaceId --name '复核组' --agent codex 
 - **四种执行目标**：智能体（可选绑定工作区、模型及“复用固定会话”）、全局 Bot（可选绑定工作区，留空提示词默认沿用 Bot 人设提示词，可选复用会话）、向已有会话发消息、向群聊发消息。
 - **防风暴与补跑**：默认跳过关窗/休眠期间错过的历史槽位，避免重启瞬间重复触发；勾选“错过计划时下次打开补跑一次”后，仅补跑一次并推进到下一次计划时间。
 - **中断恢复**会用到触发时一并保存的执行 ID 和下次计划时间。重启后按顺序继续已排队的任务，即使未勾选补跑也会恢复。已投递到消息队列或群聊的任务按回执补写执行记录。编辑任务只影响后续触发，删除任务会取消尚未分发的待执行项。
+- **切换宿主**时，桌面和无窗口宿主按同一执行 ID 接续任务。用 `yi schedule show <任务ID> --json` 查看执行记录，按 `message_id` 查询会话回复，按 `round_id` 查询群聊轮次。协作批次关闭且所有成员结束后，发起会话收到一条汇总，归档助手仍可按原会话和消息 ID 查询。
 - **执行记录与通知**：点击定时任务查看详情与最近执行记录，点击展开的触发会话或通知中心提醒可直接跳转进入对应会话或群聊。
 
 ```powershell
@@ -317,7 +359,9 @@ Git 使用选中工作区的目录，区分已暂存、工作区和未跟踪变�
 cargo test --locked -p yi-session
 ```
 
-Rust 宿主为每个会话维护一个 `Session`，调用 `submit` 校验并投递命令，用 `worker::turn::Turn::apply` 依次处理 Worker 投递，恢复审批、提问和回执。历史回放期间暂停队列推进，实时事件返回可推进时再检查配置和队列。`MessageQueues` 负责持久化待发消息和协作结果。[无窗口接入示例](crates/session/tests/session.rs)
+Rust 宿主通过 `Session::connected` 为每个 Worker 建立一个会话，将返回的命令接收端和交接确认端传给 `worker::relay`。使用 `Session::send` 投递命令，发送新消息和插话时同时传入 `Posted`，记录消息 ID、显示内容和插话位置。返回 `Ok(true)` 后再更新本地消息列表。`MessageQueues` 持久化待发消息和协作结果。[连接与接管示例](crates/session/tests/worker.rs)
+
+有完整聊天记录的前端按顺序调用 `Session::apply`，传入当前投递和本轮助手回复的迭代器，按返回的 `Effect` 更新审批、问题卡片、插话状态和轮次结果。只需要文本的宿主可以直接调用 `worker::turn::Turn::apply`，由它收集流式回复并调用同一个状态处理入口。每条投递只处理一次。历史回放期间暂停队列，实时就绪或成功结束后再检查配置和队列。[桌面接入](src/ui/acp_chat/background.rs) · [无窗口接入](src/headless/session.rs)
 
 调度宿主实现 `schedule::Catalog`，提供工作区、会话、Bot 和供应商信息。启动时调用 `ScheduleStore::poll`，根据 `wake_after` 安排下一次唤醒，修改计划后重置计时器。用 `dispatch_next` 驱动队首，创建或配置完成后更新宿主状态并继续。投递成功或失败时调用 `complete`，再调用 `reconcile` 清理已记账的回执。宿主重启时根据 `MessageQueues::scheduled_heads` 恢复自动发送。[无窗口调度与中断恢复示例](crates/session/tests/schedule.rs)
 
@@ -346,6 +390,7 @@ cargo build --locked --features acp-smoke --bins
 python .\scripts\cli-smoke.py --app .\target\debug\yi-code.exe
 python .\scripts\cli-smoke.py --app .\target\debug\yi-code.exe --headless
 python .\scripts\cli-smoke.py --app .\target\debug\yi-code.exe --handoff
+python .\scripts\cli-smoke.py --app .\target\debug\yi-code.exe --watch
 python .\scripts\cli-smoke.py --app .\target\debug\yi-code.exe --notify
 python .\scripts\cli-smoke.py --app .\target\debug\yi-code.exe --session-file
 python .\scripts\cli-smoke.py --app .\target\debug\yi-code.exe --memory-bot

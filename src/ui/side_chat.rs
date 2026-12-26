@@ -577,6 +577,10 @@ impl Workspace {
                             });
                         }),
                 );
+                menu = menu.item(session_view::menu_item(
+                    weak_more.clone(),
+                    more_slug.clone(),
+                ));
                 let weak = weak_more.clone();
                 let s_export = more_slug.clone();
                 menu = menu.item(

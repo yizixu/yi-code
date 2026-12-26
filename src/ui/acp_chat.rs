@@ -43,7 +43,7 @@ mod details;
 pub(super) mod groups;
 mod links;
 mod plan;
-mod questions;
+pub(super) mod questions;
 mod queue;
 mod references;
 mod replay;
@@ -54,7 +54,13 @@ pub(super) use attachments::{ImagePreview, ImagePreviewItem};
 use composer::{LocalCommand, PopupAction, PopupItem, PopupState, WorkspaceEntry};
 use transcript::{Entry, MessageDetails, ReplyKeys, RoleInChat, SteerStatus, Tool, Transcript};
 pub(super) use yi_session::SessionStatus;
-use yi_session::{Permission, Phase, ReplyOutcome, Session};
+use yi_session::{
+    Permission, Phase, ReplyOutcome, Session,
+    worker::{
+        Delivery, Posted, Record,
+        turn::{Effect, SteerOutcome},
+    },
+};
 
 const APPROVAL_MAX_HEIGHT: f32 = 210.;
 const REGENERATE_PROMPT_PREFIX: &str =
@@ -101,9 +107,7 @@ pub(super) enum ChatAction {
     SetConfig(String, Uuid, SessionConfigId, SessionConfigValueId),
     Cancel(String, Uuid),
     Decide(String, Uuid, Uuid, PermissionOptionId),
-    SelectQuestionTab(String, Uuid, Uuid, usize),
-    SelectAnswer(String, Uuid, Uuid, usize, usize),
-    SubmitAnswer(String, Uuid, Uuid, bool),
+    Question(String, Uuid, Uuid, questions::QuestionAction),
     ScrollToBottom(String),
     ToggleActivity(String, Uuid, usize, bool),
     ToggleThought(String, Uuid, usize),
@@ -620,7 +624,6 @@ fn model_selector_trigger_state(
 #[derive(Default)]
 struct Chat {
     generation: Uuid,
-    connection: Option<acp::worker::Client>,
     session: Option<acp::SavedSession>,
     restore: Option<acp::Restore>,
     models: Option<Arc<SelectConfig>>,
@@ -754,48 +757,25 @@ impl Chat {
         true
     }
 
-    pub(super) fn apply_steer_result(
-        &mut self,
-        entry: usize,
-        result: Result<(), String>,
-    ) -> Option<String> {
-        let already_confirmed = matches!(
-            self.entries.get(entry),
-            Some(Entry::Message(RoleInChat::User, _, _, Some(timing)))
-                if timing.steer == Some(SteerStatus::Confirmed)
-        );
-        if already_confirmed {
-            self.core.replies.confirm_steer(entry, None);
-            return None;
-        }
-        let cancelled = result.as_ref().err().map(String::as_str) == Some("本轮已取消")
-            || (result.is_err() && self.core.phase == Phase::Cancelling);
-        if result.is_ok() || (cancelled && self.has_agent_reply_after(entry)) {
-            self.core.replies.confirm_steer(entry, None);
-            if let Some(Entry::Message(RoleInChat::User, _, _, Some(timing))) =
-                self.entries.get_mut(entry)
-            {
-                timing.steer = Some(SteerStatus::Confirmed);
-            }
-            return None;
-        }
-        let error = result.err()?;
-        if cancelled {
-            self.core.replies.confirm_steer(entry, None);
-            if let Some(Entry::Message(RoleInChat::User, _, _, Some(timing))) =
-                self.entries.get_mut(entry)
-            {
-                timing.steer = Some(SteerStatus::Unconfirmed);
-            }
-            return None;
-        }
-        self.core.replies.confirm_steer(entry, Some(&error));
+    fn apply_steer_result(&mut self, entry: usize, outcome: SteerOutcome) -> Option<String> {
+        let confirmed = matches!(outcome, SteerOutcome::Accepted)
+            || (matches!(outcome, SteerOutcome::Cancelled) && self.has_agent_reply_after(entry));
         if let Some(Entry::Message(RoleInChat::User, _, _, Some(timing))) =
             self.entries.get_mut(entry)
         {
-            timing.steer = Some(SteerStatus::Unconfirmed);
+            if timing.steer == Some(SteerStatus::Confirmed) {
+                return None;
+            }
+            timing.steer = Some(if confirmed {
+                SteerStatus::Confirmed
+            } else {
+                SteerStatus::Unconfirmed
+            });
         }
-        Some(format!("插话未确认 · {error}"))
+        match outcome {
+            SteerOutcome::Rejected(error) => Some(format!("插话未确认 · {error}")),
+            _ => None,
+        }
     }
 
     fn restore_mode(&mut self, saved: Option<&PermissionMode>) {
@@ -1039,23 +1019,13 @@ impl Chat {
         message: Option<(Uuid, bool)>,
         group: Option<Uuid>,
     ) -> bool {
-        let message_id = message.map(|(id, _)| id);
-        let notification = message.is_some_and(|(_, notification)| notification);
         let saved_images = attachments.images.clone();
-        let posted = acp::worker::Posted {
-            display: display.clone(),
-            notification,
-            images: Vec::new(),
-            message: message_id,
-            group,
-            steer: None,
-            at: chrono::Utc::now(),
-        };
+        let posted = Posted::new(display.clone(), message, group, None);
         if !self.send_recorded(acp::Input::Prompt(wire_text, attachments), Some(posted)) {
             return false;
         }
         self.group_turn = group;
-        self.notification_turn = message_id.filter(|_| notification);
+        self.notification_turn = message.and_then(|(id, notify)| notify.then_some(id));
         self.helper_finished = false;
         self.helper_retry_after = None;
         self.clear_error();
@@ -1092,15 +1062,7 @@ impl Chat {
         let entry = self.entries.len();
         let display = attachments.prompt_text(&text).into_owned();
         let images = attachments.images.clone();
-        let posted = acp::worker::Posted {
-            display: display.clone(),
-            notification: false,
-            images: Vec::new(),
-            message: Some(id),
-            group: None,
-            steer: Some(entry),
-            at: chrono::Utc::now(),
-        };
+        let posted = Posted::new(display.clone(), Some((id, false)), None, Some(entry));
         let sent = self.send_recorded(
             acp::Input::Steer {
                 entry,
@@ -1252,7 +1214,6 @@ impl Chat {
         self.question_cards.clear();
         self.notification_turn = None;
         let Some(turn) = self.active_turn.take() else {
-            self.core.finish([], outcome);
             return;
         };
         let timing = turn.finished.unwrap_or_else(|| ReplyTiming {
@@ -1268,10 +1229,6 @@ impl Chat {
                 &outcome,
             ));
         }
-        self.core.finish(
-            replies::agent_replies(&self.entries[turn.first_entry..]),
-            outcome,
-        );
         let prompt_index = turn.first_entry.saturating_sub(1);
         self.turn_timings
             .insert(prompt_index, MessageDetails::from(timing));
@@ -1336,14 +1293,18 @@ impl Chat {
     fn release_connection(&mut self) {
         self.generation = Uuid::new_v4();
         self.attachment_import = None;
-        self.connection = None;
-        self.core.phase = Phase::Offline;
+        self.core.release();
     }
 
     fn disconnect(&mut self, error: String) {
+        let was_opening = self.core.phase.is_opening();
+        self.apply_delivery(&acp::Event::Disconnected(error.clone()).into());
+        self.disconnected(error, was_opening);
+    }
+
+    fn disconnected(&mut self, error: String, was_opening: bool) {
         self.send_on_connect = false;
         self.unread_completed_at = None;
-        let was_opening = self.core.phase.is_opening();
         self.finish_turn(ReplyOutcome::Disconnected(error.clone()));
         for entry in &mut self.entries {
             if let Entry::Message(_, _, _, Some(timing)) = entry
@@ -1368,7 +1329,6 @@ impl Chat {
             self.background_tasks.clear();
         }
         self.interrupt_tools("连接已断开，结果待核对");
-        self.connection = None;
         self.models = None;
         self.fallback_model = None;
         self.thoughts = None;
@@ -1699,17 +1659,8 @@ impl Chat {
         self.send_recorded(input, None)
     }
 
-    fn send_recorded(&mut self, input: acp::Input, posted: Option<acp::worker::Posted>) -> bool {
-        let id = posted.as_ref().and_then(|post| post.message);
-        let connection = self.connection.as_ref();
-        let result = self.core.submit(input, id, |input| {
-            anyhow::ensure!(
-                connection.is_some_and(|client| client.send(input, posted)),
-                "ACP 已断开，消息发送状态请以工作树和会话为准"
-            );
-            Ok(())
-        });
-        match result {
+    fn send_recorded(&mut self, input: acp::Input, posted: Option<Posted>) -> bool {
+        match self.core.send(input, posted) {
             Ok(accepted) => {
                 if self.core.phase == Phase::Cancelling {
                     self.question_cards.clear();
@@ -2634,7 +2585,7 @@ async fn drain_chat_events(
     this: WeakEntity<Workspace>,
     slug: String,
     generation: Uuid,
-    events: async_channel::Receiver<acp::worker::Delivery>,
+    events: async_channel::Receiver<Delivery>,
     cx: &mut gpui::AsyncWindowContext,
 ) {
     let mut slice_started = Instant::now();
@@ -3753,22 +3704,17 @@ impl Workspace {
         let saved_acp = task.acp.clone();
         let reply_timing_dir = self.chats.reply_timing_dir.clone();
         let resume = self.ui_state.background_sessions.get(&slug).copied();
-        let (connection, events) = match acp::worker::Client::open(
-            task,
-            dir,
-            host,
-            UiState::path(&self.ui_state_dir),
-            resume,
-        ) {
-            Ok(connection) => connection,
-            Err(error) => {
-                chat.disconnect(format!("{error:#}"));
-                if actively_viewed {
-                    chat.mark_error_read();
+        let (mut core, events) =
+            match acp::worker::open(task, dir, host, UiState::path(&self.ui_state_dir), resume) {
+                Ok(opened) => opened,
+                Err(error) => {
+                    chat.disconnect(format!("{error:#}"));
+                    if actively_viewed {
+                        chat.mark_error_read();
+                    }
+                    return;
                 }
-                return;
-            }
-        };
+            };
         let using_cache = resume.is_none()
             && saved_acp
                 .as_ref()
@@ -3777,7 +3723,8 @@ impl Workspace {
         if resume.is_some() {
             chat.cache_loading_session = None;
         }
-        chat.core.phase = Phase::Connecting;
+        core.replies = std::mem::take(&mut chat.core.replies);
+        chat.core = core;
         chat.clear_error();
         chat.injected_prompt = None;
         chat.connected_at = Some(chrono::Local::now());
@@ -3815,21 +3762,20 @@ impl Workspace {
         chat.subagent_poll_generation = Uuid::nil();
         chat.subagent_poll_key = (0, 0, 0);
         chat.attachment_import = None;
-        chat.connection = Some(connection);
         self.sync_antigravity_subagents(&slug, cx);
         if resume.is_none() {
             // Cold open / session restore: accumulate all replay events, diffs, and
             // persisted image decodes inside a background ReplayBuffer so the GPUI UI
             // thread never stalls while recovering huge sessions.
             enum OpeningPacket {
-                Forward(acp::worker::Delivery),
+                Forward(Delivery),
                 HistoryLoaded,
                 Ready {
                     session: acp::SavedSession,
                     restore: acp::Restore,
                     config: Option<Vec<SessionConfigOption>>,
                     buffer: Box<replay::ReplayBuffer>,
-                    remaining: async_channel::Receiver<acp::worker::Delivery>,
+                    remaining: async_channel::Receiver<Delivery>,
                 },
             }
 
@@ -3840,48 +3786,40 @@ impl Workspace {
                     let mut buffer = replay::ReplayBuffer::default();
                     while let Ok(delivery) = events.recv().await {
                         match delivery.record {
-                            acp::worker::Record::Event(acp::Event::Update(update)) => {
-                                match update.as_ref() {
-                                    SessionUpdate::ConfigOptionUpdate(_)
-                                    | SessionUpdate::AvailableCommandsUpdate(_) => {
-                                        if opening_tx
-                                            .send(OpeningPacket::Forward(acp::worker::Delivery {
-                                                record: acp::worker::Record::Event(
-                                                    acp::Event::Update(update),
-                                                ),
-                                                previous: delivery.previous,
-                                            }))
-                                            .await
-                                            .is_err()
-                                        {
-                                            return;
-                                        }
+                            Record::Event(acp::Event::Update(update)) => match update.as_ref() {
+                                SessionUpdate::ConfigOptionUpdate(_)
+                                | SessionUpdate::AvailableCommandsUpdate(_) => {
+                                    if opening_tx
+                                        .send(OpeningPacket::Forward(Delivery {
+                                            record: Record::Event(acp::Event::Update(update)),
+                                            previous: delivery.previous,
+                                        }))
+                                        .await
+                                        .is_err()
+                                    {
+                                        return;
                                     }
-                                    _ => buffer.apply_update(*update),
                                 }
-                            }
-                            acp::worker::Record::Event(acp::Event::HistoryReply {
+                                _ => buffer.apply_update(*update),
+                            },
+                            Record::Event(acp::Event::HistoryReply {
                                 id,
                                 completed_at,
                                 elapsed,
                             }) => {
                                 buffer.apply_history_reply(id, completed_at, elapsed);
                             }
-                            acp::worker::Record::Event(acp::Event::Usage(usage)) => {
+                            Record::Event(acp::Event::Usage(usage)) => {
                                 buffer.usage.merge(usage);
                             }
-                            acp::worker::Record::Event(acp::Event::HistoryLoaded) => {
+                            Record::Event(acp::Event::HistoryLoaded) => {
                                 if !buffer.entries.is_empty()
                                     && opening_tx.send(OpeningPacket::HistoryLoaded).await.is_err()
                                 {
                                     return;
                                 }
                             }
-                            acp::worker::Record::Event(acp::Event::Ready(
-                                session,
-                                restore,
-                                config,
-                            )) => {
+                            Record::Event(acp::Event::Ready(session, restore, config)) => {
                                 buffer.finalize_ready(
                                     &bg_slug,
                                     &session,
@@ -3900,12 +3838,10 @@ impl Workspace {
                                     .await;
                                 return;
                             }
-                            acp::worker::Record::Event(acp::Event::Disconnected(error)) => {
+                            Record::Event(acp::Event::Disconnected(error)) => {
                                 let _ = opening_tx
-                                    .send(OpeningPacket::Forward(acp::worker::Delivery {
-                                        record: acp::worker::Record::Event(
-                                            acp::Event::Disconnected(error),
-                                        ),
+                                    .send(OpeningPacket::Forward(Delivery {
+                                        record: Record::Event(acp::Event::Disconnected(error)),
                                         previous: delivery.previous,
                                     }))
                                     .await;
@@ -3913,7 +3849,7 @@ impl Workspace {
                             }
                             other => {
                                 if opening_tx
-                                    .send(OpeningPacket::Forward(acp::worker::Delivery {
+                                    .send(OpeningPacket::Forward(Delivery {
                                         record: other,
                                         previous: delivery.previous,
                                     }))
@@ -3978,8 +3914,8 @@ impl Workspace {
                                     s.deliver_chat(
                                         &slug,
                                         generation,
-                                        acp::worker::Delivery {
-                                            record: acp::worker::Record::Event(acp::Event::Ready(
+                                        Delivery {
+                                            record: Record::Event(acp::Event::Ready(
                                                 session, restore, config,
                                             )),
                                             previous: false,
@@ -4147,9 +4083,7 @@ impl Workspace {
             | ChatAction::SetConfig(s, ..)
             | ChatAction::Cancel(s, _)
             | ChatAction::Decide(s, ..)
-            | ChatAction::SelectQuestionTab(s, ..)
-            | ChatAction::SelectAnswer(s, ..)
-            | ChatAction::SubmitAnswer(s, ..)
+            | ChatAction::Question(s, ..)
             | ChatAction::ScrollToBottom(s)
             | ChatAction::ToggleActivity(s, ..)
             | ChatAction::ToggleThought(s, ..)
@@ -4355,7 +4289,7 @@ impl Workspace {
                     display,
                     attachments,
                     previews,
-                    None,
+                    Some((Uuid::new_v4(), false)),
                     None,
                 ) {
                     if let Some(fork) = fork_seed {
@@ -4528,40 +4462,16 @@ impl Workspace {
             {
                 chat.send(acp::Input::Decide(token, option));
             }
-            ChatAction::SelectQuestionTab(target, generation, token, index)
+            ChatAction::Question(target, generation, token, action)
                 if target == slug
                     && generation == chat.generation
                     && chat.core.phase == Phase::Prompting =>
             {
-                if let Some(card) = chat.current_question_mut(token) {
-                    card.set_active(index, cx);
-                }
-            }
-            ChatAction::SelectAnswer(target, generation, token, field, option)
-                if target == slug
-                    && generation == chat.generation
-                    && chat.core.phase == Phase::Prompting =>
-            {
-                if let Some(card) = chat.current_question_mut(token) {
-                    card.select(field, option, w, cx);
-                }
-            }
-            ChatAction::SubmitAnswer(target, generation, token, skip)
-                if target == slug
-                    && generation == chat.generation
-                    && chat.core.phase == Phase::Prompting =>
-            {
-                if let Some(card) = chat.current_question_mut(token) {
-                    let answer = if skip {
-                        Some(Answer::Decline)
-                    } else {
-                        card.answer(cx)
-                    };
-                    if let Some(answer) = answer
-                        && chat.send(acp::Input::Answer(token, answer))
-                    {
-                        chat.question_cards.remove(&token);
-                    }
+                if let Some(card) = chat.current_question_mut(token)
+                    && let Some(answer) = card.handle(action, w, cx)
+                    && chat.send(acp::Input::Answer(token, answer))
+                {
+                    chat.question_cards.remove(&token);
                 }
             }
             ChatAction::ToggleActivity(target, generation, first, open)
@@ -4601,7 +4511,7 @@ impl Workspace {
         &mut self,
         slug: &str,
         generation: Uuid,
-        event: acp::Event,
+        delivery: impl Into<Delivery>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -4614,6 +4524,20 @@ impl Workspace {
             .filter(|chat| chat.generation == generation)
         else {
             return;
+        };
+        let delivery = delivery.into();
+        let was_opening = chat.core.phase.is_opening();
+        let cancelling = chat.core.phase == Phase::Cancelling;
+        let effect = chat.apply_delivery(&delivery);
+        let event = match delivery.record {
+            Record::Event(event) => event,
+            Record::Finished(event, timing) => {
+                if let Some(turn) = &mut chat.active_turn {
+                    turn.finished = Some(timing);
+                }
+                event
+            }
+            _ => return,
         };
         let conversation = self.view.library.sessions().find(|task| task.slug == slug);
         let agent = conversation.map(|task| task.agent);
@@ -4875,7 +4799,9 @@ impl Workspace {
                 {
                     chat.runtime_steering_supported = Some(false);
                 }
-                if let Some(error) = chat.apply_steer_result(entry, result) {
+                if let Effect::Steer(outcome) = effect
+                    && let Some(error) = chat.apply_steer_result(entry, outcome)
+                {
                     chat.set_error(error);
                 }
             }
@@ -4942,14 +4868,14 @@ impl Workspace {
                     }
                 }
             }
-            acp::Event::Permission(token, request) => {
-                if chat.core.request_permission(token, request) && background {
+            acp::Event::Permission(..) => {
+                if matches!(effect, Effect::Permission) && background {
                     alert_kind = Some(crate::notify::AlertKind::Approval);
                 }
             }
-            acp::Event::PermissionClosed(token) => chat.core.close_permission(token),
-            acp::Event::Question(token, question) => {
-                if let Some(question) = chat.core.ask(token, question) {
+            acp::Event::PermissionClosed(_) => {}
+            acp::Event::Question(token, _) => {
+                if let Effect::Question(question) = effect {
                     chat.question_cards
                         .entry(token)
                         .or_insert_with(|| questions::QuestionCard::new(token, question, w, cx));
@@ -4961,17 +4887,12 @@ impl Workspace {
                 }
             }
             acp::Event::QuestionClosed(token) => {
-                chat.core.close_question(token);
                 chat.question_cards.remove(&token);
             }
-            acp::Event::End(reason) if chat.active_turn.is_some() => {
-                let cancelling = chat.core.phase == Phase::Cancelling;
-                let last_reply = chat
-                    .active_turn
-                    .as_ref()
-                    .and_then(|turn| replies::last_agent_reply(&chat.entries[turn.first_entry..]));
-                let outcome = ReplyOutcome::from_stop(reason, cancelling, last_reply);
-                let has_agent_reply = last_reply.is_some();
+            acp::Event::End(_) if chat.active_turn.is_some() => {
+                let Effect::Finished(outcome) = effect else {
+                    return;
+                };
                 let completed = matches!(outcome, ReplyOutcome::Completed);
                 let (_, error) = outcome.status();
                 let failed = !cancelling && error.is_some();
@@ -5002,36 +4923,6 @@ impl Workspace {
                 let interrupt_label = replies::interrupt_label(&outcome);
                 if let Some(error) = error {
                     chat.set_error(error.to_owned());
-                }
-                if completed
-                    && !has_agent_reply
-                    && let Some(turn) = &chat.active_turn
-                {
-                    let turn_entries = &chat.entries[turn.first_entry..];
-                    if let Some(Entry::Message(RoleInChat::User, _, prompt_text, _)) = turn
-                        .first_entry
-                        .checked_sub(1)
-                        .and_then(|idx| chat.entries.get(idx))
-                    {
-                        if acp::is_compact_command(prompt_text) {
-                            chat.usage.mark_compacted_pending_refresh();
-                            chat.entries.push(Entry::Message(
-                                RoleInChat::Agent,
-                                None,
-                                acp::COMPACT_COMPLETED_MESSAGE.to_owned(),
-                                None,
-                            ));
-                        } else if turn_entries.is_empty()
-                            && let Some(cmd) = acp::parse_slash_command_name(prompt_text)
-                        {
-                            chat.entries.push(Entry::Message(
-                                RoleInChat::Agent,
-                                None,
-                                format!("命令 `/{cmd}` 已执行完成。"),
-                                None,
-                            ));
-                        }
-                    }
                 }
                 if !completed {
                     chat.mark_running_background_tasks_cancelled();
@@ -5072,8 +4963,7 @@ impl Workspace {
                 if chat.active_turn.is_some() && chat.group_turn.is_none() && background {
                     alert_kind = Some(crate::notify::AlertKind::Failed);
                 }
-                if !chat.core.phase.is_opening() && !chat.showing_cache && !chat.entries.is_empty()
-                {
+                if !was_opening && !chat.showing_cache && !chat.entries.is_empty() {
                     save_cache_after = true;
                 }
                 disconnected = Some(error);
@@ -5109,7 +4999,7 @@ impl Workspace {
         if let Some(error) = disconnected {
             self.chats.fail_cli_job(slug, &error);
             if let Some(chat) = self.chats.tasks.get_mut(slug) {
-                chat.disconnect(error);
+                chat.disconnected(error, was_opening);
             }
         } else if let Some(message) = cli_error {
             self.chats.fail_cli_job(slug, &message);
@@ -6454,13 +6344,28 @@ impl Workspace {
                 .front()
                 .and_then(|(token, _)| chat.question_cards.get(token));
             return column.when_some(card, |d, card| {
+                let slug = task.slug.clone();
+                let generation = chat.generation;
+                let token = card.token;
                 d.pt_4().child(
                     div()
                         .w_full()
                         .min_h_0()
                         .occlude()
                         .debug_selector(|| "question-panel-slot".into())
-                        .child(self.question_card(card, chat, task, cx)),
+                        .child(card.panel(
+                            chat.core.questions().len(),
+                            self.is_processing(),
+                            &Surfaces::for_mode(self.settings.appearance.frosted_glass, cx),
+                            cx,
+                            move |s, action, w, cx| {
+                                s.chat_action(
+                                    ChatAction::Question(slug.clone(), generation, token, action),
+                                    w,
+                                    cx,
+                                );
+                            },
+                        )),
                 )
             });
         }
@@ -7657,24 +7562,7 @@ impl Workspace {
             details.push(format!("文件位置　{}", paths.join(" · ")));
         }
         let choices = p.options.iter().enumerate().map(|(i, option)| {
-            let caption = match option.kind {
-                _ if p
-                    .options
-                    .iter()
-                    .enumerate()
-                    .any(|(other, choice)| other != i && choice.kind == option.kind) =>
-                {
-                    option.name.as_str()
-                }
-                PermissionOptionKind::AllowOnce => "允许一次",
-                PermissionOptionKind::AllowAlways if task.agent == Agent::CodexChat => {
-                    "本会话持续允许"
-                }
-                PermissionOptionKind::AllowAlways => "持续允许",
-                PermissionOptionKind::RejectOnce => "拒绝一次",
-                PermissionOptionKind::RejectAlways => "持续拒绝",
-                _ => option.name.as_str(),
-            };
+            let caption = permission_caption(&p.options, i, task.agent.name());
             self.button(
                 (
                     SharedString::from(format!("acp-choice-{}", permission.token)),
@@ -8155,7 +8043,30 @@ fn append_diff_paths(paths: &mut Vec<String>, contents: &[ToolCallContent]) {
     }
 }
 
-fn scope(input: Option<&serde_json::Value>) -> Vec<String> {
+pub(super) fn permission_caption<'a>(
+    options: &'a [agent_client_protocol::v1::schema::PermissionOption],
+    index: usize,
+    agent: &str,
+) -> &'a str {
+    let option = &options[index];
+    if options
+        .iter()
+        .enumerate()
+        .any(|(other, choice)| other != index && choice.kind == option.kind)
+    {
+        return &option.name;
+    }
+    match option.kind {
+        PermissionOptionKind::AllowOnce => "允许一次",
+        PermissionOptionKind::AllowAlways if agent == Agent::CodexChat.name() => "本会话持续允许",
+        PermissionOptionKind::AllowAlways => "持续允许",
+        PermissionOptionKind::RejectOnce => "拒绝一次",
+        PermissionOptionKind::RejectAlways => "持续拒绝",
+        _ => &option.name,
+    }
+}
+
+pub(super) fn scope(input: Option<&serde_json::Value>) -> Vec<String> {
     let Some(input) = input else {
         return Vec::new();
     };
@@ -8172,6 +8083,8 @@ fn scope(input: Option<&serde_json::Value>) -> Vec<String> {
         ("paths", "路径"),
         ("filePath", "路径"),
         ("file_path", "路径"),
+        ("grantRoot", "授权目录"),
+        ("reason", "原因"),
     ]
     .into_iter()
     .filter_map(|(key, label)| {
@@ -8620,7 +8533,7 @@ impl Workspace {
                     display,
                     attachments,
                     previews,
-                    None,
+                    Some((Uuid::new_v4(), false)),
                     None,
                 )
             {
@@ -10047,7 +9960,6 @@ mod unread_tests {
     fn replay_cancellation_applies_only_to_its_turn(cx: &mut gpui::TestAppContext) {
         use super::*;
         use crate::store::TaskState;
-        use acp::worker::{Delivery, Posted, Record};
 
         cx.update(|cx| {
             gpui::init(cx);
@@ -10392,6 +10304,14 @@ mod unread_tests {
     fn steer_cancellation_confirms_replied_steers_and_suppresses_false_cancel_errors() {
         use super::*;
 
+        fn deliver(chat: &mut Chat, entry: usize, error: &str) -> Option<String> {
+            let event = acp::Event::SteerResult(entry, Err(error.into()));
+            let Effect::Steer(outcome) = chat.apply_delivery(&event.into()) else {
+                panic!("缺少插话结果")
+            };
+            chat.apply_steer_result(entry, outcome)
+        }
+
         // 1. Steer followed by an agent reply + Cancelled -> Confirmed, no error banner.
         let mut replied = Chat {
             core: yi_session::Session::new(Phase::Cancelling),
@@ -10412,11 +10332,7 @@ mod unread_tests {
         };
         let msg_id = Uuid::new_v4();
         replied.core.replies.start(msg_id, Some(1));
-        assert!(
-            replied
-                .apply_steer_result(1, Err("本轮已取消".into()))
-                .is_none()
-        );
+        assert!(deliver(&mut replied, 1, "本轮已取消").is_none());
         assert!(matches!(
             &replied.entries[1],
             Entry::Message(RoleInChat::User, _, _, Some(d))
@@ -10437,11 +10353,7 @@ mod unread_tests {
             ..Chat::default()
         };
         assert!(early.confirm_steer_early(0));
-        assert!(
-            early
-                .apply_steer_result(0, Err("本轮已取消".into()))
-                .is_none()
-        );
+        assert!(deliver(&mut early, 0, "本轮已取消").is_none());
         assert!(matches!(
             &early.entries[0],
             Entry::Message(RoleInChat::User, _, _, Some(d))
@@ -10462,11 +10374,7 @@ mod unread_tests {
             )],
             ..Chat::default()
         };
-        assert!(
-            unanswered
-                .apply_steer_result(0, Err("本轮已取消".into()))
-                .is_none()
-        );
+        assert!(deliver(&mut unanswered, 0, "本轮已取消").is_none());
         assert!(matches!(
             &unanswered.entries[0],
             Entry::Message(RoleInChat::User, _, _, Some(d))
@@ -10487,7 +10395,7 @@ mod unread_tests {
             )],
             ..Chat::default()
         };
-        let err = rejected.apply_steer_result(0, Err("OpenCode 插话失败 (错误码 -32603)".into()));
+        let err = deliver(&mut rejected, 0, "OpenCode 插话失败 (错误码 -32603)");
         assert_eq!(
             err.as_deref(),
             Some("插话未确认 · OpenCode 插话失败 (错误码 -32603)")
@@ -10520,7 +10428,7 @@ mod unread_tests {
         let unavailable_dir = root.path().join("no-backend");
         std::fs::write(&unavailable_dir, []).unwrap();
 
-        let (client, inbox) = acp::worker::Client::test_client();
+        let (core, inbox) = acp::worker::test_session();
         let queues = store.open_message_queues().unwrap();
         let (workspace, cx) = cx.add_window_view(|w, cx| {
             let mut workspace = Workspace::new(unavailable_dir, w, cx);
@@ -10530,7 +10438,7 @@ mod unread_tests {
             workspace.settings.general.send_key = SendKey::Enter;
             workspace.chats.queues = Ok(queues);
             let chat = workspace.chats.tasks.entry(slug.clone()).or_default();
-            chat.connection = Some(client);
+            chat.core = core;
             chat.core.phase = Phase::Prompting;
             chat.entries = vec![Entry::Message(
                 RoleInChat::User,
@@ -10885,7 +10793,7 @@ mod unread_tests {
         let unavailable_dir = root.path().join("no-backend");
         std::fs::write(&unavailable_dir, []).unwrap();
 
-        let (client, inbox) = acp::worker::Client::test_client();
+        let (core, inbox) = acp::worker::test_session();
         let mut compact_meta = serde_json::Map::new();
         compact_meta.insert("kind".into(), serde_json::Value::String("command".into()));
         let mut skill_meta = serde_json::Map::new();
@@ -10904,8 +10812,8 @@ mod unread_tests {
             workspace.settings.general.send_key = SendKey::Enter;
             workspace.chats.set_send_key(SendKey::Enter, w, cx);
             let chat = workspace.chats.tasks.entry(slug.clone()).or_default();
+            chat.core = core;
             chat.core.phase = Phase::Idle;
-            chat.connection = Some(client);
             chat.available_commands = available_commands;
             workspace
         });
@@ -11319,7 +11227,7 @@ mod unread_tests {
         let unavailable_dir = root.path().join("no-backend");
         std::fs::write(&unavailable_dir, []).unwrap();
 
-        let (client, inbox) = acp::worker::Client::test_client();
+        let (core, inbox) = acp::worker::test_session();
         let queues = store.open_message_queues().unwrap();
         let (workspace, cx) = cx.add_window_view(|w, cx| {
             let mut workspace = Workspace::new(unavailable_dir, w, cx);
@@ -11328,8 +11236,8 @@ mod unread_tests {
             workspace.view.work_dir = store.library.directory().map(Path::to_path_buf);
             workspace.chats.queues = Ok(queues);
             let chat = workspace.chats.tasks.entry(slug.clone()).or_default();
+            chat.core = core;
             chat.core.phase = Phase::Prompting;
-            chat.connection = Some(client);
             chat.entries.push(Entry::Message(
                 RoleInChat::User,
                 None,

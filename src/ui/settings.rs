@@ -200,6 +200,12 @@ impl Preferences {
     }
 }
 
+pub(super) fn session_appearance(dir: &Path) -> Appearance {
+    Preferences::load(&dir.join("settings.json"))
+        .unwrap_or_default()
+        .appearance
+}
+
 pub(super) struct Settings {
     page: Page,
     pub(super) open: bool,

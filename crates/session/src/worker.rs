@@ -1,7 +1,7 @@
 //! Framed JSON transport and replay for a session worker and its attached frontend.
 pub mod turn;
 
-use crate::{Event, Input, attachment::ImageAttachment};
+use crate::{Event, Input, Phase, Session, attachment::ImageAttachment};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -31,6 +31,89 @@ pub struct Posted {
     pub at: chrono::DateTime<chrono::Utc>,
 }
 
+impl Posted {
+    pub fn new(
+        display: String,
+        message: Option<(Uuid, bool)>,
+        group: Option<Uuid>,
+        steer: Option<usize>,
+    ) -> Self {
+        Self {
+            display,
+            notification: message.is_some_and(|(_, notify)| notify),
+            images: Vec::new(),
+            message: message.map(|(id, _)| id),
+            group,
+            steer,
+            at: chrono::Utc::now(),
+        }
+    }
+}
+
+/// The attached session owns the command port. The host supplies the byte stream to relay.
+pub struct Connection {
+    pub id: Uuid,
+    requests: async_channel::Sender<Request>,
+    detached: mpsc::Receiver<()>,
+}
+
+impl Connection {
+    pub fn detach(&self, park: bool) {
+        let _ = self
+            .requests
+            .try_send(if park { Request::Park } else { Request::Detach });
+    }
+
+    pub fn wait_detached(&self, deadline: Instant) -> bool {
+        self.detached
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .is_ok()
+    }
+}
+
+impl Session {
+    pub fn connected(id: Uuid) -> (Self, async_channel::Receiver<Request>, mpsc::Sender<()>) {
+        let (requests, inbox) = async_channel::unbounded();
+        let (ack, detached) = mpsc::channel();
+        let mut session = Self::new(Phase::Connecting);
+        session.worker = Some(Connection {
+            id,
+            requests,
+            detached,
+        });
+        (session, inbox, ack)
+    }
+
+    pub fn connection(&self) -> Option<&Connection> {
+        self.worker.as_ref()
+    }
+
+    pub fn release(&mut self) {
+        self.worker = None;
+        self.phase = Phase::Offline;
+    }
+
+    /// A stale action or closed port must never start a turn or consume a pending input.
+    pub fn send(&mut self, input: Input, post: Option<Posted>) -> Result<bool> {
+        match (&input, &post) {
+            (Input::Prompt(..), Some(post)) if post.steer.is_none() => {}
+            (Input::Steer { entry, .. }, Some(post)) if post.steer == Some(*entry) => {}
+            (Input::Prompt(..) | Input::Steer { .. }, _) | (_, Some(_)) => {
+                anyhow::bail!("会话命令与回放记录不一致")
+            }
+            _ => {}
+        }
+        let message = post.as_ref().and_then(|post| post.message);
+        let requests = self.worker.as_ref().map(|worker| worker.requests.clone());
+        self.submit(input, message, |input| {
+            requests
+                .context("会话尚未连接")?
+                .try_send(Request::Send(input, post.map(Box::new)))
+                .map_err(|_| anyhow::anyhow!("会话连接已断开，消息发送状态请以工作树和会话为准"))
+        })
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub enum Request {
     Send(Input, Option<Box<Posted>>),
@@ -51,6 +134,15 @@ pub enum Record {
 pub struct Delivery {
     pub record: Record,
     pub previous: bool,
+}
+
+impl From<Event> for Delivery {
+    fn from(event: Event) -> Self {
+        Self {
+            record: Record::Event(event),
+            previous: false,
+        }
+    }
 }
 
 pub async fn relay(

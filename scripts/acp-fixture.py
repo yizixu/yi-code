@@ -321,7 +321,7 @@ for line in sys.stdin:
         elif text.startswith("验收附件") or not text:
             message("已收到附件消息")
             finish()
-        elif text in {"回答表单", "跳过表单", "取消表单"}:
+        elif text in {"回答表单", "跳过表单", "取消表单", "仅取消提问"}:
             question = f"question-{prompt}"
             frame(id=question, method="elicitation/create", params={
                 "sessionId": session,
@@ -455,10 +455,14 @@ for line in sys.stdin:
     elif question is not None and request_id == question:
         result = request.get("result", {})
         record(answered=result)
-        expected = {"回答表单": "accept", "跳过表单": "decline", "取消表单": "cancel"}[text]
+        expected = {"回答表单": "accept", "跳过表单": "decline", "取消表单": "cancel", "仅取消提问": "cancel"}[text]
         assert result.get("action") == expected
         question = None
-        if expected == "cancel":
+        if text == "仅取消提问":
+            assert not cancelled
+            message("提问已取消")
+            finish()
+        elif expected == "cancel":
             if cancelled:
                 finish("cancelled")
         else:

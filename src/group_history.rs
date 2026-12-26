@@ -6,6 +6,9 @@ use std::path::{Path, PathBuf};
 use uuid::Uuid;
 use yi_session::{ReplyOutcome, Session, SessionStatus};
 
+mod execution;
+pub(crate) use execution::{Execution, GroupHost, drive, stop};
+
 #[derive(Clone, Copy)]
 pub(crate) enum Target<'a> {
     Auto,
@@ -83,6 +86,7 @@ impl Round {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct GroupResult {
     pub id: Uuid,
     pub text: String,
@@ -91,6 +95,15 @@ pub(crate) struct GroupResult {
 }
 
 impl GroupResult {
+    pub fn interrupted(id: Uuid, text: String, error: &str) -> Self {
+        Self {
+            id,
+            text,
+            state: State::Interrupted,
+            error: Some(error.to_owned()),
+        }
+    }
+
     pub fn from_outcome(id: Uuid, text: String, outcome: &ReplyOutcome) -> Self {
         let (state, error) = outcome.status();
         Self {
@@ -128,6 +141,7 @@ impl History {
             .iter()
             .flat_map(|r| &r.replies)
             .any(|r| r.state.active() && background.contains_key(&r.slug));
+        let mut interrupted = false;
         for round in &mut log.rounds {
             for reply in &mut round.replies {
                 if reply.state.active()
@@ -136,18 +150,22 @@ impl History {
                 {
                     reply.state = State::Interrupted;
                     reply.error = Some("上次运行已中断，请核对成员会话后重试".into());
+                    interrupted = true;
                 }
             }
+        }
+        if interrupted {
+            log.save(dir, id)?;
         }
         Ok(log)
     }
 
-    pub fn save(&self, dir: &Path, id: Uuid) -> Result<()> {
+    fn save(&self, dir: &Path, id: Uuid) -> Result<()> {
         std::fs::create_dir_all(dir)?;
         crate::store::save_json(dir, &format!("{id}.json"), self).context("保存群聊记录失败")
     }
 
-    pub fn push(&mut self, mut round: Round) {
+    fn push(&mut self, mut round: Round) {
         self.sequence += 1;
         round.sequence = self.sequence;
         self.rounds.push(round);
@@ -169,7 +187,7 @@ impl History {
         (round.replies[j].state == State::Running).then_some(round.id)
     }
 
-    pub fn start(&mut self, group: &Group, i: usize, j: usize) -> (Uuid, String, String) {
+    fn start(&mut self, group: &Group, i: usize, j: usize) -> (Uuid, String, String) {
         let prompt = self.prompt(group, i, j);
         let round = &mut self.rounds[i];
         let display = format!(
@@ -183,7 +201,7 @@ impl History {
         (round.id, prompt, display)
     }
 
-    pub fn fail_dispatch(&mut self, group: &Group, i: usize, j: usize, error: String) {
+    fn fail_dispatch(&mut self, group: &Group, i: usize, j: usize, error: String) {
         let reply = &mut self.rounds[i].replies[j];
         reply.state = State::Failed;
         reply.error = Some(error);
@@ -191,7 +209,7 @@ impl History {
     }
 
     // Ignore stale Worker results after cancellation or replay of a completed turn.
-    pub fn finish(&mut self, group: &Group, slug: &str, result: GroupResult) -> Option<bool> {
+    fn finish(&mut self, group: &Group, slug: &str, result: GroupResult) -> Option<bool> {
         let (i, j) = self.pending(slug)?;
         let round = &mut self.rounds[i];
         let reply = &mut round.replies[j];
@@ -211,7 +229,7 @@ impl History {
         Some(to_user)
     }
 
-    pub fn cancel(&mut self, member: Option<&str>, stream: impl Fn(&str) -> String) {
+    fn cancel(&mut self, member: Option<&str>, stream: impl Fn(&str) -> String) {
         for reply in self.rounds.iter_mut().flat_map(|r| &mut r.replies) {
             if reply.state.active() && member.is_none_or(|slug| slug == reply.slug) {
                 if reply.state == State::Running {
@@ -323,20 +341,6 @@ impl History {
                 .map(|(_, _, session)| format!("会话「{}」", session.name));
             new_round(group, author.as_deref().unwrap_or("我"), text, target)
         }
-    }
-
-    pub fn scheduled_round(
-        &self,
-        group: &Group,
-        run_id: Uuid,
-        text: &str,
-    ) -> Result<Option<Round>> {
-        if self.rounds.iter().any(|round| round.id == run_id) {
-            return Ok(None);
-        }
-        let mut round = new_round(group, "我", text, Target::Auto)?;
-        round.id = run_id;
-        Ok(Some(round))
     }
 
     fn member_round(
@@ -677,17 +681,23 @@ mod tests {
         let mut history = History::default();
         let run_id = Uuid::new_v4();
         let text = "@小甲 助手 复核";
-        let round = history.scheduled_round(&group, run_id, text)?.unwrap();
+        let round = history
+            .enqueue_scheduled(dir.path(), &group, run_id, text, Ok(()))?
+            .unwrap();
         assert_eq!(round.id, run_id);
         assert_eq!(round.replies[0].slug, "b");
-        history.push(round);
-        history.save(dir.path(), group.id)?;
 
-        let loaded = History::load(dir.path(), group.id, &Default::default())?;
-        assert!(loaded.scheduled_round(&group, run_id, "")?.is_none());
+        let mut loaded = History::load(dir.path(), group.id, &Default::default())?;
+        let busy = Err(anyhow::anyhow!("工作台繁忙"));
         assert!(
             loaded
-                .scheduled_round(&group, Uuid::new_v4(), text)?
+                .enqueue_scheduled(dir.path(), &group, run_id, "", busy)?
+                .is_none()
+        );
+        assert_eq!(loaded.rounds.len(), 1);
+        assert!(
+            loaded
+                .enqueue_scheduled(dir.path(), &group, Uuid::new_v4(), text, Ok(()))?
                 .is_some()
         );
         Ok(())
@@ -848,6 +858,89 @@ mod tests {
     }
 
     #[test]
+    fn drive_retries_failed_writes_without_replaying_a_discussion() -> Result<()> {
+        struct Host<'a> {
+            dir: &'a Path,
+            log: History,
+            posted: Vec<(String, Uuid)>,
+            result: Option<GroupResult>,
+        }
+
+        impl GroupHost for Host<'_> {
+            fn history(&mut self, _: Uuid) -> Result<(&Path, &mut History)> {
+                Ok((self.dir, &mut self.log))
+            }
+
+            fn execution(&self, slug: &str) -> Execution<'_> {
+                if slug == "a"
+                    && let Some(result) = &self.result
+                {
+                    return Execution::Finished(result.clone());
+                }
+                match self.posted.last() {
+                    Some((member, id)) if member == slug => Execution::Running(*id),
+                    _ => Execution::Inactive(None),
+                }
+            }
+
+            fn stream(&self, _: &str) -> String {
+                unreachable!()
+            }
+            fn cancel(&mut self, _: &str) -> Result<()> {
+                unreachable!()
+            }
+            fn prepare(&mut self, _: &str) -> Result<bool> {
+                Ok(true)
+            }
+
+            fn acknowledge(&mut self, _: Uuid, _: &str, _: bool) -> Result<()> {
+                self.result = None;
+                Ok(())
+            }
+
+            fn submit(&mut self, slug: &str, id: Uuid, _: String, _: String) -> Result<()> {
+                assert_eq!(self.log.running(slug), Some(id));
+                self.posted.push((slug.into(), id));
+                Ok(())
+            }
+        }
+
+        let group = group();
+        let dir = tempfile::tempdir()?;
+        let blocked = tempfile::NamedTempFile::new()?;
+        let id = Uuid::new_v4();
+        let mut log = History::default();
+        log.enqueue_scheduled(dir.path(), &group, id, "@讨论 复核", Ok(()))?;
+        let mut host = Host {
+            dir: blocked.path(),
+            log,
+            posted: Vec::new(),
+            result: None,
+        };
+        assert!(drive(&mut host, &group).is_err());
+        assert!(host.posted.is_empty() && host.log.rounds[0].ready(0));
+
+        host.dir = dir.path();
+        drive(&mut host, &group)?;
+        let background = [("a".to_owned(), Uuid::new_v4())].into();
+        host.log = History::load(dir.path(), group.id, &background)?;
+        drive(&mut host, &group)?;
+        assert_eq!(host.posted, [("a".to_owned(), id)]);
+
+        let result = GroupResult::from_outcome(id, "已复核".into(), &ReplyOutcome::Completed);
+        host.result = Some(result.clone());
+        host.dir = blocked.path();
+        assert!(drive(&mut host, &group).is_err());
+        assert!(host.result.is_some() && !host.log.rounds[0].ready(1));
+        host.dir = dir.path();
+        drive(&mut host, &group)?;
+        host.result = Some(result);
+        drive(&mut host, &group)?;
+        assert_eq!(host.posted, [("a".to_owned(), id), ("b".to_owned(), id)]);
+        Ok(())
+    }
+
+    #[test]
     fn handoff_while_members_connect_preserves_queued_discussion() -> Result<()> {
         let group = group();
         let dir = tempfile::tempdir()?;
@@ -856,8 +949,8 @@ mod tests {
         history.save(dir.path(), group.id)?;
         let background = [("a".to_owned(), Uuid::new_v4())].into();
         let restored = History::load(dir.path(), group.id, &background)?;
-        assert!(restored.rounds[0].ready(0));
-        assert!(!restored.rounds[0].ready(1));
+        assert_eq!(restored.ready("a"), Some((0, 0)));
+        assert_eq!(restored.ready("b"), None);
         assert_eq!(restored.rounds[0].replies[1].state, State::Queued);
         Ok(())
     }
@@ -878,6 +971,9 @@ mod tests {
                 .all(|r| r.state == State::Interrupted)
         );
         assert!(restored.pending("a").is_none());
+        let background = [("a".to_owned(), Uuid::new_v4())].into();
+        let reloaded = History::load(dir.path(), group.id, &background)?;
+        assert!(!reloaded.has_pending(&group));
         Ok(())
     }
 }

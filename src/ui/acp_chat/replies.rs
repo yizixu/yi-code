@@ -10,7 +10,7 @@ pub(super) fn interrupt_label(outcome: &ReplyOutcome) -> &'static str {
     }
 }
 
-pub(super) fn agent_replies(entries: &[Entry]) -> impl DoubleEndedIterator<Item = &str> {
+pub(super) fn agent_replies(entries: &[Entry]) -> impl DoubleEndedIterator<Item = &str> + Clone {
     entries.iter().filter_map(|entry| match entry {
         Entry::Message(RoleInChat::Agent, _, text, _) if !text.trim().is_empty() => {
             Some(text.as_str())

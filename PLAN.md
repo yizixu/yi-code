@@ -11,7 +11,11 @@
 | 5（本地通过，待 Linux CI 验证） | 将触发时间计算、轮询、持久队列和四种目标的分发提取到 `yi-session` | 重启恢复已推进计划的任务，按执行 ID 补写已投递记录。验证模型配置失败、会话复用、群聊轮次去重及 CLI、MCP 入口 |
 | 6.1（普通会话本地通过） | 通过 `--headless` 在 Tokio 中直接驱动会话引擎 | 空目录启动、CLI 和 MCP 跨端收发、断线后重连、桌面双向接管，核对消息 ID 和投递次数 |
 | 6.2（本地通过） | 将协助回传、群聊、Bot 与定时任务接入无窗口宿主 | 使用同一组 CLI 和 MCP 用例验证各类目标，统一后台自动唤醒入口 |
-| 6.3 | 桌面通过命令和事件接入宿主 | 桌面与外部前端查看同一轮流式回复、审批和队列，客户端退出后任务继续执行 |
+| 6.3（单会话窗口本地通过） | 独立桌面窗口和外部前端通过命令和事件接入宿主 | 桌面与外部前端查看同一轮流式回复、审批和队列，客户端退出后任务继续执行 |
+| 6.4（主聊天区本地通过） | 桌面和无窗口宿主通过同一个 `Session` 收发命令和处理轮次 | 主聊天区首轮收到部分回复后取消，立即续发并双向交接，验证消息 ID、取消回执、队列和发送次数 |
+| 6.5（普通会话本地通过） | 统一附件、提问、人工审批及历史恢复的前端接口 | 新前端能查看完整待处理项，按会话与请求 ID 答复，恢复后验证历史搜索和流式增量衔接 |
+| 6.6（本地通过） | 将桌面调度和协作执行逻辑移入宿主 | 定时任务执行中切换宿主，核对触发次数、群聊轮次、批次回传和归档结果 |
+| 7.0（下一步） | 独立构建引擎程序，解除宿主对 GPUI 的编译依赖 | 单独构建并启动宿主，检查依赖树，验证 CLI、MCP 与桌面客户端接入 |
 
 ## 前端与引擎边界
 
@@ -23,7 +27,19 @@
 
 手动常驻和 CLI 自动唤醒共用同一套无窗口宿主。宿主通过持久化队列完成协助回传、批次汇总和归档。两端共用 [Bot 与记忆命令](src/bot_commands.rs)、[消息读取](src/session_messages.rs)、[群聊历史](src/group_history.rs)和[调度命令](src/schedule_commands.rs)。
 
-桌面仍在 GPUI 中独立驱动 Worker 事件和[调度计时](src/ui/schedules/runtime.rs)。6.3 将以同一会话的流式回复、队列和审批为验收范围，改为由桌面订阅宿主事件。
+[单会话窗口](src/ui/session_view.rs) 和外部前端通过同一个 [IPC 订阅接口](src/cli.rs) 连接桌面或无窗口宿主。宿主读取当前轮次、审批、最近消息与待发队列，由 [yi-session](crates/session/src/watch.rs) 合并同一会话的更新。客户端关闭后宿主持有 Worker 并继续推进队列。
+
+[主聊天区](src/ui/acp_chat.rs) 和无窗口宿主都把 Worker 连接交给 `yi-session` 管理。两端使用 `Session::send` 投递命令，通过 [Session::apply](crates/session/src/worker/turn.rs) 恢复消息 ID、处理审批和提问、结算插话与轮次回执。桌面直接借用当前轮的聊天记录，无窗口宿主用 `Turn` 收集文本。回放已完成的轮次时，外部仍看到连接中，历史审批和问题不会重新弹出。
+
+[附件导入](src/attachment.rs)供桌面草稿和 CLI 共用。命令在调用端读取源文件，宿主将附件和消息一起写入队列。[表单校验](crates/session/src/question/submit.rs)由引擎执行，独立窗口与主工作台复用问题卡片。无窗口宿主在连接就绪前[合并历史分片](src/headless/session/history.rs)，就绪后将当前回复接入[消息搜索](src/session_messages.rs)。[本地前端接入示例](README.md#从本地前端发送附件处理请求和搜索历史)
+
+[调度运行时](crates/session/src/schedule/runtime.rs)在 Worker 回放期间先保存到期项，接管完成后恢复队首、分发任务、写入执行记录并清理回执。桌面通过 [GPUI 适配器](src/ui/schedules/runtime.rs)唤醒计时器、提交工作区命令和显示通知，[无窗口宿主](src/headless/schedules.rs)直接调用存储和会话连接。两端都实现 `ScheduleHost`。
+
+[群聊执行](src/group_history/execution.rs)按轮次 ID 核对成员状态，先写入历史再派发或确认结果。[协作回传](src/collaboration.rs)在接回 Worker 后核对消息回执，[助手归档](src/session_archive.rs)统一检查未完成任务、待发队列和草稿，并保存可供查询的消息与回复。
+
+双向交接验收使用 `--schedule-handoff`。桌面自动触发会话并派发普通助手和 Bot，无窗口宿主接回后收齐批次并自动触发群聊，再交回桌面完成顺序讨论。脚本检查 Worker 对应的模拟 ACP 进程、执行 ID、成员发言顺序、汇总次数和助手归档结果。
+
+当前桌面和无窗口宿主仍在同一可执行文件中。下一步独立构建宿主，验证无 GPUI 依赖的命令、订阅和 Worker 连接。
 
 ## 本地复验
 
@@ -34,8 +50,10 @@ cargo test --locked -p yi-session
 cargo test --locked -p yi-code --bin yi-code -- schedule replay_cancellation failed_or_cancelled_turn network_interrupted_end_turn
 cargo build --locked -p yi-code --features acp-smoke --bins
 python .\scripts\cli-smoke.py --app .\target\debug\yi-code.exe --schedule
+python .\scripts\cli-smoke.py --app .\target\debug\yi-code.exe --schedule-handoff
 python .\scripts\cli-smoke.py --app .\target\debug\yi-code.exe --headless
 python .\scripts\cli-smoke.py --app .\target\debug\yi-code.exe --handoff
+python .\scripts\cli-smoke.py --app .\target\debug\yi-code.exe --watch
 python .\scripts\mcp-smoke.py --app .\target\debug\yi-code.exe
 python .\scripts\mcp-smoke.py --app .\target\debug\yi-code.exe --headless
 cargo build --locked -p yi-code --bins

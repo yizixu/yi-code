@@ -9,7 +9,9 @@ use std::{
 use uuid::Uuid;
 
 mod dispatch;
-pub use dispatch::{Action, Catalog, Delivery, PendingRun, SessionInfo};
+mod runtime;
+pub use dispatch::{Action, Catalog, Delivery, PendingRun, Preparation, SessionInfo};
+pub use runtime::{Resources, Runtime, ScheduleHost, drive};
 
 const FILE_NAME: &str = "schedules.json";
 pub const MAX_NAME_CHARS: usize = 80;

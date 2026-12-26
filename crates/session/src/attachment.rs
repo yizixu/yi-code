@@ -35,6 +35,10 @@ pub struct Attachments {
 }
 
 impl Attachments {
+    pub fn is_empty(&self) -> bool {
+        self.images.is_empty() && self.files.is_empty() && self.contexts.is_empty()
+    }
+
     pub fn prompt_text<'a>(&self, text: &'a str) -> Cow<'a, str> {
         if self.files.is_empty() && self.contexts.is_empty() {
             return Cow::Borrowed(text);

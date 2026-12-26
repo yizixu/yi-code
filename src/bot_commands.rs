@@ -132,7 +132,8 @@ pub fn dispatch_bot(
         "找不到指定工作区"
     );
     let slug = format!("bot-{}", Uuid::new_v4().simple());
-    let (message, mut receipt) = queues.dispatch(&slug, bot.prompt.clone(), callback)?;
+    let (message, mut receipt) =
+        queues.dispatch(&slug, bot.prompt.clone(), Default::default(), callback)?;
     receipt["scope"] = json!("global");
     receipt["workspace_id"] = json!(workspace);
     Ok((slug, message, receipt))

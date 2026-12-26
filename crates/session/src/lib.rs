@@ -9,6 +9,7 @@ mod replies;
 pub mod schedule;
 mod state;
 pub mod storage;
+pub mod watch;
 pub mod worker;
 
 pub use outcome::{ReplyOutcome, network_interruption};
