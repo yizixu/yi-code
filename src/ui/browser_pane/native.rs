@@ -1602,7 +1602,7 @@ fn map_accelerator_with_devtools(
             v if v == VK_OEM_MINUS.0 || v == VK_SUBTRACT.0 => Some((BrowserShortcut::ZoomOut, false)),
             0x30 /* 0 */ => Some((BrowserShortcut::ZoomReset, false)),
             v if v == VK_NUMPAD0.0 => Some((BrowserShortcut::ZoomReset, false)),
-            0x31..=0x35 /* 1..=5 */ => {
+            0x31..=0x36 /* 1..=6 */ => {
                 Some((BrowserShortcut::SwitchSideTab((vk - 0x30) as u8), true))
             }
             _ => None,

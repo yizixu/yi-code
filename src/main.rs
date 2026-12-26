@@ -6,6 +6,7 @@ mod antigravity;
 #[cfg(windows)]
 mod antigravity_accounts;
 mod bot_commands;
+mod code_insights;
 mod codex_chat;
 mod collaboration;
 mod command;

@@ -32,6 +32,7 @@ mod appearance;
 mod bots;
 mod browser_pane;
 mod cli_commands;
+mod code_insights;
 mod diagram;
 mod drag_sort;
 mod effects;
@@ -132,6 +133,7 @@ gpui::actions!(
         OpenFilesPanel,
         OpenSideChat,
         OpenBrowserPanel,
+        OpenInsightsPanel,
         BrowserNewTab,
         BrowserCloseTab,
         BrowserFocusAddress,
@@ -173,6 +175,7 @@ pub fn init(cx: &mut App) {
             KeyBinding::new("cmd-3", OpenTerminalPanel, Some("YiWorkspace")),
             KeyBinding::new("cmd-4", OpenSideChat, Some("YiWorkspace")),
             KeyBinding::new("cmd-5", OpenBrowserPanel, Some("YiWorkspace")),
+            KeyBinding::new("cmd-6", OpenInsightsPanel, Some("YiWorkspace")),
             KeyBinding::new("cmd-enter", SendChat, Some("YiChatInput > Input")),
         ]);
         cx.set_menus([
@@ -206,6 +209,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-3", OpenTerminalPanel, Some("YiWorkspace")),
         KeyBinding::new("ctrl-4", OpenSideChat, Some("YiWorkspace")),
         KeyBinding::new("ctrl-5", OpenBrowserPanel, Some("YiWorkspace")),
+        KeyBinding::new("ctrl-6", OpenInsightsPanel, Some("YiWorkspace")),
         KeyBinding::new("f6", FocusTerminal, Some("YiWorkspace")),
         KeyBinding::new(
             "ctrl-l",
@@ -1429,6 +1433,21 @@ impl Workspace {
                         } else {
                             s.maybe_auto_clean_merged_workspace(cx);
                         }
+                        if matches!(
+                            cmd,
+                            Command::CheckoutBranch(..)
+                                | Command::CheckoutRemoteBranch(..)
+                                | Command::GitPull(_)
+                                | Command::Commit(..)
+                                | Command::QuickCommit(..)
+                                | Command::UndoCommit(_)
+                        ) {
+                            if s.panels.open && s.active_side_tab() == Some(SideTab::Insights) {
+                                s.ensure_code_insights(true, cx);
+                            } else {
+                                s.panels.insights.data = None;
+                            }
+                        }
                         if directory_changed
                             && let Some(files) = &s.panels.files
                         {
@@ -2435,50 +2454,16 @@ impl Workspace {
             }
             Some(SideTab::Files) => {
                 self.focus.focus(w, cx);
-                if let Some(root) = &self.view.work_dir {
-                    let expanded = self.is_right_sidebar_expanded();
-                    let files = self.panels.files.get_or_insert_with(|| {
-                        let tree = cx.new(|cx| {
-                            let mut tree = file_tree::FileTree::new(root.clone(), cx);
-                            tree.panel_expanded = expanded;
-                            tree
-                        });
-                        cx.subscribe_in(&tree, w, |s, _, event, w, cx| match event {
-                            file_tree::FileTreeEvent::ToggleExpand => {
-                                s.click(Click::ToggleRightSidebarExpand, w, cx);
-                            }
-                            file_tree::FileTreeEvent::AnnotateSelection {
-                                preview,
-                                context,
-                                comment,
-                                screenshot_png,
-                            } => {
-                                match s.insert_context_annotation_into_composer(
-                                    context.clone(),
-                                    comment.clone(),
-                                    screenshot_png.clone(),
-                                    w,
-                                    cx,
-                                ) {
-                                    Ok(message) => {
-                                        let _ =
-                                            preview.update(cx, |p, cx| p.finish_annotation(w, cx));
-                                        s.push_notice(notices::NoticeLevel::Success, message, cx);
-                                    }
-                                    Err(reason) => {
-                                        s.push_notice(notices::NoticeLevel::Warning, reason, cx);
-                                    }
-                                }
-                            }
-                        })
-                        .detach();
-                        tree
-                    });
+                if let Some(files) = self.ensure_files_tree(w, cx) {
                     files.update(cx, |tree, cx| {
                         tree.set_panel_visible(true, cx);
                         tree.request_tab_reveal();
                     });
                 }
+            }
+            Some(SideTab::Insights) => {
+                self.focus.focus(w, cx);
+                self.ensure_code_insights(false, cx);
             }
         }
     }
@@ -5320,6 +5305,16 @@ impl Render for Workspace {
                     s.click(Click::ToggleSidebar, w, cx);
                 } else {
                     s.click(Click::SideTab(SideTab::Browser), w, cx);
+                }
+            }))
+            .on_action(cx.listener(|s, _: &OpenInsightsPanel, w, cx| {
+                if !SideTab::Insights.can_open(&s.view) {
+                    return;
+                }
+                if s.panels.open && s.active_side_tab() == Some(SideTab::Insights) {
+                    s.click(Click::ToggleSidebar, w, cx);
+                } else {
+                    s.click(Click::SideTab(SideTab::Insights), w, cx);
                 }
             }))
             .on_action(cx.listener(|s, _: &CancelForm, w, cx| {
