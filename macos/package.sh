@@ -2,18 +2,10 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 version=${1:?请指定版本号}
-site=${2:?请指定官网地址}
-key=${3:?请指定 Ed25519 发布公钥}
-[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-[[ $site =~ ^http://[0-9.]+:8080$ ]]
-[[ $key =~ ^[A-Za-z0-9+/]{43}=$ ]]
-[[ $(uname -m) == x86_64 ]] || { echo '请在 Intel Mac 上构建' >&2; exit 1; }
-export MACOSX_DEPLOYMENT_TARGET=14.0 YI_CODE_MAC_VERSION="$version" YI_CODE_SITE_URL="$site" YI_CODE_SITE_KEY="$key"
-(cd .. && cargo build --release --locked --bins)
-bin=../target/release
-mkdir -p .build
-stage=$(mktemp -d "$PWD/.build/package.XXXXXXXX")
-trap 'rm -rf "$stage"' EXIT
+bin=${2:?请指定二进制目录}
+stage=${3:?请指定打包临时目录}
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-beta\.[0-9]+)?$ ]] || { echo '版本号格式无效' >&2; exit 1; }
+bundle_version=${version%%-*}
 app="$stage/disk/yi-code.app"
 resources="$app/Contents/Resources"
 mkdir -p "$resources" "$app/Contents/MacOS" "$stage/AppIcon.iconset"
@@ -27,12 +19,10 @@ cat > "$app/Contents/Info.plist" <<EOF
   <key>CFBundleExecutable</key><string>yi-code</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleVersion</key><string>$version</string>
-  <key>CFBundleShortVersionString</key><string>$version</string>
+  <key>CFBundleVersion</key><string>$bundle_version</string>
+  <key>CFBundleShortVersionString</key><string>$bundle_version</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSHighResolutionCapable</key><true/>
-  <key>NSLocalNetworkUsageDescription</key><string>从局域网官网检查和下载 yi-code 更新。</string>
-  <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
 </dict></plist>
 EOF
 plutil -lint "$app/Contents/Info.plist"
@@ -46,8 +36,6 @@ codesign --force --sign - "$app/Contents/MacOS/yi"
 codesign --force --sign - "$app"
 codesign --verify --strict --deep "$app"
 ln -s /Applications "$stage/disk/Applications"
-image=".build/yi-code-$version-macos-intel.dmg"
-hdiutil create -quiet -volname yi-code -srcfolder "$stage/disk" -fs HFS+ -format UDZO "$stage/yi-code.dmg"
-hdiutil verify -quiet "$stage/yi-code.dmg"
-mv "$stage/yi-code.dmg" "$image"
-shasum -a 256 "$image"
+image="$stage/yi-code-$version-macos-intel.dmg"
+hdiutil create -quiet -volname yi-code -srcfolder "$stage/disk" -fs HFS+ -format UDZO "$image"
+hdiutil verify -quiet "$image"

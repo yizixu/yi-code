@@ -1,10 +1,23 @@
 const byId = id => document.getElementById(id);
 
-async function loadRelease() {
-  const response = await fetch('/update.json', { cache: 'no-store' });
+async function readRelease(path, platform, notes, links) {
+  const response = await fetch(path, { cache: 'no-store' });
+  if (response.status === 404) {
+    byId(notes).textContent = '首个版本发布后，可在这里下载安装包并查看更新说明。';
+    for (const link of document.querySelectorAll(links)) {
+      link.textContent = `${platform} 版尚未发布`;
+    }
+    return null;
+  }
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
-  const { payload } = await response.json();
-  const release = JSON.parse(payload);
+  const release = JSON.parse((await response.json()).payload);
+  if (!release || typeof release !== 'object') throw new Error('无效的发布清单');
+  return release;
+}
+
+async function loadRelease() {
+  const release = await readRelease('./update.json', 'Windows', 'notes', '[data-download]');
+  if (!release) return;
   const installer = release.installer;
   if (
     !/^\d+\.\d+\.\d+$/.test(release.version) ||
@@ -26,7 +39,7 @@ async function loadRelease() {
   date.dateTime = release.published_at;
   date.textContent = new Date(release.published_at).toLocaleDateString('zh-CN');
   for (const link of document.querySelectorAll('[data-download]')) {
-    link.href = `/${installer.file}`;
+    link.href = `./${installer.file}`;
     link.download = installer.file;
   }
 }
@@ -38,9 +51,8 @@ loadRelease().catch(() => {
 });
 
 async function loadMacRelease() {
-  const response = await fetch('/mac.json', { cache: 'no-store' });
-  if (!response.ok) throw new Error(`HTTP ${response.status}`);
-  const release = JSON.parse((await response.json()).payload);
+  const release = await readRelease('./mac.json', 'Mac', 'mac-notes', '[data-mac]');
+  if (!release) return;
   if (!/^\d+\.\d+\.\d+$/.test(release.version) ||
       release.file !== `yi-code-${release.version}-macos-intel.dmg` ||
       !/^[a-f0-9]{64}$/.test(release.sha256) || !(release.size > 0)) {
@@ -53,7 +65,7 @@ async function loadMacRelease() {
   byId('mac-hash').textContent = release.sha256;
   byId('mac-checksum').hidden = false;
   for (const link of document.querySelectorAll('[data-mac]')) {
-    link.href = `/${release.file}`;
+    link.href = `./${release.file}`;
     link.download = release.file;
   }
 }

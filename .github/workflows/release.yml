@@ -1,0 +1,116 @@
+name: 发布 yi-code
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+
+  package:
+    strategy:
+      matrix:
+        runner: [windows-2025, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    env:
+      RUSTUP_TOOLCHAIN: '1.98.1'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: rustup toolchain install 1.98.1 --profile minimal --no-self-update
+      - name: 安装 Inno Setup 7.1.1
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP 'innosetup.exe'
+          $dir = Join-Path $env:RUNNER_TEMP 'InnoSetup7'
+          Invoke-WebRequest 'https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe' -OutFile $installer
+          if ((Get-FileHash $installer).Hash -ne '8a5a6711c3766a6e5fb74f280ba0e3551e719ce94538d901fdbd1f8f9920b3f0') {
+            throw 'Inno Setup 安装包 SHA-256 校验失败'
+          }
+          $argsList = '/CURRENTUSER /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /DIR="' + $dir + '"'
+          $proc = Start-Process -FilePath $installer -WindowStyle Hidden -Wait -PassThru -ArgumentList $argsList
+          if ($proc.ExitCode -ne 0) { throw "安装失败 $($proc.ExitCode)" }
+          "ISCC_PATH=$dir\ISCC.exe" >> $env:GITHUB_ENV
+      - name: 构建并打包
+        env:
+          YI_CODE_SITE_URL: ${{ vars.YI_CODE_SITE_URL }}
+          YI_CODE_SITE_KEY: ${{ vars.YI_CODE_SITE_KEY }}
+        run: node website/package.mjs packages
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package-${{ matrix.runner }}
+          path: packages/*
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: [test, package]
+    runs-on: ubuntu-latest
+    environment: release
+    concurrency: yi-code-release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: package-*
+          merge-multiple: true
+          path: packages
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: python -m pip install -r website/requirements.txt
+      - name: 准备静态官网和更新说明
+        run: |
+          node website/build-site.mjs site
+          git for-each-ref --format='%(contents:subject)%0a%(contents:body)' "$GITHUB_REF" > notes.txt
+          if [[ $(git cat-file -t "$GITHUB_REF") != tag ]] || ! grep -q '[^[:space:]]' notes.txt; then
+            echo '请使用包含公开更新说明的附注标签'
+            exit 1
+          fi
+      - uses: google-github-actions/auth@v3
+        with:
+          project_id: ${{ vars.GCP_PROJECT_ID }}
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+      - name: 签名并上传到 Cloud Storage
+        env:
+          YI_CODE_SITE_KEY: ${{ vars.YI_CODE_SITE_KEY }}
+          YI_CODE_SIGNING_KEY: ${{ secrets.YI_CODE_SIGNING_KEY }}
+          BUCKET: ${{ vars.YI_CODE_BUCKET }}
+        run: |
+          python website/publish.py --bucket "$BUCKET" --site site -- packages "${GITHUB_REF_NAME#v}" "$(cat notes.txt)"
+      - name: 同步公开发行仓库
+        if: vars.YI_CODE_RELEASE_REPO != ''
+        env:
+          GH_TOKEN: ${{ secrets.YI_CODE_RELEASE_TOKEN }}
+          GH_REPO: ${{ vars.YI_CODE_RELEASE_REPO }}
+        run: |
+          if [[ "$GH_REPO" == "$GITHUB_REPOSITORY" ]]; then exit 1; fi
+          flags=()
+          if [[ "$GITHUB_REF_NAME" == *-beta.* ]]; then flags+=(--prerelease); fi
+          if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" --draft --title "yi-code $GITHUB_REF_NAME" --notes-file notes.txt "${flags[@]}"
+          fi
+          draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft -q .isDraft)
+          if [[ "$draft" == true ]]; then
+            gh release upload "$GITHUB_REF_NAME" packages/*.exe packages/*.zip packages/*.dmg packages/*.json packages/SHA256SUMS --clobber
+            gh release edit "$GITHUB_REF_NAME" --draft=false
+          fi

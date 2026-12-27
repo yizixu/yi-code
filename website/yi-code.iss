@@ -1,11 +1,11 @@
 #ifndef AppVersion
   #error "缺少 AppVersion 定义"
 #endif
-#ifndef RepoRoot
-  #define RepoRoot ".."
+#ifndef BinDir
+  #error "缺少 BinDir 定义"
 #endif
 #ifndef SiteUrl
-  #define SiteUrl "https://github.com/yizixu/yi-code"
+  #error "缺少 SiteUrl 定义"
 #endif
 
 [Setup]
@@ -14,21 +14,19 @@ AppName=yi-code
 AppVersion={#AppVersion}
 AppVerName=yi-code {#AppVersion}
 AppPublisher=yi-code
-AppPublisherURL={#SiteUrl}
-AppSupportURL={#SiteUrl}
-AppUpdatesURL={#SiteUrl}/#release
+AppPublisherURL={#SiteUrl}/index.html
+AppSupportURL={#SiteUrl}/index.html
+AppUpdatesURL={#SiteUrl}/index.html#release
 DefaultDirName={localappdata}\Programs\yi-code
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
-ArchitecturesAllowed=x64compatible
-ArchitecturesInstallIn64BitMode=x64compatible
+SetupArchitecture=x64
 MinVersion=10.0.17763
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
-OutputDir={#RepoRoot}\.local\website
 OutputBaseFilename=yi-code-Setup-{#AppVersion}
-SetupIconFile={#RepoRoot}\assets\yi-code.ico
+SetupIconFile=..\assets\yi-code.ico
 UninstallDisplayIcon={app}\yi-code.exe
 UninstallDisplayName=yi-code
 ChangesEnvironment=yes
@@ -44,8 +42,8 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Name: "addtopath"; Description: "将 yi 命令添加到当前用户 PATH"; GroupDescription: "命令行集成:"
 
 [Files]
-Source: "{#RepoRoot}\target\release\yi-code.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#RepoRoot}\target\release\yi.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BinDir}\yi-code.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BinDir}\yi.exe"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\yi-code"; Filename: "{app}\yi-code.exe"; WorkingDir: "{app}"; Comment: "yi-code 多智能体开发工作台"

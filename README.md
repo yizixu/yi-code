@@ -6,7 +6,7 @@ Windows x64 本地开发工作台，使用 Rust 2024 和 GPUI/gpui-kit。每个�
 
 ## 启动
 
-从局域网官网下载 `yi-code-Setup-<版本>.exe`，免管理员权限安装到 `%LOCALAPPDATA%\Programs\yi-code` 后，可从开始菜单、桌面快捷方式启动工作台，并在任意终端直接执行 `yi` 命令。开发工作区也可在 PowerShell 直接运行构建产物：
+从[官网下载区](https://yicode.dev/#release)下载 `yi-code-Setup-<版本>.exe`，免管理员权限安装到 `%LOCALAPPDATA%\Programs\yi-code` 后，可从开始菜单、桌面快捷方式启动工作台，并在任意终端直接执行 `yi` 命令。开发工作区也可在 PowerShell 直接运行构建产物：
 
 ```powershell
 & 'D:\code\yi-code\target\release\yi-code.exe'
@@ -361,20 +361,29 @@ $groupId = (.\yi.exe group create $workspaceId --name '复核组' --agent codex 
 
 新会话在发送首条消息时读取全局、当前项目和关联 Bot 的记忆。打开会话后、首次发送前的增删改都会生效。后续消息沿用本轮连接已注入的内容。会话详情可查看注入预览和实际发送的提示词。
 
-在设置的 **软件更新** 中选择渠道。稳定渠道检查 GitHub Releases 正式版，测试渠道包含预发布版，本地渠道检查指定目录中的更新清单、`yi-code*.zip` 或配套的 `yi-code.exe` 和 `yi.exe`。工作台会自动检查更新，也可以点击 **检查更新**。确认 **立即更新并重启** 后安装配套程序。
+在「设置 → 关于 → 软件更新」中选择渠道。**稳定**接收正式版，**测试**接收正式版和预发布版。发行包在启动时和每隔 30 分钟通过 HTTPS 获取签名清单。Windows 选择「立即更新并重启」会一起更新 `yi-code.exe` 和 `yi.exe`，Intel Mac 选择「下载并打开安装包」后手动替换应用。客户端先验证 Ed25519 签名，再核对下载大小和 SHA-256。
 
-### 局域网官网与发布
+Windows 开发构建可选**本地**，监听指定目录中的更新清单、`yi-code*.zip` 或配套的两个程序。在线更新地址和公钥在发行打包时编入。原局域网安装版首次切换需从新官网下载安装包并覆盖安装，若渠道显示「不可用」，在软件更新中重新选择渠道。用户数据位于 `%LOCALAPPDATA%\yi-code\data`。
 
-在 Windows x64 发布机上使用 Node.js 24 和 Rust 工具链。首次发布时将下方 IP 换成发布机的固定局域网 IPv4，随后启动服务。官网和更新清单共用 TCP 8080。
+### 构建和发布
 
-```powershell
-node website/publish.mjs 10.2.126.135 '本次更新说明'
-node website/serve.mjs
+[发布工作流](.github/workflows/release.yml) 由 `vX.Y.Z` 或 `vX.Y.Z-beta.N` 附注标签触发。先更新工作区版本和锁文件，标签版本须与 Cargo 一致。标签说明会公开显示。CI 和两个平台的打包任务均通过后才发布。首次上线前配置以下资源。
+
+- 官网 `https://yicode.dev` 和更新地址 `https://download.yicode.dev` 共用台湾区的独立 Cloud Storage 存储桶。官网根路径提供 `index.html`，下载域名直接提供签名清单和发行包，首页跳转到官网下载区。桶内文件公开可读，仅上传发行包、签名清单和导出的官网静态文件。
+- 在 GitHub 仓库变量中设置 `YI_CODE_SITE_URL` 为 `https://download.yicode.dev`，`YI_CODE_SITE_KEY` 为 Ed25519 原始 32 字节公钥的标准 Base64。配置 `release` 环境的密钥 `YI_CODE_SIGNING_KEY` 为对应的 PKCS#8 PEM 私钥。签名步骤会核对密钥是否配套。
+- 在 `release` 环境配置变量 `GCP_PROJECT_ID`、`GCP_WORKLOAD_IDENTITY_PROVIDER`、`GCP_SERVICE_ACCOUNT` 和 `YI_CODE_BUCKET`（仅桶名）。通过 Workload Identity Federation 授权本仓库的发行标签使用该服务账号，授予目标桶的对象读写权限。
+- 需要 GitHub Releases 镜像时，设置 `YI_CODE_RELEASE_REPO` 为已有初始提交的独立发行仓库 `owner/repo`，设置 `YI_CODE_RELEASE_TOKEN` 为仅允许该仓库 Contents 读写的环境密钥。镜像同步使用发行仓库自己的默认分支创建标签，仅上传发行资产。
+
+本地演练使用 Node.js 24、Rust 和 Python 3.13。分别在 Windows x64（Inno Setup 7，按需设置 `ISCC_PATH`）和 Intel macOS 14+（Xcode）设置上述地址与公钥后执行第一条命令。将两端同版本的 EXE、ZIP、DMG 合到同一个空目录，再在签名环境中执行其余命令，签名私钥仅供最后一步使用。
+
+```sh
+node website/package.mjs .local/packages
+node website/build-site.mjs .local/site
+python -m pip install -r website/requirements.txt
+python website/publish.py .local/packages 0.3.7 '本次更新说明'
 ```
 
-首次发布会在 `%LOCALAPPDATA%\yi-code\publisher\ed25519.pem` 生成签名私钥，请单独备份。发布脚本将官网地址和公钥编入工作台，调用 Inno Setup 生成普通用户安装包 `yi-code-Setup-<版本>.exe` 以及应用内升级所用的完整 ZIP 更新包到 `.local\website`，最后原子替换 Ed25519 签名清单 `update.json`。后续发布时提高 `Cargo.toml` 中的正式版本号，再运行第一条命令。网站和客户端读取同一份 `update.json`。
-
-访问 `http://10.2.126.135:8080/` 下载并运行 `yi-code-Setup-<版本>.exe`，默认安装到 `%LOCALAPPDATA%\Programs\yi-code`（包含 `yi-code.exe` 和 `yi.exe`），写入开始菜单、桌面快捷方式、系统应用列表与当前用户 `PATH`，用户数据独立保存在 `%LOCALAPPDATA%\yi-code\data`（卸载时默认保留，明确选择清理时才会删除）。安装版默认使用 **官网** 渠道，启动时及每隔 30 分钟自动检查更新，确认安装后校验 Ed25519 签名和 ZIP 包 SHA-256 并重启工作台。
+同一版本的发行文件不可覆盖。正式版写入 `update.json` 和 `mac.json`，测试渠道读取对应的 `beta-` 前缀清单。发布正式版时，若测试渠道有更高版本，则保留该测试版本。上传中断后重跑失败的发布任务，使用同一批构建产物。
 
 ## 快捷键与数据目录
 

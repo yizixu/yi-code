@@ -25,7 +25,7 @@ svg { stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-lin
   z-index: -1;
   width: 100%;
   height: clamp(680px, 52vw, 930px);
-  background: linear-gradient(to bottom, transparent 78%, #070c17), url(/dusk.webp) 78% center / cover no-repeat;
+  background: linear-gradient(to bottom, transparent 78%, #070c17), url(./dusk.webp) 78% center / cover no-repeat;
 }
 header, nav, .brand, .button, .version, .actions, .controls, footer, .providers, .providers span {
   display: flex;
