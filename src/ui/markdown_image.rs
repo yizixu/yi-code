@@ -145,10 +145,14 @@ pub(super) fn attach_text_view(
 ) -> TextView {
     let block_base = base_dir.clone();
     let inline_base = base_dir;
-    view.markdown_block_renderer(IMAGE_BLOCK_NODE_NAME, move |node, window, cx| {
-        render_image_block(node, block_base.as_deref(), on_preview.clone(), window, cx)
-    })
-    .image_source(move |uri| inline_image_source(uri, inline_base.as_deref()))
+    let diagram_preview = on_preview.clone();
+    super::diagram::attach_text_view(
+        view.markdown_block_renderer(IMAGE_BLOCK_NODE_NAME, move |node, window, cx| {
+            render_image_block(node, block_base.as_deref(), on_preview.clone(), window, cx)
+        })
+        .image_source(move |uri| inline_image_source(uri, inline_base.as_deref())),
+        diagram_preview,
+    )
 }
 
 fn parse_image_block(node: &Node, cx: &MarkdownParseContext<'_>) -> Option<MarkdownNode> {
@@ -399,11 +403,11 @@ fn render_image_block(
                         gpui::base::TextSelection::end(window, cx);
                         cx.stop_propagation();
                         let preview = ImagePreview::new(
-                            vec![ImagePreviewItem {
-                                image: preview_image.clone(),
-                                title: preview_title.clone(),
-                                dimensions: preview_dims,
-                            }],
+                            vec![ImagePreviewItem::new(
+                                preview_image.clone(),
+                                preview_title.clone(),
+                                preview_dims,
+                            )],
                             0,
                         );
                         preview_cb(preview, window, cx);

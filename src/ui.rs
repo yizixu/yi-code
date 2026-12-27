@@ -2276,6 +2276,9 @@ impl Workspace {
             Click::OpenImagePreview(mut preview) => {
                 if !preview.items.is_empty() {
                     gpui::base::TextSelection::end(w, cx);
+                    if let Some(mut old) = self.image_preview.take() {
+                        old.drop_ephemeral_images(w);
+                    }
                     let focus = cx.focus_handle();
                     focus.focus(w, cx);
                     preview.focus = Some(focus);
@@ -2294,7 +2297,8 @@ impl Workspace {
                 }
             }
             Click::CloseImagePreview => {
-                if self.image_preview.take().is_some() {
+                if let Some(mut preview) = self.image_preview.take() {
+                    preview.drop_ephemeral_images(w);
                     cx.notify();
                 }
             }
@@ -5337,7 +5341,8 @@ impl Render for Workspace {
             .on_action(cx.listener(|s, _: &CancelForm, w, cx| {
                 if s.is_browser_annotating() {
                     s.cancel_browser_annotation(w, cx);
-                } else if s.image_preview.take().is_some() {
+                } else if let Some(mut preview) = s.image_preview.take() {
+                    preview.drop_ephemeral_images(w);
                     s.focus.focus(w, cx);
                     cx.notify();
                 } else if s.form.as_ref().is_some_and(Form::is_modal) {

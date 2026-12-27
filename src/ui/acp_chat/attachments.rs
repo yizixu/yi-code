@@ -29,6 +29,75 @@ pub(in crate::ui) struct ImagePreviewItem {
     pub(in crate::ui) image: Arc<RenderImage>,
     pub(in crate::ui) title: String,
     pub(in crate::ui) dimensions: Option<(u32, u32)>,
+    /// Vector/diagram items fit directly into the preview stage using logical
+    /// dimensions instead of shrinking by DPI or clamping at 1:1 bitmap pixels.
+    pub(in crate::ui) fit_stage: bool,
+    /// Ephemeral high-res renders (e.g. diagram preview SVGs) should release
+    /// their GPU atlas tile when the modal closes.
+    pub(in crate::ui) drop_on_close: bool,
+}
+
+impl ImagePreviewItem {
+    pub(in crate::ui) fn new(
+        image: Arc<RenderImage>,
+        title: impl Into<String>,
+        dimensions: Option<(u32, u32)>,
+    ) -> Self {
+        Self {
+            image,
+            title: title.into(),
+            dimensions,
+            fit_stage: false,
+            drop_on_close: false,
+        }
+    }
+
+    pub(in crate::ui) fn with_fit_stage(mut self, fit_stage: bool) -> Self {
+        self.fit_stage = fit_stage;
+        self
+    }
+
+    pub(in crate::ui) fn with_drop_on_close(mut self, drop_on_close: bool) -> Self {
+        self.drop_on_close = drop_on_close;
+        self
+    }
+}
+
+/// Computes symmetric pan limits for the lightbox stage:
+/// - When scaled larger than the stage, allows panning to both edges (with a small margin).
+/// - When smaller than the stage, allows dragging freely inside the stage bounds.
+pub(super) fn preview_pan_limits(
+    stage_w: f32,
+    stage_h: f32,
+    base_w: f32,
+    base_h: f32,
+    scale: f32,
+) -> (f32, f32) {
+    let w = base_w * scale;
+    let h = base_h * scale;
+    let max_x = if w > stage_w {
+        (w - stage_w) * 0.5 + 32.0
+    } else {
+        ((stage_w - w) * 0.5).max(0.0)
+    };
+    let max_y = if h > stage_h {
+        (h - stage_h) * 0.5 + 32.0
+    } else {
+        ((stage_h - h) * 0.5).max(0.0)
+    };
+    (max_x, max_y)
+}
+
+pub(super) fn clamp_preview_pan(
+    pan: (f32, f32),
+    stage_w: f32,
+    stage_h: f32,
+    base_w: f32,
+    base_h: f32,
+    scale: f32,
+) -> (f32, f32) {
+    let (max_x, max_y) = preview_pan_limits(stage_w, stage_h, base_w, base_h, scale);
+    (pan.0.clamp(-max_x, max_x), pan.1.clamp(-max_y, max_y))
 }
 
 #[derive(Clone)]
@@ -60,6 +129,104 @@ impl ImagePreview {
     pub(in crate::ui) fn reset_view(&mut self) {
         self.zoom.reset();
         self.pan_drag = None;
+    }
+
+    pub(super) fn set_pan_clamped(
+        &mut self,
+        pan: (f32, f32),
+        bounds: Bounds<Pixels>,
+        base_w: f32,
+        base_h: f32,
+    ) -> bool {
+        let cw = f32::from(bounds.size.width);
+        let ch = f32::from(bounds.size.height);
+        if cw <= 0.0 || ch <= 0.0 || base_w <= 0.0 || base_h <= 0.0 {
+            return false;
+        }
+        let clamped = clamp_preview_pan(pan, cw, ch, base_w, base_h, self.zoom.scale);
+        if (clamped.0 - self.zoom.pan.0).abs() > 0.25 || (clamped.1 - self.zoom.pan.1).abs() > 0.25
+        {
+            self.zoom.pan = clamped;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn zoom_at(
+        &mut self,
+        factor: f32,
+        cursor: Option<Point<Pixels>>,
+        bounds: Bounds<Pixels>,
+        base_w: f32,
+        base_h: f32,
+    ) -> bool {
+        let old_scale = self.zoom.scale;
+        let mut new_scale =
+            (old_scale * factor).clamp(file_preview::MIN_ZOOM, file_preview::MAX_ZOOM);
+        if (new_scale - 1.0).abs() < 0.03 {
+            new_scale = 1.0;
+        }
+        if !factor.is_finite() || factor <= 0.0 || (new_scale - old_scale).abs() < 1e-4 {
+            return false;
+        }
+        let ratio = new_scale / old_scale;
+        let cw = f32::from(bounds.size.width);
+        let ch = f32::from(bounds.size.height);
+        let next_pan = if let Some(pos) = cursor
+            && cw > 0.0
+            && ch > 0.0
+        {
+            let cx = f32::from(bounds.origin.x) + cw * 0.5;
+            let cy = f32::from(bounds.origin.y) + ch * 0.5;
+            let dx = f32::from(pos.x) - cx;
+            let dy = f32::from(pos.y) - cy;
+            (
+                dx - (dx - self.zoom.pan.0) * ratio,
+                dy - (dy - self.zoom.pan.1) * ratio,
+            )
+        } else {
+            (self.zoom.pan.0 * ratio, self.zoom.pan.1 * ratio)
+        };
+        self.zoom.scale = new_scale;
+        self.zoom.pan = if cw > 0.0 && ch > 0.0 && base_w > 0.0 && base_h > 0.0 {
+            if new_scale <= 1.0 && old_scale > 1.0 {
+                (0.0, 0.0)
+            } else {
+                clamp_preview_pan(next_pan, cw, ch, base_w, base_h, new_scale)
+            }
+        } else {
+            (0.0, 0.0)
+        };
+        true
+    }
+
+    pub(super) fn rect_for_base(
+        &self,
+        container: Bounds<Pixels>,
+        base_w: f32,
+        base_h: f32,
+    ) -> Option<Bounds<Pixels>> {
+        let cw = f32::from(container.size.width);
+        let ch = f32::from(container.size.height);
+        if cw <= 0.0 || ch <= 0.0 || base_w <= 0.0 || base_h <= 0.0 {
+            return None;
+        }
+        let w = base_w * self.zoom.scale;
+        let h = base_h * self.zoom.scale;
+        let (px_x, px_y) =
+            clamp_preview_pan(self.zoom.pan, cw, ch, base_w, base_h, self.zoom.scale);
+        let x = container.origin.x + px((cw - w) * 0.5 + px_x);
+        let y = container.origin.y + px((ch - h) * 0.5 + px_y);
+        Some(Bounds::new(point(x, y), size(px(w), px(h))))
+    }
+
+    pub(in crate::ui) fn drop_ephemeral_images(&mut self, window: &mut Window) {
+        for item in &self.items {
+            if item.drop_on_close {
+                let _ = window.drop_image(item.image.clone());
+            }
+        }
     }
 }
 
@@ -654,11 +821,11 @@ impl Workspace {
                                         if item.id == preview_id {
                                             active_index = items.len();
                                         }
-                                        items.push(ImagePreviewItem {
-                                            image: render.clone(),
-                                            title: img_meta.name.clone(),
-                                            dimensions: Some((img_meta.width, img_meta.height)),
-                                        });
+                                        items.push(ImagePreviewItem::new(
+                                            render.clone(),
+                                            img_meta.name.clone(),
+                                            Some((img_meta.width, img_meta.height)),
+                                        ));
                                     }
                                 }
                                 if !items.is_empty() {
@@ -910,16 +1077,27 @@ impl Workspace {
             u32::from(intrinsic.width).max(1),
             u32::from(intrinsic.height).max(1),
         ));
-        let scale_factor = window.scale_factor().max(1.0);
-        let logical_w = (img_w.max(1)) as f32 / scale_factor;
-        let logical_h = (img_h.max(1)) as f32 / scale_factor;
-        let fit_scale = (avail_w / logical_w).min(avail_h / logical_h).min(1.0);
-        let draw_w = (logical_w * fit_scale).max(1.0);
-        let draw_h = (logical_h * fit_scale).max(1.0);
+        let (draw_w, draw_h) = if current.fit_stage {
+            let logical_w = (img_w.max(1)) as f32;
+            let logical_h = (img_h.max(1)) as f32;
+            let fit_scale = (avail_w / logical_w).min(avail_h / logical_h).min(2.0);
+            (
+                (logical_w * fit_scale).max(1.0),
+                (logical_h * fit_scale).max(1.0),
+            )
+        } else {
+            let scale_factor = window.scale_factor().max(1.0);
+            let logical_w = (img_w.max(1)) as f32 / scale_factor;
+            let logical_h = (img_h.max(1)) as f32 / scale_factor;
+            let fit_scale = (avail_w / logical_w).min(avail_h / logical_h).min(1.0);
+            (
+                (logical_w * fit_scale).max(1.0),
+                (logical_h * fit_scale).max(1.0),
+            )
+        };
         preview.base_size.set((draw_w, draw_h));
         let stage_local = Bounds::new(point(px(0.), px(0.)), size(px(stage_w), px(stage_h)));
         let img_rect = preview
-            .zoom
             .rect_for_base(stage_local, draw_w, draw_h)
             .unwrap_or_else(|| {
                 Bounds::new(
@@ -932,14 +1110,16 @@ impl Workspace {
         let can_zoom_in = preview.zoom.can_zoom_in();
         let can_zoom_out = preview.zoom.can_zoom_out();
         let is_zoomed = preview.zoom.is_zoomed();
-        let can_pan = preview.zoom.scale > 1.0;
+        let (pan_max_x, pan_max_y) =
+            preview_pan_limits(stage_w, stage_h, draw_w, draw_h, preview.zoom.scale);
+        let can_pan = pan_max_x > 1.0 || pan_max_y > 1.0;
         let is_grabbing = preview.pan_drag.is_some();
         let modal_focus = preview.focus.clone();
         let title_tip = current.title.clone();
         let reset_tip = if total > 1 {
-            "重置缩放 (Ctrl+0) · Ctrl+滚轮缩放，滚轮切换上一张/下一张"
+            "重置视图 (Ctrl+0) · Ctrl+滚轮缩放，滚轮切换上一张/下一张，拖拽可平移"
         } else {
-            "重置缩放 (Ctrl+0) · Ctrl+滚轮缩放，放大后可拖拽平移"
+            "重置视图 (Ctrl+0) · 滚轮缩放，拖拽平移，双击放大/还原"
         };
 
         Some(
@@ -956,13 +1136,14 @@ impl Workspace {
                 .on_scroll(cx.listener(|s, event: &ScrollEvent, w, cx| {
                     cx.stop_propagation();
                     let primary = event.modifiers.control || event.modifiers.platform;
-                    if primary {
-                        if let Some(factor) = file_preview::wheel_zoom_factor(event.delta)
-                            && let Some(preview) = &mut s.image_preview
-                        {
+                    let Some(preview) = &mut s.image_preview else {
+                        return;
+                    };
+                    if primary || preview.items.len() == 1 {
+                        if let Some(factor) = file_preview::wheel_zoom_factor(event.delta) {
                             let bounds = preview.stage_bounds.get();
                             let (base_w, base_h) = preview.base_size.get();
-                            if preview.zoom.zoom_at(
+                            if preview.zoom_at(
                                 factor,
                                 Some(event.position),
                                 bounds,
@@ -974,42 +1155,50 @@ impl Workspace {
                         }
                         return;
                     }
+                    let step = preview.wheel.feed(
+                        event.delta,
+                        event.touch_phase,
+                        std::time::Instant::now(),
+                    );
+                    if step != 0 {
+                        s.click(Click::StepImagePreview(step), w, cx);
+                    }
+                }))
+                .on_mouse_move(cx.listener(|s, event: &MouseMoveEvent, _, cx| {
                     let Some(preview) = &mut s.image_preview else {
                         return;
                     };
-                    if preview.items.len() > 1 {
-                        let step = preview.wheel.feed(
-                            event.delta,
-                            event.touch_phase,
-                            std::time::Instant::now(),
-                        );
-                        if step != 0 {
-                            s.click(Click::StepImagePreview(step), w, cx);
-                        }
-                    } else if preview.zoom.scale > 1.0 {
-                        let (dx, dy) = match event.delta {
-                            ScrollDelta::Lines(lines) => (lines.x * 40.0, lines.y * 40.0),
-                            ScrollDelta::Pixels(pixels) => {
-                                (f32::from(pixels.x), f32::from(pixels.y))
-                            }
-                        };
-                        let (px_x, px_y) = if event.modifiers.shift {
-                            (if dy != 0.0 { dy } else { dx }, 0.0)
-                        } else {
-                            (dx, dy)
-                        };
-                        let bounds = preview.stage_bounds.get();
-                        let (base_w, base_h) = preview.base_size.get();
-                        if preview.zoom.set_pan_clamped(
-                            (preview.zoom.pan.0 + px_x, preview.zoom.pan.1 + px_y),
-                            bounds,
-                            base_w,
-                            base_h,
-                        ) {
-                            cx.notify();
-                        }
+                    let Some((start_pos, start_pan)) = preview.pan_drag else {
+                        return;
+                    };
+                    if event.pressed_button != Some(MouseButton::Left) {
+                        preview.pan_drag = None;
+                        cx.notify();
+                        return;
+                    }
+                    let dx = f32::from(event.position.x - start_pos.x);
+                    let dy = f32::from(event.position.y - start_pos.y);
+                    let bounds = preview.stage_bounds.get();
+                    let (bw, bh) = preview.base_size.get();
+                    if preview.set_pan_clamped(
+                        (start_pan.0 + dx, start_pan.1 + dy),
+                        bounds,
+                        bw,
+                        bh,
+                    ) {
+                        cx.notify();
                     }
                 }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|s, _, _, cx| {
+                        if let Some(preview) = &mut s.image_preview
+                            && preview.pan_drag.take().is_some()
+                        {
+                            cx.notify();
+                        }
+                    }),
+                )
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|s, _, w, cx| {
@@ -1042,7 +1231,7 @@ impl Workspace {
                             let bounds = preview.stage_bounds.get();
                             let (base_w, base_h) = preview.base_size.get();
                             if no_alt && (k.key == "=" || k.key == "+") {
-                                if preview.zoom.zoom_at(
+                                if preview.zoom_at(
                                     file_preview::ZOOM_STEP_FACTOR,
                                     None,
                                     bounds,
@@ -1053,7 +1242,7 @@ impl Workspace {
                                 }
                                 cx.stop_propagation();
                             } else if no_alt && k.key == "-" {
-                                if preview.zoom.zoom_at(
+                                if preview.zoom_at(
                                     1.0 / file_preview::ZOOM_STEP_FACTOR,
                                     None,
                                     bounds,
@@ -1070,27 +1259,7 @@ impl Workspace {
                                 }
                                 cx.stop_propagation();
                             } else if !primary && no_alt {
-                                if preview.zoom.scale > 1.0 {
-                                    let step = 72.0;
-                                    let delta = match k.key.as_str() {
-                                        "up" => Some((0.0, step)),
-                                        "down" => Some((0.0, -step)),
-                                        "left" => Some((step, 0.0)),
-                                        "right" => Some((-step, 0.0)),
-                                        _ => None,
-                                    };
-                                    if let Some((dx, dy)) = delta {
-                                        if preview.zoom.set_pan_clamped(
-                                            (preview.zoom.pan.0 + dx, preview.zoom.pan.1 + dy),
-                                            bounds,
-                                            base_w,
-                                            base_h,
-                                        ) {
-                                            cx.notify();
-                                        }
-                                        cx.stop_propagation();
-                                    }
-                                } else if preview.items.len() > 1 {
+                                if preview.items.len() > 1 && preview.zoom.scale <= 1.0 {
                                     match k.key.as_str() {
                                         "left" => {
                                             s.click(Click::StepImagePreview(-1), w, cx);
@@ -1101,6 +1270,26 @@ impl Workspace {
                                             cx.stop_propagation();
                                         }
                                         _ => {}
+                                    }
+                                } else {
+                                    let step = 72.0;
+                                    let delta = match k.key.as_str() {
+                                        "up" => Some((0.0, step)),
+                                        "down" => Some((0.0, -step)),
+                                        "left" => Some((step, 0.0)),
+                                        "right" => Some((-step, 0.0)),
+                                        _ => None,
+                                    };
+                                    if let Some((dx, dy)) = delta {
+                                        if preview.set_pan_clamped(
+                                            (preview.zoom.pan.0 + dx, preview.zoom.pan.1 + dy),
+                                            bounds,
+                                            base_w,
+                                            base_h,
+                                        ) {
+                                            cx.notify();
+                                        }
+                                        cx.stop_propagation();
                                     }
                                 }
                             }
@@ -1169,7 +1358,11 @@ impl Workspace {
                                                         .rounded_full()
                                                         .disabled(!can_zoom_out)
                                                         .accessibility_label("缩小")
-                                                        .tooltip("缩小 (Ctrl+- / Ctrl+滚轮)")
+                                                        .tooltip(if total > 1 {
+                                                            "缩小 (- / Ctrl+滚轮)"
+                                                        } else {
+                                                            "缩小 (- / 滚轮)"
+                                                        })
                                                         .on_click(cx.listener(|s, _, _, cx| {
                                                             if let Some(preview) =
                                                                 &mut s.image_preview
@@ -1178,7 +1371,7 @@ impl Workspace {
                                                                     preview.stage_bounds.get();
                                                                 let (bw, bh) =
                                                                     preview.base_size.get();
-                                                                if preview.zoom.zoom_at(
+                                                                if preview.zoom_at(
                                                                     1.0 / file_preview::ZOOM_STEP_FACTOR,
                                                                     None,
                                                                     bounds,
@@ -1220,7 +1413,11 @@ impl Workspace {
                                                         .rounded_full()
                                                         .disabled(!can_zoom_in)
                                                         .accessibility_label("放大")
-                                                        .tooltip("放大 (Ctrl++ / Ctrl+滚轮)")
+                                                        .tooltip(if total > 1 {
+                                                            "放大 (+ / Ctrl+滚轮)"
+                                                        } else {
+                                                            "放大 (+ / 滚轮)"
+                                                        })
                                                         .on_click(cx.listener(|s, _, _, cx| {
                                                             if let Some(preview) =
                                                                 &mut s.image_preview
@@ -1229,7 +1426,7 @@ impl Workspace {
                                                                     preview.stage_bounds.get();
                                                                 let (bw, bh) =
                                                                     preview.base_size.get();
-                                                                if preview.zoom.zoom_at(
+                                                                if preview.zoom_at(
                                                                     file_preview::ZOOM_STEP_FACTOR,
                                                                     None,
                                                                     bounds,
@@ -1341,7 +1538,7 @@ impl Workspace {
                                             if preview.zoom.is_zoomed() {
                                                 preview.reset_view();
                                             } else {
-                                                preview.zoom.zoom_at(
+                                                preview.zoom_at(
                                                     2.0,
                                                     Some(event.position),
                                                     bounds,
@@ -1352,44 +1549,18 @@ impl Workspace {
                                             cx.notify();
                                             return;
                                         }
-                                        if preview.zoom.scale > 1.0 {
+                                        let bounds = preview.stage_bounds.get();
+                                        let (bw, bh) = preview.base_size.get();
+                                        let (mx, my) = preview_pan_limits(
+                                            f32::from(bounds.size.width),
+                                            f32::from(bounds.size.height),
+                                            bw,
+                                            bh,
+                                            preview.zoom.scale,
+                                        );
+                                        if mx > 1.0 || my > 1.0 {
                                             preview.pan_drag =
                                                 Some((event.position, preview.zoom.pan));
-                                            cx.notify();
-                                        }
-                                    }),
-                                )
-                                .on_mouse_move(cx.listener(|s, event: &MouseMoveEvent, _, cx| {
-                                    let Some(preview) = &mut s.image_preview else {
-                                        return;
-                                    };
-                                    let Some((start_pos, start_pan)) = preview.pan_drag else {
-                                        return;
-                                    };
-                                    if event.pressed_button != Some(MouseButton::Left) {
-                                        preview.pan_drag = None;
-                                        cx.notify();
-                                        return;
-                                    }
-                                    let dx = f32::from(event.position.x - start_pos.x);
-                                    let dy = f32::from(event.position.y - start_pos.y);
-                                    let bounds = preview.stage_bounds.get();
-                                    let (bw, bh) = preview.base_size.get();
-                                    if preview.zoom.set_pan_clamped(
-                                        (start_pan.0 + dx, start_pan.1 + dy),
-                                        bounds,
-                                        bw,
-                                        bh,
-                                    ) {
-                                        cx.notify();
-                                    }
-                                }))
-                                .on_mouse_up(
-                                    MouseButton::Left,
-                                    cx.listener(|s, _, _, cx| {
-                                        if let Some(preview) = &mut s.image_preview
-                                            && preview.pan_drag.take().is_some()
-                                        {
                                             cx.notify();
                                         }
                                     }),
@@ -1694,5 +1865,167 @@ mod tests {
                 vec![(10, 6), (14, 8), (16, 10), (18, 12), (20, 14), (22, 16)]
             );
         });
+    }
+
+    #[test]
+    fn image_preview_zoom_and_drag_pan_clamp_cleanly() {
+        use super::{Arc, Frame, ImagePreview, ImagePreviewItem, RenderImage, preview_pan_limits};
+        use gpui::{Bounds, point, px, size};
+
+        let img = Arc::new(RenderImage::new([Frame::new(
+            image::RgbaImage::from_pixel(200, 100, Rgba([20, 40, 80, 255])),
+        )]));
+        let mut preview = ImagePreview::new(
+            vec![
+                ImagePreviewItem::new(img, "Mermaid 流程图", Some((800, 400))).with_fit_stage(true),
+            ],
+            0,
+        );
+        let stage = Bounds::new(point(px(0.), px(0.)), size(px(1000.), px(600.)));
+
+        // At 100% with an 800x400 diagram inside a 1000x600 stage, dragging is
+        // allowed within the stage bounds (100px horizontal, 100px vertical).
+        assert_eq!(
+            preview_pan_limits(1000., 600., 800., 400., 1.0),
+            (100., 100.)
+        );
+        assert!(preview.set_pan_clamped((60., -40.), stage, 800., 400.));
+        assert_eq!(preview.zoom.pan, (60., -40.));
+        assert!(preview.set_pan_clamped((500., -500.), stage, 800., 400.));
+        assert_eq!(preview.zoom.pan, (100., -100.));
+
+        // Zooming in 2x (1600x800) expands pan range to both edges plus 32px margin.
+        assert!(preview.zoom_at(2.0, None, stage, 800., 400.));
+        assert_eq!(preview.zoom.percent(), 200);
+        let (mx, my) = preview_pan_limits(1000., 600., 800., 400., 2.0);
+        assert_eq!((mx, my), (332., 132.));
+        assert!(preview.set_pan_clamped((999., -999.), stage, 800., 400.));
+        assert_eq!(preview.zoom.pan, (332., -132.));
+
+        // Zooming back to 100% re-centers cleanly.
+        assert!(preview.zoom_at(0.5, None, stage, 800., 400.));
+        assert_eq!(preview.zoom.percent(), 100);
+        assert_eq!(preview.zoom.pan, (0., 0.));
+
+        // Zooming out below 100% still clamps cleanly within stage bounds.
+        assert!(preview.zoom_at(0.5, None, stage, 800., 400.));
+        assert_eq!(preview.zoom.percent(), 50);
+        assert!(preview.set_pan_clamped((200., 150.), stage, 800., 400.));
+        assert_eq!(preview.zoom.pan, (200., 150.));
+    }
+
+    #[gpui::test]
+    fn image_preview_modal_supports_wheel_zoom_and_mouse_drag(cx: &mut gpui::TestAppContext) {
+        use super::{Arc, Click, Frame, ImagePreview, ImagePreviewItem, RenderImage};
+        use gpui::{
+            Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScrollDelta,
+            ScrollEvent, TouchPhase, point, px,
+        };
+
+        cx.update(|cx| {
+            gpui::init(cx);
+            crate::ui::init(cx);
+        });
+        let root = tempfile::tempdir().unwrap();
+        let unavailable_dir = root.path().join("no-backend");
+        std::fs::write(&unavailable_dir, []).unwrap();
+        let (workspace, cx) = cx.add_window_view(|w, cx| {
+            let mut workspace = Workspace::new(unavailable_dir, w, cx);
+            workspace.error = None;
+            workspace
+        });
+
+        let img = Arc::new(RenderImage::new([Frame::new(
+            image::RgbaImage::from_pixel(1200, 600, Rgba([30, 50, 90, 255])),
+        )]));
+        workspace.update_in(cx, |ws, w, cx| {
+            ws.click(
+                Click::OpenImagePreview(ImagePreview::new(
+                    vec![
+                        ImagePreviewItem::new(img, "Mermaid 流程图", Some((900, 450)))
+                            .with_fit_stage(true)
+                            .with_drop_on_close(true),
+                    ],
+                    0,
+                )),
+                w,
+                cx,
+            );
+        });
+        cx.update(|w, cx| w.draw(cx).clear(cx));
+
+        let center = workspace.read_with(cx, |ws, _| {
+            let bounds = ws.image_preview.as_ref().unwrap().stage_bounds.get();
+            bounds.center()
+        });
+
+        // Plain mouse wheel zooms in on a single-diagram preview without requiring Ctrl.
+        cx.simulate_event(ScrollEvent {
+            position: center,
+            delta: ScrollDelta::Lines(point(0.0, 3.0)),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Moved,
+            ..Default::default()
+        });
+        cx.simulate_event(ScrollEvent {
+            position: center,
+            delta: ScrollDelta::Lines(point(0.0, 3.0)),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Moved,
+            ..Default::default()
+        });
+        cx.update(|w, cx| w.draw(cx).clear(cx));
+
+        let zoomed_scale =
+            workspace.read_with(cx, |ws, _| ws.image_preview.as_ref().unwrap().zoom.scale);
+        assert!(
+            zoomed_scale > 1.3,
+            "wheel should zoom in, got {zoomed_scale}"
+        );
+
+        // Left-button drag pans the zoomed diagram smoothly.
+        cx.simulate_event(MouseDownEvent {
+            position: center,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+            first_mouse: false,
+        });
+        cx.simulate_event(MouseMoveEvent {
+            position: center + point(px(80.), px(-40.)),
+            pressed_button: Some(MouseButton::Left),
+            modifiers: Modifiers::default(),
+        });
+        cx.simulate_event(MouseUpEvent {
+            position: center + point(px(80.), px(-40.)),
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+        });
+        cx.update(|w, cx| w.draw(cx).clear(cx));
+
+        let pan = workspace.read_with(cx, |ws, _| ws.image_preview.as_ref().unwrap().zoom.pan);
+        assert!(
+            pan.0 > 10.0,
+            "dragging right should shift diagram pan right, got {pan:?}"
+        );
+
+        // Scrolling down zooms back out cleanly.
+        for _ in 0..4 {
+            cx.simulate_event(ScrollEvent {
+                position: center,
+                delta: ScrollDelta::Lines(point(0.0, -3.0)),
+                modifiers: Modifiers::default(),
+                touch_phase: TouchPhase::Moved,
+                ..Default::default()
+            });
+        }
+        cx.update(|w, cx| w.draw(cx).clear(cx));
+        let shrunk_scale =
+            workspace.read_with(cx, |ws, _| ws.image_preview.as_ref().unwrap().zoom.scale);
+        assert!(
+            shrunk_scale < 1.0,
+            "scrolling down should zoom out below 100%, got {shrunk_scale}"
+        );
     }
 }

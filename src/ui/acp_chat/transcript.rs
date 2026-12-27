@@ -1900,14 +1900,11 @@ impl Workspace {
                                     .enumerate()
                                     .map(|(i, render)| {
                                         let sz = render.size(0);
-                                        ImagePreviewItem {
-                                            image: render.clone(),
-                                            title: format!("图片 {}", i + 1),
-                                            dimensions: Some((
-                                                u32::from(sz.width),
-                                                u32::from(sz.height),
-                                            )),
-                                        }
+                                        ImagePreviewItem::new(
+                                            render.clone(),
+                                            format!("图片 {}", i + 1),
+                                            Some((u32::from(sz.width), u32::from(sz.height))),
+                                        )
                                     })
                                     .collect();
                                 s.click(

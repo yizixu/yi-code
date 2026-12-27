@@ -369,6 +369,10 @@ pub(super) struct OpenPreview(pub PathBuf);
 
 impl EventEmitter<OpenPreview> for FilePreview {}
 
+pub(super) struct OpenImagePreview(pub acp_chat::ImagePreview);
+
+impl EventEmitter<OpenImagePreview> for FilePreview {}
+
 pub(super) struct AnnotateSelection {
     pub(super) context: ContextAttachment,
     pub(super) comment: String,
@@ -666,6 +670,13 @@ impl FilePreview {
         let base_url = Url::from_file_path(dunce::simplified(&self.path)).ok();
         let image_dir = self.path.parent().map(Path::to_path_buf);
         let preview = cx.weak_entity();
+        let image_preview_target = preview.clone();
+        let on_image_preview: super::markdown_image::PreviewCallback =
+            Arc::new(move |modal, _, cx| {
+                let _ = image_preview_target.update(cx, |_, cx| {
+                    cx.emit(OpenImagePreview(modal));
+                });
+            });
         div()
             .id("markdown-preview")
             .role(Role::Document)
@@ -713,7 +724,7 @@ impl FilePreview {
                             }
                         }),
                     image_dir,
-                    None,
+                    Some(on_image_preview),
                 ),
                 cx,
             ))

@@ -1,5 +1,5 @@
 use super::{
-    file_preview::{AnnotateSelection, FilePreview, OpenPreview},
+    file_preview::{AnnotateSelection, FilePreview, OpenImagePreview, OpenPreview},
     *,
 };
 use crate::{attachment::ContextAttachment, file_preview};
@@ -49,6 +49,7 @@ struct FilePreviewTabReveal {
 
 pub(super) enum FileTreeEvent {
     ToggleExpand,
+    OpenImagePreview(acp_chat::ImagePreview),
     AnnotateSelection {
         preview: WeakEntity<FilePreview>,
         context: ContextAttachment,
@@ -242,6 +243,10 @@ impl FileTree {
         cx.observe(&preview, |_, _, cx| cx.notify()).detach();
         cx.subscribe(&preview, |tree, _, OpenPreview(path), cx| {
             tree.open_preview(path.as_path().into(), None, cx);
+        })
+        .detach();
+        cx.subscribe(&preview, |_, _, OpenImagePreview(modal), cx| {
+            cx.emit(FileTreeEvent::OpenImagePreview(modal.clone()));
         })
         .detach();
         cx.subscribe(&preview, |_, preview, event: &AnnotateSelection, cx| {

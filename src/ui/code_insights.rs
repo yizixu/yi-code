@@ -271,6 +271,9 @@ impl Workspace {
                 file_tree::FileTreeEvent::ToggleExpand => {
                     s.click(Click::ToggleRightSidebarExpand, w, cx);
                 }
+                file_tree::FileTreeEvent::OpenImagePreview(preview) => {
+                    s.click(Click::OpenImagePreview(preview.clone()), w, cx);
+                }
                 file_tree::FileTreeEvent::AnnotateSelection {
                     preview,
                     context,

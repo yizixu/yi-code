@@ -1,13 +1,20 @@
+use super::acp_chat::{ImagePreview, ImagePreviewItem};
+use super::markdown_image::PreviewCallback;
 use gpui::{
-    component::text::{MarkdownExtensions, MarkdownNode, MarkdownParseContext, markdown_ast::Node},
+    component::{
+        text::{
+            MarkdownExtensions, MarkdownNode, MarkdownParseContext, TextView, markdown_ast::Node,
+        },
+        tooltip::Tooltip,
+    },
     prelude::*,
     *,
 };
-use mermaid_rs_renderer::{
-    DiagramKind, Graph, LayoutConfig, Theme, compute_layout, parse_mermaid, render_svg,
-};
+use mermaid_svg::{Diagram, Theme, parse as parse_mermaid, render_diagram_with};
 use std::{
-    collections::{HashMap, HashSet},
+    borrow::Cow,
+    collections::{HashMap, HashSet, hash_map::DefaultHasher},
+    hash::{Hash as _, Hasher as _},
     sync::{
         Arc, LazyLock, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -26,7 +33,15 @@ static CACHE_TICK: AtomicU64 = AtomicU64::new(1);
 pub(super) fn register(extensions: MarkdownExtensions) -> MarkdownExtensions {
     extensions
         .block_parser(parse_diagram_block)
-        .block_renderer(DIAGRAM_NODE_NAME, render_diagram_block)
+        .block_renderer(DIAGRAM_NODE_NAME, |node, window, cx| {
+            render_diagram_block(node, None, window, cx)
+        })
+}
+
+pub(super) fn attach_text_view(view: TextView, on_preview: Option<PreviewCallback>) -> TextView {
+    view.markdown_block_renderer(DIAGRAM_NODE_NAME, move |node, window, cx| {
+        render_diagram_block(node, on_preview.clone(), window, cx)
+    })
 }
 
 /// Pre-renders fenced Mermaid/flowchart blocks from a Markdown message into `RENDER_CACHE`
@@ -79,12 +94,15 @@ pub(super) fn prewarm_markdown(text: &str, dark: bool) {
 
 struct DiagramSource {
     mermaid: String,
+    offset: usize,
 }
 
 struct RenderedDiagram {
     image: Arc<RenderImage>,
     width: f32,
     height: f32,
+    svg: String,
+    title: &'static str,
 }
 
 #[derive(Clone, Hash, PartialEq, Eq)]
@@ -180,7 +198,7 @@ fn parse_diagram_block(node: &Node, cx: &MarkdownParseContext<'_>) -> Option<Mar
     let mermaid = normalize_diagram_source(lang, &code.value)?;
     // Validate syntax so invalid blocks stay as normal code blocks.
     let parsed = parse_mermaid(&mermaid).ok()?;
-    if !graph_has_content(&parsed.graph) {
+    if !diagram_has_content(&parsed) {
         return None;
     }
     // When running inside TextViewState's background parser thread, rasterize right away
@@ -192,21 +210,28 @@ fn parse_diagram_block(node: &Node, cx: &MarkdownParseContext<'_>) -> Option<Mar
         let dark = LAST_DARK_THEME.load(Ordering::Relaxed);
         let _ = render_mermaid_image(&mermaid, dark);
     }
-    Some(MarkdownNode::new(DIAGRAM_NODE_NAME, DiagramSource { mermaid }).text(source.to_owned()))
+    let offset = node.position().map(|pos| pos.start.offset).unwrap_or(0);
+    Some(
+        MarkdownNode::new(DIAGRAM_NODE_NAME, DiagramSource { mermaid, offset })
+            .text(source.to_owned()),
+    )
 }
 
-fn graph_has_content(graph: &Graph) -> bool {
-    match graph.kind {
-        DiagramKind::Flowchart | DiagramKind::Class | DiagramKind::State | DiagramKind::Er => {
-            !graph.nodes.is_empty() || !graph.edges.is_empty() || !graph.subgraphs.is_empty()
+fn diagram_has_content(diagram: &Diagram) -> bool {
+    match diagram {
+        Diagram::Flowchart(f) => {
+            !f.nodes.is_empty() || !f.edges.is_empty() || !f.subgraphs.is_empty()
         }
-        DiagramKind::Sequence => {
-            !graph.sequence_participants.is_empty()
-                || !graph.edges.is_empty()
-                || !graph.sequence_notes.is_empty()
+        Diagram::Sequence(s) => !s.participants.is_empty() || !s.items.is_empty(),
+        Diagram::Class(c) => {
+            !c.classes.is_empty() || !c.relations.is_empty() || !c.namespaces.is_empty()
         }
-        DiagramKind::Pie => !graph.pie_slices.is_empty(),
-        DiagramKind::Gantt => !graph.gantt_tasks.is_empty(),
+        Diagram::State(s) => {
+            !s.states.is_empty() || !s.transitions.is_empty() || !s.composites.is_empty()
+        }
+        Diagram::Er(e) => !e.entities.is_empty() || !e.relations.is_empty(),
+        Diagram::Pie(p) => !p.entries.is_empty(),
+        Diagram::Gantt(g) => g.sections.iter().any(|s| !s.tasks.is_empty()),
         _ => true,
     }
 }
@@ -358,60 +383,102 @@ fn escape_mermaid_label(raw: &str) -> String {
 }
 
 fn diagram_theme(dark: bool) -> Theme {
-    let mut theme = Theme::modern();
-    theme.font_family = "\"Microsoft YaHei\", \"Segoe UI\", sans-serif".to_owned();
-    theme.font_size = 14.0;
-    theme.background = "transparent".to_owned();
-    if dark {
-        theme.primary_color = "#1E293B".to_owned();
-        theme.primary_border_color = "#818CF8".to_owned();
-        theme.primary_text_color = "#F1F5F9".to_owned();
-        theme.text_color = "#E2E8F0".to_owned();
-        theme.line_color = "#94A3B8".to_owned();
-        theme.secondary_color = "#172033".to_owned();
-        theme.tertiary_color = "#1E293B".to_owned();
-        theme.edge_label_background = "#0F172A".to_owned();
-        theme.cluster_background = "#162032".to_owned();
-        theme.cluster_border = "#475569".to_owned();
-        theme.sequence_actor_fill = "#1E293B".to_owned();
-        theme.sequence_actor_border = "#64748B".to_owned();
-        theme.sequence_actor_line = "#64748B".to_owned();
-        theme.sequence_note_fill = "#2D2A1E".to_owned();
-        theme.sequence_note_border = "#A16207".to_owned();
-        theme.sequence_activation_fill = "#334155".to_owned();
-        theme.sequence_activation_border = "#64748B".to_owned();
+    let mut theme = if dark {
+        Theme::dark()
     } else {
-        theme.primary_color = "#EEF2FF".to_owned();
-        theme.primary_border_color = "#6366F1".to_owned();
-        theme.primary_text_color = "#1E293B".to_owned();
-        theme.text_color = "#1E293B".to_owned();
-        theme.line_color = "#475569".to_owned();
-        theme.secondary_color = "#F1F5F9".to_owned();
-        theme.tertiary_color = "#F8FAFC".to_owned();
-        theme.edge_label_background = "#FFFFFF".to_owned();
-        theme.cluster_background = "#F8FAFC".to_owned();
-        theme.cluster_border = "#CBD5E1".to_owned();
+        Theme::default_theme()
+    };
+    theme.font_family =
+        Cow::Borrowed("\"Microsoft YaHei\", \"PingFang SC\", \"Segoe UI\", sans-serif");
+    theme.font_size = 14.0;
+    theme.bg = Cow::Borrowed("transparent");
+    theme.responsive = false;
+    if dark {
+        theme.fg = Cow::Borrowed("#F1F5F9");
+        theme.fg_muted = Cow::Borrowed("#CBD5E1");
+        theme.flow_node_fill = Cow::Borrowed("#1E293B");
+        theme.flow_node_stroke = Cow::Borrowed("#818CF8");
+        theme.flow_edge_stroke = Cow::Borrowed("#94A3B8");
+        theme.flow_label_bg = Cow::Borrowed("#0F172A");
+        theme.flow_cluster_fill = Cow::Borrowed("#162032");
+        theme.flow_cluster_stroke = Cow::Borrowed("#475569");
+        theme.actor_fill = Cow::Borrowed("#1E293B");
+        theme.actor_stroke = Cow::Borrowed("#818CF8");
+        theme.lifeline = Cow::Borrowed("#64748B");
+        theme.arrow_stroke = Cow::Borrowed("#94A3B8");
+        theme.note_fill = Cow::Borrowed("#2D2A1E");
+        theme.note_stroke = Cow::Borrowed("#A16207");
+        theme.activation_fill = Cow::Borrowed("#334155");
+        theme.activation_stroke = Cow::Borrowed("#64748B");
+        theme.frame_label_fill = Cow::Borrowed("#1E293B");
+    } else {
+        theme.fg = Cow::Borrowed("#1E293B");
+        theme.fg_muted = Cow::Borrowed("#475569");
+        theme.flow_node_fill = Cow::Borrowed("#EEF2FF");
+        theme.flow_node_stroke = Cow::Borrowed("#6366F1");
+        theme.flow_edge_stroke = Cow::Borrowed("#475569");
+        theme.flow_label_bg = Cow::Borrowed("#FFFFFF");
+        theme.flow_cluster_fill = Cow::Borrowed("#F8FAFC");
+        theme.flow_cluster_stroke = Cow::Borrowed("#CBD5E1");
+        theme.actor_fill = Cow::Borrowed("#EEF2FF");
+        theme.actor_stroke = Cow::Borrowed("#6366F1");
+        theme.lifeline = Cow::Borrowed("#94A3B8");
+        theme.arrow_stroke = Cow::Borrowed("#475569");
+        theme.activation_fill = Cow::Borrowed("#E2E8F0");
+        theme.activation_stroke = Cow::Borrowed("#64748B");
+        theme.frame_label_fill = Cow::Borrowed("#EEF2FF");
     }
     theme
 }
 
+fn diagram_kind_title(diagram: &Diagram) -> &'static str {
+    match diagram {
+        Diagram::Flowchart(_) => "Mermaid 流程图",
+        Diagram::Sequence(_) => "Mermaid 时序图",
+        Diagram::Class(_) => "Mermaid 类图",
+        Diagram::State(_) => "Mermaid 状态图",
+        Diagram::Er(_) => "Mermaid ER 图",
+        Diagram::Pie(_) => "Mermaid 饼图",
+        Diagram::Gantt(_) => "Mermaid 甘特图",
+        Diagram::Mindmap(_) => "Mermaid 思维导图",
+        Diagram::GitGraph(_) => "Mermaid Git 图",
+        Diagram::Timeline(_) => "Mermaid 时间线",
+        Diagram::Architecture(_) => "Mermaid 架构图",
+        Diagram::C4(_) => "Mermaid C4 图",
+        _ => "Mermaid 图表",
+    }
+}
+
 fn render_mermaid_uncached(mermaid: &str, dark: bool) -> Option<Arc<RenderedDiagram>> {
     std::panic::catch_unwind(|| {
-        let parsed = parse_mermaid(mermaid).ok()?;
+        let diagram = parse_mermaid(mermaid).ok()?;
+        if !diagram_has_content(&diagram) {
+            return None;
+        }
+        let title = diagram_kind_title(&diagram);
         let theme = diagram_theme(dark);
-        let config = LayoutConfig::default();
-        let layout = compute_layout(&parsed.graph, &theme, &config);
-        let svg = render_svg(&layout, &theme, &config);
+        let svg = render_diagram_with(&diagram, &theme).ok()?;
         let (image, width, height) =
             crate::file_preview::render_svg_sized(svg.as_bytes(), 2.0).ok()?;
         Some(Arc::new(RenderedDiagram {
             image,
             width,
             height,
+            svg,
+            title,
         }))
     })
     .ok()
     .flatten()
+}
+
+fn render_preview_image(rendered: &RenderedDiagram) -> (Arc<RenderImage>, bool) {
+    // Rasterize a high-resolution copy (up to 4x, capped at IMAGE_EDGE = 3072) so
+    // zooming into dense diagrams in the preview modal stays crisp.
+    match crate::file_preview::render_svg_sized(rendered.svg.as_bytes(), 4.0) {
+        Ok((image, _, _)) => (image, true),
+        Err(_) => (rendered.image.clone(), false),
+    }
 }
 
 fn next_cache_tick() -> u64 {
@@ -460,11 +527,16 @@ fn render_mermaid_image(mermaid: &str, dark: bool) -> Option<Arc<RenderedDiagram
     rendered
 }
 
-fn render_diagram_block(node: &MarkdownNode, _: &mut Window, cx: &mut App) -> AnyElement {
+fn render_diagram_block(
+    node: &MarkdownNode,
+    on_preview: Option<PreviewCallback>,
+    _: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
     let Some(source) = node.data::<DiagramSource>() else {
         return node.as_text().to_owned().into_any_element();
     };
-    let (dark, card_bg, border_color, muted_fg) =
+    let (dark, card_bg, border_color, hover_border, muted_fg) =
         if let Some(theme) = cx.try_global::<gpui::component::theme::Theme>() {
             let dark = theme.is_dark();
             LAST_DARK_THEME.store(dark, Ordering::Relaxed);
@@ -473,12 +545,19 @@ fn render_diagram_block(node: &MarkdownNode, _: &mut Window, cx: &mut App) -> An
             } else {
                 theme.secondary.opacity(0.55)
             };
-            (dark, card_bg, theme.border, theme.muted_foreground)
+            (
+                dark,
+                card_bg,
+                theme.border,
+                theme.ring,
+                theme.muted_foreground,
+            )
         } else {
             (
                 false,
                 hsla(0., 0., 0.96, 0.55),
                 hsla(0., 0., 0.85, 1.),
+                hsla(0.6, 0.7, 0.55, 1.),
                 hsla(0., 0., 0.45, 1.),
             )
         };
@@ -509,24 +588,64 @@ fn render_diagram_block(node: &MarkdownNode, _: &mut Window, cx: &mut App) -> An
         Some(CacheEntry::Ready {
             diagram: Some(rendered),
             ..
-        }) => div()
-            .w_full()
-            .my_2()
-            .p_3()
-            .rounded(px(10.))
-            .bg(card_bg)
-            .border_1()
-            .border_color(border_color)
-            .flex()
-            .justify_center()
-            .overflow_hidden()
-            .child(
-                img(rendered.image.clone())
-                    .w(px(rendered.width))
-                    .max_w_full()
-                    .aspect_ratio(rendered.width / rendered.height),
-            )
-            .into_any_element(),
+        }) => {
+            let mut hasher = DefaultHasher::new();
+            source.mermaid.hash(&mut hasher);
+            let id = SharedString::from(format!(
+                "mermaid-diagram-{}-{:016x}",
+                source.offset,
+                hasher.finish()
+            ));
+            let mut card = div()
+                .id(id)
+                .w_full()
+                .my_2()
+                .p_3()
+                .rounded(px(10.))
+                .bg(card_bg)
+                .border_1()
+                .border_color(border_color)
+                .flex()
+                .justify_center()
+                .overflow_hidden()
+                .child(
+                    img(rendered.image.clone())
+                        .w(px(rendered.width))
+                        .max_w_full()
+                        .aspect_ratio((rendered.width / rendered.height).max(0.01))
+                        .object_fit(ObjectFit::Contain),
+                );
+            if let Some(preview_cb) = on_preview {
+                let preview_rendered = rendered.clone();
+                card = card
+                    .cursor_pointer()
+                    .hover(move |s| s.border_color(hover_border))
+                    .tooltip(|w, cx| Tooltip::new("点击放大查看图表").build(w, cx))
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        gpui::base::TextSelection::end(window, cx);
+                        cx.stop_propagation();
+                    })
+                    .on_click(move |_, window, cx| {
+                        gpui::base::TextSelection::end(window, cx);
+                        cx.stop_propagation();
+                        let (image, drop_on_close) = render_preview_image(&preview_rendered);
+                        let dims = Some((
+                            preview_rendered.width.round().max(1.0) as u32,
+                            preview_rendered.height.round().max(1.0) as u32,
+                        ));
+                        let preview = ImagePreview::new(
+                            vec![
+                                ImagePreviewItem::new(image, preview_rendered.title, dims)
+                                    .with_fit_stage(true)
+                                    .with_drop_on_close(drop_on_close),
+                            ],
+                            0,
+                        );
+                        preview_cb(preview, window, cx);
+                    });
+            }
+            card.into_any_element()
+        }
         Some(CacheEntry::Ready { diagram: None, .. }) => {
             node.as_text().to_owned().into_any_element()
         }
@@ -667,5 +786,92 @@ mod tests {
         visual.update(|window, cx| {
             let _ = window.draw(cx);
         });
+    }
+
+    #[gpui::test]
+    fn clicking_diagram_opens_high_res_preview_without_selecting_text(cx: &mut TestAppContext) {
+        use crate::ui::acp_chat::ImagePreviewItem;
+        use gpui::{
+            Entity, Modifiers, MouseMoveEvent,
+            base::{TextSelection, TextSelectionLayer},
+            component::text::{TextView, TextViewState},
+            point,
+        };
+        use std::sync::Mutex;
+
+        cx.update(gpui::init);
+        let src = "flowchart LR\n    A[客户端] --> B[独立引擎]\n    B --> C[会话运行时]";
+        // Pre-populate cache so first paint renders the diagram card immediately.
+        let inline_rendered = render_mermaid_image(src, false).expect("diagram should render");
+        let md = format!("上文说明\n\n```mermaid\n{src}\n```\n\n下文内容不应被选中");
+
+        let captured: Arc<Mutex<Option<Vec<ImagePreviewItem>>>> = Arc::new(Mutex::new(None));
+        let captured_cb = captured.clone();
+
+        struct DiagramClickView {
+            state: Entity<TextViewState>,
+            captured: Arc<Mutex<Option<Vec<ImagePreviewItem>>>>,
+        }
+
+        impl Render for DiagramClickView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let captured = self.captured.clone();
+                div()
+                    .w(px(520.))
+                    .h(px(640.))
+                    .child(TextSelectionLayer)
+                    .child(crate::ui::markdown_image::attach_text_view(
+                        TextView::new(&self.state)
+                            .markdown_extensions(extensions())
+                            .selectable(true),
+                        None,
+                        Some(Arc::new(move |preview, _, _| {
+                            *captured.lock().unwrap() = Some(preview.items);
+                        })),
+                    ))
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(move |_, cx| {
+            let state = cx.new(|cx| TextViewState::markdown(&md, cx));
+            DiagramClickView {
+                state,
+                captured: captured_cb,
+            }
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+
+        // Click on the rendered Mermaid diagram card below the opening paragraph.
+        cx.simulate_click(point(px(120.), px(90.)), Modifiers::default());
+        cx.simulate_event(MouseMoveEvent {
+            position: point(px(220.), px(260.)),
+            pressed_button: None,
+            modifiers: Modifiers::default(),
+        });
+        cx.run_until_parked();
+
+        let items = captured
+            .lock()
+            .unwrap()
+            .take()
+            .expect("clicking Mermaid diagram should open preview modal");
+        assert_eq!(items.len(), 1);
+        let item = &items[0];
+        assert_eq!(item.title, "Mermaid 流程图");
+        assert!(item.fit_stage, "diagram preview should fit stage cleanly");
+        assert!(
+            item.drop_on_close,
+            "high-res diagram preview should release its GPU tile on close"
+        );
+        assert!(
+            u32::from(item.image.size(0).width) >= u32::from(inline_rendered.image.size(0).width),
+            "preview image should be at least as sharp as inline render"
+        );
+        assert!(
+            !cx.update(TextSelection::has_selection),
+            "clicking diagram must not leave an active text selection"
+        );
     }
 }
