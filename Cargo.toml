@@ -10,7 +10,7 @@ members = ["crates/engine", "crates/session"]
 default-members = [".", "crates/engine", "crates/session"]
 
 [workspace.package]
-version = "0.3.7"
+version = "0.4.0-beta.1"
 
 [workspace.dependencies]
 agent-client-protocol = "5.7"

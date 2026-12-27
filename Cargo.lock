@@ -9857,7 +9857,7 @@ dependencies = [
 
 [[package]]
 name = "yi-code"
-version = "0.3.7"
+version = "0.4.0-beta.1"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -9906,7 +9906,7 @@ dependencies = [
 
 [[package]]
 name = "yi-engine"
-version = "0.3.7"
+version = "0.4.0-beta.1"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
