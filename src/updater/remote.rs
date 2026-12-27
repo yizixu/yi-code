@@ -59,13 +59,19 @@ fn manifest_url(site: &str, channel: UpdateChannel) -> Result<String> {
             && url.password().is_none()
             && url.query().is_none()
             && url.fragment().is_none(),
-        t("Update URL must be an HTTPS directory", "更新地址必须是 HTTPS 目录")
+        t(
+            "Update URL must be an HTTPS directory",
+            "更新地址必须是 HTTPS 目录"
+        )
     );
     let prefix = match channel {
         UpdateChannel::Stable => "",
         UpdateChannel::Beta => "beta-",
         UpdateChannel::Local | UpdateChannel::Unavailable => {
-            anyhow::bail!(t("Please select an online update channel", "请选择在线更新渠道"))
+            anyhow::bail!(t(
+                "Please select an online update channel",
+                "请选择在线更新渠道"
+            ))
         }
     };
     let name = if cfg!(windows) {
@@ -125,7 +131,10 @@ fn parse_release(
     );
     ensure!(
         channel == UpdateChannel::Beta || !version.contains('-'),
-        t("Stable channel rejects prerelease builds", "稳定渠道拒绝测试版")
+        t(
+            "Stable channel rejects prerelease builds",
+            "稳定渠道拒绝测试版"
+        )
     );
     let package = if cfg!(windows) {
         "windows-x64.zip"

@@ -2318,7 +2318,10 @@ impl Workspace {
                 ),
                 Err(err) => self.push_notice(
                     notices::NoticeLevel::Error,
-                    tf!("Failed to clear browsing data: {err:#}", "清空浏览数据失败：{err:#}"),
+                    tf!(
+                        "Failed to clear browsing data: {err:#}",
+                        "清空浏览数据失败：{err:#}"
+                    ),
                     cx,
                 ),
             }
@@ -3429,11 +3432,11 @@ impl Workspace {
                 let nav_url = svc.url.clone();
                 let mid_url = svc.url.clone();
                 let tip = tf!(
-                "{} · Terminal \"{}\"",
-                "{} · 终端「{}」",
-                svc.url,
-                svc.terminal_title
-            );
+                    "{} · Terminal \"{}\"",
+                    "{} · 终端「{}」",
+                    svc.url,
+                    svc.terminal_title
+                );
                 let label = svc.label.clone();
                 row()
                     .id(("start-local-service", idx))
@@ -3730,12 +3733,10 @@ impl Workspace {
                     .with_size(px(28.))
                     .text_color(surfaces.warning),
             )
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(t("Unable to launch embedded browser", "无法启动嵌入式浏览器")),
-            )
+            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(t(
+                "Unable to launch embedded browser",
+                "无法启动嵌入式浏览器",
+            )))
             .child(
                 div()
                     .max_w(px(340.))
@@ -3863,7 +3864,10 @@ impl Workspace {
                     .rounded(px(5.))
                     .disabled(!has_url)
                     .label(format_zoom_percent(zoom))
-                    .tooltip(t("Reset Zoom to 100% (Ctrl+0)", "重置缩放为 100%（Ctrl+0）"))
+                    .tooltip(t(
+                        "Reset Zoom to 100% (Ctrl+0)",
+                        "重置缩放为 100%（Ctrl+0）",
+                    ))
                     .accessibility_label(t("Reset Zoom", "重置缩放"))
                     .on_click(cx.listener(|s, _, _, cx| s.adjust_browser_zoom(0, cx))),
             )

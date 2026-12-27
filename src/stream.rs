@@ -73,9 +73,10 @@ pub struct Channel(mpsc::Sender<Input>);
 
 impl Channel {
     pub fn send(&self, event: Input) -> Result<()> {
-        self.0
-            .try_send(event)
-            .context(t("Terminal exited or input queue is full", "终端已退出或输入队列已满"))
+        self.0.try_send(event).context(t(
+            "Terminal exited or input queue is full",
+            "终端已退出或输入队列已满",
+        ))
     }
 
     pub fn same_session(&self, other: &Self) -> bool {
@@ -197,7 +198,15 @@ impl Session {
                 }
                 let _ = ack_tx.send(());
             })
-            .expect(t("Failed to create terminal client thread", "无法创建终端客户端线程"));
+            .unwrap_or_else(|error| {
+                panic!(
+                    "{}: {error:?}",
+                    t(
+                        "Failed to create terminal client thread",
+                        "无法创建终端客户端线程"
+                    )
+                )
+            });
         Self {
             worker_id,
             shell,

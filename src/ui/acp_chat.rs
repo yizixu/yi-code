@@ -5644,14 +5644,15 @@ impl Workspace {
         let dock_h = self.chats.dock_height(surface);
         if restoring {
             if phase.is_opening() {
-                transcript = transcript
-                    .justify_center()
-                    .pb(px(dock_h))
-                    .child(connection_indicator(
-                        t("Restoring session…", "正在恢复会话…"),
-                        false,
-                        cx,
-                    ));
+                transcript =
+                    transcript
+                        .justify_center()
+                        .pb(px(dock_h))
+                        .child(connection_indicator(
+                            t("Restoring session…", "正在恢复会话…"),
+                            false,
+                            cx,
+                        ));
             } else {
                 transcript = transcript
                     .justify_center()
@@ -7969,11 +7970,8 @@ impl Workspace {
                         )
                         .when_some(operation, |d, operation| {
                             d.child(
-                                hint(
-                                    tf!("Operation: {operation}", "操作类型　{operation}"),
-                                    cx,
-                                )
-                                .px_1p5(),
+                                hint(tf!("Operation: {operation}", "操作类型　{operation}"), cx)
+                                    .px_1p5(),
                             )
                         })
                         .child(
@@ -9189,7 +9187,10 @@ impl Workspace {
                 if let Err(error) = result {
                     self.push_notice(
                         notices::NoticeLevel::Error,
-                        tf!("Failed to insert reference: {error}", "插入引用失败：{error}"),
+                        tf!(
+                            "Failed to insert reference: {error}",
+                            "插入引用失败：{error}"
+                        ),
                         cx,
                     );
                 }
@@ -9576,10 +9577,11 @@ fn build_fork_context(
 fn parse_fork_context_message(raw: &str) -> Option<(ForkSeed, String)> {
     let (header, stripped) = if let Some(rest) = raw.strip_prefix(FORK_CONTEXT_HEADER) {
         (FORK_CONTEXT_HEADER, rest)
-    } else if let Some(rest) = raw.strip_prefix(FORK_CONTEXT_HEADER_EN) {
-        (FORK_CONTEXT_HEADER_EN, rest)
     } else {
-        return None;
+        (
+            FORK_CONTEXT_HEADER_EN,
+            raw.strip_prefix(FORK_CONTEXT_HEADER_EN)?,
+        )
     };
     let (body, user_prompt) = stripped
         .split_once(FORK_PROMPT_DELIMITER)
@@ -10070,7 +10072,10 @@ mod unread_tests {
         // 1. Cross-workspace Unread still outranks same-workspace Running; group prefers Unread over Running.
         let mixed = HashMap::from([
             ("run-1".to_owned(), (SessionStatus::Running, Some(1u64))),
-            ("ws1-unread".to_owned(), (SessionStatus::Unread, Some(10u64))),
+            (
+                "ws1-unread".to_owned(),
+                (SessionStatus::Unread, Some(10u64)),
+            ),
             (
                 member_unread.slug.clone(),
                 (SessionStatus::Unread, Some(20u64)),
@@ -10153,7 +10158,10 @@ mod unread_tests {
             |s| single_running.get(&s.slug).copied(),
         )
         .unwrap();
-        assert_eq!(from_idle.next.target, PendingTarget::Session("run-1".into()));
+        assert_eq!(
+            from_idle.next.target,
+            PendingTarget::Session("run-1".into())
+        );
         Ok(())
     }
 

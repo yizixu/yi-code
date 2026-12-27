@@ -19,10 +19,22 @@ impl ReplyOutcome {
                 .and_then(network_interruption)
                 .map_or(Self::Completed, Self::NetworkInterrupted),
             StopReason::Cancelled => Self::Cancelled,
-            StopReason::Refusal => Self::Failed(t("Runtime refused to continue", "运行时拒绝继续").into()),
-            StopReason::MaxTokens => Self::Failed(t("Reply reached length limit", "回复达到长度上限").into()),
-            StopReason::MaxTurnRequests => Self::Failed(t("Turn reached request limit", "本轮达到请求次数上限").into()),
-            _ => Self::Failed(t("Runtime reported an unknown stop reason", "运行时报告了未知结束原因").into()),
+            StopReason::Refusal => {
+                Self::Failed(t("Runtime refused to continue", "运行时拒绝继续").into())
+            }
+            StopReason::MaxTokens => {
+                Self::Failed(t("Reply reached length limit", "回复达到长度上限").into())
+            }
+            StopReason::MaxTurnRequests => {
+                Self::Failed(t("Turn reached request limit", "本轮达到请求次数上限").into())
+            }
+            _ => Self::Failed(
+                t(
+                    "Runtime reported an unknown stop reason",
+                    "运行时报告了未知结束原因",
+                )
+                .into(),
+            ),
         }
     }
 

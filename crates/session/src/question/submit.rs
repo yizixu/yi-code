@@ -22,7 +22,10 @@ impl Question {
             entries.extend(field.answer_from_json(remaining.remove(&field.id), other)?);
         }
         if let Some(id) = remaining.keys().next() {
-            bail!("{}", crate::tf!("Unknown answer field {id}", "未知答案字段 {id}"));
+            bail!(
+                "{}",
+                crate::tf!("Unknown answer field {id}", "未知答案字段 {id}")
+            );
         }
         Ok(Answer::Submit(entries))
     }
@@ -76,12 +79,21 @@ impl QuestionField {
                 })
                 .sum::<usize>();
             if *multiple && count > 0 {
-                check_range(id, t("selection count", "选择项数"), count as u64, *min, *max)?;
+                check_range(
+                    id,
+                    t("selection count", "选择项数"),
+                    count as u64,
+                    *min,
+                    *max,
+                )?;
             } else {
                 ensure!(
                     count <= 1,
                     "{}",
-                    crate::tf!("Field {id} allows only one selection", "字段 {id} 只能选择一项")
+                    crate::tf!(
+                        "Field {id} allows only one selection",
+                        "字段 {id} 只能选择一项"
+                    )
                 );
             }
         }
@@ -104,26 +116,26 @@ impl QuestionField {
                 }
             }
             FieldKind::Integer { min, max, .. } => {
-                let n = value
-                    .as_i64()
-                    .with_context(|| crate::tf!("Field {id} must be an integer", "字段 {id} 必须是整数"))?;
+                let n = value.as_i64().with_context(|| {
+                    crate::tf!("Field {id} must be an integer", "字段 {id} 必须是整数")
+                })?;
                 check_range(id, t("value", "数值"), n, *min, *max)?;
                 AnswerValue::Integer(n)
             }
             FieldKind::Number { min, max, .. } => {
-                let n = value
-                    .as_f64()
-                    .filter(|n| n.is_finite())
-                    .with_context(|| {
-                        crate::tf!("Field {id} must be a finite number", "字段 {id} 必须是有限数字")
-                    })?;
+                let n = value.as_f64().filter(|n| n.is_finite()).with_context(|| {
+                    crate::tf!(
+                        "Field {id} must be a finite number",
+                        "字段 {id} 必须是有限数字"
+                    )
+                })?;
                 check_range(id, t("value", "数值"), n, *min, *max)?;
                 AnswerValue::Number(n)
             }
             FieldKind::Toggle { .. } => {
-                let flag = value
-                    .as_bool()
-                    .with_context(|| crate::tf!("Field {id} must be a boolean", "字段 {id} 必须是布尔值"))?;
+                let flag = value.as_bool().with_context(|| {
+                    crate::tf!("Field {id} must be a boolean", "字段 {id} 必须是布尔值")
+                })?;
                 AnswerValue::Bool(flag)
             }
             FieldKind::Choice {
@@ -139,7 +151,10 @@ impl QuestionField {
                 {
                     other.parse_text(id, text)?
                 } else {
-                    bail!("{}", crate::tf!("Invalid option for field {id}", "字段 {id} 的选项无效"));
+                    bail!(
+                        "{}",
+                        crate::tf!("Invalid option for field {id}", "字段 {id} 的选项无效")
+                    );
                 }
             }
             FieldKind::Choice {
@@ -148,7 +163,10 @@ impl QuestionField {
                 ..
             } => {
                 let items = value.as_array().with_context(|| {
-                    crate::tf!("Field {id} must be a string array", "字段 {id} 必须是字符串数组")
+                    crate::tf!(
+                        "Field {id} must be a string array",
+                        "字段 {id} 必须是字符串数组"
+                    )
                 })?;
                 if items.is_empty() {
                     return Ok(None);
@@ -169,7 +187,10 @@ impl QuestionField {
                 ensure!(
                     selected.is_empty(),
                     "{}",
-                    crate::tf!("Field {id} contains an invalid option", "字段 {id} 包含无效选项")
+                    crate::tf!(
+                        "Field {id} contains an invalid option",
+                        "字段 {id} 包含无效选项"
+                    )
                 );
                 AnswerValue::Many(choices)
             }

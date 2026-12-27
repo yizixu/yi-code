@@ -473,7 +473,10 @@ pub(super) fn build_context_items(
                 detail: t("Reference current Git branch", "引用当前 Git 分支名").into(),
                 badge: Some("Git"),
                 icon: IconName::GitBranch,
-                action: PopupAction::Insert(tf!("Current branch `{branch}` ", "当前分支 `{branch}` ")),
+                action: PopupAction::Insert(tf!(
+                    "Current branch `{branch}` ",
+                    "当前分支 `{branch}` "
+                )),
             },
         ));
     }
@@ -819,14 +822,21 @@ pub(super) fn build_slash_items(
     }
 
     if is_git
-        && let Some(score) =
-            match_score(query, "diff", "diff open git review panel 打开右侧 Git 审查面板")
+        && let Some(score) = match_score(
+            query,
+            "diff",
+            "diff open git review panel 打开右侧 Git 审查面板",
+        )
     {
         scored.push((
             score + if empty_query { 6 } else { 4 },
             PopupItem {
                 label: "/diff".into(),
-                detail: t("Open the Git diff review panel", "打开右侧 Git 变更审查面板").into(),
+                detail: t(
+                    "Open the Git diff review panel",
+                    "打开右侧 Git 变更审查面板",
+                )
+                .into(),
                 badge: Some(t("Workbench", "工作台")),
                 icon: IconName::GitCompareArrows,
                 action: PopupAction::Local(LocalCommand::OpenReview),

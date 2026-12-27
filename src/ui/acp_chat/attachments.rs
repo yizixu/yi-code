@@ -385,7 +385,10 @@ fn clipboard_bitmap() -> Result<Option<Vec<u8>>> {
         ensure!(
             OpenClipboard(std::ptr::null_mut()) != 0,
             "{}",
-            t("Failed to read clipboard; please try again", "无法读取剪贴板，请重试")
+            t(
+                "Failed to read clipboard; please try again",
+                "无法读取剪贴板，请重试"
+            )
         );
     }
     struct Close;
@@ -541,19 +544,20 @@ fn preview(image: DynamicImage) -> Arc<RenderImage> {
 }
 
 fn decode_bitmap(bytes: &[u8]) -> Result<DynamicImage> {
-    let header = bytes
-        .get(..4)
-        .with_context(|| t("Clipboard bitmap is missing a file header", "剪贴板位图缺少文件头"))?;
+    let header = bytes.get(..4).with_context(|| {
+        t(
+            "Clipboard bitmap is missing a file header",
+            "剪贴板位图缺少文件头",
+        )
+    })?;
     let header_size = u32::from_le_bytes(header.try_into().unwrap());
     if matches!(header_size, 108 | 124) {
-        let header = bytes
-            .get(..header_size as usize)
-            .with_context(|| {
-                t(
-                    "Clipboard bitmap header is incomplete",
-                    "剪贴板位图的文件头不完整",
-                )
-            })?;
+        let header = bytes.get(..header_size as usize).with_context(|| {
+            t(
+                "Clipboard bitmap header is incomplete",
+                "剪贴板位图的文件头不完整",
+            )
+        })?;
         let depth = u16::from_le_bytes(header[14..16].try_into().unwrap());
         let colors = match u32::from_le_bytes(header[32..36].try_into().unwrap()) {
             0 if depth <= 8 => 1 << depth,
@@ -566,7 +570,10 @@ fn decode_bitmap(bytes: &[u8]) -> Result<DynamicImage> {
         ensure!(
             offset < size,
             "{}",
-            t("Clipboard bitmap is missing pixel data", "剪贴板位图缺少像素数据")
+            t(
+                "Clipboard bitmap is missing pixel data",
+                "剪贴板位图缺少像素数据"
+            )
         );
         let mut bmp = Vec::with_capacity(size as usize);
         bmp.extend_from_slice(b"BM");
@@ -644,7 +651,10 @@ impl Workspace {
                     "已将{label}带入群聊输入框（选区截图已复制到剪贴板）"
                 ));
             }
-            return Ok(tf!("Added {label} to group input", "已将{label}带入群聊输入框"));
+            return Ok(tf!(
+                "Added {label} to group input",
+                "已将{label}带入群聊输入框"
+            ));
         }
 
         if task(&self.view).is_some() {
@@ -765,7 +775,8 @@ impl Workspace {
             return;
         };
         if chat.attachment_import.is_some() {
-            chat.attachment_error = Some(t("Attaching files, please wait", "正在添加附件，请稍候").into());
+            chat.attachment_error =
+                Some(t("Attaching files, please wait", "正在添加附件，请稍候").into());
             cx.notify();
             return;
         }
@@ -911,7 +922,9 @@ impl Workspace {
                                     .border_color(theme.danger)
                                     .text_color(theme.danger_foreground)
                             })
-                            .tooltip(|w, cx| Tooltip::new(t("Remove attachment", "移除附件")).build(w, cx))
+                            .tooltip(|w, cx| {
+                                Tooltip::new(t("Remove attachment", "移除附件")).build(w, cx)
+                            })
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |s, _, _, cx| {
                                 cx.stop_propagation();
@@ -983,7 +996,9 @@ impl Workspace {
                             .cursor_pointer()
                             .text_color(theme.muted_foreground)
                             .hover(|s| s.bg(surfaces.over).text_color(theme.foreground))
-                            .tooltip(|w, cx| Tooltip::new(t("Remove attachment", "移除附件")).build(w, cx))
+                            .tooltip(|w, cx| {
+                                Tooltip::new(t("Remove attachment", "移除附件")).build(w, cx)
+                            })
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |s, _, _, cx| {
                                 cx.stop_propagation();
@@ -1002,8 +1017,10 @@ impl Workspace {
                 let tip = ctx.content.clone();
                 let label = ctx.label.clone();
                 let summary = ctx.summary.trim().to_owned();
-                let icon = if matches!(label.as_str(), "网页标注" | "Web annotation" | "Web Annotation")
-                {
+                let icon = if matches!(
+                    label.as_str(),
+                    "网页标注" | "Web annotation" | "Web Annotation"
+                ) {
                     IconName::Globe
                 } else {
                     IconName::FileText

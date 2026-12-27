@@ -81,7 +81,10 @@ impl MessageQueues {
     pub fn load(dir: &Path, session_exists: impl Fn(&str) -> bool) -> Result<Self> {
         let path = dir.join(QUEUES_FILE);
         let mut state: QueueState = if path.try_exists()? {
-            read_json(&path).context(t("Failed to read pending message queue", "无法读取待发消息队列"))?
+            read_json(&path).context(t(
+                "Failed to read pending message queue",
+                "无法读取待发消息队列",
+            ))?
         } else {
             QueueState::default()
         };
@@ -129,12 +132,10 @@ impl MessageQueues {
                 "This session has no pending messages",
                 "此会话没有待发消息",
             )))?;
-        let message = queue
-            .remove(index)
-            .context(ErrorCode::Conflict.message(t(
-                "Message has already been sent or removed",
-                "消息已发出或移除",
-            )))?;
+        let message = queue.remove(index).context(ErrorCode::Conflict.message(t(
+            "Message has already been sent or removed",
+            "消息已发出或移除",
+        )))?;
         if queue.is_empty() {
             next.by_session.remove(slug);
         }
@@ -160,12 +161,10 @@ impl MessageQueues {
             "{}",
             t("Target position has changed", "目标位置已变化")
         );
-        let message = queue
-            .remove(index)
-            .context(ErrorCode::Conflict.message(t(
-                "Message has already been sent or removed",
-                "消息已发出或移除",
-            )))?;
+        let message = queue.remove(index).context(ErrorCode::Conflict.message(t(
+            "Message has already been sent or removed",
+            "消息已发出或移除",
+        )))?;
         queue.insert(to, message);
         self.save(next)
     }

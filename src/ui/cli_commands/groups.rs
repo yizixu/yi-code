@@ -88,7 +88,10 @@ impl Workspace {
                     .context(t("No group chat is currently open", "当前没有打开群聊"))?;
                 ensure!(
                     group_id.is_none_or(|id| id == current),
-                    t("A different group chat is currently open", "当前打开的是其他群聊")
+                    t(
+                        "A different group chat is currently open",
+                        "当前打开的是其他群聊"
+                    )
                 );
                 return Ok(backend(Command::SelectGroup(None)));
             }
@@ -241,7 +244,10 @@ impl Workspace {
                 )?;
                 ensure!(
                     clear == member_slug.is_none(),
-                    t("Specify a member or use --clear", "请指定成员或使用 --clear")
+                    t(
+                        "Specify a member or use --clear",
+                        "请指定成员或使用 --clear"
+                    )
                 );
                 validate_group_target(group, member_slug.as_deref())?;
                 let mut next = group.clone();
@@ -283,10 +289,7 @@ impl Workspace {
                 host,
                 ..
             } => {
-                self.ensure_can_create_group_member(
-                    sender,
-                    t("add a group member", "添加群成员"),
-                )?;
+                self.ensure_can_create_group_member(sender, t("add a group member", "添加群成员"))?;
                 let (member, conversation) = crate::group_history::new_member(
                     &self.view.library,
                     group,
@@ -343,7 +346,10 @@ impl Workspace {
             G::Send { text, to, all, .. } => {
                 ensure!(
                     !all || to.is_none(),
-                    t("--all and --to cannot be used together", "--all 和 --to 不能同时使用")
+                    t(
+                        "--all and --to cannot be used together",
+                        "--all 和 --to 不能同时使用"
+                    )
                 );
                 ensure!(
                     !text.trim().is_empty(),

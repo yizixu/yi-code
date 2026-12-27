@@ -160,7 +160,10 @@ pub fn git_operation(
                 let change = git::changes(&dir)?
                     .into_iter()
                     .find(|f| f.path == path && (f.area != Area::Staged) == refresh_stage)
-                    .context(t("No matching file change found", "没有找到需要操作的文件变更"))?;
+                    .context(t(
+                        "No matching file change found",
+                        "没有找到需要操作的文件变更",
+                    ))?;
                 git::toggle_stage(&dir, &change)?;
                 Ok(json!({"applied": true}))
             }

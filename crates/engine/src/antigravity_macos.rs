@@ -82,7 +82,10 @@ pub fn install() -> Result<()> {
     ensure!(
         installed().is_err(),
         "{}",
-        t("Antigravity CLI is already installed", "已安装 Antigravity CLI")
+        t(
+            "Antigravity CLI is already installed",
+            "已安装 Antigravity CLI"
+        )
     );
     deploy(false)
 }

@@ -441,7 +441,11 @@ async fn connect(
             .kill_on_drop(true)
             .spawn()
             .with_context(|| {
-                crate::tf!("Failed to start {} ACP", "无法启动 {} ACP", task.agent.name())
+                crate::tf!(
+                    "Failed to start {} ACP",
+                    "无法启动 {} ACP",
+                    task.agent.name()
+                )
             })?;
         #[cfg(not(feature = "acp-smoke"))]
         drop(_official_guard);
@@ -1038,7 +1042,10 @@ async fn connect(
                     if let Some(detail) = detail {
                         let base = format!("{err:#}");
                         if !base.contains(&detail) {
-                            anyhow::bail!("{}", crate::tf!("{base} ({detail})", "{base}（{detail}）"));
+                            anyhow::bail!(
+                                "{}",
+                                crate::tf!("{base} ({detail})", "{base}（{detail}）")
+                            );
                         }
                     }
                     return Err(err);
@@ -1396,10 +1403,8 @@ async fn prompt(
         ));
     }
     end_turn(route);
-    let (_, result) = newest.context(t(
-        "ACP did not return a turn result",
-        "ACP 未返回本轮结果",
-    ))?;
+    let (_, result) =
+        newest.context(t("ACP did not return a turn result", "ACP 未返回本轮结果"))?;
     let event = match result {
         Ok(result) => Event::End(result.stop_reason),
         Err(error)
@@ -1408,9 +1413,9 @@ async fn prompt(
         {
             return Err(protocol_error(agent, t("message send", "发送消息"), &error));
         }
-        Err(error) => {
-            Event::PromptError(protocol_error(agent, t("message send", "发送消息"), &error).to_string())
-        }
+        Err(error) => Event::PromptError(
+            protocol_error(agent, t("message send", "发送消息"), &error).to_string(),
+        ),
     };
     let _ = events.try_send(event);
     Ok(())

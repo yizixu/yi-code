@@ -12,14 +12,10 @@ fn summary(area: &WorkArea, group: &Group) -> Value {
 }
 
 fn member_index(group: &Group, slug: &str) -> Result<usize> {
-    group
-        .members
-        .iter()
-        .position(|m| m.slug == slug)
-        .context(t(
-            "The specified session is not a group member",
-            "指定会话不是群成员",
-        ))
+    group.members.iter().position(|m| m.slug == slug).context(t(
+        "The specified session is not a group member",
+        "指定会话不是群成员",
+    ))
 }
 
 fn group_sender<'a>(
@@ -200,7 +196,10 @@ impl Host {
             G::Send { text, to, all, .. } => {
                 ensure!(
                     !all || to.is_none(),
-                    t("--all and --to cannot be used together", "--all 和 --to 不能同时使用")
+                    t(
+                        "--all and --to cannot be used together",
+                        "--all 和 --to 不能同时使用"
+                    )
                 );
                 ensure!(
                     !text.trim().is_empty(),
@@ -237,7 +236,10 @@ impl Host {
             } => {
                 ensure!(
                     clear == member_slug.is_none(),
-                    t("Please specify a member or use --clear", "请指定成员或使用 --clear")
+                    t(
+                        "Please specify a member or use --clear",
+                        "请指定成员或使用 --clear"
+                    )
                 );
                 if let Some(slug) = &member_slug {
                     member_index(group, slug)?;
@@ -349,7 +351,10 @@ impl Host {
         confirm: bool,
         sender: Option<&str>,
     ) -> Result<Value> {
-        crate::bot_commands::require_terminal_user(sender, t("Group member approval", "群成员审批"))?;
+        crate::bot_commands::require_terminal_user(
+            sender,
+            t("Group member approval", "群成员审批"),
+        )?;
         ensure!(
             confirm,
             t(
@@ -458,15 +463,20 @@ impl Host {
         self.groups.active.remove(&id);
         self.handoff.group_drafts.remove(&id);
         self.handoff.unread_group_mentions.remove(&id);
-        remove_file(self.groups.dir.join(format!("{id}.json")))
-            .context(t("Failed to clean up group chat history", "清理群聊历史失败"))
+        remove_file(self.groups.dir.join(format!("{id}.json"))).context(t(
+            "Failed to clean up group chat history",
+            "清理群聊历史失败",
+        ))
     }
 
     fn group_draft(&mut self, id: Uuid, text: Option<String>, clear: bool) -> Result<Value> {
         if clear || text.is_some() {
             ensure!(
                 !clear || text.is_none(),
-                t("--text and --clear cannot be used together", "--text 和 --clear 不能同时使用")
+                t(
+                    "--text and --clear cannot be used together",
+                    "--text 和 --clear 不能同时使用"
+                )
             );
             let old = if let Some(text) = text.filter(|s| !s.trim().is_empty()) {
                 self.handoff.group_drafts.insert(id, text)

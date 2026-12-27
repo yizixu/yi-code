@@ -352,11 +352,7 @@ pub(super) fn format_annotation_reference(payload: &AnnotationPayload) -> String
             }
             lines.push(item);
             if !el.styles.trim().is_empty() {
-                lines.push(tf!(
-                    "  - Styles: `{}`",
-                    "  - 样式：`{}`",
-                    el.styles.trim()
-                ));
+                lines.push(tf!("  - Styles: `{}`", "  - 样式：`{}`", el.styles.trim()));
             }
             if !el.html_preview.trim().is_empty() {
                 let preview = el.html_preview.trim();
@@ -386,11 +382,7 @@ pub(super) fn format_annotation_reference(payload: &AnnotationPayload) -> String
             })
             .collect();
         let sep = t(", ", "、");
-        lines.push(tf!(
-            "Selected Regions: {}",
-            "框选区域：{}",
-            desc.join(sep)
-        ));
+        lines.push(tf!("Selected Regions: {}", "框选区域：{}", desc.join(sep)));
     }
 
     if !payload.strokes.is_empty() {
@@ -516,7 +508,10 @@ impl Workspace {
         if let Err(err) = wv.execute_script_async(&script) {
             self.push_notice(
                 notices::NoticeLevel::Error,
-                tf!("Failed to start page annotation: {err:#}", "启动页面标注失败：{err:#}"),
+                tf!(
+                    "Failed to start page annotation: {err:#}",
+                    "启动页面标注失败：{err:#}"
+                ),
                 cx,
             );
             return;

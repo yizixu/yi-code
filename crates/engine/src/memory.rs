@@ -505,7 +505,10 @@ impl MemoryStore {
         let position = history
             .iter()
             .position(|item| item.id == history_id)
-            .context(t("Matching history entry not found", "找不到对应的历史记录"))?;
+            .context(t(
+                "Matching history entry not found",
+                "找不到对应的历史记录",
+            ))?;
         let item = &history[position];
         let mut doc = self.read_doc(scope)?;
         if item.action == HistoryAction::Update {
@@ -731,13 +734,16 @@ impl MemoryStore {
     ) -> Result<PendingMemoryWrite> {
         let path = self.scope_dir(scope).join(file.name());
         if contents.is_some() {
-            OpenOptions::new().write(true).open(&path).with_context(|| {
-                crate::tf!(
-                    "Memory file is not writable: {}",
-                    "记忆文件不可写 {}",
-                    path.display()
-                )
-            })?;
+            OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .with_context(|| {
+                    crate::tf!(
+                        "Memory file is not writable: {}",
+                        "记忆文件不可写 {}",
+                        path.display()
+                    )
+                })?;
         }
         Ok(PendingMemoryWrite {
             backup: MemoryFileBackup {
@@ -775,10 +781,8 @@ impl MemoryStore {
                     .join(write.backup.file.name());
                 replace_memory_file(write.temp, &path)?;
             }
-            fs::remove_file(&journal).context(t(
-                "Failed to commit memory transaction",
-                "无法提交记忆事务",
-            ))
+            fs::remove_file(&journal)
+                .context(t("Failed to commit memory transaction", "无法提交记忆事务"))
         })();
         if let Err(error) = result {
             if let Err(recovery) = self.recover_transaction() {

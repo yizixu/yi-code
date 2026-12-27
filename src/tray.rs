@@ -76,7 +76,6 @@ pub fn shutdown() {
 #[cfg(windows)]
 mod windows_tray {
     use super::{TrayEvent, tray_window_class};
-    use yi_session::i18n::t;
     use std::{
         ffi::OsStr,
         mem::size_of,
@@ -112,6 +111,7 @@ mod windows_tray {
         },
         core::{PCWSTR, w},
     };
+    use yi_session::i18n::t;
 
     const APP_ICON_BYTES: &[u8] = include_bytes!("../assets/yi-code.ico");
     const TRAY_ICON_ID: u32 = 1;

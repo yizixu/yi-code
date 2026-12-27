@@ -650,7 +650,9 @@ impl Workbench {
         response(self.request(Command::Memory { action }).await)
     }
 
-    #[tool(description = "List workbench skill names and descriptions available in the current session")]
+    #[tool(
+        description = "List workbench skill names and descriptions available in the current session"
+    )]
     fn yi_skill_list(&self) -> CallToolResult {
         CallToolResult::structured(json!({"items": self.skills.as_ref()}))
     }
@@ -663,7 +665,9 @@ impl Workbench {
         )
     }
 
-    #[tool(description = "List scheduled tasks (including next run time, target, and last run status)")]
+    #[tool(
+        description = "List scheduled tasks (including next run time, target, and last run status)"
+    )]
     async fn yi_schedule_list(&self, Parameters(p): Parameters<ListSchedules>) -> CallToolResult {
         self.schedule(Schedule::List { enabled: p.enabled }).await
     }

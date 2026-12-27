@@ -351,9 +351,8 @@ impl FileTree {
         let read = cx.background_executor().spawn({
             let path = path.clone();
             async move {
-                read_entries(&path).map_err(|err| {
-                    tf!("Unable to read directory ({err})", "无法读取目录（{err}）")
-                })
+                read_entries(&path)
+                    .map_err(|err| tf!("Unable to read directory ({err})", "无法读取目录（{err}）"))
             }
         });
         let directory = self.directories.entry(path.clone()).or_default();

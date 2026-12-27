@@ -36,7 +36,13 @@ fn main() {
     }
     if let Some(id) = stream::worker::worker_id() {
         if let Err(error) = stream::worker::run(id) {
-            eprintln!("{}", tf!("Background terminal exited: {error:#}", "后台终端退出：{error:#}"));
+            eprintln!(
+                "{}",
+                tf!(
+                    "Background terminal exited: {error:#}",
+                    "后台终端退出：{error:#}"
+                )
+            );
             std::process::exit(1);
         }
         return;
@@ -49,7 +55,13 @@ fn main() {
     if mode == Some("--connect") {
         let id = args.next().map(|id| id.to_string_lossy().into_owned());
         if args.next().is_some() || id.as_ref().is_some_and(|id| id.trim().is_empty()) {
-            eprintln!("{}", i18n::t("Usage: yi-code --connect [session-id]", "用法：yi-code --connect [会话ID]"));
+            eprintln!(
+                "{}",
+                i18n::t(
+                    "Usage: yi-code --connect [session-id]",
+                    "用法：yi-code --connect [会话ID]"
+                )
+            );
             std::process::exit(2);
         }
         ui::session_view::run_connected(dir, id);
@@ -82,7 +94,13 @@ fn main() {
             if tray::try_activate_existing_instance(&dir) {
                 return;
             }
-            eprintln!("{}", tf!("Failed to launch workbench: {error:#}", "启动工作台失败：{error:#}"));
+            eprintln!(
+                "{}",
+                tf!(
+                    "Failed to launch workbench: {error:#}",
+                    "启动工作台失败：{error:#}"
+                )
+            );
             std::process::exit(1);
         }
     };

@@ -184,7 +184,8 @@ impl Preferences {
             return Ok(Self::default());
         }
         let mut fields: serde_json::Map<String, serde_json::Value> =
-            crate::command::read_json(path).context(t("Failed to read settings", "无法读取设置"))?;
+            crate::command::read_json(path)
+                .context(t("Failed to read settings", "无法读取设置"))?;
         // 独立引擎首次创建设置时，只写入会话和供应商字段。
         if !fields.contains_key("theme") {
             let appearance = serde_json::to_value(Appearance::default())?;
@@ -195,16 +196,17 @@ impl Preferences {
                 fields.entry(key.clone()).or_insert_with(|| value.clone());
             }
         }
-        let mut preferences: Self =
-            serde_json::from_value(fields.into()).context(t("Failed to read settings", "无法读取设置"))?;
+        let mut preferences: Self = serde_json::from_value(fields.into())
+            .context(t("Failed to read settings", "无法读取设置"))?;
         preferences.appearance.size = preferences.appearance.size.clamp(12, 18);
         Ok(preferences)
     }
 
     fn save(&self, path: &Path) -> Result<()> {
-        let dir = path
-            .parent()
-            .context(t("Settings file is missing a parent directory", "设置文件缺少目录"))?;
+        let dir = path.parent().context(t(
+            "Settings file is missing a parent directory",
+            "设置文件缺少目录",
+        ))?;
         std::fs::create_dir_all(dir)?;
         let mut file = tempfile::NamedTempFile::new_in(dir)?;
         serde_json::to_writer_pretty(file.as_file_mut(), self)?;
@@ -390,7 +392,12 @@ impl Settings {
         self.error = self
             .save(self.appearance.clone(), self.general)
             .err()
-            .map(|error| tf!("Failed to save settings · {error:#}", "保存设置失败 · {error:#}"));
+            .map(|error| {
+                tf!(
+                    "Failed to save settings · {error:#}",
+                    "保存设置失败 · {error:#}"
+                )
+            });
     }
 
     pub(super) fn resolve_terminal_shell(&self) -> Option<DetectedShell> {
@@ -580,11 +587,7 @@ impl Workspace {
             );
         });
         self.chats.model_search_input.update(cx, |input, cx| {
-            input.set_placeholder(
-                t("Search model name or ID…", "搜索模型名称或 ID…"),
-                w,
-                cx,
-            );
+            input.set_placeholder(t("Search model name or ID…", "搜索模型名称或 ID…"), w, cx);
         });
         self.memory_panel.add_input.update(cx, |input, cx| {
             input.set_placeholder(t("Remember something new…", "记住新的内容…"), w, cx);
@@ -602,16 +605,19 @@ impl Workspace {
                 cx,
             );
         });
-        self.settings.updates.local_dir_input.update(cx, |input, cx| {
-            input.set_placeholder(
-                t(
-                    r"e.g. D:\code\yi-code\target\release",
-                    r"例如：D:\code\yi-code\target\release",
-                ),
-                w,
-                cx,
-            );
-        });
+        self.settings
+            .updates
+            .local_dir_input
+            .update(cx, |input, cx| {
+                input.set_placeholder(
+                    t(
+                        r"e.g. D:\code\yi-code\target\release",
+                        r"例如：D:\code\yi-code\target\release",
+                    ),
+                    w,
+                    cx,
+                );
+            });
         let mut families = cx.text_system().all_font_names();
         families.sort_unstable_by_key(|name| name.to_lowercase());
         families.dedup();
@@ -916,7 +922,11 @@ impl Workspace {
                                 ),
                                 (Page::Providers, t("Providers", "供应商"), IconName::Cable),
                                 (Page::Mobile, t("Mobile", "移动端"), IconName::Smartphone),
-                                (Page::Shortcuts, t("Shortcuts", "快捷键"), IconName::Keyboard),
+                                (
+                                    Page::Shortcuts,
+                                    t("Shortcuts", "快捷键"),
+                                    IconName::Keyboard,
+                                ),
                                 (Page::About, t("About", "关于"), IconName::Info),
                             ]
                             .into_iter()
@@ -1132,11 +1142,7 @@ impl Workspace {
                     current_shell.label(),
                     fallback.name
                 ),
-                None => tf!(
-                    "{} not detected",
-                    "未检测到 {}",
-                    current_shell.label()
-                ),
+                None => tf!("{} not detected", "未检测到 {}", current_shell.label()),
             }
         } else {
             String::new()
@@ -1752,7 +1758,10 @@ impl Workspace {
                                 Select::new(&self.settings.mono_fonts)
                                     .py_0()
                                     .h(px(32.))
-                                    .accessibility_label(t("Code & terminal font", "代码与终端字体"))
+                                    .accessibility_label(t(
+                                        "Code & terminal font",
+                                        "代码与终端字体",
+                                    ))
                                     .placeholder(t(
                                         "Choose code & terminal font",
                                         "选择代码与终端字体",

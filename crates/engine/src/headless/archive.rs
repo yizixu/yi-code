@@ -162,8 +162,9 @@ impl Host {
             if let Err(error) = std::fs::remove_file(path)
                 && error.kind() != std::io::ErrorKind::NotFound
             {
-                cleanup =
-                    cleanup.and(Err(error).context(t("Failed to delete session cache", "无法删除会话缓存")));
+                cleanup = cleanup.and(
+                    Err(error).context(t("Failed to delete session cache", "无法删除会话缓存")),
+                );
             }
         }
         cleanup.context(t("Failed to clean up session data", "清理会话数据失败"))

@@ -459,7 +459,10 @@ fn reset_outcome(result: &Value) -> Result<&'static str> {
         )),
         Some("alreadyRedeemed") => Err(anyhow!(
             "{}",
-            t("This reset credit has already been redeemed", "该次重置已使用")
+            t(
+                "This reset credit has already been redeemed",
+                "该次重置已使用"
+            )
         )),
         _ => Err(anyhow!(
             "{}",
@@ -860,7 +863,10 @@ pub(crate) async fn connect(
             ensure!(
                 thread_id == saved.id.0.as_ref(),
                 "{}",
-                t("Codex returned a different session", "Codex 返回了不同的会话")
+                t(
+                    "Codex returned a different session",
+                    "Codex 返回了不同的会话"
+                )
             );
             if let Some(turns) = thread.get("turns").and_then(Value::as_array)
                 && !turns.is_empty()
@@ -1314,10 +1320,11 @@ pub(crate) async fn connect(
                         .as_mut()
                         .filter(|_| config_id.0.as_ref() == PERMISSION_MODE)
                     else {
-                        let _ = events.try_send(Event::ConfigSet(Err(
-                            t("Codex permission mode is unavailable", "Codex 权限模式不可用")
-                                .into(),
-                        )));
+                        let _ = events.try_send(Event::ConfigSet(Err(t(
+                            "Codex permission mode is unavailable",
+                            "Codex 权限模式不可用",
+                        )
+                        .into())));
                         continue;
                     };
                     let Some(mode) = modes.available.iter().find(|mode| mode.id == next) else {
@@ -1834,7 +1841,10 @@ async fn handle_server_request(
                 .respond_error(
                     rpc_id,
                     -32601,
-                    t("Client has not implemented this request", "客户端未实现该请求"),
+                    t(
+                        "Client has not implemented this request",
+                        "客户端未实现该请求",
+                    ),
                 )
                 .await;
             return;

@@ -1,6 +1,5 @@
 use crate::command::executable;
 use serde::{Deserialize, Serialize};
-use yi_session::i18n::t;
 use std::{
     env,
     ffi::OsString,
@@ -10,6 +9,7 @@ use winreg::{
     RegKey,
     enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE},
 };
+use yi_session::i18n::t;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

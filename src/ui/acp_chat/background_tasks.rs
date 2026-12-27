@@ -581,7 +581,11 @@ impl Chat {
                 });
             let log_path = info.log_path.clone().or_else(|| {
                 is_safe_id(&short_id)
-                    .then(|| default_tasks_dir.as_ref().map(|d| d.join(format!("{short_id}.log"))))
+                    .then(|| {
+                        default_tasks_dir
+                            .as_ref()
+                            .map(|d| d.join(format!("{short_id}.log")))
+                    })
                     .flatten()
             });
             transcript_only.push(ActiveBackgroundTask {
@@ -595,7 +599,11 @@ impl Chat {
                 started_at,
             });
         }
-        transcript_only.sort_by(|a, b| a.started_at.cmp(&b.started_at).then_with(|| a.task_id.cmp(&b.task_id)));
+        transcript_only.sort_by(|a, b| {
+            a.started_at
+                .cmp(&b.started_at)
+                .then_with(|| a.task_id.cmp(&b.task_id))
+        });
         active.extend(transcript_only);
         active
     }

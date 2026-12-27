@@ -126,7 +126,10 @@ pub(super) async fn read_client_msg(reader: &mut (impl AsyncReadExt + Unpin)) ->
         CLIENT_TAG_RESIZE => {
             ensure!(
                 payload.len() == 4,
-                t("Invalid terminal resize payload length", "终端尺寸数据长度无效")
+                t(
+                    "Invalid terminal resize payload length",
+                    "终端尺寸数据长度无效"
+                )
             );
             let cols = u16::from_le_bytes([payload[0], payload[1]]);
             let rows = u16::from_le_bytes([payload[2], payload[3]]);
@@ -174,7 +177,10 @@ pub(super) async fn read_server_msg(reader: &mut (impl AsyncReadExt + Unpin)) ->
         SERVER_TAG_HISTORY => {
             ensure!(
                 payload.len() >= 4,
-                t("Invalid terminal history payload length", "终端历史数据长度无效")
+                t(
+                    "Invalid terminal history payload length",
+                    "终端历史数据长度无效"
+                )
             );
             let cols = u16::from_le_bytes([payload[0], payload[1]]);
             let rows = u16::from_le_bytes([payload[2], payload[3]]);
@@ -192,7 +198,10 @@ pub(super) async fn read_server_msg(reader: &mut (impl AsyncReadExt + Unpin)) ->
         SERVER_TAG_ACTIVITY => {
             ensure!(
                 payload.len() == 1,
-                t("Invalid terminal activity payload length", "终端活跃状态长度无效")
+                t(
+                    "Invalid terminal activity payload length",
+                    "终端活跃状态长度无效"
+                )
             );
             Ok(ServerMsg::Activity(payload[0] != 0))
         }
@@ -209,8 +218,10 @@ pub(super) async fn read_server_msg(reader: &mut (impl AsyncReadExt + Unpin)) ->
 }
 
 async fn write_frame(writer: &mut (impl AsyncWriteExt + Unpin), bytes: &[u8]) -> Result<()> {
-    let len = u32::try_from(bytes.len())
-        .context(t("Terminal message length exceeds limit", "终端消息长度超出上限"))?;
+    let len = u32::try_from(bytes.len()).context(t(
+        "Terminal message length exceeds limit",
+        "终端消息长度超出上限",
+    ))?;
     writer.write_u32_le(len).await?;
     writer.write_all(bytes).await?;
     Ok(())
@@ -232,8 +243,10 @@ async fn write_tagged(
     tag: u8,
     payload: &[u8],
 ) -> Result<()> {
-    let len = u32::try_from(1 + payload.len())
-        .context(t("Terminal message length exceeds limit", "终端消息长度超出上限"))?;
+    let len = u32::try_from(1 + payload.len()).context(t(
+        "Terminal message length exceeds limit",
+        "终端消息长度超出上限",
+    ))?;
     writer.write_u32_le(len).await?;
     writer.write_u8(tag).await?;
     writer.write_all(payload).await?;
@@ -261,7 +274,10 @@ pub(super) async fn connect_new(id: Uuid, open: Open) -> Result<ClientStream> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .context(t("Failed to start background terminal process", "无法启动后台终端进程"))?;
+        .context(t(
+            "Failed to start background terminal process",
+            "无法启动后台终端进程",
+        ))?;
     let mut stream = timeout(START_TIMEOUT, async {
         loop {
             match ipc::connect(&pipe(id)).await {
@@ -283,7 +299,10 @@ pub(super) async fn connect_new(id: Uuid, open: Open) -> Result<ClientStream> {
         }
     })
     .await
-    .context(t("Timed out connecting to background terminal", "连接后台终端超时"))??;
+    .context(t(
+        "Timed out connecting to background terminal",
+        "连接后台终端超时",
+    ))??;
     #[cfg(target_os = "macos")]
     crate::command::reap_worker(child);
     write_frame(&mut stream, &serde_json::to_vec(&open)?).await?;
@@ -303,7 +322,10 @@ pub(super) async fn connect_existing(id: Uuid) -> Result<ClientStream> {
         }
     })
     .await
-    .context(t("Timed out reconnecting to background terminal", "重连后台终端超时"))?
+    .context(t(
+        "Timed out reconnecting to background terminal",
+        "重连后台终端超时",
+    ))?
 }
 
 fn pty_size((cols, rows): (u16, u16)) -> PtySize {
@@ -655,7 +677,10 @@ async fn run_async(id: Uuid) -> Result<()> {
     .await??;
 
     let mut size = (open.cols.max(2), open.rows.max(2));
-    let job = process_job().context(t("Failed to create terminal process job", "无法创建终端进程作业"))?;
+    let job = process_job().context(t(
+        "Failed to create terminal process job",
+        "无法创建终端进程作业",
+    ))?;
     let pair = native_pty_system()
         .openpty(pty_size(size))
         .context(t("Failed to create pseudo-terminal", "无法创建伪终端"))?;
@@ -693,10 +718,20 @@ async fn run_async(id: Uuid) -> Result<()> {
     #[cfg(unix)]
     let process = child.process_id();
     if let Err(error) = process
-        .with_context(|| tf!("Missing process handle for {}", "缺少 {} 进程句柄", open.shell_name))
+        .with_context(|| {
+            tf!(
+                "Missing process handle for {}",
+                "缺少 {} 进程句柄",
+                open.shell_name
+            )
+        })
         .and_then(|process| {
             assign_job(&job, process).with_context(|| {
-                tf!("Failed to manage {} process", "无法管理 {} 进程", open.shell_name)
+                tf!(
+                    "Failed to manage {} process",
+                    "无法管理 {} 进程",
+                    open.shell_name
+                )
             })
         })
     {

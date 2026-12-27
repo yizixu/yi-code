@@ -572,7 +572,10 @@ impl Library {
         ensure!(
             !self.projects[from].scratch && !self.projects[to].scratch,
             "{}",
-            t("Cannot move the default Chats group", "不能移动默认对话分组")
+            t(
+                "Cannot move the default Chats group",
+                "不能移动默认对话分组"
+            )
         );
         if !move_vec_item(&mut self.projects, from, to) {
             return Ok(false);

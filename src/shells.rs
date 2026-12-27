@@ -55,7 +55,10 @@ pub fn resolve_from(
     if let Some(first) = available.first() {
         return Ok(first.clone());
     }
-    bail!(t("No supported terminal shell found on this machine", "未在本机找到可用的终端程序"))
+    bail!(t(
+        "No supported terminal shell found on this machine",
+        "未在本机找到可用的终端程序"
+    ))
 }
 
 pub fn resolve(preferred: TerminalShell) -> Result<DetectedShell> {
@@ -69,7 +72,10 @@ pub fn resolve(preferred: TerminalShell) -> Result<DetectedShell> {
             return Ok(DetectedShell::from_kind(kind, path));
         }
     }
-    bail!(t("No supported terminal shell found on this machine", "未在本机找到可用的终端程序"))
+    bail!(t(
+        "No supported terminal shell found on this machine",
+        "未在本机找到可用的终端程序"
+    ))
 }
 
 #[cfg(all(test, windows))]

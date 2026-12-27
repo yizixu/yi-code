@@ -78,7 +78,10 @@ impl Workspace {
             Err(error) => {
                 eprintln!(
                     "{}",
-                    tf!("Failed to start yi CLI. {error:#}", "无法启动 yi CLI。{error:#}")
+                    tf!(
+                        "Failed to start yi CLI. {error:#}",
+                        "无法启动 yi CLI。{error:#}"
+                    )
                 );
                 return;
             }
@@ -176,8 +179,10 @@ impl Workspace {
                 self.chats.session_id(task)
             })
             .and_then(|task| {
-                let client =
-                    watch.context(t("Missing session subscription channel", "缺少会话订阅通道"))?;
+                let client = watch.context(t(
+                    "Missing session subscription channel",
+                    "缺少会话订阅通道",
+                ))?;
                 let initial = self.chats.session_snapshot(task)?;
                 Ok(self.session_watches.subscribe(&task.slug, client, initial))
             });
@@ -220,9 +225,9 @@ impl Workspace {
             }
             Ok(Outcome::Deferred(rx)) => {
                 cx.spawn(async move |_, _| {
-                    let result = rx
-                        .await
-                        .unwrap_or_else(|_| Err(anyhow::anyhow!(t("Session closed", "会话已关闭"))));
+                    let result = rx.await.unwrap_or_else(|_| {
+                        Err(anyhow::anyhow!(t("Session closed", "会话已关闭")))
+                    });
                     let _ = reply.send(result);
                 })
                 .detach();
@@ -288,8 +293,10 @@ impl Workspace {
             );
             self.open_chat(&slug, w, cx);
             if self.chats.session_offline(&slug) {
-                self.chats
-                    .fail_cli_job(&slug, t("Failed to start session connection", "无法启动会话连接"));
+                self.chats.fail_cli_job(
+                    &slug,
+                    t("Failed to start session connection", "无法启动会话连接"),
+                );
             } else {
                 self.chats.drive_cli_job(&slug);
             }
@@ -416,7 +423,9 @@ impl Workspace {
             .library
             .workspaces()
             .find(|(_, w)| w.id == id)
-            .context(ErrorCode::WorkspaceNotFound.message(t("Workspace not found", "找不到指定工作区")))
+            .context(
+                ErrorCode::WorkspaceNotFound.message(t("Workspace not found", "找不到指定工作区")),
+            )
     }
 
     fn resolve_cli_session(&self, id: &str) -> Result<String> {
@@ -748,8 +757,10 @@ impl Workspace {
         let ensure_ready = || -> Result<()> {
             ensure!(
                 !session.archived,
-                ErrorCode::SessionNotFound
-                    .message(t("Restore the archived session first", "请先恢复已归档的会话"))
+                ErrorCode::SessionNotFound.message(t(
+                    "Restore the archived session first",
+                    "请先恢复已归档的会话"
+                ))
             );
             ensure!(
                 self.settings.can_use_provider(session.agent),

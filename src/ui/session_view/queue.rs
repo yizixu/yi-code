@@ -50,7 +50,9 @@ impl SessionView {
                             .min_w_0()
                             .text_color(surfaces.soft)
                             .when(item.notification, |d| {
-                                d.child(div().text_xs().child(t("Collaboration result", "协作结果")))
+                                d.child(
+                                    div().text_xs().child(t("Collaboration result", "协作结果")),
+                                )
                             })
                             .when(count > 0, |d| {
                                 d.child(

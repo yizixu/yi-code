@@ -98,7 +98,10 @@ impl Group {
             ensure!(
                 names.insert(name.to_lowercase()),
                 "{}",
-                crate::tf!("Duplicate group member name: {name}", "群成员名称重复：{name}")
+                crate::tf!(
+                    "Duplicate group member name: {name}",
+                    "群成员名称重复：{name}"
+                )
             );
             member.name = name.to_owned();
         }
@@ -303,7 +306,10 @@ impl Store {
                 .as_deref()
                 .is_none_or(|slug| members.contains_key(slug)),
             "{}",
-            t("Host must be a current group member", "主持人必须是当前群成员")
+            t(
+                "Host must be a current group member",
+                "主持人必须是当前群成员"
+            )
         );
 
         let current = workspace.groups.iter().position(|item| item.id == group.id);

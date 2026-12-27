@@ -34,7 +34,11 @@ Requirements:\n\
         );
     }
     if !ctx.branch.is_empty() {
-        prompt.push_str(&tf!("\nCurrent branch: {}\n", "\n当前分支：{}\n", ctx.branch));
+        prompt.push_str(&tf!(
+            "\nCurrent branch: {}\n",
+            "\n当前分支：{}\n",
+            ctx.branch
+        ));
     }
     prompt.push_str(&tf!("Scope: {}\n", "变更范围：{}\n", ctx.scope_label));
     if !ctx.recent_subjects.is_empty() {
@@ -115,7 +119,10 @@ fn run_codex(dir: &Path, prompt: &str) -> Result<String> {
         .prefix("yi-commit-msg-")
         .suffix(".txt")
         .tempfile()
-        .context(t("Failed to create temporary output file", "无法创建临时输出文件"))?;
+        .context(t(
+            "Failed to create temporary output file",
+            "无法创建临时输出文件",
+        ))?;
     let output_path = output_file.path().to_path_buf();
     let mut cmd = command::codex_command()?;
     cmd.args([
@@ -144,7 +151,10 @@ fn run_codex(dir: &Path, prompt: &str) -> Result<String> {
     let message = sanitize_commit_message(&raw);
     ensure!(
         !message.is_empty(),
-        t("Codex returned an empty commit message", "Codex 返回了空的提交说明")
+        t(
+            "Codex returned an empty commit message",
+            "Codex 返回了空的提交说明"
+        )
     );
     Ok(message)
 }
@@ -224,7 +234,10 @@ fn run_pi(dir: &Path, prompt: &str) -> Result<String> {
     let message = sanitize_commit_message(&stdout);
     ensure!(
         !message.is_empty(),
-        t("Pi returned an empty commit message", "Pi 返回了空的提交说明")
+        t(
+            "Pi returned an empty commit message",
+            "Pi 返回了空的提交说明"
+        )
     );
     Ok(message)
 }

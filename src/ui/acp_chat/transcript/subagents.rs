@@ -350,61 +350,62 @@ impl<'a> Activity<'a> {
         let badge = type_name.filter(|t| *t != task);
         let subtitle = prompt.filter(|p| *p != task);
 
-        let (id, model, status, tone, step_hint, active, result, log_path) =
-            if let Some(state) = tracked {
-                let (status_label, tone) = if let Some(interrupted) = tool.interrupted {
-                    if state.status.is_terminal() {
-                        (state.status.label(), state.status.tone())
-                    } else {
-                        (interrupted, StatusTone::Negative)
-                    }
-                } else {
+        let (id, model, status, tone, step_hint, active, result, log_path) = if let Some(state) =
+            tracked
+        {
+            let (status_label, tone) = if let Some(interrupted) = tool.interrupted {
+                if state.status.is_terminal() {
                     (state.status.label(), state.status.tone())
-                };
-                let active = tool.interrupted.is_none() && state.status.is_active();
-                (
-                    state
-                        .conversation_id
-                        .as_deref()
-                        .or(Some(tool_id.0.as_ref())),
-                    state.model.as_deref().or(input_model),
-                    status_label,
-                    tone,
-                    if active {
-                        state.step_hint.as_deref()
-                    } else {
-                        None
-                    },
-                    active,
-                    state.result.as_deref(),
-                    state.log_path.as_deref(),
-                )
-            } else {
-                let (status_label, active, tone) = if let Some(interrupted) = tool.interrupted {
-                    (interrupted, false, StatusTone::Negative)
                 } else {
-                    match tool.status {
-                        ToolCallStatus::Failed => (t("Failed", "失败"), false, StatusTone::Negative),
-                        ToolCallStatus::Pending | ToolCallStatus::InProgress => {
-                            (t("Starting", "启动中"), true, StatusTone::Active)
-                        }
-                        ToolCallStatus::Completed => {
-                            (t("Dispatched", "已派发"), true, StatusTone::Active)
-                        }
-                        _ => (tool_status(tool.status), false, tone_for_tool(tool)),
-                    }
-                };
-                (
-                    Some(tool_id.0.as_ref()),
-                    input_model,
-                    status_label,
-                    tone,
-                    None,
-                    active,
-                    None,
-                    None,
-                )
+                    (interrupted, StatusTone::Negative)
+                }
+            } else {
+                (state.status.label(), state.status.tone())
             };
+            let active = tool.interrupted.is_none() && state.status.is_active();
+            (
+                state
+                    .conversation_id
+                    .as_deref()
+                    .or(Some(tool_id.0.as_ref())),
+                state.model.as_deref().or(input_model),
+                status_label,
+                tone,
+                if active {
+                    state.step_hint.as_deref()
+                } else {
+                    None
+                },
+                active,
+                state.result.as_deref(),
+                state.log_path.as_deref(),
+            )
+        } else {
+            let (status_label, active, tone) = if let Some(interrupted) = tool.interrupted {
+                (interrupted, false, StatusTone::Negative)
+            } else {
+                match tool.status {
+                    ToolCallStatus::Failed => (t("Failed", "失败"), false, StatusTone::Negative),
+                    ToolCallStatus::Pending | ToolCallStatus::InProgress => {
+                        (t("Starting", "启动中"), true, StatusTone::Active)
+                    }
+                    ToolCallStatus::Completed => {
+                        (t("Dispatched", "已派发"), true, StatusTone::Active)
+                    }
+                    _ => (tool_status(tool.status), false, tone_for_tool(tool)),
+                }
+            };
+            (
+                Some(tool_id.0.as_ref()),
+                input_model,
+                status_label,
+                tone,
+                None,
+                active,
+                None,
+                None,
+            )
+        };
 
         self.agents.push(AgentRow {
             id,
@@ -487,7 +488,10 @@ impl<'a> Activity<'a> {
     ) -> Div {
         let mut card = composer_panel(surfaces, cx).child(
             panel_header(gpui::assets::IconName::GitFork, cx.theme().ring)
-                .child(label("native-agent-title", t("Native subagent", "原生子代理")))
+                .child(label(
+                    "native-agent-title",
+                    t("Native subagent", "原生子代理"),
+                ))
                 .when(self.agents.len() > 1, |header| {
                     header.child(format!("× {}", self.agents.len()))
                 }),

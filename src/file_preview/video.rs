@@ -2,7 +2,6 @@ use super::WinRtApartment;
 use anyhow::{Context as _, Result, bail, ensure};
 use gpui::RenderImage;
 use image::{Frame, RgbaImage};
-use yi_session::{i18n::t, tf};
 use std::{
     path::Path,
     ptr,
@@ -45,6 +44,7 @@ use windows::{
     },
     core::{HSTRING, Interface},
 };
+use yi_session::{i18n::t, tf};
 
 const MAX_VIDEO_EDGE: u32 = 1280;
 const OPEN_TIMEOUT: Duration = Duration::from_secs(6);

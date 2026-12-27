@@ -1012,9 +1012,8 @@ impl Workspace {
             return;
         }
         let lower = query.to_ascii_lowercase();
-        let models = query.starts_with("模型")
-            || lower.starts_with("model")
-            || lower.starts_with("codex");
+        let models =
+            query.starts_with("模型") || lower.starts_with("model") || lower.starts_with("codex");
         let query = Query::parse(query);
         let files = query.includes(FILE);
         let memories = query.includes(MEMORY);
@@ -1185,9 +1184,7 @@ mod tests {
             assert_eq!(items.len(), 16);
             let last = &items[15].resolve(ws).unwrap().detail;
             assert!(
-                last.contains("移动端")
-                    && last.contains("Side chat")
-                    && last.contains("Archived")
+                last.contains("移动端") && last.contains("Side chat") && last.contains("Archived")
             );
         });
         cx.simulate_keystrokes("up tab");

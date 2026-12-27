@@ -145,7 +145,11 @@ impl PendingRun {
                     ScheduleTarget::Bot { .. } => {
                         t("Delivered message to bot session", "已向 Bot 会话投递消息").into()
                     }
-                    _ => t("Delivered message to target session", "已向目标会话投递消息").into(),
+                    _ => t(
+                        "Delivered message to target session",
+                        "已向目标会话投递消息",
+                    )
+                    .into(),
                 };
             }
             Ok(Delivery::Group(id)) => {

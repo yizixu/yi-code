@@ -91,7 +91,10 @@ impl SessionState<'_> {
             }
         }
         let Some(queues) = queues else {
-            return Some(t("Unable to read pending message queue", "无法读取待发队列"));
+            return Some(t(
+                "Unable to read pending message queue",
+                "无法读取待发队列",
+            ));
         };
         if queues.has_target(slug) {
             return Some(t("Has pending collaboration tasks", "有待处理的协作任务"));
@@ -99,10 +102,7 @@ impl SessionState<'_> {
         if queues.get(slug).is_some() {
             return Some(t("Has queued messages", "有排队消息"));
         }
-        has_draft().then_some(t(
-            "Has unsent draft or attachments",
-            "有未发送的草稿或附件",
-        ))
+        has_draft().then_some(t("Has unsent draft or attachments", "有未发送的草稿或附件"))
     }
 
     fn helper_result(

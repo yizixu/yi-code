@@ -189,7 +189,11 @@ impl ConnectedWorkspace {
         let toolbar = row().px_3().pb_2().gap_1();
         if self.show_archived {
             toolbar
-                .child(toggle.icon(Asset::ArrowLeft).label(t("Back to Sessions", "返回会话")))
+                .child(
+                    toggle
+                        .icon(Asset::ArrowLeft)
+                        .label(t("Back to Sessions", "返回会话")),
+                )
                 .child(div().text_sm().child(t("Archived", "已归档")))
         } else {
             toolbar
@@ -323,9 +327,11 @@ impl ConnectedWorkspace {
                     workspace.manage_session(id.clone(), action, window, cx);
                 }));
             line = line.child(if archived {
-                button
-                    .label(t("Restore", "恢复"))
-                    .accessibility_label(tf!("Restore session · {}", "恢复会话 · {}", item.name))
+                button.label(t("Restore", "恢复")).accessibility_label(tf!(
+                    "Restore session · {}",
+                    "恢复会话 · {}",
+                    item.name
+                ))
             } else {
                 button
                     .icon(Asset::Archive)

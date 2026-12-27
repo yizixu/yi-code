@@ -55,9 +55,11 @@ pub fn prepare_bot(
     use cli::Bot as B;
     Ok(match action {
         B::List => BotCommand::Now(json!(library.global_bots)),
-        B::Show { id } => {
-            BotCommand::Now(json!(library.global_bot(id).context(t("Bot not found", "找不到指定 Bot"))?))
-        }
+        B::Show { id } => BotCommand::Now(json!(
+            library
+                .global_bot(id)
+                .context(t("Bot not found", "找不到指定 Bot"))?
+        )),
         B::Save {
             id,
             name,

@@ -364,7 +364,10 @@ impl Workspace {
                     ensure!(
                         input.marked_text_range(w, cx).is_none(),
                         "{}",
-                        t("Finish IME input before editing", "正在输入文字，请先完成输入")
+                        t(
+                            "Finish IME input before editing",
+                            "正在输入文字，请先完成输入"
+                        )
                     );
                     state.save(&self.ui_state_dir)?;
                     input.set_value(draft, w, cx);
@@ -654,7 +657,10 @@ impl GroupHost for Desktop<'_, '_> {
         ensure!(
             workspace.settings.can_use_provider(task.agent),
             "{}",
-            t("Provider unavailable; check settings", "供应商不可用，请检查设置")
+            t(
+                "Provider unavailable; check settings",
+                "供应商不可用，请检查设置"
+            )
         );
         if workspace
             .chats

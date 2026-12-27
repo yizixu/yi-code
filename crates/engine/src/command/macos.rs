@@ -273,9 +273,10 @@ pub fn assign_job(job: &Job, pid: u32) -> io::Result<()> {
 }
 
 pub fn job_process_ids(job: &Job) -> io::Result<Vec<u32>> {
-    let pid = job.0.get().ok_or_else(|| {
-        io::Error::other(t("Process group has not started", "进程组未启动"))
-    })?;
+    let pid = job
+        .0
+        .get()
+        .ok_or_else(|| io::Error::other(t("Process group has not started", "进程组未启动")))?;
     let out = Command::new("/bin/ps")
         .args(["-axo", "pid=,ppid="])
         .output()?;
@@ -298,9 +299,10 @@ pub fn job_process_ids(job: &Job) -> io::Result<Vec<u32>> {
 }
 
 pub fn job_active_processes(job: &Job) -> io::Result<u32> {
-    let pid = job.0.get().ok_or_else(|| {
-        io::Error::other(t("Process group has not started", "进程组未启动"))
-    })?;
+    let pid = job
+        .0
+        .get()
+        .ok_or_else(|| io::Error::other(t("Process group has not started", "进程组未启动")))?;
     let mut child = 0i32;
     let count = unsafe {
         libc::proc_listchildpids(

@@ -986,7 +986,10 @@ impl Workspace {
                                 .xsmall()
                                 .rounded(px(7.))
                                 .label(t("Mark All Read", "全部已读"))
-                                .accessibility_label(t("Mark all notifications as read", "全部标记为已读"))
+                                .accessibility_label(t(
+                                    "Mark all notifications as read",
+                                    "全部标记为已读",
+                                ))
                                 .tooltip(t("Mark all notifications as read", "全部标记为已读"))
                                 .on_click(move |_, _, cx| {
                                     let _ = weak_mark_all.update(cx, |s, cx| {

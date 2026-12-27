@@ -162,9 +162,9 @@ fn build_draft(
     } = args;
     let existing = id
         .map(|id| {
-            store
-                .get(id)
-                .with_context(|| crate::tf!("Scheduled task not found: {id}", "找不到定时任务 {id}"))
+            store.get(id).with_context(|| {
+                crate::tf!("Scheduled task not found: {id}", "找不到定时任务 {id}")
+            })
         })
         .transpose()?;
     let trigger = build_cli_trigger(

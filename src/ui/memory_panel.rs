@@ -237,7 +237,10 @@ impl Workspace {
                     }
                     Err(error) => {
                         self.error = Some(if action == HistoryAction::Update {
-                            tf!("Failed to revert edit: {error:#}", "撤回修改失败：{error:#}")
+                            tf!(
+                                "Failed to revert edit: {error:#}",
+                                "撤回修改失败：{error:#}"
+                            )
                         } else {
                             tf!(
                                 "Failed to restore memory: {error:#}",
@@ -1442,7 +1445,10 @@ impl Workspace {
                         .with_size(px(22.))
                         .text_color(theme.muted_foreground.opacity(0.6)),
                 )
-                .child(hint(t("No memory change history yet", "暂无记忆变更历史"), cx))
+                .child(hint(
+                    t("No memory change history yet", "暂无记忆变更历史"),
+                    cx,
+                ))
         } else {
             col()
                 .w_full()

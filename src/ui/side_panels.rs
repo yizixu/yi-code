@@ -275,10 +275,11 @@ impl Workspace {
                             "协作（Ctrl+4）· {active_count} 个进行中，{pending} 个待处理"
                         )
                     }
-                    SideTab::SideChat if unread => {
-                        t("Collaboration (Ctrl+4) · Unread results", "协作（Ctrl+4）· 有未读结果")
-                            .into()
-                    }
+                    SideTab::SideChat if unread => t(
+                        "Collaboration (Ctrl+4) · Unread results",
+                        "协作（Ctrl+4）· 有未读结果",
+                    )
+                    .into(),
                     _ => tf!("{name} ({shortcut})", "{name}（{shortcut}）"),
                 }
             };
@@ -459,7 +460,10 @@ pub(super) fn render_panel_expand_button(
     let tip = if expanded {
         t("Exit Full Width (Ctrl+Shift+M)", "退出铺满（Ctrl+Shift+M）")
     } else {
-        t("Expand to Full Width (Ctrl+Shift+M)", "铺满应用宽度（Ctrl+Shift+M）")
+        t(
+            "Expand to Full Width (Ctrl+Shift+M)",
+            "铺满应用宽度（Ctrl+Shift+M）",
+        )
     };
     let icon_size = if size >= 30. { 15. } else { 14. };
     Button::new(id)

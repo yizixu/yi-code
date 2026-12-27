@@ -36,7 +36,10 @@ pub(super) fn menu_item(workspace: WeakEntity<Workspace>, slug: String) -> Popup
                     Ok(_) => {}
                     Err(error) => s.push_notice(
                         notices::NoticeLevel::Error,
-                        tf!("Failed to open session window: {error}", "打开会话窗口失败：{error}"),
+                        tf!(
+                            "Failed to open session window: {error}",
+                            "打开会话窗口失败：{error}"
+                        ),
                         cx,
                     ),
                 }
@@ -63,7 +66,12 @@ pub fn run(dir: PathBuf, id: String) {
                 appearance.apply(window, cx);
                 cx.new(|cx| SessionView::new(dir, id, None, window, cx))
             })
-            .expect(t("Failed to open session window", "无法打开会话窗口"));
+            .unwrap_or_else(|error| {
+                panic!(
+                    "{}: {error:?}",
+                    t("Failed to open session window", "无法打开会话窗口")
+                )
+            });
             cx.on_window_closed(|cx, _| cx.quit()).detach();
             #[cfg(not(feature = "acp-smoke"))]
             cx.activate(true);
@@ -291,9 +299,10 @@ impl SessionView {
     fn header(&self, window: &Window, surfaces: &Surfaces, cx: &Context<Self>) -> Div {
         let snapshot = &self.snapshot;
         let (status, color) = match snapshot.status.as_str() {
-            _ if self.watch_error.is_some() => {
-                (t("Subscription disconnected", "订阅已断开"), surfaces.negative)
-            }
+            _ if self.watch_error.is_some() => (
+                t("Subscription disconnected", "订阅已断开"),
+                surfaces.negative,
+            ),
             _ if !self.connected => (t("Subscribing", "正在订阅"), surfaces.sub),
             "running" => (t("Running", "运行中"), cx.theme().ring),
             "awaiting_approval" => (t("Pending Approval", "待审批"), surfaces.warning),

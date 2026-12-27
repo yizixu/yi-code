@@ -697,7 +697,10 @@ pub fn npm_command() -> Result<Command> {
     }
     bail!(
         "{}",
-        t("Please install Node.js and npm first", "请先安装 Node.js 和 npm")
+        t(
+            "Please install Node.js and npm first",
+            "请先安装 Node.js 和 npm"
+        )
     )
 }
 
@@ -724,7 +727,10 @@ pub fn codex_npm_prefix() -> Result<PathBuf> {
     }
     bail!(
         "{}",
-        t("Codex npm entry point not found", "找不到 Codex 的 npm 入口")
+        t(
+            "Codex npm entry point not found",
+            "找不到 Codex 的 npm 入口"
+        )
     )
 }
 

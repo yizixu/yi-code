@@ -131,8 +131,10 @@ impl Workspace {
         let original_name = existing.map(|p| p.name.clone());
 
         let name_input = cx.new(|cx| {
-            let mut input = InputState::new(w, cx)
-                .placeholder(t("e.g. cpa, new-api, deepseek", "例如：cpa、new-api、deepseek"));
+            let mut input = InputState::new(w, cx).placeholder(t(
+                "e.g. cpa, new-api, deepseek",
+                "例如：cpa、new-api、deepseek",
+            ));
             if !initial_name.is_empty() {
                 input.set_value(initial_name, w, cx);
             }
@@ -452,10 +454,8 @@ impl Workspace {
                         {
                             s.settings.pi_relays.editor = None;
                         }
-                        s.settings.pi_relays.notice = Some(tf!(
-                            "Deleted relay \"{name}\".",
-                            "已删除中转站「{name}」。"
-                        ));
+                        s.settings.pi_relays.notice =
+                            Some(tf!("Deleted relay \"{name}\".", "已删除中转站「{name}」。"));
                         s.chats.release_provider(&s.view.library, Agent::PiChat);
                         s.run_provider_action(Agent::PiChat, None, cx);
                     }
@@ -613,12 +613,10 @@ impl Workspace {
                 .px_5()
                 .py_6()
                 .gap_2()
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(t("No custom relays configured yet", "尚未配置任何自定义中转站")),
-                )
+                .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(t(
+                    "No custom relays configured yet",
+                    "尚未配置任何自定义中转站",
+                )))
                 .child(
                     hint(
                         t(

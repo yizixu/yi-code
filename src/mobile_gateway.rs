@@ -51,8 +51,12 @@ fn launch(dir: &Path) -> Result<(Child, command::Job)> {
     );
     // 已手动启动的网关继续使用原进程，避免重复创建 SSH 隧道。
     for port in [8788, 8787] {
-        TcpListener::bind((Ipv4Addr::LOCALHOST, port))
-            .with_context(|| tf!("Local port {port} is already in use", "本机端口 {port} 已被占用"))?;
+        TcpListener::bind((Ipv4Addr::LOCALHOST, port)).with_context(|| {
+            tf!(
+                "Local port {port} is already in use",
+                "本机端口 {port} 已被占用"
+            )
+        })?;
     }
     let mut cmd = command::command(&config.node);
     cmd.arg(config.bridge)

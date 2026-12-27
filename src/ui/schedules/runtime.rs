@@ -220,8 +220,10 @@ impl Workspace {
         );
         self.open_chat(&slug, window, cx);
         if self.chats.session_offline(&slug) {
-            self.chats
-                .fail_cli_job(&slug, t("Unable to start session connection", "无法启动会话连接"));
+            self.chats.fail_cli_job(
+                &slug,
+                t("Unable to start session connection", "无法启动会话连接"),
+            );
         } else {
             self.chats.drive_cli_job(&slug);
         }

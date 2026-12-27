@@ -39,7 +39,11 @@ impl Workspace {
                 + message.attachments.files.len()
                 + message.attachments.contexts.len();
             let text = if message.notification {
-                t("Collaboration result · pending summary", "协作结果 · 等待汇总").to_owned()
+                t(
+                    "Collaboration result · pending summary",
+                    "协作结果 · 等待汇总",
+                )
+                .to_owned()
             } else {
                 message.text.replace(['\n', '\r'], " ")
             };

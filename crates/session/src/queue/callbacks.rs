@@ -232,10 +232,9 @@ impl QueueState {
                 .tasks
                 .iter()
                 .map(|task| {
-                    let result = task
-                        .result
-                        .as_ref()
-                        .expect(t("task terminal state verified", "已核对任务终态"));
+                    let result = task.result.as_ref().unwrap_or_else(|| {
+                        panic!("{}", t("task terminal state verified", "已核对任务终态"))
+                    });
                     json!({
                         "session_id": task.session_id, "message_id": task.message_id,
                         "state": result.state, "summary": result.summary, "model": result.model,

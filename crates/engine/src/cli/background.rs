@@ -39,10 +39,10 @@ pub fn is_host() -> bool {
 
 pub(super) fn cli_executable() -> Result<PathBuf> {
     if is_host() || is_mcp_worker() {
-        return Ok(PathBuf::from(
-            std::env::var_os(CLI_PATH)
-                .context(t("Missing workbench CLI path", "缺少工作台 CLI 路径"))?,
-        ));
+        return Ok(PathBuf::from(std::env::var_os(CLI_PATH).context(t(
+            "Missing workbench CLI path",
+            "缺少工作台 CLI 路径",
+        ))?));
     }
     Ok(std::env::current_exe()?.with_file_name(format!("yi{}", std::env::consts::EXE_SUFFIX)))
 }

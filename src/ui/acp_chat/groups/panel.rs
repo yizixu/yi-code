@@ -1407,7 +1407,13 @@ impl Workspace {
             .find(|m| Some(&m.slug) == group.host.as_ref())
             .map(|m| m.name.as_str());
         let route_hint = host_name.map_or_else(
-            || t("Unmentioned messages go to all members", "未点名默认发给全员").to_owned(),
+            || {
+                t(
+                    "Unmentioned messages go to all members",
+                    "未点名默认发给全员",
+                )
+                .to_owned()
+            },
             |name| {
                 tf!(
                     "Unmentioned messages go to host {name}",
@@ -1590,7 +1596,10 @@ impl Workspace {
                                     .px_2()
                                     .rounded(px(8.))
                                     .label(t("@all", "@全体"))
-                                    .tooltip(t("All members reply in parallel", "所有成员同时并行回复"))
+                                    .tooltip(t(
+                                        "All members reply in parallel",
+                                        "所有成员同时并行回复",
+                                    ))
                                     .on_click(cx.listener(|s, _, w, cx| {
                                         s.apply_group_broadcast_prefix(t("all", "全体"), w, cx);
                                     })),
@@ -1652,9 +1661,7 @@ mod tests {
         assert!(s.icon == Some(SessionStatus::Running) && s.badge.as_deref() == Some("Replying"));
 
         let s = summarize_group_sidebar_status(false, false, false, 1, 1, false);
-        assert!(
-            s.icon == Some(SessionStatus::Running) && s.badge.as_deref() == Some("1 replying")
-        );
+        assert!(s.icon == Some(SessionStatus::Running) && s.badge.as_deref() == Some("1 replying"));
 
         let s = summarize_group_sidebar_status(false, false, false, 0, 1, false);
         assert!(s.icon == Some(SessionStatus::Queued) && s.badge.as_deref() == Some("Queued"));
@@ -1694,7 +1701,10 @@ mod tests {
             false,
         );
         assert_eq!(queued_connecting.header_badge, None);
-        assert_eq!(queued_connecting.placeholder.as_deref(), Some("Connecting…"));
+        assert_eq!(
+            queued_connecting.placeholder.as_deref(),
+            Some("Connecting…")
+        );
 
         let running_thinking = reply_status_display(
             State::Running,
@@ -1727,10 +1737,7 @@ mod tests {
             false,
         );
         assert_eq!(running_streaming.header_badge, None);
-        assert_eq!(
-            running_streaming.placeholder.as_deref(),
-            Some("Replying…")
-        );
+        assert_eq!(running_streaming.placeholder.as_deref(), Some("Replying…"));
 
         let failed_with_error = reply_status_display(
             State::Failed,

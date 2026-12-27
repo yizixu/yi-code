@@ -37,7 +37,13 @@ const CONFIG_THINKING_ID: &str = "thinking";
 
 const THINKING_LEVELS: [(&str, &str, &str, &str, &str); 6] = [
     ("off", "Off", "关闭", "Disable reasoning", "关闭思考推理"),
-    ("minimal", "Minimal", "极低", "Minimal reasoning budget", "极简推理预算"),
+    (
+        "minimal",
+        "Minimal",
+        "极低",
+        "Minimal reasoning budget",
+        "极简推理预算",
+    ),
     ("low", "Low", "低", "Light reasoning", "轻量推理"),
     ("medium", "Medium", "中", "Balanced reasoning", "均衡推理"),
     ("high", "High", "高", "Deep reasoning", "深度推理"),
@@ -1067,8 +1073,8 @@ fn build_config_options(
         let choices = THINKING_LEVELS
             .iter()
             .map(|(id, label_en, label_zh, desc_en, desc_zh)| {
-                SessionConfigSelectOption::new(*id, t(*label_en, *label_zh))
-                    .description(t(*desc_en, *desc_zh))
+                SessionConfigSelectOption::new(*id, t(label_en, label_zh))
+                    .description(t(desc_en, desc_zh))
             })
             .collect::<Vec<_>>();
         options.push(

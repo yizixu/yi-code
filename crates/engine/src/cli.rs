@@ -496,7 +496,10 @@ pub enum Session {
             help = "Create as a regular tab session in the target workspace (not in collaboration panel, no report-back, no auto-archive)"
         )]
         standalone: bool,
-        #[arg(long, help = "Automatically wake the calling session when the first task finishes")]
+        #[arg(
+            long,
+            help = "Automatically wake the calling session when the first task finishes"
+        )]
         notify: bool,
         #[arg(
             long,
@@ -536,7 +539,10 @@ pub enum Session {
         id: String,
         #[command(flatten)]
         message: Box<SessionMessage>,
-        #[arg(long, help = "Automatically wake the calling session when the message finishes")]
+        #[arg(
+            long,
+            help = "Automatically wake the calling session when the message finishes"
+        )]
         notify: bool,
         #[arg(
             long,
@@ -613,7 +619,10 @@ pub enum Session {
 
 #[derive(clap::Args, Default, Serialize, Deserialize)]
 pub struct ConfigOptions {
-    #[arg(value_name = "KEY_OR_PAIR", help = "Pass KEY VALUE or one or more KEY=VALUE pairs")]
+    #[arg(
+        value_name = "KEY_OR_PAIR",
+        help = "Pass KEY VALUE or one or more KEY=VALUE pairs"
+    )]
     args: Vec<String>,
     #[arg(long, help = "Set model (exact value or unique label/substring match)")]
     model: Option<String>,
@@ -680,7 +689,9 @@ pub enum GroupMember {
         #[command(flatten)]
         options: ConfigOptions,
     },
-    #[command(about = "Review a member approval in the window, or confirm with --confirm as terminal user")]
+    #[command(
+        about = "Review a member approval in the window, or confirm with --confirm as terminal user"
+    )]
     Approve {
         group_id: Uuid,
         member_slug: String,
@@ -717,7 +728,9 @@ pub enum Group {
         #[arg(long)]
         clear: bool,
     },
-    #[command(about = "Query unread @me mentions for group chats, or use --clear to mark a group as read")]
+    #[command(
+        about = "Query unread @me mentions for group chats, or use --clear to mark a group as read"
+    )]
     Mentions {
         group_id: Option<Uuid>,
         #[arg(long, requires = "group_id")]
@@ -772,7 +785,9 @@ pub enum Group {
         #[arg(long)]
         confirm: bool,
     },
-    #[command(about = "Send a task to a group chat; supports leading @name, @all/@全体, @discuss/@讨论, and members can @me/@我 in the current round")]
+    #[command(
+        about = "Send a task to a group chat; supports leading @name, @all/@全体, @discuss/@讨论, and members can @me/@我 in the current round"
+    )]
     Send {
         group_id: Uuid,
         #[arg(long)]
@@ -786,7 +801,11 @@ pub enum Group {
     Wait {
         group_id: Uuid,
         round_id: Uuid,
-        #[arg(long, default_value_t = 300, help = "Maximum seconds to wait (0 checks once)")]
+        #[arg(
+            long,
+            default_value_t = 300,
+            help = "Maximum seconds to wait (0 checks once)"
+        )]
         timeout: u32,
     },
     #[command(about = "Read group messages")]
@@ -852,9 +871,15 @@ pub enum Bot {
         id: Uuid,
         #[arg(long)]
         activate: bool,
-        #[arg(long, help = "Automatically wake the calling session when the Bot task finishes")]
+        #[arg(
+            long,
+            help = "Automatically wake the calling session when the Bot task finishes"
+        )]
         notify: bool,
-        #[arg(long, help = "Join a collaboration batch; close with batch-close after dispatching")]
+        #[arg(
+            long,
+            help = "Join a collaboration batch; close with batch-close after dispatching"
+        )]
         batch: Option<String>,
         #[arg(
             long,
@@ -1401,7 +1426,7 @@ fn local_app_data_known_folder() -> PathBuf {
 #[cfg(target_os = "macos")]
 fn local_app_data_known_folder() -> PathBuf {
     std::env::home_dir()
-        .expect(t("Missing user home directory", "缺少用户主目录"))
+        .unwrap_or_else(|| panic!("{}", t("Missing user home directory", "缺少用户主目录")))
         .join("Library/Application Support")
 }
 
@@ -1734,10 +1759,8 @@ async fn dispatch(dir: &Path, mut command: Command, allow_start: bool) -> Result
                     read_task_file(&path)?
                 };
                 *values = Some(
-                    serde_json::from_str(text.trim_start_matches('\u{feff}')).context(t(
-                        "Answer must be a JSON object",
-                        "回答必须是 JSON 对象",
-                    ))?,
+                    serde_json::from_str(text.trim_start_matches('\u{feff}'))
+                        .context(t("Answer must be a JSON object", "回答必须是 JSON 对象"))?,
                 );
             }
         }
@@ -1998,7 +2021,10 @@ pub fn make_pipe(pipe: &str, first: bool) -> Result<ServerStream> {
     unsafe {
         LocalFree(descriptor);
     }
-    result.context(t("Failed to create yi-code CLI pipe", "无法创建 yi-code CLI 管道"))
+    result.context(t(
+        "Failed to create yi-code CLI pipe",
+        "无法创建 yi-code CLI 管道",
+    ))
 }
 
 async fn handle(
@@ -2049,7 +2075,10 @@ async fn write_packet(
     let bytes = serde_json::to_vec(value)?;
     ensure!(
         bytes.len() <= MAX_PACKET,
-        t("Data exceeds CLI packet size limit", "数据超过 CLI 大小上限")
+        t(
+            "Data exceeds CLI packet size limit",
+            "数据超过 CLI 大小上限"
+        )
     );
     stream.write_u32_le(bytes.len() as u32).await?;
     stream.write_all(&bytes).await?;
@@ -2060,7 +2089,10 @@ async fn read_packet<T: DeserializeOwned>(stream: &mut (impl AsyncReadExt + Unpi
     let len = stream.read_u32_le().await? as usize;
     ensure!(
         len <= MAX_PACKET,
-        t("Data exceeds CLI packet size limit", "数据超过 CLI 大小上限")
+        t(
+            "Data exceeds CLI packet size limit",
+            "数据超过 CLI 大小上限"
+        )
     );
     let mut bytes = vec![0; len];
     stream.read_exact(&mut bytes).await?;

@@ -586,7 +586,7 @@ def main():
             "updates": {"channel": "local"},
             "chat_defaults": {"default_full_access": False},
             "providers": {"codex": False, "antigravity": True, "opencode": False, "codebuddy": False, "pi": False},
-            "general": {"desktop_notifications": False, "notification_sound": False},
+            "general": {"language": "zh-CN", "desktop_notifications": False, "notification_sound": False},
         }
         (data / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
         (fixture / "bot-defaults").touch()

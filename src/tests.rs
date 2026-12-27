@@ -1532,7 +1532,10 @@ fn backend_lists_and_checks_out_remote_branch() -> Result<()> {
         "origin/fyjl-scene4.6".into(),
     ));
     let err = err.expect("conflict checkout should fail");
-    assert!(err.contains("uncommitted local changes or conflicting files"), "{err}");
+    assert!(
+        err.contains("uncommitted local changes or conflicting files"),
+        "{err}"
+    );
     assert_eq!(view.branch, "main");
     assert_eq!(fs::read_to_string(local.join("app.txt"))?, "local-dirty\n");
 

@@ -89,8 +89,10 @@ impl Host {
                 action: Action::Watch { id },
             } => commands::watch_target(&self.store.library, &id, |task| self.provider_id(task))
                 .and_then(|task| {
-                    let client =
-                        watch.context(t("Missing session subscription channel", "缺少会话订阅通道"))?;
+                    let client = watch.context(t(
+                        "Missing session subscription channel",
+                        "缺少会话订阅通道",
+                    ))?;
                     let initial = session::snapshot(task, self.chats.get(&task.slug), &self.queues);
                     Ok(self.watches.subscribe(&task.slug, client, initial))
                 }),
@@ -184,7 +186,10 @@ impl Host {
                 self.store.edit_workspace(&id, name, checkout)?
             }
             Change::DeleteWorkspace(id) => return self.delete_workspace(&id),
-            _ => unreachable!("{}", t("only workspace mutations are handled", "仅处理工作区变更")),
+            _ => unreachable!(
+                "{}",
+                t("only workspace mutations are handled", "仅处理工作区变更")
+            ),
         }
         Ok(json!({"applied":true}))
     }
@@ -405,10 +410,9 @@ impl Host {
                 "群成员会话请通过 group 命令访问"
             )
         );
-        let chat = self
-            .chats
-            .get_mut(&slug)
-            .context(ErrorCode::Conflict.message(t("Please connect the session first", "请先连接会话")))?;
+        let chat = self.chats.get_mut(&slug).context(
+            ErrorCode::Conflict.message(t("Please connect the session first", "请先连接会话")),
+        )?;
         chat.prepare_config(options, sender)?;
         Ok(slug)
     }
@@ -555,10 +559,8 @@ impl Host {
         let chat = self.chats.get(&slug);
         ensure!(
             !chat.is_some_and(|chat| chat.config_job.is_some()),
-            ErrorCode::Conflict.message(t(
-                "Session is currently being configured",
-                "会话正在配置中"
-            ))
+            ErrorCode::Conflict
+                .message(t("Session is currently being configured", "会话正在配置中"))
         );
         match action {
             Action::Wait { message, .. } => {
@@ -591,7 +593,10 @@ impl Host {
                 let empty = self.queues.get(&slug).is_none();
                 ensure!(
                     !draft || empty,
-                    t("This draft session already has a pending task", "该临时会话已有待发任务")
+                    t(
+                        "This draft session already has a pending task",
+                        "该临时会话已有待发任务"
+                    )
                 );
                 let (message, mut receipt) =
                     self.queues.dispatch(&slug, text, attachments, callback)?;
@@ -627,7 +632,8 @@ impl Host {
                 self.chats
                     .get_mut(&slug)
                     .context(
-                        ErrorCode::Conflict.message(t("Session is not connected yet", "会话尚未连接")),
+                        ErrorCode::Conflict
+                            .message(t("Session is not connected yet", "会话尚未连接")),
                     )?
                     .steer(&slug, &mut self.queues, message, turn)?;
                 Ok(json!({"message_id":message,"accepted":true}))

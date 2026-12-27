@@ -726,7 +726,10 @@ impl Workspace {
                 enter,
                 ..
             } => {
-                super::cli_commands::require_terminal_user(sender, t("terminal input", "终端输入"))?;
+                super::cli_commands::require_terminal_user(
+                    sender,
+                    t("terminal input", "终端输入"),
+                )?;
                 ensure!(
                     !text.chars().any(char::is_control),
                     "{}",
@@ -763,7 +766,10 @@ impl Workspace {
                 }))
             }
             T::Close { terminal, .. } => {
-                super::cli_commands::require_terminal_user(sender, t("close terminal", "关闭终端"))?;
+                super::cli_commands::require_terminal_user(
+                    sender,
+                    t("close terminal", "关闭终端"),
+                )?;
                 if let Some(worker_id) = terminal {
                     let group = self
                         .terminals
@@ -2352,8 +2358,13 @@ fn build_terminal_tab_menu_items(
         .disabled(!has_other),
     )
     .item(
-        close_item(t("Close All Tabs", "关闭全部标签页"), Asset::SquareX, all_ids, None)
-            .disabled(!has_all),
+        close_item(
+            t("Close All Tabs", "关闭全部标签页"),
+            Asset::SquareX,
+            all_ids,
+            None,
+        )
+        .disabled(!has_all),
     )
     .item(
         close_item(

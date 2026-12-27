@@ -371,7 +371,11 @@ fn pending_queue_button_label(
     match next_severity {
         PendingSeverity::Running => tf!("Running ({running_count})", "进行中（{running_count}）"),
         PendingSeverity::NeedsAttention | PendingSeverity::Unread => {
-            tf!("Pending ({})", "待处理（{}）", attention_count + unread_count)
+            tf!(
+                "Pending ({})",
+                "待处理（{}）",
+                attention_count + unread_count
+            )
         }
     }
 }
@@ -1299,7 +1303,10 @@ impl Workspace {
             shortcut_row(t("Insert newline", "输入框换行"), &[newline_keys]),
             shortcut_row(t("Focus chat input", "聚焦聊天输入框"), &[&["Ctrl", "L"]]),
             shortcut_row(
-                t("Reference files / context / commands", "引用文件 / 上下文 / 命令"),
+                t(
+                    "Reference files / context / commands",
+                    "引用文件 / 上下文 / 命令",
+                ),
                 &[&["@"], &["#"], &["/"]],
             ),
             shortcut_row(
@@ -1310,7 +1317,10 @@ impl Workspace {
                 t("Accept / close completion list", "候选弹窗确认 / 关闭"),
                 &[&["Enter"], &["Tab"], &["Esc"]],
             ),
-            shortcut_row(t("Paste image or file", "粘贴图片或文件"), &[&["Ctrl", "V"]]),
+            shortcut_row(
+                t("Paste image or file", "粘贴图片或文件"),
+                &[&["Ctrl", "V"]],
+            ),
             shortcut_row(
                 t("Search messages in session", "搜索当前会话消息"),
                 &[&["Ctrl", "F"]],
@@ -1343,19 +1353,37 @@ impl Workspace {
                 &[&["Ctrl", "K"]],
             ),
             shortcut_row(t("Add local project", "添加本地项目"), &[&["Ctrl", "O"]]),
-            shortcut_row(t("Toggle left sidebar", "展开 / 收起左侧栏"), &[&["Ctrl", "B"]]),
-            shortcut_row(t("Open / return from Settings", "打开 / 返回设置"), &[&["Ctrl", ","]]),
+            shortcut_row(
+                t("Toggle left sidebar", "展开 / 收起左侧栏"),
+                &[&["Ctrl", "B"]],
+            ),
+            shortcut_row(
+                t("Open / return from Settings", "打开 / 返回设置"),
+                &[&["Ctrl", ","]],
+            ),
         ];
 
         let panel_rows = vec![
             shortcut_row(t("Toggle Files panel", "切换文件面板"), &[&["Ctrl", "1"]]),
             shortcut_row(
-                t("Toggle Review (Git changes) panel", "切换审查（Git 变更）面板"),
+                t(
+                    "Toggle Review (Git changes) panel",
+                    "切换审查（Git 变更）面板",
+                ),
                 &[&["Ctrl", "2"]],
             ),
-            shortcut_row(t("Toggle Terminal panel", "切换终端面板"), &[&["Ctrl", "3"]]),
-            shortcut_row(t("Toggle Collaboration panel", "切换协作面板"), &[&["Ctrl", "4"]]),
-            shortcut_row(t("Toggle Browser panel", "切换浏览器面板"), &[&["Ctrl", "5"]]),
+            shortcut_row(
+                t("Toggle Terminal panel", "切换终端面板"),
+                &[&["Ctrl", "3"]],
+            ),
+            shortcut_row(
+                t("Toggle Collaboration panel", "切换协作面板"),
+                &[&["Ctrl", "4"]],
+            ),
+            shortcut_row(
+                t("Toggle Browser panel", "切换浏览器面板"),
+                &[&["Ctrl", "5"]],
+            ),
             shortcut_row(
                 t(
                     "Expand / restore right panel width",
@@ -1855,16 +1883,10 @@ impl Workspace {
                                     .truncate()
                                     .child(t("Create a dedicated Bot", "创建专属 Bot")),
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(surfaces.sub)
-                                    .truncate()
-                                    .child(t(
-                                        "Custom persona + dedicated memory",
-                                        "独立人设 + 专属记忆",
-                                    )),
-                            ),
+                            .child(div().text_xs().text_color(surfaces.sub).truncate().child(t(
+                                "Custom persona + dedicated memory",
+                                "独立人设 + 专属记忆",
+                            ))),
                     )
                     .child(
                         Icon::new(Asset::Plus)
@@ -4036,13 +4058,18 @@ impl Workspace {
 
         let body = if visible.is_empty() {
             let (empty_icon, empty_text) = match tab {
-                SessionListTab::Open => (Asset::MessageSquare, t("No open sessions", "暂无打开的会话")),
-                SessionListTab::Closed => {
-                    (Asset::ListCollapse, t("No closed sessions", "暂无已关闭的会话"))
-                }
-                SessionListTab::Archived => {
-                    (Asset::Archive, t("No archived sessions", "暂无已归档的会话"))
-                }
+                SessionListTab::Open => (
+                    Asset::MessageSquare,
+                    t("No open sessions", "暂无打开的会话"),
+                ),
+                SessionListTab::Closed => (
+                    Asset::ListCollapse,
+                    t("No closed sessions", "暂无已关闭的会话"),
+                ),
+                SessionListTab::Archived => (
+                    Asset::Archive,
+                    t("No archived sessions", "暂无已归档的会话"),
+                ),
             };
             col()
                 .w_full()
@@ -4453,90 +4480,89 @@ impl Workspace {
             total_count.to_string()
         };
 
-        let header =
-            col()
-                .flex_shrink_0()
-                .gap_3()
-                .px_5()
-                .pt_4()
-                .pb_3()
-                .border_b_1()
-                .border_color(surfaces.line)
-                .child(
-                    row()
-                        .pr_10()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            row()
-                                .gap_2()
-                                .child(heading(t("Archived Sessions", "已归档会话")))
-                                .when(total_count > 0, |r| {
-                                    r.child(
-                                        div()
-                                            .px_1p5()
-                                            .py(px(1.))
-                                            .rounded_full()
-                                            .bg(surfaces.tint)
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .font_family(mono_font(cx))
-                                            .text_color(cx.theme().ring)
-                                            .child(count_label),
-                                    )
-                                }),
-                        )
-                        .when(total_count > 0, |r| {
-                            r.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(surfaces.sub)
-                                    .child(t("Click a session to reopen it", "点击会话即可重新打开")),
-                            )
-                        }),
-                )
-                .when(total_count > 0, |col| {
-                    col.child(
+        let header = col()
+            .flex_shrink_0()
+            .gap_3()
+            .px_5()
+            .pt_4()
+            .pb_3()
+            .border_b_1()
+            .border_color(surfaces.line)
+            .child(
+                row()
+                    .pr_10()
+                    .justify_between()
+                    .gap_2()
+                    .child(
                         row()
-                            .flex_shrink_0()
-                            .h(px(36.))
-                            .px_2p5()
                             .gap_2()
-                            .rounded(px(10.))
-                            .bg(surfaces.inset)
-                            .border_1()
-                            .border_color(surfaces.line)
-                            .child(
-                                Icon::new(Asset::Search)
-                                    .with_size(px(14.))
-                                    .text_color(surfaces.sub),
-                            )
-                            .child(
-                                div().flex_1().min_w_0().child(
-                                    Input::new(&self.archive_modal.search)
-                                        .appearance(false)
-                                        .h(px(28.))
-                                        .aria_label(t("Search archived sessions", "搜索已归档会话")),
-                                ),
-                            )
-                            .when(searching, |bar| {
-                                bar.child(
-                                    Button::new("clear-archived-search")
-                                        .ghost()
-                                        .xsmall()
-                                        .size(px(20.))
-                                        .rounded(px(5.))
-                                        .icon(IconName::Close)
-                                        .tooltip(t("Clear search", "清除搜索"))
-                                        .accessibility_label(t("Clear search", "清除搜索"))
-                                        .on_click(cx.listener(|s, _, w, cx| {
-                                            s.archive_modal.clear_search(w, cx);
-                                            cx.notify();
-                                        })),
+                            .child(heading(t("Archived Sessions", "已归档会话")))
+                            .when(total_count > 0, |r| {
+                                r.child(
+                                    div()
+                                        .px_1p5()
+                                        .py(px(1.))
+                                        .rounded_full()
+                                        .bg(surfaces.tint)
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .font_family(mono_font(cx))
+                                        .text_color(cx.theme().ring)
+                                        .child(count_label),
                                 )
                             }),
                     )
-                });
+                    .when(total_count > 0, |r| {
+                        r.child(
+                            div()
+                                .text_xs()
+                                .text_color(surfaces.sub)
+                                .child(t("Click a session to reopen it", "点击会话即可重新打开")),
+                        )
+                    }),
+            )
+            .when(total_count > 0, |col| {
+                col.child(
+                    row()
+                        .flex_shrink_0()
+                        .h(px(36.))
+                        .px_2p5()
+                        .gap_2()
+                        .rounded(px(10.))
+                        .bg(surfaces.inset)
+                        .border_1()
+                        .border_color(surfaces.line)
+                        .child(
+                            Icon::new(Asset::Search)
+                                .with_size(px(14.))
+                                .text_color(surfaces.sub),
+                        )
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                Input::new(&self.archive_modal.search)
+                                    .appearance(false)
+                                    .h(px(28.))
+                                    .aria_label(t("Search archived sessions", "搜索已归档会话")),
+                            ),
+                        )
+                        .when(searching, |bar| {
+                            bar.child(
+                                Button::new("clear-archived-search")
+                                    .ghost()
+                                    .xsmall()
+                                    .size(px(20.))
+                                    .rounded(px(5.))
+                                    .icon(IconName::Close)
+                                    .tooltip(t("Clear search", "清除搜索"))
+                                    .accessibility_label(t("Clear search", "清除搜索"))
+                                    .on_click(cx.listener(|s, _, w, cx| {
+                                        s.archive_modal.clear_search(w, cx);
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
+                )
+            });
 
         let body = if total_count == 0 {
             col()

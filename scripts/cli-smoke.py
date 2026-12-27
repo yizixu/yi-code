@@ -3068,12 +3068,13 @@ def main():
         project.mkdir()
         settings = {
             "theme": "system", "accent": "violet", "font": "Microsoft YaHei UI", "size": 14,
+            "general": {"language": "zh-CN"},
             "updates": {"channel": "local"},
             "providers": {"codex": False, "antigravity": True, "opencode": False, "codebuddy": False, "pi": False},
         }
         if (options.headless or options.handoff or options.watch or options.group or options.session_file
                 or options.notify or options.schedule or options.schedule_handoff):
-            settings["general"] = {"desktop_notifications": False, "notification_sound": False}
+            settings["general"].update(desktop_notifications=False, notification_sound=False)
         if options.watch:
             settings["chat_defaults"] = {"default_full_access": False}
         (data / "settings.json").write_text(json.dumps(settings), encoding="utf-8")

@@ -252,7 +252,10 @@ fn file_in_workspace(dir: &Path, path: &Path) -> Result<PathBuf> {
     let path = dir.join(path).canonicalize()?;
     ensure!(
         path.starts_with(&dir),
-        t("File is outside the specified workspace", "文件不在指定工作区内")
+        t(
+            "File is outside the specified workspace",
+            "文件不在指定工作区内"
+        )
     );
     Ok(path)
 }

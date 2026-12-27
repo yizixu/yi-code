@@ -54,7 +54,10 @@ impl Host {
                 )
             }
             Provider::Refresh | Provider::Manage { .. } => Err(ErrorCode::Unsupported
-                .message(t("This action requires the workbench window", "此操作需要工作台窗口"))
+                .message(t(
+                    "This action requires the workbench window",
+                    "此操作需要工作台窗口",
+                ))
                 .into()),
         };
         let _ = reply.send(result);

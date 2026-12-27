@@ -297,12 +297,12 @@ impl FieldState {
             FieldKind::Integer { .. } | FieldKind::Number { .. } if input().trim().is_empty() => {
                 None
             }
-            FieldKind::Integer { .. } => Some(json!(
-                input()
-                    .trim()
-                    .parse::<i64>()
-                    .map_err(|_| t("Please enter a valid integer", "请输入有效的整数"))?
-            )),
+            FieldKind::Integer { .. } => {
+                Some(json!(input().trim().parse::<i64>().map_err(|_| t(
+                    "Please enter a valid integer",
+                    "请输入有效的整数"
+                ))?))
+            }
             FieldKind::Number { .. } => Some(json!(
                 input()
                     .trim()
@@ -600,9 +600,7 @@ impl QuestionCard {
                     .flex_1()
                     .min_w_0(),
                 )
-                .child(
-                    button("skip-question", t("Skip", "跳过"), QuestionAction::Decline).ghost(),
-                )
+                .child(button("skip-question", t("Skip", "跳过"), QuestionAction::Decline).ghost())
                 .when(has_prev, |d| {
                     d.child(
                         button(
@@ -618,9 +616,7 @@ impl QuestionCard {
         } else {
             panel_footer()
                 .justify_end()
-                .child(
-                    button("skip-question", t("Skip", "跳过"), QuestionAction::Decline).ghost(),
-                )
+                .child(button("skip-question", t("Skip", "跳过"), QuestionAction::Decline).ghost())
                 .when(can_submit, |d| {
                     d.child(
                         button(
@@ -817,18 +813,18 @@ impl QuestionCard {
                 }),
             FieldKind::Toggle { .. } => row()
                 .gap_2()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(choice(0, t("Yes", "是").into(), None, false)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(choice(1, t("No", "否").into(), None, false)),
-                ),
+                .child(div().flex_1().min_w_0().child(choice(
+                    0,
+                    t("Yes", "是").into(),
+                    None,
+                    false,
+                )))
+                .child(div().flex_1().min_w_0().child(choice(
+                    1,
+                    t("No", "否").into(),
+                    None,
+                    false,
+                ))),
             _ => col().pt_0p5().child(input(field.label.clone())),
         }
     }

@@ -25,9 +25,8 @@ struct HistoryHit {
 
 impl SessionView {
     pub(super) fn open_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(t("Enter keyword", "输入关键词"))
-        });
+        let input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(t("Enter keyword", "输入关键词")));
         let input_subscription =
             cx.subscribe_in(&input, window, |view, _, event, window, cx| match event {
                 InputEvent::Change => {
@@ -135,13 +134,10 @@ impl HistorySearch {
                 row()
                     .gap_2()
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&self.input).aria_label(t(
-                                "History search keyword",
-                                "历史关键词",
-                            ))),
+                        div().flex_1().min_w_0().child(
+                            Input::new(&self.input)
+                                .aria_label(t("History search keyword", "历史关键词")),
+                        ),
                     )
                     .child(
                         Button::new("submit-history")

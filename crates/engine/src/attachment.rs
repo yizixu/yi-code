@@ -64,7 +64,11 @@ pub fn prepare_path(path: &Path, directory: &Path) -> Result<PreparedAttachment>
 }
 
 fn prepare_file(path: &Path, directory: &Path) -> Result<PreparedAttachment> {
-    ensure!(path.is_file(), "{}", t("Please select a file", "请选择文件"));
+    ensure!(
+        path.is_file(),
+        "{}",
+        t("Please select a file", "请选择文件")
+    );
     let filename = path
         .file_name()
         .context(t("Failed to get file name", "无法获得文件名"))?;
@@ -225,7 +229,10 @@ mod tests {
         let Err(error) = stage_paths(&paths, root.path()) else {
             panic!("应拒绝超过数量限制的附件");
         };
-        assert_eq!(error.to_string(), "Up to 8 attachments can be added per message");
+        assert_eq!(
+            error.to_string(),
+            "Up to 8 attachments can be added per message"
+        );
     }
 
     #[test]

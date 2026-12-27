@@ -160,7 +160,10 @@ pub fn export(dir: &Path, name: &str, destination: &Path) -> Result<()> {
     let (parent, file_name) = file_location(destination)?;
     ensure!(
         ends_in(destination, file_name),
-        t("Export path must end with a file name", "导出路径须以文件名结尾")
+        t(
+            "Export path must end with a file name",
+            "导出路径须以文件名结尾"
+        )
     );
     let mut staged = tempfile::NamedTempFile::new_in(&parent.path)?;
     staged.write_all(text.as_bytes())?;
@@ -201,7 +204,8 @@ pub fn remove(dir: &Path, name: &str) -> Result<()> {
         let result = rename_new(&skill_handle, &removed);
         #[cfg(unix)]
         let result = rename_new(&skill_dir, &removed);
-        result.with_context(|| crate::tf!("Failed to remove skill {name}", "无法卸载技能 {name}"))?;
+        result
+            .with_context(|| crate::tf!("Failed to remove skill {name}", "无法卸载技能 {name}"))?;
     }
     let cleanup = || -> Result<()> {
         #[cfg(unix)]
@@ -305,8 +309,8 @@ fn parse(text: &str) -> Result<Skill> {
             let mut options = serde_saphyr::Options::default();
             options.no_schema = true;
             options.strict_booleans = true;
-            let skill: Skill = serde_saphyr::from_str_with_options(&yaml[..end], options)
-                .context(t(
+            let skill: Skill =
+                serde_saphyr::from_str_with_options(&yaml[..end], options).context(t(
                     "Invalid skill YAML frontmatter",
                     "技能 YAML frontmatter 无效",
                 ))?;
@@ -364,17 +368,21 @@ fn load_user_skill(root: &Directory, name: &str) -> Result<(Skill, String)> {
     let path = root.path.join(name);
     let _handle = open_directory(&path, 0)?;
     let text = read_regular_file(&single_skill_file(&path)?)?;
-    let skill = parse_named(name, &text)
-        .with_context(|| crate::tf!("Installed skill is invalid: {name}", "已安装的技能无效 {name}"))?;
+    let skill = parse_named(name, &text).with_context(|| {
+        crate::tf!(
+            "Installed skill is invalid: {name}",
+            "已安装的技能无效 {name}"
+        )
+    })?;
     Ok((skill, text))
 }
 
 fn single_skill_file(directory: &Path) -> Result<PathBuf> {
     let mut entries = fs::read_dir(directory)?;
-    let first = entries
-        .next()
-        .transpose()?
-        .context(t("Skill directory is missing SKILL.md", "技能目录缺少 SKILL.md"))?;
+    let first = entries.next().transpose()?.context(t(
+        "Skill directory is missing SKILL.md",
+        "技能目录缺少 SKILL.md",
+    ))?;
     ensure!(
         first.file_name() == SKILL_FILE && entries.next().transpose()?.is_none(),
         crate::tf!(

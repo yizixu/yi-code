@@ -2278,7 +2278,10 @@ impl Workspace {
                     .icon(Icon::new(gpui::assets::IconName::GitBranch).with_size(px(13.)))
                     .disabled(busy)
                     .tooltip(if is_user {
-                        t("Fork new session from this prompt", "从此条提问分叉出新会话")
+                        t(
+                            "Fork new session from this prompt",
+                            "从此条提问分叉出新会话",
+                        )
                     } else {
                         t("Fork new session from here", "从这里分叉出新会话")
                     })
@@ -2441,7 +2444,9 @@ impl Workspace {
                     format!("Completed {tools} {}", plural(tools, "action", "actions"))
                 }
                 (0, tools) => format!("Called {tools} {}", plural(tools, "tool", "tools")),
-                (thoughts, 0) => format!("Thought {thoughts} {}", plural(thoughts, "time", "times")),
+                (thoughts, 0) => {
+                    format!("Thought {thoughts} {}", plural(thoughts, "time", "times"))
+                }
                 (thoughts, tools) => format!(
                     "Thought {thoughts} {} · Called {tools} {}",
                     plural(thoughts, "time", "times"),
@@ -3721,7 +3726,11 @@ fn tool_details(id: &ToolCallId, tool: &Tool, cx: &App) -> impl IntoElement + us
             .child(label(key, text).text_sm())
     };
     if let Some(input) = &tool.input {
-        body = body.child(section(("input", 0), t("Arguments", "参数"), formatted(input)));
+        body = body.child(section(
+            ("input", 0),
+            t("Arguments", "参数"),
+            formatted(input),
+        ));
     }
     if !tool.locations.is_empty() {
         body = body.child(section(
@@ -3754,7 +3763,11 @@ fn tool_details(id: &ToolCallId, tool: &Tool, cx: &App) -> impl IntoElement + us
     if tool.content.is_empty()
         && let Some(output) = &tool.output
     {
-        body = body.child(section(("output", 0), t("Output", "输出"), formatted(output)));
+        body = body.child(section(
+            ("output", 0),
+            t("Output", "输出"),
+            formatted(output),
+        ));
     }
     let surfaces = Surfaces::new(cx);
     div()
@@ -5032,7 +5045,10 @@ mod tests {
         for (title, action) in [
             ("yi_memory_write", Some("Write memory")),
             ("mcp__yi-code__yi_status", Some("Check workbench status")),
-            ("yi-code_yi_session_create", Some("Create collaboration session")),
+            (
+                "yi-code_yi_session_create",
+                Some("Create collaboration session"),
+            ),
             ("yi_skill_read", Some("Read workbench skill")),
             ("yi_unknown", None),
             ("user-mcp / yi_skill_read", None),

@@ -153,7 +153,10 @@ impl NativeWebView {
             .map_err(|e| anyhow::anyhow!("{}", tf!("Failed to get view: {e}", "无法获取视图 {e}")))?
             .as_raw()
         else {
-            bail!("{}", t("Failed to locate AppKit view", "无法定位 AppKit 视图"))
+            bail!(
+                "{}",
+                t("Failed to locate AppKit view", "无法定位 AppKit 视图")
+            )
         };
         let events = Box::new(Events { tab_id, tx });
         let id = Sha256::digest(profile.as_os_str().as_encoded_bytes());

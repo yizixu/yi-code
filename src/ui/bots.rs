@@ -278,7 +278,10 @@ impl Workspace {
         let Some(bot) = self.view.library.global_bot(id).cloned() else {
             self.push_notice(
                 notices::NoticeLevel::Error,
-                t("Bot has been removed; please choose another.", "Bot 已移除，请重新选择。"),
+                t(
+                    "Bot has been removed; please choose another.",
+                    "Bot 已移除，请重新选择。",
+                ),
                 cx,
             );
             return;
@@ -519,7 +522,10 @@ impl Workspace {
             .w_full()
             .h(px(ACTION_HEIGHT))
             .dropdown_caret(true)
-            .accessibility_label(tf!("Select Bot {label}, {summary}", "选择 Bot {label}，{summary}"))
+            .accessibility_label(tf!(
+                "Select Bot {label}, {summary}",
+                "选择 Bot {label}，{summary}"
+            ))
             .label(summary)
             .when(matches!(picker, BotPicker::Tools), |button| {
                 button.tooltip(t(

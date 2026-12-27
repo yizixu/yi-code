@@ -68,7 +68,10 @@ impl UpdateChannel {
             Self::Stable => t("Stable releases only", "仅正式版"),
             Self::Beta => t("Includes stable and beta releases", "包含正式版和测试版"),
             Self::Local => t("Local or shared directory", "本地或共享目录"),
-            Self::Unavailable => t("Please select an update channel again", "请重新选择更新渠道"),
+            Self::Unavailable => t(
+                "Please select an update channel again",
+                "请重新选择更新渠道",
+            ),
         }
     }
 }
@@ -215,7 +218,10 @@ pub fn check_for_updates(config: &UpdateConfig) -> Result<UpdateInfo> {
 fn check_local_dir(dir: &Path, current: &str, current_exe: &Path) -> Result<UpdateInfo> {
     ensure!(
         !dir.as_os_str().is_empty(),
-        t("Enter a local update directory first", "请先填写本地更新检查目标目录")
+        t(
+            "Enter a local update directory first",
+            "请先填写本地更新检查目标目录"
+        )
     );
     ensure!(
         dir.is_dir(),
@@ -235,7 +241,11 @@ fn check_local_dir(dir: &Path, current: &str, current_exe: &Path) -> Result<Upda
         source_label: dir.display().to_string(),
         release_url: None,
         has_update: false,
-        detail: t("Installed build matches local directory", "已安装本地目录中的构建").into(),
+        detail: t(
+            "Installed build matches local directory",
+            "已安装本地目录中的构建",
+        )
+        .into(),
         artifact: None,
     };
 
@@ -302,7 +312,10 @@ fn check_local_dir(dir: &Path, current: &str, current_exe: &Path) -> Result<Upda
         } else {
             let cli =
                 resolve_safe_child(&dir, manifest_file(manifest.cli_file.as_deref(), "yi.exe"))
-                    .context(t("Manifest is missing companion yi.exe", "清单缺少配套的 yi.exe"))?;
+                    .context(t(
+                        "Manifest is missing companion yi.exe",
+                        "清单缺少配套的 yi.exe",
+                    ))?;
             local_binary_artifact(target, cli, sha256)?
         }
     } else if dir.join("yi-code.exe").is_file() {
@@ -315,7 +328,10 @@ fn check_local_dir(dir: &Path, current: &str, current_exe: &Path) -> Result<Upda
         let sha256 = sha256_file(&zip)?;
         info.latest_version = zip
             .file_name()
-            .context(t("Unable to read update archive filename", "无法读取更新包文件名"))?
+            .context(t(
+                "Unable to read update archive filename",
+                "无法读取更新包文件名",
+            ))?
             .to_string_lossy()
             .into_owned();
         info.published_at = format_file_mtime(&zip);
@@ -390,8 +406,10 @@ fn local_binary_artifact(exe: PathBuf, cli: PathBuf, sha256: String) -> Result<U
             "工作台和配套 CLI 必须是两个文件",
         )
     );
-    let cli_sha256 =
-        sha256_file(&cli).context(t("Failed to read companion yi.exe", "无法读取配套的 yi.exe"))?;
+    let cli_sha256 = sha256_file(&cli).context(t(
+        "Failed to read companion yi.exe",
+        "无法读取配套的 yi.exe",
+    ))?;
     Ok(UpdateArtifact::LocalBinary {
         exe,
         cli,
@@ -484,15 +502,20 @@ pub fn stage_and_launch_update(info: &UpdateInfo) -> Result<()> {
     let staging = tempfile::Builder::new()
         .prefix("yi-code-update-")
         .tempdir()
-        .context(t("Failed to create temporary update directory", "无法创建临时更新目录"))?;
+        .context(t(
+            "Failed to create temporary update directory",
+            "无法创建临时更新目录",
+        ))?;
 
     stage_artifact(artifact, staging.path())?;
     verify_windows_pe(&staging.path().join("yi-code.exe")).context(t(
         "New yi-code.exe verification failed",
         "新版 yi-code.exe 校验失败",
     ))?;
-    verify_windows_pe(&staging.path().join("yi.exe"))
-        .context(t("Companion yi.exe verification failed", "配套 yi.exe 校验失败"))?;
+    verify_windows_pe(&staging.path().join("yi.exe")).context(t(
+        "Companion yi.exe verification failed",
+        "配套 yi.exe 校验失败",
+    ))?;
 
     let script_path = staging.path().join("apply-update.ps1");
     let log_path = std::env::temp_dir().join("yi-code-updater.log");
@@ -536,7 +559,10 @@ fn spawn_update_script(script_path: &Path) -> Result<std::process::Child> {
     let base_flags = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP;
     launch(base_flags | CREATE_BREAKAWAY_FROM_JOB)
         .or_else(|_| launch(base_flags))
-        .context(t("Failed to launch background update script", "无法启动后台更新脚本"))
+        .context(t(
+            "Failed to launch background update script",
+            "无法启动后台更新脚本",
+        ))
 }
 
 #[cfg(windows)]
@@ -555,8 +581,10 @@ fn stage_artifact(artifact: &UpdateArtifact, staging_dir: &Path) -> Result<()> {
             sha256,
             cli_sha256,
         } => {
-            fs::copy(exe, &staged_exe)
-                .context(t("Failed to copy new yi-code.exe", "复制新版 yi-code.exe 失败"))?;
+            fs::copy(exe, &staged_exe).context(t(
+                "Failed to copy new yi-code.exe",
+                "复制新版 yi-code.exe 失败",
+            ))?;
             verify_sha256(&staged_exe, sha256).context(t(
                 "yi-code.exe changed; please check for updates again",
                 "yi-code.exe 已变化，请重新检查更新",
@@ -631,30 +659,42 @@ try {
 fn verify_windows_pe(path: &Path) -> Result<()> {
     use std::io::{Seek, SeekFrom};
 
-    let mut file =
-        File::open(path).with_context(|| tf!("Failed to open {}", "无法打开 {}", path.display()))?;
+    let mut file = File::open(path)
+        .with_context(|| tf!("Failed to open {}", "无法打开 {}", path.display()))?;
     let len = file.metadata()?.len();
     ensure!(
         len >= MIN_PE_SIZE,
-        t("Update executable has an invalid file size", "更新程序文件体积异常")
+        t(
+            "Update executable has an invalid file size",
+            "更新程序文件体积异常"
+        )
     );
     let mut dos = [0; 64];
     file.read_exact(&mut dos)?;
     ensure!(
         &dos[..2] == b"MZ",
-        t("Update file is missing Windows DOS header", "更新文件缺少 Windows DOS 头")
+        t(
+            "Update file is missing Windows DOS header",
+            "更新文件缺少 Windows DOS 头"
+        )
     );
     let offset = u32::from_le_bytes(dos[60..64].try_into()?) as u64;
     ensure!(
         offset >= 64 && offset + 26 <= len,
-        t("Update file has an invalid PE header offset", "更新文件的 PE 头位置无效")
+        t(
+            "Update file has an invalid PE header offset",
+            "更新文件的 PE 头位置无效"
+        )
     );
     file.seek(SeekFrom::Start(offset))?;
     let mut pe = [0; 26];
     file.read_exact(&mut pe)?;
     ensure!(
         &pe[..4] == b"PE\0\0",
-        t("Update file is missing Windows PE signature", "更新文件缺少 Windows PE 签名")
+        t(
+            "Update file is missing Windows PE signature",
+            "更新文件缺少 Windows PE 签名"
+        )
     );
     let machine = u16::from_le_bytes(pe[4..6].try_into()?);
     let (expected_machine, expected_magic) = match std::env::consts::ARCH {
@@ -949,8 +989,13 @@ fn find_newest_local_zip(dir: &Path) -> Result<Option<PathBuf>> {
 }
 
 fn sha256_file(path: &Path) -> Result<String> {
-    let mut file = File::open(path)
-        .with_context(|| tf!("Failed to open file: {}", "无法打开文件：{}", path.display()))?;
+    let mut file = File::open(path).with_context(|| {
+        tf!(
+            "Failed to open file: {}",
+            "无法打开文件：{}",
+            path.display()
+        )
+    })?;
     let mut hasher = Sha256::new();
     std::io::copy(&mut file, &mut hasher)?;
     Ok(format!("{:x}", hasher.finalize()))

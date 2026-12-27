@@ -76,7 +76,10 @@ pub(super) fn fetch_verified(path: &Path, manifest: &Manifest) -> Result<()> {
     ensure!(
         sha512_file(path)?.eq_ignore_ascii_case(&manifest.sha512),
         "{}",
-        t("Antigravity CLI checksum mismatch", "Antigravity CLI 校验和不匹配")
+        t(
+            "Antigravity CLI checksum mismatch",
+            "Antigravity CLI 校验和不匹配"
+        )
     );
     Ok(())
 }
@@ -97,13 +100,10 @@ fn fetch_archive(path: &Path, url: &str) -> Result<()> {
         None,
         &[0],
     )?;
-    let size: u64 = std::str::from_utf8(&length)?
-        .trim()
-        .parse()
-        .context(t(
-            "Failed to read Antigravity installer package size",
-            "无法读取 Antigravity 安装包大小",
-        ))?;
+    let size: u64 = std::str::from_utf8(&length)?.trim().parse().context(t(
+        "Failed to read Antigravity installer package size",
+        "无法读取 Antigravity 安装包大小",
+    ))?;
     ensure!(
         (1..=1024 * 1024 * 1024).contains(&size),
         "{}",

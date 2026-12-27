@@ -53,18 +53,17 @@ pub fn run(cmd: &mut Command, input: Option<&[u8]>, accepted: &[i32]) -> Result<
     })
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
-    let mut child = cmd.spawn().with_context(|| {
-        crate::tf!(
-            "Failed to launch {}",
-            "无法启动 {}",
-            exe.to_string_lossy()
-        )
-    })?;
+    let mut child = cmd
+        .spawn()
+        .with_context(|| crate::tf!("Failed to launch {}", "无法启动 {}", exe.to_string_lossy()))?;
     if let Some(data) = input {
         let written = child
             .stdin
             .take()
-            .context(t("Child process has no standard input", "子进程没有标准输入"))?
+            .context(t(
+                "Child process has no standard input",
+                "子进程没有标准输入",
+            ))?
             .write_all(data);
         if let Err(e) = written {
             let _ = child.wait_with_output();

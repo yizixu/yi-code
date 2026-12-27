@@ -853,7 +853,10 @@ impl Workspace {
                             .px_0()
                             .rounded(px(6.))
                             .cursor_pointer()
-                            .tooltip(t("Send to session for AI handoff diagnosis", "带入会话进行 AI 接手诊断"))
+                            .tooltip(t(
+                                "Send to session for AI handoff diagnosis",
+                                "带入会话进行 AI 接手诊断",
+                            ))
                             .icon(
                                 Icon::new(Asset::Sparkles)
                                     .with_size(px(12.5))
@@ -1033,7 +1036,10 @@ impl Workspace {
                             .px_0()
                             .rounded(px(6.))
                             .cursor_pointer()
-                            .tooltip(t("Send to session for AI diagnosis", "带入会话进行 AI 诊断"))
+                            .tooltip(t(
+                                "Send to session for AI diagnosis",
+                                "带入会话进行 AI 诊断",
+                            ))
                             .icon(
                                 Icon::new(Asset::Sparkles)
                                     .with_size(px(12.5))

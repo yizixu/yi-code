@@ -2057,7 +2057,8 @@ impl Workspace {
                 Some(Form::RenameProject(project, _)) => {
                     let name = self.project_name.read(cx).value().to_string();
                     if name.trim().is_empty() {
-                        self.error = Some(t("Please enter a project name", "请输入项目名称").into());
+                        self.error =
+                            Some(t("Please enter a project name", "请输入项目名称").into());
                         self.project_name.focus_handle(cx).focus(w, cx);
                     } else {
                         self.run(Command::RenameProject(project, name), cx);
@@ -2066,7 +2067,8 @@ impl Workspace {
                 Some(Form::RenameSession(slug, _)) => {
                     let name = self.workspace_name.read(cx).value().to_string();
                     if name.trim().is_empty() {
-                        self.error = Some(t("Please enter a session name", "请输入会话名称").into());
+                        self.error =
+                            Some(t("Please enter a session name", "请输入会话名称").into());
                         self.workspace_name.focus_handle(cx).focus(w, cx);
                     } else {
                         self.run(Command::RenameSession(slug, name), cx);
@@ -2075,7 +2077,8 @@ impl Workspace {
                 Some(Form::NewBranch(wid)) => {
                     let branch = self.workspace_name.read(cx).value().to_string();
                     if branch.trim().is_empty() {
-                        self.error = Some(t("Please enter a branch name", "请输入新分支名称").into());
+                        self.error =
+                            Some(t("Please enter a branch name", "请输入新分支名称").into());
                         self.workspace_name.focus_handle(cx).focus(w, cx);
                     } else {
                         self.run(Command::CheckoutBranch(wid, branch, true), cx);
@@ -3155,7 +3158,11 @@ impl Workspace {
             return col()
                 .gap_4()
                 .p_5()
-                .child(div().pr_8().child(heading(t("Rename Project", "重命名项目"))))
+                .child(
+                    div()
+                        .pr_8()
+                        .child(heading(t("Rename Project", "重命名项目"))),
+                )
                 .when_some(dir_hint, |d, dir| {
                     d.child(readonly_form_field(
                         "rename-project-dir",
@@ -3203,7 +3210,11 @@ impl Workspace {
             return col()
                 .gap_4()
                 .p_5()
-                .child(div().pr_8().child(heading(t("Rename Session", "重命名会话"))))
+                .child(
+                    div()
+                        .pr_8()
+                        .child(heading(t("Rename Session", "重命名会话"))),
+                )
                 .child(
                     col()
                         .gap_1p5()
@@ -3242,7 +3253,11 @@ impl Workspace {
             return col()
                 .gap_4()
                 .p_5()
-                .child(div().pr_8().child(heading(t("New Git Branch", "新建 Git 分支"))))
+                .child(
+                    div()
+                        .pr_8()
+                        .child(heading(t("New Git Branch", "新建 Git 分支"))),
+                )
                 .child(
                     col()
                         .gap_1p5()
@@ -3285,7 +3300,11 @@ impl Workspace {
         col()
             .gap_4()
             .p_5()
-            .child(div().pr_8().child(heading(t("Add Local Project", "添加本地项目"))))
+            .child(
+                div()
+                    .pr_8()
+                    .child(heading(t("Add Local Project", "添加本地项目"))),
+            )
             .child(
                 col()
                     .gap_1p5()
@@ -3352,7 +3371,10 @@ impl Workspace {
             {
                 (
                     t("Start a New Conversation", "开始新对话"),
-                    t("Choose an agent to start chatting.", "选择智能体，开始一段对话。"),
+                    t(
+                        "Choose an agent to start chatting.",
+                        "选择智能体，开始一段对话。",
+                    ),
                     t("New Conversation", "新建对话"),
                     Click::NewSession(p, workspace),
                     gpui::assets::IconName::MessageSquare,
@@ -5194,9 +5216,10 @@ impl Workspace {
                     "Use Left and Right arrow keys to resize",
                     "使用左、右方向键调整宽度",
                 ))
-                    .track_focus(&self.left_resize_focus)
-                    .focus_visible(|style| style.bg(active.opacity(0.22)))
-                    .on_key_down(cx.listener(move |s, event: &KeyDownEvent, w, cx| {
+                .track_focus(&self.left_resize_focus)
+                .focus_visible(|style| style.bg(active.opacity(0.22)))
+                .on_key_down(cx.listener(
+                    move |s, event: &KeyDownEvent, w, cx| {
                         let max = Self::left_sidebar_max(
                             f32::from(w.viewport_size().width),
                             s.panels.open,
@@ -5214,7 +5237,8 @@ impl Workspace {
                         );
                         cx.stop_propagation();
                         cx.notify();
-                    }))
+                    },
+                ))
             })
             .child(
                 div()

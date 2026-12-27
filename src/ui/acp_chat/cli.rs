@@ -430,10 +430,7 @@ impl Chats {
         let chat = self
             .tasks
             .get_mut(id)
-            .context(ErrorCode::Conflict.message(t(
-                "Session is not connected",
-                "会话尚未连接",
-            )))?;
+            .context(ErrorCode::Conflict.message(t("Session is not connected", "会话尚未连接")))?;
         crate::session_commands::ensure_steer_turn(&chat.core, turn)?;
         ensure!(
             chat.supports_steer(agent),
@@ -493,10 +490,7 @@ impl Chats {
         let chat = self
             .tasks
             .get(id)
-            .context(ErrorCode::Conflict.message(t(
-                "Connect the session first",
-                "请先连接会话",
-            )))?;
+            .context(ErrorCode::Conflict.message(t("Connect the session first", "请先连接会话")))?;
         ensure!(
             chat.core.phase == Phase::Idle || chat.core.phase.is_opening(),
             ErrorCode::Conflict.message(t(
@@ -535,10 +529,7 @@ impl Chats {
         let chat = self
             .tasks
             .get_mut(id)
-            .context(ErrorCode::Conflict.message(t(
-                "Session is not connected",
-                "会话尚未连接",
-            )))?;
+            .context(ErrorCode::Conflict.message(t("Session is not connected", "会话尚未连接")))?;
         let question = match &action {
             yi_engine::cli::Session::Answer { request, .. } => Some(*request),
             _ => None,
@@ -554,10 +545,7 @@ impl Chats {
         let chat = self
             .tasks
             .get_mut(id)
-            .context(ErrorCode::Conflict.message(t(
-                "Session is not connected",
-                "会话尚未连接",
-            )))?;
+            .context(ErrorCode::Conflict.message(t("Session is not connected", "会话尚未连接")))?;
         chat.core.check_cancel(message)?;
         ensure!(
             chat.send(acp::Input::Cancel),
@@ -744,14 +732,10 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<Value> {
-        let chat = self
-            .chats
-            .tasks
-            .get(id)
-            .context(ErrorCode::Conflict.message(t(
-                "Session is not connected",
-                "会话尚未连接",
-            )))?;
+        let chat =
+            self.chats.tasks.get(id).context(
+                ErrorCode::Conflict.message(t("Session is not connected", "会话尚未连接")),
+            )?;
         let approval = chat
             .core
             .permissions()

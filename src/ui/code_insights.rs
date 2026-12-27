@@ -495,21 +495,14 @@ impl Workspace {
                             .with_size(px(24.))
                             .text_color(surfaces.mut_fg),
                     )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(surfaces.soft)
-                            .child(t("No analyzable source files detected", "未检测到可分析的源代码文件")),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(surfaces.mut_fg)
-                            .child(t(
-                                "Supports Rust, TS/JS, Python, Go, and common text source files",
-                                "支持 Rust、TS/JS、Python、Go 及常见文本源码",
-                            )),
-                    ),
+                    .child(div().text_sm().text_color(surfaces.soft).child(t(
+                        "No analyzable source files detected",
+                        "未检测到可分析的源代码文件",
+                    )))
+                    .child(div().text_xs().text_color(surfaces.mut_fg).child(t(
+                        "Supports Rust, TS/JS, Python, Go, and common text source files",
+                        "支持 Rust、TS/JS、Python、Go 及常见文本源码",
+                    ))),
             );
         }
 

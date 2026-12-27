@@ -292,11 +292,7 @@ impl Workspace {
                     Ok(outcome) => {
                         s.settings.antigravity_accounts.pool = outcome.pool;
                         s.settings.antigravity_accounts.loaded = true;
-                        let msg = tf!(
-                            "Switched to account {}",
-                            "已切换至账号 {}",
-                            outcome.email
-                        );
+                        let msg = tf!("Switched to account {}", "已切换至账号 {}", outcome.email);
                         s.settings.antigravity_accounts.feedback = Some(Ok(msg.clone()));
                         s.apply_antigravity_account_status(outcome.status, cx);
                         s.push_notice(
@@ -757,11 +753,7 @@ impl Workspace {
                 .pt_0p5()
                 .child(
                     hint(
-                        tf!(
-                            "{} saved accounts",
-                            "已保存 {} 个账号",
-                            accounts.len()
-                        ),
+                        tf!("{} saved accounts", "已保存 {} 个账号", accounts.len()),
                         cx,
                     )
                     .text_xs(),

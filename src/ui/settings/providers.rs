@@ -602,7 +602,10 @@ fn provider_usage(
                 ))
         }))
         .when_some(info.credits.as_ref(), |body, balance| {
-            body.child(hint(tf!("Credit balance {balance}", "点数余额 {balance}"), cx))
+            body.child(hint(
+                tf!("Credit balance {balance}", "点数余额 {balance}"),
+                cx,
+            ))
         })
         .when(
             agent == Agent::CodexChat && (!info.groups.is_empty() || info.reset_credits > 0),
@@ -744,7 +747,9 @@ fn summarize_batch_update_skips(
         (0, many) => {
             let details = many
                 .iter()
-                .map(|(agent, reason)| tf!("{} ({})", "{}（{}）", agent.name(), reason.short_reason()))
+                .map(|(agent, reason)| {
+                    tf!("{} ({})", "{}（{}）", agent.name(), reason.short_reason())
+                })
                 .collect::<Vec<_>>()
                 .join(sep);
             Some((
@@ -755,7 +760,9 @@ fn summarize_batch_update_skips(
         (started, many) => {
             let details = many
                 .iter()
-                .map(|(agent, reason)| tf!("{} ({})", "{}（{}）", agent.name(), reason.short_reason()))
+                .map(|(agent, reason)| {
+                    tf!("{} ({})", "{}（{}）", agent.name(), reason.short_reason())
+                })
                 .collect::<Vec<_>>()
                 .join(sep);
             Some((
@@ -1839,7 +1846,10 @@ impl Workspace {
                                     .size(px(26.))
                                     .rounded(px(7.))
                                     .icon(IconName::Settings)
-                                    .accessibility_label(t("Manage provider quotas", "管理供应商额度"))
+                                    .accessibility_label(t(
+                                        "Manage provider quotas",
+                                        "管理供应商额度",
+                                    ))
                                     .tooltip(t("Open Provider Settings", "前往供应商设置"))
                                     .on_click(move |_, window, cx| {
                                         let _ = popover.update(cx, |state, cx| {
@@ -2256,7 +2266,11 @@ impl Workspace {
                     action_succeeded = outcome.is_ok();
                     card.feedback = outcome
                         .map_err(|error| {
-                            tf!("{} failed · {error:#}", "{}失败 · {error:#}", action.label())
+                            tf!(
+                                "{} failed · {error:#}",
+                                "{}失败 · {error:#}",
+                                action.label()
+                            )
                         })
                         .transpose();
                 }
@@ -2746,13 +2760,13 @@ impl Workspace {
                         Action::Logout => gpui::assets::IconName::LogOut,
                         Action::Uninstall => gpui::assets::IconName::Trash,
                     };
-                    PopupMenuItem::new(action.label()).icon(icon).on_click(
-                        move |_, window, cx| {
+                    PopupMenuItem::new(action.label())
+                        .icon(icon)
+                        .on_click(move |_, window, cx| {
                             let _ = weak.update(cx, |s, cx| {
                                 s.request_provider_action(agent, action, window, cx)
                             });
-                        },
-                    )
+                        })
                 };
                 let weak_refresh = weak.clone();
                 let mut menu = menu.item(
@@ -3481,7 +3495,10 @@ impl Workspace {
                         .size(px(30.))
                         .rounded(px(8.))
                         .loading(probing_codex)
-                        .tooltip(t("Refresh available Codex models", "刷新 Codex 可选模型列表"))
+                        .tooltip(t(
+                            "Refresh available Codex models",
+                            "刷新 Codex 可选模型列表",
+                        ))
                         .accessibility_label(t(
                             "Refresh available Codex models",
                             "刷新 Codex 可选模型列表",
@@ -3498,7 +3515,10 @@ impl Workspace {
             Some(if is_codex {
                 t("Click refresh to load models", "点击刷新获取模型列表")
             } else {
-                t("Auto-loads after opening a session", "打开一次会话后自动载入")
+                t(
+                    "Auto-loads after opening a session",
+                    "打开一次会话后自动载入",
+                )
             })
         } else {
             None

@@ -624,11 +624,7 @@ impl Workspace {
             .border_1()
             .border_color(surfaces.accent_edge)
             .tooltip(tip)
-            .accessibility_label(tf!(
-                "Update available: {}",
-                "有可用更新：{}",
-                info.detail
-            ))
+            .accessibility_label(tf!("Update available: {}", "有可用更新：{}", info.detail))
             .child(
                 row()
                     .gap_1p5()
@@ -719,7 +715,13 @@ impl Workspace {
         let notes = popover_release_notes(info).map(str::to_owned);
         let version_line = popover_version_summary(info);
         let subtitle = if !can_install {
-            Some(t("No installer available for this version yet", "该版本暂未提供安装包").to_owned())
+            Some(
+                t(
+                    "No installer available for this version yet",
+                    "该版本暂未提供安装包",
+                )
+                .to_owned(),
+            )
         } else {
             info.published_at.as_deref().map(|time| {
                 let formatted = format_popover_time(time);
@@ -1014,16 +1016,11 @@ impl Workspace {
                     .border_t_1()
                     .border_color(theme.border)
                     .child(Spinner::new().xsmall().color(theme.ring))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(surfaces.sub)
-                            .child(tf!(
-                                "Checking for updates from \"{}\" channel…",
-                                "正在从「{}」渠道检查更新…",
-                                channel.label()
-                            )),
-                    ),
+                    .child(div().text_xs().text_color(surfaces.sub).child(tf!(
+                        "Checking for updates from \"{}\" channel…",
+                        "正在从「{}」渠道检查更新…",
+                        channel.label()
+                    ))),
             )
         } else if updates.installing {
             Some(
@@ -1034,15 +1031,10 @@ impl Workspace {
                     .border_t_1()
                     .border_color(theme.border)
                     .child(Spinner::new().xsmall().color(theme.ring))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(surfaces.sub)
-                            .child(t(
-                                "Downloading and verifying update package…",
-                                "正在下载并校验更新包…",
-                            )),
-                    ),
+                    .child(div().text_xs().text_color(surfaces.sub).child(t(
+                        "Downloading and verifying update package…",
+                        "正在下载并校验更新包…",
+                    ))),
             )
         } else {
             updates.result.as_ref().map(|res| match res {
@@ -1245,8 +1237,8 @@ impl Workspace {
                     channel_buttons,
                     cx,
                 )
-                    .border_t_1()
-                    .border_color(theme.border),
+                .border_t_1()
+                .border_color(theme.border),
             )
             .children(local_dir_row)
             .children(status_block)

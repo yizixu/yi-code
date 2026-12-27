@@ -164,10 +164,7 @@ impl MobilePage {
                     "二维码已过期，请重新生成。",
                 )
             } else {
-                t(
-                    "QR code was used or refreshed.",
-                    "二维码已使用或已更新。",
-                )
+                t("QR code was used or refreshed.", "二维码已使用或已更新。")
             });
         }
         if action == Action::Revoke {
@@ -221,7 +218,10 @@ impl Render for MobilePage {
         };
         let Some(gateway) = &self.gateway else {
             let (status, detail) = if self.busy {
-                (t("Checking local gateway…", "正在检查本机网关…"), String::new())
+                (
+                    t("Checking local gateway…", "正在检查本机网关…"),
+                    String::new(),
+                )
             } else if let Some(state) = cx.try_global::<crate::mobile_gateway::Status>() {
                 (state.title, state.detail.clone())
             } else {

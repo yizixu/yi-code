@@ -575,7 +575,11 @@ fn resolve_target(
             "http" | "https" => return Ok(ImageTarget::Remote(url.to_string())),
             "file" => {
                 let path = url.to_file_path().map_err(|_| {
-                    t("Unable to resolve file:// image path", "无法解析 file:// 图片路径").to_owned()
+                    t(
+                        "Unable to resolve file:// image path",
+                        "无法解析 file:// 图片路径",
+                    )
+                    .to_owned()
                 })?;
                 return validate_local_path(path, is_windows);
             }
@@ -591,7 +595,11 @@ fn resolve_target(
             .ok()
             .and_then(|url| url.to_file_path().ok())
             .ok_or_else(|| {
-                t("Unable to resolve file:// image path", "无法解析 file:// 图片路径").to_owned()
+                t(
+                    "Unable to resolve file:// image path",
+                    "无法解析 file:// 图片路径",
+                )
+                .to_owned()
             })?;
         return validate_local_path(path, is_windows);
     }
@@ -615,9 +623,11 @@ fn resolve_target(
         return resolve_local_candidates(unslashed, None, is_windows);
     }
     if is_windows_drive_relative(unslashed) {
-        return Err(
-            t("Incomplete drive path is not supported", "不支持不完整的盘符路径").to_owned(),
-        );
+        return Err(t(
+            "Incomplete drive path is not supported",
+            "不支持不完整的盘符路径",
+        )
+        .to_owned());
     }
 
     if let Some(rest) = trimmed
@@ -671,8 +681,13 @@ fn build_candidate_path(
     if is_abs {
         Ok(path)
     } else {
-        let base = base_dir
-            .ok_or_else(|| t("Unable to resolve relative image path", "无法解析相对图片路径").to_owned())?;
+        let base = base_dir.ok_or_else(|| {
+            t(
+                "Unable to resolve relative image path",
+                "无法解析相对图片路径",
+            )
+            .to_owned()
+        })?;
         Ok(base.join(path))
     }
 }
@@ -916,7 +931,8 @@ fn decode_gif_frames(bytes: &[u8]) -> Result<RenderedMarkdownImage, String> {
     let mut orig_width = 0u32;
     let mut orig_height = 0u32;
     for frame in decoder.into_frames().take(MAX_GIF_FRAMES) {
-        let frame = frame.map_err(|_| t("Failed to decode GIF frame", "GIF 帧解码失败").to_owned())?;
+        let frame =
+            frame.map_err(|_| t("Failed to decode GIF frame", "GIF 帧解码失败").to_owned())?;
         let delay = frame.delay();
         let left = frame.left();
         let top = frame.top();

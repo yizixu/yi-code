@@ -323,7 +323,10 @@ impl Chat {
         )?;
         ensure!(
             sent,
-            t("Failed to send; the message is still in the queue", "发送失败，消息仍在队列中")
+            t(
+                "Failed to send; the message is still in the queue",
+                "发送失败，消息仍在队列中"
+            )
         );
         Ok(())
     }

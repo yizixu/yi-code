@@ -135,7 +135,11 @@ impl ScheduleTrigger {
                 Ok(Some(from + Duration::minutes(i64::from(*every_minutes))))
             }
             Self::Daily { hour, minute } => {
-                ensure!(*hour <= 23 && *minute <= 59, "{}", t("Invalid time", "时间无效"));
+                ensure!(
+                    *hour <= 23 && *minute <= 59,
+                    "{}",
+                    t("Invalid time", "时间无效")
+                );
                 let today = from.date_naive();
                 for offset in 0..=2 {
                     if let Some(date) = today.checked_add_days(chrono::Days::new(offset))
@@ -148,8 +152,16 @@ impl ScheduleTrigger {
                 Ok(None)
             }
             Self::Weekly { days, hour, minute } => {
-                ensure!(*hour <= 23 && *minute <= 59, "{}", t("Invalid time", "时间无效"));
-                ensure!(!days.is_empty(), "{}", t("No weekdays selected", "未选择星期"));
+                ensure!(
+                    *hour <= 23 && *minute <= 59,
+                    "{}",
+                    t("Invalid time", "时间无效")
+                );
+                ensure!(
+                    !days.is_empty(),
+                    "{}",
+                    t("No weekdays selected", "未选择星期")
+                );
                 let today = from.date_naive();
                 for offset in 0..=8 {
                     if let Some(date) = today.checked_add_days(chrono::Days::new(offset)) {
@@ -318,12 +330,7 @@ impl Completion {
     }
 
     pub fn message(&self) -> String {
-        crate::tf!(
-            "{}: {}",
-            "{}：{}",
-            self.run.source.label(),
-            self.run.detail
-        )
+        crate::tf!("{}: {}", "{}：{}", self.run.source.label(), self.run.detail)
     }
 
     pub fn failed(&self) -> bool {
@@ -731,8 +738,10 @@ impl ScheduleStore {
             )
         );
         self.unwritten_run = Some(pending.finish(outcome));
-        self.retry_completion()?
-            .context(t("Missing scheduled task run result", "缺少定时任务执行结果"))
+        self.retry_completion()?.context(t(
+            "Missing scheduled task run result",
+            "缺少定时任务执行结果",
+        ))
     }
 
     fn retry_completion(&mut self) -> Result<Option<Completion>> {
@@ -749,7 +758,9 @@ impl ScheduleStore {
             .tasks
             .iter_mut()
             .find(|t| t.id == task_id)
-            .with_context(|| crate::tf!("Schedule {task_id} not found", "找不到定时任务 {task_id}"))?;
+            .with_context(|| {
+                crate::tf!("Schedule {task_id} not found", "找不到定时任务 {task_id}")
+            })?;
         task.last_run_at = Some(run.started_at.clone());
         if task.target == pending.target
             && matches!(

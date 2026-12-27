@@ -133,10 +133,12 @@ impl ScheduleEditor {
                 .placeholder(t("Leave blank to use default model", "留空跟随默认模型"))
         });
         let prompt = cx.new(|cx| {
-            TextareaState::new(window, cx).auto_grow(3, 8).placeholder(t(
-                "Task prompt sent to the agent, Bot, or group chat on schedule…",
-                "定时触发时发送给智能体、Bot 或群聊的任务指令…",
-            ))
+            TextareaState::new(window, cx)
+                .auto_grow(3, 8)
+                .placeholder(t(
+                    "Task prompt sent to the agent, Bot, or group chat on schedule…",
+                    "定时触发时发送给智能体、Bot 或群聊的任务指令…",
+                ))
         });
         cx.subscribe_in(&prompt, window, |_, input, event: &InputEvent, w, cx| {
             if matches!(
@@ -902,16 +904,10 @@ impl Workspace {
                                     .truncate()
                                     .child(t("Create Scheduled Task", "创建定时任务")),
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(surfaces.sub)
-                                    .truncate()
-                                    .child(t(
-                                        "Runs standalone by default; optionally bind a workspace",
-                                        "默认独立运行，可按需绑定工作区",
-                                    )),
-                            ),
+                            .child(div().text_xs().text_color(surfaces.sub).truncate().child(t(
+                                "Runs standalone by default; optionally bind a workspace",
+                                "默认独立运行，可按需绑定工作区",
+                            ))),
                     )
                     .child(
                         Icon::new(Asset::Plus)
@@ -1196,11 +1192,13 @@ impl Workspace {
                                     } else {
                                         Asset::Power
                                     })
-                                    .on_click(move |_, w, cx| {
-                                        let _ = w2.update(cx, |s, cx| {
-                                            s.toggle_schedule_enabled(id, w, cx);
-                                        });
-                                    }),
+                                    .on_click(
+                                        move |_, w, cx| {
+                                            let _ = w2.update(cx, |s, cx| {
+                                                s.toggle_schedule_enabled(id, w, cx);
+                                            });
+                                        },
+                                    ),
                                 )
                                 .item(
                                     PopupMenuItem::new(t("Edit Scheduled Task", "编辑定时任务"))
@@ -1284,19 +1282,13 @@ impl Workspace {
                         .with_size(px(11.))
                         .flex_shrink_0(),
                 )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .child(if is_zh() {
-                            format!("{} 个会话", sessions.len())
-                        } else if sessions.len() == 1 {
-                            "1 session".to_owned()
-                        } else {
-                            format!("{} sessions", sessions.len())
-                        }),
-                )
+                .child(div().flex_1().min_w_0().truncate().child(if is_zh() {
+                    format!("{} 个会话", sessions.len())
+                } else if sessions.len() == 1 {
+                    "1 session".to_owned()
+                } else {
+                    format!("{} sessions", sessions.len())
+                }))
                 .when_some(latest_time.filter(|_| !expanded), |d, time| {
                     d.child(div().flex_shrink_0().text_xs().child(time))
                 });
@@ -1560,11 +1552,19 @@ impl Workspace {
                 }),
             ),
             ScheduleTarget::Session { .. } => (
-                t("Follow target session's workspace", "跟随目标会话所在工作区").into(),
+                t(
+                    "Follow target session's workspace",
+                    "跟随目标会话所在工作区",
+                )
+                .into(),
                 None,
             ),
             ScheduleTarget::Group { .. } => (
-                t("Follow target group chat's workspace", "跟随目标群聊所在工作区").into(),
+                t(
+                    "Follow target group chat's workspace",
+                    "跟随目标群聊所在工作区",
+                )
+                .into(),
                 None,
             ),
         };
@@ -2661,23 +2661,23 @@ impl Workspace {
                                 "暂无群聊，请先在左栏创建群聊",
                             ));
                         }
-                    for (id, label) in &groups {
-                        let weak = weak.clone();
-                        let id = *id;
-                        menu = menu.item(
-                            PopupMenuItem::new(label.clone())
-                                .checked(current == Some(id))
-                                .on_click(move |_, _, cx| {
-                                    let _ = weak.update(cx, |s, cx| {
-                                        s.schedule_editor.group_id = Some(id);
-                                        cx.notify();
-                                    });
-                                }),
-                        );
-                    }
-                    menu
-                }),
-        )
+                        for (id, label) in &groups {
+                            let weak = weak.clone();
+                            let id = *id;
+                            menu = menu.item(
+                                PopupMenuItem::new(label.clone())
+                                    .checked(current == Some(id))
+                                    .on_click(move |_, _, cx| {
+                                        let _ = weak.update(cx, |s, cx| {
+                                            s.schedule_editor.group_id = Some(id);
+                                            cx.notify();
+                                        });
+                                    }),
+                            );
+                        }
+                        menu
+                    }),
+            )
     }
 }
 

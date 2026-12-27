@@ -592,7 +592,10 @@ impl Workspace {
                 "Switch branch · Current {branch_label}",
                 "切换分支 · 当前 {branch_label}"
             ))
-            .accessibility_label(tf!("Switch branch · {branch_label}", "切换分支 · {branch_label}"))
+            .accessibility_label(tf!(
+                "Switch branch · {branch_label}",
+                "切换分支 · {branch_label}"
+            ))
             .child(
                 row()
                     .gap_1()
@@ -674,10 +677,9 @@ impl Workspace {
                         format!("{n} remote commits to pull ({u} · git pull --ff-only)")
                     }
                 }
-                (Some(u), _, true) => tf!(
-                    "Fetching remote updates ({u})…",
-                    "正在获取远端更新（{u}）…"
-                ),
+                (Some(u), _, true) => {
+                    tf!("Fetching remote updates ({u})…", "正在获取远端更新（{u}）…")
+                }
                 (Some(u), _, false) => tf!(
                     "Pull from remote (up to date with {u} · git pull --ff-only)",
                     "拉取远端（已与 {u} 同步 · git pull --ff-only）"
@@ -705,11 +707,9 @@ impl Workspace {
                 }
                 (None, n) if n > 0 => {
                     if is_zh() {
-                        format!(
-                            "有 {n} 个本地提交尚未推送到远端（当前分支未关联上游 · git push）"
-                        )
+                        format!("有 {n} 个本地提交尚未推送到远端（当前分支未关联上游 · git push）")
                     } else if n == 1 {
-                        format!("1 local commit not pushed (no upstream configured · git push)")
+                        "1 local commit not pushed (no upstream configured · git push)".to_owned()
                     } else {
                         format!("{n} local commits not pushed (no upstream configured · git push)")
                     }
@@ -894,20 +894,23 @@ impl Workspace {
                         let file_discard = file.clone();
                         let weak_discard = weak.clone();
                         menu = menu.item(
-                            PopupMenuItem::new(t("Discard Current File Changes", "丢弃当前文件改动"))
-                                .icon(review_action_icon(ReviewMenuAction::DiscardCurrentFile))
-                                .on_click(move |_, w, cx| {
-                                    let _ = weak_discard.update(cx, |s, cx| {
-                                        s.click(
-                                            Click::Form(Form::DiscardFiles(
-                                                wid_discard.clone(),
-                                                vec![file_discard.clone()],
-                                            )),
-                                            w,
-                                            cx,
-                                        )
-                                    });
-                                }),
+                            PopupMenuItem::new(t(
+                                "Discard Current File Changes",
+                                "丢弃当前文件改动",
+                            ))
+                            .icon(review_action_icon(ReviewMenuAction::DiscardCurrentFile))
+                            .on_click(move |_, w, cx| {
+                                let _ = weak_discard.update(cx, |s, cx| {
+                                    s.click(
+                                        Click::Form(Form::DiscardFiles(
+                                            wid_discard.clone(),
+                                            vec![file_discard.clone()],
+                                        )),
+                                        w,
+                                        cx,
+                                    )
+                                });
+                            }),
                         );
                     }
                 }
@@ -1405,7 +1408,10 @@ impl Workspace {
                                 .text_size(px(10.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(cx.theme().ring)
-                                .child(tf!("{checked_in_group} selected", "已选 {checked_in_group}")),
+                                .child(tf!(
+                                    "{checked_in_group} selected",
+                                    "已选 {checked_in_group}"
+                                )),
                         )
                     }),
             )
@@ -1524,7 +1530,10 @@ impl Workspace {
                                                 .child(if has_staged {
                                                     t("· From staged changes", "· 基于已暂存变更")
                                                 } else {
-                                                    t("· From workspace changes", "· 基于工作区变更")
+                                                    t(
+                                                        "· From workspace changes",
+                                                        "· 基于工作区变更",
+                                                    )
                                                 }),
                                         )
                                     }),
@@ -2518,7 +2527,9 @@ impl Workspace {
                                 .overflow_hidden()
                                 .map(|body| {
                                     if self.diff_loading {
-                                        body.child(hint(t("Loading diff…", "正在读取差异…"), cx).p_4())
+                                        body.child(
+                                            hint(t("Loading diff…", "正在读取差异…"), cx).p_4(),
+                                        )
                                     } else if let Some(preview) = &self.diff_preview {
                                         body.child(
                                             Diff::new(preview)

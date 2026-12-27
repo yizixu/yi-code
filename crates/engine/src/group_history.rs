@@ -145,10 +145,8 @@ impl History {
         if !path.try_exists()? {
             return Ok(Self::default());
         }
-        let mut log: Self = yi_session::storage::read_json(&path).context(t(
-            "Failed to read group chat history",
-            "读取群聊历史失败",
-        ))?;
+        let mut log: Self = yi_session::storage::read_json(&path)
+            .context(t("Failed to read group chat history", "读取群聊历史失败"))?;
         let continuing = log
             .rounds
             .iter()
@@ -181,10 +179,8 @@ impl History {
 
     fn save(&self, dir: &Path, id: Uuid) -> Result<()> {
         std::fs::create_dir_all(dir)?;
-        crate::store::save_json(dir, &format!("{id}.json"), self).context(t(
-            "Failed to save group chat history",
-            "保存群聊记录失败",
-        ))
+        crate::store::save_json(dir, &format!("{id}.json"), self)
+            .context(t("Failed to save group chat history", "保存群聊记录失败"))
     }
 
     fn push(&mut self, mut round: Round) {
@@ -355,18 +351,15 @@ impl History {
                 "Mention other members within the current group chat round",
                 "请在当前群聊轮次内点名其他成员",
             ))?;
-            let origin = self
-                .rounds
-                .iter()
-                .find(|r| r.id == parent)
-                .context(t("Current group chat round not found", "找不到当前群聊轮次"))?;
+            let origin = self.rounds.iter().find(|r| r.id == parent).context(t(
+                "Current group chat round not found",
+                "找不到当前群聊轮次",
+            ))?;
             self.member_round(group, origin, sender, text, target)
         } else {
             let author = sender
                 .and_then(|slug| library.session_workspace(slug))
-                .map(|(_, _, session)| {
-                    crate::tf!("Session \"{}\"", "会话「{}」", session.name)
-                });
+                .map(|(_, _, session)| crate::tf!("Session \"{}\"", "会话「{}」", session.name));
             new_round(
                 group,
                 author.as_deref().unwrap_or_else(|| t("Me", "我")),
@@ -384,14 +377,10 @@ impl History {
         text: &str,
         target: Target<'_>,
     ) -> Result<Round> {
-        let author = origin
-            .replies
-            .iter()
-            .find(|r| r.slug == sender)
-            .context(t(
-                "Speaker is not part of the current round",
-                "发言人不在当前轮次中",
-            ))?;
+        let author = origin.replies.iter().find(|r| r.slug == sender).context(t(
+            "Speaker is not part of the current round",
+            "发言人不在当前轮次中",
+        ))?;
         let root = origin.delegated_by.unwrap_or(origin.id);
         if matches!(target, Target::Auto)
             && let Some(body) = user_message(text)
@@ -492,7 +481,10 @@ impl History {
                         t("Incomplete", "未完成")
                     };
                     let member_name = &reply.name;
-                    results.push(crate::tf!("{member_name}: {status}", "{member_name}：{status}"));
+                    results.push(crate::tf!(
+                        "{member_name}: {status}",
+                        "{member_name}：{status}"
+                    ));
                 }
             }
         }

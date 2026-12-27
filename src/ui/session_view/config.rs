@@ -155,6 +155,11 @@ impl SessionView {
             id: self.snapshot.session_id.clone(),
             options: cli::ConfigOptions::single(slot.key.clone(), value.to_owned()),
         };
-        self.execute(tf!("Switch {title}", "切换{title}").into(), action, window, cx);
+        self.execute(
+            tf!("Switch {title}", "切换{title}").into(),
+            action,
+            window,
+            cx,
+        );
     }
 }

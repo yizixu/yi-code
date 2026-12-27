@@ -853,10 +853,7 @@ impl Workspace {
             lines.push(tf!("- Model: {model}{suffix}", "- 模型：{model}{suffix}"));
         }
         if let Some((thought, _)) = selected_choice_label(chat.and_then(|c| c.thoughts.as_ref())) {
-            lines.push(tf!(
-                "- Thinking Effort: {thought}",
-                "- 思考深度：{thought}"
-            ));
+            lines.push(tf!("- Thinking Effort: {thought}", "- 思考深度：{thought}"));
         }
         if let Some((mode, _)) = selected_choice_label(chat.and_then(|c| c.modes.as_ref())) {
             lines.push(tf!("- Permission Mode: {mode}", "- 权限模式：{mode}"));
@@ -870,15 +867,16 @@ impl Workspace {
                     "- 上下文窗口：{used} / {size} tokens ({pct:.1}%)"
                 ));
             } else if usage.pending_compact_refresh {
-                let limit = usage
-                    .context_size
-                    .filter(|&size| size > 0)
-                    .map_or(String::new(), |size| {
-                        tf!(
-                            " (window limit {size} tokens)",
-                            "（窗口上限 {size} tokens）"
-                        )
-                    });
+                let limit =
+                    usage
+                        .context_size
+                        .filter(|&size| size > 0)
+                        .map_or(String::new(), |size| {
+                            tf!(
+                                " (window limit {size} tokens)",
+                                "（窗口上限 {size} tokens）"
+                            )
+                        });
                 lines.push(tf!(
                     "- Context Window: compacted, pending next message refresh{limit}",
                     "- 上下文窗口：已压缩，等待下轮消息刷新{limit}"
@@ -1923,15 +1921,10 @@ impl Workspace {
                 surfaces,
             ));
             if total == 0 {
-                card = card.child(
-                    div()
-                        .text_xs()
-                        .text_color(surfaces.mut_fg)
-                        .child(t(
-                            "No files have been read or modified by tool calls in this session.",
-                            "当前会话的工具调用尚未读取或修改文件。",
-                        )),
-                );
+                card = card.child(div().text_xs().text_color(surfaces.mut_fg).child(t(
+                    "No files have been read or modified by tool calls in this session.",
+                    "当前会话的工具调用尚未读取或修改文件。",
+                )));
             } else {
                 let mut rows: Vec<(bool, String, Option<Arc<Path>>)> = stats
                     .touched_files
@@ -1995,15 +1988,10 @@ impl Workspace {
                 surfaces,
             ));
             if total == 0 {
-                git_card = git_card.child(
-                    div()
-                        .text_xs()
-                        .text_color(surfaces.mut_fg)
-                        .child(t(
-                            "Working tree is clean with no uncommitted changes.",
-                            "工作区当前干净，没有未提交修改。",
-                        )),
-                );
+                git_card = git_card.child(div().text_xs().text_color(surfaces.mut_fg).child(t(
+                    "Working tree is clean with no uncommitted changes.",
+                    "工作区当前干净，没有未提交修改。",
+                )));
             } else {
                 let limit = if expanded { total } else { PREVIEW_GIT_CHANGES };
                 git_card = git_card.child(
@@ -2113,15 +2101,10 @@ impl Workspace {
             surfaces,
         ));
         if commands.is_empty() {
-            cmd_card = cmd_card.child(
-                div()
-                    .text_xs()
-                    .text_color(surfaces.mut_fg)
-                    .child(t(
-                        "Current runtime reported no additional slash commands.",
-                        "当前运行时未上报额外斜杠命令。",
-                    )),
-            );
+            cmd_card = cmd_card.child(div().text_xs().text_color(surfaces.mut_fg).child(t(
+                "Current runtime reported no additional slash commands.",
+                "当前运行时未上报额外斜杠命令。",
+            )));
         } else {
             let limit = if commands_expanded {
                 commands.len()
@@ -2197,11 +2180,7 @@ impl Workspace {
                 cmd_card = cmd_card.child(section_expand_button(
                     SharedString::from(format!("details-toggle-commands-{}", task.slug)),
                     commands_expanded,
-                    tf!(
-                        "Show all {} commands",
-                        "展开全部 {} 个命令",
-                        commands.len()
-                    ),
+                    tf!("Show all {} commands", "展开全部 {} 个命令", commands.len()),
                     DetailsSection::Commands,
                     weak.clone(),
                     surfaces,
@@ -2470,15 +2449,11 @@ impl Workspace {
             surfaces,
         ));
         if stats.prompts.is_empty() {
-            history_card = history_card.child(
-                div()
-                    .text_xs()
-                    .text_color(surfaces.mut_fg)
-                    .child(t(
-                        "No user prompts have been sent in this session yet.",
-                        "当前会话还没有已发送的用户提示词。",
-                    )),
-            );
+            history_card =
+                history_card.child(div().text_xs().text_color(surfaces.mut_fg).child(t(
+                    "No user prompts have been sent in this session yet.",
+                    "当前会话还没有已发送的用户提示词。",
+                )));
         } else {
             for record in &stats.prompts {
                 let chars = record.text.chars().count();

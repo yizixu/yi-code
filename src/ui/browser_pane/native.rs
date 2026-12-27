@@ -517,7 +517,10 @@ pub(super) fn parent_hwnd_from_window(window: &Window) -> Result<HWND> {
     let handle = HasWindowHandle::window_handle(window).map_err(|err| {
         anyhow!(
             "{}",
-            tf!("Failed to get window handle: {err}", "无法获取窗口句柄：{err}")
+            tf!(
+                "Failed to get window handle: {err}",
+                "无法获取窗口句柄：{err}"
+            )
         )
     })?;
     match handle.as_raw() {
@@ -679,12 +682,10 @@ pub(super) fn create_webview_async(
     let start_result = unsafe {
         match env.cast::<ICoreWebView2Environment10>() {
             Ok(env10) => {
-                let opts = env10
-                    .CreateCoreWebView2ControllerOptions()
-                    .context(t(
-                        "Failed to create WebView2 controller options",
-                        "创建 WebView2 控制器选项失败",
-                    ))?;
+                let opts = env10.CreateCoreWebView2ControllerOptions().context(t(
+                    "Failed to create WebView2 controller options",
+                    "创建 WebView2 控制器选项失败",
+                ))?;
                 if let Ok(opts3) = opts.cast::<ICoreWebView2ControllerOptions3>() {
                     let (r, g, b, _) = params.bg_rgba;
                     let _ = opts3.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR {
@@ -824,8 +825,8 @@ impl NativeWebView {
             .map_err(|reason| anyhow!("{reason}"))?;
         *self.nav_guard.pending_host_url.borrow_mut() = Some(super::canonical_url_key(url));
         let target = HSTRING::from(url);
-        let result = unsafe { self.webview.Navigate(&target) }
-            .context(t("Navigation failed", "导航失败"));
+        let result =
+            unsafe { self.webview.Navigate(&target) }.context(t("Navigation failed", "导航失败"));
         if result.is_err() {
             *self.nav_guard.pending_host_url.borrow_mut() = None;
         }
@@ -837,8 +838,8 @@ impl NativeWebView {
             return Ok(());
         }
         self.nav_guard.pending_host_history.set(true);
-        let result = unsafe { self.webview.Reload() }
-            .context(t("Failed to reload page", "刷新页面失败"));
+        let result =
+            unsafe { self.webview.Reload() }.context(t("Failed to reload page", "刷新页面失败"));
         if result.is_err() {
             self.nav_guard.pending_host_history.set(false);
         }
@@ -910,7 +911,10 @@ impl NativeWebView {
         let stream = unsafe { SHCreateMemStream(None) }.ok_or_else(|| {
             anyhow!(
                 "{}",
-                t("Failed to create screenshot memory stream", "无法创建截图内存流")
+                t(
+                    "Failed to create screenshot memory stream",
+                    "无法创建截图内存流"
+                )
             )
         })?;
         let (tx, rx) = async_channel::bounded(1);
@@ -924,12 +928,14 @@ impl NativeWebView {
                     )
                 })?;
                 unsafe {
-                    stream_for_cb.Seek(0, STREAM_SEEK_SET, None).map_err(|err| {
-                        tf!(
-                            "Failed to seek screenshot stream: {err}",
-                            "定位截图流失败：{err}"
-                        )
-                    })?;
+                    stream_for_cb
+                        .Seek(0, STREAM_SEEK_SET, None)
+                        .map_err(|err| {
+                            tf!(
+                                "Failed to seek screenshot stream: {err}",
+                                "定位截图流失败：{err}"
+                            )
+                        })?;
                     let mut out = Vec::new();
                     let mut buf = [0u8; 64 * 1024];
                     loop {
@@ -951,9 +957,7 @@ impl NativeWebView {
                         out.extend_from_slice(&buf[..read as usize]);
                     }
                     if out.is_empty() {
-                        return Err(
-                            t("Webpage screenshot is empty", "网页截图内容为空").to_owned()
-                        );
+                        return Err(t("Webpage screenshot is empty", "网页截图内容为空").to_owned());
                     }
                     Ok(out)
                 }
@@ -984,7 +988,10 @@ impl NativeWebView {
         let code = HSTRING::from(script);
         let handler = ExecuteScriptCompletedHandler::create(Box::new(move |error_code, result| {
             let out = error_code.map(|()| result).map_err(|err| {
-                tf!("Failed to execute page script: {err}", "执行页面脚本失败：{err}")
+                tf!(
+                    "Failed to execute page script: {err}",
+                    "执行页面脚本失败：{err}"
+                )
             });
             let _ = tx.try_send(out);
             Ok(())
@@ -1025,7 +1032,10 @@ impl NativeWebView {
             ))?;
             let profile2 = webview13
                 .Profile()
-                .context(t("Failed to get browser Profile", "获取浏览器 Profile 失败"))?
+                .context(t(
+                    "Failed to get browser Profile",
+                    "获取浏览器 Profile 失败",
+                ))?
                 .cast::<ICoreWebView2Profile2>()
                 .context(t(
                     "Current WebView2 version does not support clearing browsing data",
@@ -1747,7 +1757,10 @@ fn ensure_host_class_registered() -> Result<()> {
         }
 
         let hinstance = unsafe { GetModuleHandleW(None) }.map_err(|err| {
-            tf!("Failed to get module handle: {err}", "获取模块句柄失败：{err}")
+            tf!(
+                "Failed to get module handle: {err}",
+                "获取模块句柄失败：{err}"
+            )
         })?;
         let class = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,

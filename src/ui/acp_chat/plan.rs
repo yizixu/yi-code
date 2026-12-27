@@ -1091,11 +1091,9 @@ impl Workspace {
                                 IconName::CircleCheck,
                                 surfaces.positive,
                             ),
-                            PlanEntryStatus::InProgress => (
-                                t("In progress", "进行中"),
-                                IconName::CircleDot,
-                                theme.ring,
-                            ),
+                            PlanEntryStatus::InProgress => {
+                                (t("In progress", "进行中"), IconName::CircleDot, theme.ring)
+                            }
                             _ => (t("Pending", "待处理"), IconName::Circle, surfaces.mut_fg),
                         };
                         let accessible =

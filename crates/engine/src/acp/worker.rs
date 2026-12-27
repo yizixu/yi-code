@@ -56,12 +56,10 @@ pub fn open(
                         host,
                         state_path,
                     });
-                    let client = timeout(START_TIMEOUT, connect(id, open))
-                        .await
-                        .context(t(
-                            "Timed out connecting to background session",
-                            "连接后台会话超时",
-                        ))??;
+                    let client = timeout(START_TIMEOUT, connect(id, open)).await.context(t(
+                        "Timed out connecting to background session",
+                        "连接后台会话超时",
+                    ))??;
                     relay(client, inbox, &events, ack).await
                 })
             });

@@ -501,7 +501,10 @@ fn discard_target(base: &Path, file: &Change) -> Result<PathBuf> {
             ensure!(
                 metadata.is_file(),
                 "{}",
-                crate::tf!("Can only discard regular files: {path}", "只能丢弃普通文件 {path}")
+                crate::tf!(
+                    "Can only discard regular files: {path}",
+                    "只能丢弃普通文件 {path}"
+                )
             );
         }
     }

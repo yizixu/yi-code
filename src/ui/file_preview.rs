@@ -642,12 +642,18 @@ impl FilePreview {
             let (label, tooltip) = if view.show_office_text {
                 (
                     t("Layout", "排版"),
-                    t("Switch back to original layout preview", "切换回原版排版预览"),
+                    t(
+                        "Switch back to original layout preview",
+                        "切换回原版排版预览",
+                    ),
                 )
             } else {
                 (
                     t("Text", "文本"),
-                    t("Switch to selectable text view", "切换到可自由选择的文本视图"),
+                    t(
+                        "Switch to selectable text view",
+                        "切换到可自由选择的文本视图",
+                    ),
                 )
             };
             let preview = preview.clone();
@@ -1583,7 +1589,10 @@ impl FilePreview {
                     .size(px(24.))
                     .rounded(px(6.))
                     .icon(Asset::Minus)
-                    .tooltip(t("Zoom out (Ctrl+- / Ctrl+Scroll)", "缩小 (Ctrl+- / Ctrl+滚轮)"))
+                    .tooltip(t(
+                        "Zoom out (Ctrl+- / Ctrl+Scroll)",
+                        "缩小 (Ctrl+- / Ctrl+滚轮)",
+                    ))
                     .accessibility_label(t("Zoom out", "缩小"))
                     .disabled(!self.zoom.can_zoom_out())
                     .on_click(cx.listener(|view, _, _, cx| {
@@ -1612,7 +1621,10 @@ impl FilePreview {
                     .size(px(24.))
                     .rounded(px(6.))
                     .icon(Asset::Plus)
-                    .tooltip(t("Zoom in (Ctrl++ / Ctrl+Scroll)", "放大 (Ctrl++ / Ctrl+滚轮)"))
+                    .tooltip(t(
+                        "Zoom in (Ctrl++ / Ctrl+Scroll)",
+                        "放大 (Ctrl++ / Ctrl+滚轮)",
+                    ))
                     .accessibility_label(t("Zoom in", "放大"))
                     .disabled(!self.zoom.can_zoom_in())
                     .on_click(cx.listener(|view, _, _, cx| {
@@ -1785,7 +1797,10 @@ impl FilePreview {
                                     .size(px(22.))
                                     .rounded(px(6.))
                                     .icon(Icon::new(Asset::Copy).with_size(px(12.)))
-                                    .tooltip(t("Copy selected text (Ctrl+C)", "复制选中文字 (Ctrl+C)"))
+                                    .tooltip(t(
+                                        "Copy selected text (Ctrl+C)",
+                                        "复制选中文字 (Ctrl+C)",
+                                    ))
                                     .accessibility_label(t("Copy selected text", "复制选中文字"))
                                     .on_click(cx.listener(|view, _, _, cx| {
                                         view.copy_selected_office_text(cx);
@@ -2251,7 +2266,12 @@ impl FilePreview {
     fn pdf_pager(&self, pdf: &PdfPreview, cx: &Context<Self>) -> Div {
         self.page_controls(
             "pdf",
-            tf!("Page {} of {}", "第 {} 页，共 {} 页", pdf.index + 1, pdf.count),
+            tf!(
+                "Page {} of {}",
+                "第 {} 页，共 {} 页",
+                pdf.index + 1,
+                pdf.count
+            ),
             (t("Previous Page", "上一页"), t("Next Page", "下一页")),
             (pdf.index as usize, pdf.count as usize),
             false,
@@ -2279,7 +2299,12 @@ impl FilePreview {
     fn presentation_pager(&self, deck: &PresentationPreview, cx: &Context<Self>) -> Div {
         self.page_controls(
             "pptx",
-            tf!("Slide {} of {}", "第 {} 张，共 {} 张", deck.index + 1, deck.count),
+            tf!(
+                "Slide {} of {}",
+                "第 {} 张，共 {} 张",
+                deck.index + 1,
+                deck.count
+            ),
             (t("Previous Slide", "上一张"), t("Next Slide", "下一张")),
             (deck.index, deck.count),
             true,
@@ -2814,13 +2839,7 @@ impl Render for FilePreview {
                 .track_focus(&self.focus)
                 .on_key_down(cx.listener(Self::handle_image_key_down))
                 .on_scroll(cx.listener(Self::handle_preview_wheel))
-                .child(self.zoomable_image(
-                    t("PDF page", "PDF 页面"),
-                    &pdf.image,
-                    None,
-                    false,
-                    cx,
-                ))
+                .child(self.zoomable_image(t("PDF page", "PDF 页面"), &pdf.image, None, false, cx))
                 .child(self.pdf_pager(pdf, cx)),
             Some(Ok(Content::Office(office))) if self.show_office_text => {
                 let md = office.markdown().to_owned();
@@ -3805,7 +3824,10 @@ mod tests {
         let ctx = build_office_annotation_context(path, &loc, "第一行内容\n\n第二行内容");
         assert_eq!(ctx.label, "Document Annotation");
         assert_eq!(ctx.summary, "需求方案.docx · 第 2 页");
-        assert!(ctx.content.contains("Document Annotation: \"需求方案.docx\""));
+        assert!(
+            ctx.content
+                .contains("Document Annotation: \"需求方案.docx\"")
+        );
         assert!(ctx.content.contains("Location: 第 2 页 / 共 5 页"));
         assert!(
             ctx.content

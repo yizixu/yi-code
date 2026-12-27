@@ -80,10 +80,7 @@ impl Workspace {
                 let menu = if browser_pane::is_html_preview_file(&path) {
                     let preview_path = path.clone();
                     menu.item(
-                        PopupMenuItem::new(t(
-                            "Preview in Sidebar Browser",
-                            "在侧栏浏览器中预览",
-                        ))
+                        PopupMenuItem::new(t("Preview in Sidebar Browser", "在侧栏浏览器中预览"))
                             .icon(gpui::assets::IconName::Globe)
                             .on_click(move |_, window, cx| {
                                 browser_pane::open_file_in_global_browser(

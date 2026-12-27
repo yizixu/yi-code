@@ -147,8 +147,13 @@ pub(super) fn read(
     ensure_font_source();
     let bytes: Arc<[u8]> = read_bounded_bytes(path, OFFICE_FILE_LIMIT)?.into();
     match extension {
-        "docx" => load_docx(&bytes).context(t("Unable to preview Word document", "无法预览 Word 文档")),
-        "xlsx" => load_xlsx(bytes).context(t("Unable to preview Excel workbook", "无法预览 Excel 工作簿")),
+        "docx" => {
+            load_docx(&bytes).context(t("Unable to preview Word document", "无法预览 Word 文档"))
+        }
+        "xlsx" => load_xlsx(bytes).context(t(
+            "Unable to preview Excel workbook",
+            "无法预览 Excel 工作簿",
+        )),
         "pptx" => load_pptx(bytes).context(t(
             "Unable to preview PowerPoint presentation",
             "无法预览 PowerPoint 演示文稿",
@@ -164,7 +169,8 @@ pub(super) fn read(
 }
 
 fn read_bounded_bytes(path: &Path, limit: u64) -> Result<Vec<u8>> {
-    let file = fs::File::open(path).context(t("Unable to read Office document", "无法读取 Office 文档"))?;
+    let file = fs::File::open(path)
+        .context(t("Unable to read Office document", "无法读取 Office 文档"))?;
     let mut bytes = Vec::new();
     file.take(limit.saturating_add(1))
         .read_to_end(&mut bytes)

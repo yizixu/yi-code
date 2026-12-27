@@ -195,7 +195,10 @@ pub fn respond(core: &mut Session, sender: Option<&str>, action: cli::Session) -
     use cli::Session as Action;
     crate::bot_commands::require_terminal_user(
         sender,
-        t("Approving requests and answering questions", "审批和回答问题"),
+        t(
+            "Approving requests and answering questions",
+            "审批和回答问题",
+        ),
     )?;
     let (request, input) = match action {
         Action::Approve {
@@ -631,10 +634,9 @@ pub fn workspaces(library: &Library) -> Value {
 }
 
 pub fn workspace(library: &Library, id: &str) -> Result<Value> {
-    let (project, area) = library
-        .workspaces()
-        .find(|(_, w)| w.id == id)
-        .context(ErrorCode::WorkspaceNotFound.message(t("Workspace not found", "找不到指定工作区")))?;
+    let (project, area) = library.workspaces().find(|(_, w)| w.id == id).context(
+        ErrorCode::WorkspaceNotFound.message(t("Workspace not found", "找不到指定工作区")),
+    )?;
     Ok(workspace_value(project, area))
 }
 

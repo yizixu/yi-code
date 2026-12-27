@@ -293,11 +293,17 @@ pub(crate) fn save_provider_to(
     );
     ensure!(
         provider.name.chars().count() <= 64,
-        t("Proxy name cannot exceed 64 characters", "中转站名称不能超过 64 个字符")
+        t(
+            "Proxy name cannot exceed 64 characters",
+            "中转站名称不能超过 64 个字符"
+        )
     );
     ensure!(
         !provider.base_url.is_empty(),
-        t("Please enter an endpoint URL (Base URL)", "请填写接口地址（Base URL）")
+        t(
+            "Please enter an endpoint URL (Base URL)",
+            "请填写接口地址（Base URL）"
+        )
     );
     ensure!(
         provider.base_url.starts_with("http://") || provider.base_url.starts_with("https://"),
@@ -537,7 +543,10 @@ pub(crate) fn fetch_remote_models(
     let curl = PathBuf::from(system).join("System32/curl.exe");
     #[cfg(target_os = "macos")]
     let curl = PathBuf::from("/usr/bin/curl");
-    ensure!(curl.is_file(), t("System curl not found", "找不到系统 curl"));
+    ensure!(
+        curl.is_file(),
+        t("System curl not found", "找不到系统 curl")
+    );
 
     let mut last_error: Option<anyhow::Error> = None;
     for url in urls {
@@ -628,8 +637,8 @@ fn split_curl_status(raw: &str) -> (&str, u16) {
 }
 
 pub(crate) fn parse_models_response(body: &str) -> Result<Vec<FetchedModel>> {
-    let value: Value =
-        serde_json::from_str(body).context(t("Response is not valid JSON", "返回的不是合法 JSON"))?;
+    let value: Value = serde_json::from_str(body)
+        .context(t("Response is not valid JSON", "返回的不是合法 JSON"))?;
     let items = if let Some(arr) = value.get("data").and_then(Value::as_array) {
         arr.as_slice()
     } else if let Some(arr) = value.get("models").and_then(Value::as_array) {

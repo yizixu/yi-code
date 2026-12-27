@@ -19,7 +19,6 @@ pub use video::VideoPreview;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use encoding_rs::{DecoderResult, Encoding, GB18030, UTF_8, UTF_16BE, UTF_16LE};
-use yi_session::i18n::t;
 use gpui::{ClipboardItem, RenderImage};
 use image::{DynamicImage, Frame, ImageFormat, ImageReader, Limits};
 use resvg::{tiny_skia, usvg};
@@ -66,6 +65,7 @@ use windows_sys::Win32::{
         SHParseDisplayName, ShellExecuteExW,
     },
 };
+use yi_session::i18n::t;
 
 const TEXT_LIMIT: usize = 1024 * 1024;
 const HASH_VERIFY_LIMIT: u64 = 256 * 1024;
@@ -435,7 +435,8 @@ pub fn clipboard_contents(path: &Path) -> Result<ClipboardPayload> {
         if !format.reading_enabled() || metadata.len() > IMAGE_FILE_LIMIT {
             return Ok(ClipboardPayload::File(normalize_clipboard_path(path)?));
         }
-        let image = decode_raster(reader, format).context(t("Unable to read image", "无法读取图片"))?;
+        let image =
+            decode_raster(reader, format).context(t("Unable to read image", "无法读取图片"))?;
         let mut png = Cursor::new(Vec::new());
         image.write_to(&mut png, ImageFormat::Png)?;
         return Ok(ClipboardPayload::Item(ClipboardItem::new_image(
@@ -619,8 +620,10 @@ fn open_windows_clipboard() -> Result<ClipboardGuard> {
 unsafe fn set_clipboard_bytes(format: u32, data: &[u8]) -> Result<()> {
     let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, data.len()) };
     if hmem.is_null() {
-        return Err(io::Error::last_os_error())
-            .context(t("Failed to allocate clipboard memory", "分配剪贴板内存失败"));
+        return Err(io::Error::last_os_error()).context(t(
+            "Failed to allocate clipboard memory",
+            "分配剪贴板内存失败",
+        ));
     }
     let locked = unsafe { GlobalLock(hmem).cast::<u8>() };
     if locked.is_null() {
