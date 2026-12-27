@@ -631,10 +631,19 @@ impl Library {
     }
 }
 
+struct WorkspaceLock(File);
+
+impl Drop for WorkspaceLock {
+    fn drop(&mut self) {
+        // Unix 上并发 fork 的子进程可能在 exec 前短暂持有同一文件描述。
+        let _ = self.0.unlock();
+    }
+}
+
 pub struct Store {
     dir: PathBuf,
     pub library: Library,
-    _lock: File,
+    _lock: WorkspaceLock,
 }
 
 impl Store {
@@ -647,7 +656,9 @@ impl Store {
             .create(true)
             .truncate(false)
             .open(root.join("workspace.lock"))?;
-        fs2::FileExt::try_lock_exclusive(&lock).context("此数据目录已被另一个 yi-code 窗口使用")?;
+        lock.try_lock()
+            .context("此数据目录已被另一个 yi-code 窗口使用")?;
+        let lock = WorkspaceLock(lock);
         let dir = root.join("library");
         fs::create_dir_all(&dir)?;
         let path = dir.join("workspace.json");

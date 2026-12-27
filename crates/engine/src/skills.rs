@@ -426,6 +426,13 @@ struct Directory {
 impl Directory {
     fn open(path: &Path, create: bool) -> Result<Option<Self>> {
         let absolute = path::absolute(path)?;
+        // macOS 系统临时目录经 /var 或 /tmp 进入 /private，只展开系统根下的固定别名。
+        #[cfg(target_os = "macos")]
+        let absolute = if absolute.starts_with("/var") || absolute.starts_with("/tmp") {
+            Path::new("/private").join(absolute.strip_prefix("/")?)
+        } else {
+            absolute
+        };
         let mut current = PathBuf::new();
         let mut handles = Vec::new();
         for component in absolute.components() {

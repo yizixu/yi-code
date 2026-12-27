@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from importlib import import_module
@@ -1996,8 +1997,8 @@ def check_notifications(data, fixture, run, yi, prompts, restart_app=None):
             assert [q["id"] for q in queue] == [user["message_id"], queued["notification_id"]], queue
             assert queue[1]["notification"] and not queue[0].get("notification")
             assert run("session", "steer", no_steer, queued["notification_id"])[0] != 0
-            restart_app()
-            assert show(no_steer)["queue_count"] == 2
+            restart_app(enabled=("antigravity", "opencode"))
+            assert show(no_steer)["queue_count"] == 2 and not show(no_steer)["can_steer"]
         finally:
             gate.touch()
         verify(queued, owner=no_steer)
@@ -2093,7 +2094,10 @@ def check_notifications(data, fixture, run, yi, prompts, restart_app=None):
     assert [item["state"] for item in summary["tasks"]] == ["completed", "cancelled", "failed"], summary
     restart_app()
     assert len([e for e in events() if e["batch"] == batch]) == 2
-    assert len({e["event_id"] for e in events()}) == len(events())
+    # 日志包含每一次 ACP 请求。只有模拟拒绝的通知会先尝试插话，再从队列投递。
+    attempts = Counter(event["event_id"] for event in events())
+    assert attempts.pop(fallback_job["notification_id"]) == 2
+    assert all(count == 1 for count in attempts.values()), attempts
     print("收批前快速完成、同名并发复用、跨重启、每批仅一次混合结果汇总通过。", flush=True)
 
     before_rollback = len(events())
@@ -3114,7 +3118,7 @@ def main():
             with (root / "app.log").open("ab") as log:
                 return subprocess.Popen([exe, *args], cwd=root, env=env, stdout=log, stderr=log)
 
-        def open_app():
+        def open_app(*, enabled=("antigravity",)):
             nonlocal app, handle
             app = start_app()
             client = Application(backend="uia").connect(process=app.pid, timeout=10)
@@ -3123,7 +3127,7 @@ def main():
             handle = window.handle
             wait_for(lambda: (result := run("status"))[0] == 0 and result[1]["result"]["busy"] is False
                      and result[1]["result"]["background"] is False, "桌面 CLI 未就绪")
-            assert [item["agent"] for item in yi("catalog")["providers"] if item["enabled"]] == ["antigravity"]
+            assert {item["agent"] for item in yi("catalog")["providers"] if item["enabled"]} == set(enabled)
             return window
 
         def close_app():
@@ -3134,13 +3138,13 @@ def main():
                 finally:
                     app = handle = None
 
-        def restart_app(after_close=None):
+        def restart_app(after_close=None, *, enabled=("antigravity",)):
             close_app()
             try:
                 if after_close:
                     after_close()
             finally:
-                open_app()
+                open_app(enabled=enabled)
             return handle
 
         if options.headless:
