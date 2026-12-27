@@ -6,6 +6,7 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use uuid::Uuid;
 use yi_session::ErrorCode;
+use yi_session::watch::{Subscriptions, Topic};
 use yi_session::{Input, Session, attachment::Attachments, question::Answer};
 
 pub fn status(library: &Library, background: bool, busy: bool) -> Value {
@@ -260,6 +261,120 @@ pub fn respond(core: &mut Session, sender: Option<&str>, action: cli::Session) -
     Ok(json!({"accepted": true, "request_id": request}))
 }
 
+pub fn subscribe(
+    subscriptions: &mut Subscriptions,
+    client: Option<async_channel::Sender<std::sync::Arc<Value>>>,
+    action: cli::Session,
+    library: &Library,
+    provider_id: impl Fn(&Conversation) -> Option<String>,
+    snapshot: impl Fn(&Topic) -> Result<Value>,
+) -> Result<Value> {
+    let client = client.context(t("Missing subscription channel", "缺少订阅通道"))?;
+    let topic = match action {
+        cli::Session::Watch { id, history } => {
+            let task = watch_target(library, &id, provider_id)?;
+            Topic::Session {
+                slug: task.slug.clone(),
+                history,
+            }
+        }
+        cli::Session::WatchList {
+            workspace,
+            archived,
+        } => Topic::List {
+            workspace,
+            archived,
+        },
+        _ => unreachable!(),
+    };
+    let initial = snapshot(&topic)?;
+    Ok(subscriptions.subscribe(topic, client, initial))
+}
+
+pub fn watch_snapshot(
+    topic: &Topic,
+    library: &Library,
+    session: impl Fn(&Conversation, bool) -> Result<Value>,
+    list: impl Fn(Option<&str>, bool) -> Result<Value>,
+) -> Result<Value> {
+    match topic {
+        Topic::List {
+            workspace,
+            archived,
+        } => list(workspace.as_deref(), *archived),
+        Topic::Session { slug, history } => {
+            let (_, area, task) = library
+                .session_workspace(slug)
+                .filter(|(_, _, task)| !task.archived && !task.is_group_member())
+                .context(
+                    ErrorCode::SessionNotFound.message(t("Session not found", "找不到指定会话")),
+                )?;
+            let mut value = session(task, *history)?;
+            value["workspace_id"] = json!(area.id);
+            Ok(value)
+        }
+    }
+}
+
+/// Observe list membership and live metadata without reading any session files or messages.
+/// The directory only needs the workspace names and session statuses for its badges.
+pub fn list_snapshot<'a>(
+    library: &Library,
+    workspace: Option<&str>,
+    archived: bool,
+    state: impl Fn(
+        &Conversation,
+    ) -> (
+        &'static str,
+        usize,
+        Option<chrono::DateTime<chrono::Local>>,
+        Option<&'a str>,
+    ),
+) -> Result<Value> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut revision = DefaultHasher::new();
+    let mut found = false;
+    for project in &library.projects {
+        if workspace.is_some_and(|id| !project.workspaces.iter().any(|area| area.id == id)) {
+            continue;
+        }
+        found = true;
+        (project.name(), project.scratch).hash(&mut revision);
+        for area in &project.workspaces {
+            if workspace.is_some_and(|id| id != area.id) {
+                continue;
+            }
+            (&area.id, &area.name).hash(&mut revision);
+            for task in &area.sessions {
+                if task.is_group_member() || task.archived != archived {
+                    continue;
+                }
+                let (status, queued, updated, error) = state(task);
+                if workspace.is_some() {
+                    (
+                        &task.slug,
+                        &task.name,
+                        task.agent.name(),
+                        &task.helper_for,
+                        status,
+                        queued,
+                        updated,
+                        error,
+                    )
+                        .hash(&mut revision);
+                } else if !matches!(status, "offline" | "ready") {
+                    status.hash(&mut revision);
+                }
+            }
+        }
+    }
+    ensure!(
+        workspace.is_none() || found,
+        ErrorCode::WorkspaceNotFound.message(t("Workspace not found", "找不到指定工作区"))
+    );
+    Ok(json!({"revision": format!("{:016x}", revision.finish())}))
+}
+
 pub fn watch_target<'a>(
     library: &'a Library,
     id: &str,
@@ -320,7 +435,8 @@ pub fn snapshot<'a>(
     status: &str,
     error: Option<&str>,
     queues: &MessageQueues,
-    messages: impl DoubleEndedIterator<Item = crate::session_messages::RawMessage<'a>>,
+    messages: impl DoubleEndedIterator<Item = crate::session_messages::RawMessage<'a>> + Clone,
+    history: bool,
 ) -> Value {
     let core = session.as_ref().map(|chat| chat.core);
     let connected = session
@@ -329,21 +445,26 @@ pub fn snapshot<'a>(
     let config_revision = connected.as_ref().map_or(0, |chat| chat.config_revision);
     let configurable = connected
         .is_some_and(|chat| chat.core.phase == yi_session::Phase::Idle && !chat.configuring);
-    let mut recent: Vec<_> = messages
-        .rev()
-        .take(20)
-        .map(|message| {
-            let start = message
-                .text
-                .ceil_char_boundary(message.text.len().saturating_sub(24 * 1024));
-            json!({
-                "role": if message.is_user { "user" } else { "assistant" },
-                "text": &message.text[start..],
-                "truncated": start != 0,
+    let recent = if history {
+        crate::session_messages::format_recent_messages(messages, 60, None, None)
+    } else {
+        let mut recent: Vec<_> = messages
+            .rev()
+            .take(20)
+            .map(|message| {
+                let start = message
+                    .text
+                    .ceil_char_boundary(message.text.len().saturating_sub(24 * 1024));
+                json!({
+                    "role": if message.is_user { "user" } else { "assistant" },
+                    "text": &message.text[start..],
+                    "truncated": start != 0,
+                })
             })
-        })
-        .collect();
-    recent.reverse();
+            .collect();
+        recent.reverse();
+        recent
+    };
     let queue = queues.get(&task.slug).into_iter().flatten().map(|item| {
         let attachments = &item.attachments;
         json!({
@@ -653,6 +774,7 @@ pub fn catalog(library: &Library, desktop: bool) -> Value {
         "workspaces": workspaces(library),
         "capabilities": {
             "session_watch": true,
+            "session_watch_list": true,
             "session_mark_read": true,
             "session_steer_turn": true,
             "group_member_approve": true,
@@ -662,4 +784,49 @@ pub fn catalog(library: &Library, desktop: bool) -> Value {
             "terminal": desktop,
         }
     })
+}
+
+#[cfg(test)]
+mod watch_tests {
+    use super::*;
+    use crate::store::{Checkout, Store};
+
+    #[test]
+    fn list_revision_is_scoped_to_visible_sessions_and_directory_badges() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let repo = tempfile::tempdir()?;
+        let mut store = Store::open(data.path().to_owned())?;
+        store.add_with_name(repo.path(), Some("项目".into()))?;
+        let project = store.library.selected.unwrap();
+        store.create_workspace(project, "开发".into(), Checkout::Project)?;
+        let id = store.library.workspace().unwrap().id.clone();
+        let revision = |library: &Library, workspace: Option<&str>, archived, status| {
+            list_snapshot(library, workspace, archived, |_| (status, 0, None, None))
+        };
+        let directory = revision(&store.library, None, false, "ready")?;
+        let active = revision(&store.library, Some(&id), false, "ready")?;
+        let archived = revision(&store.library, Some(&id), true, "ready")?;
+        store.create_session(
+            &id,
+            "one".into(),
+            "新会话".into(),
+            Agent::CodexChat,
+            SessionLaunch::Active,
+        )?;
+        assert_eq!(directory, revision(&store.library, None, false, "ready")?);
+        assert_ne!(directory, revision(&store.library, None, false, "unread")?);
+        assert_ne!(active, revision(&store.library, Some(&id), false, "ready")?);
+        assert_eq!(
+            archived,
+            revision(&store.library, Some(&id), true, "ready")?
+        );
+        store.archive("one", true)?;
+        assert_eq!(active, revision(&store.library, Some(&id), false, "ready")?);
+        assert_ne!(
+            archived,
+            revision(&store.library, Some(&id), true, "archived")?
+        );
+        assert!(revision(&store.library, Some("missing"), false, "ready").is_err());
+        Ok(())
+    }
 }

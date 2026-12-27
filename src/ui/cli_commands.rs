@@ -150,13 +150,8 @@ impl Workspace {
     }
 
     pub(super) fn publish_sessions(&mut self) {
-        self.session_watches.publish(|slug| {
-            let (_, _, task) = self.view.library.session_workspace(slug)?;
-            if task.archived {
-                return None;
-            }
-            self.chats.session_snapshot(task).ok()
-        });
+        self.session_watches
+            .publish(|topic| self.chats.watch_snapshot(topic, &self.view.library).ok());
     }
 
     fn dispatch_cli(
@@ -172,20 +167,17 @@ impl Workspace {
             watch,
         } = invocation;
         if let Request::Session {
-            action: cli::Session::Watch { id },
+            action: action @ (cli::Session::Watch { .. } | cli::Session::WatchList { .. }),
         } = command
         {
-            let result = session_commands::watch_target(&self.view.library, &id, |task| {
-                self.chats.session_id(task)
-            })
-            .and_then(|task| {
-                let client = watch.context(t(
-                    "Missing session subscription channel",
-                    "缺少会话订阅通道",
-                ))?;
-                let initial = self.chats.session_snapshot(task)?;
-                Ok(self.session_watches.subscribe(&task.slug, client, initial))
-            });
+            let result = session_commands::subscribe(
+                &mut self.session_watches,
+                watch,
+                action,
+                &self.view.library,
+                |task| self.chats.session_id(task),
+                |topic| self.chats.watch_snapshot(topic, &self.view.library),
+            );
             let _ = reply.send(result);
             return;
         }
@@ -564,7 +556,7 @@ impl Workspace {
                 ));
             }
             S::Archive { ids } => return self.cli_archive_sessions(ids, cx),
-            S::Watch { .. } => unreachable!("订阅已在命令入口处理"),
+            S::Watch { .. } | S::WatchList { .. } => unreachable!("订阅已在命令入口处理"),
             S::Show { ref id }
             | S::Read { ref id, .. }
             | S::Wait { ref id, .. }

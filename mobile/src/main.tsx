@@ -2,6 +2,7 @@ import { cleanup, Clipboard, effect, host, Keyboard, lifecycle, mount, platform,
 import { createNavStack, NavStack } from "nsh/base";
 import { connect, pair, type Credentials, type Project, type WorkspaceEntry, type WorkspaceStatus, type Workspace, type Session, type Conversation, type Client, type SessionOptions } from "./api";
 import { ConnectionScreen, DirectoryScreen, NewSessionScreen, SessionConfigScreen, SessionScreen, WorkspaceScreen, type SessionFilter } from "./screens";
+import { pageSync, type SyncRequest } from "./sync";
 import { TaskScreen } from "./tasks";
 
 function createWorkspaceRoute(entry: WorkspaceEntry, initialFilter: SessionFilter = "全部") {
@@ -13,7 +14,6 @@ function createWorkspaceRoute(entry: WorkspaceEntry, initialFilter: SessionFilte
     archived: signal(false),
     refreshing: signal(false),
     error: signal(""),
-    revision: 0,
   };
 }
 
@@ -65,7 +65,6 @@ function createDraft() {
     text: signal(""),
     sending: signal(false),
     error: signal(""),
-    receipt: signal<{ state: string } | null>(null),
     options: undefined as SessionOptions | undefined,
   };
 }
@@ -104,7 +103,8 @@ function App() {
         if (connection?.client === client) disconnect("访问授权已失效或已撤销，请重新配对。");
       });
       // 手填令牌先验证。扫码和恢复连接时允许在目录中重试网络错误。
-      const initial = manual ? await client.projects() : null;
+      const sync = manual ? { controller: new AbortController() } : undefined;
+      const initial = sync ? await client.projects(sync) : null;
       if (disposed) return;
       const { origin, token } = credentials;
       const saved = JSON.stringify({ origin, token });
@@ -117,10 +117,10 @@ function App() {
       }
       if (disposed) return;
       connection = { client, drafts: new Map(), saved };
+      initialDirectory = sync;
       projects.set(initial);
       Keyboard.dismiss();
       nav.replace({ page: "directory" });
-      if (!manual) void refreshProjects();
     } catch (error) {
       if (!disposed) connectionError.set(errorMessage(error, "无法连接工作台。"));
     } finally {
@@ -198,21 +198,16 @@ function App() {
     }
   }
 
-  async function refreshProjects() {
-    const current = connection;
-    if (!current || directoryRefreshing()) return;
-    directoryRefreshing.set(true);
-    try {
-      const updated = await current.client.projects();
-      if (connection !== current) return;
-      projects.set(updated);
+  let initialDirectory: SyncRequest | undefined;
+  const directorySync = pageSync(
+    (sync) => connection!.client.projects(sync),
+    (next) => {
+      projects.set(next);
       directoryError.set("");
-    } catch (error) {
-      if (connection === current) directoryError.set(errorMessage(error, "无法加载项目与工作区。"));
-    } finally {
-      if (connection === current) directoryRefreshing.set(false);
-    }
-  }
+    },
+    (reason) => directoryError.set(errorMessage(reason, "无法加载项目与工作区。")),
+    directoryRefreshing.set,
+  );
 
   function syncWorkspaceStatus(wid: string, sessions: Session[]) {
     const nextStatus = summarizeWorkspaceStatus(sessions);
@@ -238,32 +233,7 @@ function App() {
     nav.push(createWorkspaceRoute(entry, initialFilter));
   }
 
-  function refreshVisibleWorkspace(wid: string) {
-    const route = nav.routes().find((item) => item.page === "workspace" && item.entry.id === wid);
-    if (route?.page === "workspace") void refreshWorkspace(route, true);
-  }
-
-  async function refreshWorkspace(route: WorkspaceRoute, force = false) {
-    const current = connection;
-    if (!current || !nav.routes().includes(route) || (route.refreshing() && !force)) return;
-    const revision = ++route.revision;
-    const archived = route.archived();
-    const active = () => connection === current && nav.routes().includes(route) && revision === route.revision;
-
-    route.refreshing.set(true);
-    try {
-      const updated = await current.client.workspace(route.entry.id, archived);
-      if (!active()) return;
-      route.data.set(updated);
-      if (!archived) syncWorkspaceStatus(updated.id, updated.sessions);
-      selectedId.set(updated.id);
-      route.error.set("");
-    } catch (error) {
-      if (active()) route.error.set(errorMessage(error, "无法刷新工作区。"));
-    } finally {
-      if (active()) route.refreshing.set(false);
-    }
-  }
+  let refreshWorkspace: (() => void) | undefined;
 
   async function submit(route: Extract<Route, { page: "new" | "session" }>, draft: Draft, options?: SessionOptions) {
     const current = connection;
@@ -289,12 +259,10 @@ function App() {
           Keyboard.dismiss();
           nav.replace({ page: "session", workspace: route.workspace, id });
         }
-        refreshVisibleWorkspace(wid);
       } else {
         const receipt = await current.client.send(wid, route.id, original);
         if (connection !== current) return;
         if (draft.text() === original) draft.text.set("");
-        draft.receipt.set(receipt);
         patchSession(route.workspace, {
           id: route.id,
           status: receipt.state === "queued" ? "queued" : "running",
@@ -334,21 +302,16 @@ function App() {
       throw new Error("会话状态已变化，请刷新后重试。");
     }
     if (archived && hasDraft(current, wid, id)) throw new Error("请先处理手机上的草稿或等待发送完成。");
-    try {
-      const warning = await current.client.setArchived(wid, id, archived);
-      if (connection === current && route.archived() !== archived) {
-        let nextSessions: Session[] | null = null;
-        route.data.update((data) => {
-          if (!data) return data;
-          nextSessions = data.sessions.filter((item) => item.id !== id);
-          return { ...data, sessions: nextSessions };
-        });
-        if (archived && nextSessions) syncWorkspaceStatus(wid, nextSessions);
+    const warning = await current.client.setArchived(wid, id, archived);
+    if (connection === current && route.archived() !== archived) {
+      const data = route.data();
+      if (data?.sessions.some(item => item.id === id)) {
+        const sessions = data.sessions.filter(item => item.id !== id);
+        route.data.set({ ...data, sessions });
+        if (archived) syncWorkspaceStatus(wid, sessions);
       }
-      return warning;
-    } finally {
-      if (connection === current) refreshVisibleWorkspace(wid);
     }
+    return warning;
   }
 
   function patchSession(route: WorkspaceRoute, patch: Partial<Session> & { id: string }, prependIfMissing = false) {
@@ -411,23 +374,37 @@ function App() {
     nav.pop();
   }
 
-  let wasBackground = false;
   effect(() => {
-    const state = lifecycle();
     const top = nav.routes().at(-1);
-    const resumed = wasBackground && state === "active";
-    wasBackground = state !== "active";
-    if (state !== "active" || !top) return;
-    if (top.page === "workspace") {
-      const refresh = () => { void refreshWorkspace(top); };
-      untracked(refresh);
-      const timer = setInterval(refresh, 15_000);
-      cleanup(() => clearInterval(timer));
-    } else if (top.page === "directory") {
-      const refresh = () => { void refreshProjects(); };
-      if (resumed) untracked(refresh);
-      const timer = setInterval(refresh, 15_000);
-      cleanup(() => clearInterval(timer));
+    const current = connection;
+    if (lifecycle() !== "active" || !current || !top) return;
+    if (top.page === "directory") {
+      if (initialDirectory) {
+        directorySync.resume(initialDirectory);
+        initialDirectory = undefined;
+      } else {
+        untracked(() => directorySync.start(!projects()));
+      }
+      cleanup(directorySync.stop);
+    } else if (top.page === "workspace") {
+      const archived = top.archived();
+      const watcher = pageSync(
+        (sync) => current.client.workspace(top.entry.id, archived, sync),
+        (updated) => {
+          top.data.set(updated);
+          if (!archived) syncWorkspaceStatus(updated.id, updated.sessions);
+          selectedId.set(updated.id);
+          top.error.set("");
+        },
+        (reason) => top.error.set(errorMessage(reason, "无法刷新工作区。")),
+        top.refreshing.set,
+      );
+      refreshWorkspace = watcher.start;
+      untracked(() => watcher.start(!top.data()));
+      cleanup(() => {
+        refreshWorkspace = undefined;
+        watcher.stop();
+      });
     }
   });
 
@@ -444,7 +421,7 @@ function App() {
         if (route.page === "directory") {
           return <DirectoryScreen
             projects={projects()} currentId={selectedId()} refreshing={directoryRefreshing()} error={directoryError()}
-            onRefresh={() => { void refreshProjects(); }} onDisconnect={() => disconnect()}
+            onRefresh={() => directorySync.start()} onDisconnect={() => disconnect()}
             onOpen={(entry, initialFilter) => { if (isTop(route)) openWorkspace(entry, initialFilter); }}
           />;
         }
@@ -463,12 +440,11 @@ function App() {
                 route.data.set(null);
                 route.error.set("");
                 route.archived.set(archived);
-                void refreshWorkspace(route, true);
               }}
               onArchive={(id, archived) => setArchived(route, id, archived)}
               refreshing={route.refreshing()}
               error={route.error()}
-              onRefresh={() => { void refreshWorkspace(route); }}
+              onRefresh={() => refreshWorkspace?.()}
               onBack={() => goBack(route)}
               onDisconnect={() => disconnect()}
               onOpen={(id) => {
@@ -489,14 +465,14 @@ function App() {
         const active = () => connection === current && isTop(route) && lifecycle() === "active";
         if (route.page === "config") {
           return <SessionConfigScreen active={active} onBack={() => goBack(route)}
-            read={() => current.client.config(wid, route.id)}
+            read={(sync) => current.client.config(wid, route.id, undefined, sync)}
             connect={() => current.client.config(wid, route.id, { action: "connect" })}
             apply={(version, field, value) => current.client.config(wid, route.id, { version, field, value })}
             onSync={(config) => patchSession(route.workspace, { id: config.id, name: config.name, agent: config.agent, status: config.status })} />;
         }
         if (route.page === "tasks") {
           return <TaskScreen active={active} onBack={() => goBack(route)}
-            read={() => current.client.tasks(wid, route.id)}
+            read={(sync) => current.client.tasks(wid, route.id, sync)}
             control={(version, action, message) => current.client.control(wid, route.id, version, action, message)}
             onSync={(state) => patchSession(route.workspace, {
               id: state.id,
@@ -532,13 +508,11 @@ function App() {
         return (
           <SessionScreen
             {...composer}
-            id={route.id}
             summary={route.workspace.data()?.sessions.find((item) => item.id === route.id)}
-            receipt={draft.receipt}
             active={active}
             onTasks={() => openPanel("tasks")}
             onConfig={() => openPanel("config")}
-            read={() => current.client.read(wid, route.id)}
+            read={(sync) => current.client.read(wid, route.id, sync)}
             onRead={(conversation) => updateSession(route.workspace, conversation)}
             onMarkRead={() => markSessionRead(route.workspace, route.id)}
             onBack={() => goBack(route)}

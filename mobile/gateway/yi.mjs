@@ -1,4 +1,5 @@
-import { execFile } from 'node:child_process';
+import { createInterface } from 'node:readline';
+import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -436,6 +437,17 @@ export function createYiClient(options) {
     });
   }
 
+  function mobileMessages(messages) {
+    if (!Array.isArray(messages)) throw invalidResponse();
+    return messages.filter((message) => ['user', 'assistant'].includes(message?.role))
+      .slice(-messageLimit).map(({ role, text, truncated, timestamp }) => {
+        if (typeof text !== 'string' || typeof truncated !== 'boolean') throw invalidResponse();
+        const message = { role, text, truncated };
+        if (typeof timestamp === 'string' && Number.isFinite(Date.parse(timestamp))) message.timestamp = timestamp;
+        return message;
+      });
+  }
+
   async function readMessages(id) {
     const deadline = performance.now() + 10_000;
     let connected = false;
@@ -443,14 +455,7 @@ export function createYiClient(options) {
       const remaining = () => Math.max(1, Math.ceil(deadline - performance.now()));
       try {
         const messages = await call(['session', 'read', id, '--limit', String(messageLimit)], remaining());
-        if (!Array.isArray(messages)) throw invalidResponse();
-        return messages.filter((message) => ['user', 'assistant'].includes(message?.role))
-          .slice(-messageLimit).map(({ role, text, truncated, timestamp }) => {
-            if (typeof text !== 'string' || typeof truncated !== 'boolean') throw invalidResponse();
-            const message = { role, text, truncated };
-            if (typeof timestamp === 'string' && Number.isFinite(Date.parse(timestamp))) message.timestamp = timestamp;
-            return message;
-          });
+        return mobileMessages(messages);
       } catch (error) {
         if (!(error instanceof CliRejection)) throw error;
         if (error.code === 'history_not_loaded' && !connected) {
@@ -473,7 +478,92 @@ export function createYiClient(options) {
     return { id, status: result.status };
   }
 
+  async function getWorkspace(workspace, archived = false) {
+    checkWorkspace(workspace);
+    const [{ projects }, rawSessions] = await Promise.all([
+      readDirectory(),
+      listSessions(workspace, archived),
+    ]);
+    for (const project of projects) {
+      const info = project.workspaces.find((entry) => entry.id === workspace);
+      if (info) {
+        const sessions = rawSessions.map(sessionSummary);
+        return { ...info, project: project.name, sessions };
+      }
+    }
+    throw new GatewayError(404, '找不到指定工作区');
+  }
+
+  async function* snapshots(args, signal) {
+    const child = spawn(yi, ['--json', 'session', ...args], {
+      env, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const stop = () => child.kill();
+    signal.addEventListener('abort', stop, { once: true });
+    child.once('error', () => child.stdout.destroy());
+    const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+    try {
+      for await (const line of lines) {
+        const reply = JSON.parse(line);
+        if (reply?.ok === false) throw translateError(new CliRejection(reply.code));
+        if (!reply?.ok || !reply.result) throw invalidResponse();
+        yield reply.result;
+      }
+    } finally {
+      signal.removeEventListener('abort', stop);
+      lines.close();
+      stop();
+    }
+  }
+
+  async function* watchPage({ workspace, session, archived, resource }, signal) {
+    if (workspace) checkWorkspace(workspace);
+    if (!session) {
+      // A standalone gateway may outlive an automatically started background host.
+      // A one-shot command can wake it. The subscription itself requires a running host.
+      await invoke(['status']);
+      if (signal.aborted) return;
+      const args = ['watch-list'];
+      const scope = workspace ?? restrictedId;
+      if (scope) args.push('--workspace', scope);
+      if (archived) args.push('--archived');
+      for await (const snapshot of snapshots(args, signal)) {
+        if (typeof snapshot.revision !== 'string') throw invalidResponse();
+        yield workspace ? await getWorkspace(workspace, archived) : await listWorkspaces();
+      }
+      return;
+    }
+    const initial = await ownedSession(workspace, session);
+    if (signal.aborted) return;
+    const args = ['watch', session];
+    if (!resource) args.push('--history');
+    let last;
+    for await (const snapshot of snapshots(args, signal)) {
+      if (snapshot.workspace_id !== workspace || snapshot.session_id !== session || snapshot.status === 'archived') {
+        throw new GatewayError(404, '找不到指定会话');
+      }
+      if (resource) {
+        // Streaming text is irrelevant to the queue and configuration panels.
+        const relevant = resource === 'tasks'
+          ? [snapshot.can_steer, snapshot.active_turn_id, snapshot.queue, snapshot.approvals, snapshot.updated_at]
+          : [snapshot.config_revision, snapshot.configurable];
+        const key = JSON.stringify([snapshot.name, snapshot.agent, snapshot.status, ...relevant]);
+        if (key === last) continue;
+        last = key;
+        yield resource === 'tasks' ? await tasks(workspace, session) : await config(workspace, session);
+      } else {
+        const summary = sessionSummary({ ...snapshot, id: session, queue_count: snapshot.queue.length,
+          updated_at: snapshot.updated_at ?? initial.updated_at });
+        // A detached conversation can have history only in the host's disk cache.
+        const messages = snapshot.messages.length || !['offline', 'connecting'].includes(snapshot.status)
+          ? mobileMessages(snapshot.messages) : await readMessages(session);
+        yield { ...summary, messages };
+      }
+    }
+  }
+
   return {
+    watchPage,
     listWorkspaces,
     providers,
     config,
@@ -482,21 +572,7 @@ export function createYiClient(options) {
     control,
     setArchived,
     markRead,
-    async getWorkspace(workspace, archived = false) {
-      checkWorkspace(workspace);
-      const [{ projects }, rawSessions] = await Promise.all([
-        readDirectory(),
-        listSessions(workspace, archived),
-      ]);
-      for (const project of projects) {
-        const info = project.workspaces.find((entry) => entry.id === workspace);
-        if (info) {
-          const sessions = rawSessions.map(sessionSummary);
-          return { ...info, project: project.name, sessions };
-        }
-      }
-      throw new GatewayError(404, '找不到指定工作区');
-    },
+    getWorkspace,
     async getSession(workspace, id) {
       const session = sessionSummary(await ownedSession(workspace, id));
       const messages = await readMessages(id);

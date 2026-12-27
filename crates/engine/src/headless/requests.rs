@@ -6,6 +6,13 @@ use serde_json::json;
 use yi_session::ErrorCode;
 use yi_session::ReplyOutcome;
 
+fn provider_id(chats: &HashMap<String, Chat>, task: &Conversation) -> Option<String> {
+    chats
+        .get(&task.slug)
+        .and_then(|chat| chat.provider_id.clone())
+        .or_else(|| task.acp.as_ref().map(|session| session.id.0.to_string()))
+}
+
 impl Host {
     pub fn dispatch(&mut self, request: cli::Invocation) {
         let cli::Invocation {
@@ -86,16 +93,19 @@ impl Host {
                 action: Action::Archive { ids },
             } => self.archive(ids),
             Command::Session {
-                action: Action::Watch { id },
-            } => commands::watch_target(&self.store.library, &id, |task| self.provider_id(task))
-                .and_then(|task| {
-                    let client = watch.context(t(
-                        "Missing session subscription channel",
-                        "缺少会话订阅通道",
-                    ))?;
-                    let initial = session::snapshot(task, self.chats.get(&task.slug), &self.queues);
-                    Ok(self.watches.subscribe(&task.slug, client, initial))
-                }),
+                action: action @ (Action::Watch { .. } | Action::WatchList { .. }),
+            } => {
+                let library = &self.store.library;
+                let chats = &self.chats;
+                commands::subscribe(
+                    &mut self.watches,
+                    watch,
+                    action,
+                    library,
+                    |task| provider_id(chats, task),
+                    |topic| session::watch_snapshot(topic, library, chats, &self.queues),
+                )
+            }
             Command::Session { action } => self.session(action, sender.as_deref()),
             Command::Status => Ok(commands::status(&self.store.library, true, false)),
             Command::Catalog { refresh } => return self.catalog(refresh, reply),
@@ -195,10 +205,7 @@ impl Host {
     }
 
     pub(super) fn provider_id(&self, task: &Conversation) -> Option<String> {
-        self.chats
-            .get(&task.slug)
-            .and_then(|chat| chat.provider_id.clone())
-            .or_else(|| task.acp.as_ref().map(|session| session.id.0.to_string()))
+        provider_id(&self.chats, task)
     }
 
     pub(super) fn info(&self, task: &Conversation) -> commands::SessionInfo<'_> {

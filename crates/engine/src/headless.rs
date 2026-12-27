@@ -226,12 +226,8 @@ impl Host {
     }
 
     fn publish_sessions(&mut self) {
-        self.watches.publish(|slug| {
-            let (_, _, task) = self.store.library.session_workspace(slug)?;
-            if task.archived {
-                return None;
-            }
-            Some(session::snapshot(task, self.chats.get(slug), &self.queues))
+        self.watches.publish(|topic| {
+            session::watch_snapshot(topic, &self.store.library, &self.chats, &self.queues).ok()
         });
     }
 

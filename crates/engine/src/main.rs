@@ -27,12 +27,12 @@ fn main() -> std::process::ExitCode {
         ));
     }
     if let Command::Session {
-        action: Session::Watch { id },
+        action: action @ (Session::Watch { .. } | Session::WatchList { .. }),
     } = args.command
     {
         let dir = args.data_dir.unwrap_or_else(cli::default_data_dir);
         let mut out = std::io::stdout().lock();
-        return match cli::watch(&dir, id, |snapshot| {
+        return match cli::watch(&dir, action, |snapshot| {
             writeln!(out, "{{\"ok\":true,\"result\":{snapshot}}}")?;
             out.flush()?;
             Ok(())

@@ -368,21 +368,55 @@ impl Chats {
             })
     }
 
-    pub(in crate::ui) fn session_snapshot(&self, task: &Conversation) -> Result<Value> {
+    pub(in crate::ui) fn watch_snapshot(
+        &self,
+        topic: &yi_session::watch::Topic,
+        library: &crate::store::Library,
+    ) -> Result<Value> {
+        crate::session_commands::watch_snapshot(
+            topic,
+            library,
+            |task, history| self.session_snapshot(task, history),
+            |workspace, archived| self.list_snapshot(library, workspace, archived),
+        )
+    }
+
+    fn list_snapshot(
+        &self,
+        library: &crate::store::Library,
+        workspace: Option<&str>,
+        archived: bool,
+    ) -> Result<Value> {
+        let queues = self.queues.as_ref().map_err(|error| anyhow!("{error}"))?;
+        crate::session_commands::list_snapshot(library, workspace, archived, |task| {
+            let chat = self.tasks.get(&task.slug);
+            (
+                self.session_status_str(task),
+                queues.get(&task.slug).map_or(0, |q| q.len()),
+                self.last_activity_at(&task.slug),
+                chat.and_then(|c| c.error.as_deref().or(c.queue_error.as_deref())),
+            )
+        })
+    }
+
+    fn session_snapshot(&self, task: &Conversation, history: bool) -> Result<Value> {
         let queues = self.queues.as_ref().map_err(|error| anyhow!("{error}"))?;
         let chat = self.tasks.get(&task.slug);
         let messages = chat
             .into_iter()
             .filter(|chat| !chat.core.phase.is_opening())
             .flat_map(Self::messages);
-        Ok(crate::session_commands::snapshot(
+        let mut value = crate::session_commands::snapshot(
             task,
             chat.map(|chat| chat.watch_session(task.agent)),
             self.session_status_str(task),
             chat.and_then(|chat| chat.error.as_deref().or(chat.queue_error.as_deref())),
             queues,
             messages,
-        ))
+            history,
+        );
+        value["updated_at"] = json!(self.last_activity_at(&task.slug));
+        Ok(value)
     }
 
     pub(in crate::ui) fn cli_reply_status(&self, id: &str, message: Uuid) -> Result<Value> {

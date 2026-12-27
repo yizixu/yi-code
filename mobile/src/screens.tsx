@@ -4,6 +4,7 @@ import {
 } from "nsh";
 import { Button, Input, NavPage, Select, TextView } from "nsh/base";
 import type { Choice, Client, ConfigField, Conversation, Project, Provider, Session, SessionConfig, SessionOptions, Workspace, WorkspaceEntry, WorkspaceStatus } from "./api";
+import { pageSync, type PageReader, type SyncRequest } from "./sync";
 import { color, field, layout, type } from "./styles";
 
 const paths = {
@@ -1640,11 +1641,9 @@ function updateRows(previous: MessageRowData[], next: Message[], key: () => stri
 }
 
 export function SessionScreen(props: ComposerProps & {
-  id: string;
   summary?: Session;
-  receipt: () => { state: string } | null;
   active: () => boolean;
-  read: () => Promise<Conversation>;
+  read: PageReader<Conversation>;
   onConfig: () => void;
   onTasks: () => void;
   onRead: (conversation: Conversation) => void;
@@ -1657,18 +1656,13 @@ export function SessionScreen(props: ComposerProps & {
   const refreshing = signal(false);
   const following = signal(true);
   const hasNewMessages = signal(false);
-  const confirmed = signal<ReturnType<typeof props.receipt>>(untracked(props.receipt));
   let list: ListRef | undefined;
   let rowKey = 0;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let inFlight = false;
-  let readAgain = false;
   let markingRead = false;
   let stateRevision = 0;
   let disposed = false;
-  const current = () => !disposed && props.active();
   const latestSummary = () => summary() ?? props.summary;
-  const status = () => props.receipt() !== confirmed() ? props.receipt()?.state : latestSummary()?.status;
+  const status = () => latestSummary()?.status;
   const liveActivityText = () => {
     switch (status()) {
       case "running": return "智能体正在处理…";
@@ -1691,21 +1685,8 @@ export function SessionScreen(props: ComposerProps & {
     });
   }
 
-  async function refresh(force = false) {
-    if (!current()) return;
-    clearTimeout(timer);
-    if (force) refreshing.set(true);
-    if (inFlight) {
-      if (force) readAgain = true;
-      return;
-    }
-    inFlight = true;
-    const rev = ++stateRevision;
-    const receipt = props.receipt();
-    try {
-      const conversation = await props.read();
-      if (!current() || readAgain) return;
-      if (conversation.id !== props.id) throw new Error("工作台返回了不同的会话。");
+  const watcher = pageSync(props.read,
+    (conversation) => {
       const { messages, ...session } = conversation;
       const previous = rows();
       const next = updateRows(previous, messages, () => String(++rowKey));
@@ -1716,38 +1697,23 @@ export function SessionScreen(props: ComposerProps & {
         hasNewMessages.set(true);
       }
       rows.set(next);
-      confirmed.set(receipt);
       readError.set("");
-      if (rev === stateRevision) {
-        summary.set(session);
-        props.onRead(conversation);
-        if (session.status === "unread" && following()) {
-          triggerMarkRead();
-        }
-      }
-    } catch (error) {
-      if (current() && !readAgain) {
-        readError.set(error instanceof Error && error.message.trim() ? error.message : "无法加载会话。");
-      }
-    } finally {
-      inFlight = false;
-      if (current()) {
-        if (readAgain) {
-          readAgain = false;
-          void refresh();
-        } else {
-          refreshing.set(false);
-          timer = setTimeout(refresh, readError() ? 5_000 : 2_500);
-        }
-      }
-    }
-  }
+      stateRevision++;
+      summary.set(session);
+      props.onRead(conversation);
+    },
+    (error) => readError.set(error instanceof Error && error.message.trim() ? error.message : "无法加载会话。"),
+    refreshing.set,
+  );
 
+  let paused: SyncRequest | undefined;
   effect(() => {
-    const active = props.active();
-    props.receipt();
-    if (active) untracked(() => { void refresh(true); });
-    else clearTimeout(timer);
+    if (!props.active()) return;
+    untracked(() => {
+      if (paused && !readError()) watcher.resume(paused);
+      else watcher.start(!summary());
+    });
+    cleanup(() => { paused = watcher.stop(); });
   });
   effect(() => {
     if (props.active() && following() && summary()?.status === "unread") {
@@ -1756,7 +1722,6 @@ export function SessionScreen(props: ComposerProps & {
   });
   cleanup(() => {
     disposed = true;
-    clearTimeout(timer);
   });
 
   return (
@@ -1769,7 +1734,7 @@ export function SessionScreen(props: ComposerProps & {
         onTasks={props.onTasks}
         queued={latestSummary()?.queued}
         onBack={props.onBack}
-        onRefresh={() => { void refresh(true); }}
+        onRefresh={() => watcher.start()}
         busy={refreshing()}
       />
       {readError() ? (
@@ -1855,9 +1820,9 @@ export function SessionScreen(props: ComposerProps & {
 function configStatusHint(current: SessionConfig) {
   switch (current.status) {
     case "offline": return "连接会话后可查看并调整模型参数。";
-    case "connecting": return "正在连接，请稍后刷新配置。";
+    case "connecting": return "正在连接，连接后会自动更新配置。";
     case "queued":
-    case "running": return "请在任务结束后刷新配置，再调整参数。";
+    case "running": return "任务结束后即可调整参数。";
     case "awaiting_approval": return "请先在电脑端完成审批。";
     case "awaiting_answer": return "请先在电脑端回答提问。";
     case "failed": return "会话异常，请在电脑端检查后刷新。";
@@ -1869,7 +1834,7 @@ function configStatusHint(current: SessionConfig) {
 export function SessionConfigScreen(props: {
   active: () => boolean;
   onBack: () => void;
-  read: () => Promise<SessionConfig>;
+  read: PageReader<SessionConfig>;
   apply: (version: string, field: ConfigField, value: string) => Promise<SessionConfig>;
   connect: () => Promise<SessionConfig>;
   onSync?: (config: SessionConfig) => void;
@@ -1885,9 +1850,17 @@ export function SessionConfigScreen(props: {
     return entry ? [{ ...entry, label }] : [];
   });
 
+  const watcher = pageSync(props.read, (next) => {
+    config.set(next);
+    props.onSync?.(next);
+    error.set("");
+  }, (reason) => error.set(reason instanceof Error ? reason.message : "无法获取会话配置。"),
+  (loading) => pending.set(loading ? "正在刷新配置…" : ""));
+
   async function load(operation: () => Promise<SessionConfig>, progress: string, success = "") {
     if (!props.active() || busy()) return;
     const request = ++revision;
+    const previous = watcher.stop();
     pending.set(progress);
     error.set("");
     notice.set("");
@@ -1900,26 +1873,25 @@ export function SessionConfigScreen(props: {
     } catch (reason) {
       if (request === revision) error.set(reason instanceof Error ? reason.message : "操作失败，请刷新配置。");
     } finally {
-      if (request === revision) pending.set("");
+      if (request === revision) {
+        pending.set("");
+        if (!error()) watcher.resume(previous);
+      }
     }
   }
 
   function refresh() {
-    void load(props.read, "正在刷新配置…");
+    notice.set("");
+    watcher.start();
   }
 
   effect(() => {
-    if (props.active()) untracked(refresh);
+    if (!props.active()) return;
+    untracked(() => watcher.start(!config()));
     cleanup(() => {
       revision++;
-      pending.set("");
+      watcher.stop();
     });
-  });
-
-  effect(() => {
-    if (!props.active() || busy() || config()?.status !== "connecting") return;
-    const timer = setTimeout(refresh, 3_000);
-    cleanup(() => clearTimeout(timer));
   });
 
   return (

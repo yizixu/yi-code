@@ -7,7 +7,19 @@ pub const UPDATE_INTERVAL: Duration = Duration::from_millis(50);
 
 #[derive(Default)]
 pub struct Subscriptions {
-    sessions: HashMap<String, Feed>,
+    feeds: HashMap<Topic, Feed>,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub enum Topic {
+    Session {
+        slug: String,
+        history: bool,
+    },
+    List {
+        workspace: Option<String>,
+        archived: bool,
+    },
 }
 
 struct Feed {
@@ -29,14 +41,11 @@ impl Feed {
 impl Subscriptions {
     /// Register in the same host turn that reads the initial snapshot. Existing
     /// subscribers may still be waiting for a scheduled update of this session.
-    pub fn subscribe(&mut self, slug: &str, client: Sender<Arc<Value>>, initial: Value) -> Value {
-        let feed = self
-            .sessions
-            .entry(slug.to_owned())
-            .or_insert_with(|| Feed {
-                latest: Arc::new(Value::Null),
-                clients: Vec::new(),
-            });
+    pub fn subscribe(&mut self, topic: Topic, client: Sender<Arc<Value>>, initial: Value) -> Value {
+        let feed = self.feeds.entry(topic).or_insert_with(|| Feed {
+            latest: Arc::new(Value::Null),
+            clients: Vec::new(),
+        });
         feed.publish(initial);
         feed.clients.retain(|client| !client.is_closed());
         feed.clients.push(client);
@@ -44,20 +53,20 @@ impl Subscriptions {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.sessions.is_empty()
+        self.feeds.is_empty()
     }
 
     pub fn prune(&mut self) {
-        self.sessions.retain(|_, feed| {
+        self.feeds.retain(|_, feed| {
             feed.clients.retain(|client| !client.is_closed());
             !feed.clients.is_empty()
         });
     }
 
-    pub fn publish(&mut self, snapshot: impl Fn(&str) -> Option<Value>) {
+    pub fn publish(&mut self, snapshot: impl Fn(&Topic) -> Option<Value>) {
         self.prune();
-        self.sessions.retain(|slug, feed| {
-            let Some(next) = snapshot(slug) else {
+        self.feeds.retain(|topic, feed| {
+            let Some(next) = snapshot(topic) else {
                 return false;
             };
             feed.publish(next);
@@ -74,10 +83,14 @@ mod tests {
     #[test]
     fn joining_during_an_update_keeps_both_clients_current() {
         let mut watches = Subscriptions::default();
+        let topic = Topic::Session {
+            slug: "a".into(),
+            history: false,
+        };
         let (a, slow) = async_channel::bounded(1);
         let (b, fast) = async_channel::bounded(1);
-        assert_eq!(watches.subscribe("a", a, json!(1)), 1);
-        assert_eq!(watches.subscribe("a", b, json!(2)), 2);
+        assert_eq!(watches.subscribe(topic.clone(), a, json!(1)), 1);
+        assert_eq!(watches.subscribe(topic, b, json!(2)), 2);
         assert_eq!(*slow.try_recv().unwrap(), 2);
         watches.publish(|_| Some(json!(2)));
         assert!(fast.is_empty() && slow.is_empty());

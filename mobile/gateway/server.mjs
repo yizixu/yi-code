@@ -7,6 +7,7 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { createYiClient, GatewayError, sessionIdPattern, validateScope } from './yi.mjs';
+import { createSubscriptions } from './sync.mjs';
 
 const bodyLimit = 64 * 1024;
 const directoryRoute = '/v1/workspaces';
@@ -66,6 +67,7 @@ async function readText(request, response) {
 }
 
 export function createGateway({ client, token, pairing, tls }) {
+  const subscriptions = createSubscriptions(client);
   const tokenBytes = token ? Buffer.from(token) : null;
   if (!tokenBytes && !pairing) throw new Error('网关缺少访问控制');
   async function handle(request, response) {
@@ -100,7 +102,8 @@ export function createGateway({ client, token, pairing, tls }) {
         }
         const headers = {
           'Access-Control-Allow-Methods': method,
-          'Access-Control-Allow-Headers': 'Authorization, Content-Type',
+          'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-Yi-Sync',
+          'Access-Control-Max-Age': '600',
         };
         if (request.headers['access-control-request-private-network'] === 'true') {
           headers['Access-Control-Allow-Private-Network'] = 'true';
@@ -122,6 +125,13 @@ export function createGateway({ client, token, pairing, tls }) {
         sendJson(response, 200, { token: pairing.redeem(payload.code) });
       } else if (providers) {
         sendJson(response, 200, await client.providers());
+      } else if (method === 'GET' && request.headers['x-yi-sync'] !== undefined) {
+        const page = { workspace, session, resource, archived: path === '/archived' };
+        const data = await subscriptions.read(request.url, page, request.headers['x-yi-sync'], response);
+        if (response.destroyed) return;
+        if (!authorized(request, tokenBytes, pairing)) throw new GatewayError(401, '访问授权已失效');
+        if (data) sendJson(response, 200, data);
+        else response.writeHead(204, responseHeaders).end();
       } else if (directory) {
         sendJson(response, 200, await client.listWorkspaces());
       } else if (resource === 'archive') {
@@ -161,6 +171,7 @@ export function createGateway({ client, token, pairing, tls }) {
 
   const options = { headersTimeout: 10_000, requestTimeout: 15_000, connectionsCheckingInterval: 1000 };
   const server = tls ? createHttpsServer({ ...options, ...tls }, handle) : createHttpServer(options, handle);
+  server.on('close', () => subscriptions.close());
   server.on('checkContinue', handle);
   server.on('checkExpectation', handle);
   server.on('clientError', (error, socket) => {

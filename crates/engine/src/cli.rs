@@ -445,7 +445,20 @@ pub enum Session {
     /// Show session status, model options, pending approvals, and questions
     Show { id: String },
     /// Subscribe to a session on a running host, outputting an initial snapshot then one JSON line per change
-    Watch { id: String },
+    Watch {
+        id: String,
+        /// Include the same recent history as session read --limit 60
+        #[arg(long)]
+        history: bool,
+    },
+    /// Watch the project directory or one workspace's session list
+    WatchList {
+        #[arg(long)]
+        workspace: Option<String>,
+        /// Watch archived sessions only
+        #[arg(long, requires = "workspace")]
+        archived: bool,
+    },
     /// Read session messages (loaded session, local disk cache, or archived collaboration records)
     Read {
         id: String,
@@ -1554,7 +1567,7 @@ impl Request {
         matches!(
             self.command,
             Command::Session {
-                action: Session::Watch { .. }
+                action: Session::Watch { .. } | Session::WatchList { .. }
             }
         )
     }
@@ -1668,8 +1681,8 @@ fn call_ipc(dir: &Path, command: Command, allow_start: bool) -> Result<Value> {
 }
 
 /// 在调用线程持续接收完整会话快照，回调返回错误时断开订阅。
-pub fn watch(dir: &Path, id: String, on_event: impl FnMut(Value) -> Result<()>) -> Result<()> {
-    watch_until(dir, id, on_event, std::future::pending())
+pub fn watch(dir: &Path, action: Session, on_event: impl FnMut(Value) -> Result<()>) -> Result<()> {
+    watch_until(dir, action, on_event, std::future::pending())
 }
 
 /// 在调用线程订阅已运行宿主。收到停止信号或所有发送端释放时断开并成功返回。
@@ -1679,22 +1692,25 @@ pub fn watch_connected(
     stop: async_channel::Receiver<()>,
     on_event: impl FnMut(Value) -> Result<()>,
 ) -> Result<()> {
-    watch_until(dir, id, on_event, async {
-        let _ = stop.recv().await;
-    })
+    watch_until(
+        dir,
+        Session::Watch { id, history: false },
+        on_event,
+        async {
+            let _ = stop.recv().await;
+        },
+    )
 }
 
 fn watch_until(
     dir: &Path,
-    id: String,
+    action: Session,
     mut on_event: impl FnMut(Value) -> Result<()>,
     stop: impl Future<Output = ()>,
 ) -> Result<()> {
     let subscription = async {
         let pipe = pipe_name(dir)?;
-        let request = Request::new(Command::Session {
-            action: Session::Watch { id },
-        });
+        let request = Request::new(Command::Session { action });
         let (mut stream, mut reply) = timeout(DEADLINE, async {
             let mut stream = open_request(&pipe, &request, None).await?;
             let reply: Reply = read_packet(&mut stream).await?;

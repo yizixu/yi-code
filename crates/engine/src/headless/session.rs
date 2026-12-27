@@ -68,7 +68,42 @@ pub(super) fn status(task: &Conversation, chat: Option<&Chat>, queued: bool) -> 
     }
 }
 
-pub(super) fn snapshot(task: &Conversation, chat: Option<&Chat>, queues: &MessageQueues) -> Value {
+pub(super) fn watch_snapshot(
+    topic: &yi_session::watch::Topic,
+    library: &crate::store::Library,
+    chats: &std::collections::HashMap<String, Chat>,
+    queues: &MessageQueues,
+) -> Result<Value> {
+    commands::watch_snapshot(
+        topic,
+        library,
+        |task, history| {
+            let chat = chats.get(&task.slug);
+            let mut value = snapshot(task, chat, queues, history);
+            value["updated_at"] = json!(chat.and_then(|c| c.updated_at));
+            Ok(value)
+        },
+        |workspace, archived| {
+            commands::list_snapshot(library, workspace, archived, |task| {
+                let chat = chats.get(&task.slug);
+                let count = queues.get(&task.slug).map_or(0, |q| q.len());
+                (
+                    status(task, chat, count > 0),
+                    count,
+                    chat.and_then(|c| c.updated_at),
+                    chat.and_then(|c| c.turn.last_error.as_deref()),
+                )
+            })
+        },
+    )
+}
+
+fn snapshot(
+    task: &Conversation,
+    chat: Option<&Chat>,
+    queues: &MessageQueues,
+    history: bool,
+) -> Value {
     let messages = chat
         .into_iter()
         .filter(|chat| !chat.core.phase.is_opening())
@@ -85,6 +120,7 @@ pub(super) fn snapshot(task: &Conversation, chat: Option<&Chat>, queues: &Messag
         }),
         queues,
         messages,
+        history,
     )
 }
 

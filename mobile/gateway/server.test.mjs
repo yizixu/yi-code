@@ -141,7 +141,7 @@ test('只有有效令牌能调用业务接口，ArkWeb 可匿名预检', async (
   assert.equal(preflight.status, 204);
   assert.equal(preflight.headers.get('access-control-allow-origin'), '*');
   assert.equal(preflight.headers.get('access-control-allow-methods'), 'POST');
-  assert.equal(preflight.headers.get('access-control-allow-headers'), 'Authorization, Content-Type');
+  assert.equal(preflight.headers.get('access-control-allow-headers'), 'Authorization, Content-Type, X-Yi-Sync');
   assert.equal(preflight.headers.get('access-control-allow-private-network'), 'true');
   await expectError(await api(areaPath, { method: 'DELETE' }), 405);
   await expectError(await api('/v1/terminal', post('命令')), 404);
@@ -706,4 +706,70 @@ test('启动默认回环，其他监听地址要求一对 TLS 参数', () => {
   assert.throws(() => parseOptions([...args, '--cert', 'cert.pem']), /同时指定 --cert 和 --key/u);
   const tls = parseOptions([...args, '--host', '0.0.0.0', '--cert', 'cert.pem', '--key', 'key.pem', '--port', '9443']);
   assert.deepEqual([tls.host, tls.port, tls.cert, tls.key], ['0.0.0.0', 9443, 'cert.pem', 'key.pem']);
+});
+
+test('页面订阅共用引擎流，忽略重复帧，按游标增量下发并在回包前复查授权', async t => {
+  const { PassThrough } = await import('node:stream');
+  const stream = new PassThrough({ objectMode: true });
+  let starts = 0;
+  let valid = true;
+  const client = {
+    watchPage({ workspace: wid, session }, signal) {
+      assert.equal(wid, workspace);
+      assert.equal(session, id);
+      starts++;
+      signal.addEventListener('abort', () => stream.destroy());
+      return stream;
+    },
+  };
+  const server = createGateway({ client, pairing: { accepts: () => valid } });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => {
+    server.close();
+    server.closeAllConnections();
+  });
+  const url = `http://127.0.0.1:${server.address().port}${sessionsPath}/${id}`;
+  const load = cursor => fetch(url, { headers: { authorization, 'X-Yi-Sync': cursor }, signal: AbortSignal.timeout(2500) });
+  const message = text => ({ role: 'assistant', text, truncated: false });
+  const initial = { id, messages: Array.from({ length: 60 }, (_, i) => message('消息' + i)) };
+  stream.write(initial);
+  const first = await (await load('start')).json();
+  const other = await (await load('start')).json();
+  assert.equal(starts, 1);
+  assert.equal(first.cursor, other.cursor);
+  const pending = load(first.cursor);
+  stream.write(initial);
+  const advanced = [...initial.messages.slice(1), message('新')];
+  stream.write({ id, messages: advanced });
+  const delta = await (await pending).json();
+  assert.equal(delta.base, first.cursor);
+  assert.equal(delta.drop, 1);
+  assert.equal(delta.keep, 59);
+  assert.deepEqual(delta.messages, [message('新')]);
+  stream.write({ id, messages: [...advanced.slice(0, -1), message('新回复')] });
+  const tail = await (await load(delta.cursor)).json();
+  assert.equal(tail.keep, 59);
+  assert.equal(tail.append, '回复');
+  assert.deepEqual(tail.messages, []);
+  const reset = await (await load(first.cursor)).json();
+  assert.equal(reset.base, undefined);
+  assert.equal(reset.messages.length, 60);
+  const arrived = once(server, 'request');
+  const revoked = load(tail.cursor);
+  await arrived;
+  valid = false;
+  stream.write({ id, messages: [message('撤销后的内容')] });
+  await expectError(await revoked, 401);
+});
+
+test('订阅拒绝无效游标、越区访问和已归档会话', async t => {
+  const { api, calls } = await setup(t);
+  const headers = { 'X-Yi-Sync': 'start' };
+  await expectError(await api(areaPath, { headers: { 'X-Yi-Sync': 'invalid' } }), 400);
+  await expectError(await api('/v1/workspaces/other-workspace', { headers }), 404);
+  assert.equal(calls.length, 0);
+  await expectError(await api(sessionsPath + '/' + foreignId, { headers }), 404);
+  await expectError(await api(sessionsPath + '/' + archivedId, { headers }), 404);
+  assert.ok(calls.every(args => args[1] === 'list'));
 });

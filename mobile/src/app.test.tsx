@@ -1,4 +1,21 @@
-import { expect, open, test } from "nsh/test";
+import { expect, open as launch, test } from "nsh/test";
+
+// Normal fixtures expose one snapshot. Tests with their own cursor drive subsequent changes.
+function open(path: string, options: NonNullable<Parameters<typeof launch>[1]>) {
+  const network = options.network;
+  if (network && typeof network === "object") {
+    for (const [route, respond] of Object.entries(network)) {
+      if (!route.startsWith("GET ") || !route.includes("/v1/workspaces")) continue;
+      network[route] = async (request) => {
+        if (request.headers["x-yi-sync"] === "idle") return { status: 204, delay: 20_000 };
+        const reply = typeof respond === "function" ? await respond(request) : respond;
+        if (reply.body && typeof reply.body === "object") return { ...reply, body: { cursor: "idle", ...reply.body } };
+        return reply;
+      };
+    }
+  }
+  return launch(path, options);
+}
 
 const origin = "https://desktop.test";
 const directoryUrl = `${origin}/v1/workspaces`;
@@ -11,7 +28,7 @@ const providers = [
     effort: [{ value: "high", title: "高" }], speed: [{ value: "priority", title: "快速" }] },
 ];
 
-test("鉴权失败后重新连接，创建会话并轮询到回复，断开时清除令牌", async () => {
+test("鉴权失败后重新连接，创建会话并订阅到回复，断开时清除令牌", async () => {
   const workspace = { id: "workspace", name: "移动端", project: "yi-code", sessions: [] as typeof session[] };
   const messages: { role: string; text: string; truncated: boolean }[] = [];
   let reads = 0;
@@ -29,8 +46,9 @@ test("鉴权失败后重新连接，创建会话并轮询到回复，断开时�
         return { status: 201, body: { id: session.id } };
       },
       [`GET ${workspaceUrl}/sessions/${session.id}`]: () => {
-        if (++reads === 2) messages.push({ role: "assistant", text: "构建成功", truncated: false });
-        return { body: { ...session, messages } };
+        if (++reads === 1) return { body: { ...session, cursor: "first", messages } };
+        return { body: { ...session, base: "first", drop: 0, keep: 1,
+          messages: [{ role: "assistant", text: "构建成功", truncated: false }] } };
       },
     },
   });
@@ -218,7 +236,7 @@ const pairedDirectory = { projects: [{ name: "yi-code", workspaces: [{ id: "work
 
 test("粘贴配对链接兑换令牌并自动连接，断开后清除连接", async () => {
   const app = await open("./main.tsx", {
-    clipboard: pairLink,
+    clock: {}, clipboard: pairLink,
     network: {
       [`POST ${origin}/v1/pair`]: (request) => {
         expect(request.headers["content-type"]).toBe("application/json");
@@ -243,7 +261,7 @@ test("粘贴配对链接兑换令牌并自动连接，断开后清除连接", as
 
 test("工作台地址框输入完整配对链接后自动连接", async () => {
   const app = await open("./main.tsx", {
-    network: {
+    clock: {}, network: {
       [`POST ${origin}/v1/pair`]: { body: { token: pairToken } },
       [`GET ${directoryUrl}`]: { body: pairedDirectory },
     },
@@ -305,8 +323,8 @@ test("项目分组搜索、工作区加载重试、当前标记和目录刷新",
     network: {
       [`GET ${directoryUrl}`]: () => {
         directoryReads++;
-        if (directoryReads === 2) return { status: 503, body: { error: "目录暂不可用" } };
-        return { body: directoryReads === 1 ? projects : { projects: [] } };
+        if (directoryReads === 3) return { status: 503, body: { error: "目录暂不可用" } };
+        return { body: directoryReads <= 2 ? projects : { projects: [] } };
       },
       [`GET ${workspaceUrl}`]: () => ++workspaceReads === 1
         ? { status: 503, body: { error: "工作区暂不可用" } }
@@ -463,7 +481,9 @@ test("会话状态和关键词组合筛选，前台更新列表，后台与详�
       [`GET ${directoryUrl}`]: { body: directory },
       [`GET ${workspaceUrl}`]: () => {
         loads++;
-        return { body: { id: "workspace", name: "移动端", project: "yi-code", sessions } };
+        const area = { id: "workspace", name: "移动端", project: "yi-code" };
+        if (loads === 2) return { body: { ...area, base: "v1", offset: 0, remove: 1, sessions: [sessions[0]] } };
+        return { body: { ...area, sessions, cursor: loads === 1 ? "v1" : "idle" } };
       },
       [`GET ${workspaceUrl}/sessions/answer`]: { body: { ...sessions[2], messages: [] } },
     },
@@ -500,7 +520,7 @@ test("会话状态和关键词组合筛选，前台更新列表，后台与详�
   expect(app.shows("确认方案")).toBe(false);
 });
 
-test("助手回复渲染 Markdown，复制保留原文，后台暂停会话轮询", async () => {
+test("助手回复渲染 Markdown，复制保留原文，后台暂停会话订阅", async () => {
   const text = "## 验证报告\n\n**通过**\n\n```js\nconst value = 7;\n```\n\n[查看详情](https://example.com/report)";
   let reads = 0;
   const app = await open("./main.tsx", {
@@ -528,7 +548,9 @@ test("助手回复渲染 Markdown，复制保留原文，后台暂停会话轮�
   await app.wait(10000);
   expect(reads).toBe(1);
   await app.setLifecycle("active");
-  await app.waitUntil(() => reads === 2);
+  await app.waitUntil(() => app.requests().some(request =>
+    request.url.endsWith(session.id) && request.headers["x-yi-sync"] === "idle"));
+  expect(reads).toBe(1);
 });
 
 test("上翻后区分补全时间与新回复，点击提示返回底部", async () => {
@@ -541,7 +563,10 @@ test("上翻后区分补全时间与新回复，点击提示返回底部", async
     network: {
       [`GET ${directoryUrl}`]: { body: directory },
       [`GET ${workspaceUrl}`]: { body: { id: "workspace", name: "移动端", project: "yi-code", sessions: [session] } },
-      [`GET ${workspaceUrl}/sessions/${session.id}`]: () => ({ body: { ...session, messages } }),
+      [`GET ${workspaceUrl}/sessions/${session.id}`]: (request) => {
+        const cursor = messages.length + messages[29].timestamp;
+        return request.headers["x-yi-sync"] === cursor ? { status: 204, delay: 500 } : { body: { ...session, messages, cursor } };
+      },
     },
   });
   await app.waitFor("移动端");
@@ -621,10 +646,10 @@ test("任务面板按能力显示插话，处理过期轮次和队列操作，�
   await app.press("label:确认");
   await app.waitFor("指定轮次已过期，请重新读取会话");
   expect(app.shows("稍后执行")).toBe(true);
-  await app.waitUntil(() => reads === 5);
+  await app.waitUntil(() => reads === 6);
   await app.press("label:中断当前轮");
   await app.wait(6000);
-  expect(reads).toBe(5);
+  expect(reads).toBe(6);
   await app.press("label:确认");
   await app.waitFor("继续发送");
   await app.press("label:移除");
@@ -637,7 +662,7 @@ test("任务面板按能力显示插话，处理过期轮次和队列操作，�
 test("配对后首次目录加载失败可以直接重试", async () => {
   let reads = 0;
   const app = await open("./main.tsx", {
-    clipboard: pairLink,
+    clock: {}, clipboard: pairLink,
     network: {
       [`POST ${origin}/v1/pair`]: { body: { token: pairToken } },
       [`GET ${directoryUrl}`]: () => ++reads === 1
@@ -807,14 +832,14 @@ test("目录展示工作区状态徽章与筛选，点状态徽章进入对应�
   await app.press("部署任务");
   await app.waitFor("网络请求超时");
   await app.press("label:返回会话列表");
-  // 返回目录后未读徽章已同步消失，且前台 15 秒轮询生效、后台暂停
+  // 返回目录后立即核对当前状态，空闲时不重复刷新。
   await app.press("label:切换工作区");
   await app.waitFor("Rust+Slint播控");
   expect(app.shows("label:Rust+Slint播控 · 未读 1")).toBe(false);
   expect(app.shows("label:Rust+Slint播控 · 进行中 1")).toBe(true);
-  expect(directoryReads).toBe(1);
-  await app.wait(15100);
   await app.waitUntil(() => directoryReads === 2);
+  await app.wait(15100);
+  expect(directoryReads).toBe(2);
   await app.setLifecycle("background");
   await app.wait(20000);
   expect(directoryReads).toBe(2);
@@ -834,7 +859,7 @@ test("上翻浏览历史时收到未读回复不自动已读，滑回底部后�
     network: {
       [`GET ${directoryUrl}`]: { body: directory },
       [`GET ${workspaceUrl}`]: () => ({ body: { id: "workspace", name: "移动端", project: "yi-code", sessions: [live] } }),
-      [`GET ${workspaceUrl}/sessions/${session.id}`]: () => ({ body: { ...live, messages } }),
+      [`GET ${workspaceUrl}/sessions/${session.id}`]: (req) => req.headers["x-yi-sync"] === live.status ? { status: 204, delay: 500 } : { body: { ...live, messages, cursor: live.status } },
       [`POST ${workspaceUrl}/sessions/${session.id}/read`]: () => {
         markReadCalls++;
         live.status = "ready";
@@ -857,4 +882,45 @@ test("上翻浏览历史时收到未读回复不自动已读，滑回底部后�
   await app.waitFor("最终答复");
   await app.waitUntil(() => markReadCalls === 1);
   await app.waitFor("就绪");
+});
+
+test("会话静默续订、增量拼接、断线恢复与切页取消", async () => {
+  const cursors: string[] = [];
+  const message = { role: "assistant", text: "第一段", truncated: false };
+  const app = await open("./main.tsx", {
+    clock: {}, storage: { workbenchAccess: JSON.stringify({ origin, token: "valid" }) },
+    network: {
+      [`GET ${directoryUrl}`]: { body: directory },
+      [`GET ${workspaceUrl}`]: { body: { id: "workspace", name: "移动端", project: "yi-code", sessions: [session] } },
+      [`GET ${workspaceUrl}/sessions/${session.id}`]: (request) => {
+        cursors.push(request.headers["x-yi-sync"]);
+        switch (cursors.length) {
+          case 1: return { body: { ...session, cursor: "v1", messages: [message] } };
+          case 2: return { status: 204, delay: 20000 };
+          case 3: return { body: { ...session, cursor: "v2", base: "v1", drop: 0, keep: 0, append: "与第二段", messages: [] } };
+          case 4: return { status: 503, body: { error: "引擎断线" } };
+          default: return { body: { ...session, messages: [{ ...message, text: "重新同步成功" }] } };
+        }
+      },
+    },
+  });
+  await app.waitFor("移动端");
+  await app.press("label:移动端");
+  await app.press(session.name);
+  await app.waitFor("第一段");
+  await app.type("id:message-input", "手机草稿");
+  await app.wait(15000);
+  expect(cursors).toEqual(["start", "v1"]);
+  expect(app.enabled("label:刷新会话")).toBe(true);
+  await app.wait(5100);
+  await app.waitFor("第一段与第二段");
+  await app.waitFor("加载失败 · 引擎断线");
+  await app.wait(1200);
+  await app.waitFor("重新同步成功");
+  expect(cursors).toEqual(["start", "v1", "v1", "v2", "start"]);
+  expect(app.value("id:message-input")).toBe("手机草稿");
+  await app.press("label:返回会话列表");
+  const before = app.requests().filter(r => r.url.endsWith(session.id)).length;
+  await app.wait(45000);
+  expect(app.requests().filter(r => r.url.endsWith(session.id)).length).toBe(before);
 });

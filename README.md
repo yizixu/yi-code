@@ -149,6 +149,8 @@ Start-Process .\yi-code.exe -ArgumentList '--watch-session', $id
 - 用 `yi session move-to-front <会话ID> <消息ID>` 移到队首。仅在 `can_steer` 为真时显示插话操作。用同一快照中的 `queue` 消息 ID 和 `active_turn_id` 调用 `yi session steer <会话ID> <消息ID> --turn <首条消息ID>`。宿主在出队前核对轮次。`accepted` 表示宿主已提交请求，最终结果用原消息 ID 查询 `session wait`。
 - `questions` 按提问顺序提供 `id`、`source`、`message` 和 `fields`。每个字段有标识、标签、说明、必填标记和类型。标为 `secret` 的文本及自定义选项会清空默认值。连接中的客户端可在 `session show` 读取相同的审批和提问列表。
 
+移动端网关复用同一订阅通道。`yi session watch <会话ID> --history --json` 返回已加载的最近 60 条消息，截断和时间规则与 `session read --limit 60` 一致。`yi session watch-list --json` 订阅目录与状态徽章变化，加 `--workspace <工作区ID>` 订阅该区会话列表，再加 `--archived` 只关注归档列表。每行的 `result.revision` 仅用于判断当前范围是否变化。先订阅再读取对应列表，宿主交接后重新订阅。
+
 ### 独立客户端和宿主能力
 
 先启动 `yi serve`。其他本地前端可调用 `yi --json`，或在 Rust 中使用 `yi_engine::cli::call_connected` 和 `watch_connected`。外部客户端使用自己的数据目录参数连接宿主，宿主统一写入会话、工作区和队列。以下示例在仓库根目录运行，使用与宿主相同的 `$dataDir` 和已有会话 ID。

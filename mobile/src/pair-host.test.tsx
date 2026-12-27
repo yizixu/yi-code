@@ -8,13 +8,13 @@ const storage = { workbenchAccess: JSON.stringify({ origin, token }) };
 const workspace = { id: "workspace", name: "自动连接工作区", project: "yi-code", sessions: [] };
 const network = {
   [`POST ${origin}/v1/pair`]: { body: { token } },
-  [`GET ${origin}/v1/workspaces`]: { body: { projects: [{ name: workspace.project, workspaces: [{ id: workspace.id, name: workspace.name }] }] } },
+  [`GET ${origin}/v1/workspaces`]: { body: { cursor: "initial", projects: [{ name: workspace.project, workspaces: [{ id: workspace.id, name: workspace.name }] }] } },
 };
 
 // These tests simulate the embedding host. NSH supports host.handlers on headless only.
 test("Web 启动时自动兑换链接并进入项目与工作区目录", async () => {
   const app = await open("./main.tsx", {
-    platform: "web",
+    platform: "web", clock: {},
     storage: { workbenchAccess: JSON.stringify({ origin, token: "previous" }) },
     host: { handlers: { "pair.startup": { link, canScan: false, startupError: false } } },
     network,
@@ -69,7 +69,7 @@ test("授权失效或全局撤销后，启动或进入工作区遇到 401 都清
 test("鸿蒙扫码按钮在取消时不请求网络，再次扫码自动连接", async () => {
   let scans = 0;
   const app = await open("./main.tsx", {
-    host: { handlers: {
+    clock: {}, host: { handlers: {
       "pair.startup": { link: null, canScan: true, startupError: false },
       "pair.scan": () => ++scans === 1 ? null : link,
     } },

@@ -1,5 +1,6 @@
 import { cleanup, effect, List, safeArea, signal, Text, untracked, View } from "nsh";
 import type { QueueEntry, TaskAction, TaskState } from "./api";
+import { pageSync, type PageReader } from "./sync";
 import { Action, Notice, Screen, Status } from "./screens";
 import { color, layout, type } from "./styles";
 
@@ -17,7 +18,7 @@ type Confirmation = { action: "cancel" | "dequeue" | "steer"; item?: QueueEntry 
 export function TaskScreen(props: {
   active: () => boolean;
   onBack: () => void;
-  read: () => Promise<TaskState>;
+  read: PageReader<TaskState>;
   control: (version: string, action: TaskAction, message?: string) => Promise<void>;
   onSync?: (state: TaskState) => void;
 }) {
@@ -34,28 +35,20 @@ export function TaskScreen(props: {
   let disposed = false;
   cleanup(() => { disposed = true; });
 
-  async function refresh() {
-    if (!props.active() || loading() || submitting() || confirm()) return;
-    loading.set(true);
-    try {
-      const next = await props.read();
-      if (disposed) return;
-      if (state()?.version !== next.version || state()?.name !== next.name) state.set(next);
-      props.onSync?.(next);
-      error.set("");
-    } catch (reason) {
-      if (!disposed) error.set(reason instanceof Error ? reason.message : "无法获取任务状态。");
-    } finally {
-      if (!disposed) loading.set(false);
-    }
-  }
+  const watcher = pageSync(props.read, (next) => {
+    state.set(next);
+    props.onSync?.(next);
+    error.set("");
+  }, (reason) => error.set(reason instanceof Error ? reason.message : "无法获取任务状态。"), loading.set);
 
   effect(() => {
-    if (!props.active()) return;
-    confirm.set(null);
-    untracked(() => { void refresh(); });
-    const timer = setInterval(refresh, 5000);
-    cleanup(() => clearInterval(timer));
+    if (!props.active()) {
+      confirm.set(null);
+      return;
+    }
+    if (confirm() || submitting()) return;
+    untracked(() => watcher.start(!state()));
+    cleanup(watcher.stop);
   });
 
   async function submit(action: TaskAction, item?: QueueEntry) {
@@ -70,10 +63,7 @@ export function TaskScreen(props: {
     } catch (reason) {
       if (!disposed) notice.set(reason instanceof Error ? reason.message : "操作结果未知，请刷新后确认。");
     } finally {
-      if (!disposed) {
-        submitting.set(false);
-        void refresh();
-      }
+      if (!disposed) submitting.set(false);
     }
   }
 
@@ -87,7 +77,7 @@ export function TaskScreen(props: {
             <Text style={{ ...type.small, numberOfLines: 1 }}>{state()?.name || "当前会话"}</Text>
           </View>
           <Action label="刷新任务" icon="refresh" iconOnly disabled={loading() || submitting() || !!confirm()}
-            onPress={() => { notice.set(""); void refresh(); }} />
+            onPress={() => { notice.set(""); watcher.start(); }} />
         </View>
       </View>
       <List style={layout.flex} each={state()?.queue ?? []} keyExtractor={(item) => item.id}
