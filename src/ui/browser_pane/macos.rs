@@ -10,6 +10,7 @@ use std::{
     ptr,
 };
 use uuid::Uuid;
+use yi_session::{i18n::t, tf};
 
 type Handle = *mut c_void;
 type Snapshot = std::result::Result<Vec<u8>, String>;
@@ -119,7 +120,7 @@ unsafe extern "C" fn yi_web_event(
         b"close" => send(Event::CloseRequested { tab_id }),
         b"terminate" => send(Event::ProcessFailed {
             tab_id,
-            reason: "WebKit 已终止".into(),
+            reason: t("WebKit terminated", "WebKit 已终止").into(),
         }),
         _ => return false,
     }
@@ -130,7 +131,7 @@ unsafe extern "C" fn yi_web_event(
 unsafe extern "C" fn yi_web_snapshot_done(ctx: Handle, data: *const u8, len: usize) {
     let tx = unsafe { Box::from_raw(ctx.cast::<async_channel::Sender<Snapshot>>()) };
     let result = if data.is_null() || len == 0 {
-        Err("WebKit 截图失败".into())
+        Err(t("WebKit screenshot failed", "WebKit 截图失败").into())
     } else {
         Ok(unsafe { std::slice::from_raw_parts(data, len) }.to_vec())
     };
@@ -149,10 +150,10 @@ impl NativeWebView {
         profile: &Path,
     ) -> Result<Self> {
         let RawWindowHandle::AppKit(parent) = HasWindowHandle::window_handle(window)
-            .map_err(|e| anyhow::anyhow!("无法获取视图 {e}"))?
+            .map_err(|e| anyhow::anyhow!("{}", tf!("Failed to get view: {e}", "无法获取视图 {e}")))?
             .as_raw()
         else {
-            bail!("无法定位 AppKit 视图")
+            bail!("{}", t("Failed to locate AppKit view", "无法定位 AppKit 视图"))
         };
         let events = Box::new(Events { tab_id, tx });
         let id = Sha256::digest(profile.as_os_str().as_encoded_bytes());
@@ -163,7 +164,11 @@ impl NativeWebView {
                 id.as_ptr(),
             )
         };
-        ensure!(!handle.is_null(), "无法创建 WebKit 视图");
+        ensure!(
+            !handle.is_null(),
+            "{}",
+            t("Failed to create WebKit view", "无法创建 WebKit 视图")
+        );
         Ok(Self {
             handle: Cell::new(handle),
             _events: events,
@@ -171,7 +176,11 @@ impl NativeWebView {
     }
     fn view(&self) -> Result<Handle> {
         let view = self.handle.get();
-        ensure!(!view.is_null(), "浏览器视图已关闭");
+        ensure!(
+            !view.is_null(),
+            "{}",
+            t("Browser view is closed", "浏览器视图已关闭")
+        );
         Ok(view)
     }
     pub(super) fn close(&self) {
@@ -186,7 +195,8 @@ impl NativeWebView {
         let url = CString::new(url)?;
         ensure!(
             unsafe { yi_web_navigate(self.view()?, url.as_ptr()) },
-            "无法打开网页"
+            "{}",
+            t("Failed to open webpage", "无法打开网页")
         );
         Ok(())
     }

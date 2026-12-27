@@ -1,6 +1,7 @@
 use super::source::{CodeLanguage, FileRole};
 use crate::git::CommitRecord;
 use std::collections::{HashMap, HashSet};
+use yi_session::i18n::t;
 
 pub const COCHANGE_MAX_COMMIT_FILES: usize = 20;
 pub const COCHANGE_MIN_FILE_COMMITS: u32 = 5;
@@ -23,10 +24,10 @@ pub enum CouplingKind {
 impl CouplingKind {
     pub fn label(self) -> &'static str {
         match self {
-            Self::CrossLayerHistory => "跨层共变",
-            Self::SameModuleHistory => "历史联动",
-            Self::Explicit => "显式关联",
-            Self::RelatedTest => "关联测试",
+            Self::CrossLayerHistory => t("Cross-layer", "跨层共变"),
+            Self::SameModuleHistory => t("Co-change", "历史联动"),
+            Self::Explicit => t("Explicit", "显式关联"),
+            Self::RelatedTest => t("Related test", "关联测试"),
         }
     }
 
@@ -313,10 +314,10 @@ fn top_module_key(dir_path: &str) -> String {
     }
     let mut parts = trimmed.split('/');
     let first = parts.next().unwrap_or(".");
-    if first == "src" || first == "crates" || first == "mobile" {
-        if let Some(second) = parts.next() {
-            return format!("{first}/{second}");
-        }
+    if matches!(first, "src" | "crates" | "mobile")
+        && let Some(second) = parts.next()
+    {
+        return format!("{first}/{second}");
     }
     first.to_owned()
 }

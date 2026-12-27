@@ -43,10 +43,10 @@ impl TriggerKind {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Once => "一次性",
-            Self::Interval => "固定间隔",
-            Self::Daily => "每天",
-            Self::Weekly => "每周",
+            Self::Once => t("Once", "一次性"),
+            Self::Interval => t("Interval", "固定间隔"),
+            Self::Daily => t("Daily", "每天"),
+            Self::Weekly => t("Weekly", "每周"),
             Self::Cron => "Cron",
         }
     }
@@ -65,10 +65,10 @@ impl TargetKind {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Agent => "智能体",
+            Self::Agent => t("Agent", "智能体"),
             Self::Bot => "Bot",
-            Self::Session => "已有会话",
-            Self::Group => "群聊",
+            Self::Session => t("Existing Session", "已有会话"),
+            Self::Group => t("Group Chat", "群聊"),
         }
     }
 }
@@ -102,21 +102,41 @@ pub(super) struct ScheduleEditor {
 impl ScheduleEditor {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
         let name = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("例如：每日代码巡检、工作日晨报汇总")
+            InputState::new(window, cx).placeholder(t(
+                "e.g. Daily code audit, Weekday morning brief",
+                "例如：每日代码巡检、工作日晨报汇总",
+            ))
         });
         let once_at = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("YYYY-MM-DD HH:MM，例如 2026-12-20 09:00")
+            InputState::new(window, cx).placeholder(t(
+                "YYYY-MM-DD HH:MM, e.g. 2026-12-20 09:00",
+                "YYYY-MM-DD HH:MM，例如 2026-12-20 09:00",
+            ))
         });
-        let interval_minutes =
-            cx.new(|cx| InputState::new(window, cx).placeholder("分钟数（1 - 10080），例如 60"));
-        let time_hhmm = cx.new(|cx| InputState::new(window, cx).placeholder("HH:MM，例如 09:00"));
-        let cron_expr = cx
-            .new(|cx| InputState::new(window, cx).placeholder("分 时 日 月 周，例如 0 9 * * 1-5"));
-        let model = cx.new(|cx| InputState::new(window, cx).placeholder("留空跟随默认模型"));
+        let interval_minutes = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t(
+                "Minutes (1 - 10080), e.g. 60",
+                "分钟数（1 - 10080），例如 60",
+            ))
+        });
+        let time_hhmm = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t("HH:MM, e.g. 09:00", "HH:MM，例如 09:00"))
+        });
+        let cron_expr = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t(
+                "min hour day month weekday, e.g. 0 9 * * 1-5",
+                "分 时 日 月 周，例如 0 9 * * 1-5",
+            ))
+        });
+        let model = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t("Leave blank to use default model", "留空跟随默认模型"))
+        });
         let prompt = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(3, 8)
-                .placeholder("定时触发时发送给智能体、Bot 或群聊的任务指令…")
+            TextareaState::new(window, cx).auto_grow(3, 8).placeholder(t(
+                "Task prompt sent to the agent, Bot, or group chat on schedule…",
+                "定时触发时发送给智能体、Bot 或群聊的任务指令…",
+            ))
         });
         cx.subscribe_in(&prompt, window, |_, input, event: &InputEvent, w, cx| {
             if matches!(
@@ -164,10 +184,13 @@ impl ScheduleEditor {
             },
             TriggerKind::Interval => {
                 let text = self.interval_minutes.read(cx).value();
-                let every_minutes: u32 = text
-                    .trim()
-                    .parse()
-                    .with_context(|| format!("请输入有效的间隔分钟数：「{}」", text.trim()))?;
+                let every_minutes: u32 = text.trim().parse().with_context(|| {
+                    tf!(
+                        "Please enter a valid interval in minutes: \"{}\"",
+                        "请输入有效的间隔分钟数：「{}」",
+                        text.trim()
+                    )
+                })?;
                 ScheduleTrigger::Interval { every_minutes }
             }
             TriggerKind::Daily => {
@@ -479,7 +502,7 @@ impl Workspace {
             }
             TargetKind::Bot => {
                 let Some(bot_id) = self.schedule_editor.bot_id else {
-                    self.error = Some("请选择要运行的 Bot".into());
+                    self.error = Some(t("Please select a Bot to run", "请选择要运行的 Bot").into());
                     cx.notify();
                     return;
                 };
@@ -491,7 +514,7 @@ impl Workspace {
             }
             TargetKind::Session => {
                 let Some(session_id) = self.schedule_editor.session_id.clone() else {
-                    self.error = Some("请选择目标会话".into());
+                    self.error = Some(t("Please select a target session", "请选择目标会话").into());
                     cx.notify();
                     return;
                 };
@@ -499,7 +522,8 @@ impl Workspace {
             }
             TargetKind::Group => {
                 let Some(group_id) = self.schedule_editor.group_id else {
-                    self.error = Some("请选择目标群聊".into());
+                    self.error =
+                        Some(t("Please select a target group chat", "请选择目标群聊").into());
                     cx.notify();
                     return;
                 };
@@ -526,9 +550,17 @@ impl Workspace {
                 self.arm_schedule_timer(window, cx);
                 self.schedule_view.selected = Some(saved.id);
                 let action_msg = if id.is_some() {
-                    format!("已更新定时任务「{}」", saved.name)
+                    tf!(
+                        "Updated scheduled task \"{}\"",
+                        "已更新定时任务「{}」",
+                        saved.name
+                    )
                 } else {
-                    format!("已创建定时任务「{}」", saved.name)
+                    tf!(
+                        "Created scheduled task \"{}\"",
+                        "已创建定时任务「{}」",
+                        saved.name
+                    )
                 };
                 self.close_form(window, cx);
                 self.push_notice(notices::NoticeLevel::Success, action_msg, cx);
@@ -557,7 +589,11 @@ impl Workspace {
                 self.close_form(window, cx);
                 self.push_notice(
                     notices::NoticeLevel::Success,
-                    format!("已删除定时任务「{}」", removed.name),
+                    tf!(
+                        "Deleted scheduled task \"{}\"",
+                        "已删除定时任务「{}」",
+                        removed.name
+                    ),
                     cx,
                 );
             }
@@ -580,16 +616,20 @@ impl Workspace {
         };
         match self.execute_schedule(action, None, window, cx) {
             Ok(Outcome::Toggled(saved)) => {
-                let verb = if saved.enabled {
-                    "已启用"
+                let notice = if saved.enabled {
+                    tf!(
+                        "Enabled scheduled task \"{}\"",
+                        "已启用定时任务「{}」",
+                        saved.name
+                    )
                 } else {
-                    "已暂停"
+                    tf!(
+                        "Paused scheduled task \"{}\"",
+                        "已暂停定时任务「{}」",
+                        saved.name
+                    )
                 };
-                self.push_notice(
-                    notices::NoticeLevel::Info,
-                    format!("{verb}定时任务「{}」", saved.name),
-                    cx,
-                );
+                self.push_notice(notices::NoticeLevel::Info, notice, cx);
             }
             Ok(_) => unreachable!(),
             Err(err) => {
@@ -605,7 +645,11 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let Some((_, _, session)) = self.view.library.session_workspace(&slug) else {
-            self.push_notice(notices::NoticeLevel::Warning, "该会话已不存在", cx);
+            self.push_notice(
+                notices::NoticeLevel::Warning,
+                t("This session no longer exists", "该会话已不存在"),
+                cx,
+            );
             return;
         };
         if let Some(schedule_id) = session.schedule_id {
@@ -617,7 +661,11 @@ impl Workspace {
 
     fn open_schedule_group(&mut self, group_id: Uuid, cx: &mut Context<Self>) {
         if self.view.library.group(group_id).is_none() {
-            self.push_notice(notices::NoticeLevel::Warning, "该群聊已不存在", cx);
+            self.push_notice(
+                notices::NoticeLevel::Warning,
+                t("This group chat no longer exists", "该群聊已不存在"),
+                cx,
+            );
             return;
         }
         self.form = None;
@@ -774,7 +822,7 @@ impl Workspace {
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(surfaces.sub)
-                    .child("定时任务"),
+                    .child(t("Schedules", "定时任务")),
             )
             .child(
                 row()
@@ -791,8 +839,8 @@ impl Workspace {
                             .px_0()
                             .rounded(px(7.))
                             .cursor_pointer()
-                            .tooltip("新建定时任务")
-                            .accessibility_label("新建定时任务")
+                            .tooltip(t("New Scheduled Task", "新建定时任务"))
+                            .accessibility_label(t("New Scheduled Task", "新建定时任务"))
                             .child(
                                 Icon::new(Asset::Plus)
                                     .with_size(px(14.))
@@ -852,14 +900,17 @@ impl Workspace {
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.foreground)
                                     .truncate()
-                                    .child("创建定时任务"),
+                                    .child(t("Create Scheduled Task", "创建定时任务")),
                             )
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(surfaces.sub)
                                     .truncate()
-                                    .child("默认独立运行，可按需绑定工作区"),
+                                    .child(t(
+                                        "Runs standalone by default; optionally bind a workspace",
+                                        "默认独立运行，可按需绑定工作区",
+                                    )),
                             ),
                     )
                     .child(
@@ -933,16 +984,21 @@ impl Workspace {
         };
 
         let (subtitle_text, subtitle_color) = if task.last_failed() {
-            ("上次触发失败".to_owned(), danger)
+            (t("Last trigger failed", "上次触发失败").to_owned(), danger)
         } else {
             match highlight_status {
-                Some(SessionStatus::Approval) => ("待审批".to_owned(), warning),
-                Some(SessionStatus::Question) => ("等待回答".to_owned(), warning),
-                Some(SessionStatus::Failed) => ("回复异常".to_owned(), danger),
-                Some(SessionStatus::Running) => ("运行中…".to_owned(), primary),
-                Some(SessionStatus::Queued) => ("排队中".to_owned(), primary),
-                Some(SessionStatus::Unread) => ("有新结果".to_owned(), surfaces.positive_badge_fg),
-                _ if !task.enabled => ("已暂停".to_owned(), surfaces.soft),
+                Some(SessionStatus::Approval) => {
+                    (t("Pending Approval", "待审批").to_owned(), warning)
+                }
+                Some(SessionStatus::Question) => (t("Needs Input", "等待回答").to_owned(), warning),
+                Some(SessionStatus::Failed) => (t("Reply Failed", "回复异常").to_owned(), danger),
+                Some(SessionStatus::Running) => (t("Running…", "运行中…").to_owned(), primary),
+                Some(SessionStatus::Queued) => (t("Queued", "排队中").to_owned(), primary),
+                Some(SessionStatus::Unread) => (
+                    t("New Results", "有新结果").to_owned(),
+                    surfaces.positive_badge_fg,
+                ),
+                _ if !task.enabled => (t("Paused", "已暂停").to_owned(), surfaces.soft),
                 _ => (task.trigger.summary(), surfaces.sub),
             }
         };
@@ -1077,8 +1133,8 @@ impl Workspace {
             .size(px(24.))
             .rounded(px(7.))
             .icon(Asset::Play)
-            .tooltip("立即执行一次")
-            .accessibility_label(format!("立即执行「{task_name}」"))
+            .tooltip(t("Run now", "立即执行一次"))
+            .accessibility_label(tf!("Run \"{task_name}\" now", "立即执行「{task_name}」"))
             .on_click(cx.listener(move |s, _, w, cx| {
                 cx.stop_propagation();
                 if let Err(err) = s.trigger_schedule_now(id, w, cx) {
@@ -1113,57 +1169,71 @@ impl Workspace {
                                 let w2 = weak.clone();
                                 let w3 = weak.clone();
                                 let w4 = weak.clone();
-                                menu.item(PopupMenuItem::new("立即执行").on_click(
-                                    move |_, w, cx| {
-                                        let _ = w1.update(cx, |s, cx| {
-                                            if let Err(err) = s.trigger_schedule_now(id, w, cx) {
-                                                s.push_notice(
-                                                    notices::NoticeLevel::Error,
-                                                    format!("{err:#}"),
-                                                    cx,
-                                                );
-                                            }
-                                        });
-                                    },
-                                ))
+                                menu.item(
+                                    PopupMenuItem::new(t("Run Now", "立即执行"))
+                                        .icon(Asset::Play)
+                                        .on_click(move |_, w, cx| {
+                                            let _ = w1.update(cx, |s, cx| {
+                                                if let Err(err) = s.trigger_schedule_now(id, w, cx)
+                                                {
+                                                    s.push_notice(
+                                                        notices::NoticeLevel::Error,
+                                                        format!("{err:#}"),
+                                                        cx,
+                                                    );
+                                                }
+                                            });
+                                        }),
+                                )
                                 .item(
                                     PopupMenuItem::new(if task_enabled {
-                                        "暂停"
+                                        t("Pause", "暂停")
                                     } else {
-                                        "启用"
+                                        t("Enable", "启用")
                                     })
-                                    .on_click(
-                                        move |_, w, cx| {
-                                            let _ = w2.update(cx, |s, cx| {
-                                                s.toggle_schedule_enabled(id, w, cx);
-                                            });
-                                        },
-                                    ),
-                                )
-                                .item(PopupMenuItem::new("编辑定时任务").on_click(
-                                    move |_, w, cx| {
-                                        let _ = w3.update(cx, |s, cx| {
-                                            if matches!(s.form, Some(Form::Schedules)) {
-                                                s.form_backdrop = Some(Form::Schedules);
-                                            }
-                                            s.click(
-                                                Click::Form(Form::ScheduleEditor(Some(id))),
-                                                w,
-                                                cx,
-                                            );
-                                        });
-                                    },
-                                ))
-                                .separator()
-                                .item(
-                                    PopupMenuItem::new("删除定时任务").on_click(move |_, w, cx| {
-                                        let _ = w4.update(cx, |s, cx| {
-                                            if matches!(s.form, Some(Form::Schedules)) {
-                                                s.form_backdrop = Some(Form::Schedules);
-                                            }
-                                            s.click(Click::Form(Form::DeleteSchedule(id)), w, cx);
+                                    .icon(if task_enabled {
+                                        Asset::Pause
+                                    } else {
+                                        Asset::Power
+                                    })
+                                    .on_click(move |_, w, cx| {
+                                        let _ = w2.update(cx, |s, cx| {
+                                            s.toggle_schedule_enabled(id, w, cx);
                                         });
                                     }),
+                                )
+                                .item(
+                                    PopupMenuItem::new(t("Edit Scheduled Task", "编辑定时任务"))
+                                        .icon(Asset::Pencil)
+                                        .on_click(move |_, w, cx| {
+                                            let _ = w3.update(cx, |s, cx| {
+                                                if matches!(s.form, Some(Form::Schedules)) {
+                                                    s.form_backdrop = Some(Form::Schedules);
+                                                }
+                                                s.click(
+                                                    Click::Form(Form::ScheduleEditor(Some(id))),
+                                                    w,
+                                                    cx,
+                                                );
+                                            });
+                                        }),
+                                )
+                                .separator()
+                                .item(
+                                    PopupMenuItem::new(t("Delete Scheduled Task", "删除定时任务"))
+                                        .icon(Asset::Trash)
+                                        .on_click(move |_, w, cx| {
+                                            let _ = w4.update(cx, |s, cx| {
+                                                if matches!(s.form, Some(Form::Schedules)) {
+                                                    s.form_backdrop = Some(Form::Schedules);
+                                                }
+                                                s.click(
+                                                    Click::Form(Form::DeleteSchedule(id)),
+                                                    w,
+                                                    cx,
+                                                );
+                                            });
+                                        }),
                                 )
                             });
                         }),
@@ -1219,7 +1289,13 @@ impl Workspace {
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .child(format!("{} 个会话", sessions.len())),
+                        .child(if is_zh() {
+                            format!("{} 个会话", sessions.len())
+                        } else if sessions.len() == 1 {
+                            "1 session".to_owned()
+                        } else {
+                            format!("{} sessions", sessions.len())
+                        }),
                 )
                 .when_some(latest_time.filter(|_| !expanded), |d, time| {
                     d.child(div().flex_shrink_0().text_xs().child(time))
@@ -1408,7 +1484,7 @@ impl Workspace {
                     .text_base()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(cx.theme().foreground)
-                    .child("还没有定时任务"),
+                    .child(t("No scheduled tasks yet", "还没有定时任务")),
             )
             .child(
                 div()
@@ -1416,7 +1492,10 @@ impl Workspace {
                     .text_center()
                     .text_sm()
                     .text_color(surfaces.sub)
-                    .child("默认独立运行、不占用项目工作区标签栏；需要操作仓库时也可按需绑定工作区。支持一次性、固定间隔、每天、每周和 Cron。"),
+                    .child(t(
+                        "Runs standalone by default without cluttering project workspace tabs; bind a workspace when repository access is needed. Supports one-time, interval, daily, weekly, and Cron schedules.",
+                        "默认独立运行、不占用项目工作区标签栏；需要操作仓库时也可按需绑定工作区。支持一次性、固定间隔、每天、每周和 Cron。",
+                    )),
             )
             .child(
                 Button::new("schedule-empty-create")
@@ -1424,7 +1503,7 @@ impl Workspace {
                     .h(px(34.))
                     .mt_1()
                     .icon(Icon::new(Asset::Plus).with_size(px(14.)))
-                    .label("新建第一个定时任务")
+                    .label(t("Create First Scheduled Task", "新建第一个定时任务"))
                     .cursor_pointer()
                     .on_click(cx.listener(|s, _, w, cx| {
                         s.form_backdrop = Some(Form::Schedules);
@@ -1444,21 +1523,20 @@ impl Workspace {
         let id = task.id;
         let key = uuid_key(id);
         let next_display = match (task.enabled, task.next_run_at.as_deref()) {
-            (false, _) => "已暂停".to_owned(),
-            (true, Some(next)) => {
-                format!(
-                    "{}（{}）",
-                    format_local_display(next),
-                    format_relative_next(next, now)
-                )
-            }
-            (true, None) => "无后续计划".to_owned(),
+            (false, _) => t("Paused", "已暂停").to_owned(),
+            (true, Some(next)) => tf!(
+                "{} ({})",
+                "{}（{}）",
+                format_local_display(next),
+                format_relative_next(next, now)
+            ),
+            (true, None) => t("No upcoming runs", "无后续计划").to_owned(),
         };
         let last_display = task
             .last_run_at
             .as_deref()
             .map(format_local_display)
-            .unwrap_or_else(|| "尚未执行".into());
+            .unwrap_or_else(|| t("Never run", "尚未执行").into());
         let (workspace_binding, reuse_label) = match &task.target {
             ScheduleTarget::Agent {
                 workspace_id,
@@ -1471,18 +1549,24 @@ impl Workspace {
                 ..
             } => (
                 if workspace_id == "scratch" {
-                    "不绑定工作区（独立运行）".into()
+                    t("Unbound (standalone)", "不绑定工作区（独立运行）").into()
                 } else {
                     self.view.library.workspace_display_label(workspace_id)
                 },
                 Some(if *reuse_session {
-                    "复用固定会话"
+                    t("Reuse a dedicated session", "复用固定会话")
                 } else {
-                    "每次新建独立会话"
+                    t("New session each run", "每次新建独立会话")
                 }),
             ),
-            ScheduleTarget::Session { .. } => ("跟随目标会话所在工作区".into(), None),
-            ScheduleTarget::Group { .. } => ("跟随目标群聊所在工作区".into(), None),
+            ScheduleTarget::Session { .. } => (
+                t("Follow target session's workspace", "跟随目标会话所在工作区").into(),
+                None,
+            ),
+            ScheduleTarget::Group { .. } => (
+                t("Follow target group chat's workspace", "跟随目标群聊所在工作区").into(),
+                None,
+            ),
         };
 
         let header = row()
@@ -1550,9 +1634,9 @@ impl Workspace {
                                                 surfaces.sub
                                             })
                                             .child(if task.enabled {
-                                                "已启用"
+                                                t("Enabled", "已启用")
                                             } else {
-                                                "已暂停"
+                                                t("Paused", "已暂停")
                                             }),
                                     ),
                             )
@@ -1572,7 +1656,7 @@ impl Workspace {
                             .primary()
                             .small()
                             .icon(Icon::new(Asset::Play).with_size(px(13.)))
-                            .label("立即执行")
+                            .label(t("Run Now", "立即执行"))
                             .cursor_pointer()
                             .on_click(cx.listener(move |s, _, w, cx| {
                                 if let Err(err) = s.trigger_schedule_now(id, w, cx) {
@@ -1587,7 +1671,11 @@ impl Workspace {
                     .child(
                         Button::new(("schedule-detail-toggle", key))
                             .small()
-                            .label(if task.enabled { "暂停" } else { "启用" })
+                            .label(if task.enabled {
+                                t("Pause", "暂停")
+                            } else {
+                                t("Enable", "启用")
+                            })
                             .cursor_pointer()
                             .on_click(cx.listener(move |s, _, w, cx| {
                                 s.toggle_schedule_enabled(id, w, cx);
@@ -1597,7 +1685,7 @@ impl Workspace {
                         Button::new(("schedule-detail-edit", key))
                             .small()
                             .icon(Icon::new(Asset::Pencil).with_size(px(13.)))
-                            .label("编辑")
+                            .label(t("Edit", "编辑"))
                             .cursor_pointer()
                             .on_click(cx.listener(move |s, _, w, cx| {
                                 s.form_backdrop = Some(Form::Schedules);
@@ -1608,8 +1696,8 @@ impl Workspace {
                         Button::new(("schedule-detail-delete", key))
                             .ghost()
                             .small()
-                            .tooltip("删除定时任务")
-                            .accessibility_label(format!("删除「{}」", task.name))
+                            .tooltip(t("Delete Scheduled Task", "删除定时任务"))
+                            .accessibility_label(tf!("Delete \"{}\"", "删除「{}」", task.name))
                             .cursor_pointer()
                             .child(
                                 Icon::new(Asset::Trash)
@@ -1646,24 +1734,32 @@ impl Workspace {
             .bg(surfaces.inset)
             .border_1()
             .border_color(surfaces.line)
-            .child(meta_row("触发规则", task.trigger.summary()))
-            .child(meta_row("下次执行", next_display))
-            .child(meta_row("上次执行", last_display))
-            .child(meta_row("运行工作区", workspace_binding))
+            .child(meta_row(t("Schedule", "触发规则"), task.trigger.summary()))
+            .child(meta_row(t("Next Run", "下次执行"), next_display))
+            .child(meta_row(t("Last Run", "上次执行"), last_display))
+            .child(meta_row(t("Workspace", "运行工作区"), workspace_binding))
             .when_some(reuse_label, |c, label| {
-                c.child(meta_row("会话策略", label.into()))
+                c.child(meta_row(t("Session Policy", "会话策略"), label.into()))
             })
             .child(meta_row(
-                "错过补跑",
+                t("Catch-up", "错过补跑"),
                 if task.catch_up {
-                    "开启（错过后下次打开补跑一次）".into()
+                    t(
+                        "On (run once on next launch if missed)",
+                        "开启（错过后下次打开补跑一次）",
+                    )
+                    .into()
                 } else {
-                    "关闭（跳过过期计划）".into()
+                    t("Off (skip missed runs)", "关闭（跳过过期计划）").into()
                 },
             ));
 
         let prompt_body = if task.prompt.trim().is_empty() {
-            "（留空，执行时沿用 Bot 默认提示词）".to_owned()
+            t(
+                "(Empty — uses Bot's default prompt)",
+                "（留空，执行时沿用 Bot 默认提示词）",
+            )
+            .to_owned()
         } else {
             task.prompt.clone()
         };
@@ -1674,7 +1770,7 @@ impl Workspace {
             .bg(surfaces.card)
             .border_1()
             .border_color(surfaces.line)
-            .child(hint("任务提示词", cx))
+            .child(hint(t("Task Prompt", "任务提示词"), cx))
             .child(
                 div()
                     .text_sm()
@@ -1693,13 +1789,12 @@ impl Workspace {
                     row()
                         .items_center()
                         .justify_between()
-                        .child(hint("最近执行记录", cx))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(surfaces.soft)
-                                .child(format!("共保留 {} 条", task.runs.len())),
-                        ),
+                        .child(hint(t("Recent Runs", "最近执行记录"), cx))
+                        .child(div().text_xs().text_color(surfaces.soft).child(tf!(
+                            "{} retained",
+                            "共保留 {} 条",
+                            task.runs.len()
+                        ))),
                 )
                 .child(if task.runs.is_empty() {
                     div()
@@ -1710,7 +1805,10 @@ impl Workspace {
                         .border_color(surfaces.line)
                         .text_xs()
                         .text_color(surfaces.soft)
-                        .child("暂无执行记录。可点击右上角「立即执行」测试此任务。")
+                        .child(t(
+                            "No runs yet. Click \"Run Now\" above to test this task.",
+                            "暂无执行记录。可点击右上角「立即执行」测试此任务。",
+                        ))
                 } else {
                     col().gap_2().children(task.runs.iter().map(|run| {
                         let (icon, color) = match run.status {
@@ -1784,7 +1882,7 @@ impl Workspace {
                                         .ghost()
                                         .small()
                                         .icon(Icon::new(Asset::ArrowUpRight).with_size(px(13.)))
-                                        .label("查看会话")
+                                        .label(t("Open Session", "查看会话"))
                                         .cursor_pointer()
                                         .on_click(cx.listener(move |s, _, w, cx| {
                                             s.collapsed_schedules.remove(&id);
@@ -1799,7 +1897,7 @@ impl Workspace {
                                             .ghost()
                                             .small()
                                             .icon(Icon::new(Asset::ArrowUpRight).with_size(px(13.)))
-                                            .label("打开群聊")
+                                            .label(t("Open Group Chat", "打开群聊"))
                                             .cursor_pointer()
                                             .on_click(cx.listener(move |s, _, _, cx| {
                                                 s.open_schedule_group(gid, cx);
@@ -1840,17 +1938,25 @@ impl Workspace {
             .build_trigger(cx)
             .and_then(ScheduleTrigger::normalize)
         {
-            Ok(_) if !editor.enabled => (true, "已暂停".into()),
+            Ok(_) if !editor.enabled => (true, t("Paused", "已暂停").into()),
             Ok(trigger) => match trigger.next_after(Local::now()) {
                 Ok(Some(dt)) => (
                     true,
-                    format!(
+                    tf!(
+                        "Next run: {} ({})",
                         "下次执行：{}（{}）",
                         dt.format("%Y-%m-%d %H:%M"),
                         format_relative_next(&dt.to_rfc3339(), Local::now())
                     ),
                 ),
-                Ok(None) => (false, "触发时间已早于当前时间，请调整为未来时间".into()),
+                Ok(None) => (
+                    false,
+                    t(
+                        "Trigger time is in the past; please choose a future time",
+                        "触发时间已早于当前时间，请调整为未来时间",
+                    )
+                    .into(),
+                ),
                 Err(err) => (false, format!("{err:#}")),
             },
             Err(err) => (false, format!("{err:#}")),
@@ -1865,7 +1971,7 @@ impl Workspace {
                     None,
                     active,
                     false,
-                    format!("触发计划 · {}", kind.label()),
+                    tf!("Schedule · {}", "触发计划 · {}", kind.label()),
                     cx,
                 )
                 .when(!active, |d| {
@@ -1880,16 +1986,16 @@ impl Workspace {
         let trigger_controls = match editor.trigger_kind {
             TriggerKind::Once => {
                 let presets = [
-                    ("10 分钟后", ChronoDuration::minutes(10)),
-                    ("1 小时后", ChronoDuration::hours(1)),
-                    ("明天 09:00", ChronoDuration::zero()),
+                    (t("In 10 min", "10 分钟后"), ChronoDuration::minutes(10)),
+                    (t("In 1 hour", "1 小时后"), ChronoDuration::hours(1)),
+                    (t("Tomorrow 09:00", "明天 09:00"), ChronoDuration::zero()),
                 ];
                 col()
                     .gap_2()
                     .child(
                         Input::new(&editor.once_at)
                             .h(px(ACTION_HEIGHT))
-                            .aria_label("一次性触发时间"),
+                            .aria_label(t("One-time trigger date & time", "一次性触发时间")),
                     )
                     .child(
                         row()
@@ -1922,17 +2028,17 @@ impl Workspace {
             }
             TriggerKind::Interval => {
                 let presets = [
-                    ("15 分钟", "15"),
-                    ("30 分钟", "30"),
-                    ("1 小时", "60"),
-                    ("6 小时", "360"),
+                    (t("15 min", "15 分钟"), "15"),
+                    (t("30 min", "30 分钟"), "30"),
+                    (t("1 hour", "1 小时"), "60"),
+                    (t("6 hours", "6 小时"), "360"),
                 ];
                 col()
                     .gap_2()
                     .child(
                         Input::new(&editor.interval_minutes)
                             .h(px(ACTION_HEIGHT))
-                            .aria_label("固定间隔分钟数"),
+                            .aria_label(t("Interval in minutes", "固定间隔分钟数")),
                     )
                     .child(row().gap_1p5().flex_wrap().children(
                         presets.into_iter().enumerate().map(|(idx, (label, val))| {
@@ -1960,7 +2066,7 @@ impl Workspace {
                     .child(
                         Input::new(&editor.time_hhmm)
                             .h(px(ACTION_HEIGHT))
-                            .aria_label("每天触发时间"),
+                            .aria_label(t("Daily trigger time", "每天触发时间")),
                     )
                     .child(row().gap_1p5().flex_wrap().children(
                         presets.into_iter().enumerate().map(|(idx, (label, val))| {
@@ -1978,13 +2084,13 @@ impl Workspace {
             }
             TriggerKind::Weekly => {
                 let days = [
-                    (1u8, "周一"),
-                    (2, "周二"),
-                    (3, "周三"),
-                    (4, "周四"),
-                    (5, "周五"),
-                    (6, "周六"),
-                    (7, "周日"),
+                    (1u8, t("Mon", "周一")),
+                    (2, t("Tue", "周二")),
+                    (3, t("Wed", "周三")),
+                    (4, t("Thu", "周四")),
+                    (5, t("Fri", "周五")),
+                    (6, t("Sat", "周六")),
+                    (7, t("Sun", "周日")),
                 ];
                 col()
                     .gap_2()
@@ -1997,7 +2103,7 @@ impl Workspace {
                                 None,
                                 active,
                                 false,
-                                format!("每周触发 · {label}"),
+                                tf!("Weekly trigger · {label}", "每周触发 · {label}"),
                                 cx,
                             )
                             .cursor_pointer()
@@ -2019,22 +2125,22 @@ impl Workspace {
                     .child(
                         Input::new(&editor.time_hhmm)
                             .h(px(ACTION_HEIGHT))
-                            .aria_label("每周触发时间"),
+                            .aria_label(t("Weekly trigger time", "每周触发时间")),
                     )
             }
             TriggerKind::Cron => {
                 let presets = [
-                    ("工作日 09:00", "0 9 * * 1-5"),
-                    ("每小时整点", "0 * * * *"),
-                    ("每周一 10:00", "0 10 * * 1"),
-                    ("每月 1 号 09:00", "0 9 1 * *"),
+                    (t("Weekdays 09:00", "工作日 09:00"), "0 9 * * 1-5"),
+                    (t("Every hour", "每小时整点"), "0 * * * *"),
+                    (t("Mondays 10:00", "每周一 10:00"), "0 10 * * 1"),
+                    (t("1st of month 09:00", "每月 1 号 09:00"), "0 9 1 * *"),
                 ];
                 col()
                     .gap_2()
                     .child(
                         Input::new(&editor.cron_expr)
                             .h(px(ACTION_HEIGHT))
-                            .aria_label("Cron 表达式"),
+                            .aria_label(t("Cron expression", "Cron 表达式")),
                     )
                     .child(row().gap_1p5().flex_wrap().children(
                         presets.into_iter().enumerate().map(|(idx, (label, expr))| {
@@ -2067,7 +2173,7 @@ impl Workspace {
                     Some(icon),
                     active,
                     false,
-                    format!("执行目标 · {}", kind.label()),
+                    tf!("Target · {}", "执行目标 · {}", kind.label()),
                     cx,
                 )
                 .when(!active, |d| {
@@ -2092,7 +2198,11 @@ impl Workspace {
                             Some(agent_icon(agent, cx)),
                             active,
                             disabled,
-                            format!("定时任务智能体 · {}", agent.name()),
+                            tf!(
+                                "Scheduled task agent · {}",
+                                "定时任务智能体 · {}",
+                                agent.name()
+                            ),
                             cx,
                         )
                         .when(!disabled && !active, |d| {
@@ -2109,11 +2219,19 @@ impl Workspace {
                 col()
                     .gap_2p5()
                     .child(self.schedule_workspace_picker(cx))
-                    .child(col().gap_1p5().child(hint("智能体", cx)).child(agent_pills))
+                    .child(
+                        col()
+                            .gap_1p5()
+                            .child(hint(t("Agent", "智能体"), cx))
+                            .child(agent_pills),
+                    )
                     .child(self.schedule_model_field(cx))
                     .child(
                         Checkbox::new("schedule-agent-reuse")
-                            .label("每次触发复用同一个会话（否则每次新建会话）")
+                            .label(t(
+                                "Reuse the same session each run (otherwise create a new one)",
+                                "每次触发复用同一个会话（否则每次新建会话）",
+                            ))
                             .checked(editor.reuse_session)
                             .on_change(cx.listener(|s, checked, _, cx| {
                                 s.schedule_editor.reuse_session = *checked;
@@ -2127,7 +2245,10 @@ impl Workspace {
                 .child(self.schedule_workspace_picker(cx))
                 .child(
                     Checkbox::new("schedule-bot-reuse")
-                        .label("每次触发复用同一个会话（否则每次新建会话）")
+                        .label(t(
+                            "Reuse the same session each run (otherwise create a new one)",
+                            "每次触发复用同一个会话（否则每次新建会话）",
+                        ))
                         .checked(editor.reuse_session)
                         .on_change(cx.listener(|s, checked, _, cx| {
                             s.schedule_editor.reuse_session = *checked;
@@ -2139,9 +2260,12 @@ impl Workspace {
         };
 
         let prompt_hint = if editor.target_kind == TargetKind::Bot {
-            "任务提示词（留空则沿用 Bot 默认提示词）"
+            t(
+                "Task Prompt (leave blank to use Bot's default prompt)",
+                "任务提示词（留空则沿用 Bot 默认提示词）",
+            )
         } else {
-            "任务提示词"
+            t("Task Prompt", "任务提示词")
         };
 
         col()
@@ -2149,21 +2273,24 @@ impl Workspace {
             .px_5()
             .py_4()
             .child(div().pr_8().child(heading(if editing.is_some() {
-                "编辑定时任务"
+                t("Edit Scheduled Task", "编辑定时任务")
             } else {
-                "新建定时任务"
+                t("New Scheduled Task", "新建定时任务")
             })))
             .child(
-                col().gap_1p5().child(hint("任务名称", cx)).child(
-                    Input::new(&editor.name)
-                        .h(px(ACTION_HEIGHT))
-                        .aria_label("任务名称"),
-                ),
+                col()
+                    .gap_1p5()
+                    .child(hint(t("Task Name", "任务名称"), cx))
+                    .child(
+                        Input::new(&editor.name)
+                            .h(px(ACTION_HEIGHT))
+                            .aria_label(t("Task Name", "任务名称")),
+                    ),
             )
             .child(
                 col()
                     .gap_2()
-                    .child(hint("触发计划", cx))
+                    .child(hint(t("Schedule", "触发计划"), cx))
                     .child(trigger_tabs)
                     .child(trigger_controls)
                     .child(
@@ -2188,14 +2315,14 @@ impl Workspace {
             .child(
                 col()
                     .gap_2()
-                    .child(hint("执行目标", cx))
+                    .child(hint(t("Target", "执行目标"), cx))
                     .child(target_tabs)
                     .child(target_controls),
             )
             .child(
                 col().gap_1p5().child(hint(prompt_hint, cx)).child(
                     Textarea::new(&editor.prompt)
-                        .aria_label("任务提示词")
+                        .aria_label(t("Task Prompt", "任务提示词"))
                         .min_h(px(90.)),
                 ),
             )
@@ -2206,7 +2333,7 @@ impl Workspace {
                     .flex_wrap()
                     .child(
                         Checkbox::new("schedule-enabled")
-                            .label("启用此定时任务")
+                            .label(t("Enable this scheduled task", "启用此定时任务"))
                             .checked(editor.enabled)
                             .on_change(cx.listener(|s, checked, _, cx| {
                                 s.schedule_editor.enabled = *checked;
@@ -2215,7 +2342,10 @@ impl Workspace {
                     )
                     .child(
                         Checkbox::new("schedule-catch-up")
-                            .label("错过计划时下次打开补跑一次")
+                            .label(t(
+                                "Run once on next launch if missed",
+                                "错过计划时下次打开补跑一次",
+                            ))
                             .checked(editor.catch_up)
                             .on_change(cx.listener(|s, checked, _, cx| {
                                 s.schedule_editor.catch_up = *checked;
@@ -2233,7 +2363,7 @@ impl Workspace {
                     .child(
                         Button::new("schedule-cancel")
                             .h(px(ACTION_HEIGHT))
-                            .label("取消")
+                            .label(t("Cancel", "取消"))
                             .cursor_pointer()
                             .on_click(cx.listener(|s, _, w, cx| s.click(Click::Cancel, w, cx))),
                     )
@@ -2242,9 +2372,9 @@ impl Workspace {
                             .primary()
                             .h(px(ACTION_HEIGHT))
                             .label(if editing.is_some() {
-                                "保存修改"
+                                t("Save Changes", "保存修改")
                             } else {
-                                "创建定时任务"
+                                t("Create Task", "创建定时任务")
                             })
                             .cursor_pointer()
                             .on_click(cx.listener(|s, _, w, cx| s.click(Click::Save, w, cx))),
@@ -2265,11 +2395,11 @@ impl Workspace {
         let menu = Button::new("schedule-choose-model")
             .h(px(ACTION_HEIGHT))
             .label(if loading {
-                "读取中…"
+                t("Loading…", "读取中…")
             } else {
-                "选择模型"
+                t("Select Model", "选择模型")
             })
-            .accessibility_label("选择定时任务模型")
+            .accessibility_label(t("Select scheduled task model", "选择定时任务模型"))
             .dropdown_caret(true)
             .disabled(self.is_processing() || loading)
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, cx| {
@@ -2277,12 +2407,15 @@ impl Workspace {
                 let current = model.read(cx).value();
                 let input = model.clone();
                 menu = menu.item(
-                    PopupMenuItem::new("跟随默认模型")
+                    PopupMenuItem::new(t("Use default model", "跟随默认模型"))
                         .checked(current.is_empty())
                         .on_click(move |_, w, cx| input.update(cx, |i, cx| i.set_value("", w, cx))),
                 );
                 if choices.is_empty() {
-                    return menu.label("连接此智能体后可选择模型，也可直接输入 ID");
+                    return menu.label(t(
+                        "Connect this agent to select a model, or enter a model ID directly",
+                        "连接此智能体后可选择模型，也可直接输入 ID",
+                    ));
                 }
                 for choice in &choices {
                     let input = model.clone();
@@ -2297,107 +2430,121 @@ impl Workspace {
                 }
                 menu
             });
-        col().gap_1p5().child(hint("模型（可选）", cx)).child(
-            row()
-                .items_center()
-                .gap_2()
-                .child(
-                    div().flex_1().min_w_0().child(
-                        Input::new(&self.schedule_editor.model)
-                            .h(px(ACTION_HEIGHT))
-                            .aria_label("指定模型"),
-                    ),
-                )
-                .child(menu),
-        )
+        col()
+            .gap_1p5()
+            .child(hint(t("Model (optional)", "模型（可选）"), cx))
+            .child(
+                row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(&self.schedule_editor.model)
+                                .h(px(ACTION_HEIGHT))
+                                .aria_label(t("Model override", "指定模型")),
+                        ),
+                    )
+                    .child(menu),
+            )
     }
 
     fn schedule_workspace_picker(&self, cx: &Context<Self>) -> Div {
         let current = self.schedule_editor.workspace_id.clone();
         let current_label = if current == "scratch" {
-            "不绑定工作区（独立运行）".into()
+            t("Unbound (standalone)", "不绑定工作区（独立运行）").into()
         } else {
             self.view.library.workspace_display_label(&current)
         };
-        let mut options: Vec<(String, String)> =
-            vec![("scratch".into(), "不绑定工作区（独立运行）".into())];
+        let mut options: Vec<(String, String)> = vec![(
+            "scratch".into(),
+            t("Unbound (standalone)", "不绑定工作区（独立运行）").into(),
+        )];
         for project in self.view.library.projects.iter().filter(|p| !p.scratch) {
             for ws in &project.workspaces {
                 options.push((ws.id.clone(), format!("{} / {}", project.name(), ws.name)));
             }
         }
         let weak = cx.weak_entity();
-        col().gap_1p5().child(hint("绑定工作区（可选）", cx)).child(
-            Button::new("schedule-workspace-picker")
-                .w_full()
-                .h(px(ACTION_HEIGHT))
-                .dropdown_caret(true)
-                .label(current_label)
-                .accessibility_label("选择定时任务工作区")
-                .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
-                    menu = menu.scrollable(true).max_h(px(260.));
-                    for (id, label) in &options {
-                        let weak = weak.clone();
-                        let id_clone = id.clone();
-                        menu = menu.item(
-                            PopupMenuItem::new(label.clone())
-                                .checked(current == *id)
-                                .on_click(move |_, _, cx| {
-                                    let _ = weak.update(cx, |s, cx| {
-                                        s.schedule_editor.workspace_id = id_clone.clone();
-                                        cx.notify();
-                                    });
-                                }),
-                        );
-                    }
-                    menu
-                }),
-        )
+        col()
+            .gap_1p5()
+            .child(hint(t("Workspace (optional)", "绑定工作区（可选）"), cx))
+            .child(
+                Button::new("schedule-workspace-picker")
+                    .w_full()
+                    .h(px(ACTION_HEIGHT))
+                    .dropdown_caret(true)
+                    .label(current_label)
+                    .accessibility_label(t("Select scheduled task workspace", "选择定时任务工作区"))
+                    .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
+                        menu = menu.scrollable(true).max_h(px(260.));
+                        for (id, label) in &options {
+                            let weak = weak.clone();
+                            let id_clone = id.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(label.clone())
+                                    .checked(current == *id)
+                                    .on_click(move |_, _, cx| {
+                                        let _ = weak.update(cx, |s, cx| {
+                                            s.schedule_editor.workspace_id = id_clone.clone();
+                                            cx.notify();
+                                        });
+                                    }),
+                            );
+                        }
+                        menu
+                    }),
+            )
     }
 
     fn schedule_bot_picker(&self, cx: &Context<Self>) -> Div {
         let current = self.schedule_editor.bot_id;
         let current_label = current
             .and_then(|id| self.view.library.global_bot(id))
-            .map(|b| format!("{}（{}）", b.name, b.agent.name()))
-            .unwrap_or_else(|| "请选择 Bot".into());
+            .map(|b| tf!("{} ({})", "{}（{}）", b.name, b.agent.name()))
+            .unwrap_or_else(|| t("Select a Bot", "请选择 Bot").into());
         let bots: Vec<(Uuid, String)> = self
             .view
             .library
             .global_bots
             .iter()
-            .map(|b| (b.id, format!("{}（{}）", b.name, b.agent.name())))
+            .map(|b| (b.id, tf!("{} ({})", "{}（{}）", b.name, b.agent.name())))
             .collect();
         let weak = cx.weak_entity();
-        col().gap_1p5().child(hint("目标 Bot", cx)).child(
-            Button::new("schedule-bot-picker")
-                .w_full()
-                .h(px(ACTION_HEIGHT))
-                .dropdown_caret(true)
-                .label(current_label)
-                .accessibility_label("选择定时任务 Bot")
-                .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
-                    menu = menu.scrollable(true).max_h(px(260.));
-                    if bots.is_empty() {
-                        return menu.label("暂无全局 Bot，请先在左栏创建 Bot");
-                    }
-                    for (id, label) in &bots {
-                        let weak = weak.clone();
-                        let id = *id;
-                        menu = menu.item(
-                            PopupMenuItem::new(label.clone())
-                                .checked(current == Some(id))
-                                .on_click(move |_, _, cx| {
-                                    let _ = weak.update(cx, |s, cx| {
-                                        s.schedule_editor.bot_id = Some(id);
-                                        cx.notify();
-                                    });
-                                }),
-                        );
-                    }
-                    menu
-                }),
-        )
+        col()
+            .gap_1p5()
+            .child(hint(t("Target Bot", "目标 Bot"), cx))
+            .child(
+                Button::new("schedule-bot-picker")
+                    .w_full()
+                    .h(px(ACTION_HEIGHT))
+                    .dropdown_caret(true)
+                    .label(current_label)
+                    .accessibility_label(t("Select scheduled task Bot", "选择定时任务 Bot"))
+                    .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
+                        menu = menu.scrollable(true).max_h(px(260.));
+                        if bots.is_empty() {
+                            return menu.label(t(
+                                "No global Bots yet — create one in the sidebar first",
+                                "暂无全局 Bot，请先在左栏创建 Bot",
+                            ));
+                        }
+                        for (id, label) in &bots {
+                            let weak = weak.clone();
+                            let id = *id;
+                            menu = menu.item(
+                                PopupMenuItem::new(label.clone())
+                                    .checked(current == Some(id))
+                                    .on_click(move |_, _, cx| {
+                                        let _ = weak.update(cx, |s, cx| {
+                                            s.schedule_editor.bot_id = Some(id);
+                                            cx.notify();
+                                        });
+                                    }),
+                            );
+                        }
+                        menu
+                    }),
+            )
     }
 
     fn schedule_session_picker(&self, cx: &Context<Self>) -> Div {
@@ -2407,12 +2554,12 @@ impl Workspace {
             .and_then(|slug| self.view.library.session_workspace(slug))
             .map(|(p, ws, s)| {
                 if p.scratch {
-                    format!("对话 · {}", s.name)
+                    tf!("Chat · {}", "对话 · {}", s.name)
                 } else {
                     format!("{} / {} · {}", p.name(), ws.name, s.name)
                 }
             })
-            .unwrap_or_else(|| "请选择已有会话".into());
+            .unwrap_or_else(|| t("Select an existing session", "请选择已有会话").into());
         let sessions: Vec<(String, String)> = self
             .view
             .library
@@ -2425,7 +2572,7 @@ impl Workspace {
                         .filter(|s| !s.archived && !s.is_group_member())
                         .map(move |s| {
                             let label = if p.scratch {
-                                format!("对话 · {}", s.name)
+                                tf!("Chat · {}", "对话 · {}", s.name)
                             } else {
                                 format!("{} / {} · {}", p.name(), ws.name, s.name)
                             };
@@ -2435,35 +2582,38 @@ impl Workspace {
             })
             .collect();
         let weak = cx.weak_entity();
-        col().gap_1p5().child(hint("目标会话", cx)).child(
-            Button::new("schedule-session-picker")
-                .w_full()
-                .h(px(ACTION_HEIGHT))
-                .dropdown_caret(true)
-                .label(current_label)
-                .accessibility_label("选择目标会话")
-                .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
-                    menu = menu.scrollable(true).max_h(px(260.));
-                    if sessions.is_empty() {
-                        return menu.label("暂无可用会话");
-                    }
-                    for (slug, label) in &sessions {
-                        let weak = weak.clone();
-                        let slug_clone = slug.clone();
-                        menu = menu.item(
-                            PopupMenuItem::new(label.clone())
-                                .checked(current.as_deref() == Some(slug.as_str()))
-                                .on_click(move |_, _, cx| {
-                                    let _ = weak.update(cx, |s, cx| {
-                                        s.schedule_editor.session_id = Some(slug_clone.clone());
-                                        cx.notify();
-                                    });
-                                }),
-                        );
-                    }
-                    menu
-                }),
-        )
+        col()
+            .gap_1p5()
+            .child(hint(t("Target Session", "目标会话"), cx))
+            .child(
+                Button::new("schedule-session-picker")
+                    .w_full()
+                    .h(px(ACTION_HEIGHT))
+                    .dropdown_caret(true)
+                    .label(current_label)
+                    .accessibility_label(t("Select target session", "选择目标会话"))
+                    .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
+                        menu = menu.scrollable(true).max_h(px(260.));
+                        if sessions.is_empty() {
+                            return menu.label(t("No available sessions", "暂无可用会话"));
+                        }
+                        for (slug, label) in &sessions {
+                            let weak = weak.clone();
+                            let slug_clone = slug.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(label.clone())
+                                    .checked(current.as_deref() == Some(slug.as_str()))
+                                    .on_click(move |_, _, cx| {
+                                        let _ = weak.update(cx, |s, cx| {
+                                            s.schedule_editor.session_id = Some(slug_clone.clone());
+                                            cx.notify();
+                                        });
+                                    }),
+                            );
+                        }
+                        menu
+                    }),
+            )
     }
 
     fn schedule_group_picker(&self, cx: &Context<Self>) -> Div {
@@ -2477,7 +2627,7 @@ impl Workspace {
                     self.view.library.workspace_display_label(&ws.id)
                 )
             })
-            .unwrap_or_else(|| "请选择目标群聊".into());
+            .unwrap_or_else(|| t("Select a target group chat", "请选择目标群聊").into());
         let groups: Vec<(Uuid, String)> = self
             .view
             .library
@@ -2485,7 +2635,7 @@ impl Workspace {
             .into_iter()
             .map(|(p, ws, g)| {
                 let loc = if p.scratch {
-                    "独立对话".to_owned()
+                    t("Standalone Chat", "独立对话").to_owned()
                 } else {
                     format!("{} / {}", p.name(), ws.name)
                 };
@@ -2493,18 +2643,24 @@ impl Workspace {
             })
             .collect();
         let weak = cx.weak_entity();
-        col().gap_1p5().child(hint("目标群聊", cx)).child(
-            Button::new("schedule-group-picker")
-                .w_full()
-                .h(px(ACTION_HEIGHT))
-                .dropdown_caret(true)
-                .label(current_label)
-                .accessibility_label("选择目标群聊")
-                .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
-                    menu = menu.scrollable(true).max_h(px(260.));
-                    if groups.is_empty() {
-                        return menu.label("暂无群聊，请先在左栏创建群聊");
-                    }
+        col()
+            .gap_1p5()
+            .child(hint(t("Target Group Chat", "目标群聊"), cx))
+            .child(
+                Button::new("schedule-group-picker")
+                    .w_full()
+                    .h(px(ACTION_HEIGHT))
+                    .dropdown_caret(true)
+                    .label(current_label)
+                    .accessibility_label(t("Select target group chat", "选择目标群聊"))
+                    .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
+                        menu = menu.scrollable(true).max_h(px(260.));
+                        if groups.is_empty() {
+                            return menu.label(t(
+                                "No group chats yet — create one in the sidebar first",
+                                "暂无群聊，请先在左栏创建群聊",
+                            ));
+                        }
                     for (id, label) in &groups {
                         let weak = weak.clone();
                         let id = *id;
@@ -2597,7 +2753,7 @@ mod tests {
             let error = ws
                 .handle_cli_schedule_action(save(), None, w, cx)
                 .unwrap_err();
-            assert!(error.to_string().contains("保存定时任务"));
+            assert!(error.to_string().contains("Failed to save schedule file"));
             assert!(ws.schedules.store.tasks().is_empty());
 
             std::fs::remove_dir(&path).unwrap();

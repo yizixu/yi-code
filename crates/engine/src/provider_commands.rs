@@ -1,4 +1,4 @@
-use crate::{agent::Agent, bot_commands::require_terminal_user, cli::ProviderName};
+use crate::{agent::Agent, bot_commands::require_terminal_user, cli::ProviderName, i18n::t};
 use anyhow::Result;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -9,7 +9,7 @@ pub fn set_enabled(
     enabled: bool,
     save: impl FnOnce(Agent, bool) -> Result<()>,
 ) -> Result<Value> {
-    require_terminal_user(sender, "修改供应商状态")?;
+    require_terminal_user(sender, t("Changing provider status", "修改供应商状态"))?;
     save(agent.into(), enabled)?;
     Ok(json!({"enabled": enabled}))
 }

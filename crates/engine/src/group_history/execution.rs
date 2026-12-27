@@ -1,4 +1,5 @@
 use super::{Group, GroupResult, History, Round, Target, new_round};
+use crate::i18n::t;
 use anyhow::Result;
 use std::path::Path;
 use uuid::Uuid;
@@ -37,7 +38,7 @@ impl History {
             return Ok(None);
         }
         ready?;
-        let mut round = new_round(group, "我", text, Target::Auto)?;
+        let mut round = new_round(group, t("Me", "我"), text, Target::Auto)?;
         round.id = run_id;
         self.enqueue(dir, group.id, round).map(Some)
     }
@@ -88,13 +89,21 @@ fn recover(host: &mut impl GroupHost, group: &Group, slug: &str) -> Result<()> {
             // 取消已落盘后，交接的 Worker 仍可能回放旧的 Posted。
             host.cancel(slug)?;
             let Some(id) = running else { return Ok(()) };
-            GroupResult::interrupted(id, String::new(), "群成员会话已中断")
+            GroupResult::interrupted(
+                id,
+                String::new(),
+                t("Group member session interrupted", "群成员会话已中断"),
+            )
         }
         Execution::Finished(result) if Some(result.id) == running => result,
         Execution::Finished(_) => return host.acknowledge(group.id, slug, false),
         Execution::Inactive(error) => {
             let Some(id) = running else { return Ok(()) };
-            GroupResult::interrupted(id, host.stream(slug), error.unwrap_or("群成员会话已中断"))
+            GroupResult::interrupted(
+                id,
+                host.stream(slug),
+                error.unwrap_or_else(|| t("Group member session interrupted", "群成员会话已中断")),
+            )
         }
     };
     let (dir, log) = host.history(group.id)?;

@@ -1,6 +1,7 @@
 use super::{ChatHost, Connection, Conversation, Event};
 use crate::cli::background::engine_worker;
 use crate::cli::ipc::{self, ClientStream};
+use crate::i18n::t;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, process::Stdio, time::Duration};
@@ -57,14 +58,18 @@ pub fn open(
                     });
                     let client = timeout(START_TIMEOUT, connect(id, open))
                         .await
-                        .context("连接后台会话超时")??;
+                        .context(t(
+                            "Timed out connecting to background session",
+                            "连接后台会话超时",
+                        ))??;
                     relay(client, inbox, &events, ack).await
                 })
             });
             if let Err(error) = result {
                 let _ = events.try_send(Delivery {
                     previous: false,
-                    record: Record::Event(Event::Disconnected(format!(
+                    record: Record::Event(Event::Disconnected(crate::tf!(
+                        "Failed to connect to background session: {error:#}",
                         "后台会话连接失败：{error:#}"
                     ))),
                 });
@@ -90,7 +95,10 @@ async fn connect(id: Uuid, open: Option<Open>) -> Result<ClientStream> {
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
-                .context("无法启动后台会话进程")?,
+                .context(t(
+                    "Failed to start background session process",
+                    "无法启动后台会话进程",
+                ))?,
         )
     } else {
         None
@@ -105,7 +113,13 @@ async fn connect(id: Uuid, open: Option<Open>) -> Result<ClientStream> {
                 if let Some(child) = &mut child
                     && let Some(code) = child.try_wait()?
                 {
-                    bail!("后台会话进程启动失败 {code}");
+                    bail!(
+                        "{}",
+                        crate::tf!(
+                            "Background session process failed to start ({code})",
+                            "后台会话进程启动失败 {code}"
+                        )
+                    );
                 }
                 sleep(Duration::from_millis(20)).await;
             }

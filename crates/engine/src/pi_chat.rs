@@ -1,6 +1,7 @@
 use crate::{
     acp::{self, ContextUsage, Event, Input, Restore, SavedSession, TokenBreakdown},
     command,
+    i18n::t,
     question::{Answer, AnswerValue, ChoiceOption, FieldKind, Question, QuestionField},
     store::Conversation,
 };
@@ -34,13 +35,19 @@ use yi_session::attachment::Attachments;
 const CONFIG_MODEL_ID: &str = "model";
 const CONFIG_THINKING_ID: &str = "thinking";
 
-const THINKING_LEVELS: [(&str, &str, &str); 6] = [
-    ("off", "关闭", "关闭思考推理"),
-    ("minimal", "极低", "极简推理预算"),
-    ("low", "低", "轻量推理"),
-    ("medium", "中", "均衡推理"),
-    ("high", "高", "深度推理"),
-    ("xhigh", "极高", "最高推理预算（仅部分模型支持）"),
+const THINKING_LEVELS: [(&str, &str, &str, &str, &str); 6] = [
+    ("off", "Off", "关闭", "Disable reasoning", "关闭思考推理"),
+    ("minimal", "Minimal", "极低", "Minimal reasoning budget", "极简推理预算"),
+    ("low", "Low", "低", "Light reasoning", "轻量推理"),
+    ("medium", "Medium", "中", "Balanced reasoning", "均衡推理"),
+    ("high", "High", "高", "Deep reasoning", "深度推理"),
+    (
+        "xhigh",
+        "Extra High",
+        "极高",
+        "Maximum reasoning budget (supported by select models)",
+        "最高推理预算（仅部分模型支持）",
+    ),
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,15 +88,19 @@ impl PiModel {
         }
         if let Some(ctx) = self.context_window.filter(|&w| w > 0) {
             if ctx >= 1_000_000 {
-                parts.push(format!("{:.1}M 上下文", ctx as f64 / 1_000_000.0));
+                parts.push(crate::tf!(
+                    "{:.1}M context",
+                    "{:.1}M 上下文",
+                    ctx as f64 / 1_000_000.0
+                ));
             } else if ctx >= 1_000 {
-                parts.push(format!("{}K 上下文", ctx / 1_000));
+                parts.push(crate::tf!("{}K context", "{}K 上下文", ctx / 1_000));
             } else {
                 parts.push(format!("{ctx} tokens"));
             }
         }
         if self.reasoning {
-            parts.push("支持思考".into());
+            parts.push(t("Reasoning", "支持思考").into());
         }
         (!parts.is_empty()).then(|| parts.join(" · "))
     }
@@ -178,12 +189,21 @@ impl PiRpc {
         match timeout(limit, rx).await {
             Ok(Ok(Ok(value))) => Ok(value),
             Ok(Ok(Err(message))) => Err(anyhow!("{message}")),
-            Ok(Err(_)) => Err(anyhow!("Pi 服务在响应 {cmd_name} 前已退出")),
+            Ok(Err(_)) => Err(anyhow!(
+                "{}",
+                crate::tf!(
+                    "Pi service exited before responding to {cmd_name}",
+                    "Pi 服务在响应 {cmd_name} 前已退出"
+                )
+            )),
             Err(_) => {
                 self.pending.lock().unwrap().remove(&id);
                 Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
-                    format!("等待 Pi {cmd_name} 响应超时"),
+                    crate::tf!(
+                        "Timed out waiting for Pi {cmd_name} response",
+                        "等待 Pi {cmd_name} 响应超时"
+                    ),
                 )
                 .into())
             }
@@ -214,8 +234,11 @@ fn should_retry_without_extensions(stderr_detail: &str, error_text: &str) -> boo
         || combined.contains("cannot find module")
         || combined.contains("err_module_not_found")
         || error_text.contains("响应 get_state 前已退出")
+        || error_text.contains("exited before responding to get_state")
         || error_text.contains("Pi 进程已退出")
+        || error_text.contains("Pi process exited")
         || error_text.contains("响应超时")
+        || combined.contains("timed out waiting for pi")
 }
 
 async fn spawn_and_init_rpc(
@@ -242,7 +265,7 @@ async fn spawn_and_init_rpc(
     }
 
     let job = command::process_job()
-        .context("无法创建 Pi 进程作业")
+        .context(t("Failed to create Pi process job", "无法创建 Pi 进程作业"))
         .map_err(|e| (e, String::new()))?;
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
@@ -253,21 +276,24 @@ async fn spawn_and_init_rpc(
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .context("无法启动 Pi RPC 进程")
+        .context(t("Failed to start Pi RPC process", "无法启动 Pi RPC 进程"))
         .map_err(|e| (e, String::new()))?;
     command::assign_child_job(&job, &child)
-        .context("无法将 Pi 进程绑定到会话生命周期")
+        .context(t(
+            "Failed to bind Pi process to session lifecycle",
+            "无法将 Pi 进程绑定到会话生命周期",
+        ))
         .map_err(|e| (e, String::new()))?;
 
     let stdin = child
         .stdin
         .take()
-        .context("Pi 缺少标准输入")
+        .context(t("Pi is missing standard input", "Pi 缺少标准输入"))
         .map_err(|e| (e, String::new()))?;
     let stdout = child
         .stdout
         .take()
-        .context("Pi 缺少标准输出")
+        .context(t("Pi is missing standard output", "Pi 缺少标准输出"))
         .map_err(|e| (e, String::new()))?;
     let stderr = child.stderr.take();
 
@@ -334,7 +360,7 @@ async fn spawn_and_init_rpc(
                                 let err = msg
                                     .get("error")
                                     .and_then(Value::as_str)
-                                    .unwrap_or("Pi 命令执行失败")
+                                    .unwrap_or_else(|| t("Pi command failed", "Pi 命令执行失败"))
                                     .to_owned();
                                 let _ = tx.send(Err(err));
                             }
@@ -359,7 +385,7 @@ async fn spawn_and_init_rpc(
             .map(|(_, tx)| tx)
             .collect();
         for tx in waiters {
-            let _ = tx.send(Err("Pi 进程已退出".into()));
+            let _ = tx.send(Err(t("Pi process exited", "Pi 进程已退出").into()));
         }
         let _ = reader_internal.send(InternalEvent::ReaderClosed);
     });
@@ -430,17 +456,35 @@ pub(crate) async fn connect(
                         detail
                     };
                     if tail.is_empty() {
-                        return Err(retry_error.context("初始化 Pi RPC 会话失败"));
+                        return Err(retry_error.context(t(
+                            "Failed to initialize Pi RPC session",
+                            "初始化 Pi RPC 会话失败",
+                        )));
                     }
-                    return Err(anyhow!("初始化 Pi RPC 会话失败：{retry_error:#}\n{tail}"));
+                    return Err(anyhow!(
+                        "{}",
+                        crate::tf!(
+                            "Failed to initialize Pi RPC session: {retry_error:#}\n{tail}",
+                            "初始化 Pi RPC 会话失败：{retry_error:#}\n{tail}"
+                        )
+                    ));
                 }
             }
         }
         Err((error, detail)) => {
             if detail.is_empty() {
-                return Err(error.context("初始化 Pi RPC 会话失败"));
+                return Err(error.context(t(
+                    "Failed to initialize Pi RPC session",
+                    "初始化 Pi RPC 会话失败",
+                )));
             }
-            return Err(anyhow!("初始化 Pi RPC 会话失败：{error:#}\n{detail}"));
+            return Err(anyhow!(
+                "{}",
+                crate::tf!(
+                    "Failed to initialize Pi RPC session: {error:#}\n{detail}",
+                    "初始化 Pi RPC 会话失败：{error:#}\n{detail}"
+                )
+            ));
         }
     };
     let InitializedPi {
@@ -608,7 +652,8 @@ pub(crate) async fn connect(
                                 if aborted || error.to_ascii_lowercase().contains("abort") {
                                     let _ = events.try_send(Event::End(StopReason::Cancelled));
                                 } else {
-                                    let _ = events.try_send(Event::PromptError(format!(
+                                    let _ = events.try_send(Event::PromptError(crate::tf!(
+                                        "Context compaction failed: {}",
                                         "上下文压缩失败：{}",
                                         format_pi_error(&error)
                                     )));
@@ -619,9 +664,12 @@ pub(crate) async fn connect(
                     Some(InternalEvent::ReaderClosed) | None => {
                         let detail = format_stderr_tail(&stderr_tail);
                         let msg = if detail.is_empty() {
-                            "Pi 进程已意外退出".to_owned()
+                            t("Pi process exited unexpectedly", "Pi 进程已意外退出").to_owned()
                         } else {
-                            format!("Pi 进程已意外退出：{detail}")
+                            crate::tf!(
+                                "Pi process exited unexpectedly: {detail}",
+                                "Pi 进程已意外退出：{detail}"
+                            )
                         };
                         let _ = events.try_send(Event::Disconnected(msg));
                         break;
@@ -637,7 +685,11 @@ pub(crate) async fn connect(
                         if let Some(instructions) = acp::parse_compact_command(&text) {
                             if !attachments.images.is_empty() || !attachments.files.is_empty() {
                                 let _ = events.try_send(Event::PromptError(
-                                    "/compact 命令不支持附带图片或文件。".into(),
+                                    t(
+                                        "/compact does not support image or file attachments.",
+                                        "/compact 命令不支持附带图片或文件。",
+                                    )
+                                    .into(),
                                 ));
                                 continue;
                             }
@@ -751,7 +803,11 @@ pub(crate) async fn connect(
                                         Err(error) => Err(format_pi_error(&format!("{error:#}"))),
                                     }
                                 }
-                                _ => Err(format!("无效的模型标识：{}", value.0)),
+                                _ => Err(crate::tf!(
+                                    "Invalid model identifier: {}",
+                                    "无效的模型标识：{}",
+                                    value.0
+                                )),
                             }
                         } else if id.0.as_ref() == CONFIG_THINKING_ID
                             || category == SessionConfigOptionCategory::ThoughtLevel
@@ -842,7 +898,8 @@ fn format_pi_error(raw: &str) -> String {
         || lower.contains("401")
         || lower.contains("unauthorized")
     {
-        format!(
+        crate::tf!(
+            "Pi model authentication is incomplete or API key is invalid ({raw}). Click \"Sign in now\" and run /login in the terminal or configure environment variables, then try again.",
             "Pi 尚未完成模型认证或 API Key 无效（{raw}）。请点击「立即登录」在终端输入 /login 或配置环境变量后重试。"
         )
     } else {
@@ -984,8 +1041,13 @@ fn build_config_options(
             .map(str::to_owned)
             .unwrap_or_else(|| model_choices[0].value.0.to_string());
         options.push(
-            SessionConfigOption::select(CONFIG_MODEL_ID, "模型", active_value, model_choices)
-                .category(SessionConfigOptionCategory::Model),
+            SessionConfigOption::select(
+                CONFIG_MODEL_ID,
+                t("Model", "模型"),
+                active_value,
+                model_choices,
+            )
+            .category(SessionConfigOptionCategory::Model),
         );
     }
 
@@ -996,7 +1058,7 @@ fn build_config_options(
     if supports_reasoning {
         let active_thinking = if THINKING_LEVELS
             .iter()
-            .any(|(id, _, _)| *id == current_thinking)
+            .any(|(id, _, _, _, _)| *id == current_thinking)
         {
             current_thinking
         } else {
@@ -1004,12 +1066,15 @@ fn build_config_options(
         };
         let choices = THINKING_LEVELS
             .iter()
-            .map(|(id, label, desc)| SessionConfigSelectOption::new(*id, *label).description(*desc))
+            .map(|(id, label_en, label_zh, desc_en, desc_zh)| {
+                SessionConfigSelectOption::new(*id, t(*label_en, *label_zh))
+                    .description(t(*desc_en, *desc_zh))
+            })
             .collect::<Vec<_>>();
         options.push(
             SessionConfigOption::select(
                 CONFIG_THINKING_ID,
-                "思考强度",
+                t("Thinking level", "思考强度"),
                 active_thinking.to_owned(),
                 choices,
             )
@@ -1388,9 +1453,9 @@ fn handle_event(
                 ToolCallStatus::Completed
             };
             let detail = if aborted {
-                "上下文压缩已取消。".to_owned()
+                t("Context compaction cancelled.", "上下文压缩已取消。").to_owned()
             } else if let Some(err) = error_message {
-                format!("上下文压缩失败：{err}")
+                crate::tf!("Context compaction failed: {err}", "上下文压缩失败：{err}")
             } else {
                 format_pi_compaction_message(result)
             };
@@ -1751,7 +1816,7 @@ fn replay_messages(messages: &[Value], cwd: &Path, events: &async_channel::Sende
             "compactionSummary" => {
                 let summary_text = format_pi_compaction_message(Some(msg));
                 let call_id = format!("pi-compact-replay-{msg_idx}");
-                let call = ToolCall::new(ToolCallId::new(call_id), acp::COMPACT_TOOL_TITLE)
+                let call = ToolCall::new(ToolCallId::new(call_id), acp::compact_tool_title())
                     .kind(ToolKind::Other)
                     .status(ToolCallStatus::Completed)
                     .content(vec![ToolCallContent::Content(Content::new(
@@ -1813,7 +1878,7 @@ fn start_compaction_tool(
     let call_id = format!("pi-compact-{}", st.compaction_seq);
     st.active_compaction_id = Some(call_id.clone());
     drop(st);
-    let call = ToolCall::new(ToolCallId::new(call_id.clone()), acp::COMPACT_TOOL_TITLE)
+    let call = ToolCall::new(ToolCallId::new(call_id.clone()), acp::compact_tool_title())
         .kind(ToolKind::Other)
         .status(ToolCallStatus::InProgress);
     let _ = events.try_send(Event::Update(Box::new(SessionUpdate::ToolCall(call))));
@@ -1830,9 +1895,15 @@ fn format_pi_compaction_message(data: Option<&Value>) -> String {
         .and_then(Value::as_u64)
         .filter(|&n| n > 0);
     match (before, after) {
-        (Some(b), Some(a)) => format!("已完成当前会话上下文压缩（{b} → 约 {a} tokens）。"),
-        (Some(b), None) => format!("已完成当前会话上下文压缩（压缩前 {b} tokens）。"),
-        _ => acp::COMPACT_COMPLETED_MESSAGE.to_owned(),
+        (Some(b), Some(a)) => crate::tf!(
+            "Session context compaction completed ({b} → ~{a} tokens).",
+            "已完成当前会话上下文压缩（{b} → 约 {a} tokens）。"
+        ),
+        (Some(b), None) => crate::tf!(
+            "Session context compaction completed ({b} tokens before compaction).",
+            "已完成当前会话上下文压缩（压缩前 {b} tokens）。"
+        ),
+        _ => acp::compact_completed_message().to_owned(),
     }
 }
 
@@ -1869,7 +1940,7 @@ fn parse_extension_ui_question(method: &str, msg: &Value) -> Option<(UiMethod, Q
     let title = msg
         .get("title")
         .and_then(Value::as_str)
-        .unwrap_or("Pi 扩展请求")
+        .unwrap_or_else(|| t("Pi extension request", "Pi 扩展请求"))
         .trim()
         .to_owned();
     match method {
@@ -1930,12 +2001,12 @@ fn parse_extension_ui_question(method: &str, msg: &Value) -> Option<(UiMethod, Q
                             options: vec![
                                 ChoiceOption {
                                     value: "yes".into(),
-                                    label: "确认".into(),
+                                    label: t("Confirm", "确认").into(),
                                     description: None,
                                 },
                                 ChoiceOption {
                                     value: "no".into(),
-                                    label: "取消".into(),
+                                    label: t("Cancel", "取消").into(),
                                     description: None,
                                 },
                             ],
@@ -2350,7 +2421,7 @@ mod tests {
             if let Event::Update(update) = event {
                 match *update {
                     SessionUpdate::ToolCall(call) => {
-                        assert_eq!(call.title, acp::COMPACT_TOOL_TITLE);
+                        assert_eq!(call.title, acp::compact_tool_title());
                         assert_eq!(call.status, ToolCallStatus::InProgress);
                         saw_start = true;
                     }

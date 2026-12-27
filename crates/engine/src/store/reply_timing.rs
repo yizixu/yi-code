@@ -22,7 +22,8 @@ impl ReplyTimings {
         let name = session_file_name(slug);
         let path = dir.join(&name);
         let saved: SavedTimings = if path.try_exists()? {
-            command::read_json(&path).context("无法读取回复计时")?
+            command::read_json(&path)
+                .context(t("Failed to read reply timings", "无法读取回复计时"))?
         } else {
             SavedTimings {
                 session: session.clone(),
@@ -52,8 +53,12 @@ impl ReplyTimings {
 
     pub fn record(&mut self, key: String, timing: ReplyTiming) -> Result<()> {
         self.saved.replies.insert(key, timing);
-        fs::create_dir_all(&self.dir).context("无法创建回复计时目录")?;
-        save_json(&self.dir, &self.name, &self.saved).context("无法保存回复计时")
+        fs::create_dir_all(&self.dir).context(t(
+            "Failed to create reply timings directory",
+            "无法创建回复计时目录",
+        ))?;
+        save_json(&self.dir, &self.name, &self.saved)
+            .context(t("Failed to save reply timings", "无法保存回复计时"))
     }
 
     fn images_dir(&self) -> PathBuf {
@@ -66,7 +71,10 @@ impl ReplyTimings {
             return Ok(());
         }
         let images_dir = self.images_dir();
-        fs::create_dir_all(&images_dir).context("无法创建历史图片目录")?;
+        fs::create_dir_all(&images_dir).context(t(
+            "Failed to create history images directory",
+            "无法创建历史图片目录",
+        ))?;
         let mut names = Vec::with_capacity(images.len());
         for (ext, bytes) in images {
             let safe_ext = ext
@@ -82,13 +90,18 @@ impl ReplyTimings {
             let name = format!("{:x}.{ext}", Sha256::digest(bytes));
             let path = images_dir.join(&name);
             if !path.is_file() {
-                fs::write(&path, bytes).context("无法写入历史图片文件")?;
+                fs::write(&path, bytes)
+                    .context(t("Failed to write history image file", "无法写入历史图片文件"))?;
             }
             names.push(name);
         }
         self.saved.user_images.insert(key, names);
-        fs::create_dir_all(&self.dir).context("无法创建回复计时目录")?;
-        save_json(&self.dir, &self.name, &self.saved).context("无法保存历史图片索引")
+        fs::create_dir_all(&self.dir).context(t(
+            "Failed to create reply timings directory",
+            "无法创建回复计时目录",
+        ))?;
+        save_json(&self.dir, &self.name, &self.saved)
+            .context(t("Failed to save history images index", "无法保存历史图片索引"))
     }
 
     pub fn user_image_paths(&self, key: &str) -> Vec<PathBuf> {
@@ -115,12 +128,15 @@ impl ReplyTimings {
         if let Err(error) = fs::remove_dir_all(&images_dir)
             && error.kind() != ErrorKind::NotFound
         {
-            return Err(error).context("无法删除历史图片目录");
+            return Err(error).context(t(
+                "Failed to delete history images directory",
+                "无法删除历史图片目录",
+            ));
         }
         match fs::remove_file(dir.join(session_file_name(slug))) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error).context("无法删除回复计时"),
+            Err(error) => Err(error).context(t("Failed to delete reply timings", "无法删除回复计时")),
         }
     }
 }

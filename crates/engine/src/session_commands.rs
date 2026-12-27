@@ -1,4 +1,5 @@
 use crate::cli;
+use crate::i18n::t;
 use crate::store::{CallbackRequest, Conversation, Library, MessageQueues, Project, WorkArea};
 use crate::{agent::Agent, store::SessionLaunch};
 use anyhow::{Context, Result, ensure};
@@ -45,13 +46,17 @@ pub fn resolve_session(
         .collect();
     match matches.as_slice() {
         [slug] => Ok((*slug).to_owned()),
-        [] => anyhow::bail!(ErrorCode::SessionNotFound.message(format!(
+        [] => anyhow::bail!(ErrorCode::SessionNotFound.message(crate::tf!(
+            "Session \"{id}\" not found (supports chat-/bot- session IDs or provider_session_id; run `session list --json` to inspect)",
             "找不到指定会话 \"{id}\"（支持 chat-/bot- 会话 ID 或 provider_session_id，可用 `session list --json` 查询）"
         ))),
-        _ => anyhow::bail!(
-            "provider_session_id \"{id}\" 匹配到多个会话：{}，请改用具体会话 ID",
-            matches.join(", ")
-        ),
+        _ => {
+            let joined = matches.join(", ");
+            anyhow::bail!(crate::tf!(
+                "provider_session_id \"{id}\" matched multiple sessions: {joined}; please specify an exact session ID",
+                "provider_session_id \"{id}\" 匹配到多个会话：{joined}，请改用具体会话 ID"
+            ))
+        }
     }
 }
 
@@ -70,7 +75,10 @@ pub fn creation_receipt(
     } else {
         ensure!(
             callback.is_none(),
-            "登记回传需要首条任务 text、file 或 attach"
+            t(
+                "Registering a callback requires initial task text, file, or attach",
+                "登记回传需要首条任务 text、file 或 attach"
+            )
         );
         (None, json!({"session_id": slug, "notify_registered":false}))
     };
@@ -103,7 +111,10 @@ pub fn queued_status(
         queues
             .get(id)
             .is_some_and(|queue| queue.iter().any(|item| item.id == message)),
-        "此会话中找不到消息 {message}。请核对 ID，或检查消息是否已移出队列"
+        crate::tf!(
+            "Message {message} not found in this session. Verify the ID or check whether it has already left the queue",
+            "此会话中找不到消息 {message}。请核对 ID，或检查消息是否已移出队列"
+        )
     );
     Ok(json!({
         "session_id": id,
@@ -182,7 +193,10 @@ fn questions(core: &Session) -> Value {
 
 pub fn respond(core: &mut Session, sender: Option<&str>, action: cli::Session) -> Result<Value> {
     use cli::Session as Action;
-    crate::bot_commands::require_terminal_user(sender, "审批和回答问题")?;
+    crate::bot_commands::require_terminal_user(
+        sender,
+        t("Approving requests and answering questions", "审批和回答问题"),
+    )?;
     let (request, input) = match action {
         Action::Approve {
             request,
@@ -190,7 +204,13 @@ pub fn respond(core: &mut Session, sender: Option<&str>, action: cli::Session) -
             confirm,
             ..
         } => {
-            ensure!(confirm, "请核对审批内容和选项后使用 --confirm 确认");
+            ensure!(
+                confirm,
+                t(
+                    "Please review the approval details and options, then confirm with --confirm",
+                    "请核对审批内容和选项后使用 --confirm 确认"
+                )
+            );
             (
                 request,
                 Input::Decide(
@@ -210,20 +230,29 @@ pub fn respond(core: &mut Session, sender: Option<&str>, action: cli::Session) -
                 .questions()
                 .front()
                 .filter(|(id, _)| *id == request)
-                .context("当前问题已变化，请重新读取会话")?;
+                .context(t(
+                    "The current question has changed; please re-read the session",
+                    "当前问题已变化，请重新读取会话",
+                ))?;
             let answer = match (values, decline, cancel) {
                 (Some(values), false, false) => question.answer_from_json(&values)?,
                 (None, true, false) => Answer::Decline,
                 (None, false, true) => Answer::Cancel,
-                _ => anyhow::bail!("请指定 --file、--decline 或 --cancel 之一"),
+                _ => anyhow::bail!(t(
+                    "Please specify one of --file, --decline, or --cancel",
+                    "请指定 --file、--decline 或 --cancel 之一"
+                )),
             };
             (request, Input::Answer(request, answer))
         }
-        _ => unreachable!("只处理审批或回答问题"),
+        _ => unreachable!("only handles approve or answer"),
     };
     ensure!(
         core.send(input, None)?,
-        "请求已结束或选项已变化，请重新读取会话"
+        t(
+            "The request has ended or options have changed; please re-read the session",
+            "请求已结束或选项已变化，请重新读取会话"
+        )
     );
     Ok(json!({"accepted": true, "request_id": request}))
 }
@@ -234,14 +263,19 @@ pub fn watch_target<'a>(
     provider_id: impl Fn(&Conversation) -> Option<String>,
 ) -> Result<&'a Conversation> {
     let slug = resolve_session(library, id, provider_id)?;
-    let (_, _, task) = library.session_workspace(&slug).context("找不到指定会话")?;
+    let (_, _, task) = library
+        .session_workspace(&slug)
+        .context(t("Session not found", "找不到指定会话"))?;
     ensure!(
         !task.is_group_member() && library.member_group(&slug).is_none(),
-        "群成员会话请通过 group 命令访问"
+        t(
+            "Access group member sessions via the group command",
+            "群成员会话请通过 group 命令访问"
+        )
     );
     ensure!(
         !task.archived,
-        ErrorCode::SessionNotFound.message("会话已归档")
+        ErrorCode::SessionNotFound.message(t("Session is archived", "会话已归档"))
     );
     Ok(task)
 }
@@ -250,7 +284,10 @@ pub fn ensure_steer_turn(core: &Session, turn: Option<Uuid>) -> Result<()> {
     if let Some(turn) = turn {
         ensure!(
             core.active_turn_id() == Some(turn),
-            ErrorCode::StaleTurn.message("指定轮次已过期，请重新读取会话")
+            ErrorCode::StaleTurn.message(t(
+                "The specified turn has expired; please re-read the session",
+                "指定轮次已过期，请重新读取会话"
+            ))
         );
     }
     Ok(())
@@ -349,7 +386,7 @@ pub fn list<'a>(
     if let Some(id) = &workspace {
         ensure!(
             library.workspaces().any(|(_, w)| w.id == *id),
-            ErrorCode::WorkspaceNotFound.message("找不到指定工作区")
+            ErrorCode::WorkspaceNotFound.message(t("Workspace not found", "找不到指定工作区"))
         );
     }
     let cutoff = since
@@ -394,22 +431,37 @@ pub fn callback_request(
     if !notify && batch.is_none() {
         return Ok(None);
     }
-    let source = sender.context("异步回传需要 yi-code 托管会话身份")?;
+    let source = sender.context(t(
+        "Async callback requires a yi-code managed session identity",
+        "异步回传需要 yi-code 托管会话身份",
+    ))?;
     let (_, _, task) = library
         .session_workspace(source)
-        .context("找不到发起会话")?;
+        .context(t("Originating session not found", "找不到发起会话"))?;
     ensure!(
         !task.archived && !task.draft && !task.is_group_member(),
-        "异步回传需要有效的独立发起会话"
+        t(
+            "Async callback requires a valid standalone originating session",
+            "异步回传需要有效的独立发起会话"
+        )
     );
-    ensure!(!notification_turn, "异步结果汇总轮次不能再次登记回传");
+    ensure!(
+        !notification_turn,
+        t(
+            "Cannot register another callback during an async result summary turn",
+            "异步结果汇总轮次不能再次登记回传"
+        )
+    );
     if let Some(name) = &batch {
         ensure!(
             !name.is_empty()
                 && name.trim() == name
                 && name.chars().count() <= 80
                 && !name.contains(char::is_control),
-            "批次名需为 1 至 80 个字符，首尾不能有空白"
+            t(
+                "Batch name must be 1 to 80 characters with no leading or trailing whitespace",
+                "批次名需为 1 至 80 个字符，首尾不能有空白"
+            )
         );
     }
     Ok(Some(CallbackRequest {
@@ -432,15 +484,27 @@ pub fn session_launch(
     if standalone {
         ensure!(
             !allow_delegation,
-            "独立会话本身具备完整权限，不需要 allow_delegation"
+            t(
+                "Standalone sessions already have full permissions and do not need allow_delegation",
+                "独立会话本身具备完整权限，不需要 allow_delegation"
+            )
         );
         ensure!(
             !has_callback,
-            "独立会话不参与协助回传，请去掉 notify 或 batch"
+            t(
+                "Standalone sessions do not participate in helper callbacks; remove notify or batch",
+                "独立会话不参与协助回传，请去掉 notify 或 batch"
+            )
         );
     }
     let Some((parent, notification_turn)) = sender else {
-        ensure!(!allow_delegation, "多层协作需要托管会话发起");
+        ensure!(
+            !allow_delegation,
+            t(
+                "Multi-level collaboration must be initiated by a managed session",
+                "多层协作需要托管会话发起"
+            )
+        );
         if standalone {
             return Ok(SessionLaunch::Regular { activate });
         }
@@ -452,13 +516,25 @@ pub fn session_launch(
     };
     let (_, sender_workspace, source) = library
         .session_workspace(parent)
-        .context("找不到发起会话")?;
-    ensure!(!source.archived, "发起会话已归档");
+        .context(t("Originating session not found", "找不到发起会话"))?;
+    ensure!(
+        !source.archived,
+        t("Originating session is archived", "发起会话已归档")
+    );
     ensure!(
         source.helper_for.is_none() || source.allow_delegation,
-        "当前协作会话未获准继续创建会话，请由发起会话统一分派"
+        t(
+            "This helper session is not permitted to create sub-sessions; delegate from the originating session instead",
+            "当前协作会话未获准继续创建会话，请由发起会话统一分派"
+        )
     );
-    ensure!(!notification_turn, "异步结果汇总轮次不能再次创建协作会话");
+    ensure!(
+        !notification_turn,
+        t(
+            "Cannot create another helper session during an async result summary turn",
+            "异步结果汇总轮次不能再次创建协作会话"
+        )
+    );
     if standalone {
         return Ok(SessionLaunch::Regular { activate });
     }
@@ -480,7 +556,7 @@ fn message_parts(message: cli::SessionMessage) -> Result<(String, Attachments)> 
     let text = message.text.unwrap_or_default();
     ensure!(
         !text.trim().is_empty() || !message.attachments.is_empty(),
-        "消息内容为空"
+        t("Message content is empty", "消息内容为空")
     );
     Ok((text, message.attachments))
 }
@@ -493,13 +569,21 @@ pub fn outgoing_message(
 ) -> Result<(String, Attachments)> {
     let (mut text, attachments) = message_parts(message)?;
     if let Some(sender) = sender {
-        ensure!(sender != id, "请指定另一个会话作为接收方");
-        let (_, _, source) = library
-            .session_workspace(sender)
-            .context("来源会话已关闭或移除")?;
-        text = format!(
-            "来自 yi-code 会话「{}」({sender}) 的消息\n\n{text}",
-            source.name
+        ensure!(
+            sender != id,
+            t(
+                "Please specify a different session as the recipient",
+                "请指定另一个会话作为接收方"
+            )
+        );
+        let (_, _, source) = library.session_workspace(sender).context(t(
+            "Source session has been closed or removed",
+            "来源会话已关闭或移除",
+        ))?;
+        let source_name = &source.name;
+        text = crate::tf!(
+            "Message from yi-code session \"{source_name}\" ({sender})\n\n{text}",
+            "来自 yi-code 会话「{source_name}」({sender}) 的消息\n\n{text}"
         );
     }
     Ok((text, attachments))
@@ -550,7 +634,7 @@ pub fn workspace(library: &Library, id: &str) -> Result<Value> {
     let (project, area) = library
         .workspaces()
         .find(|(_, w)| w.id == id)
-        .context(ErrorCode::WorkspaceNotFound.message("找不到指定工作区"))?;
+        .context(ErrorCode::WorkspaceNotFound.message(t("Workspace not found", "找不到指定工作区")))?;
     Ok(workspace_value(project, area))
 }
 

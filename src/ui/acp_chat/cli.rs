@@ -102,7 +102,13 @@ impl Chats {
     pub(in crate::ui) fn start_cli_config_job(&mut self, slug: &str, job: CliConfigJob) {
         let chat = self.tasks.entry(slug.to_owned()).or_default();
         if let Some(previous) = chat.cli_job.replace(job) {
-            let _ = previous.reply.send(Err(anyhow!("被新的 CLI 配置任务取代")));
+            let _ = previous.reply.send(Err(anyhow!(
+                "{}",
+                t(
+                    "Superseded by a newer CLI config task",
+                    "被新的 CLI 配置任务取代"
+                )
+            )));
         }
     }
 
@@ -195,7 +201,7 @@ impl Chats {
                 Ok(None) => continue,
                 Ok(Some(change)) => {
                     if !chat.start_change(change) {
-                        self.fail_cli_job(slug, "会话连接已断开");
+                        self.fail_cli_job(slug, t("Session disconnected", "会话连接已断开"));
                         return;
                     }
                     chat.clear_error();
@@ -308,7 +314,10 @@ impl Chats {
         };
         ensure!(
             !chat.core.phase.is_opening(),
-            ErrorCode::HistoryLoading.message("会话正在连接或加载历史")
+            ErrorCode::HistoryLoading.message(t(
+                "Session is connecting or loading history",
+                "会话正在连接或加载历史",
+            ))
         );
         if chat.entries.is_empty() && !chat.showing_cache && chat.core.phase == Phase::Offline {
             return Ok(None);
@@ -421,16 +430,23 @@ impl Chats {
         let chat = self
             .tasks
             .get_mut(id)
-            .context(ErrorCode::Conflict.message("会话尚未连接"))?;
+            .context(ErrorCode::Conflict.message(t(
+                "Session is not connected",
+                "会话尚未连接",
+            )))?;
         crate::session_commands::ensure_steer_turn(&chat.core, turn)?;
         ensure!(
             chat.supports_steer(agent),
-            "{} 当前不支持在回复期间直接插话，消息将保留在待发队列中",
-            agent.name()
+            "{}",
+            tf!(
+                "{} does not currently support steering during a reply; message will remain queued",
+                "{} 当前不支持在回复期间直接插话，消息将保留在待发队列中",
+                agent.name()
+            )
         );
         ensure!(
             chat.can_steer(agent),
-            ErrorCode::Conflict.message("当前轮无法插话")
+            ErrorCode::Conflict.message(t("Cannot steer the current turn", "当前轮无法插话"))
         );
         let queues = self
             .queues
@@ -439,7 +455,7 @@ impl Chats {
         let index = queues.position(id, message)?;
         ensure!(
             chat.send_queued(queues, id, index, true),
-            ErrorCode::Conflict.message("未能提交插话消息")
+            ErrorCode::Conflict.message(t("Failed to submit steer message", "未能提交插话消息"))
         );
         self.sync_collaboration_rows(id);
         if let Some(chat) = self.tasks.get_mut(id) {
@@ -454,7 +470,10 @@ impl Chats {
         };
         ensure!(
             chat.cli_job.is_none(),
-            ErrorCode::Conflict.message("该会话正在应用另一项配置，请稍候")
+            ErrorCode::Conflict.message(t(
+                "Session is applying another config change; please wait",
+                "该会话正在应用另一项配置，请稍候",
+            ))
         );
         // 复用会话正在运行时，已选中的模型可以直接排队，避免等本轮结束。
         if !chat.core.phase.is_running() {
@@ -474,14 +493,23 @@ impl Chats {
         let chat = self
             .tasks
             .get(id)
-            .context(ErrorCode::Conflict.message("请先连接会话"))?;
+            .context(ErrorCode::Conflict.message(t(
+                "Connect the session first",
+                "请先连接会话",
+            )))?;
         ensure!(
             chat.core.phase == Phase::Idle || chat.core.phase.is_opening(),
-            ErrorCode::Conflict.message("会话当前无法修改选项")
+            ErrorCode::Conflict.message(t(
+                "Session options cannot be changed right now",
+                "会话当前无法修改选项",
+            ))
         );
         ensure!(
             chat.cli_job.is_none(),
-            ErrorCode::Conflict.message("该会话正在应用另一项配置，请稍候")
+            ErrorCode::Conflict.message(t(
+                "Session is applying another config change; please wait",
+                "该会话正在应用另一项配置，请稍候",
+            ))
         );
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.start_cli_config_job(
@@ -507,7 +535,10 @@ impl Chats {
         let chat = self
             .tasks
             .get_mut(id)
-            .context(ErrorCode::Conflict.message("会话尚未连接"))?;
+            .context(ErrorCode::Conflict.message(t(
+                "Session is not connected",
+                "会话尚未连接",
+            )))?;
         let question = match &action {
             yi_engine::cli::Session::Answer { request, .. } => Some(*request),
             _ => None,
@@ -523,11 +554,14 @@ impl Chats {
         let chat = self
             .tasks
             .get_mut(id)
-            .context(ErrorCode::Conflict.message("会话尚未连接"))?;
+            .context(ErrorCode::Conflict.message(t(
+                "Session is not connected",
+                "会话尚未连接",
+            )))?;
         chat.core.check_cancel(message)?;
         ensure!(
             chat.send(acp::Input::Cancel),
-            ErrorCode::Conflict.message("会话连接已断开")
+            ErrorCode::Conflict.message(t("Session disconnected", "会话连接已断开"))
         );
         Ok(json!({"accepted": true}))
     }
@@ -643,9 +677,10 @@ impl Workspace {
             chat.send_on_connect = false;
         }
         if let Err(cleanup) = self.chats.remove_cli_first_message(&slug, first_message_id) {
-            let _ = reply.send(Err(
-                error.context(format!("清理首条待发消息失败：{cleanup:#}"))
-            ));
+            let _ = reply.send(Err(error.context(tf!(
+                "Failed to clean up first queued message: {cleanup:#}",
+                "清理首条待发消息失败：{cleanup:#}"
+            ))));
             return;
         }
         self.chats
@@ -693,7 +728,10 @@ impl Workspace {
                     reply, error,
                 ));
             } else {
-                let _ = reply.send(Err(error.context("清理新会话失败，后台工作线程已关闭")));
+                let _ = reply.send(Err(error.context(t(
+                    "Failed to clean up new session: background worker is closed",
+                    "清理新会话失败，后台工作线程已关闭",
+                ))));
             }
         }
     }
@@ -710,30 +748,40 @@ impl Workspace {
             .chats
             .tasks
             .get(id)
-            .context(ErrorCode::Conflict.message("会话尚未连接"))?;
+            .context(ErrorCode::Conflict.message(t(
+                "Session is not connected",
+                "会话尚未连接",
+            )))?;
         let approval = chat
             .core
             .permissions()
             .iter()
             .find(|permission| permission.token == request)
-            .context("审批请求已结束")?;
+            .context(t("Approval request has ended", "审批请求已结束"))?;
         let choice = approval
             .request
             .options
             .iter()
             .find(|choice| choice.option_id.0.as_ref() == option)
-            .context("审批选项已变化")?;
+            .context(t("Approval options have changed", "审批选项已变化"))?;
         let fields = &approval.request.tool_call.fields;
-        let title = fields.title.as_deref().unwrap_or("智能体操作");
+        let title = fields
+            .title
+            .as_deref()
+            .unwrap_or_else(|| t("Agent action", "智能体操作"));
         let mut details = scope(fields.raw_input.as_ref());
         if let Some(locations) = &fields.locations {
             details.extend(file_locations(locations));
         }
-        let detail = format!("{title}\n{}\n\n会话 ID：{id}", details.join("\n"));
-        let buttons = ["取消", choice.name.as_str()];
+        let detail = tf!(
+            "{title}\n{}\n\nSession ID: {id}",
+            "{title}\n{}\n\n会话 ID：{id}",
+            details.join("\n")
+        );
+        let buttons = [t("Cancel", "取消"), choice.name.as_str()];
         let answer = w.prompt(
             PromptLevel::Warning,
-            "确认会话审批",
+            t("Confirm session approval", "确认会话审批"),
             Some(&detail),
             &buttons,
             cx,
@@ -889,7 +937,7 @@ mod tests {
             assert_eq!(summary["has_draft"], false);
             assert_eq!(
                 workspace.session_archive_blocker(&session.slug, cx),
-                Some("有排队消息")
+                Some("Has queued messages")
             );
         });
         workspace.update(cx, |workspace, cx| {
@@ -977,7 +1025,7 @@ mod tests {
         let missing = resolve_choice(&config, "nonexistent")
             .unwrap_err()
             .to_string();
-        assert!(missing.contains("可选值"));
+        assert!(missing.contains("valid values"));
         assert!(missing.contains("auto/gpt-6.2-sol"));
     }
 

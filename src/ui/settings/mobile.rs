@@ -1,6 +1,10 @@
 use super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use gpui::assets::IconName;
+use yi_session::{
+    i18n::{is_zh, t},
+    tf,
+};
 
 const LOCAL_GATEWAY: &str = "http://127.0.0.1:8788";
 
@@ -57,10 +61,13 @@ fn request(action: Action) -> Result<(Gateway, Option<Arc<RenderImage>>)> {
         .read_to_vec()?;
     let mut gateway: Gateway = serde_json::from_slice(&bytes)?;
     let qr = if action == Action::Generate {
-        let png = gateway.image.take().context("缺少二维码")?;
+        let png = gateway
+            .image
+            .take()
+            .context(t("Missing QR code", "缺少二维码"))?;
         let data = png
             .strip_prefix("data:image/png;base64,")
-            .context("二维码格式无效")?;
+            .context(t("Invalid QR code format", "二维码格式无效"))?;
         Some(crate::file_preview::render_png_bytes(
             &STANDARD.decode(data)?,
         )?)
@@ -117,7 +124,10 @@ impl MobilePage {
                             page.qr = None;
                             page.gateway = None;
                             if action != Action::Status {
-                                page.notice = Some("操作结果未知，请检查本机网关和授权数量。");
+                                page.notice = Some(t(
+                                    "Action result unknown. Please check the local gateway and active authorizations.",
+                                    "操作结果未知，请检查本机网关和授权数量。",
+                                ));
                             }
                         }
                     }
@@ -149,27 +159,39 @@ impl MobilePage {
         {
             self.qr = None;
             self.notice = Some(if old.seconds_left() == 0 {
-                "二维码已过期，请重新生成。"
+                t(
+                    "QR code expired. Please generate a new one.",
+                    "二维码已过期，请重新生成。",
+                )
             } else {
-                "二维码已使用或已更新。"
+                t(
+                    "QR code was used or refreshed.",
+                    "二维码已使用或已更新。",
+                )
             });
         }
         if action == Action::Revoke {
-            self.notice = Some("已撤销全部授权。");
+            self.notice = Some(t("All authorizations revoked.", "已撤销全部授权。"));
         } else if action == Action::Token
             && let Some(token) = gateway.token.take()
         {
             cx.write_to_clipboard(ClipboardItem::new_string(token));
-            self.notice = Some("访问令牌已复制，请粘贴到手机的访问令牌框。");
+            self.notice = Some(t(
+                "Access token copied. Paste it into the token field on your phone.",
+                "访问令牌已复制，请粘贴到手机的访问令牌框。",
+            ));
         }
     }
 
     fn confirm_revoke(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let answer = window.prompt(
             PromptLevel::Warning,
-            "撤销全部移动端授权？",
-            Some("所有访问令牌和待用二维码将立即失效，已配对的手机需要重新扫码。"),
-            &["撤销全部授权", "取消"],
+            t("Revoke all mobile authorizations?", "撤销全部移动端授权？"),
+            Some(t(
+                "All access tokens and pending QR codes will be invalidated immediately. Paired phones will need to scan again.",
+                "所有访问令牌和待用二维码将立即失效，已配对的手机需要重新扫码。",
+            )),
+            &[t("Revoke All", "撤销全部授权"), t("Cancel", "取消")],
             cx,
         );
         cx.spawn(async move |this, cx| {
@@ -188,7 +210,7 @@ impl Render for MobilePage {
             .max_w(px(720.))
             .mx_auto()
             .gap_4()
-            .child(heading("移动端"));
+            .child(heading(t("Mobile", "移动端")));
         let card = || {
             col()
                 .px_4()
@@ -199,13 +221,17 @@ impl Render for MobilePage {
         };
         let Some(gateway) = &self.gateway else {
             let (status, detail) = if self.busy {
-                ("正在检查本机网关…", String::new())
+                (t("Checking local gateway…", "正在检查本机网关…"), String::new())
             } else if let Some(state) = cx.try_global::<crate::mobile_gateway::Status>() {
                 (state.title, state.detail.clone())
             } else {
                 (
-                    "本机网关未连接",
-                    "在数据目录配置 mobile-gateway.json 并重启即可连接。".into(),
+                    t("Local gateway disconnected", "本机网关未连接"),
+                    t(
+                        "Configure mobile-gateway.json in the data directory and restart to connect.",
+                        "在数据目录配置 mobile-gateway.json 并重启即可连接。",
+                    )
+                    .into(),
                 )
             };
             return page
@@ -215,7 +241,7 @@ impl Render for MobilePage {
                         detail,
                         Button::new("mobile-retry")
                             .outline()
-                            .label("重新检测")
+                            .label(t("Retry", "重新检测"))
                             .disabled(self.busy)
                             .on_click(cx.listener(|page, _, _, cx| page.run(Action::Status, cx))),
                         cx,
@@ -225,19 +251,26 @@ impl Render for MobilePage {
         };
         let online = gateway.online;
         let status = if online {
-            "云端已连接"
+            t("Cloud connected", "云端已连接")
         } else {
-            "正在连接云端…"
+            t("Connecting to cloud…", "正在连接云端…")
         };
         let label = if self.qr.is_some() {
-            "刷新二维码"
+            t("Refresh QR Code", "刷新二维码")
         } else {
-            "生成配对二维码"
+            t("Generate Pairing QR Code", "生成配对二维码")
+        };
+        let active_tokens_hint = if is_zh() {
+            format!("{} 个有效令牌 · 撤销前持续有效", gateway.active)
+        } else if gateway.active == 1 {
+            "1 active token · Valid until revoked".to_owned()
+        } else {
+            format!("{} active tokens · Valid until revoked", gateway.active)
         };
         page.child(
             card()
                 .child(option_row_with_hint(
-                    "工作台地址",
+                    t("Workbench URL", "工作台地址"),
                     gateway.origin.clone(),
                     row()
                         .gap_2()
@@ -255,9 +288,13 @@ impl Render for MobilePage {
                         .text_sm()
                         .border_t_1()
                         .border_color(cx.theme().border)
-                        .child(option_label("授权范围"))
+                        .child(option_label(t("Authorization scope", "授权范围")))
                         .child(hint(
-                            format!("{} · 可管理会话、调整模型与收发消息", gateway.workspace),
+                            tf!(
+                                "{} · Manage sessions, switch models, and send/receive messages",
+                                "{} · 可管理会话、调整模型与收发消息",
+                                gateway.workspace
+                            ),
                             cx,
                         )),
                 ),
@@ -270,12 +307,22 @@ impl Render for MobilePage {
                 .when(online, |c| {
                     c.when_some(self.qr.clone(), |c, qr| {
                         c.child(img(qr).size(px(224.))).child(hint(
-                            format!("单次有效，{} 秒后过期", gateway.seconds_left()),
+                            tf!(
+                                "Single-use, expires in {}s",
+                                "单次有效，{} 秒后过期",
+                                gateway.seconds_left()
+                            ),
                             cx,
                         ))
                     })
                 })
-                .child(hint("用手机 yi-code 或系统相机扫码配对", cx))
+                .child(hint(
+                    t(
+                        "Scan with the yi-code mobile app or system camera to pair",
+                        "用手机 yi-code 或系统相机扫码配对",
+                    ),
+                    cx,
+                ))
                 .child(
                     row()
                         .gap_2()
@@ -294,7 +341,7 @@ impl Render for MobilePage {
                         .child(
                             Button::new("mobile-token")
                                 .outline()
-                                .label("生成并复制令牌")
+                                .label(t("Generate & Copy Token", "生成并复制令牌"))
                                 .disabled(self.busy || !online)
                                 .on_click(
                                     cx.listener(|page, _, _, cx| page.run(Action::Token, cx)),
@@ -305,11 +352,11 @@ impl Render for MobilePage {
         )
         .child(
             card().child(option_row_with_hint(
-                "访问授权",
-                format!("{} 个有效令牌 · 撤销前持续有效", gateway.active),
+                t("Access authorizations", "访问授权"),
+                active_tokens_hint,
                 Button::new("mobile-revoke")
                     .outline()
-                    .label("撤销全部授权")
+                    .label(t("Revoke All", "撤销全部授权"))
                     .disabled(self.busy || (gateway.active == 0 && gateway.seconds_left() == 0))
                     .on_click(cx.listener(|page, _, w, cx| page.confirm_revoke(w, cx))),
                 cx,

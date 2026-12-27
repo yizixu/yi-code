@@ -7,6 +7,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
 };
+use yi_session::{i18n::t, tf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PiApiKind {
@@ -48,7 +49,7 @@ impl PiApiKind {
             "openai-responses" => "OpenAI Responses".into(),
             "anthropic-messages" => "Anthropic".into(),
             "google-generative-ai" => "Google Gemini".into(),
-            "" => "默认协议".into(),
+            "" => t("Default protocol", "默认协议").into(),
             other => other.to_owned(),
         }
     }
@@ -217,13 +218,13 @@ impl PiCustomProvider {
     pub(crate) fn api_key_summary(&self) -> &'static str {
         let trimmed = self.api_key.trim();
         if trimmed.is_empty() {
-            "未填 Key"
+            t("No key", "未填 Key")
         } else if trimmed.starts_with('$') {
-            "环境变量 Key"
+            t("Env var key", "环境变量 Key")
         } else if trimmed.starts_with('!') {
-            "命令获取 Key"
+            t("Command key", "命令获取 Key")
         } else {
-            "已配置 Key"
+            t("Key configured", "已配置 Key")
         }
     }
 }
@@ -236,7 +237,10 @@ pub(crate) struct FetchedModel {
 }
 
 pub(crate) fn models_json_path() -> Result<PathBuf> {
-    let dir = crate::providers::pi_agent_dir().context("无法确定 Pi 配置目录（~/.pi/agent）")?;
+    let dir = crate::providers::pi_agent_dir().context(t(
+        "Unable to determine Pi config directory (~/.pi/agent)",
+        "无法确定 Pi 配置目录（~/.pi/agent）",
+    ))?;
     Ok(dir.join("models.json"))
 }
 
@@ -249,12 +253,13 @@ pub(crate) fn load_providers_from(path: &Path) -> Result<Vec<PiCustomProvider>> 
     if !path.try_exists().unwrap_or(false) {
         return Ok(Vec::new());
     }
-    let text = fs::read_to_string(path).with_context(|| format!("读取 {} 失败", path.display()))?;
+    let text = fs::read_to_string(path)
+        .with_context(|| tf!("Failed to read {}", "读取 {} 失败", path.display()))?;
     if text.trim().is_empty() {
         return Ok(Vec::new());
     }
-    let root: Value =
-        serde_json::from_str(&text).with_context(|| format!("解析 {} 失败", path.display()))?;
+    let root: Value = serde_json::from_str(&text)
+        .with_context(|| tf!("Failed to parse {}", "解析 {} 失败", path.display()))?;
     let Some(providers) = root.get("providers").and_then(Value::as_object) else {
         return Ok(Vec::new());
     };
@@ -282,15 +287,24 @@ pub(crate) fn save_provider_to(
     provider.api = provider.api.trim().to_owned();
     provider.api_key = provider.api_key.trim().to_owned();
 
-    ensure!(!provider.name.is_empty(), "请填写中转站名称");
+    ensure!(
+        !provider.name.is_empty(),
+        t("Please enter a proxy name", "请填写中转站名称")
+    );
     ensure!(
         provider.name.chars().count() <= 64,
-        "中转站名称不能超过 64 个字符"
+        t("Proxy name cannot exceed 64 characters", "中转站名称不能超过 64 个字符")
     );
-    ensure!(!provider.base_url.is_empty(), "请填写接口地址（Base URL）");
+    ensure!(
+        !provider.base_url.is_empty(),
+        t("Please enter an endpoint URL (Base URL)", "请填写接口地址（Base URL）")
+    );
     ensure!(
         provider.base_url.starts_with("http://") || provider.base_url.starts_with("https://"),
-        "接口地址必须以 http:// 或 https:// 开头"
+        t(
+            "Endpoint URL must start with http:// or https://",
+            "接口地址必须以 http:// 或 https:// 开头",
+        )
     );
     if provider.api.is_empty() {
         provider.api = PiApiKind::OpenAiCompletions.as_str().to_owned();
@@ -306,13 +320,18 @@ pub(crate) fn save_provider_to(
     let providers_map = root
         .entry("providers".to_owned())
         .or_insert_with(|| Value::Object(Map::new()));
-    let providers = providers_map
-        .as_object_mut()
-        .context("models.json 中的 providers 字段不是对象")?;
+    let providers = providers_map.as_object_mut().context(t(
+        "The providers field in models.json is not an object",
+        "models.json 中的 providers 字段不是对象",
+    ))?;
 
     let renaming = original_name.is_some_and(|old| old != provider.name);
     if (original_name.is_none() || renaming) && providers.contains_key(&provider.name) {
-        bail!("已存在名为「{}」的中转站配置", provider.name);
+        bail!(tf!(
+            "A proxy named \"{}\" already exists",
+            "已存在名为「{}」的中转站配置",
+            provider.name
+        ));
     }
     if let Some(old) = original_name
         && old != provider.name
@@ -345,20 +364,28 @@ fn read_root_object(path: &Path) -> Result<Map<String, Value>> {
     if !path.try_exists().unwrap_or(false) {
         return Ok(Map::new());
     }
-    let text = fs::read_to_string(path).with_context(|| format!("读取 {} 失败", path.display()))?;
+    let text = fs::read_to_string(path)
+        .with_context(|| tf!("Failed to read {}", "读取 {} 失败", path.display()))?;
     if text.trim().is_empty() {
         return Ok(Map::new());
     }
-    let parsed: Value =
-        serde_json::from_str(&text).with_context(|| format!("解析 {} 失败", path.display()))?;
+    let parsed: Value = serde_json::from_str(&text)
+        .with_context(|| tf!("Failed to parse {}", "解析 {} 失败", path.display()))?;
     match parsed {
         Value::Object(map) => Ok(map),
-        _ => bail!("{} 的根节点不是 JSON 对象", path.display()),
+        _ => bail!(tf!(
+            "Root of {} is not a JSON object",
+            "{} 的根节点不是 JSON 对象",
+            path.display()
+        )),
     }
 }
 
 fn write_root_object(path: &Path, root: &Map<String, Value>) -> Result<()> {
-    let parent = path.parent().context("无法确定 models.json 所在目录")?;
+    let parent = path.parent().context(t(
+        "Unable to determine directory for models.json",
+        "无法确定 models.json 所在目录",
+    ))?;
     fs::create_dir_all(parent)?;
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
     serde_json::to_writer_pretty(file.as_file_mut(), &Value::Object(root.clone()))?;
@@ -366,7 +393,7 @@ fn write_root_object(path: &Path, root: &Map<String, Value>) -> Result<()> {
     file.as_file().sync_all()?;
     file.persist(path)
         .map_err(|err| err.error)
-        .with_context(|| format!("写入 {} 失败", path.display()))?;
+        .with_context(|| tf!("Failed to write {}", "写入 {} 失败", path.display()))?;
     Ok(())
 }
 
@@ -386,7 +413,10 @@ pub(crate) fn resolve_api_key_value(raw: &str) -> Result<String> {
         return Ok(format!("!{rest}"));
     }
     if trimmed.starts_with('!') {
-        bail!("当前不支持通过命令语法直接拉取模型，请手动添加模型 ID 或填写真实 Key / $环境变量");
+        bail!(t(
+            "Fetching models directly via command syntax is not supported. Add model IDs manually or enter a literal API key / $ENV_VAR",
+            "当前不支持通过命令语法直接拉取模型，请手动添加模型 ID 或填写真实 Key / $环境变量",
+        ));
     }
     if let Some(var_name) = trimmed
         .strip_prefix("${")
@@ -397,7 +427,12 @@ pub(crate) fn resolve_api_key_value(raw: &str) -> Result<String> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_')
     {
-        return std::env::var(var_name).with_context(|| format!("未找到环境变量 {var_name}"));
+        return std::env::var(var_name).with_context(|| {
+            tf!(
+                "Environment variable {var_name} not found",
+                "未找到环境变量 {var_name}"
+            )
+        });
     }
     Ok(trimmed.to_owned())
 }
@@ -406,9 +441,13 @@ pub(crate) fn candidate_models_urls(base_url: &str, api: &str) -> Result<Vec<Str
     let normalized = normalize_base_url(base_url);
     ensure!(
         normalized.starts_with("http://") || normalized.starts_with("https://"),
-        "接口地址必须以 http:// 或 https:// 开头"
+        t(
+            "Endpoint URL must start with http:// or https://",
+            "接口地址必须以 http:// 或 https:// 开头",
+        )
     );
-    let parsed = url::Url::parse(&normalized).context("接口地址格式无效")?;
+    let parsed = url::Url::parse(&normalized)
+        .context(t("Invalid endpoint URL format", "接口地址格式无效"))?;
     let path = parsed.path().trim_end_matches('/');
     let mut urls = Vec::new();
     let push_unique = |list: &mut Vec<String>, candidate: String| {
@@ -490,12 +529,15 @@ pub(crate) fn fetch_remote_models(
     let urls = candidate_models_urls(base_url, api)?;
     let api_key = resolve_api_key_value(raw_api_key)?;
     #[cfg(windows)]
-    let system = std::env::var_os("SystemRoot").context("找不到 SystemRoot")?;
+    let system = std::env::var_os("SystemRoot").context(t(
+        "SystemRoot environment variable not found",
+        "找不到 SystemRoot",
+    ))?;
     #[cfg(windows)]
     let curl = PathBuf::from(system).join("System32/curl.exe");
     #[cfg(target_os = "macos")]
     let curl = PathBuf::from("/usr/bin/curl");
-    ensure!(curl.is_file(), "找不到系统 curl");
+    ensure!(curl.is_file(), t("System curl not found", "找不到系统 curl"));
 
     let mut last_error: Option<anyhow::Error> = None;
     for url in urls {
@@ -518,17 +560,20 @@ pub(crate) fn fetch_remote_models(
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .context("无法启动系统 curl")?;
+            .context(t("Failed to launch system curl", "无法启动系统 curl"))?;
         if let Some(mut stdin) = child.stdin.take() {
             stdin.write_all(stdin_cfg.as_bytes())?;
         }
-        let output = child.wait_with_output().context("等待模型列表请求失败")?;
+        let output = child.wait_with_output().context(t(
+            "Failed while waiting for model list request",
+            "等待模型列表请求失败",
+        ))?;
         if !output.status.success() {
             let err = String::from_utf8_lossy(&output.stderr).trim().to_owned();
             last_error = Some(anyhow!(if err.is_empty() {
-                format!("请求 {url} 失败")
+                tf!("Request to {url} failed", "请求 {url} 失败")
             } else {
-                format!("请求 {url} 失败：{err}")
+                tf!("Request to {url} failed: {err}", "请求 {url} 失败：{err}")
             }));
             continue;
         }
@@ -537,9 +582,15 @@ pub(crate) fn fetch_remote_models(
         if !(200..300).contains(&status_code) {
             let excerpt = body.trim().chars().take(180).collect::<String>();
             last_error = Some(anyhow!(if excerpt.is_empty() {
-                format!("接口返回 HTTP {status_code}（{url}）")
+                tf!(
+                    "Endpoint returned HTTP {status_code} ({url})",
+                    "接口返回 HTTP {status_code}（{url}）"
+                )
             } else {
-                format!("接口返回 HTTP {status_code}：{excerpt}")
+                tf!(
+                    "Endpoint returned HTTP {status_code}: {excerpt}",
+                    "接口返回 HTTP {status_code}：{excerpt}"
+                )
             }));
             if status_code == 404 {
                 continue;
@@ -549,14 +600,22 @@ pub(crate) fn fetch_remote_models(
         match parse_models_response(body) {
             Ok(models) if !models.is_empty() => return Ok(models),
             Ok(_) => {
-                last_error = Some(anyhow!("接口返回成功，但模型列表为空（{url}）"));
+                last_error = Some(anyhow!(tf!(
+                    "Endpoint succeeded, but the model list is empty ({url})",
+                    "接口返回成功，但模型列表为空（{url}）"
+                )));
             }
             Err(err) => {
                 last_error = Some(err);
             }
         }
     }
-    Err(last_error.unwrap_or_else(|| anyhow!("无法从该地址拉取模型列表")))
+    Err(last_error.unwrap_or_else(|| {
+        anyhow!(t(
+            "Unable to fetch model list from this URL",
+            "无法从该地址拉取模型列表",
+        ))
+    }))
 }
 
 fn split_curl_status(raw: &str) -> (&str, u16) {
@@ -569,7 +628,8 @@ fn split_curl_status(raw: &str) -> (&str, u16) {
 }
 
 pub(crate) fn parse_models_response(body: &str) -> Result<Vec<FetchedModel>> {
-    let value: Value = serde_json::from_str(body).context("返回的不是合法 JSON")?;
+    let value: Value =
+        serde_json::from_str(body).context(t("Response is not valid JSON", "返回的不是合法 JSON"))?;
     let items = if let Some(arr) = value.get("data").and_then(Value::as_array) {
         arr.as_slice()
     } else if let Some(arr) = value.get("models").and_then(Value::as_array) {
@@ -577,7 +637,10 @@ pub(crate) fn parse_models_response(body: &str) -> Result<Vec<FetchedModel>> {
     } else if let Some(arr) = value.as_array() {
         arr.as_slice()
     } else {
-        bail!("未在响应中找到 data 或 models 列表");
+        bail!(t(
+            "No data or models list found in response",
+            "未在响应中找到 data 或 models 列表",
+        ));
     };
 
     let mut seen = HashSet::new();

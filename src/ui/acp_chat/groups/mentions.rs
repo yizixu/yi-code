@@ -1,4 +1,5 @@
 use super::{Group, PopupAction, PopupItem, Workspace, composer, history, notices};
+use crate::ui::{t, tf};
 use gpui::{
     Context, EntityInputHandler as _, Window,
     assets::IconName,
@@ -8,12 +9,33 @@ use std::ops::Range;
 
 fn broadcast(name: &str) -> bool {
     matches!(name, "全体" | "所有人" | "讨论")
+        || name.eq_ignore_ascii_case("all")
+        || name.eq_ignore_ascii_case("everyone")
+        || name.eq_ignore_ascii_case("discuss")
+}
+
+fn match_mention<'a>(group: &'a Group, body: &str) -> Option<&'a str> {
+    if let Some(name) = history::mention(group, body) {
+        return Some(name);
+    }
+    let rest = body.strip_prefix('@')?;
+    ["all", "everyone", "discuss"]
+        .into_iter()
+        .filter(|name| {
+            rest.get(..name.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(name))
+                && rest[name.len()..]
+                    .chars()
+                    .next()
+                    .is_none_or(char::is_whitespace)
+        })
+        .max_by_key(|name| name.len())
 }
 
 fn prefix<'a>(group: &'a Group, text: &str) -> impl Iterator<Item = (&'a str, Range<usize>)> {
     let mut rest = text.trim_start();
     std::iter::from_fn(move || {
-        let name = history::mention(group, rest)?;
+        let name = match_mention(group, rest)?;
         let start = text.len() - rest.len();
         let tail = &rest[1 + name.len()..];
         let end = text.len() - tail.len() + usize::from(tail.starts_with(' '));
@@ -75,19 +97,43 @@ pub(in crate::ui::acp_chat) fn mention_items(
         .map(|(name, _)| name)
         .collect::<Vec<_>>();
     let query = trigger.query.to_lowercase();
+    let all_label = t("all", "全体");
+    let discuss_label = t("discuss", "讨论");
     group
         .members
         .iter()
         .map(|m| {
-            let badge = (group.host.as_ref() == Some(&m.slug)).then_some("主持人");
-            (m.name.as_str(), "", IconName::Bot, badge)
+            let badge = (group.host.as_ref() == Some(&m.slug)).then(|| t("Host", "主持人"));
+            (m.name.as_str(), "", IconName::Bot, badge, &[][..])
         })
         .chain([
-            ("全体", "所有成员并行回复", IconName::MessageSquare, None),
-            ("讨论", "成员按顺序回复", IconName::MessageSquare, None),
+            (
+                all_label,
+                t("All members reply in parallel", "所有成员并行回复"),
+                IconName::MessageSquare,
+                None,
+                &["all", "everyone", "全体", "所有人"][..],
+            ),
+            (
+                discuss_label,
+                t("Members reply sequentially", "成员按顺序回复"),
+                IconName::MessageSquare,
+                None,
+                &["discuss", "讨论"][..],
+            ),
         ])
-        .filter(|(name, ..)| !selected.contains(name) && name.to_lowercase().contains(&query))
-        .map(|(name, detail, icon, badge)| PopupItem {
+        .filter(|(name, _, _, _, aliases)| {
+            let already_selected = selected.contains(name)
+                || aliases
+                    .iter()
+                    .any(|alias| selected.iter().any(|sel| sel.eq_ignore_ascii_case(alias)));
+            let matches_query = name.to_lowercase().contains(&query)
+                || aliases
+                    .iter()
+                    .any(|alias| alias.to_lowercase().contains(&query));
+            !already_selected && matches_query
+        })
+        .map(|(name, detail, icon, badge, _)| PopupItem {
             label: format!("@{name}"),
             detail: detail.into(),
             badge,
@@ -156,7 +202,7 @@ impl Workspace {
         if let Err(error) = result {
             self.push_notice(
                 notices::NoticeLevel::Error,
-                format!("点名失败：{error}"),
+                tf!("Mention failed: {error}", "点名失败：{error}"),
                 cx,
             );
         }
@@ -277,16 +323,22 @@ mod tests {
         workspace.read_with(cx, |ws, _| assert!(!ws.chats.popup.is_open()));
         cx.simulate_keystrokes("backspace backspace");
         choose(" @讨", "enter", cx);
-        assert_eq!(input.read_with(cx, |input, _| input.value()), "@讨论 核对 ");
+        assert_eq!(
+            input.read_with(cx, |input, _| input.value()),
+            "@discuss 核对 "
+        );
         choose("@全", "tab", cx);
-        assert_eq!(input.read_with(cx, |input, _| input.value()), "@全体 核对 ");
+        assert_eq!(input.read_with(cx, |input, _| input.value()), "@all 核对 ");
         cx.simulate_keystrokes("backspace home delete end");
         assert_eq!(input.read_with(cx, |input, _| input.value()), "核对");
         choose(" @秘", "tab", cx);
         assert_eq!(input.read_with(cx, |input, _| input.value()), "@秘书 核对 ");
         cx.simulate_keystrokes("home");
         choose("@讨", "enter", cx);
-        assert_eq!(input.read_with(cx, |input, _| input.value()), "@讨论 核对 ");
+        assert_eq!(
+            input.read_with(cx, |input, _| input.value()),
+            "@discuss 核对 "
+        );
         cx.simulate_keystrokes("ctrl-a");
         cx.simulate_input("@秘书@开");
         cx.run_until_parked();

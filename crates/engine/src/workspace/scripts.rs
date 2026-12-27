@@ -1,5 +1,6 @@
 use crate::{
     cli::Script,
+    i18n::t,
     store::{Library, ProjectScript},
 };
 use anyhow::{Context, Result};
@@ -25,9 +26,10 @@ fn resolve_project(
     sender: Option<&str>,
 ) -> Result<(usize, String, PathBuf)> {
     let pair = if let Some(id) = workspace {
-        library
-            .workspace_index(id)
-            .context("找不到指定项目工作区（脚本仅支持项目工作区）")?
+        library.workspace_index(id).context(t(
+            "Project workspace not found (scripts are only supported in project workspaces)",
+            "找不到指定项目工作区（脚本仅支持项目工作区）",
+        ))?
     } else if let Some(slug) = sender
         && let Some((p, w)) = library
             .projects
@@ -50,7 +52,13 @@ fn resolve_project(
     {
         (p, w)
     } else {
-        anyhow::bail!("请先选中项目工作区或通过 --workspace 指定项目工作区 ID");
+        anyhow::bail!(
+            "{}",
+            t(
+                "Please select a project workspace or specify a project workspace ID with --workspace",
+                "请先选中项目工作区或通过 --workspace 指定项目工作区 ID"
+            )
+        );
     };
     let project = &library.projects[pair.0];
     let ws = &project.workspaces[pair.1];
@@ -76,7 +84,7 @@ pub fn script(library: &Library, action: Script, sender: Option<&str>) -> Result
     let find = |name: &str| {
         project
             .find_script(name)
-            .with_context(|| format!("找不到脚本「{name}」"))
+            .with_context(|| crate::tf!("Script \"{name}\" not found", "找不到脚本「{name}」"))
     };
     let mut item = match action {
         Script::List { .. } => {

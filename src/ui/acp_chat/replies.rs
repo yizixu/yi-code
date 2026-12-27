@@ -1,12 +1,15 @@
 use super::{Entry, ReplyOutcome, RoleInChat};
+use crate::ui::t;
 
 pub(super) fn interrupt_label(outcome: &ReplyOutcome) -> &'static str {
     match outcome {
-        ReplyOutcome::Cancelled => "本轮已取消",
-        ReplyOutcome::NetworkInterrupted(_) => "网络中断，结果待核对",
-        ReplyOutcome::Disconnected(_) => "连接已断开，结果待核对",
-        ReplyOutcome::Failed(_) => "请求失败，结果待核对",
-        ReplyOutcome::Completed => "已中断",
+        ReplyOutcome::Cancelled => t("Turn cancelled", "本轮已取消"),
+        ReplyOutcome::NetworkInterrupted(_) => {
+            t("Network interrupted, check result", "网络中断，结果待核对")
+        }
+        ReplyOutcome::Disconnected(_) => t("Disconnected, check result", "连接已断开，结果待核对"),
+        ReplyOutcome::Failed(_) => t("Request failed, check result", "请求失败，结果待核对"),
+        ReplyOutcome::Completed => t("Interrupted", "已中断"),
     }
 }
 

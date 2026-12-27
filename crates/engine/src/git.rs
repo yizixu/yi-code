@@ -1,4 +1,7 @@
-use crate::command::{command, executable, run, text};
+use crate::{
+    command::{command, executable, run, text},
+    i18n::t,
+};
 use anyhow::{Context, Result, ensure};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -69,7 +72,11 @@ pub fn remove_worktree(project: &Path, dir: &Path, branch: Option<&str>) -> Resu
     if dir.is_dir() {
         ensure!(
             changes(dir)?.is_empty(),
-            "工作树存在未提交改动，已取消自动清理"
+            "{}",
+            t(
+                "Worktree has uncommitted changes; automatic cleanup cancelled",
+                "工作树存在未提交改动，已取消自动清理"
+            )
         );
     }
     run(
@@ -144,9 +151,9 @@ pub enum Area {
 impl Area {
     pub fn title(self) -> &'static str {
         match self {
-            Self::Staged => "已暂存",
-            Self::Working => "未暂存",
-            Self::Untracked => "未跟踪",
+            Self::Staged => t("Staged", "已暂存"),
+            Self::Working => t("Unstaged", "未暂存"),
+            Self::Untracked => t("Untracked", "未跟踪"),
         }
     }
 }
@@ -171,7 +178,11 @@ pub fn changes(dir: &Path) -> Result<Vec<Change>> {
     )?;
     let mut files = Vec::new();
     for row in bytes.split(|c| *c == 0).filter(|s| !s.is_empty()) {
-        ensure!(row.len() >= 4 && row[2] == b' ', "Git 状态行无效");
+        ensure!(
+            row.len() >= 4 && row[2] == b' ',
+            "{}",
+            t("Invalid Git status line", "Git 状态行无效")
+        );
         let path = std::str::from_utf8(&row[3..])?;
         let mut push = |area, status: u8| {
             files.push(Change {
@@ -303,11 +314,20 @@ pub fn diff(dir: &Path, file: &Change) -> Result<String> {
 
 pub const DIFF_LIMIT_NOTICE: &str = "… 已显示前 800 行";
 
+pub fn diff_limit_notice() -> &'static str {
+    t("… Showing first 800 lines", DIFF_LIMIT_NOTICE)
+}
+
 fn untracked_diff(dir: &Path, path: &str) -> Result<String> {
     use std::io::Read;
     let full = dir.join(path);
-    let mut file = std::fs::File::open(&full)
-        .with_context(|| format!("无法读取未跟踪文件 {}", full.display()))?;
+    let mut file = std::fs::File::open(&full).with_context(|| {
+        crate::tf!(
+            "Failed to read untracked file {}",
+            "无法读取未跟踪文件 {}",
+            full.display()
+        )
+    })?;
     const MAX_BYTES: usize = 256 * 1024;
     let mut buf = Vec::new();
     file.by_ref()
@@ -338,14 +358,21 @@ fn untracked_diff(dir: &Path, path: &str) -> Result<String> {
         out.push('\n');
     }
     if truncated_lines {
-        out.push_str(DIFF_LIMIT_NOTICE);
+        out.push_str(diff_limit_notice());
         out.push('\n');
     }
     Ok(out)
 }
 
 pub fn toggle_stage(dir: &Path, file: &Change) -> Result<()> {
-    ensure!(changes(dir)?.contains(file), "文件状态已变化，请重新选择");
+    ensure!(
+        changes(dir)?.contains(file),
+        "{}",
+        t(
+            "File status has changed, please select again",
+            "文件状态已变化，请重新选择"
+        )
+    );
     if file.area == Area::Staged {
         unstage_files(dir, std::slice::from_ref(&file.path))
     } else {
@@ -381,9 +408,21 @@ pub fn unstage_files(dir: &Path, paths: &[String]) -> Result<()> {
 
 fn check_discard_parent(dir: &Path) -> Result<()> {
     match fs::symlink_metadata(dir.join(".git")) {
-        Ok(_) => anyhow::bail!("不能丢弃嵌套 Git 仓库中的文件 {}", dir.display()),
+        Ok(_) => anyhow::bail!(
+            "{}",
+            crate::tf!(
+                "Cannot discard files inside a nested Git repository {}",
+                "不能丢弃嵌套 Git 仓库中的文件 {}",
+                dir.display()
+            )
+        ),
         Err(error) if error.kind() == ErrorKind::NotFound => {}
-        Err(error) => return Err(error).context("无法检查嵌套 Git 仓库"),
+        Err(error) => {
+            return Err(error).context(t(
+                "Failed to check for nested Git repository",
+                "无法检查嵌套 Git 仓库",
+            ));
+        }
     }
     // Git status can list files inside a bare repository individually.
     if dir.join("HEAD").try_exists()? {
@@ -394,8 +433,12 @@ fn check_discard_parent(dir: &Path) -> Result<()> {
         )?;
         ensure!(
             git_dir.is_empty(),
-            "不能丢弃嵌套 Git 仓库中的文件 {}",
-            dir.display()
+            "{}",
+            crate::tf!(
+                "Cannot discard files inside a nested Git repository {}",
+                "不能丢弃嵌套 Git 仓库中的文件 {}",
+                dir.display()
+            )
         );
     }
     Ok(())
@@ -415,7 +458,11 @@ fn discard_target(base: &Path, file: &Change) -> Result<PathBuf> {
             && path
                 .split('/')
                 .all(|part| !matches!(part, "" | "." | "..") && !part.eq_ignore_ascii_case(".git")),
-        "不能丢弃目录或无效路径 {path}"
+        "{}",
+        crate::tf!(
+            "Cannot discard directory or invalid path {path}",
+            "不能丢弃目录或无效路径 {path}"
+        )
     );
     let mut target = base.to_path_buf();
     let mut parts = path.split('/').peekable();
@@ -426,17 +473,36 @@ fn discard_target(base: &Path, file: &Change) -> Result<PathBuf> {
             Err(error) if error.kind() == ErrorKind::NotFound && file.area == Area::Working => {
                 return Ok(base.join(path));
             }
-            Err(error) => return Err(error).with_context(|| format!("无法检查文件 {path}")),
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    crate::tf!("Failed to inspect file {path}", "无法检查文件 {path}")
+                });
+            }
         };
         ensure!(
             plain_file(&metadata),
-            "不能丢弃重解析链接或经由链接访问的文件 {path}"
+            "{}",
+            crate::tf!(
+                "Cannot discard a symlink/reparse point or a file accessed through one: {path}",
+                "不能丢弃重解析链接或经由链接访问的文件 {path}"
+            )
         );
         if parts.peek().is_some() {
-            ensure!(metadata.is_dir(), "文件的上级路径不是目录 {path}");
+            ensure!(
+                metadata.is_dir(),
+                "{}",
+                crate::tf!(
+                    "Parent path is not a directory: {path}",
+                    "文件的上级路径不是目录 {path}"
+                )
+            );
             check_discard_parent(&target)?;
         } else {
-            ensure!(metadata.is_file(), "只能丢弃普通文件 {path}");
+            ensure!(
+                metadata.is_file(),
+                "{}",
+                crate::tf!("Can only discard regular files: {path}", "只能丢弃普通文件 {path}")
+            );
         }
     }
     Ok(target)
@@ -448,16 +514,29 @@ pub fn discard_files(dir: &Path, files: &[Change]) -> Result<()> {
     }
     let current = changes(dir)?;
     let root = root(dir)?;
-    let base = root.canonicalize().context("工作区目录不存在")?;
+    let base = root
+        .canonicalize()
+        .context(t("Workspace directory does not exist", "工作区目录不存在"))?;
     let mut working = Vec::new();
     let mut untracked = Vec::new();
     let mut seen = HashSet::new();
     for file in files {
-        ensure!(file.area != Area::Staged, "请先取消暂存再丢弃改动");
+        ensure!(
+            file.area != Area::Staged,
+            "{}",
+            t(
+                "Please unstage before discarding changes",
+                "请先取消暂存再丢弃改动"
+            )
+        );
         ensure!(
             current.contains(file),
-            "文件状态已变化（{}），请重新选择",
-            file.path
+            "{}",
+            crate::tf!(
+                "File status has changed ({}), please select again",
+                "文件状态已变化（{}），请重新选择",
+                file.path
+            )
         );
         discard_target(&base, file)?;
         if !seen.insert(&file.path) {
@@ -479,11 +558,17 @@ pub fn discard_files(dir: &Path, files: &[Change]) -> Result<()> {
             &[0],
         )?;
         for entry in std::str::from_utf8(&entries)?.split_terminator('\0') {
-            let (mode, path) = entry.split_once('\t').context("暂存区记录无效")?;
+            let (mode, path) = entry
+                .split_once('\t')
+                .context(t("Invalid staged index entry", "暂存区记录无效"))?;
             ensure!(
                 (mode.starts_with("100644 ") || mode.starts_with("100755 "))
                     && mode.ends_with(" 0"),
-                "只能还原暂存区的普通文件 {path}"
+                "{}",
+                crate::tf!(
+                    "Can only restore regular files from the index: {path}",
+                    "只能还原暂存区的普通文件 {path}"
+                )
             );
         }
         run(
@@ -494,7 +579,13 @@ pub fn discard_files(dir: &Path, files: &[Change]) -> Result<()> {
     }
     for file in untracked {
         let target = discard_target(&base, file)?;
-        fs::remove_file(target).with_context(|| format!("无法删除未跟踪文件 {}", file.path))?;
+        fs::remove_file(target).with_context(|| {
+            crate::tf!(
+                "Failed to delete untracked file {}",
+                "无法删除未跟踪文件 {}",
+                file.path
+            )
+        })?;
     }
     Ok(())
 }
@@ -622,16 +713,27 @@ fn format_checkout_error(target: &str, err: anyhow::Error) -> anyhow::Error {
         || lower.contains("local changes to the following files")
     {
         anyhow::anyhow!(
-            "无法切换到分支 {target}：本地存在未提交变更或冲突文件，已保留当前改动。请先提交、暂存或处理变更后再切换。\n{detail}"
+            "{}",
+            crate::tf!(
+                "Cannot switch to branch {target}: uncommitted local changes or conflicting files exist, so current changes were preserved. Please commit, stash, or resolve them before switching.\n{detail}",
+                "无法切换到分支 {target}：本地存在未提交变更或冲突文件，已保留当前改动。请先提交、暂存或处理变更后再切换。\n{detail}"
+            )
         )
     } else {
-        err.context(format!("切换到分支 {target} 失败"))
+        err.context(crate::tf!(
+            "Failed to switch to branch {target}",
+            "切换到分支 {target} 失败"
+        ))
     }
 }
 
 pub fn checkout_branch(dir: &Path, branch: &str, create: bool) -> Result<()> {
     let branch = branch.trim();
-    ensure!(!branch.is_empty(), "请输入分支名称");
+    ensure!(
+        !branch.is_empty(),
+        "{}",
+        t("Please enter a branch name", "请输入分支名称")
+    );
     let mut cmd = git(dir)?;
     if create {
         cmd.args(["checkout", "-b", branch]);
@@ -644,16 +746,28 @@ pub fn checkout_branch(dir: &Path, branch: &str, create: bool) -> Result<()> {
 
 pub fn checkout_remote_branch(dir: &Path, remote_branch: &str) -> Result<String> {
     let remote_branch = remote_branch.trim();
-    ensure!(!remote_branch.is_empty(), "请选择远程分支");
+    ensure!(
+        !remote_branch.is_empty(),
+        "{}",
+        t("Please select a remote branch", "请选择远程分支")
+    );
     let remotes = remote_names(dir);
-    let parsed = parse_remote_branch(remote_branch, &remotes)
-        .with_context(|| format!("无效的远程分支名称：{remote_branch}"))?;
+    let parsed = parse_remote_branch(remote_branch, &remotes).with_context(|| {
+        crate::tf!(
+            "Invalid remote branch name: {remote_branch}",
+            "无效的远程分支名称：{remote_branch}"
+        )
+    })?;
     let full_ref = format!("refs/remotes/{}", parsed.full_name);
     let exists = read(dir, ["show-ref", "--verify", "--quiet", &full_ref]).is_ok();
     ensure!(
         exists,
-        "远程分支 {} 不存在，请先刷新远端信息",
-        parsed.full_name
+        "{}",
+        crate::tf!(
+            "Remote branch {} does not exist; please fetch from remote first",
+            "远程分支 {} 不存在，请先刷新远端信息",
+            parsed.full_name
+        )
     );
 
     let local_ref = format!("refs/heads/{}", parsed.name);
@@ -670,9 +784,13 @@ pub fn checkout_remote_branch(dir: &Path, remote_branch: &str) -> Result<String>
             return Ok(parsed.name);
         }
         anyhow::bail!(
-            "本地已存在同名分支 {}，请先切换该本地分支或处理重名后再检出 {}",
-            parsed.name,
-            parsed.full_name
+            "{}",
+            crate::tf!(
+                "A local branch named {} already exists; please switch to it or resolve the name conflict before checking out {}",
+                "本地已存在同名分支 {}，请先切换该本地分支或处理重名后再检出 {}",
+                parsed.name,
+                parsed.full_name
+            )
         );
     }
 
@@ -975,11 +1093,22 @@ pub fn undo_last_commit(dir: &Path) -> Result<UndoneCommit> {
         None,
         &[0, 1],
     )?);
-    ensure!(!head_oid.is_empty(), "当前分支还没有可撤销的提交");
+    ensure!(
+        !head_oid.is_empty(),
+        "{}",
+        t(
+            "Current branch has no commits to undo",
+            "当前分支还没有可撤销的提交"
+        )
+    );
     let sync = sync_status(dir);
     ensure!(
         head_is_unpushed_with_sync(dir, &sync),
-        "最新提交已推送到远端，无法撤销"
+        "{}",
+        t(
+            "Latest commit has already been pushed to remote and cannot be undone",
+            "最新提交已推送到远端，无法撤销"
+        )
     );
     let commit_summary = summary(dir, "HEAD")?;
     let message = read(
@@ -1001,7 +1130,14 @@ pub fn undo_last_commit(dir: &Path) -> Result<UndoneCommit> {
             None,
             &[0, 1],
         )?);
-        ensure!(!symbolic.is_empty(), "分离头指针的根提交无法撤销");
+        ensure!(
+            !symbolic.is_empty(),
+            "{}",
+            t(
+                "Cannot undo root commit in detached HEAD state",
+                "分离头指针的根提交无法撤销"
+            )
+        );
         run(
             git(dir)?.args(["update-ref", "-d", "HEAD", &head_oid]),
             None,
@@ -1031,7 +1167,7 @@ pub fn fetch(dir: &Path) -> Result<String> {
         .rev()
         .find(|line| !line.trim().is_empty())
         .map(|line| line.trim().to_owned())
-        .unwrap_or_else(|| "远端信息已更新".into()))
+        .unwrap_or_else(|| t("Remote info updated", "远端信息已更新").into()))
 }
 
 pub fn pull(dir: &Path) -> Result<String> {
@@ -1041,7 +1177,7 @@ pub fn pull(dir: &Path) -> Result<String> {
         .rev()
         .find(|line| !line.trim().is_empty())
         .map(|line| line.trim().to_owned())
-        .unwrap_or_else(|| "拉取完成".into()))
+        .unwrap_or_else(|| t("Pull complete", "拉取完成").into()))
 }
 
 pub fn push(dir: &Path) -> Result<String> {
@@ -1051,7 +1187,7 @@ pub fn push(dir: &Path) -> Result<String> {
         .rev()
         .find(|line| !line.trim().is_empty())
         .map(|line| line.trim().to_owned())
-        .unwrap_or_else(|| "推送完成".into()))
+        .unwrap_or_else(|| t("Push complete", "推送完成").into()))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1103,14 +1239,24 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
         return text.to_owned();
     }
     let mut out: String = text.chars().take(max_chars).collect();
-    out.push_str("\n…（差异过长，已截断）");
+    out.push_str(t(
+        "\n… (diff too long, truncated)",
+        "\n…（差异过长，已截断）",
+    ));
     out
 }
 
 pub fn commit_context(dir: &Path) -> Result<CommitContext> {
     const MAX_DIFF_CHARS: usize = 16_000;
     let all = changes(dir)?;
-    ensure!(!all.is_empty(), "当前工作区没有可生成提交说明的变更");
+    ensure!(
+        !all.is_empty(),
+        "{}",
+        t(
+            "No changes in the current workspace to generate a commit message",
+            "当前工作区没有可生成提交说明的变更"
+        )
+    );
     let has_staged = all.iter().any(|c| c.area == Area::Staged);
     let branch = branch(dir).unwrap_or_default();
     let recent_subjects = recent_commits(dir, 5)
@@ -1125,7 +1271,7 @@ pub fn commit_context(dir: &Path) -> Result<CommitContext> {
             None,
             &[0],
         )?);
-        ("已暂存变更", stat, diff)
+        (t("Staged changes", "已暂存变更"), stat, diff)
     } else {
         let stat = read(dir, ["status", "--short"]).unwrap_or_default();
         let mut diff = text(run(
@@ -1141,7 +1287,7 @@ pub fn commit_context(dir: &Path) -> Result<CommitContext> {
                 diff.push_str(&extra);
             }
         }
-        ("工作区变更", stat, diff)
+        (t("Working tree changes", "工作区变更"), stat, diff)
     };
     Ok(CommitContext {
         scope_label,
@@ -1189,7 +1335,14 @@ pub fn review(dir: &Path) -> Result<Review> {
         .split_terminator('\0')
         .map(str::to_owned)
         .collect();
-    ensure!(!files.is_empty(), "没有已暂存的改动，请先暂存文件");
+    ensure!(
+        !files.is_empty(),
+        "{}",
+        t(
+            "No staged changes; please stage files first",
+            "没有已暂存的改动，请先暂存文件"
+        )
+    );
     Ok(Review {
         dir: dir.into(),
         branch,
@@ -1230,9 +1383,20 @@ pub fn head_summary(dir: &Path) -> Result<String> {
 }
 
 pub fn commit(reviewed: &Review, message: &str) -> Result<String> {
-    ensure!(!message.trim().is_empty(), "请输入提交说明");
+    ensure!(
+        !message.trim().is_empty(),
+        "{}",
+        t("Please enter a commit message", "请输入提交说明")
+    );
     let dir = &reviewed.dir;
-    ensure!(review(dir)? == *reviewed, "暂存区或分支已变化，请重新核对");
+    ensure!(
+        review(dir)? == *reviewed,
+        "{}",
+        t(
+            "Staged changes or branch have changed, please review again",
+            "暂存区或分支已变化，请重新核对"
+        )
+    );
     // Git invokes the guard with the candidate commit while holding its ref locks.
     // It composes with both repository hooks and hooks from Git configuration.
     let receipt = tempfile::NamedTempFile::new()?;
@@ -1256,11 +1420,18 @@ pub fn commit(reviewed: &Review, message: &str) -> Result<String> {
             None,
             &[0],
         )
-        .context("提交核对需要支持配置式 hook 的 Git 2.55 或更新版")?,
+        .context(t(
+            "Commit verification requires Git 2.55 or newer with config-based hooks",
+            "提交核对需要支持配置式 hook 的 Git 2.55 或更新版",
+        ))?,
     );
     ensure!(
         hooks.lines().any(|line| line == "yi-code-review"),
-        "Git 已禁用提交核对 hook，请检查 reference-transaction 配置"
+        "{}",
+        t(
+            "Git has disabled the commit verification hook; please check reference-transaction configuration",
+            "Git 已禁用提交核对 hook，请检查 reference-transaction 配置"
+        )
     );
     cmd.env("YI_REVIEW_BRANCH", &reviewed.branch)
         .env("YI_REVIEW_HEAD", &reviewed.head)
@@ -1279,10 +1450,13 @@ pub fn check_worktree(path: &Path) -> Result<()> {
     let real = root(path)?;
     ensure!(
         real.canonicalize()?
-            == path
-                .canonicalize()
-                .with_context(|| format!("找不到工作树 {}", path.display()))?,
-        "工作树目录已移动"
+            == path.canonicalize().with_context(|| crate::tf!(
+                "Worktree not found: {}",
+                "找不到工作树 {}",
+                path.display()
+            ))?,
+        "{}",
+        t("Worktree directory has moved", "工作树目录已移动")
     );
     Ok(())
 }
@@ -1507,7 +1681,10 @@ mod tests {
         )?;
         let linked = changed(&dir, "linked/data.txt", Area::Working)?;
         let error = discard(&dir, &linked).unwrap_err();
-        assert!(error.to_string().contains("重解析链接"), "{error}");
+        assert!(
+            error.to_string().contains("symlink/reparse point"),
+            "{error}"
+        );
         assert_eq!(
             fs::read_to_string(outside.join("data.txt"))?,
             "outside target"
@@ -1529,7 +1706,10 @@ mod tests {
         )?;
         let linked = changed(&dir, "missing-link", Area::Working)?;
         let error = discard(&dir, &linked).unwrap_err();
-        assert!(error.to_string().contains("暂存区的普通文件"), "{error}");
+        assert!(
+            error.to_string().contains("regular files from the index"),
+            "{error}"
+        );
         assert!(!dir.join("missing-link").exists());
         Ok(())
     }
@@ -1562,7 +1742,12 @@ mod tests {
             );
             stage_all(dir)?;
             unstage_all(dir)?;
-            assert!(review(dir).unwrap_err().to_string().contains("没有已暂存"));
+            assert!(
+                review(dir)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("No staged changes")
+            );
 
             stage_files(dir, std::slice::from_ref(&a))?;
             let reviewed = review(dir)?;
@@ -1729,7 +1914,9 @@ mod tests {
         fs::write(local.join("shared.txt"), "uncommitted local edit\n")?;
         let conflict_err = checkout_remote_branch(&local, "origin/fyjl-scene4.6").unwrap_err();
         assert!(
-            conflict_err.to_string().contains("未提交变更或冲突文件"),
+            conflict_err
+                .to_string()
+                .contains("uncommitted local changes or conflicting files"),
             "unexpected conflict error: {conflict_err:#}"
         );
         assert_eq!(branch(&local)?, "main");
@@ -1776,7 +1963,7 @@ mod tests {
         )?;
         let dup_err = checkout_remote_branch(&local, "origin/feature/nested").unwrap_err();
         assert!(
-            dup_err.to_string().contains("本地已存在同名分支"),
+            dup_err.to_string().contains("already exists"),
             "unexpected dup error: {dup_err:#}"
         );
         assert_eq!(branch(&local)?, "fyjl-scene4.6");
@@ -1784,7 +1971,7 @@ mod tests {
         // Non-existent remote branch fails clearly.
         let missing_err = checkout_remote_branch(&local, "origin/does-not-exist").unwrap_err();
         assert!(
-            missing_err.to_string().contains("不存在"),
+            missing_err.to_string().contains("does not exist"),
             "unexpected missing error: {missing_err:#}"
         );
         Ok(())
@@ -2061,7 +2248,7 @@ mod tests {
         assert!(!can_undo_commit(&local));
         let pushed_err = undo_last_commit(&local).unwrap_err();
         assert!(
-            pushed_err.to_string().contains("已推送"),
+            pushed_err.to_string().contains("already been pushed"),
             "unexpected error: {pushed_err:#}"
         );
 

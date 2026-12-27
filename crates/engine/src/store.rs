@@ -1,4 +1,4 @@
-use crate::{acp::SavedSession, agent::Agent, command, git};
+use crate::{acp::SavedSession, agent::Agent, command, git, i18n::t};
 use agent_client_protocol::v1::schema::{SessionConfigId, SessionConfigValueId};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -266,17 +266,29 @@ impl ProjectScript {
         let name = self.name.trim();
         ensure!(
             !name.is_empty() && name.chars().count() <= 60,
-            "脚本名称需要 1 至 60 个字符"
+            "{}",
+            t(
+                "Script name must be 1 to 60 characters",
+                "脚本名称需要 1 至 60 个字符"
+            )
         );
         let command = self.command.trim();
         ensure!(
             !command.is_empty() && command.chars().count() <= 4000,
-            "脚本命令不能为空且不超过 4000 个字符"
+            "{}",
+            t(
+                "Script command cannot be empty and must be at most 4000 characters",
+                "脚本命令不能为空且不超过 4000 个字符"
+            )
         );
         let description = self.description.trim();
         ensure!(
             description.chars().count() <= 200,
-            "脚本说明不能超过 200 个字符"
+            "{}",
+            t(
+                "Script description must be at most 200 characters",
+                "脚本说明不能超过 200 个字符"
+            )
         );
         self.name = name.to_owned();
         self.command = command.to_owned();
@@ -306,7 +318,7 @@ impl Project {
 
     pub fn name(&self) -> String {
         if self.scratch {
-            return "对话".into();
+            return t("Chats", "对话").into();
         }
         if let Some(custom) = self
             .name
@@ -353,13 +365,21 @@ impl Project {
     fn validate_workspace_name(&self, name: &str, editing: Option<&str>) -> Result<()> {
         ensure!(
             !name.is_empty() && name.chars().count() <= 80,
-            "工作区名称需要 1 至 80 个字符"
+            "{}",
+            t(
+                "Workspace name must be 1 to 80 characters",
+                "工作区名称需要 1 至 80 个字符"
+            )
         );
         ensure!(
             !self.workspaces.iter().any(|workspace| {
                 editing != Some(workspace.id.as_str()) && workspace.name.eq_ignore_ascii_case(name)
             }),
-            "项目里已有同名工作区"
+            "{}",
+            t(
+                "A workspace with this name already exists in the project",
+                "项目里已有同名工作区"
+            )
         );
         Ok(())
     }
@@ -368,7 +388,11 @@ impl Project {
 fn validate_project_name(name: &str) -> Result<()> {
     ensure!(
         !name.is_empty() && name.chars().count() <= 80,
-        "项目名称需要 1 至 80 个字符"
+        "{}",
+        t(
+            "Project name must be 1 to 80 characters",
+            "项目名称需要 1 至 80 个字符"
+        )
     );
     Ok(())
 }
@@ -536,17 +560,19 @@ impl Library {
             .flat_map(|p| &mut p.workspaces)
             .flat_map(|w| &mut w.sessions)
             .find(|s| s.slug == slug && !s.archived)
-            .context("会话已变化")
+            .context(t("Chat has changed", "会话已变化"))
     }
 
     pub fn reorder_project(&mut self, from: usize, to: usize) -> Result<bool> {
         ensure!(
             from < self.projects.len() && to < self.projects.len(),
-            "项目已变化"
+            "{}",
+            t("Project has changed", "项目已变化")
         );
         ensure!(
             !self.projects[from].scratch && !self.projects[to].scratch,
-            "不能移动默认对话分组"
+            "{}",
+            t("Cannot move the default Chats group", "不能移动默认对话分组")
         );
         if !move_vec_item(&mut self.projects, from, to) {
             return Ok(false);
@@ -560,10 +586,11 @@ impl Library {
             .projects
             .get_mut(project)
             .filter(|p| !p.scratch)
-            .context("项目已变化")?;
+            .context(t("Project has changed", "项目已变化"))?;
         ensure!(
             from < p.workspaces.len() && to < p.workspaces.len(),
-            "工作区已变化"
+            "{}",
+            t("Workspace has changed", "工作区已变化")
         );
         if !move_vec_item(&mut p.workspaces, from, to) {
             return Ok(false);
@@ -583,18 +610,18 @@ impl Library {
         }
         let (p, w) = self
             .find_workspace_index(workspace_id, true)
-            .context("工作区已移除")?;
+            .context(t("Workspace has been removed", "工作区已移除"))?;
         let workspace = &mut self.projects[p].workspaces[w];
         let from = workspace
             .sessions
             .iter()
             .position(|s| s.slug == from_slug && s.is_open_tab())
-            .context("会话已变化")?;
+            .context(t("Chat has changed", "会话已变化"))?;
         let to = workspace
             .sessions
             .iter()
             .position(|s| s.slug == to_slug && s.is_open_tab())
-            .context("会话已变化")?;
+            .context(t("Chat has changed", "会话已变化"))?;
         if !move_vec_item(&mut workspace.sessions, from, to) {
             return Ok(false);
         }
@@ -610,12 +637,12 @@ impl Library {
             .global_bots
             .iter()
             .position(|bot| bot.id == from_id)
-            .context("全局 Bot 已移除")?;
+            .context(t("Global Bot has been removed", "全局 Bot 已移除"))?;
         let to = self
             .global_bots
             .iter()
             .position(|bot| bot.id == to_id)
-            .context("全局 Bot 已移除")?;
+            .context(t("Global Bot has been removed", "全局 Bot 已移除"))?;
         Ok(move_vec_item(&mut self.global_bots, from, to))
     }
 
@@ -627,7 +654,7 @@ impl Library {
                 }
             }
         }
-        anyhow::bail!("会话已移除")
+        anyhow::bail!("{}", t("Chat has been removed", "会话已移除"))
     }
 }
 
@@ -656,14 +683,17 @@ impl Store {
             .create(true)
             .truncate(false)
             .open(root.join("workspace.lock"))?;
-        lock.try_lock()
-            .context("此数据目录已被另一个 yi-code 窗口使用")?;
+        lock.try_lock().context(t(
+            "This data directory is already in use by another yi-code window",
+            "此数据目录已被另一个 yi-code 窗口使用",
+        ))?;
         let lock = WorkspaceLock(lock);
         let dir = root.join("library");
         fs::create_dir_all(&dir)?;
         let path = dir.join("workspace.json");
         let mut library: Library = if path.try_exists()? {
-            command::read_json(&path).context("无法读取工作区状态")?
+            command::read_json(&path)
+                .context(t("Failed to read workspace state", "无法读取工作区状态"))?
         } else {
             let scratch = dir.join("scratch");
             fs::create_dir_all(&scratch)?;
@@ -672,7 +702,11 @@ impl Store {
                     scratch: true,
                     name: None,
                     dir: scratch,
-                    workspaces: vec![WorkArea::new("对话".into(), "scratch".into(), None)],
+                    workspaces: vec![WorkArea::new(
+                        t("Chats", "对话").into(),
+                        "scratch".into(),
+                        None,
+                    )],
                     selected: Some(0),
                     scripts: Vec::new(),
                 }],
@@ -740,7 +774,7 @@ impl Store {
         }
         persisted.clear_stale_scheduled_selection();
         save_json_with_sync(&self.dir, "workspace.json", &persisted, sync)
-            .context("无法保存工作区状态")?;
+            .context(t("Failed to save workspace state", "无法保存工作区状态"))?;
         self.library = library;
         Ok(())
     }
@@ -767,8 +801,12 @@ impl Store {
     pub fn add_with_name(&mut self, path: &Path, name: Option<String>) -> Result<()> {
         ensure!(
             path.is_dir(),
-            "项目目录不存在或不是文件夹：{}",
-            path.display()
+            "{}",
+            crate::tf!(
+                "Project directory does not exist or is not a folder: {}",
+                "项目目录不存在或不是文件夹：{}",
+                path.display()
+            )
         );
         let custom_name = match name.as_deref().map(str::trim) {
             Some(trimmed) if !trimmed.is_empty() => {
@@ -818,12 +856,16 @@ impl Store {
             .projects
             .get_mut(project)
             .filter(|p| !p.scratch)
-            .context("找不到指定项目")?;
+            .context(t("Project not found", "找不到指定项目"))?;
         ensure!(
             !p.scripts.iter().any(|existing| existing.id != script.id
                 && existing.name.eq_ignore_ascii_case(&script.name)),
-            "该项目下已存在同名脚本「{}」",
-            script.name
+            "{}",
+            crate::tf!(
+                "A script named \"{}\" already exists in this project",
+                "该项目下已存在同名脚本「{}」",
+                script.name
+            )
         );
         if let Some(existing) = p.scripts.iter_mut().find(|s| s.id == script.id) {
             *existing = script;
@@ -839,9 +881,9 @@ impl Store {
             .projects
             .get_mut(project)
             .filter(|p| !p.scratch)
-            .context("找不到指定项目")?;
+            .context(t("Project not found", "找不到指定项目"))?;
         let Some(pos) = p.scripts.iter().position(|s| s.id == id) else {
-            anyhow::bail!("找不到指定脚本");
+            anyhow::bail!("{}", t("Script not found", "找不到指定脚本"));
         };
         p.scripts.remove(pos);
         self.save(lib)
@@ -855,7 +897,7 @@ impl Store {
             .projects
             .get_mut(project)
             .filter(|p| !p.scratch)
-            .context("项目已变化")?;
+            .context(t("Project has changed", "项目已变化"))?;
         p.name = Some(name.to_owned());
         self.save(lib)
     }
@@ -864,7 +906,8 @@ impl Store {
         let mut lib = self.library.clone();
         ensure!(
             lib.projects.get(project).is_some_and(|p| !p.scratch),
-            "项目已移除"
+            "{}",
+            t("Project has been removed", "项目已移除")
         );
         if lib.selected == Some(project) {
             lib.group_selection = None;
@@ -933,7 +976,7 @@ impl Store {
             .projects
             .get_mut(project)
             .filter(|p| !p.scratch)
-            .context("请选择项目")?;
+            .context(t("Please select a project", "请选择项目"))?;
         p.validate_workspace_name(name, None)?;
         let id = Uuid::new_v4().simple().to_string();
         let worktree = self.resolve_checkout(p, checkout, &id)?;
@@ -946,7 +989,10 @@ impl Store {
 
     pub fn edit_workspace(&mut self, id: &str, name: String, checkout: Checkout) -> Result<()> {
         let name = name.trim();
-        let (p, w) = self.library.workspace_index(id).context("工作区已移除")?;
+        let (p, w) = self
+            .library
+            .workspace_index(id)
+            .context(t("Workspace has been removed", "工作区已移除"))?;
         let mut lib = self.library.clone();
         let project = &mut lib.projects[p];
         project.validate_workspace_name(name, Some(id))?;
@@ -954,7 +1000,11 @@ impl Store {
         if workspace.checkout() != checkout {
             ensure!(
                 workspace.sessions.is_empty(),
-                "此工作区的会话依赖当前工作目录，无法更换目录"
+                "{}",
+                t(
+                    "Chats in this workspace depend on the current working directory and the directory cannot be changed",
+                    "此工作区的会话依赖当前工作目录，无法更换目录"
+                )
             );
             let worktree_id = Uuid::new_v4().simple().to_string();
             project.workspaces[w].worktree =
@@ -965,7 +1015,10 @@ impl Store {
     }
 
     pub fn delete_workspace(&mut self, id: &str) -> Result<()> {
-        let (p, w) = self.library.workspace_index(id).context("工作区已移除")?;
+        let (p, w) = self
+            .library
+            .workspace_index(id)
+            .context(t("Workspace has been removed", "工作区已移除"))?;
         let mut lib = self.library.clone();
         if lib.workspace().is_some_and(|workspace| workspace.id == id) {
             lib.group_selection = None;
@@ -998,20 +1051,34 @@ impl Store {
         checkout: Checkout,
         worktree_id: &str,
     ) -> Result<Option<PathBuf>> {
-        ensure!(project.dir.is_dir(), "项目目录不存在");
+        ensure!(
+            project.dir.is_dir(),
+            "{}",
+            t("Project directory does not exist", "项目目录不存在")
+        );
         ensure!(
             project.is_git() || checkout == Checkout::Project,
-            "当前项目不是 Git 仓库"
+            "{}",
+            t(
+                "Current project is not a Git repository",
+                "当前项目不是 Git 仓库"
+            )
         );
         Ok(match checkout {
             Checkout::Project => None,
             Checkout::ExistingWorktree(path) => {
-                let canonical = path.canonicalize().context("工作树目录不存在")?;
+                let canonical = path
+                    .canonicalize()
+                    .context(t("Worktree directory does not exist", "工作树目录不存在"))?;
                 ensure!(
                     git::worktrees(&project.dir)?
                         .iter()
                         .any(|w| w.dir == canonical),
-                    "此目录不属于当前项目的工作树"
+                    "{}",
+                    t(
+                        "This directory is not a worktree of the current project",
+                        "此目录不属于当前项目的工作树"
+                    )
                 );
                 Some(canonical)
             }
@@ -1026,8 +1093,16 @@ impl Store {
     }
 
     pub fn select_workspace(&mut self, project: usize, workspace: usize) -> Result<()> {
-        let p = self.library.projects.get(project).context("项目已变化")?;
-        ensure!(workspace < p.workspaces.len(), "工作区已变化");
+        let p = self
+            .library
+            .projects
+            .get(project)
+            .context(t("Project has changed", "项目已变化"))?;
+        ensure!(
+            workspace < p.workspaces.len(),
+            "{}",
+            t("Workspace has changed", "工作区已变化")
+        );
         if self.library.selected == Some(project)
             && p.selected == Some(workspace)
             && self.library.group_selection.is_none()
@@ -1045,7 +1120,8 @@ impl Store {
         let (p, w, s) = lib.session_index(slug)?;
         ensure!(
             !lib.projects[p].workspaces[w].sessions[s].archived,
-            "会话已归档"
+            "{}",
+            t("Chat is archived", "会话已归档")
         );
         if lib.projects[p].workspaces[w].sessions[s].side_chat {
             if lib.selected != Some(p) || lib.projects[p].selected != Some(w) {
@@ -1057,7 +1133,9 @@ impl Store {
         lib.activate_workspace(p, w);
         let workspace = &mut lib.projects[p].workspaces[w];
         if workspace.sessions[s].is_group_member() {
-            let group = lib.member_group(slug).context("群成员已移除")?;
+            let group = lib
+                .member_group(slug)
+                .context(t("Group member has been removed", "群成员已移除"))?;
             lib.group_selection = Some(GroupSelection {
                 id: group.id,
                 member: Some(slug.to_owned()),
@@ -1084,7 +1162,11 @@ impl Store {
         let mut lib = self.library.clone();
         let (p, w, s) = lib.session_index(slug)?;
         let workspace = &mut lib.projects[p].workspaces[w];
-        ensure!(workspace.sessions[s].is_open(), "会话标签已关闭");
+        ensure!(
+            workspace.sessions[s].is_open(),
+            "{}",
+            t("Chat tab is already closed", "会话标签已关闭")
+        );
         let was_draft = workspace.sessions[s].draft;
         workspace.sessions[s].closed = true;
         if workspace.selected == Some(s) {
@@ -1156,8 +1238,14 @@ impl Store {
 
     pub fn new_session(&mut self, project: usize, workspace: usize, agent: Agent) -> Result<()> {
         let mut lib = self.library.clone();
-        let p = lib.projects.get_mut(project).context("项目已变化")?;
-        let w = p.workspaces.get_mut(workspace).context("请先创建工作区")?;
+        let p = lib
+            .projects
+            .get_mut(project)
+            .context(t("Project has changed", "项目已变化"))?;
+        let w = p
+            .workspaces
+            .get_mut(workspace)
+            .context(t("Please create a workspace first", "请先创建工作区"))?;
         let selected = w
             .sessions
             .iter()
@@ -1165,7 +1253,7 @@ impl Store {
             .unwrap_or_else(|| {
                 w.sessions.push(Conversation::new(
                     format!("chat-{}", Uuid::new_v4().simple()),
-                    "新会话".into(),
+                    t("New chat", "新会话").into(),
                     agent,
                     true,
                 ));
@@ -1182,14 +1270,26 @@ impl Store {
         let name = bot.name.trim();
         ensure!(
             !name.is_empty() && name.chars().count() <= 60,
-            "Bot 名称需要 1 至 60 个字符"
+            "{}",
+            t(
+                "Bot name must be 1 to 60 characters",
+                "Bot 名称需要 1 至 60 个字符"
+            )
         );
-        ensure!(!bot.prompt.trim().is_empty(), "请输入角色设定");
+        ensure!(
+            !bot.prompt.trim().is_empty(),
+            "{}",
+            t("Please enter a system prompt", "请输入角色设定")
+        );
         ensure!(
             !lib.global_bots
                 .iter()
                 .any(|item| item.id != bot.id && item.name.eq_ignore_ascii_case(name)),
-            "已有同名全局 Bot"
+            "{}",
+            t(
+                "A global Bot with this name already exists",
+                "已有同名全局 Bot"
+            )
         );
         bot.name = name.to_owned();
         bot.prompt = bot.prompt.trim().to_owned();
@@ -1229,14 +1329,18 @@ impl Store {
     pub fn delete_global_bot(&mut self, id: Uuid) -> Result<()> {
         ensure!(
             !self.library.group_uses_bot(id),
-            "此 Bot 仍被群成员使用，请先移除相应成员"
+            "{}",
+            t(
+                "This Bot is still used by a group member; please remove the member first",
+                "此 Bot 仍被群成员使用，请先移除相应成员"
+            )
         );
         let mut lib = self.library.clone();
         let index = lib
             .global_bots
             .iter()
             .position(|bot| bot.id == id)
-            .context("全局 Bot 已移除")?;
+            .context(t("Global Bot has been removed", "全局 Bot 已移除"))?;
         lib.global_bots.remove(index);
         self.save(lib)
     }
@@ -1251,7 +1355,7 @@ impl Store {
         let bot = self
             .library
             .global_bot(id)
-            .context("全局 Bot 已移除")?
+            .context(t("Global Bot has been removed", "全局 Bot 已移除"))?
             .clone();
         let is_scratch = self
             .library
@@ -1263,11 +1367,11 @@ impl Store {
             })
         });
         let title = if launch.schedule_id().is_some() {
-            format!("定时 · {}", bot.name)
+            crate::tf!("Scheduled · {}", "定时 · {}", bot.name)
         } else if is_scratch && !has_existing_global {
             bot.name.clone()
         } else {
-            format!("{} · 新话题", bot.name)
+            crate::tf!("{} · New topic", "{} · 新话题", bot.name)
         };
         let mut session = Conversation::new(slug, title, bot.agent, false);
         session.bot_id = Some(id);
@@ -1309,19 +1413,28 @@ impl Store {
         let mut lib = self.library.clone();
         let (p, w) = lib
             .find_workspace_index(workspace_id, true)
-            .context("工作区已移除")?;
+            .context(t("Workspace has been removed", "工作区已移除"))?;
         ensure!(
             lib.sessions().all(|existing| existing.slug != session.slug),
-            "会话已存在"
+            "{}",
+            t("Chat already exists", "会话已存在")
         );
         let target_is_active = lib.workspace().is_some_and(|w| w.id == workspace_id);
         let project = &mut lib.projects[p];
         let workspace = &project.workspaces[w];
-        ensure!(workspace.directory(project).is_dir(), "工作区目录不存在");
+        ensure!(
+            workspace.directory(project).is_dir(),
+            "{}",
+            t("Workspace directory does not exist", "工作区目录不存在")
+        );
         let title = session.name.trim();
         ensure!(
             !title.is_empty() && title.chars().count() <= 80,
-            "会话名称需要 1 至 80 个字符"
+            "{}",
+            t(
+                "Chat name must be 1 to 80 characters",
+                "会话名称需要 1 至 80 个字符"
+            )
         );
         session.name = title.to_owned();
         let activate = launch.activates();
@@ -1339,7 +1452,11 @@ impl Store {
                 self.library
                     .session_workspace(&parent)
                     .is_some_and(|(_, _, s)| !s.archived),
-                "来源会话已归档或移除"
+                "{}",
+                t(
+                    "Source chat has been archived or removed",
+                    "来源会话已归档或移除"
+                )
             );
             session.helper_for = Some(parent);
             session.allow_delegation = allow_delegation;
@@ -1373,11 +1490,19 @@ impl Store {
         let (p, w, s) = lib.session_index(slug)?;
         let workspace = &mut lib.projects[p].workspaces[w];
         let session = &mut workspace.sessions[s];
-        ensure!(!session.archived, "会话已归档");
-        ensure!(!session.is_group_member(), "群聊成员会话不能转为常规会话");
+        ensure!(!session.archived, "{}", t("Chat is archived", "会话已归档"));
+        ensure!(
+            !session.is_group_member(),
+            "{}",
+            t(
+                "Group member chats cannot be promoted to regular chats",
+                "群聊成员会话不能转为常规会话"
+            )
+        );
         ensure!(
             session.side_chat || session.helper_for.is_some(),
-            "该会话已是常规会话"
+            "{}",
+            t("This chat is already a regular chat", "该会话已是常规会话")
         );
         session.side_chat = false;
         session.helper_for = None;
@@ -1394,7 +1519,11 @@ impl Store {
         let (p, w, s) = lib.session_index(slug)?;
         let project = &mut lib.projects[p];
         let workspace = &mut project.workspaces[w];
-        ensure!(workspace.sessions[s].archived != archived, "会话状态已变化");
+        ensure!(
+            workspace.sessions[s].archived != archived,
+            "{}",
+            t("Chat status has changed", "会话状态已变化")
+        );
         let selection = workspace.session().map(|s| s.slug.clone());
         if archived && workspace.sessions[s].draft {
             workspace.sessions.remove(s);
@@ -1444,7 +1573,11 @@ impl Store {
             results.iter().map(|result| result.slug.as_str()).collect();
         ensure!(
             helpers.len() == results.len() && helpers.is_subset(&targets),
-            "协助结果与归档目标不符"
+            "{}",
+            t(
+                "Helper results do not match archive targets",
+                "协助结果与归档目标不符"
+            )
         );
         if targets.is_empty() {
             return Ok(0);
@@ -1472,7 +1605,8 @@ impl Store {
                         if helpers.remove(session.slug.as_str()) {
                             ensure!(
                                 archived && session.helper_for.is_some(),
-                                "协助会话状态已变化"
+                                "{}",
+                                t("Helper chat status has changed", "协助会话状态已变化")
                             );
                         } else {
                             session.helper_for = None;
@@ -1489,7 +1623,11 @@ impl Store {
                 }
             }
         }
-        ensure!(helpers.is_empty(), "协助会话状态已变化");
+        ensure!(
+            helpers.is_empty(),
+            "{}",
+            t("Helper chat status has changed", "协助会话状态已变化")
+        );
         if count > 0 {
             self.save_archive(lib, results)?;
         }
@@ -1533,7 +1671,8 @@ impl Store {
                 .acp
                 .as_ref()
                 .is_none_or(|saved| saved == &session),
-            "ACP 会话身份已变化"
+            "{}",
+            t("ACP session identity has changed", "ACP 会话身份已变化")
         );
         conversation.acp = Some(session);
         self.save(lib)
@@ -1550,7 +1689,8 @@ impl Store {
         let conversation = lib.session_mut(slug)?;
         ensure!(
             conversation.agent == agent && conversation.acp.as_ref() == session,
-            "会话已变化"
+            "{}",
+            t("Chat has changed", "会话已变化")
         );
         conversation.permission_mode = Some(mode);
         self.save(lib)
@@ -1563,7 +1703,11 @@ impl Store {
             let name = raw.trim();
             ensure!(
                 !name.is_empty() && name.chars().count() <= 80,
-                "会话名称需要 1 至 80 个字符"
+                "{}",
+                t(
+                    "Chat name must be 1 to 80 characters",
+                    "会话名称需要 1 至 80 个字符"
+                )
             );
             conversation.name = name.to_owned();
         }
@@ -1578,7 +1722,11 @@ impl Store {
         let name = name.trim();
         ensure!(
             !name.is_empty() && name.chars().count() <= 80,
-            "会话名称需要 1 至 80 个字符"
+            "{}",
+            t(
+                "Chat name must be 1 to 80 characters",
+                "会话名称需要 1 至 80 个字符"
+            )
         );
         conversation.name = name.to_owned();
         self.save(lib)
@@ -1589,7 +1737,11 @@ impl Store {
         let conversation = lib.session_mut(slug)?;
         ensure!(
             conversation.can_configure(),
-            "只可在首次发送消息前更换智能体"
+            "{}",
+            t(
+                "Agent can only be changed before sending the first message",
+                "只可在首次发送消息前更换智能体"
+            )
         );
         conversation.acp = None;
         conversation.permission_mode = None;
@@ -1600,11 +1752,22 @@ impl Store {
     pub fn assign_session_bot(&mut self, slug: &str, bot_id: Option<Uuid>) -> Result<()> {
         let mut lib = self.library.clone();
         let bot = match bot_id {
-            Some(id) => Some(lib.global_bot(id).context("全局 Bot 已移除")?.clone()),
+            Some(id) => Some(
+                lib.global_bot(id)
+                    .context(t("Global Bot has been removed", "全局 Bot 已移除"))?
+                    .clone(),
+            ),
             None => None,
         };
         let conversation = lib.session_mut(slug)?;
-        ensure!(conversation.can_configure(), "只可在首次发送消息前切换 Bot");
+        ensure!(
+            conversation.can_configure(),
+            "{}",
+            t(
+                "Bot can only be changed before sending the first message",
+                "只可在首次发送消息前切换 Bot"
+            )
+        );
         conversation.acp = None;
         conversation.permission_mode = None;
         match bot {
@@ -1612,16 +1775,21 @@ impl Store {
                 conversation.bot_id = Some(bot.id);
                 conversation.agent = bot.agent;
                 if conversation.name == "新会话"
+                    || conversation.name == "New chat"
                     || conversation.name.starts_with("快速会话 ")
+                    || conversation.name.starts_with("Quick chat ")
                     || conversation.name.ends_with(" · 新话题")
+                    || conversation.name.ends_with(" · New topic")
                 {
-                    conversation.name = format!("{} · 新话题", bot.name);
+                    conversation.name = crate::tf!("{} · New topic", "{} · 新话题", bot.name);
                 }
             }
             None => {
                 conversation.bot_id = None;
-                if conversation.name.ends_with(" · 新话题") {
-                    conversation.name = "新会话".into();
+                if conversation.name.ends_with(" · 新话题")
+                    || conversation.name.ends_with(" · New topic")
+                {
+                    conversation.name = t("New chat", "新会话").into();
                 }
             }
         }

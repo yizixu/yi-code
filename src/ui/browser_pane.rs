@@ -174,7 +174,10 @@ pub(super) fn open_file_in_global_browser(path: &Path, window: &mut Window, cx: 
     if !is_html_preview_file(path) {
         notices::push_global_notice(
             notices::NoticeLevel::Warning,
-            "内置浏览器仅允许预览本地 HTML 文件（.html/.htm/.xhtml）",
+            t(
+                "Built-in browser only allows previewing local HTML files (.html/.htm/.xhtml)",
+                "内置浏览器仅允许预览本地 HTML 文件（.html/.htm/.xhtml）",
+            ),
             cx,
         );
         return;
@@ -182,7 +185,8 @@ pub(super) fn open_file_in_global_browser(path: &Path, window: &mut Window, cx: 
     let Some(url) = file_path_to_url(path) else {
         notices::push_global_notice(
             notices::NoticeLevel::Error,
-            format!(
+            tf!(
+                "Failed to convert local file path: {}",
                 "无法转换本地文件路径：{}",
                 dunce::simplified(path).display()
             ),
@@ -332,9 +336,17 @@ pub(super) fn validate_navigation(
     if target_zone == UrlZone::Disallowed {
         let lower = target_url.trim().to_ascii_lowercase();
         if lower.starts_with("file:") {
-            return Err("已拦截不安全的本地或网络共享文件路径（仅允许本机 HTML 文件）".into());
+            return Err(t(
+                "Blocked unsafe local or network share file path (only local HTML files are allowed)",
+                "已拦截不安全的本地或网络共享文件路径（仅允许本机 HTML 文件）",
+            )
+            .into());
         }
-        return Err("已拦截不支持或不安全的网址协议（仅允许 http/https 及本机 HTML 预览）".into());
+        return Err(t(
+            "Blocked unsupported or unsafe URL protocol (only http/https and local HTML preview are allowed)",
+            "已拦截不支持或不安全的网址协议（仅允许 http/https 及本机 HTML 预览）",
+        )
+        .into());
     }
     if target_zone == UrlZone::LocalFile {
         let valid_html = Url::parse(target_url.trim())
@@ -342,7 +354,11 @@ pub(super) fn validate_navigation(
             .and_then(|url| url.to_file_path().ok())
             .is_some_and(|path| is_html_preview_file(&path));
         if !valid_html {
-            return Err("内置浏览器仅允许预览本地 HTML 文件（.html/.htm/.xhtml）".into());
+            return Err(t(
+                "Built-in browser only allows previewing local HTML files (.html/.htm/.xhtml)",
+                "内置浏览器仅允许预览本地 HTML 文件（.html/.htm/.xhtml）",
+            )
+            .into());
         }
     }
 
@@ -359,24 +375,33 @@ pub(super) fn validate_navigation(
                     if source_zone == UrlZone::LocalFile && !is_redirected && is_user_initiated {
                         Ok(())
                     } else {
-                        Err(
-                            "已拦截网页自动或跨区域访问本地文件（file://），如需预览请手动打开"
-                                .into(),
+                        Err(t(
+                            "Blocked automatic or cross-zone page access to a local file (file://); open it manually to preview",
+                            "已拦截网页自动或跨区域访问本地文件（file://），如需预览请手动打开",
                         )
+                        .into())
                     }
                 }
                 UrlZone::Loopback => {
                     if source_zone == UrlZone::Loopback {
                         Ok(())
                     } else {
-                        Err("已拦截跨区域导航至本机服务（localhost/回环地址），如需访问请在地址栏手动打开".into())
+                        Err(t(
+                            "Blocked cross-zone navigation to a local service (localhost/loopback); open it manually in the address bar",
+                            "已拦截跨区域导航至本机服务（localhost/回环地址），如需访问请在地址栏手动打开",
+                        )
+                        .into())
                     }
                 }
                 UrlZone::PrivateNetwork => {
                     if source_zone == UrlZone::PrivateNetwork {
                         Ok(())
                     } else {
-                        Err("已拦截跨区域导航至私网或内网地址，如需访问请在地址栏手动打开".into())
+                        Err(t(
+                            "Blocked cross-zone navigation to a private or intranet address; open it manually in the address bar",
+                            "已拦截跨区域导航至私网或内网地址，如需访问请在地址栏手动打开",
+                        )
+                        .into())
                     }
                 }
                 UrlZone::Disallowed => unreachable!(),
@@ -384,31 +409,49 @@ pub(super) fn validate_navigation(
         }
         NavigationOrigin::NewWindow { is_user_initiated } => {
             if !is_user_initiated {
-                return Err("已拦截网页自动弹出的新窗口请求".into());
+                return Err(t(
+                    "Blocked automatic pop-up window request from page",
+                    "已拦截网页自动弹出的新窗口请求",
+                )
+                .into());
             }
             let source_zone = source_url.map(classify_url).unwrap_or(UrlZone::Blank);
             match target_zone {
-                UrlZone::Blank => Err("已拦截空白新窗口请求".into()),
+                UrlZone::Blank => {
+                    Err(t("Blocked blank new window request", "已拦截空白新窗口请求").into())
+                }
                 UrlZone::PublicWeb => Ok(()),
                 UrlZone::LocalFile => {
                     if source_zone == UrlZone::LocalFile {
                         Ok(())
                     } else {
-                        Err("已拦截跨区域新窗口打开本地文件（file://）".into())
+                        Err(t(
+                            "Blocked cross-zone new window opening a local file (file://)",
+                            "已拦截跨区域新窗口打开本地文件（file://）",
+                        )
+                        .into())
                     }
                 }
                 UrlZone::Loopback => {
                     if source_zone == UrlZone::Loopback {
                         Ok(())
                     } else {
-                        Err("已拦截跨区域新窗口访问本机服务（localhost/回环地址）".into())
+                        Err(t(
+                            "Blocked cross-zone new window accessing a local service (localhost/loopback)",
+                            "已拦截跨区域新窗口访问本机服务（localhost/回环地址）",
+                        )
+                        .into())
                     }
                 }
                 UrlZone::PrivateNetwork => {
                     if source_zone == UrlZone::PrivateNetwork {
                         Ok(())
                     } else {
-                        Err("已拦截跨区域新窗口访问私网或内网地址".into())
+                        Err(t(
+                            "Blocked cross-zone new window accessing a private or intranet address",
+                            "已拦截跨区域新窗口访问私网或内网地址",
+                        )
+                        .into())
                     }
                 }
                 UrlZone::Disallowed => unreachable!(),
@@ -549,7 +592,7 @@ pub(super) fn tab_display_title(title: &str, url: &str) -> String {
     }
     let url = url.trim();
     if url.is_empty() || url.eq_ignore_ascii_case("about:blank") {
-        return "新标签页".to_owned();
+        return t("New Tab", "新标签页").to_owned();
     }
     if let Ok(parsed) = Url::parse(url) {
         if parsed.scheme() == "file" {
@@ -871,7 +914,10 @@ impl BrowserPane {
     ) -> Self {
         let focus = cx.focus_handle();
         let address_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("输入网址、localhost:端口 或搜索内容…")
+            InputState::new(window, cx).placeholder(t(
+                "Enter URL, localhost:port, or search…",
+                "输入网址、localhost:端口 或搜索内容…",
+            ))
         });
         cx.subscribe_in(
             &address_input,
@@ -1424,8 +1470,13 @@ impl Workspace {
                                 s.browser.env_state = EnvState::Failed(err);
                             }
                             Err(_) => {
-                                s.browser.env_state =
-                                    EnvState::Failed("WebView2 环境初始化意外中断".into());
+                                s.browser.env_state = EnvState::Failed(
+                                    t(
+                                        "WebView2 environment initialization was interrupted unexpectedly",
+                                        "WebView2 环境初始化意外中断",
+                                    )
+                                    .into(),
+                                );
                             }
                         }
                         cx.notify();
@@ -1549,7 +1600,11 @@ impl Workspace {
                                         if let Some((_, tab)) = s.browser.find_tab_mut(tab_id) {
                                             tab.loading = false;
                                             tab.native = NativeTabSlot::Failed(
-                                                "创建浏览器视图意外中断".into(),
+                                                t(
+                                                    "Browser view creation was interrupted unexpectedly",
+                                                    "创建浏览器视图意外中断",
+                                                )
+                                                .into(),
                                             );
                                         }
                                     }
@@ -1678,7 +1733,7 @@ impl Workspace {
                 let detail = if url.trim().is_empty() {
                     reason
                 } else {
-                    format!("{reason}：{url}")
+                    tf!("{reason}: {url}", "{reason}：{url}")
                 };
                 self.push_notice(notices::NoticeLevel::Warning, detail, cx);
             }
@@ -1695,7 +1750,7 @@ impl Workspace {
                 ) {
                     self.push_notice(
                         notices::NoticeLevel::Warning,
-                        format!("{reason}：{url}"),
+                        tf!("{reason}: {url}", "{reason}：{url}"),
                         cx,
                     );
                     cx.notify();
@@ -1720,7 +1775,10 @@ impl Workspace {
                 if let Some((_, tab)) = self.browser.find_tab_mut(tab_id) {
                     tab.loading = false;
                     tab.close_native();
-                    tab.native = NativeTabSlot::Failed(format!("网页渲染进程异常退出（{reason}）"));
+                    tab.native = NativeTabSlot::Failed(tf!(
+                        "Web renderer process exited unexpectedly ({reason})",
+                        "网页渲染进程异常退出（{reason}）"
+                    ));
                 }
             }
             NativeBrowserEvent::Shortcut(shortcut) => {
@@ -1812,7 +1870,7 @@ impl Workspace {
         {
             self.push_notice(
                 notices::NoticeLevel::Warning,
-                format!("{reason}：{normalized}"),
+                tf!("{reason}: {normalized}", "{reason}：{normalized}"),
                 cx,
             );
             cx.notify();
@@ -1877,7 +1935,7 @@ impl Workspace {
         {
             self.push_notice(
                 notices::NoticeLevel::Warning,
-                format!("{reason}：{normalized}"),
+                tf!("{reason}: {normalized}", "{reason}：{normalized}"),
                 cx,
             );
             cx.notify();
@@ -1921,7 +1979,7 @@ impl Workspace {
         {
             self.push_notice(
                 notices::NoticeLevel::Warning,
-                format!("{reason}：{initial}"),
+                tf!("{reason}: {initial}", "{reason}：{initial}"),
                 cx,
             );
             cx.notify();
@@ -2099,7 +2157,7 @@ impl Workspace {
         {
             self.push_notice(
                 notices::NoticeLevel::Error,
-                format!("后退失败：{err:#}"),
+                tf!("Failed to go back: {err:#}", "后退失败：{err:#}"),
                 cx,
             );
         }
@@ -2117,7 +2175,7 @@ impl Workspace {
         {
             self.push_notice(
                 notices::NoticeLevel::Error,
-                format!("前进失败：{err:#}"),
+                tf!("Failed to go forward: {err:#}", "前进失败：{err:#}"),
                 cx,
             );
         }
@@ -2167,7 +2225,10 @@ impl Workspace {
         if !native::devtools_enabled() {
             self.push_notice(
                 notices::NoticeLevel::Info,
-                "发布版已关闭内置浏览器开发者工具",
+                t(
+                    "Built-in browser DevTools are disabled in release builds",
+                    "发布版已关闭内置浏览器开发者工具",
+                ),
                 cx,
             );
             return;
@@ -2184,7 +2245,10 @@ impl Workspace {
         } else {
             self.push_notice(
                 notices::NoticeLevel::Info,
-                "请先在标签页中打开网页后再启动开发者工具",
+                t(
+                    "Open a webpage in a tab before launching DevTools",
+                    "请先在标签页中打开网页后再启动开发者工具",
+                ),
                 cx,
             );
         }
@@ -2226,9 +2290,9 @@ impl Workspace {
         self.push_notice(
             notices::NoticeLevel::Info,
             if added {
-                "已加入浏览器书签"
+                t("Added to browser bookmarks", "已加入浏览器书签")
             } else {
-                "已从浏览器书签移除"
+                t("Removed from browser bookmarks", "已从浏览器书签移除")
             },
             cx,
         );
@@ -2246,19 +2310,25 @@ impl Workspace {
             match wv.clear_browsing_data() {
                 Ok(()) => self.push_notice(
                     notices::NoticeLevel::Success,
-                    "已请求清空侧栏浏览器缓存与 Cookie",
+                    t(
+                        "Requested clearing sidebar browser cache and cookies",
+                        "已请求清空侧栏浏览器缓存与 Cookie",
+                    ),
                     cx,
                 ),
                 Err(err) => self.push_notice(
                     notices::NoticeLevel::Error,
-                    format!("清空浏览数据失败：{err:#}"),
+                    tf!("Failed to clear browsing data: {err:#}", "清空浏览数据失败：{err:#}"),
                     cx,
                 ),
             }
         } else {
             self.push_notice(
                 notices::NoticeLevel::Info,
-                "打开任意网页后即可清空浏览器缓存与 Cookie",
+                t(
+                    "Open any webpage first to clear browser cache and cookies",
+                    "打开任意网页后即可清空浏览器缓存与 Cookie",
+                ),
                 cx,
             );
         }
@@ -2308,7 +2378,7 @@ impl Workspace {
             let copy_url = url.clone();
             let ext_url = url.clone();
             menu.item(
-                PopupMenuItem::new("刷新标签页")
+                PopupMenuItem::new(t("Reload Tab", "刷新标签页"))
                     .icon(Asset::RotateCw)
                     .disabled(!has_url)
                     .on_click(move |_, w, cx| {
@@ -2319,27 +2389,27 @@ impl Workspace {
                     }),
             )
             .item(
-                PopupMenuItem::new("复制标签页")
+                PopupMenuItem::new(t("Duplicate Tab", "复制标签页"))
                     .icon(Asset::Copy)
                     .on_click(move |_, w, cx| {
                         let _ = ws_dup.update(cx, |s, cx| s.duplicate_browser_tab(tab_id, w, cx));
                     }),
             )
             .item(
-                PopupMenuItem::new("复制链接")
+                PopupMenuItem::new(t("Copy Link", "复制链接"))
                     .icon(Asset::Link)
                     .disabled(!has_url)
                     .on_click(move |_, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
                         notices::push_global_notice(
                             notices::NoticeLevel::Info,
-                            "已复制链接到剪贴板",
+                            t("Link copied to clipboard", "已复制链接到剪贴板"),
                             cx,
                         );
                     }),
             )
             .item(
-                PopupMenuItem::new("在外部浏览器打开")
+                PopupMenuItem::new(t("Open in External Browser", "在外部浏览器打开"))
                     .icon(Asset::ExternalLink)
                     .disabled(!has_url)
                     .on_click(move |_, _, cx| {
@@ -2348,14 +2418,15 @@ impl Workspace {
             )
             .separator()
             .item(
-                PopupMenuItem::new("关闭标签")
-                    .icon(IconName::Close)
+                PopupMenuItem::new(t("Close Tab", "关闭标签"))
+                    .icon(Asset::X)
                     .on_click(move |_, w, cx| {
                         let _ = ws_close.update(cx, |s, cx| s.close_browser_tab(tab_id, w, cx));
                     }),
             )
             .item(
-                PopupMenuItem::new("关闭其他标签")
+                PopupMenuItem::new(t("Close Other Tabs", "关闭其他标签"))
+                    .icon(Asset::CopyX)
                     .disabled(tab_count <= 1)
                     .on_click(move |_, w, cx| {
                         let _ = ws_others.update(cx, |s, cx| {
@@ -2364,11 +2435,13 @@ impl Workspace {
                     }),
             )
             .item(
-                PopupMenuItem::new("关闭全部标签").on_click(move |_, w, cx| {
-                    let _ = ws_all.update(cx, |s, cx| {
-                        s.close_browser_tabs(all_ids.clone(), None, w, cx);
-                    });
-                }),
+                PopupMenuItem::new(t("Close All Tabs", "关闭全部标签"))
+                    .icon(Asset::SquareX)
+                    .on_click(move |_, w, cx| {
+                        let _ = ws_all.update(cx, |s, cx| {
+                            s.close_browser_tabs(all_ids.clone(), None, w, cx);
+                        });
+                    }),
             )
         });
     }
@@ -2403,7 +2476,7 @@ impl Workspace {
             let ext_url = url.clone();
 
             menu.item(
-                PopupMenuItem::new("新建标签页（Ctrl+T）")
+                PopupMenuItem::new(t("New Tab (Ctrl+T)", "新建标签页（Ctrl+T）"))
                     .icon(Asset::Plus)
                     .on_click(move |_, w, cx| {
                         let _ = ws_new.update(cx, |s, cx| s.new_browser_tab(None, w, cx));
@@ -2411,9 +2484,9 @@ impl Workspace {
             )
             .item(
                 PopupMenuItem::new(if show_bar {
-                    "隐藏书签与服务栏"
+                    t("Hide Bookmarks & Services Bar", "隐藏书签与服务栏")
                 } else {
-                    "显示书签与服务栏"
+                    t("Show Bookmarks & Services Bar", "显示书签与服务栏")
                 })
                 .icon(Asset::Bookmark)
                 .on_click(move |_, _, cx| {
@@ -2426,7 +2499,7 @@ impl Workspace {
             )
             .separator()
             .item(
-                PopupMenuItem::new("放大（Ctrl++）")
+                PopupMenuItem::new(t("Zoom In (Ctrl++)", "放大（Ctrl++）"))
                     .icon(Asset::ZoomIn)
                     .disabled(!has_url)
                     .on_click(move |_, _, cx| {
@@ -2434,7 +2507,7 @@ impl Workspace {
                     }),
             )
             .item(
-                PopupMenuItem::new("缩小（Ctrl+-）")
+                PopupMenuItem::new(t("Zoom Out (Ctrl+-)", "缩小（Ctrl+-）"))
                     .icon(Asset::ZoomOut)
                     .disabled(!has_url)
                     .on_click(move |_, _, cx| {
@@ -2442,7 +2515,8 @@ impl Workspace {
                     }),
             )
             .item(
-                PopupMenuItem::new("重置缩放（Ctrl+0）")
+                PopupMenuItem::new(t("Reset Zoom (Ctrl+0)", "重置缩放（Ctrl+0）"))
+                    .icon(Asset::RotateCcw)
                     .disabled(!has_url)
                     .on_click(move |_, _, cx| {
                         let _ = ws_zoom_reset.update(cx, |s, cx| s.adjust_browser_zoom(0, cx));
@@ -2450,16 +2524,19 @@ impl Workspace {
             )
             .separator()
             .item(
-                PopupMenuItem::new("标注网页元素/区域并带入会话（Ctrl+Shift+X）")
-                    .icon(Asset::Crop)
-                    .disabled(!has_ready)
-                    .on_click(move |_, w, cx| {
-                        let _ = ws_dev.update(cx, |s, cx| s.toggle_browser_annotation(w, cx));
-                    }),
+                PopupMenuItem::new(t(
+                    "Annotate Page & Send to Session (Ctrl+Shift+X)",
+                    "标注网页元素/区域并带入会话（Ctrl+Shift+X）",
+                ))
+                .icon(Asset::Crop)
+                .disabled(!has_ready)
+                .on_click(move |_, w, cx| {
+                    let _ = ws_dev.update(cx, |s, cx| s.toggle_browser_annotation(w, cx));
+                }),
             )
             .when(native::devtools_enabled(), |menu| {
                 menu.item(
-                    PopupMenuItem::new("开发者工具（F12）")
+                    PopupMenuItem::new(t("Developer Tools (F12)", "开发者工具（F12）"))
                         .icon(Asset::CodeXml)
                         .disabled(!has_ready)
                         .on_click({
@@ -2471,20 +2548,20 @@ impl Workspace {
                 )
             })
             .item(
-                PopupMenuItem::new("复制当前网址")
+                PopupMenuItem::new(t("Copy Current URL", "复制当前网址"))
                     .icon(Asset::Copy)
                     .disabled(!has_url)
                     .on_click(move |_, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
                         notices::push_global_notice(
                             notices::NoticeLevel::Info,
-                            "已复制网址到剪贴板",
+                            t("URL copied to clipboard", "已复制网址到剪贴板"),
                             cx,
                         );
                     }),
             )
             .item(
-                PopupMenuItem::new("在外部浏览器打开")
+                PopupMenuItem::new(t("Open in External Browser", "在外部浏览器打开"))
                     .icon(Asset::ExternalLink)
                     .disabled(!has_url)
                     .on_click(move |_, _, cx| {
@@ -2493,7 +2570,7 @@ impl Workspace {
             )
             .separator()
             .item(
-                PopupMenuItem::new("清空缓存与 Cookie")
+                PopupMenuItem::new(t("Clear Cache & Cookies", "清空缓存与 Cookie"))
                     .icon(Asset::Trash)
                     .on_click(move |_, _, cx| {
                         let _ = ws_clear.update(cx, |s, cx| s.clear_browser_browsing_data(cx));
@@ -2624,7 +2701,7 @@ impl Workspace {
             let selected = Some(id) == active_id;
             let title = tab.display_title();
             let tip = if tab.url.is_empty() {
-                "新标签页".to_owned()
+                t("New Tab", "新标签页").to_owned()
             } else if tab.title.is_empty() {
                 tab.url.clone()
             } else {
@@ -2742,8 +2819,8 @@ impl Workspace {
                                 .with_size(px(11.))
                                 .text_color(surfaces.mut_fg),
                         )
-                        .tooltip("关闭标签（Ctrl+W）")
-                        .accessibility_label("关闭标签")
+                        .tooltip(t("Close Tab (Ctrl+W)", "关闭标签（Ctrl+W）"))
+                        .accessibility_label(t("Close Tab", "关闭标签"))
                         .on_click(cx.listener(move |s, _, w, cx| {
                             cx.stop_propagation();
                             s.close_browser_tab(id, w, cx);
@@ -2879,8 +2956,8 @@ impl Workspace {
                     .flex_shrink_0()
                     .rounded(px(8.))
                     .icon(Asset::Plus)
-                    .tooltip("新建标签页（Ctrl+T）")
-                    .accessibility_label("新建标签页")
+                    .tooltip(t("New Tab (Ctrl+T)", "新建标签页（Ctrl+T）"))
+                    .accessibility_label(t("New Tab", "新建标签页"))
                     .on_click(cx.listener(|s, _, w, cx| {
                         s.new_browser_tab(None, w, cx);
                     })),
@@ -2940,8 +3017,8 @@ impl Workspace {
                     .rounded(px(7.))
                     .disabled(!can_go_back)
                     .icon(Icon::new(Asset::ArrowLeft).with_size(px(14.)))
-                    .tooltip("后退（Alt+←）")
-                    .accessibility_label("后退")
+                    .tooltip(t("Back (Alt+←)", "后退（Alt+←）"))
+                    .accessibility_label(t("Back", "后退"))
                     .on_click(cx.listener(|s, _, _, cx| s.browser_go_back(cx))),
             )
             .child(
@@ -2953,8 +3030,8 @@ impl Workspace {
                     .rounded(px(7.))
                     .disabled(!can_go_forward)
                     .icon(Icon::new(Asset::ArrowRight).with_size(px(14.)))
-                    .tooltip("前进（Alt+→）")
-                    .accessibility_label("前进")
+                    .tooltip(t("Forward (Alt+→)", "前进（Alt+→）"))
+                    .accessibility_label(t("Forward", "前进"))
                     .on_click(cx.listener(|s, _, _, cx| s.browser_go_forward(cx))),
             )
             .child(
@@ -2974,11 +3051,15 @@ impl Workspace {
                         .with_size(px(13.)),
                     )
                     .tooltip(if loading {
-                        "停止加载"
+                        t("Stop Loading", "停止加载")
                     } else {
-                        "刷新（F5）"
+                        t("Reload (F5)", "刷新（F5）")
                     })
-                    .accessibility_label(if loading { "停止加载" } else { "刷新" })
+                    .accessibility_label(if loading {
+                        t("Stop Loading", "停止加载")
+                    } else {
+                        t("Reload", "刷新")
+                    })
                     .on_click(cx.listener(|s, _, w, cx| s.reload_or_stop_browser(w, cx))),
             )
             .child(
@@ -2987,7 +3068,7 @@ impl Workspace {
                         .small()
                         .cleanable(true)
                         .prefix(prefix_icon)
-                        .aria_label("浏览器地址栏"),
+                        .aria_label(t("Browser Address Bar", "浏览器地址栏")),
                 ),
             )
             .child(
@@ -3015,11 +3096,14 @@ impl Workspace {
                             }),
                     )
                     .tooltip(if capture_active {
-                        "退出标注模式（Esc）"
+                        t("Exit Annotation Mode (Esc)", "退出标注模式（Esc）")
                     } else {
-                        "标注元素、区域或涂鸦（Ctrl+Shift+X）"
+                        t(
+                            "Annotate Element, Region, or Draw (Ctrl+Shift+X)",
+                            "标注元素、区域或涂鸦（Ctrl+Shift+X）",
+                        )
                     })
-                    .accessibility_label("标注网页并带入会话")
+                    .accessibility_label(t("Annotate Page & Send to Session", "标注网页并带入会话"))
                     .on_click(cx.listener(|s, _, w, cx| s.toggle_browser_annotation(w, cx))),
             )
             .child(
@@ -3044,11 +3128,11 @@ impl Workspace {
                         }),
                     )
                     .tooltip(if bookmarked {
-                        "取消收藏"
+                        t("Remove Bookmark", "取消收藏")
                     } else {
-                        "收藏当前网页"
+                        t("Bookmark Current Page", "收藏当前网页")
                     })
-                    .accessibility_label("收藏当前网页")
+                    .accessibility_label(t("Bookmark Current Page", "收藏当前网页"))
                     .on_click(cx.listener(|s, _, _, cx| s.toggle_active_bookmark(cx))),
             )
             .child(
@@ -3073,11 +3157,14 @@ impl Workspace {
                         },
                     ))
                     .tooltip(if show_bookmarks && !has_bar_items {
-                        "书签与终端服务栏（当前暂无书签或运行中的服务）"
+                        t(
+                            "Bookmarks & Terminal Services Bar (no bookmarks or running services)",
+                            "书签与终端服务栏（当前暂无书签或运行中的服务）",
+                        )
                     } else {
-                        "书签与终端服务栏"
+                        t("Bookmarks & Terminal Services Bar", "书签与终端服务栏")
                     })
-                    .accessibility_label("书签与终端服务栏")
+                    .accessibility_label(t("Bookmarks & Terminal Services Bar", "书签与终端服务栏"))
                     .on_click(cx.listener(|s, _, _, cx| {
                         s.browser.show_bookmarks_bar = !s.browser.show_bookmarks_bar;
                         s.sync_browser_ui_state(cx);
@@ -3092,8 +3179,8 @@ impl Workspace {
                     .flex_shrink_0()
                     .rounded(px(7.))
                     .icon(Icon::new(Asset::Ellipsis).with_size(px(14.)))
-                    .tooltip("更多操作")
-                    .accessibility_label("更多操作")
+                    .tooltip(t("More Actions", "更多操作"))
+                    .accessibility_label(t("More Actions", "更多操作"))
                     .on_click(cx.listener(|s, event: &ClickEvent, w, cx| {
                         s.show_browser_more_menu(event.position(), w, cx);
                     })),
@@ -3113,7 +3200,12 @@ impl Workspace {
         for (idx, svc) in detected_services.iter().enumerate() {
             let nav_url = svc.url.clone();
             let mid_url = svc.url.clone();
-            let tip = format!("{} · 终端「{}」", svc.url, svc.terminal_title);
+            let tip = tf!(
+                "{} · Terminal \"{}\"",
+                "{} · 终端「{}」",
+                svc.url,
+                svc.terminal_title
+            );
             let label = svc.label.clone();
             chips.push(
                 row()
@@ -3280,7 +3372,7 @@ impl Workspace {
                         div()
                             .text_sm()
                             .font_weight(FontWeight::MEDIUM)
-                            .child("正在初始化浏览器…"),
+                            .child(t("Initializing browser…", "正在初始化浏览器…")),
                     )
                     .child(hint(tab.url.clone(), cx).truncate()),
             ),
@@ -3324,8 +3416,10 @@ impl Workspace {
         let card_bg = cx.theme().secondary.opacity(0.6);
         let border = cx.theme().border;
         let scope_label = match self.browser_scope() {
-            BrowserScopeKey::Global => "全局浏览器标签组",
-            BrowserScopeKey::Workspace(_) => "当前工作区独立标签组",
+            BrowserScopeKey::Global => t("Global browser tab group", "全局浏览器标签组"),
+            BrowserScopeKey::Workspace(_) => {
+                t("Current workspace tab group", "当前工作区独立标签组")
+            }
         };
 
         let service_chips: Vec<_> = detected_services
@@ -3334,7 +3428,12 @@ impl Workspace {
             .map(|(idx, svc)| {
                 let nav_url = svc.url.clone();
                 let mid_url = svc.url.clone();
-                let tip = format!("{} · 终端「{}」", svc.url, svc.terminal_title);
+                let tip = tf!(
+                "{} · Terminal \"{}\"",
+                "{} · 终端「{}」",
+                svc.url,
+                svc.terminal_title
+            );
                 let label = svc.label.clone();
                 row()
                     .id(("start-local-service", idx))
@@ -3400,11 +3499,14 @@ impl Workspace {
                                 div()
                                     .text_base()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child("侧栏浏览器"),
+                                    .child(t("Sidebar Browser", "侧栏浏览器")),
                             ),
                     )
                     .child(hint(
-                        format!("{scope_label} · 输入网址、:端口、本地 HTML 路径或关键词"),
+                        tf!(
+                            "{scope_label} · Enter URL, :port, local HTML path, or search query",
+                            "{scope_label} · 输入网址、:端口、本地 HTML 路径或关键词"
+                        ),
                         cx,
                     )),
             )
@@ -3426,7 +3528,10 @@ impl Workspace {
                                         .text_xs()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(surfaces.sub)
-                                        .child("当前工作区运行中的服务"),
+                                        .child(t(
+                                            "Running Services in Current Workspace",
+                                            "当前工作区运行中的服务",
+                                        )),
                                 ),
                         )
                         .child(div().flex().flex_wrap().gap_2().children(service_chips)),
@@ -3441,7 +3546,7 @@ impl Workspace {
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(surfaces.sub)
-                                .child("收藏书签"),
+                                .child(t("Bookmarks", "收藏书签")),
                         )
                         .child(col().gap_1().children(bookmarks.into_iter().enumerate().map(
                             |(idx, bm)| {
@@ -3499,7 +3604,7 @@ impl Workspace {
                                                     .with_size(px(10.))
                                                     .text_color(surfaces.mut_fg),
                                             )
-                                            .tooltip("移除书签")
+                                            .tooltip(t("Remove Bookmark", "移除书签"))
                                             .on_click(cx.listener(move |s, _, _, cx| {
                                                 cx.stop_propagation();
                                                 if s.browser.remove_bookmark(&del_url) {
@@ -3524,13 +3629,13 @@ impl Workspace {
                                         .text_xs()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(surfaces.sub)
-                                        .child("最近访问"),
+                                        .child(t("Recently Visited", "最近访问")),
                                 )
                                 .child(
                                     Button::new("clear-browser-history")
                                         .ghost()
                                         .xsmall()
-                                        .label("清空记录")
+                                        .label(t("Clear History", "清空记录"))
                                         .on_click(cx.listener(|s, _, _, cx| {
                                             s.browser.history.clear();
                                             s.sync_browser_ui_state(cx);
@@ -3587,9 +3692,15 @@ impl Workspace {
                     .border_color(border)
                     .child(hint(
                         if native::devtools_enabled() {
-                            "快捷键：Ctrl+5 切面板 · Ctrl+Shift+X 框选带入 · Ctrl+T 新标签 · Ctrl+W 关标签 · Ctrl+L 地址栏 · F5 刷新 · F12 开发者工具"
+                            t(
+                                "Shortcuts: Ctrl+5 Toggle Panel · Ctrl+Shift+X Annotate · Ctrl+T New Tab · Ctrl+W Close Tab · Ctrl+L Address Bar · F5 Reload · F12 DevTools",
+                                "快捷键：Ctrl+5 切面板 · Ctrl+Shift+X 框选带入 · Ctrl+T 新标签 · Ctrl+W 关标签 · Ctrl+L 地址栏 · F5 刷新 · F12 开发者工具",
+                            )
                         } else {
-                            "快捷键：Ctrl+5 切面板 · Ctrl+Shift+X 框选带入 · Ctrl+T 新标签 · Ctrl+W 关标签 · Ctrl+L 地址栏 · F5 刷新"
+                            t(
+                                "Shortcuts: Ctrl+5 Toggle Panel · Ctrl+Shift+X Annotate · Ctrl+T New Tab · Ctrl+W Close Tab · Ctrl+L Address Bar · F5 Reload",
+                                "快捷键：Ctrl+5 切面板 · Ctrl+Shift+X 框选带入 · Ctrl+T 新标签 · Ctrl+W 关标签 · Ctrl+L 地址栏 · F5 刷新",
+                            )
                         },
                         cx,
                     )),
@@ -3623,7 +3734,7 @@ impl Workspace {
                 div()
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("无法启动嵌入式浏览器"),
+                    .child(t("Unable to launch embedded browser", "无法启动嵌入式浏览器")),
             )
             .child(
                 div()
@@ -3640,7 +3751,7 @@ impl Workspace {
                             .small()
                             .primary()
                             .icon(Asset::RotateCw)
-                            .label("重试")
+                            .label(t("Retry", "重试"))
                             .on_click(cx.listener(|s, _, w, cx| {
                                 s.reload_or_stop_browser(w, cx);
                             })),
@@ -3652,7 +3763,7 @@ impl Workspace {
                                 .small()
                                 .ghost()
                                 .icon(Asset::ExternalLink)
-                                .label("外部打开")
+                                .label(t("Open Externally", "外部打开"))
                                 .on_click(cx.listener(move |s, _, _, cx| {
                                     s.open_url_externally(&open, cx);
                                 })),
@@ -3664,7 +3775,7 @@ impl Workspace {
                                 .small()
                                 .ghost()
                                 .icon(Asset::ExternalLink)
-                                .label("下载 WebView2")
+                                .label(t("Download WebView2", "下载 WebView2"))
                                 .on_click(cx.listener(|s, _, _, cx| {
                                     s.open_url_externally(WEBVIEW2_DOWNLOAD_URL, cx);
                                 })),
@@ -3686,11 +3797,11 @@ impl Workspace {
         let has_ready = active_tab.and_then(BrowserTab::ready_native).is_some();
         let status_text = if !has_url {
             match self.browser_scope() {
-                BrowserScopeKey::Global => "全局浏览器".to_owned(),
-                BrowserScopeKey::Workspace(_) => "工作区浏览器".to_owned(),
+                BrowserScopeKey::Global => t("Global Browser", "全局浏览器").to_owned(),
+                BrowserScopeKey::Workspace(_) => t("Workspace Browser", "工作区浏览器").to_owned(),
             }
         } else if loading {
-            format!("正在加载 {url}")
+            tf!("Loading {url}", "正在加载 {url}")
         } else {
             url.clone()
         };
@@ -3716,10 +3827,17 @@ impl Workspace {
                     .text_color(surfaces.sub)
                     .when(has_url, |d| {
                         d.cursor_pointer()
-                            .tooltip(|w, cx| Tooltip::new("点击复制当前网址").build(w, cx))
+                            .tooltip(|w, cx| {
+                                Tooltip::new(t("Click to copy current URL", "点击复制当前网址"))
+                                    .build(w, cx)
+                            })
                             .on_click(cx.listener(move |s, _, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
-                                s.push_notice(notices::NoticeLevel::Info, "已复制网址到剪贴板", cx);
+                                s.push_notice(
+                                    notices::NoticeLevel::Info,
+                                    t("URL copied to clipboard", "已复制网址到剪贴板"),
+                                    cx,
+                                );
                             }))
                     })
                     .child(status_text),
@@ -3732,8 +3850,8 @@ impl Workspace {
                     .rounded(px(5.))
                     .disabled(!has_url)
                     .icon(Icon::new(Asset::Minus).with_size(px(11.)))
-                    .tooltip("缩小（Ctrl+-）")
-                    .accessibility_label("缩小")
+                    .tooltip(t("Zoom Out (Ctrl+-)", "缩小（Ctrl+-）"))
+                    .accessibility_label(t("Zoom Out", "缩小"))
                     .on_click(cx.listener(|s, _, _, cx| s.adjust_browser_zoom(-1, cx))),
             )
             .child(
@@ -3745,8 +3863,8 @@ impl Workspace {
                     .rounded(px(5.))
                     .disabled(!has_url)
                     .label(format_zoom_percent(zoom))
-                    .tooltip("重置缩放为 100%（Ctrl+0）")
-                    .accessibility_label("重置缩放")
+                    .tooltip(t("Reset Zoom to 100% (Ctrl+0)", "重置缩放为 100%（Ctrl+0）"))
+                    .accessibility_label(t("Reset Zoom", "重置缩放"))
                     .on_click(cx.listener(|s, _, _, cx| s.adjust_browser_zoom(0, cx))),
             )
             .child(
@@ -3757,8 +3875,8 @@ impl Workspace {
                     .rounded(px(5.))
                     .disabled(!has_url)
                     .icon(Icon::new(Asset::Plus).with_size(px(11.)))
-                    .tooltip("放大（Ctrl++）")
-                    .accessibility_label("放大")
+                    .tooltip(t("Zoom In (Ctrl++)", "放大（Ctrl++）"))
+                    .accessibility_label(t("Zoom In", "放大"))
                     .on_click(cx.listener(|s, _, _, cx| s.adjust_browser_zoom(1, cx))),
             )
             .child(
@@ -3777,12 +3895,15 @@ impl Workspace {
                     ))
                     .tooltip(
                         if active_tab.is_some_and(|t| self.browser.annotating_tab == Some(t.id)) {
-                            "退出标注模式（Esc）"
+                            t("Exit Annotation Mode (Esc)", "退出标注模式（Esc）")
                         } else {
-                            "标注元素、区域或涂鸦（Ctrl+Shift+X）"
+                            t(
+                                "Annotate Element, Region, or Draw (Ctrl+Shift+X)",
+                                "标注元素、区域或涂鸦（Ctrl+Shift+X）",
+                            )
                         },
                     )
-                    .accessibility_label("标注网页并带入会话")
+                    .accessibility_label(t("Annotate Page & Send to Session", "标注网页并带入会话"))
                     .on_click(cx.listener(|s, _, w, cx| s.toggle_browser_annotation(w, cx))),
             )
             .when(native::devtools_enabled(), |r| {
@@ -3794,8 +3915,8 @@ impl Workspace {
                         .rounded(px(5.))
                         .disabled(!has_ready)
                         .icon(Icon::new(Asset::CodeXml).with_size(px(12.)))
-                        .tooltip("开发者工具（F12）")
-                        .accessibility_label("开发者工具")
+                        .tooltip(t("Developer Tools (F12)", "开发者工具（F12）"))
+                        .accessibility_label(t("Developer Tools", "开发者工具"))
                         .on_click(cx.listener(|s, _, _, cx| s.open_browser_devtools(cx))),
                 )
             })
@@ -3807,8 +3928,8 @@ impl Workspace {
                     .rounded(px(5.))
                     .disabled(!has_url)
                     .icon(Icon::new(Asset::ExternalLink).with_size(px(12.)))
-                    .tooltip("在外部浏览器打开")
-                    .accessibility_label("在外部浏览器打开")
+                    .tooltip(t("Open in External Browser", "在外部浏览器打开"))
+                    .accessibility_label(t("Open in External Browser", "在外部浏览器打开"))
                     .on_click(cx.listener(move |s, _, _, cx| {
                         s.open_url_externally(&ext_url, cx);
                     })),
@@ -3896,7 +4017,7 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn display_title_and_html_extension_detection_behave_cleanly() {
-        assert_eq!(tab_display_title("", ""), "新标签页");
+        assert_eq!(tab_display_title("", ""), "New Tab");
         assert_eq!(
             tab_display_title("My Page", "https://example.com"),
             "My Page"

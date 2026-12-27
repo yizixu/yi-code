@@ -1,6 +1,7 @@
 use crate::{
     acp::{self, Event, Input, Restore, SavedSession},
     command,
+    i18n::t,
     question::{self, Answer, Question},
     store::Conversation,
 };
@@ -40,7 +41,8 @@ struct PermissionMode {
     profile: &'static str,
     approval: &'static str,
     reviewer: &'static str,
-    description: &'static str,
+    description_en: &'static str,
+    description_zh: &'static str,
 }
 
 const PERMISSION_MODES: [PermissionMode; 4] = [
@@ -49,28 +51,32 @@ const PERMISSION_MODES: [PermissionMode; 4] = [
         profile: ":read-only",
         approval: "on-request",
         reviewer: "user",
-        description: "默认只读。需要编辑或在沙箱外执行时，由你审批。",
+        description_en: "Read-only by default. Requires your approval to edit files or run outside the sandbox.",
+        description_zh: "默认只读。需要编辑或在沙箱外执行时，由你审批。",
     },
     PermissionMode {
         id: "workspace",
         profile: ":workspace",
         approval: "on-request",
         reviewer: "user",
-        description: "允许编辑工作区文件，超出沙箱权限的操作由你审批。",
+        description_en: "Allows editing workspace files; actions outside sandbox permissions require your approval.",
+        description_zh: "允许编辑工作区文件，超出沙箱权限的操作由你审批。",
     },
     PermissionMode {
         id: "auto-review",
         profile: ":workspace",
         approval: "on-request",
         reviewer: "auto_review",
-        description: "允许编辑工作区文件，审批请求交给 Codex 自动审查。",
+        description_en: "Allows editing workspace files; approval requests are reviewed automatically by Codex.",
+        description_zh: "允许编辑工作区文件，审批请求交给 Codex 自动审查。",
     },
     PermissionMode {
         id: "full-access",
         profile: ":danger-full-access",
         approval: "never",
         reviewer: "user",
-        description: "关闭 Codex 沙箱，允许按当前系统账户权限执行，且无需审批。",
+        description_en: "Disables the Codex sandbox, allowing execution with current system account permissions without approval.",
+        description_zh: "关闭 Codex 沙箱，允许按当前系统账户权限执行，且无需审批。",
     },
 ];
 
@@ -115,13 +121,13 @@ impl PermissionModes {
         Some(
             SessionConfigOption::select(
                 PERMISSION_MODE,
-                "权限模式",
+                t("Permission mode", "权限模式"),
                 self.current.unwrap_or("custom"),
                 self.available
                     .iter()
                     .map(|mode| {
                         SessionConfigSelectOption::new(mode.id, mode.id)
-                            .description(mode.description.to_owned())
+                            .description(t(mode.description_en, mode.description_zh).to_owned())
                     })
                     .collect::<Vec<_>>(),
             )
@@ -203,13 +209,25 @@ impl Rpc {
         }
         match timeout(limit, rx).await {
             Ok(Ok(Ok(value))) => Ok(value),
-            Ok(Ok(Err(message))) => Err(anyhow!("{method} 失败：{message}")),
-            Ok(Err(_)) => Err(anyhow!("Codex 服务在响应 {method} 前已退出")),
+            Ok(Ok(Err(message))) => Err(anyhow!(
+                "{}",
+                crate::tf!("{method} failed: {message}", "{method} 失败：{message}")
+            )),
+            Ok(Err(_)) => Err(anyhow!(
+                "{}",
+                crate::tf!(
+                    "Codex service exited before responding to {method}",
+                    "Codex 服务在响应 {method} 前已退出"
+                )
+            )),
             Err(_) => {
                 self.pending.lock().unwrap().remove(&id);
                 Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
-                    format!("等待 Codex {method} 响应超时"),
+                    crate::tf!(
+                        "Timed out waiting for Codex {method} response",
+                        "等待 Codex {method} 响应超时"
+                    ),
                 )
                 .into())
             }
@@ -329,7 +347,7 @@ where
     };
     let account = result
         .get("account")
-        .context("缺少 Codex 账号状态")?
+        .context(t("Missing Codex account status", "缺少 Codex 账号状态"))?
         .clone();
     let requires_openai_auth = result
         .get("requiresOpenaiAuth")
@@ -418,18 +436,38 @@ pub fn reset_limits(credit_id: &str) -> Result<String> {
                 Duration::from_secs(15),
             )
             .await
-            .map_err(|_| anyhow!("无法确认重置结果，请刷新并核对剩余次数。"))?;
+            .map_err(|_| {
+                anyhow!(
+                    "{}",
+                    t(
+                        "Unable to confirm reset result. Please refresh and check remaining credits.",
+                        "无法确认重置结果，请刷新并核对剩余次数。",
+                    )
+                )
+            })?;
         reset_outcome(&result).map(str::to_owned)
     })
 }
 
 fn reset_outcome(result: &Value) -> Result<&'static str> {
     match result["outcome"].as_str() {
-        Some("reset") => Ok("Codex 额度已重置"),
-        Some("nothingToReset") => Ok("当前额度无需重置"),
-        Some("noCredit") => Err(anyhow!("没有可用的重置次数")),
-        Some("alreadyRedeemed") => Err(anyhow!("该次重置已使用")),
-        _ => Err(anyhow!("无法确认重置结果，请核对剩余次数。")),
+        Some("reset") => Ok(t("Codex quota has been reset", "Codex 额度已重置")),
+        Some("nothingToReset") => Ok(t("Current quota does not need a reset", "当前额度无需重置")),
+        Some("noCredit") => Err(anyhow!(
+            "{}",
+            t("No reset credits available", "没有可用的重置次数")
+        )),
+        Some("alreadyRedeemed") => Err(anyhow!(
+            "{}",
+            t("This reset credit has already been redeemed", "该次重置已使用")
+        )),
+        _ => Err(anyhow!(
+            "{}",
+            t(
+                "Unable to confirm reset result. Please check remaining credits.",
+                "无法确认重置结果，请核对剩余次数。",
+            )
+        )),
     }
 }
 
@@ -437,7 +475,10 @@ fn probe<T>(query: impl AsyncFnOnce(&Rpc) -> Result<T>) -> Result<T> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .context("无法创建 Codex 探测运行时")?
+        .context(t(
+            "Failed to create Codex probe runtime",
+            "无法创建 Codex 探测运行时",
+        ))?
         .block_on(probe_async(query))
 }
 
@@ -505,7 +546,10 @@ async fn probe_async<T>(query: impl AsyncFnOnce(&Rpc) -> Result<T>) -> Result<T>
     let mut command = command::codex_command()?;
     command.args(["app-server", "--stdio"]);
 
-    let job = command::process_job().context("无法创建 Codex 进程作业")?;
+    let job = command::process_job().context(t(
+        "Failed to create Codex process job",
+        "无法创建 Codex 进程作业",
+    ))?;
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
     let mut child = Command::from(command)
@@ -514,11 +558,23 @@ async fn probe_async<T>(query: impl AsyncFnOnce(&Rpc) -> Result<T>) -> Result<T>
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .context("无法启动 Codex app-server")?;
-    command::assign_child_job(&job, &child).context("无法将 Codex 进程绑定到探测生命周期")?;
+        .context(t(
+            "Failed to start Codex app-server",
+            "无法启动 Codex app-server",
+        ))?;
+    command::assign_child_job(&job, &child).context(t(
+        "Failed to bind Codex process to probe lifecycle",
+        "无法将 Codex 进程绑定到探测生命周期",
+    ))?;
 
-    let stdin = child.stdin.take().context("Codex 缺少标准输入")?;
-    let stdout = child.stdout.take().context("Codex 缺少标准输出")?;
+    let stdin = child
+        .stdin
+        .take()
+        .context(t("Codex is missing standard input", "Codex 缺少标准输入"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .context(t("Codex is missing standard output", "Codex 缺少标准输出"))?;
     let (stderr_tail, stderr_handle) = spawn_stderr_collector(child.stderr.take());
     let rpc = Arc::new(Rpc::new(stdin));
     let reader_rpc = rpc.clone();
@@ -547,7 +603,7 @@ async fn probe_async<T>(query: impl AsyncFnOnce(&Rpc) -> Result<T>) -> Result<T>
                             let text = err
                                 .get("message")
                                 .and_then(Value::as_str)
-                                .unwrap_or("未知错误")
+                                .unwrap_or_else(|| t("Unknown error", "未知错误"))
                                 .to_owned();
                             let _ = tx.send(Err(text));
                         } else {
@@ -558,8 +614,11 @@ async fn probe_async<T>(query: impl AsyncFnOnce(&Rpc) -> Result<T>) -> Result<T>
             }
         }
         let reason = match format_codex_stderr(&reader_stderr) {
-            Some(detail) => format!("Codex 进程已关闭（{detail}）"),
-            None => "Codex 进程已关闭".into(),
+            Some(detail) => crate::tf!(
+                "Codex process closed ({detail})",
+                "Codex 进程已关闭（{detail}）"
+            ),
+            None => t("Codex process closed", "Codex 进程已关闭").into(),
         };
         let waiters: Vec<_> = reader_rpc
             .pending
@@ -634,7 +693,10 @@ pub(crate) async fn connect(
         command.args(["-c", &yi_mcp_config(&executable, &args, &env)]);
     }
 
-    let job = command::process_job().context("无法创建 Codex 进程作业")?;
+    let job = command::process_job().context(t(
+        "Failed to create Codex process job",
+        "无法创建 Codex 进程作业",
+    ))?;
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
     let mut child = Command::from(command)
@@ -644,11 +706,23 @@ pub(crate) async fn connect(
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .context("无法启动 Codex app-server")?;
-    command::assign_child_job(&job, &child).context("无法将 Codex 进程绑定到会话生命周期")?;
+        .context(t(
+            "Failed to start Codex app-server",
+            "无法启动 Codex app-server",
+        ))?;
+    command::assign_child_job(&job, &child).context(t(
+        "Failed to bind Codex process to session lifecycle",
+        "无法将 Codex 进程绑定到会话生命周期",
+    ))?;
 
-    let stdin = child.stdin.take().context("Codex 缺少标准输入")?;
-    let stdout = child.stdout.take().context("Codex 缺少标准输出")?;
+    let stdin = child
+        .stdin
+        .take()
+        .context(t("Codex is missing standard input", "Codex 缺少标准输入"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .context(t("Codex is missing standard output", "Codex 缺少标准输出"))?;
     let (stderr_tail, stderr_handle) = spawn_stderr_collector(child.stderr.take());
     let rpc = Arc::new(Rpc::new(stdin));
     let state = Arc::new(Mutex::new(State::default()));
@@ -684,7 +758,7 @@ pub(crate) async fn connect(
                                     let text = err
                                         .get("message")
                                         .and_then(Value::as_str)
-                                        .unwrap_or("未知错误")
+                                        .unwrap_or_else(|| t("Unknown error", "未知错误"))
                                         .to_owned();
                                     let _ = tx.send(Err(text));
                                 } else {
@@ -720,8 +794,11 @@ pub(crate) async fn connect(
         // Fail any outstanding RPCs when stdout closes.
         let detail = format_codex_stderr(&reader_stderr);
         let close_msg = match detail {
-            Some(detail) => format!("Codex 服务连接已关闭（{detail}）"),
-            None => "Codex 服务连接已关闭".into(),
+            Some(detail) => crate::tf!(
+                "Codex service connection closed ({detail})",
+                "Codex 服务连接已关闭（{detail}）"
+            ),
+            None => t("Codex service connection closed", "Codex 服务连接已关闭").into(),
         };
         let waiters: Vec<_> = reader_rpc
             .pending
@@ -765,16 +842,26 @@ pub(crate) async fn connect(
     }
     let load_thread = async {
         let response = rpc.request(method, params, Duration::from_secs(30)).await?;
-        let thread = response.get("thread").context("Codex 未返回 thread 对象")?;
+        let thread = response.get("thread").context(t(
+            "Codex did not return a thread object",
+            "Codex 未返回 thread 对象",
+        ))?;
         let thread_id = thread
             .get("id")
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty())
-            .context("Codex 未返回有效线程标识")?
+            .context(t(
+                "Codex did not return a valid thread ID",
+                "Codex 未返回有效线程标识",
+            ))?
             .to_owned();
         state.lock().unwrap().thread_id = thread_id.clone();
         if let Some(saved) = &task.acp {
-            ensure!(thread_id == saved.id.0.as_ref(), "Codex 返回了不同的会话");
+            ensure!(
+                thread_id == saved.id.0.as_ref(),
+                "{}",
+                t("Codex returned a different session", "Codex 返回了不同的会话")
+            );
             if let Some(turns) = thread.get("turns").and_then(Value::as_array)
                 && !turns.is_empty()
             {
@@ -813,7 +900,7 @@ pub(crate) async fn connect(
             Duration::from_secs(10),
         )
         .await
-        .context("无法保存 Codex 会话")
+        .context(t("Failed to save Codex session", "无法保存 Codex 会话"))
     };
     let mut pending_draft = task.acp.is_none() && task.draft;
     if task.acp.is_none() && !task.draft {
@@ -903,13 +990,31 @@ pub(crate) async fn connect(
                 let code = status
                     .ok()
                     .and_then(|s| s.code())
-                    .map(|c| format!("退出码 {c}"));
+                    .map(|c| crate::tf!("exit code {c}", "退出码 {c}"));
                 let detail = format_codex_stderr(&stderr_tail);
                 match (code, detail) {
-                    (Some(c), Some(d)) => anyhow::bail!("Codex 进程已退出（{c}；{d}）"),
-                    (Some(c), None) => anyhow::bail!("Codex 进程已退出（{c}）"),
-                    (None, Some(d)) => anyhow::bail!("Codex 进程已退出（{d}）"),
-                    (None, None) => anyhow::bail!("Codex 进程已退出，连接已断开"),
+                    (Some(c), Some(d)) => anyhow::bail!(
+                        "{}",
+                        crate::tf!(
+                            "Codex process exited ({c}; {d})",
+                            "Codex 进程已退出（{c}；{d}）"
+                        )
+                    ),
+                    (Some(c), None) => anyhow::bail!(
+                        "{}",
+                        crate::tf!("Codex process exited ({c})", "Codex 进程已退出（{c}）")
+                    ),
+                    (None, Some(d)) => anyhow::bail!(
+                        "{}",
+                        crate::tf!("Codex process exited ({d})", "Codex 进程已退出（{d}）")
+                    ),
+                    (None, None) => anyhow::bail!(
+                        "{}",
+                        t(
+                            "Codex process exited and disconnected",
+                            "Codex 进程已退出，连接已断开",
+                        )
+                    ),
                 }
             }
             next = commands.recv() => match next {
@@ -927,13 +1032,21 @@ pub(crate) async fn connect(
                         CodexSlashCommand::Compact => {
                             if has_attachments(&attachments) {
                                 let _ = events.try_send(Event::PromptError(
-                                    "/compact 命令不支持附带图片或文件。".into(),
+                                    t(
+                                        "/compact does not support image or file attachments.",
+                                        "/compact 命令不支持附带图片或文件。",
+                                    )
+                                    .into(),
                                 ));
                                 continue;
                             }
                             if pending_draft {
                                 let _ = events.try_send(Event::PromptError(
-                                    "当前是全新草稿会话，还没有可压缩的上下文。".into(),
+                                    t(
+                                        "This is a new draft session with no context to compact yet.",
+                                        "当前是全新草稿会话，还没有可压缩的上下文。",
+                                    )
+                                    .into(),
                                 ));
                                 continue;
                             }
@@ -946,7 +1059,8 @@ pub(crate) async fn connect(
                                 )
                                 .await
                             {
-                                let _ = events.try_send(Event::PromptError(format!(
+                                let _ = events.try_send(Event::PromptError(crate::tf!(
+                                    "Failed to start context compaction: {error:#}",
                                     "触发上下文压缩失败：{error:#}"
                                 )));
                             }
@@ -955,7 +1069,11 @@ pub(crate) async fn connect(
                         CodexSlashCommand::Review(target) => {
                             if has_attachments(&attachments) {
                                 let _ = events.try_send(Event::PromptError(
-                                    "/review 原生代码审查命令暂不支持附带图片或文件。".into(),
+                                    t(
+                                        "/review native code review does not support image or file attachments yet.",
+                                        "/review 原生代码审查命令暂不支持附带图片或文件。",
+                                    )
+                                    .into(),
                                 ));
                                 continue;
                             }
@@ -983,7 +1101,8 @@ pub(crate) async fn connect(
                                     }
                                 }
                                 Err(error) => {
-                                    let _ = events.try_send(Event::PromptError(format!(
+                                    let _ = events.try_send(Event::PromptError(crate::tf!(
+                                        "Failed to start Codex code review: {error:#}",
                                         "启动 Codex 代码审查失败：{error:#}"
                                     )));
                                 }
@@ -993,13 +1112,21 @@ pub(crate) async fn connect(
                         CodexSlashCommand::Shell(command) => {
                             if has_attachments(&attachments) {
                                 let _ = events.try_send(Event::PromptError(
-                                    "/shell 命令不支持附带图片或文件。".into(),
+                                    t(
+                                        "/shell does not support image or file attachments.",
+                                        "/shell 命令不支持附带图片或文件。",
+                                    )
+                                    .into(),
                                 ));
                                 continue;
                             }
                             if command.trim().is_empty() {
                                 let _ = events.try_send(Event::PromptError(
-                                    "用法：`/shell <要在当前工作区执行的命令>`".into(),
+                                    t(
+                                        "Usage: `/shell <command to run in the current workspace>`",
+                                        "用法：`/shell <要在当前工作区执行的命令>`",
+                                    )
+                                    .into(),
                                 ));
                                 continue;
                             }
@@ -1019,7 +1146,8 @@ pub(crate) async fn connect(
                                     pending_draft = false;
                                 }
                                 Err(error) => {
-                                    let _ = events.try_send(Event::PromptError(format!(
+                                    let _ = events.try_send(Event::PromptError(crate::tf!(
+                                        "Failed to run Codex shell command: {error:#}",
                                         "执行 Codex Shell 命令失败：{error:#}"
                                     )));
                                 }
@@ -1031,7 +1159,8 @@ pub(crate) async fn connect(
                             match reply {
                                 Ok(msg) => emit_instant_reply(events, msg),
                                 Err(error) => {
-                                    let _ = events.try_send(Event::PromptError(format!(
+                                    let _ = events.try_send(Event::PromptError(crate::tf!(
+                                        "Failed to execute /goal: {error:#}",
                                         "执行 /goal 失败：{error:#}"
                                     )));
                                 }
@@ -1060,7 +1189,7 @@ pub(crate) async fn connect(
                                         .find(|item| item.id == current)
                                         .map(|item| item.id)
                                 })
-                                .unwrap_or("默认");
+                                .unwrap_or_else(|| t("Default", "默认"));
                             let msg = format_codex_status_reply(
                                 &thread_id,
                                 &cwd_str,
@@ -1085,7 +1214,8 @@ pub(crate) async fn connect(
                             {
                                 Ok(val) => emit_instant_reply(events, format_codex_mcp_reply(&val)),
                                 Err(error) => {
-                                    let _ = events.try_send(Event::PromptError(format!(
+                                    let _ = events.try_send(Event::PromptError(crate::tf!(
+                                        "Failed to query MCP server status: {error:#}",
                                         "查询 MCP 服务器状态失败：{error:#}"
                                     )));
                                 }
@@ -1154,7 +1284,11 @@ pub(crate) async fn connect(
                     (state.turn_id.clone(), !state.questions.is_empty())
                 };
                 let result = if waiting {
-                    Err("请先回答智能体的问题".into())
+                    Err(t(
+                        "Please answer the agent's question first",
+                        "请先回答智能体的问题",
+                    )
+                    .into())
                 } else if let Some(turn_id) = active_turn {
                     rpc.request(
                         "turn/steer",
@@ -1169,7 +1303,7 @@ pub(crate) async fn connect(
                     .map(|_| ())
                     .map_err(|error| format!("{error:#}"))
                 } else {
-                    Err("本轮已结束".into())
+                    Err(t("Turn has already ended", "本轮已结束").into())
                 };
                 let _ = events.try_send(Event::SteerResult(entry, result));
             }
@@ -1180,13 +1314,19 @@ pub(crate) async fn connect(
                         .as_mut()
                         .filter(|_| config_id.0.as_ref() == PERMISSION_MODE)
                     else {
-                        let _ =
-                            events.try_send(Event::ConfigSet(Err("Codex 权限模式不可用".into())));
+                        let _ = events.try_send(Event::ConfigSet(Err(
+                            t("Codex permission mode is unavailable", "Codex 权限模式不可用")
+                                .into(),
+                        )));
                         continue;
                     };
                     let Some(mode) = modes.available.iter().find(|mode| mode.id == next) else {
                         let _ = events.try_send(Event::ConfigSet(Err(
-                            "当前 Codex 配置不允许此权限模式".into(),
+                            t(
+                                "This permission mode is not allowed by the current Codex configuration",
+                                "当前 Codex 配置不允许此权限模式",
+                            )
+                            .into(),
                         )));
                         continue;
                     };
@@ -1212,10 +1352,14 @@ pub(crate) async fn connect(
                                 .downcast_ref::<std::io::Error>()
                                 .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut) =>
                         {
-                            return Err(error.context("权限模式状态未知，请重新连接以核对当前设置"));
+                            return Err(error.context(t(
+                                "Permission mode state is unknown; reconnect to verify current settings",
+                                "权限模式状态未知，请重新连接以核对当前设置",
+                            )));
                         }
                         Err(error) => {
-                            let _ = events.try_send(Event::ConfigSet(Err(format!(
+                            let _ = events.try_send(Event::ConfigSet(Err(crate::tf!(
+                                "Failed to switch Codex permission mode: {error:#}",
                                 "切换 Codex 权限模式失败：{error:#}"
                             ))));
                             continue;
@@ -1449,12 +1593,12 @@ fn default_tier_for(catalog: &[ModelEntry], current: &str) -> Option<String> {
 
 fn effort_label(effort: &str) -> String {
     match effort {
-        "none" => "关闭".into(),
-        "minimal" => "极低".into(),
-        "low" => "低".into(),
-        "medium" => "中".into(),
-        "high" => "高".into(),
-        "xhigh" => "极高".into(),
+        "none" => t("Off", "关闭").into(),
+        "minimal" => t("Minimal", "极低").into(),
+        "low" => t("Low", "低").into(),
+        "medium" => t("Medium", "中").into(),
+        "high" => t("High", "高").into(),
+        "xhigh" => t("Extra High", "极高").into(),
         other => other.to_owned(),
     }
 }
@@ -1491,7 +1635,7 @@ fn build_session_config(
             current_model.to_owned()
         };
         result.push(
-            SessionConfigOption::select("model", "模型", current_id, model_options)
+            SessionConfigOption::select("model", t("Model", "模型"), current_id, model_options)
                 .category(SessionConfigOptionCategory::Model),
         );
     }
@@ -1514,7 +1658,7 @@ fn build_session_config(
         result.push(
             SessionConfigOption::select(
                 "reasoning_effort",
-                "思考程度",
+                t("Reasoning effort", "思考程度"),
                 current_eff,
                 effort_options,
             )
@@ -1522,7 +1666,7 @@ fn build_session_config(
         );
     }
 
-    let mut tiers = vec![("default".to_owned(), "标准".to_owned())];
+    let mut tiers = vec![("default".to_owned(), t("Standard", "标准").to_owned())];
     for (id, name) in tiers_for(catalog, current_model) {
         if !tiers.iter().any(|(existing, _)| existing == &id) {
             tiers.push((id, name));
@@ -1542,8 +1686,13 @@ fn build_session_config(
         .collect();
     if tier_options.len() > 1 {
         result.push(
-            SessionConfigOption::select("service_tier", "速度模式", active_tier, tier_options)
-                .category(SessionConfigOptionCategory::Speed),
+            SessionConfigOption::select(
+                "service_tier",
+                t("Speed mode", "速度模式"),
+                active_tier,
+                tier_options,
+            )
+            .category(SessionConfigOptionCategory::Speed),
         );
     }
 
@@ -1571,7 +1720,13 @@ async fn handle_server_request(
     };
     if let Some((question, response)) = question {
         let Some(question) = question else {
-            let _ = rpc.respond_error(rpc_id, -32602, "不支持此提问格式").await;
+            let _ = rpc
+                .respond_error(
+                    rpc_id,
+                    -32602,
+                    t("Unsupported question format", "不支持此提问格式"),
+                )
+                .await;
             return;
         };
         let token = Uuid::new_v4();
@@ -1603,7 +1758,7 @@ async fn handle_server_request(
             let command = params
                 .get("command")
                 .and_then(Value::as_str)
-                .unwrap_or("执行命令")
+                .unwrap_or_else(|| t("Run command", "执行命令"))
                 .to_owned();
             let mut input = serde_json::Map::new();
             input.insert("command".into(), json!(command));
@@ -1619,13 +1774,21 @@ async fn handle_server_request(
                 item_id,
                 Value::Object(input),
                 vec![
-                    ("accept", "允许执行", PermissionOptionKind::AllowOnce),
+                    (
+                        "accept",
+                        t("Allow execution", "允许执行"),
+                        PermissionOptionKind::AllowOnce,
+                    ),
                     (
                         "acceptForSession",
-                        "本会话持续允许",
+                        t("Always allow in this session", "本会话持续允许"),
                         PermissionOptionKind::AllowAlways,
                     ),
-                    ("decline", "拒绝执行", PermissionOptionKind::RejectOnce),
+                    (
+                        "decline",
+                        t("Deny execution", "拒绝执行"),
+                        PermissionOptionKind::RejectOnce,
+                    ),
                 ],
             )
         }
@@ -1643,24 +1806,36 @@ async fn handle_server_request(
                 input.insert("grantRoot".into(), json!(root));
             }
             (
-                "修改工作区文件".to_owned(),
+                t("Modify workspace files", "修改工作区文件").to_owned(),
                 ToolKind::Edit,
                 item_id,
                 Value::Object(input),
                 vec![
-                    ("accept", "允许修改", PermissionOptionKind::AllowOnce),
+                    (
+                        "accept",
+                        t("Allow edit", "允许修改"),
+                        PermissionOptionKind::AllowOnce,
+                    ),
                     (
                         "acceptForSession",
-                        "本会话持续允许",
+                        t("Always allow in this session", "本会话持续允许"),
                         PermissionOptionKind::AllowAlways,
                     ),
-                    ("decline", "拒绝修改", PermissionOptionKind::RejectOnce),
+                    (
+                        "decline",
+                        t("Deny edit", "拒绝修改"),
+                        PermissionOptionKind::RejectOnce,
+                    ),
                 ],
             )
         }
         _ => {
             let _ = rpc
-                .respond_error(rpc_id, -32601, "客户端未实现该请求")
+                .respond_error(
+                    rpc_id,
+                    -32601,
+                    t("Client has not implemented this request", "客户端未实现该请求"),
+                )
                 .await;
             return;
         }
@@ -1865,7 +2040,7 @@ fn handle_notification(
                 .and_then(|e| e.get("message").or(Some(e)))
                 .and_then(Value::as_str)
                 .or_else(|| params.get("message").and_then(Value::as_str))
-                .unwrap_or("Codex 服务返回错误");
+                .unwrap_or_else(|| t("Codex service returned an error", "Codex 服务返回错误"));
             let message = command::redact_sensitive_text(raw_message.trim());
             let will_retry = params
                 .get("willRetry")
@@ -1873,7 +2048,10 @@ fn handle_notification(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             if will_retry {
-                let notice = format!("\n[Codex 出现临时错误，正在重试：{message}]\n");
+                let notice = crate::tf!(
+                    "\n[Codex encountered a temporary error, retrying: {message}]\n",
+                    "\n[Codex 出现临时错误，正在重试：{message}]\n"
+                );
                 let chunk = ContentChunk::new(ContentBlock::Text(TextContent::new(notice)));
                 let _ = events.try_send(Event::Update(Box::new(SessionUpdate::AgentThoughtChunk(
                     chunk,
@@ -1931,7 +2109,7 @@ fn handle_notification(
                         .and_then(|t| t.get("error"))
                         .and_then(|e| e.get("message"))
                         .and_then(Value::as_str)
-                        .unwrap_or("Codex 本轮执行失败")
+                        .unwrap_or_else(|| t("Codex turn execution failed", "Codex 本轮执行失败"))
                         .to_owned();
                     let _ = events.try_send(Event::PromptError(message));
                 }
@@ -2098,7 +2276,7 @@ fn handle_completed_item(
                 ))));
             }
             let chunk = ContentChunk::new(ContentBlock::Text(TextContent::new(
-                acp::COMPACT_COMPLETED_MESSAGE,
+                acp::compact_completed_message(),
             )));
             let _ = events.try_send(Event::Update(Box::new(SessionUpdate::AgentMessageChunk(
                 chunk,
@@ -2272,32 +2450,50 @@ fn codex_builtin_commands() -> Vec<AvailableCommand> {
     vec![
         tagged_command(
             "compact",
-            "压缩当前 Codex 会话上下文以释放窗口空间",
+            t(
+                "Compact current Codex session context to free up window space",
+                "压缩当前 Codex 会话上下文以释放窗口空间",
+            ),
             "command",
         ),
         tagged_command(
             "review",
-            "使用 Codex 原生代码审查（默认审查未提交改动，支持 branch <分支> / commit <sha> / 自定义说明）",
+            t(
+                "Use Codex native code review (reviews uncommitted changes by default; supports branch <name> / commit <sha> / custom instructions)",
+                "使用 Codex 原生代码审查（默认审查未提交改动，支持 branch <分支> / commit <sha> / 自定义说明）",
+            ),
             "command",
         ),
         tagged_command(
             "goal",
-            "查看、设置或清除当前 Codex 会话目标（/goal [目标 | pause | resume | clear]）",
+            t(
+                "View, set, or clear the current Codex session goal (/goal [goal | pause | resume | clear])",
+                "查看、设置或清除当前 Codex 会话目标（/goal [目标 | pause | resume | clear]）",
+            ),
             "command",
         ),
         tagged_command(
             "shell",
-            "在当前工作区执行 Shell 命令并将输出加入 Codex 上下文（/shell <命令>）",
+            t(
+                "Run a shell command in the current workspace and add its output to Codex context (/shell <command>)",
+                "在当前工作区执行 Shell 命令并将输出加入 Codex 上下文（/shell <命令>）",
+            ),
             "command",
         ),
         tagged_command(
             "status",
-            "查看当前 Codex 会话状态（模型、推理等级、目标与 MCP）",
+            t(
+                "View current Codex session status (model, reasoning effort, goal, and MCP)",
+                "查看当前 Codex 会话状态（模型、推理等级、目标与 MCP）",
+            ),
             "command",
         ),
         tagged_command(
             "mcp",
-            "查看当前 Codex 会话已加载的 MCP 服务器与工具状态",
+            t(
+                "View loaded MCP servers and tool status in the current Codex session",
+                "查看当前 Codex 会话已加载的 MCP 服务器与工具状态",
+            ),
             "command",
         ),
     ]
@@ -2336,7 +2532,7 @@ fn parse_custom_prompt_markdown(name: String, raw: &str) -> Option<CodexCustomPr
             .lines()
             .map(str::trim)
             .find(|line| !line.is_empty())
-            .unwrap_or("自定义 Codex 提示词")
+            .unwrap_or_else(|| t("Custom Codex prompt", "自定义 Codex 提示词"))
             .trim_start_matches('#')
             .trim()
             .chars()
@@ -2518,12 +2714,12 @@ fn emit_instant_reply(events: &async_channel::Sender<Event>, text: String) {
 
 fn goal_status_label(status: &str) -> &str {
     match status {
-        "active" => "进行中",
-        "paused" => "已暂停",
-        "blocked" => "阻塞中",
-        "usageLimited" => "受额度限制",
-        "budgetLimited" => "受预算限制",
-        "complete" => "已完成",
+        "active" => t("Active", "进行中"),
+        "paused" => t("Paused", "已暂停"),
+        "blocked" => t("Blocked", "阻塞中"),
+        "usageLimited" => t("Usage limited", "受额度限制"),
+        "budgetLimited" => t("Budget limited", "受预算限制"),
+        "complete" => t("Completed", "已完成"),
         other => other,
     }
 }
@@ -2542,15 +2738,24 @@ fn format_goal_summary(goal: &Value) -> Option<String> {
         .get("status")
         .and_then(Value::as_str)
         .map(goal_status_label)
-        .unwrap_or("进行中");
+        .unwrap_or_else(|| t("Active", "进行中"));
     let tokens = obj.get("tokensUsed").and_then(Value::as_u64);
     let budget = obj.get("tokenBudget").and_then(Value::as_u64);
-    let mut out = format!("**当前会话目标**（{status}）\n\n{objective}");
+    let mut out = crate::tf!(
+        "**Current Session Goal** ({status})\n\n{objective}",
+        "**当前会话目标**（{status}）\n\n{objective}"
+    );
     if let Some(used) = tokens {
         if let Some(limit) = budget {
-            out.push_str(&format!("\n\n- Token 消耗：{used} / {limit}"));
+            out.push_str(&crate::tf!(
+                "\n\n- Token usage: {used} / {limit}",
+                "\n\n- Token 消耗：{used} / {limit}"
+            ));
         } else if used > 0 {
-            out.push_str(&format!("\n\n- Token 消耗：{used}"));
+            out.push_str(&crate::tf!(
+                "\n\n- Token usage: {used}",
+                "\n\n- Token 消耗：{used}"
+            ));
         }
     }
     Some(out)
@@ -2571,8 +2776,11 @@ async fn execute_codex_goal_command(
                 )
                 .await?;
             Ok(format_goal_summary(&val).unwrap_or_else(|| {
-                "当前会话尚未设置目标。\n\n使用 `/goal <目标描述>` 设置目标，或 `/goal clear` 清除目标。"
-                    .to_owned()
+                t(
+                    "No goal is set for the current session.\n\nUse `/goal <goal description>` to set one, or `/goal clear` to clear it.",
+                    "当前会话尚未设置目标。\n\n使用 `/goal <目标描述>` 设置目标，或 `/goal clear` 清除目标。",
+                )
+                .to_owned()
             }))
         }
         CodexGoalAction::Clear => {
@@ -2582,7 +2790,7 @@ async fn execute_codex_goal_command(
                 Duration::from_secs(10),
             )
             .await?;
-            Ok("已清除当前会话目标。".to_owned())
+            Ok(t("Cleared the current session goal.", "已清除当前会话目标。").to_owned())
         }
         CodexGoalAction::Pause => {
             rpc.request(
@@ -2591,7 +2799,7 @@ async fn execute_codex_goal_command(
                 Duration::from_secs(10),
             )
             .await?;
-            Ok("已暂停当前会话目标。".to_owned())
+            Ok(t("Paused the current session goal.", "已暂停当前会话目标。").to_owned())
         }
         CodexGoalAction::Resume => {
             rpc.request(
@@ -2600,7 +2808,7 @@ async fn execute_codex_goal_command(
                 Duration::from_secs(10),
             )
             .await?;
-            Ok("已恢复当前会话目标。".to_owned())
+            Ok(t("Resumed the current session goal.", "已恢复当前会话目标。").to_owned())
         }
         CodexGoalAction::Set(objective) => {
             let val = rpc
@@ -2615,8 +2823,12 @@ async fn execute_codex_goal_command(
                     Duration::from_secs(10),
                 )
                 .await?;
-            Ok(format_goal_summary(&val)
-                .unwrap_or_else(|| format!("已设置当前会话目标：{objective}")))
+            Ok(format_goal_summary(&val).unwrap_or_else(|| {
+                crate::tf!(
+                    "Set current session goal: {objective}",
+                    "已设置当前会话目标：{objective}"
+                )
+            }))
         }
     }
 }
@@ -2628,9 +2840,17 @@ fn format_codex_mcp_reply(value: &Value) -> String {
         .map(Vec::as_slice)
         .unwrap_or(&[]);
     if servers.is_empty() {
-        return "当前 Codex 会话未加载任何 MCP 服务器。".to_owned();
+        return t(
+            "No MCP servers are loaded in the current Codex session.",
+            "当前 Codex 会话未加载任何 MCP 服务器。",
+        )
+        .to_owned();
     }
-    let mut lines = vec![format!("**Codex MCP 服务器（{} 个）**\n", servers.len())];
+    let mut lines = vec![crate::tf!(
+        "**Codex MCP Servers ({})**\n",
+        "**Codex MCP 服务器（{} 个）**\n",
+        servers.len()
+    )];
     for server in servers {
         let name = server
             .get("name")
@@ -2651,7 +2871,8 @@ fn format_codex_mcp_reply(value: &Value) -> String {
             .and_then(Value::as_array)
             .map(Vec::len)
             .unwrap_or(0);
-        lines.push(format!(
+        lines.push(crate::tf!(
+            "- `{name}` · {tool_count} tools · {resource_count} resources · Auth: `{auth}`",
             "- `{name}` · 工具 {tool_count} 个 · 资源 {resource_count} 个 · 认证状态：`{auth}`"
         ));
     }
@@ -2669,22 +2890,35 @@ fn format_codex_status_reply(
     goal: Option<&Value>,
     mcp: Option<&Value>,
 ) -> String {
-    let effort_label = effort.unwrap_or("默认");
-    let tier_label = if tier == "fast" { "快速" } else { "标准" };
+    let effort_label = effort.unwrap_or_else(|| t("Default", "默认"));
+    let tier_label = if tier == "fast" {
+        t("Fast", "快速")
+    } else {
+        t("Standard", "标准")
+    };
     let mcp_count = mcp
         .and_then(|v| v.get("data"))
         .and_then(Value::as_array)
         .map(Vec::len);
     let mut lines = vec![
-        "**Codex 会话状态**\n".to_owned(),
-        format!("- 模型：`{model}`"),
-        format!("- 推理强度：`{effort_label}` · 服务档位：{tier_label}"),
-        format!("- 权限模式：{mode_label}"),
-        format!("- 线程 ID：`{thread_id}`"),
-        format!("- 工作目录：`{cwd}`"),
+        t("**Codex Session Status**\n", "**Codex 会话状态**\n").to_owned(),
+        crate::tf!("- Model: `{model}`", "- 模型：`{model}`"),
+        crate::tf!(
+            "- Reasoning effort: `{effort_label}` · Service tier: {tier_label}",
+            "- 推理强度：`{effort_label}` · 服务档位：{tier_label}"
+        ),
+        crate::tf!(
+            "- Permission mode: {mode_label}",
+            "- 权限模式：{mode_label}"
+        ),
+        crate::tf!("- Thread ID: `{thread_id}`", "- 线程 ID：`{thread_id}`"),
+        crate::tf!("- Working directory: `{cwd}`", "- 工作目录：`{cwd}`"),
     ];
     if let Some(count) = mcp_count {
-        lines.push(format!("- MCP 服务器：{count} 个（输入 `/mcp` 查看详情）"));
+        lines.push(crate::tf!(
+            "- MCP servers: {count} (run `/mcp` for details)",
+            "- MCP 服务器：{count} 个（输入 `/mcp` 查看详情）"
+        ));
     }
     if let Some(summary) = goal.and_then(format_goal_summary) {
         lines.push(String::new());
@@ -2778,9 +3012,15 @@ fn replay_item(item: &Value, events: &async_channel::Sender<Event>) {
             }
             let mut text = text_parts.join("\n");
             if unresolved_images > 0 && text.trim().is_empty() && images.is_empty() {
-                text = format!("[已附带 {unresolved_images} 张图片]");
+                text = crate::tf!(
+                    "[{unresolved_images} image(s) attached]",
+                    "[已附带 {unresolved_images} 张图片]"
+                );
             } else if unresolved_images > 0 {
-                text = format!("[已附带 {unresolved_images} 张图片]\n{text}");
+                text = crate::tf!(
+                    "[{unresolved_images} image(s) attached]\n{text}",
+                    "[已附带 {unresolved_images} 张图片]\n{text}"
+                );
             }
             if !text.is_empty() {
                 let mut chunk = ContentChunk::new(ContentBlock::Text(TextContent::new(text)));
@@ -2837,7 +3077,7 @@ fn replay_item(item: &Value, events: &async_channel::Sender<Event>) {
             }
             if status == ToolCallStatus::Completed {
                 let mut chunk = ContentChunk::new(ContentBlock::Text(TextContent::new(
-                    acp::COMPACT_COMPLETED_MESSAGE,
+                    acp::compact_completed_message(),
                 )));
                 chunk.message_id = item_id.map(|id| format!("{id}-done").into());
                 let _ = events.try_send(Event::Update(Box::new(SessionUpdate::AgentMessageChunk(
@@ -2943,16 +3183,16 @@ fn tool_call_from_item(item: &Value, status: ToolCallStatus) -> Option<ToolCall>
     match kind {
         "collabAgentToolCall" | "subAgentActivity" => {
             let action = match item["tool"].as_str().or_else(|| item["kind"].as_str()) {
-                Some("spawnAgent" | "started") => "启动",
-                Some("sendInput" | "sendMessage" | "interacted") => "发送消息",
-                Some("followupTask") => "追加任务",
-                Some("resumeAgent") => "恢复",
-                Some("wait") => "等待结果",
-                Some("closeAgent") => "关闭",
-                Some("listAgents") => "查看列表",
-                Some("interruptAgent" | "interrupted") => "中断",
-                Some("completed") => "完成",
-                _ => "执行任务",
+                Some("spawnAgent" | "started") => t("Start", "启动"),
+                Some("sendInput" | "sendMessage" | "interacted") => t("Send message", "发送消息"),
+                Some("followupTask") => t("Follow-up task", "追加任务"),
+                Some("resumeAgent") => t("Resume", "恢复"),
+                Some("wait") => t("Wait for result", "等待结果"),
+                Some("closeAgent") => t("Close", "关闭"),
+                Some("listAgents") => t("List agents", "查看列表"),
+                Some("interruptAgent" | "interrupted") => t("Interrupt", "中断"),
+                Some("completed") => t("Completed", "完成"),
+                _ => t("Run task", "执行任务"),
             };
             let mut title = action.to_owned();
             for key in ["agentPath", "model"] {
@@ -2982,7 +3222,7 @@ fn tool_call_from_item(item: &Value, status: ToolCallStatus) -> Option<ToolCall>
             let command = item
                 .get("command")
                 .and_then(Value::as_str)
-                .unwrap_or("执行命令")
+                .unwrap_or_else(|| t("Run command", "执行命令"))
                 .to_owned();
             let mut input = serde_json::Map::new();
             input.insert("command".into(), json!(command));
@@ -2999,9 +3239,9 @@ fn tool_call_from_item(item: &Value, status: ToolCallStatus) -> Option<ToolCall>
         "fileChange" => {
             let paths = file_change_paths(item);
             let title = if paths.is_empty() {
-                "文件变更".to_owned()
+                t("File changes", "文件变更").to_owned()
             } else {
-                format!("修改 {}", paths.join(" · "))
+                crate::tf!("Edit {}", "修改 {}", paths.join(" · "))
             };
             let locations: Vec<ToolCallLocation> = paths
                 .into_iter()
@@ -3040,7 +3280,7 @@ fn tool_call_from_item(item: &Value, status: ToolCallStatus) -> Option<ToolCall>
                 .get("query")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("网页搜索")
+                .unwrap_or_else(|| t("Web search", "网页搜索"))
                 .to_owned();
             Some(
                 ToolCall::new(id, query)
@@ -3049,7 +3289,7 @@ fn tool_call_from_item(item: &Value, status: ToolCallStatus) -> Option<ToolCall>
             )
         }
         "contextCompaction" => Some(
-            ToolCall::new(id, acp::COMPACT_TOOL_TITLE)
+            ToolCall::new(id, acp::compact_tool_title())
                 .kind(ToolKind::Other)
                 .status(status),
         ),
@@ -3060,13 +3300,15 @@ fn tool_call_from_item(item: &Value, status: ToolCallStatus) -> Option<ToolCall>
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             let title = match target {
-                Some(label) => format!("开始代码审查 · {label}"),
-                None => "开始代码审查".to_owned(),
+                Some(label) => {
+                    crate::tf!("Start code review · {label}", "开始代码审查 · {label}")
+                }
+                None => t("Start code review", "开始代码审查").to_owned(),
             };
             Some(ToolCall::new(id, title).kind(ToolKind::Read).status(status))
         }
         "exitedReviewMode" => Some(
-            ToolCall::new(id, "完成代码审查")
+            ToolCall::new(id, t("Code review completed", "完成代码审查"))
                 .kind(ToolKind::Read)
                 .status(status),
         ),
@@ -3087,9 +3329,11 @@ fn tool_update_from_completed_item(item: &Value) -> Option<ToolCallUpdate> {
                 .unwrap_or_default();
             let exit = item.get("exitCode").and_then(Value::as_i64);
             let summary = match (output.is_empty(), exit) {
-                (false, Some(code)) if code != 0 => format!("{output}\n[退出码 {code}]"),
+                (false, Some(code)) if code != 0 => {
+                    crate::tf!("{output}\n[exit code {code}]", "{output}\n[退出码 {code}]")
+                }
                 (false, _) => output.to_owned(),
-                (true, Some(code)) => format!("[退出码 {code}]"),
+                (true, Some(code)) => crate::tf!("[exit code {code}]", "[退出码 {code}]"),
                 (true, None) => String::new(),
             };
             if !summary.is_empty() {
@@ -3298,8 +3542,11 @@ mod tests {
     #[test]
     fn reset_results_distinguish_noop_and_unavailable_credits() {
         let outcome = |value: &str| reset_outcome(&json!({"outcome":value}));
-        assert_eq!(outcome("reset").unwrap(), "Codex 额度已重置");
-        assert_eq!(outcome("nothingToReset").unwrap(), "当前额度无需重置");
+        assert_eq!(outcome("reset").unwrap(), "Codex quota has been reset");
+        assert_eq!(
+            outcome("nothingToReset").unwrap(),
+            "Current quota does not need a reset"
+        );
         for value in ["noCredit", "alreadyRedeemed", "unknown"] {
             assert!(outcome(value).is_err());
         }
@@ -3867,12 +4114,12 @@ mod tests {
         while let Ok(event) = rx.try_recv() {
             if let Event::Update(update) = event {
                 match *update {
-                    SessionUpdate::ToolCall(call) if call.title.contains("压缩") => {
+                    SessionUpdate::ToolCall(call) if call.title == acp::compact_tool_title() => {
                         saw_compact_tool = true;
                     }
                     SessionUpdate::AgentMessageChunk(chunk) => {
                         if let ContentBlock::Text(text) = chunk.content {
-                            if text.text.contains("上下文压缩") {
+                            if text.text == acp::compact_completed_message() {
                                 saw_compact_reply = true;
                             }
                             if text.text.contains("No blocking issues found.") {
@@ -3899,12 +4146,12 @@ mod tests {
         while let Ok(event) = replay_rx.try_recv() {
             if let Event::Update(update) = event {
                 match *update {
-                    SessionUpdate::ToolCall(call) if call.title == acp::COMPACT_TOOL_TITLE => {
+                    SessionUpdate::ToolCall(call) if call.title == acp::compact_tool_title() => {
                         replayed_tool = true;
                     }
                     SessionUpdate::AgentMessageChunk(chunk) => {
                         if let ContentBlock::Text(text) = chunk.content
-                            && text.text == acp::COMPACT_COMPLETED_MESSAGE
+                            && text.text == acp::compact_completed_message()
                         {
                             replayed_reply = true;
                         }
@@ -4129,7 +4376,7 @@ mod tests {
                     let ContentBlock::Text(text) = chunk.content else {
                         panic!("expected text thought");
                     };
-                    assert!(text.text.contains("正在重试"));
+                    assert!(text.text.contains("retrying"));
                     assert!(!text.text.contains("secret-token-12345"));
                 }
                 _ => panic!("expected AgentThoughtChunk"),

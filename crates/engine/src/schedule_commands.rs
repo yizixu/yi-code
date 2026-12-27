@@ -1,4 +1,5 @@
 use crate::cli;
+use crate::i18n::t;
 use crate::{
     agent::Agent,
     schedule::{
@@ -91,9 +92,9 @@ pub fn execute(
                 .collect(),
         )),
         S::Show { id, limit } => {
-            let task = store
-                .get(id)
-                .with_context(|| format!("找不到定时任务 {id}"))?;
+            let task = store.get(id).with_context(|| {
+                crate::tf!("Scheduled task not found: {id}", "找不到定时任务 {id}")
+            })?;
             Outcome::Read(library.schedule_detail_json(task, limit.clamp(1, 50)))
         }
         S::Save(args) => {
@@ -109,7 +110,13 @@ pub fn execute(
             run_id: store.enqueue_manual(id, Local::now())?,
         },
         S::Delete { id, confirm } => {
-            ensure!(confirm, "请使用 --confirm 确认删除定时任务");
+            ensure!(
+                confirm,
+                t(
+                    "Please confirm scheduled task deletion with --confirm",
+                    "请使用 --confirm 确认删除定时任务"
+                )
+            );
             Outcome::Deleted(store.delete(id)?)
         }
     })
@@ -157,7 +164,7 @@ fn build_draft(
         .map(|id| {
             store
                 .get(id)
-                .with_context(|| format!("找不到定时任务 {id}"))
+                .with_context(|| crate::tf!("Scheduled task not found: {id}", "找不到定时任务 {id}"))
         })
         .transpose()?;
     let trigger = build_cli_trigger(
@@ -184,7 +191,10 @@ fn build_draft(
         id,
         name: name
             .or_else(|| existing.map(|t| t.name.clone()))
-            .context("请通过 --name 指定任务名称")?,
+            .context(t(
+                "Please specify a task name with --name",
+                "请通过 --name 指定任务名称",
+            ))?,
         enabled: enabled.unwrap_or_else(|| existing.is_none_or(|t| t.enabled)),
         trigger,
         target,
@@ -229,32 +239,65 @@ impl Library {
                 agent,
                 ..
             } => {
-                self.workspace_by_id(workspace_id)
-                    .with_context(|| format!("找不到目标工作区：{workspace_id}"))?;
-                ensure!(enabled(*agent), "供应商 {} 未启用", agent.name());
+                self.workspace_by_id(workspace_id).with_context(|| {
+                    crate::tf!(
+                        "Target workspace not found: {workspace_id}",
+                        "找不到目标工作区：{workspace_id}"
+                    )
+                })?;
+                ensure!(
+                    enabled(*agent),
+                    crate::tf!(
+                        "Provider {} is not enabled",
+                        "供应商 {} 未启用",
+                        agent.name()
+                    )
+                );
             }
             ScheduleTarget::Bot {
                 workspace_id,
                 bot_id,
                 ..
             } => {
-                self.workspace_by_id(workspace_id)
-                    .with_context(|| format!("找不到目标工作区：{workspace_id}"))?;
-                let bot = self
-                    .global_bot(*bot_id)
-                    .with_context(|| format!("找不到 Bot：{bot_id}"))?;
+                self.workspace_by_id(workspace_id).with_context(|| {
+                    crate::tf!(
+                        "Target workspace not found: {workspace_id}",
+                        "找不到目标工作区：{workspace_id}"
+                    )
+                })?;
+                let bot = self.global_bot(*bot_id).with_context(|| {
+                    crate::tf!("Bot not found: {bot_id}", "找不到 Bot：{bot_id}")
+                })?;
                 ensure!(
                     enabled(bot.agent),
-                    "Bot 关联的供应商 {} 未启用",
-                    bot.agent.name()
+                    crate::tf!(
+                        "Bot's provider {} is not enabled",
+                        "Bot 关联的供应商 {} 未启用",
+                        bot.agent.name()
+                    )
                 );
             }
             ScheduleTarget::Session { session_id } => {
-                let (_, _, session) = self
-                    .session_workspace(session_id)
-                    .with_context(|| format!("找不到目标会话：{session_id}"))?;
-                ensure!(!session.archived, "目标会话已归档，请先恢复或更换目标");
-                ensure!(!session.is_group_member(), "群成员会话请改为选择对应群聊");
+                let (_, _, session) = self.session_workspace(session_id).with_context(|| {
+                    crate::tf!(
+                        "Target session not found: {session_id}",
+                        "找不到目标会话：{session_id}"
+                    )
+                })?;
+                ensure!(
+                    !session.archived,
+                    t(
+                        "Target session is archived; restore it or choose another target",
+                        "目标会话已归档，请先恢复或更换目标"
+                    )
+                );
+                ensure!(
+                    !session.is_group_member(),
+                    t(
+                        "Select the corresponding group chat instead of a group member session",
+                        "群成员会话请改为选择对应群聊"
+                    )
+                );
             }
             ScheduleTarget::Group { group_id } => {
                 if let Some(slug) = sender
@@ -262,11 +305,18 @@ impl Library {
                 {
                     ensure!(
                         own.id == *group_id,
-                        "托管会话只能为所在群聊配置群聊定时任务"
+                        t(
+                            "A managed session can only configure scheduled tasks for its own group chat",
+                            "托管会话只能为所在群聊配置群聊定时任务"
+                        )
                     );
                 }
-                self.group(*group_id)
-                    .with_context(|| format!("找不到目标群聊：{group_id}"))?;
+                self.group(*group_id).with_context(|| {
+                    crate::tf!(
+                        "Target group chat not found: {group_id}",
+                        "找不到目标群聊：{group_id}"
+                    )
+                })?;
             }
         }
         Ok(())
@@ -286,7 +336,7 @@ impl Library {
                     parts.push(m.to_owned());
                 }
                 if *reuse_session {
-                    parts.push("复用会话".into());
+                    parts.push(t("Reuse session", "复用会话").into());
                 }
                 parts.join(" · ")
             }
@@ -297,41 +347,47 @@ impl Library {
             } => {
                 let bot_name = self
                     .global_bot(*bot_id)
-                    .map_or("已删除的 Bot", |b| b.name.as_str());
+                    .map_or_else(|| t("Deleted Bot", "已删除的 Bot"), |b| b.name.as_str());
                 let ws_label = self.workspace_display_label(workspace_id);
                 if *reuse_session {
-                    format!("Bot「{bot_name}」 · {ws_label} · 复用会话")
+                    crate::tf!(
+                        "Bot \"{bot_name}\" · {ws_label} · Reuse session",
+                        "Bot「{bot_name}」 · {ws_label} · 复用会话"
+                    )
                 } else {
-                    format!("Bot「{bot_name}」 · {ws_label}")
+                    crate::tf!(
+                        "Bot \"{bot_name}\" · {ws_label}",
+                        "Bot「{bot_name}」 · {ws_label}"
+                    )
                 }
             }
             ScheduleTarget::Session { session_id } => {
                 let name = self
                     .session_workspace(session_id)
                     .map(|(_, _, s)| s.name.as_str())
-                    .unwrap_or("已删除的会话");
-                format!("会话「{name}」")
+                    .unwrap_or_else(|| t("Deleted session", "已删除的会话"));
+                crate::tf!("Session \"{name}\"", "会话「{name}」")
             }
             ScheduleTarget::Group { group_id } => {
                 let name = self
                     .group(*group_id)
                     .map(|(_, g)| g.name.as_str())
-                    .unwrap_or("已删除的群聊");
-                format!("群聊「{name}」")
+                    .unwrap_or_else(|| t("Deleted group", "已删除的群聊"));
+                crate::tf!("Group \"{name}\"", "群聊「{name}」")
             }
         }
     }
 
     pub fn workspace_display_label(&self, workspace_id: &str) -> String {
         if workspace_id == "scratch" {
-            return "不绑定工作区".into();
+            return t("No workspace", "不绑定工作区").into();
         }
         for project in self.projects.iter().filter(|p| !p.scratch) {
             if let Some(ws) = project.workspaces.iter().find(|w| w.id == workspace_id) {
                 return format!("{} / {}", project.name(), ws.name);
             }
         }
-        format!("工作区({workspace_id})")
+        crate::tf!("Workspace ({workspace_id})", "工作区({workspace_id})")
     }
 
     fn schedule_summary_json(&self, task: &ScheduledTask) -> Value {
@@ -377,7 +433,10 @@ fn build_cli_trigger(
         + usize::from(cron.is_some());
     ensure!(
         count <= 1,
-        "--once、--every、--daily、--weekly 和 --cron 只能指定其中一项"
+        t(
+            "Specify at most one of --once, --every, --daily, --weekly, or --cron",
+            "--once、--every、--daily、--weekly 和 --cron 只能指定其中一项"
+        )
     );
     if let Some(at) = once {
         return Ok(ScheduleTrigger::Once { at });
@@ -391,7 +450,10 @@ fn build_cli_trigger(
     }
     if let Some(spec) = weekly {
         let (days_str, time_str) = spec.split_once('@').with_context(|| {
-            format!("--weekly 格式应为「星期@HH:MM」，例如 1,3,5@09:30（实际为「{spec}」）")
+            crate::tf!(
+                "--weekly must use \"weekdays@HH:MM\" format, e.g. 1,3,5@09:30 (got \"{spec}\")",
+                "--weekly 格式应为「星期@HH:MM」，例如 1,3,5@09:30（实际为「{spec}」）"
+            )
         })?;
         let days = parse_weekdays(days_str)?;
         let (hour, minute) = parse_hhmm(time_str)?;
@@ -400,9 +462,10 @@ fn build_cli_trigger(
     if let Some(expression) = cron {
         return Ok(ScheduleTrigger::Cron { expression });
     }
-    existing
-        .cloned()
-        .context("请指定触发规则：--once、--every、--daily、--weekly 或 --cron")
+    existing.cloned().context(t(
+        "Please specify a trigger rule: --once, --every, --daily, --weekly, or --cron",
+        "请指定触发规则：--once、--every、--daily、--weekly 或 --cron",
+    ))
 }
 
 pub fn resolve_default_schedule_workspace(library: &Library, sender: Option<&str>) -> String {
@@ -433,7 +496,10 @@ fn build_cli_schedule_target(
         + usize::from(group.is_some());
     ensure!(
         count <= 1,
-        "--agent、--bot、--session 和 --group 只能指定其中一项"
+        t(
+            "Specify at most one of --agent, --bot, --session, or --group",
+            "--agent、--bot、--session 和 --group 只能指定其中一项"
+        )
     );
     let workspace = workspace
         .map(|ws| ws.trim().to_owned())
@@ -497,7 +563,10 @@ fn build_cli_schedule_target(
         }
         return Ok(next);
     }
-    bail!("请指定执行目标：--agent、--bot、--session 或 --group")
+    bail!(t(
+        "Please specify a target: --agent, --bot, --session, or --group",
+        "请指定执行目标：--agent、--bot、--session 或 --group"
+    ))
 }
 
 #[cfg(test)]

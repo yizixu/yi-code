@@ -90,7 +90,7 @@ fn handoff_keeps_batch_and_archived_receipts_by_message_id() -> Result<()> {
         };
         assert_eq!(
             state.archive_blocker(slug, Some(&queues), || false),
-            Some("有待处理的协作任务")
+            Some("Has pending collaboration tasks")
         );
         chats.insert(slug.to_owned(), core);
         save_callback_results(&mut queues, &background, &mut chats, callback)?;

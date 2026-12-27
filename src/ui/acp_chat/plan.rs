@@ -90,7 +90,7 @@ impl StoredPlan {
         match &self.content {
             PlanContent::Checklist(_) => {
                 if self.id == DEFAULT_PLAN_ID {
-                    "任务清单".into()
+                    t("Task Checklist", "任务清单").into()
                 } else {
                     self.id.clone()
                 }
@@ -98,7 +98,7 @@ impl StoredPlan {
             PlanContent::Markdown { content, path } => markdown_title(content, path.as_deref())
                 .unwrap_or_else(|| {
                     if self.id.is_empty() || self.id == DEFAULT_PLAN_ID {
-                        format!("计划文档 {}", index + 1)
+                        tf!("Plan Doc {}", "计划文档 {}", index + 1)
                     } else {
                         self.id.clone()
                     }
@@ -117,7 +117,11 @@ impl StoredPlan {
                 }
                 let stats = ChecklistStats::from_entries(entries);
                 if stats.all_done() {
-                    return format!("全部 {} 项任务已完成", stats.total);
+                    return tf!(
+                        "All {} tasks completed",
+                        "全部 {} 项任务已完成",
+                        stats.total
+                    );
                 }
                 if let Some(next) = entries
                     .iter()
@@ -125,11 +129,10 @@ impl StoredPlan {
                 {
                     return next.content.clone();
                 }
-                "任务计划".into()
+                t("Task Plan", "任务计划").into()
             }
-            PlanContent::Markdown { content, path } => {
-                markdown_title(content, path.as_deref()).unwrap_or_else(|| "查看执行计划".into())
-            }
+            PlanContent::Markdown { content, path } => markdown_title(content, path.as_deref())
+                .unwrap_or_else(|| t("View execution plan", "查看执行计划").into()),
         }
     }
 }
@@ -787,7 +790,10 @@ impl Workspace {
         let badge = match (&active_plan.content, checklist_stats) {
             (PlanContent::Checklist(_), Some(stats)) => {
                 let pill_text = format!("{} / {}", stats.completed, stats.total);
-                let progress = SharedString::from(format!("任务进度 · {pill_text}"));
+                let progress = SharedString::from(tf!(
+                    "Task progress · {pill_text}",
+                    "任务进度 · {pill_text}"
+                ));
                 row()
                     .id(SharedString::from(format!("plan-count-{slug}")))
                     .role(Role::Label)
@@ -852,14 +858,26 @@ impl Workspace {
                     .child(pill_text)
                     .tooltip(move |w, cx| {
                         let msg = if stats.all_done() {
-                            format!("已完成全部 {} 项任务", stats.total)
+                            tf!(
+                                "All {} tasks completed",
+                                "已完成全部 {} 项任务",
+                                stats.total
+                            )
                         } else if stats.in_progress > 0 {
-                            format!(
+                            tf!(
+                                "{} / {} completed, {} in progress",
                                 "已完成 {} / {} 项，{} 项进行中",
-                                stats.completed, stats.total, stats.in_progress
+                                stats.completed,
+                                stats.total,
+                                stats.in_progress
                             )
                         } else {
-                            format!("已完成 {} / {} 项", stats.completed, stats.total)
+                            tf!(
+                                "{} / {} completed",
+                                "已完成 {} / {} 项",
+                                stats.completed,
+                                stats.total
+                            )
                         };
                         Tooltip::new(msg).build(w, cx)
                     })
@@ -870,12 +888,12 @@ impl Workspace {
                     .and_then(|p| p.file_name())
                     .and_then(|n| n.to_str())
                     .filter(|n| !n.is_empty())
-                    .unwrap_or("计划文档")
+                    .unwrap_or_else(|| t("Plan Doc", "计划文档"))
                     .to_owned();
                 let full_tip = path
                     .as_ref()
                     .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "执行计划文档".into());
+                    .unwrap_or_else(|| t("Execution plan document", "执行计划文档").into());
                 div()
                     .id(SharedString::from(format!("plan-doc-badge-{slug}")))
                     .max_w(px(140.))
@@ -934,7 +952,7 @@ impl Workspace {
                         div()
                             .flex_shrink_0()
                             .text_color(theme.foreground)
-                            .child("任务计划"),
+                            .child(t("Task Plan", "任务计划")),
                     )
                     .child(badge)
                     .when_some(summary, |d, text| {
@@ -971,14 +989,14 @@ impl Workspace {
                             .size(px(26.))
                             .rounded_md()
                             .accessibility_label(if expanded {
-                                "收起任务计划"
+                                t("Collapse task plan", "收起任务计划")
                             } else {
-                                "展开任务计划"
+                                t("Expand task plan", "展开任务计划")
                             })
                             .tooltip(if expanded {
-                                "收起任务计划"
+                                t("Collapse task plan", "收起任务计划")
                             } else {
-                                "展开任务计划"
+                                t("Expand task plan", "展开任务计划")
                             })
                             .on_click(cx.listener(move |s, _, w, cx| {
                                 cx.stop_propagation();
@@ -996,8 +1014,11 @@ impl Workspace {
                             .icon(IconName::X)
                             .size(px(26.))
                             .rounded_md()
-                            .accessibility_label("隐藏任务卡片")
-                            .tooltip("隐藏任务卡片（下次更新时自动重新显示）")
+                            .accessibility_label(t("Hide task card", "隐藏任务卡片"))
+                            .tooltip(t(
+                                "Hide task card (reappears automatically on next update)",
+                                "隐藏任务卡片（下次更新时自动重新显示）",
+                            ))
                             .on_click(cx.listener(move |s, _, w, cx| {
                                 cx.stop_propagation();
                                 s.click(
@@ -1065,13 +1086,17 @@ impl Workspace {
                         let is_in_progress = entry.status == PlanEntryStatus::InProgress;
                         let is_high = entry.priority == PlanEntryPriority::High && !is_completed;
                         let (status, icon, color) = match entry.status {
-                            PlanEntryStatus::Completed => {
-                                ("已完成", IconName::CircleCheck, surfaces.positive)
-                            }
-                            PlanEntryStatus::InProgress => {
-                                ("进行中", IconName::CircleDot, theme.ring)
-                            }
-                            _ => ("待处理", IconName::Circle, surfaces.mut_fg),
+                            PlanEntryStatus::Completed => (
+                                t("Completed", "已完成"),
+                                IconName::CircleCheck,
+                                surfaces.positive,
+                            ),
+                            PlanEntryStatus::InProgress => (
+                                t("In progress", "进行中"),
+                                IconName::CircleDot,
+                                theme.ring,
+                            ),
+                            _ => (t("Pending", "待处理"), IconName::Circle, surfaces.mut_fg),
                         };
                         let accessible =
                             SharedString::from(format!("{status} · {}", entry.content));
@@ -1115,7 +1140,7 @@ impl Workspace {
                                         .flex_shrink_0()
                                         .text_xs()
                                         .text_color(surfaces.warning)
-                                        .child("高优先级"),
+                                        .child(t("High priority", "高优先级")),
                                 )
                             })
                     }));
@@ -1199,7 +1224,7 @@ impl Workspace {
                 .id(SharedString::from(format!("task-plan-card-{slug}")))
                 .debug_selector(|| "task-plan-card".into())
                 .role(Role::Group)
-                .aria_label("任务计划")
+                .aria_label(t("Task Plan", "任务计划"))
                 .flex_shrink_0()
                 .p_0()
                 .gap_0()
@@ -1319,7 +1344,7 @@ mod tests {
         assert!(!chat.plan.expanded);
         assert_eq!(
             chat.plan.active_plan().unwrap().collapsed_summary(),
-            "全部 1 项任务已完成"
+            "All 1 tasks completed"
         );
         chat.update(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
             "last",
@@ -1420,7 +1445,7 @@ mod tests {
         assert!(!chat.plan.expanded);
         assert_eq!(
             chat.plan.active_plan().unwrap().collapsed_summary(),
-            "全部 2 项任务已完成"
+            "All 2 tasks completed"
         );
 
         // Unrelated tools like todoread must not touch the plan
@@ -1576,7 +1601,7 @@ mod tests {
         assert!(!chat.plan.expanded);
         assert_eq!(
             chat.plan.active_plan().unwrap().collapsed_summary(),
-            "全部 3 项任务已完成"
+            "All 3 tasks completed"
         );
 
         // Step 3: Cold replay via `ReplayBuffer` also reconstructs the embedded plan.
@@ -1704,7 +1729,7 @@ mod tests {
         assert!(!chat.plan.expanded);
         assert_eq!(
             chat.plan.active_plan().unwrap().collapsed_summary(),
-            "全部 2 项任务已完成"
+            "All 2 tasks completed"
         );
 
         // New TaskCreate after all previous tasks are done starts a fresh checklist
@@ -1797,7 +1822,7 @@ mod tests {
         assert!(!state.expanded);
         assert_eq!(
             state.active_plan().unwrap().collapsed_summary(),
-            "全部 2 项任务已完成"
+            "All 2 tasks completed"
         );
 
         // New incomplete plan re-expands automatically

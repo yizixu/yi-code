@@ -3,7 +3,10 @@ use crate::store::{Bot, Conversation, Group, GroupMember, Library};
 use gpui::assets::IconName;
 
 const IDENTITY_WIDTH: f32 = 148.;
-const NO_HOST: &str = "无主持人，发给全员";
+
+fn no_host_label() -> &'static str {
+    t("No host (broadcast to all)", "无主持人，发给全员")
+}
 
 pub(super) struct GroupEditor {
     workspace_id: Option<String>,
@@ -31,7 +34,9 @@ fn nickname_input(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> Entity<InputState> {
-    let input = cx.new(|cx| InputState::new(window, cx).placeholder("输入成员昵称"));
+    let input = cx.new(|cx| {
+        InputState::new(window, cx).placeholder(t("Enter member nickname", "输入成员昵称"))
+    });
     input.update(cx, |input, cx| input.set_value(name.to_owned(), window, cx));
     cx.subscribe_in(&input, window, |workspace, _, event, _, cx| {
         if matches!(event, InputEvent::Change) {
@@ -47,7 +52,9 @@ impl GroupEditor {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
         Self {
             workspace_id: None,
-            name: cx.new(|cx| InputState::new(window, cx).placeholder("输入群聊名称")),
+            name: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(t("Enter group chat name", "输入群聊名称"))
+            }),
             members: Vec::new(),
             host: None,
             error: None,
@@ -83,10 +90,10 @@ impl GroupEditor {
         let name = self.name.read(cx).value();
         let name = name.trim();
         if name.is_empty() {
-            return Err("请输入群聊名称".into());
+            return Err(t("Please enter a group chat name", "请输入群聊名称").into());
         }
         if self.members.is_empty() {
-            return Err("请至少添加一位群聊成员".into());
+            return Err(t("Please add at least one member", "请至少添加一位群聊成员").into());
         }
         let mut taken = HashSet::new();
         let mut members = Vec::with_capacity(self.members.len());
@@ -94,14 +101,20 @@ impl GroupEditor {
         for (index, member) in self.members.iter().enumerate() {
             let raw = member.nickname.read(cx).value();
             let nickname = GroupMember::validate_name(&raw)
-                .map_err(|error| format!("成员 {}：{error}", index + 1))?;
+                .map_err(|error| tf!("Member {}: {error}", "成员 {}：{error}", index + 1))?;
             if !taken.insert(nickname.to_lowercase()) {
-                return Err(format!("成员昵称「{nickname}」已存在"));
+                return Err(tf!(
+                    "Member nickname \"{nickname}\" already exists",
+                    "成员昵称「{nickname}」已存在"
+                ));
             }
             if let MemberSource::NewBot(bot_id) = member.source {
-                let bot = library
-                    .global_bot(bot_id)
-                    .ok_or_else(|| format!("成员「{nickname}」对应的 Bot 已移除"))?;
+                let bot = library.global_bot(bot_id).ok_or_else(|| {
+                    tf!(
+                        "The Bot for member \"{nickname}\" has been removed",
+                        "成员「{nickname}」对应的 Bot 已移除"
+                    )
+                })?;
                 additions.push(Conversation::group_member(
                     member.slug.clone(),
                     format!("{name} · {nickname}"),
@@ -143,9 +156,13 @@ impl Workspace {
         let Some((workspace, group)) = target else {
             self.close_form(window, cx);
             self.error = Some(if id.is_some() {
-                "群聊已移除".into()
+                t("Group chat has been removed", "群聊已移除").into()
             } else {
-                "请选择群聊所属的工作区".into()
+                t(
+                    "Please select a workspace for the group chat",
+                    "请选择群聊所属的工作区",
+                )
+                .into()
             });
             cx.notify();
             return;
@@ -191,9 +208,9 @@ impl Workspace {
             return;
         };
         let result = if self.view.library.workspace_by_id(&workspace_id).is_none() {
-            Err("工作区已移除".into())
+            Err(t("Workspace has been removed", "工作区已移除").into())
         } else if editing.is_some_and(|id| self.view.library.group(id).is_none()) {
-            Err("群聊已移除".into())
+            Err(t("Group chat has been removed", "群聊已移除").into())
         } else {
             editor.finish(editing.unwrap_or_else(Uuid::new_v4), &self.view.library, cx)
         };
@@ -217,9 +234,9 @@ impl Workspace {
             .gap_4()
             .p_5()
             .child(div().pr_8().child(heading(if editing.is_some() {
-                "编辑群聊"
+                t("Edit Group Chat", "编辑群聊")
             } else {
-                "新建群聊"
+                t("New Group Chat", "新建群聊")
             })))
             .child(
                 row()
@@ -229,7 +246,7 @@ impl Workspace {
                             .flex_1()
                             .min_w_0()
                             .gap_1p5()
-                            .child(hint("群聊名称", cx))
+                            .child(hint(t("Group Chat Name", "群聊名称"), cx))
                             .child(
                                 div()
                                     .w_full()
@@ -237,7 +254,7 @@ impl Workspace {
                                     .child(
                                         Input::new(&self.group_editor.name)
                                             .h(px(ACTION_HEIGHT))
-                                            .aria_label("群聊名称")
+                                            .aria_label(t("Group chat name", "群聊名称"))
                                             .disabled(busy),
                                     ),
                             ),
@@ -254,11 +271,12 @@ impl Workspace {
     fn group_host_picker(&self, busy: bool, cx: &Context<Self>) -> Div {
         let editor = &self.group_editor;
         let selected = editor.host.clone();
-        let mut options = vec![(None, NO_HOST.to_owned())];
+        let no_host = no_host_label();
+        let mut options = vec![(None, no_host.to_owned())];
         for (index, member) in editor.members.iter().enumerate() {
             let nickname = member.nickname.read(cx).value();
             let name = if nickname.trim().is_empty() {
-                format!("成员 {}", index + 1)
+                tf!("Member {}", "成员 {}", index + 1)
             } else {
                 nickname.trim().to_owned()
             };
@@ -267,7 +285,7 @@ impl Workspace {
         let label = options
             .iter()
             .find(|(slug, _)| *slug == selected)
-            .map_or(NO_HOST, |(_, name)| name.as_str())
+            .map_or(no_host, |(_, name)| name.as_str())
             .to_owned();
         let weak = cx.weak_entity();
         let picker = Button::new("group-host")
@@ -275,7 +293,7 @@ impl Workspace {
             .w_full()
             .h(px(ACTION_HEIGHT))
             .dropdown_caret(true)
-            .accessibility_label(format!("群聊主持人 · {label}"))
+            .accessibility_label(tf!("Group chat host · {label}", "群聊主持人 · {label}"))
             .child(div().flex_1().min_w_0().truncate().child(label))
             .disabled(busy || editor.members.is_empty())
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
@@ -304,7 +322,7 @@ impl Workspace {
             .w(px(210.))
             .flex_shrink_0()
             .gap_1p5()
-            .child(hint("主持人", cx))
+            .child(hint(t("Host", "主持人"), cx))
             .child(picker)
     }
 
@@ -312,8 +330,8 @@ impl Workspace {
         let weak = cx.weak_entity();
         Button::new("group-add-bot")
             .icon(IconName::Plus)
-            .label("添加 Bot")
-            .accessibility_label("添加 Bot")
+            .label(t("Add Bot", "添加 Bot"))
+            .accessibility_label(t("Add Bot", "添加 Bot"))
             .dropdown_caret(true)
             .small()
             .disabled(busy || self.view.library.global_bots.is_empty())
@@ -398,14 +416,20 @@ impl Workspace {
             .child(
                 row()
                     .justify_between()
-                    .child(hint("群成员", cx))
+                    .child(hint(t("Members", "群成员"), cx))
                     .child(self.group_bot_picker(busy, cx)),
             )
             .when(editor.members.is_empty(), |list| {
                 let message = if self.view.library.global_bots.is_empty() {
-                    "请先在左栏新建 Bot，再将它添加到群聊。"
+                    t(
+                        "Create a Bot in the sidebar first, then add it to the group chat.",
+                        "请先在左栏新建 Bot，再将它添加到群聊。",
+                    )
                 } else {
-                    "请选择至少一个 Bot 加入群聊。"
+                    t(
+                        "Select at least one Bot to join the group chat.",
+                        "请选择至少一个 Bot 加入群聊。",
+                    )
                 };
                 list.child(
                     row()
@@ -421,8 +445,12 @@ impl Workspace {
                 list.child(
                     row()
                         .gap_2()
-                        .child(div().w(px(IDENTITY_WIDTH)).child(hint("成员身份", cx)))
-                        .child(hint("群内昵称", cx)),
+                        .child(
+                            div()
+                                .w(px(IDENTITY_WIDTH))
+                                .child(hint(t("Identity", "成员身份"), cx)),
+                        )
+                        .child(hint(t("Nickname", "群内昵称"), cx)),
                 )
             })
             .when(!editor.members.is_empty(), |list| list.child(rows_col))
@@ -443,7 +471,7 @@ impl Workspace {
                 Icon::new(IconName::Bot).text_color(cx.theme().ring),
                 library
                     .global_bot(id)
-                    .map_or("Bot 已移除", |bot| bot.name.as_str()),
+                    .map_or(t("Bot removed", "Bot 已移除"), |bot| bot.name.as_str()),
                 drag_sort::GhostIcon::Asset(IconName::Bot),
             ),
             MemberSource::ExistingAgent(agent) => (
@@ -453,7 +481,7 @@ impl Workspace {
             ),
             MemberSource::Missing => (
                 Icon::new(IconName::Bot),
-                "成员已移除",
+                t("Member removed", "成员已移除"),
                 drag_sort::GhostIcon::Asset(IconName::Bot),
             ),
         };
@@ -461,7 +489,7 @@ impl Workspace {
         let drag_label = {
             let trimmed = member.nickname.read(cx).value().trim().to_owned();
             if trimmed.is_empty() {
-                SharedString::from(format!("成员 {number}"))
+                SharedString::from(tf!("Member {number}", "成员 {number}"))
             } else {
                 SharedString::from(trimmed)
             }
@@ -479,7 +507,7 @@ impl Workspace {
         };
         let nickname = Input::new(&member.nickname)
             .h(px(ACTION_HEIGHT))
-            .aria_label(format!("成员昵称 {number}"))
+            .aria_label(tf!("Member nickname {number}", "成员昵称 {number}"))
             .disabled(busy);
         row()
             .id(SharedString::from(member.slug.clone()))
@@ -529,8 +557,8 @@ impl Workspace {
                 Button::new(("group-remove-member", index))
                     .debug_selector(move || format!("group-editor-remove-{index}"))
                     .icon(IconName::Trash)
-                    .accessibility_label(format!("移除成员 {number}"))
-                    .tooltip("移除成员")
+                    .accessibility_label(tf!("Remove member {number}", "移除成员 {number}"))
+                    .tooltip(t("Remove member", "移除成员"))
                     .size(px(ACTION_HEIGHT))
                     .flex_shrink_0()
                     .danger()
@@ -557,7 +585,7 @@ impl Workspace {
                 d.child(
                     self.button(
                         "delete-group",
-                        "删除群聊",
+                        t("Delete Group Chat", "删除群聊"),
                         Click::Form(Form::DeleteGroup(id)),
                         busy,
                         cx,
@@ -566,14 +594,14 @@ impl Workspace {
                 )
             })
             .child(div().flex_1())
-            .child(self.button("cancel-group", "取消", Click::Cancel, busy, cx))
+            .child(self.button("cancel-group", t("Cancel", "取消"), Click::Cancel, busy, cx))
             .child(
                 self.button(
                     "save-group",
                     if editing.is_some() {
-                        "保存群聊"
+                        t("Save Group Chat", "保存群聊")
                     } else {
-                        "创建群聊"
+                        t("Create Group Chat", "创建群聊")
                     },
                     Click::Save,
                     busy || self.group_editor.members.is_empty(),

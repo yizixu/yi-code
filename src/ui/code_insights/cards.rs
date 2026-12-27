@@ -16,6 +16,7 @@ use gpui::{
     prelude::*,
     *,
 };
+use yi_session::{i18n::t, tf};
 
 const LEADERBOARD_LIMIT: usize = 40;
 
@@ -38,10 +39,10 @@ impl LeaderboardTab {
 
     pub(super) fn label(self) -> &'static str {
         match self {
-            Self::Difficulty => "接手难度",
-            Self::EditWindows => "编辑窗口",
-            Self::Coupling => "修改联动",
-            Self::Verification => "验证待补",
+            Self::Difficulty => t("Difficulty", "接手难度"),
+            Self::EditWindows => t("Edit windows", "编辑窗口"),
+            Self::Coupling => t("Co-change", "修改联动"),
+            Self::Verification => t("Needs tests", "验证待补"),
         }
     }
 }
@@ -52,24 +53,41 @@ pub(super) fn build_file_diagnosis_payload(
     focus_tag: Option<&EvidenceTag>,
 ) -> (String, String, String, String) {
     let label = match focus_tag {
-        Some(tag) => format!("AI 诊断 · {} ({})", file.file_name, tag.title),
-        None => format!("AI 接手诊断 · {}", file.file_name),
+        Some(tag) => tf!(
+            "AI Diagnosis · {} ({})",
+            "AI 诊断 · {} ({})",
+            file.file_name,
+            tag.title
+        ),
+        None => tf!(
+            "AI Handoff Diagnosis · {}",
+            "AI 接手诊断 · {}",
+            file.file_name
+        ),
     };
-    let summary = format!(
+    let score_text = file
+        .difficulty_score
+        .map(|s| tf!("Difficulty {s}", "难度 {s}"))
+        .unwrap_or_else(|| t("Insufficient data", "数据不足").into());
+    let summary = tf!(
+        "{} · File {} T · Window {} T",
         "{} · 全文 {} T · 窗口 {} T",
-        file.difficulty_score
-            .map(|s| format!("难度 {s}"))
-            .unwrap_or_else(|| "数据不足".into()),
+        score_text,
         format_tokens_short(file.total_tokens),
         format_tokens_short(file.max_fn_tokens),
     );
     let report = format_file_diagnosis_report(file, focus_tag);
+    let rel_path = &file.rel_path;
     let target_desc = match focus_tag {
-        Some(tag) => format!(
-            "`{}` 中的「{}（{}）」",
-            file.rel_path, tag.title, tag.detail
-        ),
-        None => format!("文件 `{}`", file.rel_path),
+        Some(tag) => {
+            let title = &tag.title;
+            let detail = &tag.detail;
+            tf!(
+                "\"{title} ({detail})\" in `{rel_path}`",
+                "`{rel_path}` 中的「{title}（{detail}）」"
+            )
+        }
+        None => tf!("file `{rel_path}`", "文件 `{rel_path}`"),
     };
     let prompt = default_diagnosis_prompt(&target_desc);
     (label, summary, report, prompt)
@@ -79,17 +97,22 @@ pub(super) fn build_file_diagnosis_payload(
 pub(super) fn build_function_diagnosis_payload(
     entry: &FunctionRankEntry,
 ) -> (String, String, String, String) {
-    let label = format!("AI 诊断 · {}()", entry.func.name);
-    let summary = format!(
+    let label = tf!("AI Diagnosis · {}()", "AI 诊断 · {}()", entry.func.name);
+    let summary = tf!(
+        "L{} · Window {} T · {}",
         "L{} · 窗口 {} T · {}",
         entry.func.start_line,
         format_tokens_short(entry.func.tokens),
         entry.func.verification.label()
     );
     let report = format_function_diagnosis_report(entry);
-    let prompt = default_diagnosis_prompt(&format!(
+    let prompt = default_diagnosis_prompt(&tf!(
+        "function `{}` ({}:L{}-L{})",
         "函数 `{}` ({}:L{}-L{})",
-        entry.func.name, entry.rel_path, entry.func.start_line, entry.func.end_line
+        entry.func.name,
+        entry.rel_path,
+        entry.func.start_line,
+        entry.func.end_line
     ));
     (label, summary, report, prompt)
 }
@@ -192,7 +215,10 @@ impl Workspace {
             let clickable = target_abs.is_some();
             let label = format!("{} · {}", tag.title, tag.detail);
             let tip = if clickable {
-                format!("{label}\n点击跳转定位相关源码")
+                tf!(
+                    "{label}\nClick to jump to source",
+                    "{label}\n点击跳转定位相关源码"
+                )
             } else {
                 label.clone()
             };
@@ -313,7 +339,8 @@ impl Workspace {
             let open_abs = file.abs_path.clone();
             let line = dup.start_line;
             let text = if dup.same_file {
-                format!(
+                tf!(
+                    "In-file duplicate: L{}-L{} ↔ L{}-L{} ({} lines)",
                     "同文件重复：L{}-L{} ↔ L{}-L{}（{} 行）",
                     dup.start_line,
                     dup.end_line,
@@ -322,7 +349,8 @@ impl Workspace {
                     dup.line_count
                 )
             } else {
-                format!(
+                tf!(
+                    "Cross-file duplicate: L{}-L{} ↔ {}:L{} ({} lines)",
                     "跨文件重复：L{}-L{} ↔ {}:L{}（{} 行）",
                     dup.start_line,
                     dup.end_line,
@@ -365,14 +393,22 @@ impl Workspace {
             if file.inline_test_count > 0 || !file.related_test_files.is_empty() {
                 let mut parts = Vec::new();
                 if file.inline_test_count > 0 {
-                    parts.push(format!("同文件 {} 个单测", file.inline_test_count));
+                    parts.push(tf!(
+                        "{} inline unit tests",
+                        "同文件 {} 个单测",
+                        file.inline_test_count
+                    ));
                 }
-                for tf in file.related_test_files.iter().take(2) {
-                    parts.push(tf.clone());
+                for tf_path in file.related_test_files.iter().take(2) {
+                    parts.push(tf_path.clone());
                 }
                 parts.join(" · ")
             } else {
-                "暂未发现直接或关联测试入口".into()
+                t(
+                    "No direct or related test entrypoint found",
+                    "暂未发现直接或关联测试入口",
+                )
+                .into()
             };
 
         let ver_color = verification_color(file.verification_level, surfaces);
@@ -421,7 +457,8 @@ impl Workspace {
                                     .gap_1p5()
                                     .flex_wrap()
                                     .child(div().text_size(px(11.)).text_color(surfaces.sub).child(
-                                        format!(
+                                        tf!(
+                                            "File {} T · {} slices · Window {} T · Coverage {}%",
                                             "全文 {} T · {} 切片 · 窗口 {} T · 可用度 {}%",
                                             format_tokens_short(file.total_tokens),
                                             file.read_slices,
@@ -444,8 +481,8 @@ impl Workspace {
                             .flex_shrink_0()
                             .child(
                                 file.difficulty_score
-                                    .map(|s| format!("难度 {s}"))
-                                    .unwrap_or_else(|| "不适用".into()),
+                                    .map(|s| tf!("Difficulty {s}", "难度 {s}"))
+                                    .unwrap_or_else(|| t("N/A", "不适用").into()),
                             ),
                     ),
             )
@@ -469,7 +506,10 @@ impl Workspace {
                                 .text_size(px(10.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(surfaces.mut_fg)
-                                .child("最大局部编辑窗口（点击直达源码）"),
+                                .child(t(
+                                    "Largest local edit windows (click to open source)",
+                                    "最大局部编辑窗口（点击直达源码）",
+                                )),
                         )
                         .children(fn_rows),
                 )
@@ -490,7 +530,10 @@ impl Workspace {
                                 .text_size(px(10.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(surfaces.mut_fg)
-                                .child("历史修改联动（修改前请核实同步变更）"),
+                                .child(t(
+                                    "Historical co-changes (verify synchronized edits before changing)",
+                                    "历史修改联动（修改前请核实同步变更）",
+                                )),
                         )
                         .children(coupling_rows),
                 )
@@ -536,20 +579,21 @@ impl Workspace {
                                     .text_size(px(11.))
                                     .text_color(surfaces.sub)
                                     .truncate()
-                                    .child(format!(
+                                    .child(tf!(
+                                        "Verification ({}): {}",
                                         "验证入口（{}）：{}",
                                         file.verification_level.label(),
                                         test_entry_summary
                                     )),
                             ),
                     )
-                    .when(file.fan_in_files.len() > 0, |r| {
+                    .when(!file.fan_in_files.is_empty(), |r| {
                         r.child(
                             div()
                                 .text_size(px(10.5))
                                 .text_color(surfaces.mut_fg)
                                 .flex_shrink_0()
-                                .child(format!("直接扇入 {}", file.fan_in_files.len())),
+                                .child(tf!("Direct fan-in {}", "直接扇入 {}", file.fan_in_files.len())),
                         )
                     }),
             )
@@ -566,7 +610,7 @@ impl Workspace {
                             .small()
                             .cursor_pointer()
                             .icon(Icon::new(Asset::FileText).with_size(px(13.)))
-                            .label("打开源码")
+                            .label(t("Open Source", "打开源码"))
                             .on_click(cx.listener(move |s, _, window, cx| {
                                 s.open_insights_source(open_path.clone(), top_line, window, cx);
                             })),
@@ -576,7 +620,7 @@ impl Workspace {
                             .small()
                             .cursor_pointer()
                             .icon(Icon::new(Asset::Sparkles).with_size(px(13.)))
-                            .label("AI 诊断")
+                            .label(t("AI Diagnosis", "AI 诊断"))
                             .on_click(cx.listener(move |s, _, window, cx| {
                                 s.send_insights_diagnosis_to_ai(
                                     diag_label.clone(),
@@ -756,7 +800,8 @@ impl Workspace {
                                     .text_size(px(10.5))
                                     .text_color(surfaces.mut_fg)
                                     .truncate()
-                                    .child(format!(
+                                    .child(tf!(
+                                        "{} · {} T · Win {} T · {}",
                                         "{} · {} T · 窗 {} T · {}",
                                         if file.dir_path.is_empty() {
                                             "."
@@ -789,7 +834,7 @@ impl Workspace {
                             .px_0()
                             .rounded(px(6.))
                             .cursor_pointer()
-                            .tooltip("打开文件源码")
+                            .tooltip(t("Open source file", "打开文件源码"))
                             .icon(
                                 Icon::new(Asset::ArrowUpRight)
                                     .with_size(px(13.))
@@ -808,7 +853,7 @@ impl Workspace {
                             .px_0()
                             .rounded(px(6.))
                             .cursor_pointer()
-                            .tooltip("带入会话进行 AI 接手诊断")
+                            .tooltip(t("Send to session for AI handoff diagnosis", "带入会话进行 AI 接手诊断"))
                             .icon(
                                 Icon::new(Asset::Sparkles)
                                     .with_size(px(12.5))
@@ -838,7 +883,13 @@ impl Workspace {
         let entries =
             data.top_edit_windows_in_scope(&self.panels.insights.scope_dir, LEADERBOARD_LIMIT);
         if entries.is_empty() {
-            return empty_list_hint("当前范围内未识别到超过 180 Token 的生产函数", surfaces);
+            return empty_list_hint(
+                t(
+                    "No production functions over 180 tokens detected in this scope",
+                    "当前范围内未识别到超过 180 Token 的生产函数",
+                ),
+                surfaces,
+            );
         }
         self.render_function_rank_rows("edit-win-row", "edit-win-ai", &entries, surfaces, cx)
     }
@@ -852,7 +903,13 @@ impl Workspace {
         let entries =
             data.verification_pending_in_scope(&self.panels.insights.scope_dir, LEADERBOARD_LIMIT);
         if entries.is_empty() {
-            return empty_list_hint("当前范围内重点生产函数均已有直接或强关联验证入口", surfaces);
+            return empty_list_hint(
+                t(
+                    "All key production functions in this scope have direct or strongly related tests",
+                    "当前范围内重点生产函数均已有直接或强关联验证入口",
+                ),
+                surfaces,
+            );
         }
         self.render_function_rank_rows(
             "verify-pending-row",
@@ -898,7 +955,13 @@ impl Workspace {
                     .items_center()
                     .gap_2()
                     .cursor_pointer()
-                    .tooltip(|w, cx| Tooltip::new("点击直接跳转到该函数源码行").build(w, cx))
+                    .tooltip(|w, cx| {
+                        Tooltip::new(t(
+                            "Click to jump to this function in source",
+                            "点击直接跳转到该函数源码行",
+                        ))
+                        .build(w, cx)
+                    })
                     .on_click(cx.listener(move |s, _, window, cx| {
                         s.open_insights_source(abs_path.clone(), Some(line), window, cx);
                     }))
@@ -945,7 +1008,8 @@ impl Workspace {
                                     .text_size(px(10.5))
                                     .text_color(surfaces.mut_fg)
                                     .truncate()
-                                    .child(format!(
+                                    .child(tf!(
+                                        "{}:L{} · {} lines",
                                         "{}:L{} · {} 行",
                                         entry.rel_path,
                                         entry.func.start_line,
@@ -969,7 +1033,7 @@ impl Workspace {
                             .px_0()
                             .rounded(px(6.))
                             .cursor_pointer()
-                            .tooltip("带入会话进行 AI 诊断")
+                            .tooltip(t("Send to session for AI diagnosis", "带入会话进行 AI 诊断"))
                             .icon(
                                 Icon::new(Asset::Sparkles)
                                     .with_size(px(12.5))
@@ -1000,11 +1064,17 @@ impl Workspace {
             data.coupling_pairs_in_scope(&self.panels.insights.scope_dir, LEADERBOARD_LIMIT);
         if pairs.is_empty() {
             let msg = if !data.is_git {
-                "当前目录非 Git 仓库，无法统计历史修改联动".to_owned()
+                t(
+                    "Current directory is not a Git repository; historical co-change stats unavailable",
+                    "当前目录非 Git 仓库，无法统计历史修改联动",
+                )
+                .to_owned()
             } else {
-                format!(
+                tf!(
+                    "{} valid commits in last 90 days ({} bulk >20-file commits filtered); no pairs met thresholds (≥3 co-changes, ≥50% probability, Lift ≥1.5)",
                     "近 90 天有效提交 {} 次（已过滤 {} 次 >20 文件大提交），暂未发现达到阈值（≥3 次共变、≥50% 概率、Lift≥1.5）的联动对",
-                    data.valid_commit_count, data.skipped_large_commits
+                    data.valid_commit_count,
+                    data.skipped_large_commits
                 )
             };
             return empty_list_hint(&msg, surfaces);
@@ -1033,7 +1103,11 @@ impl Workspace {
                         .gap_2()
                         .cursor_pointer()
                         .tooltip(|w, cx| {
-                            Tooltip::new("点击选中左侧文件查看联动体检卡").build(w, cx)
+                            Tooltip::new(t(
+                                "Click to select file on left and view co-change card",
+                                "点击选中左侧文件查看联动体检卡",
+                            ))
+                            .build(w, cx)
                         })
                         .on_click(cx.listener(move |s, _, _, cx| {
                             s.panels.insights.selected_file = Some(target_rel.clone());

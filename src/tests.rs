@@ -164,12 +164,12 @@ fn global_bot_persists_and_attaches_bot_id_to_runs() -> Result<()> {
         let assigned = store.library.session().unwrap();
         assert_eq!(assigned.bot_id, Some(id));
         assert_eq!(assigned.agent, Agent::CodexChat);
-        assert_eq!(assigned.name, "秘书 · 新话题");
+        assert_eq!(assigned.name, "秘书 · New topic");
 
         store.assign_session_bot(&draft_slug, None)?;
         let cleared = store.library.session().unwrap();
         assert_eq!(cleared.bot_id, None);
-        assert_eq!(cleared.name, "新会话");
+        assert_eq!(cleared.name, "New chat");
 
         store.select_session("global-run-1")?;
     }
@@ -277,10 +277,10 @@ fn scratch_workspace_starts_without_git_repo() -> Result<()> {
     let mut store = Store::open(temp.path().to_owned())?;
     assert_eq!(store.library.projects.len(), 1);
     assert!(store.library.projects[0].scratch);
-    assert_eq!(store.library.projects[0].name(), "对话");
+    assert_eq!(store.library.projects[0].name(), "Chats");
     assert!(store.library.workspace().is_some());
     store.new_session(0, 0, Agent::AntigravityChat)?;
-    assert_eq!(store.library.session().unwrap().name, "新会话");
+    assert_eq!(store.library.session().unwrap().name, "New chat");
     assert!(store.library.directory().unwrap().is_dir());
     Ok(())
 }
@@ -440,7 +440,7 @@ fn delete_project_removes_workspaces_and_reselects_preserving_files() -> Result<
     let mut backend = Backend::new(store);
     let (view, err) = backend.execute(Command::DeleteProject(2));
     assert!(err.is_none());
-    assert_eq!(view.notice, "项目已删除");
+    assert_eq!(view.notice, "Project deleted");
     assert_eq!(view.library.selected, Some(1));
     assert_eq!(view.library.project().unwrap().name(), "项目B");
     assert_eq!(fs::read_to_string(third_dir.join("keep.txt"))?, "keep");
@@ -629,7 +629,7 @@ fn drafts_are_kept_in_tabs_until_exit_and_never_persisted() -> Result<()> {
         assert_ne!(fresh.slug, draft);
         assert_eq!(fresh.agent, Agent::AntigravityChat);
         assert_eq!(fresh.bot_id, None);
-        assert_eq!(fresh.name, "新会话");
+        assert_eq!(fresh.name, "New chat");
     }
     let reopened = Store::open(root)?;
     assert_eq!(reopened.library.workspace().unwrap().sessions.len(), 1);
@@ -1166,7 +1166,7 @@ fn git_bulk_stage_discard_branch_and_history_work() -> Result<()> {
 
     // Commit context prefers staged changes when present, otherwise working/untracked changes.
     let ctx_working = git::commit_context(&repo)?;
-    assert_eq!(ctx_working.scope_label, "工作区变更");
+    assert_eq!(ctx_working.scope_label, "Working tree changes");
     assert!(ctx_working.status.contains("c.txt"));
     assert!(ctx_working.diff.contains("new-c"));
     assert_eq!(
@@ -1176,7 +1176,7 @@ fn git_bulk_stage_discard_branch_and_history_work() -> Result<()> {
 
     git::stage_files(&repo, &["c.txt".into()])?;
     let ctx_staged = git::commit_context(&repo)?;
-    assert_eq!(ctx_staged.scope_label, "已暂存变更");
+    assert_eq!(ctx_staged.scope_label, "Staged changes");
     assert!(ctx_staged.diff.contains("new-c"));
     Ok(())
 }
@@ -1532,7 +1532,7 @@ fn backend_lists_and_checks_out_remote_branch() -> Result<()> {
         "origin/fyjl-scene4.6".into(),
     ));
     let err = err.expect("conflict checkout should fail");
-    assert!(err.contains("未提交变更或冲突文件"), "{err}");
+    assert!(err.contains("uncommitted local changes or conflicting files"), "{err}");
     assert_eq!(view.branch, "main");
     assert_eq!(fs::read_to_string(local.join("app.txt"))?, "local-dirty\n");
 
@@ -1695,7 +1695,7 @@ fn backend_undo_commit_restores_message_and_blocks_after_push() -> Result<()> {
     let (view, err) = backend.execute(Command::UndoCommit(wid.clone()));
     assert!(err.is_none(), "{err:?}");
     assert_eq!(view.undone_commit_message.as_deref(), Some(msg));
-    assert!(view.notice.contains("已撤销提交"));
+    assert!(view.notice.contains("Undid commit"));
     assert!(!view.can_undo_commit);
     assert!(view.head.contains("initial"));
     assert!(
@@ -1718,7 +1718,7 @@ fn backend_undo_commit_restores_message_and_blocks_after_push() -> Result<()> {
     assert!(!view.can_undo_commit);
     let (_, err) = backend.execute(Command::UndoCommit(wid));
     assert!(err.is_some());
-    assert!(err.unwrap().contains("已推送"));
+    assert!(err.unwrap().contains("already been pushed"));
     Ok(())
 }
 

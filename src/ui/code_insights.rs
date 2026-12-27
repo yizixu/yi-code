@@ -163,27 +163,36 @@ pub(super) fn verification_color(level: VerificationLevel, surfaces: &Surfaces) 
 }
 
 fn file_tooltip_text(file: &FileMetrics) -> String {
+    let difficulty_text = file
+        .difficulty_score
+        .map(|s| format!("{s}/100 {}", file.difficulty_grade()))
+        .unwrap_or_else(|| t("Insufficient data / N/A", "数据不足/不适用").into());
     let mut lines = vec![
         file.rel_path.clone(),
-        format!(
+        tf!(
+            "{} · ~{} tokens ({} slices / {} lines)",
             "{} · 全文约 {} Token（{} 切片 / {} 行）",
             file.language.label(),
             format_tokens_short(file.total_tokens),
             file.read_slices,
             file.total_lines
         ),
-        format!(
+        tf!(
+            "AI handoff difficulty: {} (coverage {}%) · Max edit window {} T",
             "AI 接手难度：{}（可用度 {}%）· 最大编辑窗口 {} T",
-            file.difficulty_score
-                .map(|s| format!("{s}/100 {}", file.difficulty_grade()))
-                .unwrap_or_else(|| "数据不足/不适用".into()),
+            difficulty_text,
             file.evidence_coverage,
             format_tokens_short(file.max_fn_tokens)
         ),
-        format!("验证入口：{}", file.verification_level.label()),
+        tf!(
+            "Verification: {}",
+            "验证入口：{}",
+            file.verification_level.label()
+        ),
     ];
     if let Some(top_link) = file.coupling_links.first() {
-        lines.push(format!(
+        lines.push(tf!(
+            "Top co-change: [{}] {} ({}/{} commits)",
             "最强联动：[{}] {} ({}/{} 次)",
             top_link.kind.label(),
             top_link.peer_file_name,
@@ -192,9 +201,20 @@ fn file_tooltip_text(file: &FileMetrics) -> String {
         ));
     }
     if let Some(tag) = file.evidence_tags.first() {
-        lines.push(format!("主要证据：{} · {}", tag.title, tag.detail));
+        lines.push(tf!(
+            "Primary evidence: {} · {}",
+            "主要证据：{} · {}",
+            tag.title,
+            tag.detail
+        ));
     }
-    lines.push("单击查看 AI 接手体检卡 · 再次点击打开源码".into());
+    lines.push(
+        t(
+            "Click to inspect AI handoff card · Click again to open source",
+            "单击查看 AI 接手体检卡 · 再次点击打开源码",
+        )
+        .into(),
+    );
     lines.join("\n")
 }
 
@@ -243,7 +263,10 @@ impl Workspace {
                         s.panels.insights.sync_selection();
                     }
                     Err(err) => {
-                        s.panels.insights.error = Some(format!("扫描代码工程失败：{err:#}"));
+                        s.panels.insights.error = Some(tf!(
+                            "Failed to scan codebase: {err:#}",
+                            "扫描代码工程失败：{err:#}"
+                        ));
                     }
                 }
                 cx.notify();
@@ -371,7 +394,7 @@ impl Workspace {
                     .truncate()
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("AI 可维护性"),
+                    .child(t("AI Maintainability", "AI 可维护性")),
             )
             .when_some(state.data.as_ref(), |r, data| {
                 r.child(
@@ -380,7 +403,8 @@ impl Workspace {
                         .text_color(surfaces.mut_fg)
                         .flex_shrink_0()
                         .child(if expanded {
-                            format!(
+                            tf!(
+                                "{} files · {} valid commits · {}ms",
                                 "{} 文件 · 有效提交 {} · {}ms",
                                 data.files.len(),
                                 data.valid_commit_count,
@@ -400,8 +424,8 @@ impl Workspace {
                     .rounded(px(7.))
                     .disabled(state.loading)
                     .when(!state.loading, |b| b.cursor_pointer())
-                    .tooltip("重新扫描 AI 可维护性")
-                    .accessibility_label("重新扫描 AI 可维护性")
+                    .tooltip(t("Rescan AI maintainability", "重新扫描 AI 可维护性"))
+                    .accessibility_label(t("Rescan AI maintainability", "重新扫描 AI 可维护性"))
                     .icon(
                         Icon::new(Asset::RotateCw)
                             .with_size(px(13.5))
@@ -425,7 +449,10 @@ impl Workspace {
                         div()
                             .text_xs()
                             .text_color(surfaces.sub)
-                            .child("正在分析编辑窗口、Git 共变、重复锚点与验证入口…"),
+                            .child(t(
+                                "Analyzing edit windows, Git co-changes, duplicate anchors, and test entrypoints…",
+                                "正在分析编辑窗口、Git 共变、重复锚点与验证入口…",
+                            )),
                     ),
             );
         }
@@ -447,7 +474,7 @@ impl Workspace {
                     Button::new("code-insights-start")
                         .small()
                         .cursor_pointer()
-                        .label("开始扫描 AI 可维护性")
+                        .label(t("Scan AI Maintainability", "开始扫描 AI 可维护性"))
                         .on_click(cx.listener(|s, _, _, cx| {
                             s.ensure_code_insights(true, cx);
                         })),
@@ -472,13 +499,16 @@ impl Workspace {
                         div()
                             .text_sm()
                             .text_color(surfaces.soft)
-                            .child("未检测到可分析的源代码文件"),
+                            .child(t("No analyzable source files detected", "未检测到可分析的源代码文件")),
                     )
                     .child(
                         div()
                             .text_xs()
                             .text_color(surfaces.mut_fg)
-                            .child("支持 Rust、TS/JS、Python、Go 及常见文本源码"),
+                            .child(t(
+                                "Supports Rust, TS/JS, Python, Go, and common text source files",
+                                "支持 Rust、TS/JS、Python、Go 及常见文本源码",
+                            )),
                     ),
             );
         }
@@ -655,9 +685,10 @@ impl Workspace {
             .w_full()
             .gap_1p5()
             .child(metric_cell(
-                "阅读总量",
+                t("Read Volume", "阅读总量"),
                 format!("{} T", format_tokens_u64(data.total_tokens)),
-                format!(
+                tf!(
+                    "{} files · {}% coverage",
                     "{} 文件 · 可用 {}%",
                     data.files.len(),
                     data.avg_evidence_coverage
@@ -665,21 +696,25 @@ impl Workspace {
                 cx.theme().foreground,
             ))
             .child(metric_cell(
-                "高难度文件",
+                t("Hard Files", "高难度文件"),
                 format!("{}", data.high_difficulty_files),
-                format!("占 {}% Token", data.high_difficulty_token_percent()),
+                tf!(
+                    "{}% of tokens",
+                    "占 {}% Token",
+                    data.high_difficulty_token_percent()
+                ),
                 high_color,
             ))
             .child(metric_cell(
-                "超大窗口",
+                t("Huge Windows", "超大窗口"),
                 format!("{}", data.huge_window_functions),
-                ">3k T 生产函数".into(),
+                t(">3k T prod functions", ">3k T 生产函数").into(),
                 win_color,
             ))
             .child(metric_cell(
-                "验证待补",
+                t("Needs Tests", "验证待补"),
                 format!("{}", data.verification_pending_functions),
-                "缺直接验证函数".into(),
+                t("Missing direct tests", "缺直接验证函数").into(),
                 ver_color,
             ))
     }
@@ -768,7 +803,8 @@ impl Workspace {
                 let (bg, border, fg, sub_fg) = treemap_palette(None, false, dark, cx);
                 let show_name = r.w >= 48.0 && r.h >= 20.0;
                 let show_meta = r.w >= 70.0 && r.h >= 38.0;
-                let tip = format!(
+                let tip = tf!(
+                    "Aggregate of {tail_count} smaller files\nTotal read cost: ~{} tokens\nHigh-difficulty files: {tail_high_count}\nClick to view the difficulty leaderboard",
                     "其余 {tail_count} 个较小文件聚合块\n累计阅读成本：约 {} Token\n其中高难度文件：{tail_high_count} 个\n点击切换至接手难度榜单查看明细",
                     format_tokens_u64(tail_tokens)
                 );
@@ -807,7 +843,10 @@ impl Workspace {
                                             .line_height(px(14.))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(fg)
-                                            .child(format!("其余 {tail_count} 文件")),
+                                            .child(tf!(
+                                                "{tail_count} more files",
+                                                "其余 {tail_count} 文件"
+                                            )),
                                     )
                                 })
                                 .when(show_meta, |d| {
@@ -843,10 +882,14 @@ impl Workspace {
                     format_tokens_short(file.total_tokens),
                     file.difficulty_score
                         .map(|s| format!("D{s}"))
-                        .unwrap_or_else(|| "灰".into())
+                        .unwrap_or_else(|| t("N/A", "灰").into())
                 ),
                 ColorMetric::EditWindow => {
-                    format!("窗 {} T", format_tokens_short(file.max_fn_tokens))
+                    tf!(
+                        "Win {} T",
+                        "窗 {} T",
+                        format_tokens_short(file.max_fn_tokens)
+                    )
                 }
                 ColorMetric::ChangeCoupling => {
                     if let Some(link) = file.coupling_links.first() {
@@ -857,12 +900,13 @@ impl Workspace {
                             link.source_commits
                         )
                     } else if file.coupling_score.is_some() {
-                        format!("扇入 {}", file.fan_in_files.len())
+                        tf!("Fan-in {}", "扇入 {}", file.fan_in_files.len())
                     } else {
-                        "历史不足".into()
+                        t("Low history", "历史不足").into()
                     }
                 }
-                ColorMetric::Patchability => format!(
+                ColorMetric::Patchability => tf!(
+                    "Dup {}% · Anc {}%",
                     "重{}% · 锚{}%",
                     (file.duplicate_ratio * 100.0).round() as u32,
                     (file.ambiguous_anchor_ratio * 100.0).round() as u32
@@ -966,20 +1010,20 @@ impl Workspace {
                         row()
                             .items_center()
                             .gap_1p5()
-                            .child("面积 = 全文 Token")
+                            .child(t("Area = Full-file tokens", "面积 = 全文 Token"))
                             .child("·")
                             .child(
                                 row()
                                     .items_center()
                                     .gap_1()
                                     .child(div().size(px(7.)).rounded_full().bg(surfaces.positive))
-                                    .child("易")
+                                    .child(t("Easy", "易"))
                                     .child(div().size(px(7.)).rounded_full().bg(surfaces.warning))
-                                    .child("注")
+                                    .child(t("Watch", "注"))
                                     .child(div().size(px(7.)).rounded_full().bg(surfaces.negative))
-                                    .child("难")
+                                    .child(t("Hard", "难"))
                                     .child(div().size(px(7.)).rounded_full().bg(surfaces.mut_fg))
-                                    .child("未知"),
+                                    .child(t("N/A", "未知")),
                             ),
                     ),
             )
@@ -1016,7 +1060,7 @@ impl Workspace {
                             cx.notify();
                         }))
                 })
-                .child("全部模块"),
+                .child(t("All modules", "全部模块")),
         );
 
         if !is_root {
@@ -1086,7 +1130,10 @@ impl Workspace {
                     .px_1p5()
                     .rounded(px(6.))
                     .cursor_pointer()
-                    .tooltip("按子目录筛选并下钻热力图与榜单")
+                    .tooltip(t(
+                        "Filter and drill down treemap & lists by directory",
+                        "按子目录筛选并下钻热力图与榜单",
+                    ))
                     .child(
                         row()
                             .items_center()
@@ -1094,7 +1141,7 @@ impl Workspace {
                             .text_size(px(11.))
                             .text_color(surfaces.sub)
                             .child(Icon::new(Asset::Folder).with_size(px(12.)))
-                            .child("下钻目录")
+                            .child(t("Drill down", "下钻目录"))
                             .child(Icon::new(Asset::ChevronDown).with_size(px(11.))),
                     ),
             )
@@ -1125,13 +1172,13 @@ impl Workspace {
                             div()
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
-                                .child("全部模块"),
+                                .child(t("All modules", "全部模块")),
                         )
                         .child(
                             div()
                                 .text_size(px(10.5))
                                 .text_color(surfaces.mut_fg)
-                                .child(format!("{} 个模块", modules.len())),
+                                .child(tf!("{} modules", "{} 个模块", modules.len())),
                         ),
                 );
                 for (i, m) in modules.iter().take(18).enumerate() {
@@ -1179,10 +1226,11 @@ impl Workspace {
                                             div()
                                                 .text_color(surfaces.negative)
                                                 .font_weight(FontWeight::MEDIUM)
-                                                .child(format!("{high_cnt}高难")),
+                                                .child(tf!("{high_cnt} hard", "{high_cnt}高难")),
                                         )
                                     })
-                                    .child(div().text_color(surfaces.mut_fg).child(format!(
+                                    .child(div().text_color(surfaces.mut_fg).child(tf!(
+                                        "{} files · {} T",
                                         "{} 文件 · {} T",
                                         m.file_count,
                                         format_tokens_u64(m.total_tokens)

@@ -1,6 +1,7 @@
 use crate::{
     agent::Agent,
     cli,
+    i18n::t,
     store::{Conversation, Group, GroupMember, Library},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -18,10 +19,15 @@ pub fn new_member(
             (agent, agent.name())
         }
         (None, Some(id)) => {
-            let bot = library.global_bot(id).context("找不到指定 Bot")?;
+            let bot = library
+                .global_bot(id)
+                .context(t("Bot not found", "找不到指定 Bot"))?;
             (bot.agent, bot.name.as_str())
         }
-        _ => bail!("请指定 --agent 或 --bot，且只能选择其一"),
+        _ => bail!(t(
+            "Specify either --agent or --bot, but not both",
+            "请指定 --agent 或 --bot，且只能选择其一"
+        )),
     };
     let name = match name {
         Some(name) => GroupMember::validate_name(name)?.to_owned(),
@@ -51,8 +57,11 @@ pub fn validate_change(
         let retained = next.is_some_and(|g| g.members.iter().any(|m| m.slug == member.slug));
         ensure!(
             !pending(&member.slug) && (retained || !busy(&member.slug)),
-            "群成员「{}」正在运行，请先停止或等待任务完成",
-            member.name
+            crate::tf!(
+                "Group member \"{}\" is running; please stop it or wait for the task to finish",
+                "群成员「{}」正在运行，请先停止或等待任务完成",
+                member.name
+            )
         );
     }
     Ok(())

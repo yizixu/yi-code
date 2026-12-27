@@ -21,6 +21,7 @@ use std::{
     },
     thread::ThreadId,
 };
+use yi_session::i18n::t;
 
 const MAX_DIAGRAM_BYTES: usize = 32 * 1024;
 const MAX_CACHED_DIAGRAMS: usize = 256;
@@ -102,7 +103,7 @@ struct RenderedDiagram {
     width: f32,
     height: f32,
     svg: String,
-    title: &'static str,
+    title: (&'static str, &'static str),
 }
 
 #[derive(Clone, Hash, PartialEq, Eq)]
@@ -431,21 +432,21 @@ fn diagram_theme(dark: bool) -> Theme {
     theme
 }
 
-fn diagram_kind_title(diagram: &Diagram) -> &'static str {
+fn diagram_kind_title(diagram: &Diagram) -> (&'static str, &'static str) {
     match diagram {
-        Diagram::Flowchart(_) => "Mermaid 流程图",
-        Diagram::Sequence(_) => "Mermaid 时序图",
-        Diagram::Class(_) => "Mermaid 类图",
-        Diagram::State(_) => "Mermaid 状态图",
-        Diagram::Er(_) => "Mermaid ER 图",
-        Diagram::Pie(_) => "Mermaid 饼图",
-        Diagram::Gantt(_) => "Mermaid 甘特图",
-        Diagram::Mindmap(_) => "Mermaid 思维导图",
-        Diagram::GitGraph(_) => "Mermaid Git 图",
-        Diagram::Timeline(_) => "Mermaid 时间线",
-        Diagram::Architecture(_) => "Mermaid 架构图",
-        Diagram::C4(_) => "Mermaid C4 图",
-        _ => "Mermaid 图表",
+        Diagram::Flowchart(_) => ("Mermaid Flowchart", "Mermaid 流程图"),
+        Diagram::Sequence(_) => ("Mermaid Sequence Diagram", "Mermaid 时序图"),
+        Diagram::Class(_) => ("Mermaid Class Diagram", "Mermaid 类图"),
+        Diagram::State(_) => ("Mermaid State Diagram", "Mermaid 状态图"),
+        Diagram::Er(_) => ("Mermaid ER Diagram", "Mermaid ER 图"),
+        Diagram::Pie(_) => ("Mermaid Pie Chart", "Mermaid 饼图"),
+        Diagram::Gantt(_) => ("Mermaid Gantt Chart", "Mermaid 甘特图"),
+        Diagram::Mindmap(_) => ("Mermaid Mindmap", "Mermaid 思维导图"),
+        Diagram::GitGraph(_) => ("Mermaid Git Graph", "Mermaid Git 图"),
+        Diagram::Timeline(_) => ("Mermaid Timeline", "Mermaid 时间线"),
+        Diagram::Architecture(_) => ("Mermaid Architecture Diagram", "Mermaid 架构图"),
+        Diagram::C4(_) => ("Mermaid C4 Diagram", "Mermaid C4 图"),
+        _ => ("Mermaid Diagram", "Mermaid 图表"),
     }
 }
 
@@ -620,7 +621,9 @@ fn render_diagram_block(
                 card = card
                     .cursor_pointer()
                     .hover(move |s| s.border_color(hover_border))
-                    .tooltip(|w, cx| Tooltip::new("点击放大查看图表").build(w, cx))
+                    .tooltip(|w, cx| {
+                        Tooltip::new(t("Click to enlarge diagram", "点击放大查看图表")).build(w, cx)
+                    })
                     .on_mouse_down(MouseButton::Left, |_, window, cx| {
                         gpui::base::TextSelection::end(window, cx);
                         cx.stop_propagation();
@@ -633,9 +636,10 @@ fn render_diagram_block(
                             preview_rendered.width.round().max(1.0) as u32,
                             preview_rendered.height.round().max(1.0) as u32,
                         ));
+                        let title = t(preview_rendered.title.0, preview_rendered.title.1);
                         let preview = ImagePreview::new(
                             vec![
-                                ImagePreviewItem::new(image, preview_rendered.title, dims)
+                                ImagePreviewItem::new(image, title, dims)
                                     .with_fit_stage(true)
                                     .with_drop_on_close(drop_on_close),
                             ],
@@ -687,7 +691,7 @@ fn diagram_placeholder(card_bg: Hsla, border_color: Hsla, muted_fg: Hsla) -> Any
         .justify_center()
         .text_xs()
         .text_color(muted_fg)
-        .child("正在渲染图表…")
+        .child(t("Rendering diagram...", "正在渲染图表…"))
         .into_any_element()
 }
 
@@ -859,7 +863,7 @@ mod tests {
             .expect("clicking Mermaid diagram should open preview modal");
         assert_eq!(items.len(), 1);
         let item = &items[0];
-        assert_eq!(item.title, "Mermaid 流程图");
+        assert_eq!(item.title, "Mermaid Flowchart");
         assert!(item.fit_stage, "diagram preview should fit stage cleanly");
         assert!(
             item.drop_on_close,

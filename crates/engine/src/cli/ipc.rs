@@ -53,7 +53,7 @@ impl Listener {
                 meta.is_dir()
                     && meta.uid() == unsafe { libc::geteuid() }
                     && meta.mode() & 0o077 == 0,
-                "无效的本地通信目录"
+                crate::i18n::t("Invalid local IPC directory", "无效的本地通信目录")
             );
             // 工作台持有独占租约，后台工作进程使用独立 UUID。清理异常退出遗留的套接字。
             if std::path::Path::new(path).exists() {

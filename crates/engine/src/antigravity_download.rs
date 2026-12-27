@@ -1,3 +1,4 @@
+use crate::i18n::t;
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use sha2::{Digest, Sha512};
@@ -16,7 +17,13 @@ fn manifest_url() -> Result<String> {
         ("windows", "aarch64") => "windows_arm64",
         ("macos", "x86_64") => "darwin_amd64",
         ("macos", "aarch64") => "darwin_arm64",
-        _ => anyhow::bail!("Antigravity CLI 不支持此处理器架构"),
+        _ => anyhow::bail!(
+            "{}",
+            t(
+                "Antigravity CLI does not support this processor architecture",
+                "Antigravity CLI 不支持此处理器架构",
+            )
+        ),
     };
     Ok(format!(
         "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/{platform}.json"
@@ -27,14 +34,23 @@ pub(super) fn fetch_manifest() -> Result<Manifest> {
     let url = manifest_url()?;
     let mut cmd = download_with_timeout("20")?;
     cmd.arg(url);
-    serde_json::from_slice(&crate::command::run(&mut cmd, None, &[0])?)
-        .context("无法解析 Antigravity CLI 版本清单")
+    serde_json::from_slice(&crate::command::run(&mut cmd, None, &[0])?).context(t(
+        "Failed to parse Antigravity CLI version manifest",
+        "无法解析 Antigravity CLI 版本清单",
+    ))
 }
 
 pub fn latest_version() -> Result<String> {
     let manifest = fetch_manifest()?;
     let version = manifest.version.trim().trim_start_matches(['v', 'V']);
-    ensure!(!version.is_empty(), "Antigravity CLI 清单缺少版本号");
+    ensure!(
+        !version.is_empty(),
+        "{}",
+        t(
+            "Antigravity CLI manifest is missing version",
+            "Antigravity CLI 清单缺少版本号",
+        )
+    );
     Ok(version.to_owned())
 }
 
@@ -59,7 +75,8 @@ pub(super) fn fetch_verified(path: &Path, manifest: &Manifest) -> Result<()> {
     fetch_archive(path, &manifest.url)?;
     ensure!(
         sha512_file(path)?.eq_ignore_ascii_case(&manifest.sha512),
-        "Antigravity CLI 校验和不匹配"
+        "{}",
+        t("Antigravity CLI checksum mismatch", "Antigravity CLI 校验和不匹配")
     );
     Ok(())
 }
@@ -83,10 +100,17 @@ fn fetch_archive(path: &Path, url: &str) -> Result<()> {
     let size: u64 = std::str::from_utf8(&length)?
         .trim()
         .parse()
-        .context("无法读取 Antigravity 安装包大小")?;
+        .context(t(
+            "Failed to read Antigravity installer package size",
+            "无法读取 Antigravity 安装包大小",
+        ))?;
     ensure!(
         (1..=1024 * 1024 * 1024).contains(&size),
-        "Antigravity 安装包大小异常"
+        "{}",
+        t(
+            "Invalid Antigravity installer package size",
+            "Antigravity 安装包大小异常",
+        )
     );
     const CHUNK: u64 = 4 * 1024 * 1024;
     let mut curl = crate::command::command(Path::new("/usr/bin/curl"));
@@ -119,7 +143,10 @@ fn fetch_archive(path: &Path, url: &str) -> Result<()> {
             .args(["--url", url]);
         parts.push(part);
     }
-    crate::command::run(&mut curl, None, &[0]).context("下载 Antigravity CLI 安装包失败")?;
+    crate::command::run(&mut curl, None, &[0]).context(t(
+        "Failed to download Antigravity CLI installer package",
+        "下载 Antigravity CLI 安装包失败",
+    ))?;
     let mut archive = File::create(path)?;
     for part in parts {
         std::io::copy(&mut File::open(&part)?, &mut archive)?;
@@ -131,7 +158,10 @@ fn fetch_archive(path: &Path, url: &str) -> Result<()> {
 fn download_with_timeout(max_time_secs: &str) -> Result<std::process::Command> {
     #[cfg(windows)]
     let mut command = {
-        let system = std::env::var_os("SystemRoot").context("无法定位 Windows 系统目录")?;
+        let system = std::env::var_os("SystemRoot").context(t(
+            "Failed to locate Windows system directory",
+            "无法定位 Windows 系统目录",
+        ))?;
         crate::command::command(&std::path::PathBuf::from(system).join("System32/curl.exe"))
     };
     #[cfg(target_os = "macos")]

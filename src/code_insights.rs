@@ -19,6 +19,7 @@ use std::{
     path::{Path, PathBuf},
     time::{Instant, UNIX_EPOCH},
 };
+use yi_session::{i18n::t, tf};
 
 const MAX_SOURCE_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_AVG_LINE_BYTES: usize = 450;
@@ -52,11 +53,11 @@ impl ColorMetric {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Difficulty => "接手难度",
-            Self::EditWindow => "编辑窗口",
-            Self::ChangeCoupling => "修改联动",
-            Self::Patchability => "补丁歧义",
-            Self::Verifiability => "验证入口",
+            Self::Difficulty => t("Difficulty", "接手难度"),
+            Self::EditWindow => t("Edit window", "编辑窗口"),
+            Self::ChangeCoupling => t("Co-change", "修改联动"),
+            Self::Patchability => t("Patchability", "补丁歧义"),
+            Self::Verifiability => t("Verification", "验证入口"),
         }
     }
 }
@@ -88,11 +89,11 @@ impl VerificationLevel {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Direct => "直接验证",
-            Self::StrongRelated => "强关联测试",
-            Self::Nearby => "邻近测试",
-            Self::NotFound => "未发现入口",
-            Self::Unknown => "不适用",
+            Self::Direct => t("Direct test", "直接验证"),
+            Self::StrongRelated => t("Strong test", "强关联测试"),
+            Self::Nearby => t("Nearby test", "邻近测试"),
+            Self::NotFound => t("No test found", "未发现入口"),
+            Self::Unknown => t("N/A", "不适用"),
         }
     }
 }
@@ -139,10 +140,10 @@ pub enum DataStatusTag {
 impl DataStatusTag {
     pub fn label(self) -> &'static str {
         match self {
-            Self::InsufficientHistory => "历史不足",
-            Self::LimitedStructure => "结构识别有限",
-            Self::TestCode => "测试代码",
-            Self::SmokeScript => "烟测脚本",
+            Self::InsufficientHistory => t("Low history", "历史不足"),
+            Self::LimitedStructure => t("Limited parse", "结构识别有限"),
+            Self::TestCode => t("Test code", "测试代码"),
+            Self::SmokeScript => t("Smoke script", "烟测脚本"),
         }
     }
 }
@@ -216,19 +217,19 @@ impl FileMetrics {
 
     pub fn difficulty_grade(&self) -> &'static str {
         match self.difficulty_score {
-            None => "数据不足",
-            Some(0..=29) => "易接手",
-            Some(30..=59) => "需关注",
-            Some(60..=79) => "较难接手",
-            Some(_) => "高难度",
+            None => t("Insufficient data", "数据不足"),
+            Some(0..=29) => t("Easy", "易接手"),
+            Some(30..=59) => t("Moderate", "需关注"),
+            Some(60..=79) => t("Hard", "较难接手"),
+            Some(_) => t("Very hard", "高难度"),
         }
     }
 
     pub fn evidence_coverage_label(&self) -> &'static str {
         match self.evidence_coverage {
-            85..=100 => "证据充分",
-            60..=84 => "部分证据",
-            _ => "证据有限",
+            85..=100 => t("Full evidence", "证据充分"),
+            60..=84 => t("Partial evidence", "部分证据"),
+            _ => t("Limited evidence", "证据有限"),
         }
     }
 
@@ -858,7 +859,7 @@ pub fn analyze_workspace(root: &Path) -> anyhow::Result<WorkspaceInsights> {
                 if top_fn.tokens > SEVERE_WINDOW_TOKENS {
                     evidence_tags.push(EvidenceTag {
                         kind: EvidenceKind::SevereEditWindow,
-                        title: "极大编辑窗口".into(),
+                        title: t("Severe edit window", "极大编辑窗口").into(),
                         detail: format!(
                             "`{}` · {} T",
                             top_fn.name,
@@ -871,7 +872,7 @@ pub fn analyze_workspace(root: &Path) -> anyhow::Result<WorkspaceInsights> {
                 } else if top_fn.tokens > HUGE_WINDOW_TOKENS {
                     evidence_tags.push(EvidenceTag {
                         kind: EvidenceKind::HugeEditWindow,
-                        title: "超大编辑窗口".into(),
+                        title: t("Huge edit window", "超大编辑窗口").into(),
                         detail: format!(
                             "`{}` · {} T",
                             top_fn.name,
@@ -886,8 +887,9 @@ pub fn analyze_workspace(root: &Path) -> anyhow::Result<WorkspaceInsights> {
             if rf.parsed.total_tokens > LONG_FILE_TOKENS {
                 evidence_tags.push(EvidenceTag {
                     kind: EvidenceKind::LongFile,
-                    title: "全文过长".into(),
-                    detail: format!(
+                    title: t("Long file", "全文过长").into(),
+                    detail: tf!(
+                        "{} T · {} slices",
                         "{} T · {} 切片",
                         format_tokens_short(rf.parsed.total_tokens),
                         read_slices
@@ -900,8 +902,9 @@ pub fn analyze_workspace(root: &Path) -> anyhow::Result<WorkspaceInsights> {
             if large_window_ratio > 0.50 && !functions.is_empty() {
                 evidence_tags.push(EvidenceTag {
                     kind: EvidenceKind::ConcentratedLargeWindows,
-                    title: "大窗口集中".into(),
-                    detail: format!(
+                    title: t("Dense large windows", "大窗口集中").into(),
+                    detail: tf!(
+                        "{}% prod code > 1.5k T",
                         "{}% 生产代码超 1.5k T",
                         (large_window_ratio * 100.0).round() as u32
                     ),
@@ -917,10 +920,13 @@ pub fn analyze_workspace(root: &Path) -> anyhow::Result<WorkspaceInsights> {
             {
                 evidence_tags.push(EvidenceTag {
                     kind: EvidenceKind::CrossLayerCoChange,
-                    title: "跨层共变".into(),
-                    detail: format!(
+                    title: t("Cross-layer co-change", "跨层共变").into(),
+                    detail: tf!(
+                        "{} · {}/{} commits",
                         "{} · {}/{} 次",
-                        cross.peer_file_name, cross.co_commits, cross.source_commits
+                        cross.peer_file_name,
+                        cross.co_commits,
+                        cross.source_commits
                     ),
                     severity: TagSeverity::High,
                     target_rel_path: Some(cross.peer_rel_path.clone()),
@@ -930,8 +936,11 @@ pub fn analyze_workspace(root: &Path) -> anyhow::Result<WorkspaceInsights> {
             if fan_in_count > 10 {
                 evidence_tags.push(EvidenceTag {
                     kind: EvidenceKind::HighFanIn,
-                    title: "高影响范围".into(),
-                    detail: format!("被 {fan_in_count} 个文件直接引用"),
+                    title: t("High fan-in", "高影响范围").into(),
+                    detail: tf!(
+                        "Imported directly by {fan_in_count} files",
+                        "被 {fan_in_count} 个文件直接引用"
+                    ),
                     severity: TagSeverity::Medium,
                     target_rel_path: None,
                     target_line: None,
@@ -941,9 +950,12 @@ pub fn analyze_workspace(root: &Path) -> anyhow::Result<WorkspaceInsights> {
                 let first_dup = patch.duplicates.first();
                 let detail = if let Some(d) = first_dup {
                     if d.same_file {
-                        format!(
+                        tf!(
+                            "L{} & L{} ({} lines)",
                             "L{} 与 L{}（{}行）",
-                            d.start_line, d.peer_start_line, d.line_count
+                            d.start_line,
+                            d.peer_start_line,
+                            d.line_count
                         )
                     } else {
                         let peer_name = d
@@ -954,14 +966,15 @@ pub fn analyze_workspace(root: &Path) -> anyhow::Result<WorkspaceInsights> {
                         format!("L{} ↔ {}:L{}", d.start_line, peer_name, d.peer_start_line)
                     }
                 } else {
-                    format!(
+                    tf!(
+                        "{}% duplicated",
                         "重复覆盖 {}%",
                         (patch.duplicate_ratio * 100.0).round() as u32
                     )
                 };
                 evidence_tags.push(EvidenceTag {
                     kind: EvidenceKind::DuplicateImplementation,
-                    title: "重复实现".into(),
+                    title: t("Duplicate code", "重复实现").into(),
                     detail,
                     severity: TagSeverity::High,
                     target_rel_path: Some(rf.rel_path.clone()),
@@ -971,21 +984,23 @@ pub fn analyze_workspace(root: &Path) -> anyhow::Result<WorkspaceInsights> {
             if patch.ambiguous_anchor_ratio > 0.10 {
                 let first_anchor = patch.sample_anchors.first();
                 let detail = if let Some(a) = first_anchor {
-                    format!(
+                    tf!(
+                        "{}% repeated anchors (e.g. L{} & L{})",
                         "{}% 锚点重复（如 L{} & L{}）",
                         (patch.ambiguous_anchor_ratio * 100.0).round() as u32,
                         a.line_a,
                         a.line_b
                     )
                 } else {
-                    format!(
+                    tf!(
+                        "{}% multi-match anchors",
                         "{}% 锚点多处匹配",
                         (patch.ambiguous_anchor_ratio * 100.0).round() as u32
                     )
                 };
                 evidence_tags.push(EvidenceTag {
                     kind: EvidenceKind::AmbiguousPatchAnchors,
-                    title: "重复锚点".into(),
+                    title: t("Ambiguous anchors", "重复锚点").into(),
                     detail,
                     severity: TagSeverity::Medium,
                     target_rel_path: Some(rf.rel_path.clone()),
@@ -996,11 +1011,13 @@ pub fn analyze_workspace(root: &Path) -> anyhow::Result<WorkspaceInsights> {
                 VerificationLevel::NotFound => {
                     let detail = functions
                         .first()
-                        .map(|f| format!("`{}` 未找到相关测试", f.name))
-                        .unwrap_or_else(|| "未发现可定位测试入口".into());
+                        .map(|f| tf!("No related test for `{}`", "`{}` 未找到相关测试", f.name))
+                        .unwrap_or_else(|| {
+                            t("No locatable test entry found", "未发现可定位测试入口").into()
+                        });
                     evidence_tags.push(EvidenceTag {
                         kind: EvidenceKind::NoVerificationEntry,
-                        title: "未发现验证入口".into(),
+                        title: t("No test entry", "未发现验证入口").into(),
                         detail,
                         severity: TagSeverity::High,
                         target_rel_path: Some(rf.rel_path.clone()),
@@ -1016,8 +1033,12 @@ pub fn analyze_workspace(root: &Path) -> anyhow::Result<WorkspaceInsights> {
                     }) {
                         evidence_tags.push(EvidenceTag {
                             kind: EvidenceKind::MissingDirectVerification,
-                            title: "缺少直接验证".into(),
-                            detail: format!("`{}` 仅有邻近测试", unv.name),
+                            title: t("No direct test", "缺少直接验证").into(),
+                            detail: tf!(
+                                "`{}` only has nearby tests",
+                                "`{}` 仅有邻近测试",
+                                unv.name
+                            ),
                             severity: TagSeverity::Medium,
                             target_rel_path: Some(rf.rel_path.clone()),
                             target_line: Some(unv.start_line),
@@ -1130,7 +1151,10 @@ fn evaluate_function_verification(
 
     // 1. 同文件测试直接引用该符号
     if has_inline_tests && inline_test_ids.contains(fn_name) {
-        return (VerificationLevel::Direct, Some("同文件单元测试".into()));
+        return (
+            VerificationLevel::Direct,
+            Some(t("Inline unit test", "同文件单元测试").into()),
+        );
     }
     // 2. 强关联外部测试直接引用该符号
     for &ti in strong_test_indices {
@@ -1155,7 +1179,10 @@ fn evaluate_function_verification(
     }
     // 5. 同文件或同目录/共变存在测试
     if has_inline_tests {
-        return (VerificationLevel::Nearby, Some("同文件测试模块".into()));
+        return (
+            VerificationLevel::Nearby,
+            Some(t("Inline test module", "同文件测试模块").into()),
+        );
     }
     if let Some(&ti) = nearby_test_indices.first() {
         return (VerificationLevel::Nearby, Some(all_test_ids[ti].0.clone()));
@@ -1184,7 +1211,7 @@ fn summarize_modules(files: &[FileMetrics]) -> Vec<ModuleSummary> {
         .into_iter()
         .map(|(dir_path, acc)| ModuleSummary {
             display_name: if dir_path.is_empty() {
-                "根目录 (.)".to_owned()
+                t("Root (.)", "根目录 (.)").to_owned()
             } else {
                 dir_path.clone()
             },
@@ -1305,17 +1332,26 @@ fn ramp(value: f32, low: f32, high: f32) -> f32 {
 /// 生成面向 AI 的紧凑文件体检诊断上下文（控制在 ~500-900 Token 内）。
 pub fn format_file_diagnosis_report(file: &FileMetrics, focus_tag: Option<&EvidenceTag>) -> String {
     let mut out = String::new();
-    out.push_str("[AI 可维护性接手体检]\n");
+    out.push_str(t(
+        "[AI Maintainability Handoff Check]\n",
+        "[AI 可维护性接手体检]\n",
+    ));
     if file.is_stale_on_disk() {
-        out.push_str("注意：该文件自上次扫描后在磁盘上已变化，以下行号仅供参考。\n");
+        out.push_str(t(
+            "Note: This file changed on disk since the last scan; line numbers below are for reference only.\n",
+            "注意：该文件自上次扫描后在磁盘上已变化，以下行号仅供参考。\n",
+        ));
     }
-    out.push_str(&format!(
+    let difficulty_text = file
+        .difficulty_score
+        .map(|s| format!("{s}/100 · {}", file.difficulty_grade()))
+        .unwrap_or_else(|| t("Insufficient data / N/A", "数据不足/不适用").into());
+    out.push_str(&tf!(
+        "File: {} ({})\nAI handoff difficulty: {} (evidence coverage {}% · {})\nFull-file read cost: ~{} tokens (~{} 3k read slices, {} lines)\nLargest prod edit window: ~{} tokens ({}% of prod code in large windows)",
         "文件：{} ({})\nAI 接手难度：{}（指标可用度 {}% · {}）\n全文阅读成本：约 {} Token（预计 {} 个 3k 阅读切片，{} 行）\n最大生产编辑窗口：约 {} Token（大窗口代码占比 {}%）",
         file.rel_path,
         file.language.label(),
-        file.difficulty_score
-            .map(|s| format!("{s}/100 · {}", file.difficulty_grade()))
-            .unwrap_or_else(|| "数据不足/不适用".into()),
+        difficulty_text,
         file.evidence_coverage,
         file.evidence_coverage_label(),
         format_tokens_short(file.total_tokens),
@@ -1326,20 +1362,29 @@ pub fn format_file_diagnosis_report(file: &FileMetrics, focus_tag: Option<&Evide
     ));
 
     if let Some(tag) = focus_tag {
-        out.push_str(&format!("\n重点关注信号：{}（{}）", tag.title, tag.detail));
+        out.push_str(&tf!(
+            "\nFocus signal: {} ({})",
+            "\n重点关注信号：{}（{}）",
+            tag.title,
+            tag.detail
+        ));
     }
 
     if !file.evidence_tags.is_empty() {
-        out.push_str("\n\n主要难度证据：");
+        out.push_str(t("\n\nKey difficulty evidence:", "\n\n主要难度证据："));
         for tag in file.evidence_tags.iter().take(3) {
-            out.push_str(&format!("\n- {}：{}", tag.title, tag.detail));
+            out.push_str(&tf!("\n- {}: {}", "\n- {}：{}", tag.title, tag.detail));
         }
     }
 
     if !file.functions.is_empty() {
-        out.push_str("\n\n最大编辑窗口函数：");
+        out.push_str(t(
+            "\n\nLargest edit-window functions:",
+            "\n\n最大编辑窗口函数：",
+        ));
         for f in file.functions.iter().take(3) {
-            out.push_str(&format!(
+            out.push_str(&tf!(
+                "\n- `{}` (L{}-L{}): ~{} tokens, verification: {}",
                 "\n- `{}` (L{}-L{})：约 {} Token，验证：{}",
                 f.name,
                 f.start_line,
@@ -1351,9 +1396,13 @@ pub fn format_file_diagnosis_report(file: &FileMetrics, focus_tag: Option<&Evide
     }
 
     if !file.coupling_links.is_empty() {
-        out.push_str("\n\n历史高频联动文件（需核实是否同步修改）：");
+        out.push_str(t(
+            "\n\nHigh-frequency co-changed files (check whether synchronized edits are needed):",
+            "\n\n历史高频联动文件（需核实是否同步修改）：",
+        ));
         for link in file.coupling_links.iter().take(3) {
-            out.push_str(&format!(
+            out.push_str(&tf!(
+                "\n- [{}] {} ({}/{} commits, {}%, Lift {:.1})",
                 "\n- [{}] {}（{}/{} 次，{}%，Lift {:.1}）",
                 link.kind.label(),
                 link.peer_rel_path,
@@ -1366,10 +1415,11 @@ pub fn format_file_diagnosis_report(file: &FileMetrics, focus_tag: Option<&Evide
     }
 
     if !file.duplicates.is_empty() {
-        out.push_str("\n\n精确重复区间：");
+        out.push_str(t("\n\nExact duplicate ranges:", "\n\n精确重复区间："));
         for dup in file.duplicates.iter().take(3) {
             if dup.same_file {
-                out.push_str(&format!(
+                out.push_str(&tf!(
+                    "\n- Same file L{}-L{} ↔ L{}-L{} ({} lines)",
                     "\n- 同文件 L{}-L{} ↔ L{}-L{}（{} 行）",
                     dup.start_line,
                     dup.end_line,
@@ -1378,7 +1428,8 @@ pub fn format_file_diagnosis_report(file: &FileMetrics, focus_tag: Option<&Evide
                     dup.line_count
                 ));
             } else {
-                out.push_str(&format!(
+                out.push_str(&tf!(
+                    "\n- L{}-L{} ↔ {}:L{}-L{} ({} lines)",
                     "\n- L{}-L{} ↔ {}:L{}-L{}（{} 行）",
                     dup.start_line,
                     dup.end_line,
@@ -1392,20 +1443,35 @@ pub fn format_file_diagnosis_report(file: &FileMetrics, focus_tag: Option<&Evide
     }
 
     if !file.related_test_files.is_empty() || file.inline_test_count > 0 {
-        out.push_str("\n\n已发现验证入口：");
+        out.push_str(t(
+            "\n\nDiscovered test entrypoints:",
+            "\n\n已发现验证入口：",
+        ));
         if file.inline_test_count > 0 {
-            out.push_str(&format!("\n- 同文件单元测试 {} 个", file.inline_test_count));
+            out.push_str(&tf!(
+                "\n- {} inline unit tests",
+                "\n- 同文件单元测试 {} 个",
+                file.inline_test_count
+            ));
         }
-        for tf in file.related_test_files.iter().take(3) {
-            out.push_str(&format!("\n- {tf}"));
+        for tf_path in file.related_test_files.iter().take(3) {
+            out.push_str(&format!("\n- {tf_path}"));
         }
     } else {
-        out.push_str("\n\n已发现验证入口：暂未发现直接或关联测试入口。");
+        out.push_str(t(
+            "\n\nDiscovered test entrypoints: No direct or related test entrypoint found.",
+            "\n\n已发现验证入口：暂未发现直接或关联测试入口。",
+        ));
     }
 
     if !file.status_tags.is_empty() {
         let states: Vec<&str> = file.status_tags.iter().map(|s| s.label()).collect();
-        out.push_str(&format!("\n\n分析边界提示：{}", states.join("、")));
+        let sep = t(", ", "、");
+        out.push_str(&tf!(
+            "\n\nAnalysis caveats: {}",
+            "\n\n分析边界提示：{}",
+            states.join(sep)
+        ));
     }
 
     out
@@ -1413,7 +1479,14 @@ pub fn format_file_diagnosis_report(file: &FileMetrics, focus_tag: Option<&Evide
 
 /// 生成单函数级别的紧凑 AI 诊断上下文。
 pub fn format_function_diagnosis_report(entry: &FunctionRankEntry) -> String {
-    let mut out = format!(
+    let verified_by = entry
+        .func
+        .verified_by
+        .as_deref()
+        .map(|v| tf!(" ({v})", "（{v}）"))
+        .unwrap_or_default();
+    let mut out = tf!(
+        "[AI Edit-Window Diagnosis]\nLocation: {}:L{}-L{}\nTarget symbol: `{}`\nLocal edit window: ~{} tokens ({} code lines)\nVerification evidence: {}{}",
         "[AI 编辑窗口诊断]\n位置：{}:L{}-L{}\n目标符号：`{}`\n局部编辑窗口：约 {} Token（{} 行有效代码）\n验证证据：{}{}",
         entry.rel_path,
         entry.func.start_line,
@@ -1422,17 +1495,12 @@ pub fn format_function_diagnosis_report(entry: &FunctionRankEntry) -> String {
         format_tokens_short(entry.func.tokens),
         entry.func.code_lines,
         entry.func.verification.label(),
-        entry
-            .func
-            .verified_by
-            .as_deref()
-            .map(|v| format!("（{v}）"))
-            .unwrap_or_default(),
+        verified_by,
     );
     if !entry.related_tests.is_empty() {
-        out.push_str("\n邻近/关联测试文件：");
-        for tf in entry.related_tests.iter().take(3) {
-            out.push_str(&format!("\n- {tf}"));
+        out.push_str(t("\nNearby/related test files:", "\n邻近/关联测试文件："));
+        for tf_path in entry.related_tests.iter().take(3) {
+            out.push_str(&format!("\n- {tf_path}"));
         }
     }
     out
@@ -1440,7 +1508,8 @@ pub fn format_function_diagnosis_report(entry: &FunctionRankEntry) -> String {
 
 /// 统一的证据驱动诊断引导语（不强迫拆分，鼓励先核实真问题与最小完整方案）。
 pub fn default_diagnosis_prompt(target_desc: &str) -> String {
-    format!(
+    tf!(
+        "Review {target_desc} from the perspective of future Coding Agent maintainability.\nStart by reading the target symbol and linked locations noted in the report, and verify whether the historical co-changes, duplicate implementations, and test entrypoints still apply to the current behavior. Distinguish real issues worth fixing from reasonable framework structure. Ranked by expected maintenance payoff, propose a minimal, complete refactoring plan (affected files, behavioral invariants to preserve, and runnable verification steps); if the current structure is already clear enough, say so directly.",
         "请从 Coding Agent 后续维护成本的角度审查 {target_desc}。\n优先阅读报告中指出的目标符号及关联位置，核实历史共变、重复实现和验证入口是否与当前行为相关；判断哪些问题值得处理、哪些属于合理的框架结构。按预期维护收益排序，给出最小且完整的重构方案（涉及文件、需保持的行为约束及可执行验证步骤）；若现有结构已经足够清晰，请直接说明。"
     )
 }

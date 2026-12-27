@@ -17,7 +17,7 @@ use serde_json::Value;
 use yi_engine::cli::{self, Session};
 
 pub(super) fn menu_item(workspace: WeakEntity<Workspace>, slug: String) -> PopupMenuItem {
-    PopupMenuItem::new("在独立窗口查看")
+    PopupMenuItem::new(t("Open in standalone window", "在独立窗口查看"))
         .icon(gpui::assets::IconName::ExternalLink)
         .on_click(move |_, window, cx| {
             let _ = workspace.update(cx, |s, cx| {
@@ -36,7 +36,7 @@ pub(super) fn menu_item(workspace: WeakEntity<Workspace>, slug: String) -> Popup
                     Ok(_) => {}
                     Err(error) => s.push_notice(
                         notices::NoticeLevel::Error,
-                        format!("打开会话窗口失败：{error}"),
+                        tf!("Failed to open session window: {error}", "打开会话窗口失败：{error}"),
                         cx,
                     ),
                 }
@@ -45,6 +45,7 @@ pub(super) fn menu_item(workspace: WeakEntity<Workspace>, slug: String) -> Popup
 }
 
 pub fn run(dir: PathBuf, id: String) {
+    yi_session::i18n::init_from_data_dir(&dir);
     gpui::application()
         .with_assets(gpui::assets::AllAssets)
         .run(move |cx| {
@@ -56,13 +57,13 @@ pub fn run(dir: PathBuf, id: String) {
                 ..TitleBar::window_options()
             };
             gpui::open_window(options, cx, |window, cx| {
-                window.set_window_title(&format!("yi-code · 会话 · {id}"));
+                window.set_window_title(&tf!("yi-code · Session · {id}", "yi-code · 会话 · {id}"));
                 let (mut appearance, _) = settings::session_preferences(&dir);
                 appearance.frosted_glass = false;
                 appearance.apply(window, cx);
                 cx.new(|cx| SessionView::new(dir, id, None, window, cx))
             })
-            .expect("无法打开会话窗口");
+            .expect(t("Failed to open session window", "无法打开会话窗口"));
             cx.on_window_closed(|cx, _| cx.quit()).detach();
             #[cfg(not(feature = "acp-smoke"))]
             cx.activate(true);
@@ -252,7 +253,11 @@ impl SessionView {
                         && receipt["message_id"]
                             .as_str()
                             .is_some_and(|id| Uuid::parse_str(id).is_ok()),
-                    "宿主未返回有效的消息回执"
+                    "{}",
+                    t(
+                        "Host did not return a valid message receipt",
+                        "宿主未返回有效的消息回执"
+                    )
                 );
             }
             Ok::<(), anyhow::Error>(())
@@ -275,7 +280,7 @@ impl SessionView {
                     }
                 }
                 if let Err(error) = result {
-                    view.error = Some(format!("{label}失败：{error:#}"));
+                    view.error = Some(tf!("{label} failed: {error:#}", "{label}失败：{error:#}"));
                 }
                 cx.notify();
             });
@@ -286,16 +291,18 @@ impl SessionView {
     fn header(&self, window: &Window, surfaces: &Surfaces, cx: &Context<Self>) -> Div {
         let snapshot = &self.snapshot;
         let (status, color) = match snapshot.status.as_str() {
-            _ if self.watch_error.is_some() => ("订阅已断开", surfaces.negative),
-            _ if !self.connected => ("正在订阅", surfaces.sub),
-            "running" => ("运行中", cx.theme().ring),
-            "awaiting_approval" => ("待审批", surfaces.warning),
-            "awaiting_answer" => ("待回答", surfaces.warning),
-            "connecting" => ("连接中", surfaces.sub),
-            "queued" => ("排队中", cx.theme().ring),
-            "ready" | "unread" => ("空闲", surfaces.sub),
-            "offline" => ("未连接", surfaces.sub),
-            "failed" => ("出错", surfaces.negative),
+            _ if self.watch_error.is_some() => {
+                (t("Subscription disconnected", "订阅已断开"), surfaces.negative)
+            }
+            _ if !self.connected => (t("Subscribing", "正在订阅"), surfaces.sub),
+            "running" => (t("Running", "运行中"), cx.theme().ring),
+            "awaiting_approval" => (t("Pending Approval", "待审批"), surfaces.warning),
+            "awaiting_answer" => (t("Needs Input", "待回答"), surfaces.warning),
+            "connecting" => (t("Connecting", "连接中"), surfaces.sub),
+            "queued" => (t("Queued", "排队中"), cx.theme().ring),
+            "ready" | "unread" => (t("Idle", "空闲"), surfaces.sub),
+            "offline" => (t("Disconnected", "未连接"), surfaces.sub),
+            "failed" => (t("Failed", "出错"), surfaces.negative),
             status => (status, surfaces.sub),
         };
         let name = if snapshot.name.is_empty() {
@@ -335,7 +342,7 @@ impl SessionView {
                         .flex_shrink_0()
                         .text_xs()
                         .text_color(surfaces.positive)
-                        .child("未读"),
+                        .child(t("Unread", "未读")),
                 )
             });
         let actions = row()
@@ -346,7 +353,7 @@ impl SessionView {
                 d.child(
                     Button::new("open-history")
                         .small()
-                        .label("搜索历史")
+                        .label(t("Search History", "搜索历史"))
                         .on_click(cx.listener(|view, _, window, cx| {
                             view.open_history(window, cx);
                         })),
@@ -356,7 +363,7 @@ impl SessionView {
                 d.child(
                     Button::new("retry")
                         .small()
-                        .label("重新连接")
+                        .label(t("Reconnect", "重新连接"))
                         .on_click(cx.listener(|view, _, window, cx| {
                             if view.watch_error.is_some() {
                                 view.subscribe(window, cx);
@@ -370,7 +377,7 @@ impl SessionView {
                     d.child(
                         Button::new("retry-mark-read")
                             .small()
-                            .label("重试标记已读")
+                            .label(t("Retry mark read", "重试标记已读"))
                             .on_click(cx.listener(|view, _, window, cx| {
                                 if view.read_error.is_some() {
                                     view.read_requested = false;
@@ -389,7 +396,7 @@ impl SessionView {
                 |d, message| {
                     d.child(self.action(
                         "cancel",
-                        "取消当前轮",
+                        t("Cancel turn", "取消当前轮"),
                         move |id| Session::Cancel {
                             id,
                             message: Some(message),
@@ -431,7 +438,8 @@ impl Snapshot {
             .last()
             .map_or("", |message| message.text.as_str());
         let start = text.char_indices().rev().nth(15).map_or(0, |(i, _)| i);
-        format!(
+        tf!(
+            "yi-code · Session · {id} · {} · {} · {} · {}",
             "yi-code · 会话 · {id} · {} · {} · {} · {}",
             self.status,
             self.queue.len(),
@@ -475,18 +483,20 @@ impl SessionView {
             cancel: matches!(answer, Answer::Cancel),
             values,
         };
-        self.execute("回答问题".into(), command, window, cx);
+        self.execute(t("Answer question", "回答问题").into(), command, window, cx);
     }
 
     fn approvals(&self, surfaces: &Surfaces, cx: &Context<Self>) -> Div {
         let items = self.snapshot.approvals.iter().map(|approval| {
             let tool = &approval.tool_call;
-            let title = tool["title"].as_str().unwrap_or("工具调用");
+            let title = tool["title"]
+                .as_str()
+                .unwrap_or_else(|| t("Tool call", "工具调用"));
             let mut details = acp_chat::scope(tool.get("rawInput"));
             details.retain(|detail| detail != title);
             for location in tool["locations"].as_array().into_iter().flatten() {
                 if let Some(path) = location["path"].as_str() {
-                    let line = format!("路径　{path}");
+                    let line = tf!("Path  {path}", "路径　{path}");
                     if !details.contains(&line) {
                         details.push(line);
                     }
@@ -532,7 +542,11 @@ impl SessionView {
                 div()
                     .text_color(surfaces.warning)
                     .font_weight(FontWeight::MEDIUM)
-                    .child(format!("待审批 · {} 项", self.snapshot.approvals.len())),
+                    .child(tf!(
+                        "Pending Approval · {}",
+                        "待审批 · {} 项",
+                        self.snapshot.approvals.len()
+                    )),
             )
             .children(items)
     }
@@ -554,11 +568,13 @@ impl Render for SessionView {
         let mut messages = acp_chat::transcript_area(ChatSurface::Main);
         if snapshot.messages.is_empty() {
             if self.connected {
-                messages = messages.justify_center().child(hint("暂无消息", cx));
+                messages = messages
+                    .justify_center()
+                    .child(hint(t("No messages yet", "暂无消息"), cx));
                 if snapshot.status == "offline" && self.composer.is_some() {
                     messages = messages.child(self.action(
                         "load",
-                        "加载会话历史",
+                        t("Load session history", "加载会话历史"),
                         |id| Session::Connect { id },
                         cx,
                     ));
@@ -573,7 +589,9 @@ impl Render for SessionView {
                 acp_chat::chat_column()
                     .pt_2()
                     .when(last, |d| d.pb_3())
-                    .when(message.truncated, |d| d.child(hint("仅显示消息末尾", cx)))
+                    .when(message.truncated, |d| {
+                        d.child(hint(t("Showing end of message only", "仅显示消息末尾"), cx))
+                    })
                     .child(view.transcript.subscribed_message(
                         index,
                         &message.text,

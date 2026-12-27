@@ -73,7 +73,9 @@ impl Session {
             Record::Event(Event::SteerResult(entry, result)) => {
                 let outcome = match result {
                     Ok(()) => SteerOutcome::Accepted,
-                    Err(error) if self.phase == Phase::Cancelling || error == "本轮已取消" => {
+                    Err(error)
+                        if self.phase == Phase::Cancelling || is_turn_cancelled_error(error) =>
+                    {
                         SteerOutcome::Cancelled
                     }
                     Err(error) => {
@@ -113,6 +115,25 @@ impl Session {
         }
         Effect::None
     }
+}
+
+fn is_turn_cancelled_error(error: &str) -> bool {
+    error == "本轮已取消"
+        || matches!(
+            error.trim().to_ascii_lowercase().as_str(),
+            "turn cancelled"
+                | "turn canceled"
+                | "turn was cancelled"
+                | "turn was canceled"
+                | "this turn was cancelled"
+                | "this turn was canceled"
+                | "current turn cancelled"
+                | "current turn canceled"
+                | "current turn was cancelled"
+                | "current turn was canceled"
+                | "the turn was cancelled"
+                | "the turn was canceled"
+        )
 }
 
 /// Text-only hosts can collect replies here instead of maintaining a rich transcript.

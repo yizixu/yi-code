@@ -7,7 +7,7 @@ impl SessionView {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some("添加附件".into()),
+            prompt: Some(t("Add attachments", "添加附件").into()),
         });
         cx.spawn(async move |this, cx| {
             let Ok(result) = paths.await else { return };
@@ -34,7 +34,12 @@ impl SessionView {
                         }
                     }
                     Ok(None) => return,
-                    Err(error) => view.error = Some(format!("选择附件失败：{error}")),
+                    Err(error) => {
+                        view.error = Some(tf!(
+                            "Failed to choose attachments: {error}",
+                            "选择附件失败：{error}"
+                        ))
+                    }
                 }
                 cx.notify();
             });
@@ -62,7 +67,7 @@ impl SessionView {
                         .xsmall()
                         .ghost()
                         .icon(Asset::X)
-                        .accessibility_label(format!("移除附件 {name}"))
+                        .accessibility_label(tf!("Remove attachment {name}", "移除附件 {name}"))
                         .tooltip(path.to_string_lossy().into_owned())
                         .disabled(self.busy)
                         .on_click(cx.listener(move |view, _, _, cx| {
@@ -97,7 +102,7 @@ impl SessionView {
             notify: false,
             batch: None,
         };
-        self.execute("发送消息".into(), action, window, cx);
+        self.execute(t("Send message", "发送消息").into(), action, window, cx);
     }
 
     pub(super) fn composer_panel(
@@ -108,9 +113,9 @@ impl SessionView {
         cx: &Context<Self>,
     ) -> Div {
         let label = if self.snapshot.running() || !self.snapshot.queue.is_empty() {
-            "加入队列"
+            t("Queue", "加入队列")
         } else {
-            "发送消息"
+            t("Send", "发送消息")
         };
         let focus = f32::from(input.focus_handle(cx).is_focused(window));
         let composer = acp_chat::composer_frame(ChatSurface::Main, surfaces, focus, cx)
@@ -124,7 +129,7 @@ impl SessionView {
                     .child(
                         Textarea::new(input)
                             .appearance(false)
-                            .aria_label("聊天消息")
+                            .aria_label(t("Chat message", "聊天消息"))
                             .disabled(self.busy),
                     ),
             )
@@ -140,8 +145,8 @@ impl SessionView {
                                     .small()
                                     .ghost()
                                     .icon(Asset::Paperclip)
-                                    .accessibility_label("添加附件")
-                                    .tooltip("添加附件")
+                                    .accessibility_label(t("Add attachments", "添加附件"))
+                                    .tooltip(t("Add attachments", "添加附件"))
                                     .disabled(self.busy)
                                     .on_click(
                                         cx.listener(|view, _, _, cx| view.choose_attachments(cx)),

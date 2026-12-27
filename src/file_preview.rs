@@ -19,6 +19,7 @@ pub use video::VideoPreview;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use encoding_rs::{DecoderResult, Encoding, GB18030, UTF_8, UTF_16BE, UTF_16LE};
+use yi_session::i18n::t;
 use gpui::{ClipboardItem, RenderImage};
 use image::{DynamicImage, Frame, ImageFormat, ImageReader, Limits};
 use resvg::{tiny_skia, usvg};
@@ -205,15 +206,24 @@ pub fn read(path: &Path) -> Result<Content> {
 }
 
 pub fn read_with_signature(path: &Path) -> (Option<FileSignature>, Result<Content>) {
-    let metadata = match path.metadata().context("无法读取文件信息") {
+    let metadata = match path
+        .metadata()
+        .context(t("Unable to read file metadata", "无法读取文件信息"))
+    {
         Ok(metadata) => metadata,
         Err(err) => return (None, Err(err)),
     };
     if !metadata.is_file() {
-        return (None, Err(anyhow::anyhow!("此路径不是普通文件")));
+        return (
+            None,
+            Err(anyhow::anyhow!(
+                "{}",
+                t("Path is not a regular file", "此路径不是普通文件")
+            )),
+        );
     }
     let stamp = FileStamp::from_metadata(&metadata);
-    let mut file = match File::open(path).context("无法读取文件") {
+    let mut file = match File::open(path).context(t("Unable to read file", "无法读取文件")) {
         Ok(file) => file,
         Err(err) => {
             return (
@@ -259,7 +269,9 @@ fn read_opened(path: &Path, size: u64, mut file: File, mut prefix: Vec<u8>) -> R
     let extension = extension(path);
 
     if prefix.starts_with(b"%PDF-") || extension == "pdf" {
-        return load_pdf(path).map(Content::Pdf).context("无法读取 PDF");
+        return load_pdf(path)
+            .map(Content::Pdf)
+            .context(t("Unable to read PDF", "无法读取 PDF"));
     }
     if office::is_office_extension(&extension) {
         return office::read(path, &extension, size, &prefix).map(Content::Office);
@@ -272,21 +284,44 @@ fn read_opened(path: &Path, size: u64, mut file: File, mut prefix: Vec<u8>) -> R
     }
     if let Some(format) = image_format(&prefix, &extension) {
         if format.reading_enabled() {
-            ensure!(size <= IMAGE_FILE_LIMIT, "图片超过 64 MiB 预览上限");
+            ensure!(
+                size <= IMAGE_FILE_LIMIT,
+                "{}",
+                t(
+                    "Image exceeds the 64 MiB preview limit",
+                    "图片超过 64 MiB 预览上限"
+                )
+            );
             file.seek(SeekFrom::Start(0))?;
             return raster(file, format)
                 .map(Content::Image)
-                .context("无法读取图片");
+                .context(t("Unable to read image", "无法读取图片"));
         }
         return Ok(Content::Info { size, extension });
     }
     if extension == "svg" {
-        ensure!(size <= SVG_LIMIT as u64, "SVG 超过 2 MiB 预览上限");
+        ensure!(
+            size <= SVG_LIMIT as u64,
+            "{}",
+            t(
+                "SVG exceeds the 2 MiB preview limit",
+                "SVG 超过 2 MiB 预览上限"
+            )
+        );
         file.seek(SeekFrom::Start(0))?;
         let mut data = Vec::new();
         file.take((SVG_LIMIT + 1) as u64).read_to_end(&mut data)?;
-        ensure!(data.len() <= SVG_LIMIT, "SVG 超过 2 MiB 预览上限");
-        return svg(&data).map(Content::Image).context("无法读取 SVG");
+        ensure!(
+            data.len() <= SVG_LIMIT,
+            "{}",
+            t(
+                "SVG exceeds the 2 MiB preview limit",
+                "SVG 超过 2 MiB 预览上限"
+            )
+        );
+        return svg(&data)
+            .map(Content::Image)
+            .context(t("Unable to read SVG", "无法读取 SVG"));
     }
 
     let truncated = prefix.len() > TEXT_LIMIT;
@@ -317,7 +352,7 @@ pub fn write_text_with_signature(
         LineEnding::CrLf => std::borrow::Cow::Owned(normalized.replace('\n', "\r\n")),
     };
     let bytes = encode_text(&content, format.encoding);
-    std::fs::write(path, &bytes).context("无法写入文件")?;
+    std::fs::write(path, &bytes).context(t("Unable to write file", "无法写入文件"))?;
     let signature = FileStamp::of(path).map(|stamp| FileSignature {
         stamp,
         content_hash: (stamp.len <= HASH_VERIFY_LIMIT && bytes.len() as u64 == stamp.len)
@@ -370,17 +405,22 @@ pub fn copies_as_file(path: &Path) -> bool {
 }
 
 pub fn clipboard_file(path: &Path) -> Result<ClipboardPayload> {
-    let _ = fs::metadata(path).context("无法读取路径信息")?;
+    let _ = fs::metadata(path).context(t("Unable to read path metadata", "无法读取路径信息"))?;
     Ok(ClipboardPayload::File(normalize_clipboard_path(path)?))
 }
 
 pub fn clipboard_contents(path: &Path) -> Result<ClipboardPayload> {
-    let metadata = fs::metadata(path).context("无法读取文件信息")?;
+    let metadata =
+        fs::metadata(path).context(t("Unable to read file metadata", "无法读取文件信息"))?;
     if metadata.is_dir() {
         return Ok(ClipboardPayload::File(normalize_clipboard_path(path)?));
     }
-    ensure!(metadata.is_file(), "此路径不是普通文件");
-    let file = File::open(path).context("无法读取文件")?;
+    ensure!(
+        metadata.is_file(),
+        "{}",
+        t("Path is not a regular file", "此路径不是普通文件")
+    );
+    let file = File::open(path).context(t("Unable to read file", "无法读取文件"))?;
     let mut reader = BufReader::new(file);
     let extension = extension(path);
     let prefix = reader.fill_buf()?;
@@ -395,7 +435,7 @@ pub fn clipboard_contents(path: &Path) -> Result<ClipboardPayload> {
         if !format.reading_enabled() || metadata.len() > IMAGE_FILE_LIMIT {
             return Ok(ClipboardPayload::File(normalize_clipboard_path(path)?));
         }
-        let image = decode_raster(reader, format).context("无法读取图片")?;
+        let image = decode_raster(reader, format).context(t("Unable to read image", "无法读取图片"))?;
         let mut png = Cursor::new(Vec::new());
         image.write_to(&mut png, ImageFormat::Png)?;
         return Ok(ClipboardPayload::Item(ClipboardItem::new_image(
@@ -406,7 +446,13 @@ pub fn clipboard_contents(path: &Path) -> Result<ClipboardPayload> {
         if text_preview(prefix, &extension, true).is_none() {
             return Ok(ClipboardPayload::File(normalize_clipboard_path(path)?));
         }
-        bail!("文本超过 16 MiB 复制上限");
+        bail!(
+            "{}",
+            t(
+                "Text exceeds the 16 MiB copy limit",
+                "文本超过 16 MiB 复制上限"
+            )
+        );
     }
     let mut bytes = Vec::new();
     reader
@@ -416,7 +462,13 @@ pub fn clipboard_contents(path: &Path) -> Result<ClipboardPayload> {
         if text_preview(&bytes[..bytes.len().min(8192)], &extension, true).is_none() {
             return Ok(ClipboardPayload::File(normalize_clipboard_path(path)?));
         }
-        bail!("文本超过 16 MiB 复制上限");
+        bail!(
+            "{}",
+            t(
+                "Text exceeds the 16 MiB copy limit",
+                "文本超过 16 MiB 复制上限"
+            )
+        );
     }
     match text_preview(&bytes, &extension, false) {
         Some(text) => Ok(ClipboardPayload::Item(ClipboardItem::new_string(text))),
@@ -451,7 +503,7 @@ fn normalize_clipboard_path(path: &Path) -> Result<PathBuf> {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
-        std::path::absolute(path).context("无法解析文件路径")?
+        std::path::absolute(path).context(t("Unable to resolve file path", "无法解析文件路径"))?
     };
     #[cfg(unix)]
     return Ok(absolute);
@@ -475,7 +527,11 @@ struct DropFilesHeader {
 
 #[cfg(windows)]
 fn build_dropfiles_buffer(paths: &[PathBuf]) -> Result<Vec<u8>> {
-    ensure!(!paths.is_empty(), "没有可复制的文件路径");
+    ensure!(
+        !paths.is_empty(),
+        "{}",
+        t("No file path to copy", "没有可复制的文件路径")
+    );
     let header_size = size_of::<DropFilesHeader>();
     let header = DropFilesHeader {
         p_files: header_size as u32,
@@ -512,7 +568,11 @@ fn write_files_to_windows_clipboard(paths: &[PathBuf]) -> Result<()> {
     let dropfiles = build_dropfiles_buffer(paths)?;
     let _guard = open_windows_clipboard()?;
     unsafe {
-        ensure!(EmptyClipboard() != 0, "清空剪贴板失败");
+        ensure!(
+            EmptyClipboard() != 0,
+            "{}",
+            t("Failed to clear clipboard", "清空剪贴板失败")
+        );
         set_clipboard_bytes(u32::from(CF_HDROP), &dropfiles)?;
         let format_name: Vec<u16> = "Preferred DropEffect".encode_utf16().chain([0]).collect();
         let drop_effect_format = RegisterClipboardFormatW(format_name.as_ptr());
@@ -548,7 +608,10 @@ fn open_windows_clipboard() -> Result<ClipboardGuard> {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
-    Err(io::Error::last_os_error()).context("无法打开剪贴板，请重试")
+    Err(io::Error::last_os_error()).context(t(
+        "Unable to open clipboard. Please try again.",
+        "无法打开剪贴板，请重试",
+    ))
 }
 
 #[cfg_attr(test, allow(dead_code))]
@@ -556,13 +619,14 @@ fn open_windows_clipboard() -> Result<ClipboardGuard> {
 unsafe fn set_clipboard_bytes(format: u32, data: &[u8]) -> Result<()> {
     let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, data.len()) };
     if hmem.is_null() {
-        return Err(io::Error::last_os_error()).context("分配剪贴板内存失败");
+        return Err(io::Error::last_os_error())
+            .context(t("Failed to allocate clipboard memory", "分配剪贴板内存失败"));
     }
     let locked = unsafe { GlobalLock(hmem).cast::<u8>() };
     if locked.is_null() {
         let err = io::Error::last_os_error();
         unsafe { GlobalFree(hmem) };
-        return Err(err).context("锁定剪贴板内存失败");
+        return Err(err).context(t("Failed to lock clipboard memory", "锁定剪贴板内存失败"));
     }
     unsafe {
         ptr::copy_nonoverlapping(data.as_ptr(), locked, data.len());
@@ -571,7 +635,7 @@ unsafe fn set_clipboard_bytes(format: u32, data: &[u8]) -> Result<()> {
     if unsafe { SetClipboardData(format, hmem) }.is_null() {
         let err = io::Error::last_os_error();
         unsafe { GlobalFree(hmem) };
-        return Err(err).context("写入剪贴板数据失败");
+        return Err(err).context(t("Failed to write clipboard data", "写入剪贴板数据失败"));
     }
     // SetClipboardData succeeded: Windows now owns `hmem`.
     Ok(())
@@ -734,12 +798,14 @@ pub fn render_svg_sized(data: &[u8], max_scale: f32) -> Result<(Arc<RenderImage>
     let logical_h = size.height();
     ensure!(
         logical_w.is_finite() && logical_h.is_finite() && logical_w > 0. && logical_h > 0.,
-        "SVG 尺寸无效"
+        "{}",
+        t("Invalid SVG dimensions", "SVG 尺寸无效")
     );
     let scale = (IMAGE_EDGE as f32 / logical_w.max(logical_h)).min(max_scale);
     let width = (logical_w * scale).ceil().max(1.) as u32;
     let height = (logical_h * scale).ceil().max(1.) as u32;
-    let mut pixmap = tiny_skia::Pixmap::new(width, height).context("SVG 尺寸无效")?;
+    let mut pixmap = tiny_skia::Pixmap::new(width, height)
+        .context(t("Invalid SVG dimensions", "SVG 尺寸无效"))?;
     resvg::render(
         &tree,
         tiny_skia::Transform::from_scale(scale, scale),
@@ -749,7 +815,8 @@ pub fn render_svg_sized(data: &[u8], max_scale: f32) -> Result<(Arc<RenderImage>
     for pixel in bgra.as_chunks_mut::<4>().0 {
         gpui::swap_rgba_pa_to_bgra(pixel);
     }
-    let buffer = image::RgbaImage::from_raw(width, height, bgra).context("SVG 图像无效")?;
+    let buffer = image::RgbaImage::from_raw(width, height, bgra)
+        .context(t("Invalid SVG image", "SVG 图像无效"))?;
     Ok((
         Arc::new(RenderImage::new([Frame::new(buffer)])),
         logical_w,
@@ -835,15 +902,27 @@ fn load_pdf(path: &Path) -> Result<PdfPreview> {
     let document = match PdfDocument::LoadFromFileAsync(&file).and_then(|load| load.join()) {
         Ok(document) => document,
         Err(error) => match error.code() {
-            WRONG_PASSWORD => bail!("此 PDF 受密码保护，请在支持输入密码的 PDF 阅读器中打开。"),
+            WRONG_PASSWORD => bail!(
+                "{}",
+                t(
+                    "This PDF is password-protected. Please open it in a PDF reader that supports password entry.",
+                    "此 PDF 受密码保护，请在支持输入密码的 PDF 阅读器中打开。"
+                )
+            ),
             UNSUPPORTED_ENCRYPTION => {
-                bail!("内置预览不支持此 PDF 的加密方式，请使用 PDF 阅读器打开。")
+                bail!(
+                    "{}",
+                    t(
+                        "Built-in preview does not support this PDF's encryption. Please open it in a PDF reader.",
+                        "内置预览不支持此 PDF 的加密方式，请使用 PDF 阅读器打开。"
+                    )
+                )
             }
             _ => return Err(error.into()),
         },
     };
     let count = document.PageCount()?;
-    ensure!(count > 0, "PDF 没有页面");
+    ensure!(count > 0, "{}", t("PDF has no pages", "PDF 没有页面"));
     let image = render_pdf_page(&document, 0)?;
     Ok(PdfPreview {
         document,
@@ -857,7 +936,8 @@ fn load_pdf(path: &Path) -> Result<PdfPreview> {
 impl PdfPreview {
     pub fn page(self, index: u32) -> Result<Self> {
         let _apartment = WinRtApartment::new()?;
-        let image = render_pdf_page(&self.document, index).context("无法读取 PDF 页面")?;
+        let image = render_pdf_page(&self.document, index)
+            .context(t("Unable to read PDF page", "无法读取 PDF 页面"))?;
         Ok(Self {
             index,
             image,
@@ -877,7 +957,7 @@ pub(super) fn load_pdf_bytes(bytes: &[u8]) -> Result<PdfPreview> {
     stream.Seek(0)?;
     let document = PdfDocument::LoadFromStreamAsync(&stream)?.join()?;
     let count = document.PageCount()?;
-    ensure!(count > 0, "PDF 没有页面");
+    ensure!(count > 0, "{}", t("PDF has no pages", "PDF 没有页面"));
     let image = render_pdf_page(&document, 0)?;
     Ok(PdfPreview {
         document,
@@ -902,7 +982,11 @@ fn render_pdf_page(document: &PdfDocument, index: u32) -> Result<Arc<RenderImage
         .join()?;
     let len = u32::try_from(stream.Size()?)?;
     let reader = DataReader::CreateDataReader(&stream.GetInputStreamAt(0)?)?;
-    ensure!(reader.LoadAsync(len)?.join()? == len, "PDF 页面图像不完整");
+    ensure!(
+        reader.LoadAsync(len)?.join()? == len,
+        "{}",
+        t("Incomplete PDF page image", "PDF 页面图像不完整")
+    );
     let mut bytes = vec![0; len as usize];
     reader.ReadBytes(&mut bytes)?;
     render_png_bytes(&bytes)

@@ -33,7 +33,10 @@ impl Groups {
             TextareaState::new(w, cx)
                 .auto_grow(1, 6)
                 .submit_on_enter(send_key == SendKey::Enter)
-                .placeholder("发送群消息，输入 @ 指定成员…")
+                .placeholder(t(
+                    "Message group, type @ to mention…",
+                    "发送群消息，输入 @ 指定成员…",
+                ))
         });
         cx.subscribe_in(&input, w, |s, input, event, w, cx| {
             let Some(id) = s.view.library.active_group() else {
@@ -109,7 +112,7 @@ impl Groups {
     fn log(&self, id: Uuid) -> Result<&History> {
         self.logs
             .get(&id)
-            .context("群聊已移除")?
+            .context(t("Group was removed", "群聊已移除"))?
             .as_ref()
             .map_err(|e| anyhow!("{e}"))
     }
@@ -122,7 +125,7 @@ impl Groups {
         let log = self
             .logs
             .get_mut(&id)
-            .context("群聊已移除")?
+            .context(t("Group was removed", "群聊已移除"))?
             .as_mut()
             .map_err(|e| anyhow!("{e}"))?;
         Ok((&self.dir, log))
@@ -274,7 +277,10 @@ impl Workspace {
                     {
                         self.push_notice(
                             notices::NoticeLevel::Error,
-                            format!("清理群聊历史失败：{error}"),
+                            tf!(
+                                "Failed to clean up group history: {error}",
+                                "清理群聊历史失败：{error}"
+                            ),
                             cx,
                         );
                     }
@@ -299,7 +305,10 @@ impl Workspace {
             {
                 self.push_notice(
                     notices::NoticeLevel::Error,
-                    format!("清理成员会话失败：{e:#}"),
+                    tf!(
+                        "Failed to clean up member sessions: {e:#}",
+                        "清理成员会话失败：{e:#}"
+                    ),
                     cx,
                 );
             }
@@ -345,12 +354,17 @@ impl Workspace {
                 state.group_drafts.insert(id, text.clone());
             }
             if self.view.library.active_group() == Some(id) {
-                let (_, group) = self.view.library.group(id).context("找不到指定群聊")?;
+                let (_, group) = self
+                    .view
+                    .library
+                    .group(id)
+                    .context(t("Group not found", "找不到指定群聊"))?;
                 let draft = mentions::draft(group, &text)?;
                 self.groups.input.update(cx, |input, cx| -> Result<()> {
                     ensure!(
                         input.marked_text_range(w, cx).is_none(),
-                        "正在输入文字，请先完成输入"
+                        "{}",
+                        t("Finish IME input before editing", "正在输入文字，请先完成输入")
                     );
                     state.save(&self.ui_state_dir)?;
                     input.set_value(draft, w, cx);
@@ -395,7 +409,11 @@ impl Workspace {
     }
 
     pub(in crate::ui) fn group_status(&self, id: Uuid) -> Result<Value> {
-        let (ws, group) = self.view.library.group(id).context("找不到群聊")?;
+        let (ws, group) = self
+            .view
+            .library
+            .group(id)
+            .context(t("Group not found", "找不到群聊"))?;
         Ok(self.groups.log(id)?.status(group, |slug| {
             ws.sessions
                 .iter()
@@ -407,7 +425,11 @@ impl Workspace {
     fn ensure_group_send_ready(&self) -> Result<()> {
         ensure!(
             !matches!(self.pending_command, Some(PendingCommand::Operation)),
-            "工作台正在处理其他操作，请稍后重试"
+            "{}",
+            t(
+                "Workspace is busy with another operation, please try again shortly",
+                "工作台正在处理其他操作，请稍后重试",
+            )
         );
         Ok(())
     }
@@ -420,7 +442,11 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        let (_, group) = self.view.library.group(group_id).context("找不到群聊")?;
+        let (_, group) = self
+            .view
+            .library
+            .group(group_id)
+            .context(t("Group not found", "找不到群聊"))?;
         let ready = self.ensure_group_send_ready();
         let (dir, log) = self.groups.log_mut(group_id)?;
         if let Some(round) = log.enqueue_scheduled(dir, group, run_id, &text, ready)? {
@@ -440,7 +466,11 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Result<Value> {
         self.ensure_group_send_ready()?;
-        let (_, group) = self.view.library.group(id).context("找不到群聊")?;
+        let (_, group) = self
+            .view
+            .library
+            .group(id)
+            .context(t("Group not found", "找不到群聊"))?;
         let log = self.groups.log(id)?;
         let round = log.sent_round(&self.view.library, group, sender, &text, target, |slug| {
             self.chats.tasks.get(slug).and_then(|chat| chat.group_turn)
@@ -449,7 +479,7 @@ impl Workspace {
         let round = log.enqueue(dir, id, round)?;
         let receipt = round.receipt(id);
         Self::reset_offline(&mut self.chats, round);
-        if round.mentions.as_deref() == Some("@我")
+        if matches!(round.mentions.as_deref(), Some("@我" | "@me"))
             && let Some(sender) = sender
         {
             self.group_mention(id, sender, w, cx);
@@ -491,10 +521,15 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        let (_, group) = self.view.library.group(id).context("找不到群聊")?;
+        let (_, group) = self
+            .view
+            .library
+            .group(id)
+            .context(t("Group not found", "找不到群聊"))?;
         ensure!(
             member.is_none_or(|slug| group.members.iter().any(|m| m.slug == slug)),
-            "找不到指定群成员"
+            "{}",
+            t("Group member not found", "找不到指定群成员")
         );
         history::stop(
             &mut Desktop {
@@ -601,7 +636,7 @@ impl GroupHost for Desktop<'_, '_> {
             .chats
             .tasks
             .get_mut(slug)
-            .context("成员会话已移除")?;
+            .context(t("Member session was removed", "成员会话已移除"))?;
         chat.group_turn = None;
         if chat.core.phase == Phase::Prompting {
             chat.send(acp::Input::Cancel);
@@ -615,10 +650,11 @@ impl GroupHost for Desktop<'_, '_> {
             .view
             .library
             .session_workspace(slug)
-            .context("成员会话已移除")?;
+            .context(t("Member session was removed", "成员会话已移除"))?;
         ensure!(
             workspace.settings.can_use_provider(task.agent),
-            "供应商不可用，请检查设置"
+            "{}",
+            t("Provider unavailable; check settings", "供应商不可用，请检查设置")
         );
         if workspace
             .chats
@@ -632,11 +668,13 @@ impl GroupHost for Desktop<'_, '_> {
             .chats
             .tasks
             .get(slug)
-            .context("无法打开成员会话")?;
+            .context(t("Failed to open member session", "无法打开成员会话"))?;
         ensure!(
             chat.core.phase != Phase::Offline,
             "{}",
-            chat.error.as_deref().unwrap_or("成员连接失败")
+            chat.error
+                .as_deref()
+                .unwrap_or_else(|| t("Failed to connect member", "成员连接失败"))
         );
         Ok(chat.core.phase == Phase::Idle && chat.cli_job.is_none())
     }
@@ -653,7 +691,7 @@ impl GroupHost for Desktop<'_, '_> {
             .chats
             .tasks
             .get_mut(slug)
-            .context("成员会话已移除")?;
+            .context(t("Member session was removed", "成员会话已移除"))?;
         if !chat.start_prompt_with_display(
             prompt,
             display,
@@ -664,7 +702,9 @@ impl GroupHost for Desktop<'_, '_> {
         ) {
             return Err(anyhow!(
                 "{}",
-                chat.error.as_deref().unwrap_or("发送群消息失败")
+                chat.error
+                    .as_deref()
+                    .unwrap_or_else(|| t("Failed to send group message", "发送群消息失败"))
             ));
         }
         chat.sync_transcript_running(true);

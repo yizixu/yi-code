@@ -53,7 +53,13 @@ impl Host {
         );
         for slug in pending {
             if let Err(error) = self.resume_collaboration(&slug) {
-                eprintln!("恢复协助任务 {slug} 失败：{error:#}");
+                eprintln!(
+                    "{}",
+                    crate::tf!(
+                        "Failed to resume helper task {slug}: {error:#}",
+                        "恢复协助任务 {slug} 失败：{error:#}"
+                    )
+                );
             }
         }
     }
@@ -62,7 +68,7 @@ impl Host {
         self.connect(slug)?;
         self.chats
             .get_mut(slug)
-            .context("找不到协助会话")?
+            .context(t("Helper session not found", "找不到协助会话"))?
             .resume(slug, &mut self.queues)
     }
 
@@ -101,8 +107,12 @@ impl Host {
                     None => Ok(()),
                 },
             };
-            delivery =
-                delivery.and(result.with_context(|| format!("投递协作结果到 {source} 失败")));
+            delivery = delivery.and(result.with_context(|| {
+                crate::tf!(
+                    "Failed to deliver collaboration result to {source}",
+                    "投递协作结果到 {source} 失败"
+                )
+            }));
         }
         delivery.and(self.archive_finished_helpers())
     }

@@ -10,6 +10,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+use yi_session::{i18n::t, tf};
 
 #[derive(Deserialize)]
 struct Config {
@@ -28,22 +29,30 @@ pub struct Status {
 impl Global for Status {}
 
 fn launch(dir: &Path) -> Result<(Child, command::Job)> {
-    let config: Config = command::read_json(&dir.join("mobile-gateway.json"))
-        .context("请检查 mobile-gateway.json 的内容")?;
+    let config: Config = command::read_json(&dir.join("mobile-gateway.json")).context(t(
+        "Check the contents of mobile-gateway.json",
+        "请检查 mobile-gateway.json 的内容",
+    ))?;
     let yi = std::env::current_exe()?.with_file_name(format!("yi{}", std::env::consts::EXE_SUFFIX));
-    ensure!(yi.is_file(), "工作台目录缺少 yi CLI");
+    ensure!(
+        yi.is_file(),
+        t(
+            "Missing yi CLI in the workbench directory",
+            "工作台目录缺少 yi CLI",
+        )
+    );
     ensure!(
         config.node.is_absolute() && config.node.is_file(),
-        "请检查 Node.js 路径"
+        t("Check the Node.js path", "请检查 Node.js 路径")
     );
     ensure!(
         config.bridge.is_absolute() && config.bridge.is_file(),
-        "请检查 bridge.mjs 路径"
+        t("Check the bridge.mjs path", "请检查 bridge.mjs 路径")
     );
     // 已手动启动的网关继续使用原进程，避免重复创建 SSH 隧道。
     for port in [8788, 8787] {
         TcpListener::bind((Ipv4Addr::LOCALHOST, port))
-            .with_context(|| format!("本机端口 {port} 已被占用"))?;
+            .with_context(|| tf!("Local port {port} is already in use", "本机端口 {port} 已被占用"))?;
     }
     let mut cmd = command::command(&config.node);
     cmd.arg(config.bridge)
@@ -65,7 +74,9 @@ fn launch(dir: &Path) -> Result<(Child, command::Job)> {
     let job = command::process_job()?;
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-    let mut child = cmd.spawn().context("无法启动移动端网关")?;
+    let mut child = cmd
+        .spawn()
+        .context(t("Failed to start mobile gateway", "无法启动移动端网关"))?;
     #[cfg(windows)]
     let handle = std::os::windows::io::AsHandle::as_handle(&child);
     #[cfg(unix)]
@@ -73,7 +84,10 @@ fn launch(dir: &Path) -> Result<(Child, command::Job)> {
     if let Err(error) = command::assign_job(&job, handle) {
         let _ = child.kill();
         let _ = child.wait();
-        return Err(error).context("无法托管移动端网关");
+        return Err(error).context(t(
+            "Failed to manage mobile gateway process",
+            "无法托管移动端网关",
+        ));
     }
     Ok((child, job))
 }
@@ -114,8 +128,12 @@ pub fn start(dir: &Path, cx: &mut App) {
                     }
                     cx.update(|cx| {
                         cx.set_global(Status {
-                            title: "正在连接本机网关…",
-                            detail: "工作台已启动移动端网关，连接后即可扫码。".into(),
+                            title: t("Connecting to local gateway…", "正在连接本机网关…"),
+                            detail: t(
+                                "Mobile gateway started. Scan the QR code once connected.",
+                                "工作台已启动移动端网关，连接后即可扫码。",
+                            )
+                            .into(),
                         })
                     });
                     while let Ok(None) = child.try_wait() {
@@ -124,14 +142,24 @@ pub fn start(dir: &Path, cx: &mut App) {
                     if let Ok(mut guard) = control.lock() {
                         *guard = None;
                     }
-                    "网关进程已退出，请检查网关依赖和连接配置".to_owned()
+                    t(
+                        "Gateway process exited. Check gateway dependencies and connection settings",
+                        "网关进程已退出，请检查网关依赖和连接配置",
+                    )
+                    .to_owned()
                 }
                 Err(error) => error.to_string(),
             };
             cx.update(|cx| {
                 cx.set_global(Status {
-                    title: "本机网关暂时不可用",
-                    detail: format!("{detail}，10 秒后自动重试。"),
+                    title: t(
+                        "Local gateway temporarily unavailable",
+                        "本机网关暂时不可用",
+                    ),
+                    detail: tf!(
+                        "{detail}. Retrying automatically in 10 seconds.",
+                        "{detail}，10 秒后自动重试。"
+                    ),
                 })
             });
             cx.background_executor()

@@ -1,5 +1,6 @@
 use super::transcript::{ToolResult, compact_elapsed_label, subagents::antigravity_brain_dir};
 use super::*;
+use agent_client_protocol::v1::schema::ToolKind;
 use gpui::assets::IconName;
 use serde_json::Value;
 use std::{
@@ -16,6 +17,7 @@ const BACKGROUND_TASK_MARKER: &str = "Tool is running as a background task with 
 const TASK_DESCRIPTION_PREFIX: &str = "Task Description:";
 const TASK_LOGS_PREFIX: &str = "Task logs are available at:";
 const CREATED_AT_PREFIX: &str = "Created At:";
+const COMPLETED_AT_PREFIX: &str = "Completed At:";
 const BACKGROUND_TASKS_MAX_HEIGHT: f32 = 148.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -39,6 +41,9 @@ pub(super) struct TranscriptTaskInfo {
     pub started_at: Option<chrono::DateTime<chrono::Local>>,
     pub log_path: Option<PathBuf>,
     pub description: Option<String>,
+    pub title: Option<String>,
+    pub detail: Option<String>,
+    pub is_daemon: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -120,14 +125,30 @@ fn parse_spawned_background_task(text: &str) -> Option<SpawnedTaskNotice> {
 
     for raw_line in text.lines() {
         let line = raw_line.trim();
-        if task_id.is_none()
-            && let Some(pos) = line.find(BACKGROUND_TASK_MARKER)
-        {
-            let id = line[pos + BACKGROUND_TASK_MARKER.len()..].trim();
-            if !id.is_empty() {
-                task_id = Some(id.to_owned());
+        if task_id.is_none() {
+            if line.is_empty() {
+                continue;
             }
-            continue;
+            if let Some(rest) = line.strip_prefix(CREATED_AT_PREFIX) {
+                if started_at.is_none() {
+                    started_at = parse_timestamp_local(rest.trim());
+                }
+                continue;
+            }
+            if line.starts_with(COMPLETED_AT_PREFIX) {
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix(BACKGROUND_TASK_MARKER) {
+                let id = rest.trim();
+                if is_valid_task_id(id) {
+                    task_id = Some(id.to_owned());
+                    continue;
+                }
+            }
+            // Any other non-empty line before the marker means this is regular tool output
+            // (e.g. `Command exited with code 0.` or echoed transcript logs), not a
+            // framework-generated background task stub.
+            return None;
         }
         if description.is_none()
             && let Some(rest) = line.strip_prefix(TASK_DESCRIPTION_PREFIX)
@@ -208,20 +229,36 @@ fn tool_output_texts<'a>(tool: &'a Tool, scratch: &'a mut Vec<String>) -> Vec<&'
 }
 
 impl Tool {
+    fn can_spawn_background_task(&self) -> bool {
+        match self.canonical_tool_name() {
+            Some(name) => matches!(name, "run_command" | "run_workflow" | "schedule"),
+            None => matches!(self.kind, ToolKind::Execute | ToolKind::Other),
+        }
+    }
+
     pub(in crate::ui::acp_chat) fn is_antigravity_background_task_related(&self) -> bool {
-        if self.canonical_tool_name() == Some("manage_task") {
+        if matches!(
+            self.canonical_tool_name(),
+            Some("manage_task" | "run_workflow" | "schedule" | "run_command")
+        ) {
             return true;
+        }
+        if !self.can_spawn_background_task() {
+            return false;
         }
         let mut scratch = Vec::new();
         tool_output_texts(self, &mut scratch)
             .into_iter()
-            .any(|text| text.contains(BACKGROUND_TASK_MARKER))
+            .any(|text| parse_spawned_background_task(text).is_some())
     }
 
     fn extract_spawned_task(
         &self,
         tool_id: &ToolCallId,
     ) -> Option<(ActiveBackgroundTask, Option<String>)> {
+        if !self.can_spawn_background_task() {
+            return None;
+        }
         let mut scratch = Vec::new();
         let notice = tool_output_texts(self, &mut scratch)
             .into_iter()
@@ -323,27 +360,42 @@ impl Tool {
 fn parse_cancelled_task_output(text: &str) -> Option<String> {
     for raw_line in text.lines() {
         let line = raw_line.trim();
+        if line.is_empty()
+            || line.starts_with(CREATED_AT_PREFIX)
+            || line.starts_with(COMPLETED_AT_PREFIX)
+        {
+            continue;
+        }
         if let Some(rest) = line.strip_prefix("Task \"")
             && let Some((id, suffix)) = rest.split_once('"')
             && (suffix.contains("cancelled")
                 || suffix.contains("canceled")
                 || suffix.contains("killed"))
-            && !id.trim().is_empty()
+            && is_valid_task_id(id.trim())
         {
             return Some(id.trim().to_owned());
         }
+        return None;
     }
     None
 }
 
 impl Chat {
+    pub(super) fn should_discover_antigravity_background_tasks(&self) -> bool {
+        self.core.phase.is_running()
+    }
+
     pub(super) fn record_background_task_starts(&mut self) {
         let now = chrono::Local::now();
+        let session_id = self.antigravity_session_id();
         for entry in &self.entries {
             if let Entry::Tools { ids } = entry {
                 for id in ids {
                     if let Some(tool) = self.tools.get(id)
                         && let Some((task, _)) = tool.extract_spawned_task(id)
+                        && session_id
+                            .as_deref()
+                            .is_none_or(|sid| task_belongs_to_session(&task.task_id, sid))
                     {
                         self.background_tasks
                             .started_at_seen
@@ -356,17 +408,23 @@ impl Chat {
     }
 
     pub(super) fn mark_running_background_tasks_cancelled(&mut self) {
-        let ids: Vec<String> = self
+        let mut ids: Vec<String> = self
             .spawned_background_tasks()
             .into_iter()
             .map(|t| t.task_id)
             .collect();
+        for (task_id, info) in &self.background_tasks.transcript_states {
+            if info.status.is_running() {
+                ids.push(task_id.clone());
+            }
+        }
         for id in ids {
             self.background_tasks.cancelled_tasks.insert(id);
         }
     }
 
     fn spawned_background_tasks(&self) -> Vec<ActiveBackgroundTask> {
+        let session_id = self.antigravity_session_id();
         let mut seen = HashSet::new();
         let mut tasks = Vec::new();
         for entry in &self.entries {
@@ -374,6 +432,9 @@ impl Chat {
                 for id in ids {
                     if let Some(tool) = self.tools.get(id)
                         && let Some((task, _)) = tool.extract_spawned_task(id)
+                        && session_id
+                            .as_deref()
+                            .is_none_or(|sid| task_belongs_to_session(&task.task_id, sid))
                         && seen.insert(task.task_id.clone())
                     {
                         tasks.push(task);
@@ -385,9 +446,14 @@ impl Chat {
     }
 
     fn killed_background_task_ids_in_chat(&self) -> HashSet<String> {
+        let session_id = self.antigravity_session_id();
         let mut killed = HashSet::new();
         for tool in self.tools.values() {
-            if let Some(id) = tool.killed_task_id() {
+            if let Some(id) = tool.killed_task_id()
+                && session_id
+                    .as_deref()
+                    .is_none_or(|sid| task_belongs_to_session(&id, sid))
+            {
                 killed.insert(id);
             }
         }
@@ -406,7 +472,9 @@ impl Chat {
         });
 
         let mut active = Vec::new();
+        let mut seen_ids = HashSet::new();
         for mut task in self.spawned_background_tasks() {
+            seen_ids.insert(task.task_id.clone());
             if !task.is_daemon && !self.core.phase.is_running() {
                 continue;
             }
@@ -459,6 +527,76 @@ impl Chat {
             }
             active.push(task);
         }
+
+        // Also surface running tasks discovered directly from Antigravity's transcript
+        // (for tools like `run_workflow` whose ACP ToolCall keeps `output`/`content` empty
+        // while running, or when reattaching to an already-running session).
+        let mut transcript_only = Vec::new();
+        for (task_id, info) in &self.background_tasks.transcript_states {
+            if seen_ids.contains(task_id) || !info.status.is_running() {
+                continue;
+            }
+            if session_id
+                .as_deref()
+                .is_some_and(|sid| !task_belongs_to_session(task_id, sid))
+            {
+                continue;
+            }
+            if !info.is_daemon && !self.core.phase.is_running() {
+                continue;
+            }
+            if killed.contains(task_id) || self.background_tasks.cancelled_tasks.contains(task_id) {
+                continue;
+            }
+            let short_id = task_id
+                .rsplit('/')
+                .next()
+                .unwrap_or(task_id)
+                .trim()
+                .to_owned();
+            let desc_collapsed = info
+                .description
+                .as_deref()
+                .map(collapse_single_line)
+                .filter(|s| !s.is_empty());
+            let title = info
+                .title
+                .clone()
+                .or_else(|| desc_collapsed.clone())
+                .unwrap_or_else(|| short_id.clone());
+            let detail = info
+                .detail
+                .clone()
+                .or(desc_collapsed)
+                .filter(|d| !d.is_empty() && d != &title);
+            let started_at = info
+                .started_at
+                .or_else(|| self.background_tasks.started_at_seen.get(task_id).copied())
+                .or_else(|| {
+                    self.active_turn.as_ref().map(|turn| {
+                        let elapsed = turn.started_at.elapsed();
+                        chrono::Local::now()
+                            - chrono::Duration::from_std(elapsed).unwrap_or_default()
+                    })
+                });
+            let log_path = info.log_path.clone().or_else(|| {
+                is_safe_id(&short_id)
+                    .then(|| default_tasks_dir.as_ref().map(|d| d.join(format!("{short_id}.log"))))
+                    .flatten()
+            });
+            transcript_only.push(ActiveBackgroundTask {
+                tool_id: ToolCallId::new(format!("transcript:{task_id}")),
+                task_id: task_id.clone(),
+                short_id,
+                title,
+                detail,
+                is_daemon: info.is_daemon,
+                log_path,
+                started_at,
+            });
+        }
+        transcript_only.sort_by(|a, b| a.started_at.cmp(&b.started_at).then_with(|| a.task_id.cmp(&b.task_id)));
+        active.extend(transcript_only);
         active
     }
 
@@ -535,6 +673,52 @@ fn is_safe_id(value: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
 }
 
+fn is_valid_task_id(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed != value {
+        return false;
+    }
+    match trimmed.split_once('/') {
+        Some((prefix, suffix)) => !suffix.contains('/') && is_safe_id(prefix) && is_safe_id(suffix),
+        None => is_safe_id(trimmed),
+    }
+}
+
+fn task_belongs_to_session(task_id: &str, session_id: &str) -> bool {
+    match task_id.split_once('/') {
+        Some((prefix, _)) => prefix == session_id,
+        None => true,
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct PlannedToolMeta {
+    title: Option<String>,
+    detail: Option<String>,
+    is_daemon: bool,
+}
+
+fn transcript_arg_str(args: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| {
+        args.get(*key)
+            .and_then(Value::as_str)
+            .map(unwrap_json_quoted)
+            .map(|s| collapse_single_line(&s))
+            .filter(|s| !s.is_empty())
+    })
+}
+
+fn transcript_arg_bool(args: &Value, keys: &[&str]) -> bool {
+    keys.iter().any(|key| {
+        args.get(*key).is_some_and(|val| {
+            val.as_bool() == Some(true)
+                || val
+                    .as_str()
+                    .is_some_and(|s| unwrap_json_quoted(s).eq_ignore_ascii_case("true"))
+        })
+    })
+}
+
 fn transcript_path_for(brain_dir: &Path, session_id: &str) -> Option<PathBuf> {
     if !is_safe_id(session_id) {
         return None;
@@ -551,21 +735,31 @@ fn transcript_path_for(brain_dir: &Path, session_id: &str) -> Option<PathBuf> {
 pub(super) fn resolve_antigravity_live_sync(
     session_id: &str,
     task_ids: &HashSet<String>,
+    discover_tasks: bool,
     pending_steers: &[PendingSteerQuery],
 ) -> AntigravityLiveSyncResult {
     let Some(brain_dir) = antigravity_brain_dir() else {
         return AntigravityLiveSyncResult::default();
     };
-    resolve_antigravity_live_sync_in(&brain_dir, session_id, task_ids, pending_steers)
+    resolve_antigravity_live_sync_in(
+        &brain_dir,
+        session_id,
+        task_ids,
+        discover_tasks,
+        pending_steers,
+    )
 }
 
 pub(super) fn resolve_antigravity_live_sync_in(
     brain_dir: &Path,
     session_id: &str,
     task_ids: &HashSet<String>,
+    discover_tasks: bool,
     pending_steers: &[PendingSteerQuery],
 ) -> AntigravityLiveSyncResult {
-    if task_ids.is_empty() && pending_steers.is_empty() {
+    let want_steers = !pending_steers.is_empty();
+    let want_tasks = discover_tasks || !task_ids.is_empty();
+    if !want_tasks && !want_steers {
         return AntigravityLiveSyncResult::default();
     }
     let Some(path) = transcript_path_for(brain_dir, session_id) else {
@@ -575,11 +769,10 @@ pub(super) fn resolve_antigravity_live_sync_in(
         return AntigravityLiveSyncResult::default();
     };
 
-    let want_steers = !pending_steers.is_empty();
-    let want_tasks = !task_ids.is_empty();
     let reader = BufReader::new(file);
 
     let mut user_input_counts: HashMap<String, usize> = HashMap::new();
+    let mut planned_tool_meta: HashMap<u64, PlannedToolMeta> = HashMap::new();
     let mut task_steps: HashMap<String, (u64, TranscriptTaskInfo)> = HashMap::new();
     let mut killed_ids: HashSet<String> = HashSet::new();
     let mut terminal_messages: HashMap<String, BackgroundTaskStatus> = HashMap::new();
@@ -591,9 +784,15 @@ pub(super) fn resolve_antigravity_live_sync_in(
             continue;
         }
         let maybe_steer = want_steers && trimmed.contains("\"USER_INPUT\"");
+        let maybe_planner = want_tasks
+            && trimmed.contains("\"PLANNER_RESPONSE\"")
+            && (trimmed.contains("manage_task")
+                || trimmed.contains("run_workflow")
+                || trimmed.contains("run_command")
+                || trimmed.contains("\"schedule\""));
         let maybe_task = want_tasks
-            && (trimmed.contains(BACKGROUND_TASK_MARKER)
-                || trimmed.contains("manage_task")
+            && (maybe_planner
+                || trimmed.contains(BACKGROUND_TASK_MARKER)
                 || trimmed.contains("SYSTEM_MESSAGE")
                 || trimmed.contains("cancelled.")
                 || trimmed.contains("canceled.")
@@ -618,36 +817,65 @@ pub(super) fn resolve_antigravity_live_sync_in(
             }
             "PLANNER_RESPONSE" if want_tasks => {
                 if let Some(calls) = entry["tool_calls"].as_array() {
-                    for call in calls {
-                        if call["name"].as_str() == Some("manage_task") {
-                            let args = &call["args"];
-                            let action = args
-                                .get("Action")
-                                .or_else(|| args.get("action"))
-                                .and_then(Value::as_str)
-                                .map(unwrap_json_quoted);
-                            if action.as_deref() == Some("kill")
-                                && let Some(tid) = args
-                                    .get("TaskId")
-                                    .or_else(|| args.get("task_id"))
+                    for (idx, call) in calls.iter().enumerate() {
+                        match call["name"].as_str() {
+                            Some("manage_task") => {
+                                let args = &call["args"];
+                                let action = args
+                                    .get("Action")
+                                    .or_else(|| args.get("action"))
                                     .and_then(Value::as_str)
-                                    .map(unwrap_json_quoted)
-                                    .filter(|s| !s.is_empty())
-                            {
-                                killed_ids.insert(tid);
+                                    .map(unwrap_json_quoted);
+                                if action.as_deref() == Some("kill")
+                                    && let Some(tid) = args
+                                        .get("TaskId")
+                                        .or_else(|| args.get("task_id"))
+                                        .and_then(Value::as_str)
+                                        .map(unwrap_json_quoted)
+                                        .filter(|s| {
+                                            is_valid_task_id(s)
+                                                && task_belongs_to_session(s, session_id)
+                                        })
+                                {
+                                    killed_ids.insert(tid);
+                                }
                             }
+                            Some("run_workflow" | "run_command" | "schedule") => {
+                                let args = &call["args"];
+                                let title = transcript_arg_str(
+                                    args,
+                                    &["toolSummary", "Description", "Prompt"],
+                                );
+                                let detail =
+                                    transcript_arg_str(args, &["CommandLine", "CronExpression"]);
+                                let is_daemon =
+                                    transcript_arg_bool(args, &["IsDaemon", "is_daemon"]);
+                                planned_tool_meta.insert(
+                                    step_index + 1 + idx as u64,
+                                    PlannedToolMeta {
+                                        title,
+                                        detail,
+                                        is_daemon,
+                                    },
+                                );
+                            }
+                            _ => {}
                         }
                     }
                 }
             }
             "GENERIC" if want_tasks => {
                 if let Some(content) = entry["content"].as_str() {
-                    if let Some(notice) = parse_spawned_background_task(content)
-                        && task_ids.contains(&notice.task_id)
+                    let step_status = entry["status"].as_str();
+                    if (step_status.is_none() || step_status == Some("RUNNING"))
+                        && let Some(notice) = parse_spawned_background_task(content)
+                        && task_belongs_to_session(&notice.task_id, session_id)
+                        && (discover_tasks || task_ids.contains(&notice.task_id))
                     {
                         let created = notice.started_at.or_else(|| {
                             entry["created_at"].as_str().and_then(parse_timestamp_local)
                         });
+                        let planned = planned_tool_meta.get(&step_index);
                         task_steps.insert(
                             notice.task_id,
                             (
@@ -657,10 +885,15 @@ pub(super) fn resolve_antigravity_live_sync_in(
                                     started_at: created,
                                     log_path: notice.log_path,
                                     description: notice.description,
+                                    title: planned.and_then(|m| m.title.clone()),
+                                    detail: planned.and_then(|m| m.detail.clone()),
+                                    is_daemon: planned.is_some_and(|m| m.is_daemon),
                                 },
                             ),
                         );
-                    } else if let Some(cancelled_id) = parse_cancelled_task_output(content) {
+                    } else if let Some(cancelled_id) = parse_cancelled_task_output(content)
+                        && task_belongs_to_session(&cancelled_id, session_id)
+                    {
                         killed_ids.insert(cancelled_id);
                     }
                 }
@@ -673,7 +906,9 @@ pub(super) fn resolve_antigravity_live_sync_in(
                         if body.contains("subagents and background tasks have been stopped") {
                             last_global_stop_step = Some(step_index);
                         }
-                    } else if task_ids.contains(&sender) {
+                    } else if task_belongs_to_session(&sender, session_id)
+                        && (discover_tasks || task_ids.contains(&sender))
+                    {
                         if body.contains("finished with result:") {
                             terminal_messages.insert(sender, BackgroundTaskStatus::Completed);
                         } else if body.contains("was canceled")
@@ -693,24 +928,33 @@ pub(super) fn resolve_antigravity_live_sync_in(
 
     let mut tasks = HashMap::new();
     if want_tasks {
+        let mut all_ids: HashSet<String> = task_steps.keys().cloned().collect();
         for id in task_ids {
-            let (step_idx, mut info) = task_steps.remove(id).unwrap_or((
+            if task_belongs_to_session(id, session_id) {
+                all_ids.insert(id.clone());
+            }
+        }
+        for id in all_ids {
+            let (step_idx, mut info) = task_steps.remove(&id).unwrap_or((
                 0,
                 TranscriptTaskInfo {
                     status: BackgroundTaskStatus::Running,
                     started_at: None,
                     log_path: None,
                     description: None,
+                    title: None,
+                    detail: None,
+                    is_daemon: false,
                 },
             ));
-            if let Some(&status) = terminal_messages.get(id) {
+            if let Some(&status) = terminal_messages.get(&id) {
                 info.status = status;
-            } else if killed_ids.contains(id)
+            } else if killed_ids.contains(&id)
                 || last_global_stop_step.is_some_and(|stop_step| stop_step > step_idx)
             {
                 info.status = BackgroundTaskStatus::Cancelled;
             }
-            tasks.insert(id.clone(), info);
+            tasks.insert(id, info);
         }
     }
 
@@ -794,7 +1038,7 @@ impl Workspace {
                     .with_size(px(12.))
                     .color(theme.ring),
             )
-            .child(format!("{count} 个运行中"));
+            .child(tf!("{count} running", "{count} 个运行中"));
 
         let collapsed_summary = (!expanded).then(|| {
             let primary = &tasks[0];
@@ -833,7 +1077,7 @@ impl Workspace {
                         div()
                             .flex_shrink_0()
                             .text_color(theme.foreground)
-                            .child("后台任务"),
+                            .child(t("Background tasks", "后台任务")),
                     )
                     .child(count_badge)
                     .when_some(collapsed_summary, |d, summary| {
@@ -875,14 +1119,14 @@ impl Workspace {
                         .size(px(26.))
                         .rounded_md()
                         .accessibility_label(if expanded {
-                            "收起后台任务"
+                            t("Collapse background tasks", "收起后台任务")
                         } else {
-                            "展开后台任务"
+                            t("Expand background tasks", "展开后台任务")
                         })
                         .tooltip(if expanded {
-                            "收起后台任务"
+                            t("Collapse background tasks", "收起后台任务")
                         } else {
-                            "展开后台任务"
+                            t("Expand background tasks", "展开后台任务")
                         })
                         .on_click(cx.listener(move |s, _, w, cx| {
                             s.click(
@@ -903,8 +1147,11 @@ impl Workspace {
                         .icon(IconName::X)
                         .size(px(26.))
                         .rounded_md()
-                        .accessibility_label("隐藏后台任务卡片")
-                        .tooltip("隐藏后台任务卡片（新后台任务启动时自动重新显示）")
+                        .accessibility_label(t("Hide background tasks card", "隐藏后台任务卡片"))
+                        .tooltip(t(
+                            "Hide background tasks card (reappears when a new task starts)",
+                            "隐藏后台任务卡片（新后台任务启动时自动重新显示）",
+                        ))
                         .on_click(cx.listener(move |s, _, w, cx| {
                             s.click(
                                 Click::Chat(ChatAction::DismissBackgroundTasks(
@@ -928,7 +1175,7 @@ impl Workspace {
                     let elapsed_label = item
                         .elapsed(now)
                         .map(compact_elapsed_label)
-                        .unwrap_or_else(|| "运行中".into());
+                        .unwrap_or_else(|| t("Running", "运行中").into());
                     let open_log_path = item
                         .log_path
                         .as_ref()
@@ -941,7 +1188,7 @@ impl Workspace {
                     if let Some(detail) = &item.detail {
                         tip_lines.push(detail.clone());
                     }
-                    tip_lines.push(format!("任务 ID：{}", item.task_id));
+                    tip_lines.push(tf!("Task ID: {}", "任务 ID：{}", item.task_id));
                     let row_tip = tip_lines.join("\n");
 
                     col()
@@ -989,7 +1236,7 @@ impl Workspace {
                                             .border_color(surfaces.line)
                                             .text_size(px(10.5))
                                             .text_color(surfaces.sub)
-                                            .child("常驻"),
+                                            .child(t("Daemon", "常驻")),
                                     )
                                 })
                                 .child(
@@ -1025,8 +1272,14 @@ impl Workspace {
                                                 .with_size(px(12.))
                                                 .text_color(surfaces.sub),
                                         )
-                                        .tooltip("在右侧文件面板查看任务日志")
-                                        .accessibility_label("查看后台任务日志")
+                                        .tooltip(t(
+                                            "View task logs in file panel",
+                                            "在右侧文件面板查看任务日志",
+                                        ))
+                                        .accessibility_label(t(
+                                            "View background task logs",
+                                            "查看后台任务日志",
+                                        ))
                                         .on_click(
                                             cx.listener(move |workspace, _, window, cx| {
                                                 workspace.click(
@@ -1055,9 +1308,15 @@ impl Workspace {
                                     .h(px(22.))
                                     .rounded(px(5.))
                                     .cursor_pointer()
-                                    .label("终止")
-                                    .tooltip("在输入框填入终止此后台任务的指令")
-                                    .accessibility_label("填入终止后台任务指令")
+                                    .label(t("Stop", "终止"))
+                                    .tooltip(t(
+                                        "Prefill command to stop this background task",
+                                        "在输入框填入终止此后台任务的指令",
+                                    ))
+                                    .accessibility_label(t(
+                                        "Prefill command to stop background task",
+                                        "填入终止后台任务指令",
+                                    ))
                                     .on_click(cx.listener(move |workspace, _, window, cx| {
                                         workspace.click(
                                             Click::Chat(ChatAction::PrefillStopBackgroundTask(
@@ -1096,7 +1355,7 @@ impl Workspace {
                     surface.index()
                 )))
                 .role(Role::Group)
-                .aria_label("后台任务")
+                .aria_label(t("Background tasks", "后台任务"))
                 .flex_shrink_0()
                 .child(header)
                 .when_some(body, |d, body| d.child(body)),
@@ -1230,7 +1489,8 @@ Task logs are available at: file:///C:/tmp/task-5.log";
             normalized_text: "改".into(),
             occurrence: 2,
         }];
-        let first_sync = resolve_antigravity_live_sync_in(temp.path(), sid, &task_ids, &queries);
+        let first_sync =
+            resolve_antigravity_live_sync_in(temp.path(), sid, &task_ids, false, &queries);
         assert!(first_sync.confirmed_steers.is_empty());
         assert_eq!(
             first_sync.tasks[&format!("{sid}/task-2")].status,
@@ -1270,11 +1530,153 @@ Task logs are available at: file:///C:/tmp/task-5.log";
             .write_all(appended.as_bytes())
             .unwrap();
 
-        let second_sync = resolve_antigravity_live_sync_in(temp.path(), sid, &task_ids, &queries);
+        let second_sync =
+            resolve_antigravity_live_sync_in(temp.path(), sid, &task_ids, false, &queries);
         assert_eq!(second_sync.confirmed_steers, vec![4]);
         assert_eq!(
             second_sync.tasks[&format!("{sid}/task-2")].status,
             BackgroundTaskStatus::Cancelled
         );
+    }
+
+    #[test]
+    fn ignores_echoed_background_markers_in_command_output_and_other_sessions() {
+        let mut chat = Chat {
+            core: yi_session::Session::new(Phase::Prompting),
+            cache_session: Some(agent_client_protocol::v1::schema::SessionId::new(
+                "d68fe779-ce4c-4cfa-977c-e7e91046484d",
+            )),
+            ..Chat::default()
+        };
+
+        // 1. Regular completed command output that prints another session's transcript lines.
+        let echoed = "\
+Command exited with code 0.
+
+Command output:
+241 [12/27/2026 10:32:07] GENERIC (RUNNING) :: Created At: 2026-12-27T18:32:07+08:00 Tool is running as a background task with task id: 6499b479-07a4-4893-b423-b5be220b22b2/task-241 Task Description: Stage 2
+Tool is running as a background task with task id: b923b047-f4ce-4665-8d61-eb26960af126/task-24";
+        let cmd = ToolCall::new("cmd-echo", "run_command")
+            .kind(ToolKind::Execute)
+            .status(ToolCallStatus::Completed)
+            .raw_input(json!({
+                "CommandLine": "Get-Content transcript.jsonl",
+                "toolSummary": "Inspect steps 236-256 of transcript"
+            }))
+            .content(vec![ToolCallContent::Content(Content::new(echoed))]);
+        chat.update(SessionUpdate::ToolCall(cmd));
+
+        // 2. Raw marker whose session prefix belongs to a different conversation.
+        let foreign = "\
+Tool is running as a background task with task id: 6499b479-07a4-4893-b423-b5be220b22b2/task-241
+Task Description: Stage 2";
+        let foreign_cmd = ToolCall::new("cmd-foreign", "run_command")
+            .kind(ToolKind::Execute)
+            .status(ToolCallStatus::Completed)
+            .content(vec![ToolCallContent::Content(Content::new(foreign))]);
+        chat.update(SessionUpdate::ToolCall(foreign_cmd));
+
+        // 3. read_file output containing a marker line should also be ignored.
+        let read_tool = ToolCall::new("read-1", "read_file")
+            .kind(ToolKind::Read)
+            .status(ToolCallStatus::Completed)
+            .content(vec![ToolCallContent::Content(Content::new(
+                "Showing lines 1-2 of 2\nTool is running as a background task with task id: d68fe779-ce4c-4cfa-977c-e7e91046484d/task-9",
+            ))]);
+        chat.update(SessionUpdate::ToolCall(read_tool));
+        chat.record_background_task_starts();
+
+        assert!(chat.active_background_tasks().is_empty());
+    }
+
+    #[test]
+    fn discovers_run_workflow_background_tasks_from_transcript_even_without_acp_output() {
+        let temp = tempfile::tempdir().unwrap();
+        let sid = "6499b479-07a4-4893-b423-b5be220b22b2";
+        let logs_dir = temp.path().join(sid).join(".system_generated").join("logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        let transcript_path = logs_dir.join("transcript.jsonl");
+
+        let lines = [
+            json!({
+                "step_index": 238,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [
+                    {"name": "update_steps", "args": {}},
+                    {"name": "write_file", "args": {}},
+                    {
+                        "name": "run_workflow",
+                        "args": {
+                            "Description": "\"Stage 2: Internationalize core UI & settings\"",
+                            "ScriptPath": "\"C:\\\\tmp\\\\stage2.py\""
+                        }
+                    }
+                ]
+            }),
+            json!({
+                "step_index": 241,
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "created_at": "2026-12-27T10:32:07Z",
+                "content": "Created At: 2026-12-27T18:32:07+08:00\nTool is running as a background task with task id: 6499b479-07a4-4893-b423-b5be220b22b2/task-241\nTask Description: Stage 2: Internationalize core UI & settings\nTask logs are available at: file:///C:/tmp/task-241.log"
+            }),
+            json!({
+                "step_index": 246,
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "created_at": "2026-12-27T10:32:37Z",
+                "content": "Created At: 2026-12-27T18:32:37+08:00\nTool is running as a background task with task id: 6499b479-07a4-4893-b423-b5be220b22b2/task-246\nTask Description: Stage 3"
+            }),
+            json!({
+                "step_index": 249,
+                "type": "SYSTEM_MESSAGE",
+                "content": "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-27T10:39:47Z sender=6499b479-07a4-4893-b423-b5be220b22b2/task-246 priority=MESSAGE_PRIORITY_HIGH content=Task id \"6499b479-07a4-4893-b423-b5be220b22b2/task-246\" finished with result:\nDone\n</SYSTEM_MESSAGE>"
+            }),
+        ];
+        let body = lines
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&transcript_path, body).unwrap();
+
+        let mut chat = Chat {
+            core: yi_session::Session::new(Phase::Prompting),
+            cache_session: Some(agent_client_protocol::v1::schema::SessionId::new(sid)),
+            ..Chat::default()
+        };
+        // Antigravity ACP emits `run_workflow` with `status: InProgress` and empty output/content.
+        let wf = ToolCall::new("wf-1", "Run run_workflow")
+            .kind(ToolKind::Other)
+            .status(ToolCallStatus::InProgress)
+            .raw_input(json!({
+                "Description": "Stage 2: Internationalize core UI & settings",
+                "ScriptPath": "C:\\tmp\\stage2.py"
+            }));
+        chat.update(SessionUpdate::ToolCall(wf));
+        assert!(
+            chat.tools
+                .get(&ToolCallId::new("wf-1"))
+                .unwrap()
+                .is_antigravity_background_task_related()
+        );
+        assert!(chat.should_discover_antigravity_background_tasks());
+
+        let sync = resolve_antigravity_live_sync_in(temp.path(), sid, &HashSet::new(), true, &[]);
+        chat.background_tasks.transcript_states = sync.tasks;
+
+        let active = chat.active_background_tasks();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].short_id, "task-241");
+        assert_eq!(
+            active[0].title,
+            "Stage 2: Internationalize core UI & settings"
+        );
+        assert!(active[0].log_path.is_some());
+
+        // Cancelling the turn marks transcript-discovered tasks cancelled too.
+        chat.mark_running_background_tasks_cancelled();
+        assert!(chat.active_background_tasks().is_empty());
     }
 }

@@ -23,11 +23,11 @@ fn watch(
             let snapshot = serde_json::from_value(snapshot)?;
             // 慢帧只需保留最新一份完整快照。
             tx.force_send(Ok(snapshot))
-                .map_err(|_| anyhow::anyhow!("窗口已关闭"))?;
+                .map_err(|_| anyhow::anyhow!("{}", t("Window closed", "窗口已关闭")))?;
             Ok(())
         });
         let error = match result {
-            Ok(()) => "宿主已结束订阅".to_owned(),
+            Ok(()) => t("Host ended subscription", "宿主已结束订阅").to_owned(),
             Err(error) => format!("{error:#}"),
         };
         // 断开通知排在最后一份有效快照之后。
@@ -71,7 +71,9 @@ impl SessionView {
                                 .await;
                         }
                         Ok(Err(error)) => break error,
-                        Err(_) => break "宿主已结束订阅".to_owned(),
+                        Err(_) => {
+                            break t("Host ended subscription", "宿主已结束订阅").to_owned();
+                        }
                     }
                 };
                 if this
@@ -120,7 +122,7 @@ impl SessionView {
         #[cfg(feature = "acp-smoke")]
         {
             let prefix = if self.composer.is_some() {
-                "主聊天 · "
+                t("Main Chat · ", "主聊天 · ")
             } else {
                 ""
             };
@@ -164,7 +166,8 @@ impl SessionView {
             let receipt = cli::call_connected(&dir, cli::Command::Session { action })?;
             anyhow::ensure!(
                 receipt["id"] == id && receipt["cleared"].is_boolean(),
-                "宿主未确认标记已读"
+                "{}",
+                t("Host did not confirm marking as read", "宿主未确认标记已读")
             );
             Ok::<(), anyhow::Error>(())
         });
@@ -176,7 +179,10 @@ impl SessionView {
                     && view.snapshot.unread
                     && let Err(error) = result
                 {
-                    view.read_error = Some(format!("标记已读失败：{error:#}"));
+                    view.read_error = Some(tf!(
+                        "Failed to mark as read: {error:#}",
+                        "标记已读失败：{error:#}"
+                    ));
                 }
                 cx.notify();
             });

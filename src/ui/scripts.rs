@@ -15,15 +15,25 @@ pub(super) struct ScriptEditorState {
 impl ScriptEditorState {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
         let name = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("例如：编译 Release、运行测试、启动服务")
+            InputState::new(window, cx).placeholder(t(
+                "e.g. Build Release, Run Tests, Start Server",
+                "例如：编译 Release、运行测试、启动服务",
+            ))
         });
         let command = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder("例如：cargo build --release --locked")
+                .placeholder(t(
+                    "e.g. cargo build --release --locked",
+                    "例如：cargo build --release --locked",
+                ))
                 .auto_grow(3, 10)
         });
-        let description =
-            cx.new(|cx| InputState::new(window, cx).placeholder("简短说明脚本用途（可选）"));
+        let description = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t(
+                "Brief description of this script (optional)",
+                "简短说明脚本用途（可选）",
+            ))
+        });
         Self {
             name,
             command,
@@ -87,12 +97,12 @@ impl Workspace {
             .trim()
             .to_owned();
         if name.is_empty() {
-            self.error = Some("请输入脚本名称".into());
+            self.error = Some(t("Please enter a script name", "请输入脚本名称").into());
             cx.notify();
             return;
         }
         if command.is_empty() {
-            self.error = Some("请输入执行命令".into());
+            self.error = Some(t("Please enter a command to run", "请输入执行命令").into());
             cx.notify();
             return;
         }
@@ -118,7 +128,7 @@ impl Workspace {
             .projects
             .get(project)
             .map(Project::name)
-            .unwrap_or_else(|| "项目".into());
+            .unwrap_or_else(|| t("Project", "项目").into());
         let editing = script_id.is_some();
         let busy = self.is_processing();
 
@@ -138,47 +148,57 @@ impl Workspace {
                 col()
                     .gap_1()
                     .pr_8()
-                    .child(heading(if editing { "编辑脚本" } else { "新建脚本" }))
+                    .child(heading(if editing {
+                        t("Edit Script", "编辑脚本")
+                    } else {
+                        t("New Script", "新建脚本")
+                    }))
                     .child(hint(
-                        format!("归属项目「{project_name}」，所有工作区共享，运行时在当前工作区目录执行。"),
+                        tf!(
+                            "Belongs to project \"{project_name}\". Shared across all workspaces and executed in the active workspace directory.",
+                            "归属项目「{project_name}」，所有工作区共享，运行时在当前工作区目录执行。"
+                        ),
                         cx,
                     )),
             )
             .child(
                 col()
                     .gap_1p5()
-                    .child(field_label("脚本名称"))
+                    .child(field_label(t("Script Name", "脚本名称")))
                     .child(
                         Input::new(&self.script_editor.name)
                             .h(px(ACTION_HEIGHT))
-                            .aria_label("脚本名称"),
+                            .aria_label(t("Script Name", "脚本名称")),
                     ),
-            )
-            .child(
-                col().gap_1p5().child(field_label("执行命令")).child(
-                    div()
-                        .w_full()
-                        .rounded(px(10.))
-                        .bg(surfaces.inset)
-                        .border_1()
-                        .border_color(surfaces.line)
-                        .p_2()
-                        .font_family(mono_font(cx))
-                        .child(
-                            Textarea::new(&self.script_editor.command)
-                                .appearance(false)
-                                .aria_label("执行命令"),
-                        ),
-                ),
             )
             .child(
                 col()
                     .gap_1p5()
-                    .child(field_label("说明（可选）"))
+                    .child(field_label(t("Command", "执行命令")))
+                    .child(
+                        div()
+                            .w_full()
+                            .rounded(px(10.))
+                            .bg(surfaces.inset)
+                            .border_1()
+                            .border_color(surfaces.line)
+                            .p_2()
+                            .font_family(mono_font(cx))
+                            .child(
+                                Textarea::new(&self.script_editor.command)
+                                    .appearance(false)
+                                    .aria_label(t("Command", "执行命令")),
+                            ),
+                    ),
+            )
+            .child(
+                col()
+                    .gap_1p5()
+                    .child(field_label(t("Description (optional)", "说明（可选）")))
                     .child(
                         Input::new(&self.script_editor.description)
                             .h(px(ACTION_HEIGHT))
-                            .aria_label("脚本说明"),
+                            .aria_label(t("Script description", "脚本说明")),
                     ),
             )
             .child(
@@ -194,7 +214,7 @@ impl Workspace {
                             .px_3()
                             .rounded(px(9.))
                             .disabled(busy)
-                            .label("取消")
+                            .label(t("Cancel", "取消"))
                             .on_click(cx.listener(|s, _, w, cx| s.click(Click::Cancel, w, cx))),
                     )
                     .child(
@@ -204,7 +224,11 @@ impl Workspace {
                             .px_4()
                             .rounded(px(9.))
                             .disabled(busy)
-                            .label(if editing { "保存修改" } else { "创建脚本" })
+                            .label(if editing {
+                                t("Save Changes", "保存修改")
+                            } else {
+                                t("Create Script", "创建脚本")
+                            })
                             .on_click(cx.listener(|s, _, w, cx| s.click(Click::Save, w, cx))),
                     ),
             )
@@ -235,15 +259,27 @@ impl Workspace {
         let weak_content = cx.weak_entity();
         let ws_id = workspace_id.to_owned();
         let label = if running_count > 0 && open_count > running_count {
-            format!("项目脚本（{count} · {running_count} 个运行中，{open_count} 个终端已打开）")
+            tf!(
+                "Project Scripts ({count} · {running_count} running, {open_count} terminals open)",
+                "项目脚本（{count} · {running_count} 个运行中，{open_count} 个终端已打开）"
+            )
         } else if running_count > 0 {
-            format!("项目脚本（{count} · {running_count} 个运行中）")
+            tf!(
+                "Project Scripts ({count} · {running_count} running)",
+                "项目脚本（{count} · {running_count} 个运行中）"
+            )
         } else if open_count > 0 {
-            format!("项目脚本（{count} · {open_count} 个终端已打开）")
+            if is_zh() {
+                format!("项目脚本（{count} · {open_count} 个终端已打开）")
+            } else if open_count == 1 {
+                format!("Project Scripts ({count} · 1 terminal open)")
+            } else {
+                format!("Project Scripts ({count} · {open_count} terminals open)")
+            }
         } else if count > 0 {
-            format!("项目脚本（{count}）")
+            tf!("Project Scripts ({count})", "项目脚本（{count}）")
         } else {
-            "项目脚本".into()
+            t("Project Scripts", "项目脚本").into()
         };
 
         let trigger = Button::new("workspace-scripts")
@@ -354,7 +390,7 @@ impl Workspace {
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(cx.theme().foreground)
-                            .child("项目脚本"),
+                            .child(t("Project Scripts", "项目脚本")),
                     )
                     .when(!scripts.is_empty(), |r| {
                         r.child(
@@ -389,7 +425,7 @@ impl Workspace {
                             .text_xs()
                             .text_color(cx.theme().foreground)
                             .child(Icon::new(Asset::Plus).with_size(px(12.)))
-                            .child("新建"),
+                            .child(t("New", "新建")),
                     )
                     .on_click({
                         let weak = weak.clone();
@@ -421,9 +457,18 @@ impl Workspace {
                         .text_sm()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(cx.theme().foreground)
-                        .child("暂无项目脚本"),
+                        .child(t("No project scripts yet", "暂无项目脚本")),
                 )
-                .child(hint("保存常用构建、测试或启动命令，一键在工作区终端运行", cx).text_center())
+                .child(
+                    hint(
+                        t(
+                            "Save frequent build, test, or start commands to run in the workspace terminal with one click",
+                            "保存常用构建、测试或启动命令，一键在工作区终端运行",
+                        ),
+                        cx,
+                    )
+                    .text_center(),
+                )
                 .child(
                     div().pt_1().child(
                         Button::new("scripts-empty-add")
@@ -431,7 +476,7 @@ impl Workspace {
                             .small()
                             .rounded(px(8.))
                             .disabled(busy)
-                            .label("新建脚本")
+                            .label(t("New Script", "新建脚本"))
                             .on_click({
                                 let weak = weak.clone();
                                 let popover = popover.clone();
@@ -481,21 +526,29 @@ impl Workspace {
                     None => None,
                 };
                 let status_badge = match term_state {
-                    Some(ScriptTerminalState::Busy(_)) => {
-                        Some(("运行中", surfaces.positive, surfaces.positive_badge_fg))
-                    }
+                    Some(ScriptTerminalState::Busy(_)) => Some((
+                        t("Running", "运行中"),
+                        surfaces.positive,
+                        surfaces.positive_badge_fg,
+                    )),
                     Some(ScriptTerminalState::Idle(_)) => {
-                        Some(("已打开", surfaces.info, surfaces.info))
+                        Some((t("Open", "已打开"), surfaces.info, surfaces.info))
                     }
                     Some(ScriptTerminalState::Exited(_)) => {
-                        Some(("已退出", surfaces.warning, surfaces.warning))
+                        Some((t("Exited", "已退出"), surfaces.warning, surfaces.warning))
                     }
                     None => None,
                 };
                 let focus_tooltip = match term_state {
-                    Some(ScriptTerminalState::Busy(_)) => "切到运行中的终端",
-                    Some(ScriptTerminalState::Idle(_)) => "切到已有终端",
-                    Some(ScriptTerminalState::Exited(_)) => "切到已退出的终端",
+                    Some(ScriptTerminalState::Busy(_)) => {
+                        t("Switch to running terminal", "切到运行中的终端")
+                    }
+                    Some(ScriptTerminalState::Idle(_)) => {
+                        t("Switch to existing terminal", "切到已有终端")
+                    }
+                    Some(ScriptTerminalState::Exited(_)) => {
+                        t("Switch to exited terminal", "切到已退出的终端")
+                    }
                     None => "",
                 };
                 let focus_icon_color = match term_state {
@@ -505,10 +558,14 @@ impl Workspace {
                     None => surfaces.soft,
                 };
                 let run_tooltip = match term_state {
-                    Some(ScriptTerminalState::Busy(_)) => "新开终端运行",
-                    Some(ScriptTerminalState::Idle(_)) => "复用已有终端运行",
-                    Some(ScriptTerminalState::Exited(_)) => "在原终端重新运行",
-                    None => "在终端中运行",
+                    Some(ScriptTerminalState::Busy(_)) => t("Run in new terminal", "新开终端运行"),
+                    Some(ScriptTerminalState::Idle(_)) => {
+                        t("Run in existing terminal", "复用已有终端运行")
+                    }
+                    Some(ScriptTerminalState::Exited(_)) => {
+                        t("Re-run in original terminal", "在原终端重新运行")
+                    }
+                    None => t("Run in terminal", "在终端中运行"),
                 };
                 let run_icon_color = if is_running {
                     surfaces.soft
@@ -611,7 +668,11 @@ impl Workspace {
                                     .disabled(busy || focus_dir.is_none())
                                     .when(!busy && focus_dir.is_some(), |b| b.cursor_pointer())
                                     .tooltip(focus_tooltip)
-                                    .accessibility_label(format!("定位脚本终端 {}", script_name))
+                                    .accessibility_label(tf!(
+                                        "Focus script terminal {}",
+                                        "定位脚本终端 {}",
+                                        script_name
+                                    ))
                                     .child(
                                         Icon::new(Asset::Terminal)
                                             .with_size(px(13.))
@@ -648,8 +709,15 @@ impl Workspace {
                                     .rounded(px(7.))
                                     .disabled(busy || restart_dir.is_none())
                                     .when(!busy && restart_dir.is_some(), |b| b.cursor_pointer())
-                                    .tooltip("停止当前进程并在原终端重新运行")
-                                    .accessibility_label(format!("重启脚本 {}", script_name))
+                                    .tooltip(t(
+                                        "Stop current process and re-run in original terminal",
+                                        "停止当前进程并在原终端重新运行",
+                                    ))
+                                    .accessibility_label(tf!(
+                                        "Restart script {}",
+                                        "重启脚本 {}",
+                                        script_name
+                                    ))
                                     .child(
                                         Icon::new(Asset::RefreshCw)
                                             .with_size(px(13.))
@@ -685,7 +753,11 @@ impl Workspace {
                                     .disabled(busy || run_dir.is_none())
                                     .when(!busy && run_dir.is_some(), |b| b.cursor_pointer())
                                     .tooltip(run_tooltip)
-                                    .accessibility_label(format!("运行脚本 {}", script_name))
+                                    .accessibility_label(tf!(
+                                        "Run script {}",
+                                        "运行脚本 {}",
+                                        script_name
+                                    ))
                                     .child(
                                         Icon::new(Asset::Play)
                                             .with_size(px(13.))
@@ -723,8 +795,12 @@ impl Workspace {
                                     .rounded(px(7.))
                                     .disabled(busy)
                                     .when(!busy, |b| b.cursor_pointer())
-                                    .tooltip("编辑脚本")
-                                    .accessibility_label(format!("编辑脚本 {}", script_name))
+                                    .tooltip(t("Edit Script", "编辑脚本"))
+                                    .accessibility_label(tf!(
+                                        "Edit script {}",
+                                        "编辑脚本 {}",
+                                        script_name
+                                    ))
                                     .child(
                                         Icon::new(Asset::Pencil)
                                             .with_size(px(13.))
@@ -759,8 +835,12 @@ impl Workspace {
                                 .rounded(px(7.))
                                 .disabled(busy)
                                 .when(!busy, |b| b.cursor_pointer())
-                                .tooltip("删除脚本")
-                                .accessibility_label(format!("删除脚本 {}", script_name))
+                                .tooltip(t("Delete Script", "删除脚本"))
+                                .accessibility_label(tf!(
+                                    "Delete script {}",
+                                    "删除脚本 {}",
+                                    script_name
+                                ))
                                 .child(
                                     Icon::new(Asset::Trash)
                                         .with_size(px(13.))

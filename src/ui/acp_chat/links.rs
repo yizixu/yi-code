@@ -29,10 +29,11 @@ impl Workspace {
         self.show_menu_at(position, window, cx, move |menu| match link {
             ChatLink::Web(url) => {
                 let open_url = url.to_string();
+                let external_url = open_url.clone();
                 let copy_url = open_url.clone();
                 let ws = workspace.clone();
                 menu.item(
-                    PopupMenuItem::new("在侧栏浏览器打开")
+                    PopupMenuItem::new(t("Open in Sidebar Browser", "在侧栏浏览器打开"))
                         .icon(gpui::assets::IconName::Globe)
                         .on_click(move |_, window, cx| {
                             let _ = ws.update(cx, |workspace, cx| {
@@ -40,15 +41,21 @@ impl Workspace {
                             });
                         }),
                 )
-                .link("在外部浏览器打开", url.to_string())
                 .item(
-                    PopupMenuItem::new("复制链接")
+                    PopupMenuItem::new(t("Open in External Browser", "在外部浏览器打开"))
+                        .icon(gpui::assets::IconName::ExternalLink)
+                        .on_click(move |_, _, cx| {
+                            cx.open_url(&external_url);
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new(t("Copy Link", "复制链接"))
                         .icon(IconName::Copy)
                         .on_click(move |_, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
                             notices::push_global_notice(
                                 notices::NoticeLevel::Info,
-                                "已复制链接到剪贴板",
+                                t("Link copied to clipboard", "已复制链接到剪贴板"),
                                 cx,
                             );
                         }),
@@ -57,7 +64,7 @@ impl Workspace {
             ChatLink::File { path, line } => {
                 let file = path.clone();
                 let menu = menu.item(
-                    PopupMenuItem::new("直接打开")
+                    PopupMenuItem::new(t("Open Directly", "直接打开"))
                         .icon(IconName::FileText)
                         .on_click(move |_, window, cx| {
                             let _ = workspace.update(cx, |workspace, cx| {
@@ -73,7 +80,10 @@ impl Workspace {
                 let menu = if browser_pane::is_html_preview_file(&path) {
                     let preview_path = path.clone();
                     menu.item(
-                        PopupMenuItem::new("在侧栏浏览器中预览")
+                        PopupMenuItem::new(t(
+                            "Preview in Sidebar Browser",
+                            "在侧栏浏览器中预览",
+                        ))
                             .icon(gpui::assets::IconName::Globe)
                             .on_click(move |_, window, cx| {
                                 browser_pane::open_file_in_global_browser(

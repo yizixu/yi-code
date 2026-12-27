@@ -1,3 +1,4 @@
+use crate::i18n::t;
 use anyhow::{Context, Result, ensure};
 use std::{
     ffi::OsString,
@@ -28,9 +29,10 @@ pub struct Installed {
 }
 
 pub fn installed() -> Result<Installed> {
-    local_app_data().and_then(|root| resolve(&root)).context(
+    local_app_data().and_then(|root| resolve(&root)).context(t(
+        "Failed to start official Antigravity CLI. Please install or reinstall it following the Windows CLI instructions on Google's official download page: https://antigravity.google/download",
         "无法启动官方 Antigravity CLI。请按 Google 官方下载页的 Windows CLI 说明安装或重装 https://antigravity.google/download",
-    )
+    ))
 }
 
 #[path = "antigravity_download.rs"]
@@ -54,8 +56,10 @@ fn replace_file_with_retry(mut staged: tempfile::NamedTempFile, target: &Path) -
                 std::thread::sleep(std::time::Duration::from_millis(200));
             }
             Err(err) => {
-                return Err(err.error)
-                    .context("无法更新 Antigravity CLI，可关闭正在使用它的程序后重试");
+                return Err(err.error).context(t(
+                    "Failed to update Antigravity CLI. Close any programs using it and try again.",
+                    "无法更新 Antigravity CLI，可关闭正在使用它的程序后重试",
+                ));
             }
         }
     }
@@ -90,7 +94,10 @@ pub fn uninstall() -> Result<()> {
     let verified = installed()?;
     let path = verified.path.clone();
     drop(verified);
-    fs::remove_file(path).context("无法移除 Antigravity CLI，可关闭正在使用它的程序后重试")
+    fs::remove_file(path).context(t(
+        "Failed to remove Antigravity CLI. Close any programs using it and try again.",
+        "无法移除 Antigravity CLI，可关闭正在使用它的程序后重试",
+    ))
 }
 
 fn local_app_data() -> Result<PathBuf> {
@@ -105,11 +112,24 @@ fn local_app_data() -> Result<PathBuf> {
         None
     };
     unsafe { CoTaskMemFree(path.cast()) };
-    directory.with_context(|| format!("无法定位 Windows LocalAppData（0x{:08X}）", result as u32))
+    directory.with_context(|| {
+        crate::tf!(
+            "Failed to locate Windows LocalAppData (0x{:08X})",
+            "无法定位 Windows LocalAppData（0x{:08X}）",
+            result as u32
+        )
+    })
 }
 
 fn installation_dir(root: &Path, create: bool) -> Result<PathBuf> {
-    ensure!(root.is_absolute(), "Windows LocalAppData 必须是绝对路径");
+    ensure!(
+        root.is_absolute(),
+        "{}",
+        t(
+            "Windows LocalAppData must be an absolute path",
+            "Windows LocalAppData 必须是绝对路径",
+        )
+    );
     let mut path = root.to_path_buf();
     for component in ["agy", "bin"] {
         path.push(component);
@@ -119,8 +139,12 @@ fn installation_dir(root: &Path, create: bool) -> Result<PathBuf> {
         let metadata = fs::symlink_metadata(&path)?;
         ensure!(
             metadata.is_dir() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
-            "官方安装目录无效 {}",
-            path.display()
+            "{}",
+            crate::tf!(
+                "Invalid official installation directory: {}",
+                "官方安装目录无效 {}",
+                path.display()
+            )
         );
     }
     Ok(path)
@@ -128,20 +152,34 @@ fn installation_dir(root: &Path, create: bool) -> Result<PathBuf> {
 
 fn resolve(root: &Path) -> Result<Installed> {
     let path = installation_dir(root, false)?.join("agy.exe");
-    let metadata = fs::symlink_metadata(&path)
-        .with_context(|| format!("无法找到或读取 {}", path.display()))?;
+    let metadata = fs::symlink_metadata(&path).with_context(|| {
+        crate::tf!(
+            "Cannot find or read {}",
+            "无法找到或读取 {}",
+            path.display()
+        )
+    })?;
     ensure!(
         metadata.is_file() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
-        "官方安装路径无效 {}",
-        path.display()
+        "{}",
+        crate::tf!(
+            "Invalid official installation path: {}",
+            "官方安装路径无效 {}",
+            path.display()
+        )
     );
     let file = OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_READ)
         .open(&path)
-        .with_context(|| format!("无法打开 {}", path.display()))?;
-    verify_signature(&path, &file)
-        .with_context(|| format!("官方 CLI 身份校验失败 {}", path.display()))?;
+        .with_context(|| crate::tf!("Failed to open {}", "无法打开 {}", path.display()))?;
+    verify_signature(&path, &file).with_context(|| {
+        crate::tf!(
+            "Official CLI identity verification failed: {}",
+            "官方 CLI 身份校验失败 {}",
+            path.display()
+        )
+    })?;
     Ok(Installed { path, _file: file })
 }
 
@@ -185,10 +223,21 @@ fn verify_signature(path: &Path, file: &File) -> Result<()> {
     };
     ensure!(
         status == 0,
-        "Authenticode 验证失败（0x{:08X}）",
-        status as u32
+        "{}",
+        crate::tf!(
+            "Authenticode verification failed (0x{:08X})",
+            "Authenticode 验证失败（0x{:08X}）",
+            status as u32
+        )
     );
-    ensure!(google, "Authenticode 签名发布者必须是 Google LLC");
+    ensure!(
+        google,
+        "{}",
+        t(
+            "Authenticode signer publisher must be Google LLC",
+            "Authenticode 签名发布者必须是 Google LLC",
+        )
+    );
     Ok(())
 }
 

@@ -26,6 +26,7 @@ use url::Url;
 use uuid::Uuid;
 use yi_engine::cli::background::worker_executable;
 use yi_engine::cli::ipc::{self, ClientStream, ServerStream};
+use yi_session::{i18n::t, tf};
 
 const WORKER_FLAG: &str = "--terminal-worker";
 const START_TIMEOUT: Duration = Duration::from_secs(10);
@@ -123,14 +124,20 @@ pub(super) async fn read_client_msg(reader: &mut (impl AsyncReadExt + Unpin)) ->
     match tag {
         CLIENT_TAG_INPUT => Ok(ClientMsg::Input(payload)),
         CLIENT_TAG_RESIZE => {
-            ensure!(payload.len() == 4, "终端尺寸数据长度无效");
+            ensure!(
+                payload.len() == 4,
+                t("Invalid terminal resize payload length", "终端尺寸数据长度无效")
+            );
             let cols = u16::from_le_bytes([payload[0], payload[1]]);
             let rows = u16::from_le_bytes([payload[2], payload[3]]);
             Ok(ClientMsg::Resize { cols, rows })
         }
         CLIENT_TAG_DETACH => Ok(ClientMsg::Detach),
         CLIENT_TAG_TERMINATE => Ok(ClientMsg::Terminate),
-        other => bail!("未知的终端客户端消息类型：{other}"),
+        other => bail!(tf!(
+            "Unknown terminal client message type: {other}",
+            "未知的终端客户端消息类型：{other}"
+        )),
     }
 }
 
@@ -165,7 +172,10 @@ pub(super) async fn read_server_msg(reader: &mut (impl AsyncReadExt + Unpin)) ->
     let (tag, payload) = read_tagged(reader).await?;
     match tag {
         SERVER_TAG_HISTORY => {
-            ensure!(payload.len() >= 4, "终端历史数据长度无效");
+            ensure!(
+                payload.len() >= 4,
+                t("Invalid terminal history payload length", "终端历史数据长度无效")
+            );
             let cols = u16::from_le_bytes([payload[0], payload[1]]);
             let rows = u16::from_le_bytes([payload[2], payload[3]]);
             Ok(ServerMsg::History {
@@ -180,19 +190,27 @@ pub(super) async fn read_server_msg(reader: &mut (impl AsyncReadExt + Unpin)) ->
         )),
         SERVER_TAG_DETACHED => Ok(ServerMsg::Detached),
         SERVER_TAG_ACTIVITY => {
-            ensure!(payload.len() == 1, "终端活跃状态长度无效");
+            ensure!(
+                payload.len() == 1,
+                t("Invalid terminal activity payload length", "终端活跃状态长度无效")
+            );
             Ok(ServerMsg::Activity(payload[0] != 0))
         }
         SERVER_TAG_SERVICES => {
-            let services = serde_json::from_slice(&payload).context("终端服务数据无效")?;
+            let services = serde_json::from_slice(&payload)
+                .context(t("Invalid terminal service payload", "终端服务数据无效"))?;
             Ok(ServerMsg::Services(services))
         }
-        other => bail!("未知的终端服务端消息类型：{other}"),
+        other => bail!(tf!(
+            "Unknown terminal server message type: {other}",
+            "未知的终端服务端消息类型：{other}"
+        )),
     }
 }
 
 async fn write_frame(writer: &mut (impl AsyncWriteExt + Unpin), bytes: &[u8]) -> Result<()> {
-    let len = u32::try_from(bytes.len()).context("终端消息长度超出上限")?;
+    let len = u32::try_from(bytes.len())
+        .context(t("Terminal message length exceeds limit", "终端消息长度超出上限"))?;
     writer.write_u32_le(len).await?;
     writer.write_all(bytes).await?;
     Ok(())
@@ -200,7 +218,10 @@ async fn write_frame(writer: &mut (impl AsyncWriteExt + Unpin), bytes: &[u8]) ->
 
 async fn read_frame(reader: &mut (impl AsyncReadExt + Unpin)) -> Result<Vec<u8>> {
     let len = reader.read_u32_le().await? as usize;
-    ensure!(len <= MAX_FRAME_BYTES, "终端消息过大");
+    ensure!(
+        len <= MAX_FRAME_BYTES,
+        t("Terminal message is too large", "终端消息过大")
+    );
     let mut bytes = vec![0; len];
     reader.read_exact(&mut bytes).await?;
     Ok(bytes)
@@ -211,7 +232,8 @@ async fn write_tagged(
     tag: u8,
     payload: &[u8],
 ) -> Result<()> {
-    let len = u32::try_from(1 + payload.len()).context("终端消息长度超出上限")?;
+    let len = u32::try_from(1 + payload.len())
+        .context(t("Terminal message length exceeds limit", "终端消息长度超出上限"))?;
     writer.write_u32_le(len).await?;
     writer.write_u8(tag).await?;
     writer.write_all(payload).await?;
@@ -220,7 +242,10 @@ async fn write_tagged(
 
 async fn read_tagged(reader: &mut (impl AsyncReadExt + Unpin)) -> Result<(u8, Vec<u8>)> {
     let len = reader.read_u32_le().await? as usize;
-    ensure!((1..=MAX_FRAME_BYTES).contains(&len), "终端消息长度无效");
+    ensure!(
+        (1..=MAX_FRAME_BYTES).contains(&len),
+        t("Invalid terminal message length", "终端消息长度无效")
+    );
     let tag = reader.read_u8().await?;
     let mut payload = vec![0; len - 1];
     reader.read_exact(&mut payload).await?;
@@ -236,7 +261,7 @@ pub(super) async fn connect_new(id: Uuid, open: Open) -> Result<ClientStream> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .context("无法启动后台终端进程")?;
+        .context(t("Failed to start background terminal process", "无法启动后台终端进程"))?;
     let mut stream = timeout(START_TIMEOUT, async {
         loop {
             match ipc::connect(&pipe(id)).await {
@@ -246,7 +271,10 @@ pub(super) async fn connect_new(id: Uuid, open: Open) -> Result<ClientStream> {
                         || e.kind() == std::io::ErrorKind::NotFound =>
                 {
                     if let Some(code) = child.try_wait()? {
-                        bail!("后台终端进程启动失败（{code}）");
+                        bail!(tf!(
+                            "Background terminal process failed to start ({code})",
+                            "后台终端进程启动失败（{code}）"
+                        ));
                     }
                     sleep(Duration::from_millis(20)).await;
                 }
@@ -255,7 +283,7 @@ pub(super) async fn connect_new(id: Uuid, open: Open) -> Result<ClientStream> {
         }
     })
     .await
-    .context("连接后台终端超时")??;
+    .context(t("Timed out connecting to background terminal", "连接后台终端超时"))??;
     #[cfg(target_os = "macos")]
     crate::command::reap_worker(child);
     write_frame(&mut stream, &serde_json::to_vec(&open)?).await?;
@@ -275,7 +303,7 @@ pub(super) async fn connect_existing(id: Uuid) -> Result<ClientStream> {
         }
     })
     .await
-    .context("重连后台终端超时")?
+    .context(t("Timed out reconnecting to background terminal", "重连后台终端超时"))?
 }
 
 fn pty_size((cols, rows): (u16, u16)) -> PtySize {
@@ -610,7 +638,10 @@ pub fn run(id: Uuid) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .context("无法启动后台终端运行时")?;
+        .context(t(
+            "Failed to start background terminal runtime",
+            "无法启动后台终端运行时",
+        ))?;
     runtime.block_on(run_async(id))
 }
 
@@ -624,10 +655,10 @@ async fn run_async(id: Uuid) -> Result<()> {
     .await??;
 
     let mut size = (open.cols.max(2), open.rows.max(2));
-    let job = process_job().context("无法创建终端进程作业")?;
+    let job = process_job().context(t("Failed to create terminal process job", "无法创建终端进程作业"))?;
     let pair = native_pty_system()
         .openpty(pty_size(size))
-        .context("无法创建伪终端")?;
+        .context(t("Failed to create pseudo-terminal", "无法创建伪终端"))?;
     let mut reader = pair.master.try_clone_reader()?;
     let mut writer = pair.master.take_writer()?;
 
@@ -652,7 +683,7 @@ async fn run_async(id: Uuid) -> Result<()> {
     let mut child = pair
         .slave
         .spawn_command(command)
-        .with_context(|| format!("无法启动 {}", open.shell_name))?;
+        .with_context(|| tf!("Failed to launch {}", "无法启动 {}", open.shell_name))?;
     drop(pair.slave);
     #[cfg(windows)]
     let process = child.as_raw_handle().map(|handle| {
@@ -662,9 +693,11 @@ async fn run_async(id: Uuid) -> Result<()> {
     #[cfg(unix)]
     let process = child.process_id();
     if let Err(error) = process
-        .with_context(|| format!("缺少 {} 进程句柄", open.shell_name))
+        .with_context(|| tf!("Missing process handle for {}", "缺少 {} 进程句柄", open.shell_name))
         .and_then(|process| {
-            assign_job(&job, process).with_context(|| format!("无法管理 {} 进程", open.shell_name))
+            assign_job(&job, process).with_context(|| {
+                tf!("Failed to manage {} process", "无法管理 {} 进程", open.shell_name)
+            })
         })
     {
         let _ = child.kill();
@@ -720,14 +753,14 @@ async fn run_async(id: Uuid) -> Result<()> {
                         None => {
                             frames_closed = true;
                             if exited.is_none() {
-                                exited = Some("终端已退出".into());
+                                exited = Some(t("Terminal exited", "终端已退出").into());
                             }
                         }
                     }
                 }
                 _ = exit_tick.tick(), if exited.is_none() => {
                     if let Ok(Some(status)) = child.try_wait() {
-                        exited = Some(format!("终端已退出（{}）", status.exit_code()));
+                        exited = Some(tf!("Terminal exited ({})", "终端已退出（{}）", status.exit_code()));
                     }
                 }
                 _ = check_tick.tick() => {
@@ -845,8 +878,10 @@ async fn run_attached(
                         *frames_closed = true;
                         if exited.is_none() {
                             let reason = match child.try_wait() {
-                                Ok(Some(status)) => format!("终端已退出（{}）", status.exit_code()),
-                                _ => "终端已退出".into(),
+                                Ok(Some(status)) => {
+                                    tf!("Terminal exited ({})", "终端已退出（{}）", status.exit_code())
+                                }
+                                _ => t("Terminal exited", "终端已退出").into(),
                             };
                             *exited = Some(reason.clone());
                             if write_server_msg(&mut writer, &ServerMsg::Exited(reason)).await.is_err() {
@@ -858,7 +893,7 @@ async fn run_attached(
             }
             _ = exit_tick.tick(), if exited.is_none() => {
                 if let Ok(Some(status)) = child.try_wait() {
-                    let reason = format!("终端已退出（{}）", status.exit_code());
+                    let reason = tf!("Terminal exited ({})", "终端已退出（{}）", status.exit_code());
                     *exited = Some(reason.clone());
                     if write_server_msg(&mut writer, &ServerMsg::Exited(reason)).await.is_err() {
                         return AttachOutcome::Detached;

@@ -221,7 +221,7 @@ impl Workspace {
             }
             Record::Idle => {
                 chat.notification_turn = None;
-                chat.interrupt_tools("已中断");
+                chat.interrupt_tools(t("Interrupted", "已中断"));
                 if !chat.entries.is_empty() && chat.error.is_none() {
                     chat.unread_completed_at = Some(chrono::Local::now());
                 }
@@ -346,7 +346,7 @@ impl Chat {
                 && entries.is_empty()
                 && let Some(cmd) = acp::parse_slash_command_name(prompt)
             {
-                format!("命令 `/{cmd}` 已执行完成。")
+                tf!("Command `/{cmd}` completed.", "命令 `/{cmd}` 已执行完成。")
             } else {
                 return;
             };

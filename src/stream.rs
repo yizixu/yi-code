@@ -18,6 +18,7 @@ use tokio::{
 };
 use uuid::Uuid;
 use worker::{ClientMsg, Open, ServerMsg};
+use yi_session::i18n::t;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalService {
@@ -58,7 +59,10 @@ impl Input {
         let body = normalized.trim_end_matches('\n');
         ensure!(
             !body.chars().any(|c| c.is_control() && c != '\n'),
-            "粘贴文本含有终端控制字符"
+            t(
+                "Pasted text contains terminal control characters",
+                "粘贴文本含有终端控制字符",
+            )
         );
         Ok(Self::Paste(body.into()))
     }
@@ -69,7 +73,9 @@ pub struct Channel(mpsc::Sender<Input>);
 
 impl Channel {
     pub fn send(&self, event: Input) -> Result<()> {
-        self.0.try_send(event).context("终端已退出或输入队列已满")
+        self.0
+            .try_send(event)
+            .context(t("Terminal exited or input queue is full", "终端已退出或输入队列已满"))
     }
 
     pub fn same_session(&self, other: &Self) -> bool {
@@ -165,7 +171,7 @@ impl Session {
                 let result = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
-                    .context("无法启动终端线程")
+                    .context(t("Failed to start terminal thread", "无法启动终端线程"))
                     .and_then(|runtime| {
                         runtime.block_on(run(
                             worker_id, mode, keys, dimensions, appearance, &updates, stopped,
@@ -191,7 +197,7 @@ impl Session {
                 }
                 let _ = ack_tx.send(());
             })
-            .expect("无法创建终端客户端线程");
+            .expect(t("Failed to create terminal client thread", "无法创建终端客户端线程"));
         Self {
             worker_id,
             shell,
@@ -308,7 +314,7 @@ async fn run(
                 stop = &mut stopped, if pending_stop.is_none() => {
                     let mode = stop.unwrap_or(StopMode::Terminate);
                     if matches!(mode, StopMode::Terminate) {
-                        return Ok(RunOutcome::Exited("终端已关闭".into()));
+                        return Ok(RunOutcome::Exited(t("Terminal closed", "终端已关闭").into()));
                     }
                     pending_stop = Some(mode);
                 }
@@ -363,7 +369,7 @@ async fn run(
                             worker::write_client_msg(&mut pipe_writer, &ClientMsg::Terminate),
                         )
                         .await;
-                        return Ok(RunOutcome::Exited("终端已关闭".into()));
+                        return Ok(RunOutcome::Exited(t("Terminal closed", "终端已关闭").into()));
                     }
                 }
             }
@@ -409,7 +415,11 @@ async fn run(
                         services = next_services.clone();
                         updates.send_modify(|update| update.services = next_services);
                     }
-                    Err(_) => return Ok(RunOutcome::Exited("终端连接已断开".into())),
+                    Err(_) => {
+                        return Ok(RunOutcome::Exited(
+                            t("Terminal connection lost", "终端连接已断开").into(),
+                        ));
+                    }
                 }
                 server_msg = Box::pin(worker::read_server_msg(&mut pipe_reader));
             }
@@ -448,7 +458,7 @@ async fn run(
             }
             key = keys.recv() => {
                 let Some(key) = key else {
-                    return Ok(RunOutcome::Exited("终端已关闭".into()));
+                    return Ok(RunOutcome::Exited(t("Terminal closed", "终端已关闭").into()));
                 };
                 let bytes = match key {
                     Input::Key { keystroke, repeat } => encode_key(&mut encoder, &mut event, &emulator, keystroke, repeat)?,

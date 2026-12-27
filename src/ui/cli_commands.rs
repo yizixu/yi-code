@@ -76,7 +76,10 @@ impl Workspace {
         let dir = match result {
             Ok(dir) => dir,
             Err(error) => {
-                eprintln!("无法启动 yi CLI。{error:#}");
+                eprintln!(
+                    "{}",
+                    tf!("Failed to start yi CLI. {error:#}", "无法启动 yi CLI。{error:#}")
+                );
                 return;
             }
         };
@@ -173,7 +176,8 @@ impl Workspace {
                 self.chats.session_id(task)
             })
             .and_then(|task| {
-                let client = watch.context("缺少会话订阅通道")?;
+                let client =
+                    watch.context(t("Missing session subscription channel", "缺少会话订阅通道"))?;
                 let initial = self.chats.session_snapshot(task)?;
                 Ok(self.session_watches.subscribe(&task.slug, client, initial))
             });
@@ -202,7 +206,10 @@ impl Workspace {
                     if let Some(id) = launch_id {
                         self.discard_first_prompt(&id, cx);
                     }
-                    let _ = reply.send(Err(anyhow::anyhow!("后台工作线程已关闭")));
+                    let _ = reply.send(Err(anyhow::anyhow!(t(
+                        "Background worker thread is closed",
+                        "后台工作线程已关闭",
+                    ))));
                 }
             }
             Ok(Outcome::Background(task)) => {
@@ -215,7 +222,7 @@ impl Workspace {
                 cx.spawn(async move |_, _| {
                     let result = rx
                         .await
-                        .unwrap_or_else(|_| Err(anyhow::anyhow!("会话已关闭")));
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!(t("Session closed", "会话已关闭"))));
                     let _ = reply.send(result);
                 })
                 .detach();
@@ -235,9 +242,10 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let result = match (pending.result, error) {
-            (Err(creation), Some(cleanup)) => {
-                Err(creation.context(format!("清理新会话失败：{cleanup}")))
-            }
+            (Err(creation), Some(cleanup)) => Err(creation.context(tf!(
+                "Failed to clean up new session: {cleanup}",
+                "清理新会话失败：{cleanup}"
+            ))),
             (Ok(_), Some(error)) => Err(anyhow::Error::msg(error)),
             (result, None) => result,
         };
@@ -251,7 +259,10 @@ impl Workspace {
         if let Command::CreateSession(_, slug, ..) | Command::RunGlobalBot(_, _, slug, _) = command
         {
             let Some((_, _, session)) = self.view.library.session_workspace(slug) else {
-                let _ = pending.reply.send(Err(anyhow::anyhow!("找不到新建的会话")));
+                let _ = pending.reply.send(Err(anyhow::anyhow!(t(
+                    "Newly created session not found",
+                    "找不到新建的会话",
+                ))));
                 return;
             };
             session_commands::finish_creation(&mut value, session);
@@ -277,14 +288,15 @@ impl Workspace {
             );
             self.open_chat(&slug, w, cx);
             if self.chats.session_offline(&slug) {
-                self.chats.fail_cli_job(&slug, "无法启动会话连接");
+                self.chats
+                    .fail_cli_job(&slug, t("Failed to start session connection", "无法启动会话连接"));
             } else {
                 self.chats.drive_cli_job(&slug);
             }
             cx.spawn(async move |this, cx| {
                 match result
                     .await
-                    .unwrap_or_else(|_| Err(anyhow::anyhow!("会话已关闭")))
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!(t("Session closed", "会话已关闭"))))
                 {
                     Ok(value) => {
                         let _ = cli_reply.send(Ok(value));
@@ -342,7 +354,10 @@ impl Workspace {
             } => Outcome::Now(session_commands::workspace(library, &id)?),
             Request::Whoami => Outcome::Now(cli::identity()),
             Request::Serve | Request::Mcp | Request::Skill { .. } => {
-                anyhow::bail!("请在本地 yi 进程中执行此操作")
+                anyhow::bail!(t(
+                    "Run this action in the local yi process",
+                    "请在本地 yi 进程中执行此操作",
+                ))
             }
             Request::Session { action } => return self.handle_cli_session(action, sender, w, cx),
             Request::Group { action } => return self.handle_cli_group(action, sender, w, cx),
@@ -388,7 +403,10 @@ impl Workspace {
     fn cli_available(&self) -> Result<()> {
         ensure!(
             self.tx.is_some() && self.pending_command.is_none(),
-            ErrorCode::Busy.message("工作台正在处理另一项操作，请稍后查询状态")
+            ErrorCode::Busy.message(t(
+                "Workbench is busy with another operation; check status again shortly",
+                "工作台正在处理另一项操作，请稍后查询状态",
+            ))
         );
         Ok(())
     }
@@ -398,7 +416,7 @@ impl Workspace {
             .library
             .workspaces()
             .find(|(_, w)| w.id == id)
-            .context(ErrorCode::WorkspaceNotFound.message("找不到指定工作区"))
+            .context(ErrorCode::WorkspaceNotFound.message(t("Workspace not found", "找不到指定工作区")))
     }
 
     fn resolve_cli_session(&self, id: &str) -> Result<String> {
@@ -454,7 +472,10 @@ impl Workspace {
         let id = match action {
             S::BatchClose { batch } => {
                 self.cli_available()?;
-                let source = sender.context("收批需要 yi-code 托管会话身份")?;
+                let source = sender.context(t(
+                    "Closing a batch requires a yi-code managed session identity",
+                    "收批需要 yi-code 托管会话身份",
+                ))?;
                 let receipt = self.chats.message_queues()?.close_batch(source, &batch)?;
                 self.drive_notifications(window, cx);
                 cx.notify();
@@ -490,14 +511,15 @@ impl Workspace {
                 let agent = Agent::from(agent);
                 ensure!(
                     self.settings.can_use_provider(agent),
-                    ErrorCode::ProviderUnavailable.message("供应商当前不可用")
+                    ErrorCode::ProviderUnavailable
+                        .message(t("Provider is currently unavailable", "供应商当前不可用"))
                 );
                 let pairs = cli::collect_configs(model, effort, speed, permission, configs);
                 if pairs
                     .iter()
                     .any(|pair| acp_chat::cli::is_permission_key(&pair.key))
                 {
-                    require_terminal_user(sender, "切换权限模式")?;
+                    require_terminal_user(sender, t("Switching permission mode", "切换权限模式"))?;
                 }
                 let has_callback = notify || batch.is_some();
                 let launch = session_commands::session_launch(
@@ -558,24 +580,31 @@ impl Workspace {
         let library = &self.view.library;
         ensure!(
             library.member_group(&id).is_none(),
-            "群成员会话请通过 group 命令访问"
+            t(
+                "Access group member sessions via the group command",
+                "群成员会话请通过 group 命令访问",
+            )
         );
-        let (_, workspace, session) = library.session_workspace(&id).context("找不到指定会话")?;
+        let (_, workspace, session) = library
+            .session_workspace(&id)
+            .context(t("Session not found", "找不到指定会话"))?;
         if session.archived && matches!(action, S::Read { .. } | S::Wait { .. }) {
             match action {
                 S::Wait { message, .. } => {
                     ensure!(
                         session.helper_for.is_some(),
-                        ErrorCode::SessionNotFound.message("会话已归档")
+                        ErrorCode::SessionNotFound.message(t("Session is archived", "会话已归档"))
                     );
                     let root = self.ui_state_dir.clone();
                     return Ok(Outcome::Background(cx.background_executor().spawn(
                         async move {
                             let mut saved = HelperResult::load(&root, &id)?;
-                            saved
-                                .replies
-                                .remove(&message)
-                                .with_context(|| format!("此会话中找不到消息 {message}"))
+                            saved.replies.remove(&message).with_context(|| {
+                                tf!(
+                                    "Message {message} not found in this session",
+                                    "此会话中找不到消息 {message}"
+                                )
+                            })
                         },
                     )));
                 }
@@ -623,7 +652,10 @@ impl Workspace {
                             {
                                 return Ok(messages);
                             }
-                            anyhow::bail!(ErrorCode::SessionNotFound.message("会话已归档"))
+                            anyhow::bail!(
+                                ErrorCode::SessionNotFound
+                                    .message(t("Session is archived", "会话已归档"))
+                            )
                         },
                     )));
                 }
@@ -676,10 +708,10 @@ impl Workspace {
                         {
                             return Ok(messages);
                         }
-                        anyhow::bail!(
-                            ErrorCode::HistoryNotLoaded
-                                .message("会话历史尚未加载且无本地缓存，请先执行 session connect")
-                        )
+                        anyhow::bail!(ErrorCode::HistoryNotLoaded.message(t(
+                            "Session history is not loaded and no local cache exists; run session connect first",
+                            "会话历史尚未加载且无本地缓存，请先执行 session connect",
+                        )))
                     },
                 )));
             }
@@ -688,10 +720,10 @@ impl Workspace {
             }
             S::Queue { .. } => return Ok(Outcome::Now(self.chats.cli_queue(&id)?)),
             S::MarkRead { .. } => {
-                require_terminal_user(sender, "标记会话已读")?;
+                require_terminal_user(sender, t("Marking session as read", "标记会话已读"))?;
                 ensure!(
                     !session.archived,
-                    ErrorCode::SessionNotFound.message("会话已归档")
+                    ErrorCode::SessionNotFound.message(t("Session is archived", "会话已归档"))
                 );
                 let cleared = self.chats.clear_unread(&id);
                 self.notices.mark_read_for_session(&id);
@@ -716,11 +748,13 @@ impl Workspace {
         let ensure_ready = || -> Result<()> {
             ensure!(
                 !session.archived,
-                ErrorCode::SessionNotFound.message("请先恢复已归档的会话")
+                ErrorCode::SessionNotFound
+                    .message(t("Restore the archived session first", "请先恢复已归档的会话"))
             );
             ensure!(
                 self.settings.can_use_provider(session.agent),
-                ErrorCode::ProviderUnavailable.message("供应商当前不可用")
+                ErrorCode::ProviderUnavailable
+                    .message(t("Provider is currently unavailable", "供应商当前不可用"))
             );
             Ok(())
         };
@@ -729,8 +763,14 @@ impl Workspace {
             S::Close { .. } => backend(Command::CloseSession(id)),
             S::Restore { .. } => backend(Command::Archive(id, false)),
             S::Delete { confirm, .. } => {
-                require_terminal_user(sender, "删除会话")?;
-                ensure!(confirm, "请使用 --confirm 确认删除会话");
+                require_terminal_user(sender, t("Deleting a session", "删除会话"))?;
+                ensure!(
+                    confirm,
+                    t(
+                        "Use --confirm to confirm deleting the session",
+                        "请使用 --confirm 确认删除会话",
+                    )
+                );
                 backend(Command::Delete(id))
             }
             S::Connect { .. } => {
@@ -756,7 +796,10 @@ impl Workspace {
                 if session.can_configure() {
                     ensure!(
                         self.chats.message_queues()?.get(&id).is_none(),
-                        "该临时会话已有待发任务"
+                        t(
+                            "This draft session already has a pending task",
+                            "该临时会话已有待发任务",
+                        )
                     );
                     let (_, value) =
                         self.chats
@@ -784,7 +827,7 @@ impl Workspace {
                     .sessions()
                     .find(|s| s.slug == id)
                     .map(|s| s.agent)
-                    .context("找不到指定会话")?;
+                    .context(t("Session not found", "找不到指定会话"))?;
                 let receipt = self.chats.cli_steer(&id, agent, message, turn)?;
                 self.sync_antigravity_subagents(&id, cx);
                 Outcome::Now(receipt)
@@ -802,14 +845,14 @@ impl Workspace {
                     .iter()
                     .any(|pair| acp_chat::cli::is_permission_key(&pair.key))
                 {
-                    require_terminal_user(sender, "切换权限模式")?;
+                    require_terminal_user(sender, t("Switching permission mode", "切换权限模式"))?;
                 }
                 Outcome::Deferred(self.chats.cli_config_batch(&id, pairs, sender)?)
             }
             S::Approve { .. } | S::Answer { .. } => {
                 ensure!(
                     !session.archived,
-                    ErrorCode::SessionNotFound.message("会话已归档")
+                    ErrorCode::SessionNotFound.message(t("Session is archived", "会话已归档"))
                 );
                 let receipt = self.chats.cli_respond(&id, sender, action)?;
                 self.drive_notifications(window, cx);

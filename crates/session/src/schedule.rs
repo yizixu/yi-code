@@ -1,4 +1,5 @@
 use crate::agent::Agent;
+use crate::i18n::{is_zh, t};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, TimeZone, Timelike};
 use serde::{Deserialize, Serialize};
@@ -58,22 +59,51 @@ impl ScheduleTrigger {
             Self::Interval { every_minutes } => {
                 ensure!(
                     (MIN_INTERVAL_MINUTES..=MAX_INTERVAL_MINUTES).contains(&every_minutes),
-                    "间隔分钟数需在 {MIN_INTERVAL_MINUTES} 至 {MAX_INTERVAL_MINUTES} 之间"
+                    "{}",
+                    crate::tf!(
+                        "Interval minutes must be between {MIN_INTERVAL_MINUTES} and {MAX_INTERVAL_MINUTES}",
+                        "间隔分钟数需在 {MIN_INTERVAL_MINUTES} 至 {MAX_INTERVAL_MINUTES} 之间"
+                    )
                 );
                 Ok(Self::Interval { every_minutes })
             }
             Self::Daily { hour, minute } => {
-                ensure!(hour <= 23 && minute <= 59, "时间需在 00:00 至 23:59 之间");
+                ensure!(
+                    hour <= 23 && minute <= 59,
+                    "{}",
+                    t(
+                        "Time must be between 00:00 and 23:59",
+                        "时间需在 00:00 至 23:59 之间"
+                    )
+                );
                 Ok(Self::Daily { hour, minute })
             }
             Self::Weekly { days, hour, minute } => {
-                ensure!(hour <= 23 && minute <= 59, "时间需在 00:00 至 23:59 之间");
+                ensure!(
+                    hour <= 23 && minute <= 59,
+                    "{}",
+                    t(
+                        "Time must be between 00:00 and 23:59",
+                        "时间需在 00:00 至 23:59 之间"
+                    )
+                );
                 let mut set = BTreeSet::new();
                 for d in days {
-                    ensure!((1..=7).contains(&d), "星期几需在 1（周一）至 7（周日）之间");
+                    ensure!(
+                        (1..=7).contains(&d),
+                        "{}",
+                        t(
+                            "Weekday must be between 1 (Mon) and 7 (Sun)",
+                            "星期几需在 1（周一）至 7（周日）之间"
+                        )
+                    );
                     set.insert(d);
                 }
-                ensure!(!set.is_empty(), "请至少选择一个星期");
+                ensure!(
+                    !set.is_empty(),
+                    "{}",
+                    t("Please select at least one weekday", "请至少选择一个星期")
+                );
                 Ok(Self::Weekly {
                     days: set.into_iter().collect(),
                     hour,
@@ -99,12 +129,13 @@ impl ScheduleTrigger {
             Self::Interval { every_minutes } => {
                 ensure!(
                     (MIN_INTERVAL_MINUTES..=MAX_INTERVAL_MINUTES).contains(every_minutes),
-                    "间隔分钟数无效"
+                    "{}",
+                    t("Invalid interval minutes", "间隔分钟数无效")
                 );
                 Ok(Some(from + Duration::minutes(i64::from(*every_minutes))))
             }
             Self::Daily { hour, minute } => {
-                ensure!(*hour <= 23 && *minute <= 59, "时间无效");
+                ensure!(*hour <= 23 && *minute <= 59, "{}", t("Invalid time", "时间无效"));
                 let today = from.date_naive();
                 for offset in 0..=2 {
                     if let Some(date) = today.checked_add_days(chrono::Days::new(offset))
@@ -117,8 +148,8 @@ impl ScheduleTrigger {
                 Ok(None)
             }
             Self::Weekly { days, hour, minute } => {
-                ensure!(*hour <= 23 && *minute <= 59, "时间无效");
-                ensure!(!days.is_empty(), "未选择星期");
+                ensure!(*hour <= 23 && *minute <= 59, "{}", t("Invalid time", "时间无效"));
+                ensure!(!days.is_empty(), "{}", t("No weekdays selected", "未选择星期"));
                 let today = from.date_naive();
                 for offset in 0..=8 {
                     if let Some(date) = today.checked_add_days(chrono::Days::new(offset)) {
@@ -143,25 +174,49 @@ impl ScheduleTrigger {
     pub fn summary(&self) -> String {
         match self {
             Self::Once { at } => match parse_local_datetime(at) {
-                Ok(dt) => format!("一次性 · {}", dt.format("%Y-%m-%d %H:%M")),
-                Err(_) => format!("一次性 · {at}"),
+                Ok(dt) => {
+                    let formatted = dt.format("%Y-%m-%d %H:%M");
+                    crate::tf!("Once · {formatted}", "一次性 · {formatted}")
+                }
+                Err(_) => crate::tf!("Once · {at}", "一次性 · {at}"),
             },
             Self::Interval { every_minutes } => {
                 if *every_minutes >= 60 && *every_minutes % 60 == 0 {
                     let hours = every_minutes / 60;
                     if hours >= 24 && hours % 24 == 0 {
-                        format!("每 {} 天", hours / 24)
-                    } else {
+                        let days = hours / 24;
+                        if is_zh() {
+                            format!("每 {days} 天")
+                        } else if days == 1 {
+                            "Every day".to_owned()
+                        } else {
+                            format!("Every {days} days")
+                        }
+                    } else if is_zh() {
                         format!("每 {hours} 小时")
+                    } else if hours == 1 {
+                        "Every hour".to_owned()
+                    } else {
+                        format!("Every {hours} hours")
                     }
-                } else {
+                } else if is_zh() {
                     format!("每 {every_minutes} 分钟")
+                } else if *every_minutes == 1 {
+                    "Every minute".to_owned()
+                } else {
+                    format!("Every {every_minutes} minutes")
                 }
             }
-            Self::Daily { hour, minute } => format!("每天 {:02}:{:02}", hour, minute),
+            Self::Daily { hour, minute } => {
+                crate::tf!("Daily {:02}:{:02}", "每天 {:02}:{:02}", hour, minute)
+            }
             Self::Weekly { days, hour, minute } => {
                 let label = format_weekdays(days);
-                format!("每{label} {:02}:{:02}", hour, minute)
+                if is_zh() {
+                    format!("每{label} {:02}:{:02}", hour, minute)
+                } else {
+                    format!("{label} {:02}:{:02}", hour, minute)
+                }
             }
             Self::Cron { expression } => format!("Cron · {expression}"),
         }
@@ -209,8 +264,8 @@ pub enum RunSource {
 impl RunSource {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Scheduled => "定时触发",
-            Self::Manual => "手动触发",
+            Self::Scheduled => t("Scheduled", "定时触发"),
+            Self::Manual => t("Manual", "手动触发"),
         }
     }
 }
@@ -226,9 +281,9 @@ pub enum RunStatus {
 impl RunStatus {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Launched => "已触发",
-            Self::Skipped => "已跳过",
-            Self::Failed => "失败",
+            Self::Launched => t("Triggered", "已触发"),
+            Self::Skipped => t("Skipped", "已跳过"),
+            Self::Failed => t("Failed", "失败"),
         }
     }
 }
@@ -259,11 +314,16 @@ pub struct Completion {
 
 impl Completion {
     pub fn title(&self) -> String {
-        format!("定时任务 · {}", self.name)
+        crate::tf!("Schedule · {}", "定时任务 · {}", self.name)
     }
 
     pub fn message(&self) -> String {
-        format!("{}：{}", self.run.source.label(), self.run.detail)
+        crate::tf!(
+            "{}: {}",
+            "{}：{}",
+            self.run.source.label(),
+            self.run.detail
+        )
     }
 
     pub fn failed(&self) -> bool {
@@ -311,7 +371,14 @@ impl ScheduledTask {
         }
         let next = self.trigger.next_after(now)?;
         self.next_run_at = next.map(|dt| dt.to_rfc3339());
-        ensure!(self.next_run_at.is_some(), "该计划没有可用的下次执行时间");
+        ensure!(
+            self.next_run_at.is_some(),
+            "{}",
+            t(
+                "No upcoming run time for this schedule",
+                "该计划没有可用的下次执行时间"
+            )
+        );
         Ok(())
     }
 }
@@ -372,7 +439,11 @@ impl ScheduleStore {
             Ok(file) => (file, None),
             Err(err) => (
                 ScheduleFile::default(),
-                Some(format!("读取定时任务文件失败：{}：{err:#}", path.display())),
+                Some(crate::tf!(
+                    "Failed to read schedule file {}: {err:#}",
+                    "读取定时任务文件失败：{}：{err:#}",
+                    path.display()
+                )),
             ),
         };
         Self {
@@ -394,9 +465,15 @@ impl ScheduleStore {
 
     fn save(&self, file: &ScheduleFile) -> Result<()> {
         self.ensure_loaded()?;
-        std::fs::create_dir_all(&self.dir)
-            .with_context(|| format!("创建数据目录失败：{}", self.dir.display()))?;
-        crate::storage::save_json(&self.dir, FILE_NAME, file).context("保存定时任务文件失败")
+        std::fs::create_dir_all(&self.dir).with_context(|| {
+            crate::tf!(
+                "Failed to create data directory: {}",
+                "创建数据目录失败：{}",
+                self.dir.display()
+            )
+        })?;
+        crate::storage::save_json(&self.dir, FILE_NAME, file)
+            .context(t("Failed to save schedule file", "保存定时任务文件失败"))
     }
 
     fn commit(&mut self, mut next: ScheduleFile) -> Result<()> {
@@ -421,21 +498,41 @@ impl ScheduleStore {
 
     pub fn upsert(&mut self, draft: ScheduleDraft, now: DateTime<Local>) -> Result<ScheduledTask> {
         let name = draft.name.trim().to_owned();
-        ensure!(!name.is_empty(), "任务名称不能为空");
+        ensure!(
+            !name.is_empty(),
+            "{}",
+            t("Task name cannot be empty", "任务名称不能为空")
+        );
         ensure!(
             name.chars().count() <= MAX_NAME_CHARS,
-            "任务名称不能超过 {MAX_NAME_CHARS} 个字符"
+            "{}",
+            crate::tf!(
+                "Task name cannot exceed {MAX_NAME_CHARS} characters",
+                "任务名称不能超过 {MAX_NAME_CHARS} 个字符"
+            )
         );
         let prompt = draft.prompt.trim().to_owned();
-        ensure!(prompt.len() <= MAX_PROMPT_BYTES, "提示词不能超过 1 MiB");
+        ensure!(
+            prompt.len() <= MAX_PROMPT_BYTES,
+            "{}",
+            t("Prompt cannot exceed 1 MiB", "提示词不能超过 1 MiB")
+        );
         if !draft.target.allows_empty_prompt() {
-            ensure!(!prompt.is_empty(), "请填写任务提示词");
+            ensure!(
+                !prompt.is_empty(),
+                "{}",
+                t("Please enter a task prompt", "请填写任务提示词")
+            );
         }
         let trigger = draft.trigger.normalize()?;
         if draft.enabled && matches!(trigger, ScheduleTrigger::Once { .. }) {
             ensure!(
                 trigger.next_after(now)?.is_some(),
-                "一次性定时任务的触发时间必须晚于当前时间"
+                "{}",
+                t(
+                    "A one-time schedule must be set to a future time",
+                    "一次性定时任务的触发时间必须晚于当前时间"
+                )
             );
         }
 
@@ -446,7 +543,7 @@ impl ScheduleStore {
                 .tasks
                 .iter_mut()
                 .find(|t| t.id == id)
-                .with_context(|| format!("找不到定时任务 {id}"))?;
+                .with_context(|| crate::tf!("Schedule {id} not found", "找不到定时任务 {id}"))?;
             let target_changed = existing.target != draft.target;
             existing.name = name;
             existing.enabled = draft.enabled;
@@ -495,11 +592,15 @@ impl ScheduleStore {
             .tasks
             .iter_mut()
             .find(|t| t.id == id)
-            .with_context(|| format!("找不到定时任务 {id}"))?;
+            .with_context(|| crate::tf!("Schedule {id} not found", "找不到定时任务 {id}"))?;
         if enabled && matches!(task.trigger, ScheduleTrigger::Once { .. }) {
             ensure!(
                 task.trigger.next_after(now)?.is_some(),
-                "该一次性定时任务的触发时间已过，请编辑新的时间后再启用"
+                "{}",
+                t(
+                    "This one-time schedule has already passed; edit it to a new time before enabling",
+                    "该一次性定时任务的触发时间已过，请编辑新的时间后再启用"
+                )
             );
         }
         task.enabled = enabled;
@@ -515,7 +616,7 @@ impl ScheduleStore {
             .tasks()
             .iter()
             .position(|t| t.id == id)
-            .with_context(|| format!("找不到定时任务 {id}"))?;
+            .with_context(|| crate::tf!("Schedule {id} not found", "找不到定时任务 {id}"))?;
         let mut next = self.file.clone();
         let removed = next.tasks.remove(index);
         let removed_current = self.pending().is_some_and(|run| run.task_id == id);
@@ -530,7 +631,7 @@ impl ScheduleStore {
     pub fn enqueue_manual(&mut self, id: Uuid, now: DateTime<Local>) -> Result<Uuid> {
         let task = self
             .get(id)
-            .with_context(|| format!("找不到定时任务 {id}"))?;
+            .with_context(|| crate::tf!("Schedule {id} not found", "找不到定时任务 {id}"))?;
         let run = PendingRun::new(task, RunSource::Manual, now);
         let id = run.id;
         let mut next = self.file.clone();
@@ -609,12 +710,29 @@ impl ScheduleStore {
     }
 
     pub fn complete(&mut self, run_id: Uuid, outcome: Result<Delivery>) -> Result<Completion> {
-        let pending = self.pending().context("没有待执行的定时任务")?;
-        ensure!(pending.id == run_id, "定时任务执行顺序不匹配");
+        let pending = self
+            .pending()
+            .context(t("No pending scheduled task", "没有待执行的定时任务"))?;
+        ensure!(
+            pending.id == run_id,
+            "{}",
+            t(
+                "Scheduled task execution order mismatch",
+                "定时任务执行顺序不匹配"
+            )
+        );
         // 分发已经发生。保留结果和队首，写入成功后一起提交执行记录。
-        ensure!(self.unwritten_run.is_none(), "定时任务已有待保存的执行结果");
+        ensure!(
+            self.unwritten_run.is_none(),
+            "{}",
+            t(
+                "Scheduled task already has an unsaved run result",
+                "定时任务已有待保存的执行结果"
+            )
+        );
         self.unwritten_run = Some(pending.finish(outcome));
-        self.retry_completion()?.context("缺少定时任务执行结果")
+        self.retry_completion()?
+            .context(t("Missing scheduled task run result", "缺少定时任务执行结果"))
     }
 
     fn retry_completion(&mut self) -> Result<Option<Completion>> {
@@ -622,13 +740,16 @@ impl ScheduleStore {
             return Ok(None);
         };
         let mut next = self.file.clone();
-        let pending = next.pending.pop_front().context("没有待执行的定时任务")?;
+        let pending = next
+            .pending
+            .pop_front()
+            .context(t("No pending scheduled task", "没有待执行的定时任务"))?;
         let task_id = pending.task_id;
         let task = next
             .tasks
             .iter_mut()
             .find(|t| t.id == task_id)
-            .with_context(|| format!("找不到定时任务 {task_id}"))?;
+            .with_context(|| crate::tf!("Schedule {task_id} not found", "找不到定时任务 {task_id}"))?;
         task.last_run_at = Some(run.started_at.clone());
         if task.target == pending.target
             && matches!(
@@ -641,7 +762,10 @@ impl ScheduleStore {
         }
         task.runs.insert(0, run.clone());
         task.runs.truncate(MAX_RUN_HISTORY);
-        self.commit(next).context("执行记录写入失败，将自动补写")?;
+        self.commit(next).context(t(
+            "Failed to write run record; will retry automatically",
+            "执行记录写入失败，将自动补写",
+        ))?;
         Ok(self.unwritten_run.take().map(|run| Completion {
             task_id,
             name: pending.name,
@@ -665,7 +789,11 @@ fn advance_after_fire(task: &mut ScheduledTask, now: DateTime<Local>) {
 /// Parse RFC3339 or local formats like `YYYY-MM-DD HH:MM`, `YYYY-MM-DDTHH:MM`, `YYYY-MM-DD HH:MM:SS`.
 pub fn parse_local_datetime(raw: &str) -> Result<DateTime<Local>> {
     let trimmed = raw.trim();
-    ensure!(!trimmed.is_empty(), "请输入触发时间");
+    ensure!(
+        !trimmed.is_empty(),
+        "{}",
+        t("Please enter a trigger time", "请输入触发时间")
+    );
     if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
         return Ok(dt.with_timezone(&Local));
     }
@@ -678,30 +806,51 @@ pub fn parse_local_datetime(raw: &str) -> Result<DateTime<Local>> {
         "%Y/%m/%d %H:%M",
     ] {
         if let Ok(naive) = NaiveDateTime::parse_from_str(trimmed, fmt) {
-            return Local
-                .from_local_datetime(&naive)
-                .earliest()
-                .ok_or_else(|| anyhow!("无法解析本地时间：{trimmed}"));
+            return Local.from_local_datetime(&naive).earliest().ok_or_else(|| {
+                anyhow!(
+                    "{}",
+                    crate::tf!(
+                        "Unable to parse local time: {trimmed}",
+                        "无法解析本地时间：{trimmed}"
+                    )
+                )
+            });
         }
     }
-    bail!("时间格式无效，请使用 YYYY-MM-DD HH:MM 或 RFC3339 格式")
+    bail!(
+        "{}",
+        t(
+            "Invalid time format; use YYYY-MM-DD HH:MM or RFC3339",
+            "时间格式无效，请使用 YYYY-MM-DD HH:MM 或 RFC3339 格式"
+        )
+    )
 }
 
 /// Parse `HH:MM` (24-hour).
 pub fn parse_hhmm(raw: &str) -> Result<(u8, u8)> {
     let trimmed = raw.trim();
-    let (h, m) = trimmed
-        .split_once(':')
-        .with_context(|| format!("时间格式无效「{trimmed}」，请使用 HH:MM（如 09:30）"))?;
+    let (h, m) = trimmed.split_once(':').with_context(|| {
+        crate::tf!(
+            "Invalid time format '{trimmed}'; use HH:MM (e.g. 09:30)",
+            "时间格式无效「{trimmed}」，请使用 HH:MM（如 09:30）"
+        )
+    })?;
     let hour: u8 = h
         .trim()
         .parse()
-        .with_context(|| format!("小时无效：「{h}」"))?;
+        .with_context(|| crate::tf!("Invalid hour: '{h}'", "小时无效：「{h}」"))?;
     let minute: u8 = m
         .trim()
         .parse()
-        .with_context(|| format!("分钟无效：「{m}」"))?;
-    ensure!(hour <= 23 && minute <= 59, "时间需在 00:00 至 23:59 之间");
+        .with_context(|| crate::tf!("Invalid minute: '{m}'", "分钟无效：「{m}」"))?;
+    ensure!(
+        hour <= 23 && minute <= 59,
+        "{}",
+        t(
+            "Time must be between 00:00 and 23:59",
+            "时间需在 00:00 至 23:59 之间"
+        )
+    );
     Ok((hour, minute))
 }
 
@@ -723,11 +872,21 @@ pub fn parse_weekdays(raw: &str) -> Result<Vec<u8>> {
             "7" | "0" | "sun" | "sunday" | "周日" | "周天" | "星期日" | "星期天" | "日" => {
                 7
             }
-            _ => bail!("无法识别的星期：「{token}」，请使用 1-7 或 周一至周日"),
+            _ => bail!(
+                "{}",
+                crate::tf!(
+                    "Unrecognized weekday '{token}'; use 1-7 or Mon-Sun",
+                    "无法识别的星期：「{token}」，请使用 1-7 或 周一至周日"
+                )
+            ),
         };
         set.insert(day);
     }
-    ensure!(!set.is_empty(), "请至少选择一个星期");
+    ensure!(
+        !set.is_empty(),
+        "{}",
+        t("Please select at least one weekday", "请至少选择一个星期")
+    );
     Ok(set.into_iter().collect())
 }
 
@@ -736,28 +895,45 @@ pub fn format_weekdays(days: &[u8]) -> String {
     sorted.sort_unstable();
     sorted.dedup();
     if sorted == [1, 2, 3, 4, 5] {
-        return "工作日".into();
+        return t("Weekdays", "工作日").into();
     }
     if sorted == [6, 7] {
-        return "周末".into();
+        return t("Weekends", "周末").into();
     }
     if sorted == [1, 2, 3, 4, 5, 6, 7] {
-        return "天".into();
+        return t("Daily", "天").into();
     }
-    let names = sorted
-        .iter()
-        .filter_map(|d| match d {
-            1 => Some("一"),
-            2 => Some("二"),
-            3 => Some("三"),
-            4 => Some("四"),
-            5 => Some("五"),
-            6 => Some("六"),
-            7 => Some("日"),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    format!("周{}", names.join("、"))
+    if is_zh() {
+        let names = sorted
+            .iter()
+            .filter_map(|d| match d {
+                1 => Some("一"),
+                2 => Some("二"),
+                3 => Some("三"),
+                4 => Some("四"),
+                5 => Some("五"),
+                6 => Some("六"),
+                7 => Some("日"),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        format!("周{}", names.join("、"))
+    } else {
+        let names = sorted
+            .iter()
+            .filter_map(|d| match d {
+                1 => Some("Mon"),
+                2 => Some("Tue"),
+                3 => Some("Wed"),
+                4 => Some("Thu"),
+                5 => Some("Fri"),
+                6 => Some("Sat"),
+                7 => Some("Sun"),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        names.join(", ")
+    }
 }
 
 pub fn format_local_display(rfc3339: &str) -> String {
@@ -774,31 +950,33 @@ pub fn format_relative_next(next_rfc3339: &str, now: DateTime<Local>) -> String 
     let diff = dt.signed_duration_since(now);
     let secs = diff.num_seconds();
     if secs <= 0 {
-        return "即将执行".into();
+        return t("Due now", "即将执行").into();
     }
     if secs < 60 {
-        return format!("{secs} 秒后");
+        return crate::tf!("in {secs}s", "{secs} 秒后");
     }
     let mins = (secs + 30) / 60;
     if mins < 60 {
-        return format!("{mins} 分钟后");
+        return crate::tf!("in {mins}m", "{mins} 分钟后");
     }
     let hours = mins / 60;
     let rem_mins = mins % 60;
     if hours < 24 {
         if rem_mins == 0 {
-            return format!("{hours} 小时后");
+            return crate::tf!("in {hours}h", "{hours} 小时后");
         }
-        return format!("{hours} 小时 {rem_mins} 分钟后");
+        return crate::tf!("in {hours}h {rem_mins}m", "{hours} 小时 {rem_mins} 分钟后");
     }
     let today = now.date_naive();
     let date = dt.date_naive();
     if Some(date) == today.succ_opt() {
-        return format!("明天 {}", dt.format("%H:%M"));
+        let time = dt.format("%H:%M");
+        return crate::tf!("Tomorrow {time}", "明天 {time}");
     }
     let days = (date - today).num_days();
     if days <= 7 {
-        return format!("{days} 天后 {}", dt.format("%H:%M"));
+        let time = dt.format("%H:%M");
+        return crate::tf!("in {days}d {time}", "{days} 天后 {time}");
     }
     dt.format("%Y-%m-%d %H:%M").to_string()
 }
@@ -825,13 +1003,19 @@ impl CronExpr {
         let fields: Vec<&str> = input.split_whitespace().collect();
         ensure!(
             fields.len() == 5,
-            "Cron 表达式需要 5 个字段（分 时 日 月 周），例如「0 9 * * 1-5」"
+            "{}",
+            t(
+                "Cron expression requires 5 fields (min hour dom month dow), e.g. '0 9 * * 1-5'",
+                "Cron 表达式需要 5 个字段（分 时 日 月 周），例如「0 9 * * 1-5」"
+            )
         );
-        let (minutes, _) = parse_cron_field(fields[0], 0, 59, false, "分钟")?;
-        let (hours, _) = parse_cron_field(fields[1], 0, 23, false, "小时")?;
-        let (dom, dom_wildcard) = parse_cron_field(fields[2], 1, 31, false, "日期")?;
-        let (months, _) = parse_cron_field(fields[3], 1, 12, false, "月份")?;
-        let (dow, dow_wildcard) = parse_cron_field(fields[4], 0, 7, true, "星期")?;
+        let (minutes, _) = parse_cron_field(fields[0], 0, 59, false, t("minute", "分钟"))?;
+        let (hours, _) = parse_cron_field(fields[1], 0, 23, false, t("hour", "小时"))?;
+        let (dom, dom_wildcard) =
+            parse_cron_field(fields[2], 1, 31, false, t("day-of-month", "日期"))?;
+        let (months, _) = parse_cron_field(fields[3], 1, 12, false, t("month", "月份"))?;
+        let (dow, dow_wildcard) =
+            parse_cron_field(fields[4], 0, 7, true, t("day-of-week", "星期"))?;
 
         Ok(Self {
             minutes,
@@ -954,17 +1138,38 @@ impl CronExpr {
 }
 
 fn parse_cron_field(raw: &str, min: u8, max: u8, is_dow: bool, label: &str) -> Result<(u64, bool)> {
-    ensure!(!raw.is_empty(), "Cron {label}字段为空");
+    ensure!(
+        !raw.is_empty(),
+        "{}",
+        crate::tf!("Cron {label} field is empty", "Cron {label}字段为空")
+    );
     let wildcard = raw == "*";
     let mut mask = 0u64;
     for part in raw.split(',') {
-        ensure!(!part.is_empty(), "Cron {label}字段包含空项");
+        ensure!(
+            !part.is_empty(),
+            "{}",
+            crate::tf!(
+                "Cron {label} field contains an empty entry",
+                "Cron {label}字段包含空项"
+            )
+        );
         let (range_part, step) = match part.split_once('/') {
             Some((left, right)) => {
-                let s: u8 = right
-                    .parse()
-                    .with_context(|| format!("Cron {label}步长无效：「{right}」"))?;
-                ensure!(s >= 1, "Cron {label}步长必须大于 0");
+                let s: u8 = right.parse().with_context(|| {
+                    crate::tf!(
+                        "Invalid cron {label} step: '{right}'",
+                        "Cron {label}步长无效：「{right}」"
+                    )
+                })?;
+                ensure!(
+                    s >= 1,
+                    "{}",
+                    crate::tf!(
+                        "Cron {label} step must be greater than 0",
+                        "Cron {label}步长必须大于 0"
+                    )
+                );
                 (left, s)
             }
             None => (part, 1),
@@ -976,7 +1181,11 @@ fn parse_cron_field(raw: &str, min: u8, max: u8, is_dow: bool, label: &str) -> R
             let end = parse_cron_atom(b, min, max, label)?;
             ensure!(
                 start <= end,
-                "Cron {label}范围起点大于终点：「{range_part}」"
+                "{}",
+                crate::tf!(
+                    "Cron {label} range start exceeds end: '{range_part}'",
+                    "Cron {label}范围起点大于终点：「{range_part}」"
+                )
             );
             (start, end)
         } else {
@@ -998,17 +1207,31 @@ fn parse_cron_field(raw: &str, min: u8, max: u8, is_dow: bool, label: &str) -> R
             }
         }
     }
-    ensure!(mask != 0, "Cron {label}字段未匹配任何值");
+    ensure!(
+        mask != 0,
+        "{}",
+        crate::tf!(
+            "Cron {label} field matched no values",
+            "Cron {label}字段未匹配任何值"
+        )
+    );
     Ok((mask, wildcard))
 }
 
 fn parse_cron_atom(raw: &str, min: u8, max: u8, label: &str) -> Result<u8> {
-    let val: u8 = raw
-        .parse()
-        .with_context(|| format!("Cron {label}数值无效：「{raw}」"))?;
+    let val: u8 = raw.parse().with_context(|| {
+        crate::tf!(
+            "Invalid cron {label} value: '{raw}'",
+            "Cron {label}数值无效：「{raw}」"
+        )
+    })?;
     ensure!(
         (min..=max).contains(&val),
-        "Cron {label}需在 {min} 至 {max} 之间，实际为 {val}"
+        "{}",
+        crate::tf!(
+            "Cron {label} must be between {min} and {max}, got {val}",
+            "Cron {label}需在 {min} 至 {max} 之间，实际为 {val}"
+        )
     );
     Ok(val)
 }
@@ -1258,7 +1481,7 @@ mod tests {
         assert_eq!(parse_weekdays("1,3,5").unwrap(), vec![1, 3, 5]);
         assert_eq!(parse_weekdays("周一、周三、周日").unwrap(), vec![1, 3, 7]);
         assert_eq!(parse_weekdays("mon,fri,sun").unwrap(), vec![1, 5, 7]);
-        assert_eq!(format_weekdays(&[1, 2, 3, 4, 5]), "工作日");
-        assert_eq!(format_weekdays(&[6, 7]), "周末");
+        assert_eq!(format_weekdays(&[1, 2, 3, 4, 5]), "Weekdays");
+        assert_eq!(format_weekdays(&[6, 7]), "Weekends");
     }
 }

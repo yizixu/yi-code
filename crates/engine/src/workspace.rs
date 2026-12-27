@@ -7,6 +7,7 @@ use crate::{
     acp::SavedSession,
     agent::Agent,
     git,
+    i18n::t,
     store::{
         Bot, Checkout, Conversation, Group, HelperResult, Library, PermissionMode, SessionLaunch,
         Store,
@@ -243,7 +244,15 @@ impl Backend {
             let dir = workspace
                 .map(|(p, w)| {
                     let dir = w.directory(p);
-                    ensure!(dir.is_dir(), "工作区目录不存在：{}", dir.display());
+                    ensure!(
+                        dir.is_dir(),
+                        "{}",
+                        crate::tf!(
+                            "Workspace directory does not exist: {}",
+                            "工作区目录不存在：{}",
+                            dir.display()
+                        )
+                    );
                     if !defer_git_worktree_check {
                         check_worktree_membership(p, w)?;
                         if p.is_git() {
@@ -288,16 +297,16 @@ impl Backend {
             Command::Add(path, name) => {
                 self.store.add_with_name(&path, name)?;
                 self.local();
-                self.set_notice("项目已添加");
+                self.set_notice(t("Project added", "项目已添加"));
             }
             Command::RenameProject(project, name) => {
                 self.store.rename_project(project, name)?;
-                self.set_notice("项目已重命名");
+                self.set_notice(t("Project renamed", "项目已重命名"));
             }
             Command::DeleteProject(project) => {
                 self.store.delete_project(project)?;
                 self.local();
-                self.set_notice("项目已删除");
+                self.set_notice(t("Project deleted", "项目已删除"));
             }
             Command::ReorderProject(from, to) => self.store.reorder_project(from, to)?,
             Command::ReorderWorkspace(project, from, to) => {
@@ -324,16 +333,16 @@ impl Backend {
             Command::NewWorkspace(project, name, checkout) => {
                 self.store.create_workspace(project, name, checkout)?;
                 self.local();
-                self.set_notice("工作区已创建");
+                self.set_notice(t("Workspace created", "工作区已创建"));
             }
             Command::EditWorkspace(id, name, checkout) => {
                 self.store.edit_workspace(&id, name, checkout)?;
-                self.set_notice("工作区已更新");
+                self.set_notice(t("Workspace updated", "工作区已更新"));
             }
             Command::DeleteWorkspace(id) => {
                 self.store.delete_workspace(&id)?;
                 self.local();
-                self.set_notice("工作区已删除");
+                self.set_notice(t("Workspace deleted", "工作区已删除"));
             }
             Command::CleanMergedWorkspace {
                 id,
@@ -379,19 +388,19 @@ impl Backend {
             }
             Command::SaveGlobalBot(bot) => {
                 self.store.save_global_bot(bot)?;
-                self.set_notice("Bot 已保存");
+                self.set_notice(t("Bot saved", "Bot 已保存"));
             }
             Command::DeleteGlobalBot(bot) => {
                 self.store.delete_global_bot(bot)?;
-                self.set_notice("Bot 已删除");
+                self.set_notice(t("Bot deleted", "Bot 已删除"));
             }
             Command::SaveProjectScript(project, script) => {
                 self.store.save_project_script(project, script)?;
-                self.set_notice("脚本已保存");
+                self.set_notice(t("Script saved", "脚本已保存"));
             }
             Command::DeleteProjectScript(project, id) => {
                 self.store.delete_project_script(project, id)?;
-                self.set_notice("脚本已删除");
+                self.set_notice(t("Script deleted", "脚本已删除"));
             }
             Command::RunGlobalBot(workspace, bot, slug, launch) => {
                 let active = launch.activates();
@@ -428,9 +437,9 @@ impl Backend {
                 self.set_notice(format!(
                     "{} · {}",
                     if file.area == git::Area::Staged {
-                        "已取消暂存"
+                        t("Unstaged", "已取消暂存")
                     } else {
-                        "已暂存"
+                        t("Staged", "已暂存")
                     },
                     file.path
                 ));
@@ -441,55 +450,77 @@ impl Backend {
                 let dir = self.checked_git_dir(&slug)?;
                 let count = paths.len();
                 git::stage_files(&dir, &paths)?;
-                self.set_notice(format!("已批量暂存 {count} 个文件"));
+                self.set_notice(crate::tf!(
+                    "Staged {count} files",
+                    "已批量暂存 {count} 个文件"
+                ));
             }
             Command::UnstageBatch(slug, paths) => {
                 self.view.notice.clear();
                 let dir = self.checked_git_dir(&slug)?;
                 let count = paths.len();
                 git::unstage_files(&dir, &paths)?;
-                self.set_notice(format!("已批量取消暂存 {count} 个文件"));
+                self.set_notice(crate::tf!(
+                    "Unstaged {count} files",
+                    "已批量取消暂存 {count} 个文件"
+                ));
             }
             Command::StageAll(slug) => {
                 self.view.notice.clear();
                 let dir = self.checked_git_dir(&slug)?;
                 git::stage_all(&dir)?;
-                self.set_notice("已暂存全部变更");
+                self.set_notice(t("Staged all changes", "已暂存全部变更"));
             }
             Command::UnstageAll(slug) => {
                 self.view.notice.clear();
                 let dir = self.checked_git_dir(&slug)?;
                 git::unstage_all(&dir)?;
-                self.set_notice("已取消全部暂存");
+                self.set_notice(t("Unstaged all changes", "已取消全部暂存"));
             }
             Command::Discard(slug, file) => {
                 self.view.notice.clear();
                 let dir = self.checked_git_dir(&slug)?;
                 git::discard(&dir, &file)?;
-                self.set_notice(format!("已丢弃改动 · {}", file.path));
+                self.set_notice(crate::tf!(
+                    "Discarded changes · {}",
+                    "已丢弃改动 · {}",
+                    file.path
+                ));
             }
             Command::DiscardBatch(slug, files) => {
                 self.view.notice.clear();
                 let dir = self.checked_git_dir(&slug)?;
                 let count = files.len();
                 git::discard_files(&dir, &files)?;
-                self.set_notice(format!("已批量丢弃 {count} 个文件的改动"));
+                self.set_notice(crate::tf!(
+                    "Discarded changes in {count} files",
+                    "已批量丢弃 {count} 个文件的改动"
+                ));
             }
             Command::CheckoutBranch(slug, branch, create) => {
                 self.view.notice.clear();
                 let dir = self.checked_git_dir(&slug)?;
                 git::checkout_branch(&dir, &branch, create)?;
                 self.set_notice(if create {
-                    format!("已创建并切换到分支 · {}", branch.trim())
+                    crate::tf!(
+                        "Created and switched to branch · {}",
+                        "已创建并切换到分支 · {}",
+                        branch.trim()
+                    )
                 } else {
-                    format!("已切换到分支 · {}", branch.trim())
+                    crate::tf!(
+                        "Switched to branch · {}",
+                        "已切换到分支 · {}",
+                        branch.trim()
+                    )
                 });
             }
             Command::CheckoutRemoteBranch(slug, remote_branch) => {
                 self.view.notice.clear();
                 let dir = self.checked_git_dir(&slug)?;
                 let local_branch = git::checkout_remote_branch(&dir, &remote_branch)?;
-                self.set_notice(format!(
+                self.set_notice(crate::tf!(
+                    "Checked out remote branch {} · current branch {}",
                     "已检出远程分支 {} · 当前分支 {}",
                     remote_branch.trim(),
                     local_branch
@@ -499,19 +530,28 @@ impl Backend {
                 self.view.notice.clear();
                 let dir = self.checked_git_dir(&slug)?;
                 let summary = git::fetch(&dir)?;
-                self.set_notice(format!("获取远端完成 · {summary}"));
+                self.set_notice(crate::tf!(
+                    "Fetch complete · {summary}",
+                    "获取远端完成 · {summary}"
+                ));
             }
             Command::GitPull(slug) => {
                 self.view.notice.clear();
                 let dir = self.checked_git_dir(&slug)?;
                 let summary = git::pull(&dir)?;
-                self.set_notice(format!("拉取成功 · {summary}"));
+                self.set_notice(crate::tf!(
+                    "Pull succeeded · {summary}",
+                    "拉取成功 · {summary}"
+                ));
             }
             Command::GitPush(slug) => {
                 self.view.notice.clear();
                 let dir = self.checked_git_dir(&slug)?;
                 let summary = git::push(&dir)?;
-                self.set_notice(format!("推送成功 · {summary}"));
+                self.set_notice(crate::tf!(
+                    "Push succeeded · {summary}",
+                    "推送成功 · {summary}"
+                ));
             }
             Command::Review(slug) => {
                 self.view.notice.clear();
@@ -522,35 +562,57 @@ impl Backend {
             Command::Commit(review, message) => {
                 ensure!(
                     self.view.review.take().as_ref() == Some(&review),
-                    "请重新核对暂存内容"
+                    "{}",
+                    t("Please review staged changes again", "请重新核对暂存内容")
                 );
-                let id = &self.store.library.workspace().context("请选择工作区")?.id;
+                let id = &self
+                    .store
+                    .library
+                    .workspace()
+                    .context(t("Please select a workspace", "请选择工作区"))?
+                    .id;
                 ensure!(
                     self.checked_git_dir(id)? == review.dir,
-                    "当前工作区已变化，请重新核对"
+                    "{}",
+                    t(
+                        "Current workspace has changed, please review again",
+                        "当前工作区已变化，请重新核对"
+                    )
                 );
-                self.set_notice(format!("已提交 · {}", git::commit(&review, &message)?));
+                self.set_notice(crate::tf!(
+                    "Committed · {}",
+                    "已提交 · {}",
+                    git::commit(&review, &message)?
+                ));
             }
             Command::QuickCommit(slug, message) => {
                 self.view.notice.clear();
                 let dir = self.checked_git_dir(&slug)?;
                 let review = git::review(&dir)?;
-                self.set_notice(format!("已提交 · {}", git::commit(&review, &message)?));
+                self.set_notice(crate::tf!(
+                    "Committed · {}",
+                    "已提交 · {}",
+                    git::commit(&review, &message)?
+                ));
             }
             Command::UndoCommit(slug) => {
                 self.view.notice.clear();
                 let dir = self.checked_git_dir(&slug)?;
                 let undone = git::undo_last_commit(&dir)?;
                 self.view.undone_commit_message = Some(undone.message);
-                self.set_notice(format!("已撤销提交 · {}", undone.summary));
+                self.set_notice(crate::tf!(
+                    "Undid commit · {}",
+                    "已撤销提交 · {}",
+                    undone.summary
+                ));
             }
             Command::Archive(slug, archived) => {
                 self.store.archive(&slug, archived)?;
                 self.local();
                 self.set_notice(if archived {
-                    "会话已归档"
+                    t("Chat archived", "会话已归档")
                 } else {
-                    "已重新打开会话"
+                    t("Chat reopened", "已重新打开会话")
                 });
             }
             Command::ArchiveWithResults {
@@ -561,7 +623,10 @@ impl Backend {
                 let count = self.store.archive_sessions(&slugs, true, &results)?;
                 if !automatic {
                     self.local();
-                    self.set_notice(format!("已归档 {count} 个会话"));
+                    self.set_notice(crate::tf!(
+                        "Archived {count} chats",
+                        "已归档 {count} 个会话"
+                    ));
                 }
             }
             Command::ArchiveSessions(slugs, archived) => {
@@ -569,30 +634,30 @@ impl Backend {
                 self.local();
                 if count > 0 {
                     self.set_notice(if archived {
-                        format!("已归档 {count} 个会话")
+                        crate::tf!("Archived {count} chats", "已归档 {count} 个会话")
                     } else {
-                        format!("已恢复 {count} 个会话")
+                        crate::tf!("Restored {count} chats", "已恢复 {count} 个会话")
                     });
                 }
             }
             Command::RenameSession(slug, name) => {
                 self.store.rename_session(&slug, name)?;
-                self.set_notice("会话已重命名");
+                self.set_notice(t("Chat renamed", "会话已重命名"));
             }
             Command::PromoteSideChat(slug) => {
                 self.store.promote_side_chat(&slug)?;
-                self.set_notice("已转为常规会话");
+                self.set_notice(t("Promoted to regular chat", "已转为常规会话"));
             }
             Command::Delete(slug) => {
                 self.store.delete_session(&slug)?;
                 self.local();
-                self.set_notice("会话已删除");
+                self.set_notice(t("Chat deleted", "会话已删除"));
             }
             Command::DeleteSessions(slugs) => {
                 let count = self.store.delete_sessions(&slugs)?;
                 self.local();
                 if count > 0 {
-                    self.set_notice(format!("已删除 {count} 个会话"));
+                    self.set_notice(crate::tf!("Deleted {count} chats", "已删除 {count} 个会话"));
                 }
             }
             Command::SaveAcp(slug, session, _) => self.store.save_acp(&slug, session)?,
@@ -609,10 +674,30 @@ impl Backend {
         Ok(())
     }
     fn checked_git_dir(&self, id: &str) -> Result<PathBuf> {
-        let project = self.store.library.project().context("请选择项目")?;
-        ensure!(project.is_git(), "当前项目不是 Git 工作区");
-        let workspace = project.workspace().context("请选择工作区")?;
-        ensure!(workspace.id == id, "当前工作区已变化，请重新选择");
+        let project = self
+            .store
+            .library
+            .project()
+            .context(t("Please select a project", "请选择项目"))?;
+        ensure!(
+            project.is_git(),
+            "{}",
+            t(
+                "Current project is not a Git workspace",
+                "当前项目不是 Git 工作区"
+            )
+        );
+        let workspace = project
+            .workspace()
+            .context(t("Please select a workspace", "请选择工作区"))?;
+        ensure!(
+            workspace.id == id,
+            "{}",
+            t(
+                "Current workspace has changed, please select again",
+                "当前工作区已变化，请重新选择"
+            )
+        );
         let dir = workspace.directory(project);
         check_worktree_membership(project, workspace)?;
         git::check_worktree(dir)?;
@@ -736,12 +821,18 @@ fn check_worktree_membership_paths(
     worktree: Option<&std::path::Path>,
 ) -> Result<()> {
     if let Some(path) = worktree {
-        let canonical = path.canonicalize().context("工作树目录不存在")?;
+        let canonical = path
+            .canonicalize()
+            .context(t("Worktree directory does not exist", "工作树目录不存在"))?;
         ensure!(
             git::worktrees(project_dir)?
                 .iter()
                 .any(|w| w.dir == canonical),
-            "工作树已脱离当前项目"
+            "{}",
+            t(
+                "Worktree is no longer attached to the current project",
+                "工作树已脱离当前项目"
+            )
         );
     }
     Ok(())
@@ -756,7 +847,7 @@ fn format_patch(raw: &str) -> std::sync::Arc<str> {
             patch.push('\n');
         }
         if i == MAX_LINES {
-            patch.push_str(git::DIFF_LIMIT_NOTICE);
+            patch.push_str(git::diff_limit_notice());
             break;
         }
         if let Some((end, _)) = line.char_indices().nth(MAX_CHARS) {

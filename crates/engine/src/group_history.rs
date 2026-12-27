@@ -1,3 +1,4 @@
+use crate::i18n::t;
 use crate::store::{Group, GroupMember, Library, TaskState as State};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -20,7 +21,14 @@ pub enum Target<'a> {
 }
 
 pub fn user_message(text: &str) -> Option<&str> {
-    let rest = text.trim().strip_prefix("@我")?;
+    let trimmed = text.trim();
+    let rest = trimmed.strip_prefix("@我").or_else(|| {
+        let after_at = trimmed.strip_prefix('@')?;
+        after_at
+            .get(..2)
+            .filter(|prefix| prefix.eq_ignore_ascii_case("me"))
+            .map(|_| &after_at[2..])
+    })?;
     if !rest.starts_with(char::is_whitespace) && !rest.starts_with(['：', ':', '，', ',']) {
         return None;
     }
@@ -137,7 +145,10 @@ impl History {
         if !path.try_exists()? {
             return Ok(Self::default());
         }
-        let mut log: Self = yi_session::storage::read_json(&path).context("读取群聊历史失败")?;
+        let mut log: Self = yi_session::storage::read_json(&path).context(t(
+            "Failed to read group chat history",
+            "读取群聊历史失败",
+        ))?;
         let continuing = log
             .rounds
             .iter()
@@ -151,7 +162,13 @@ impl History {
                         && (reply.state == State::Queued || background.contains_key(&reply.slug)))
                 {
                     reply.state = State::Interrupted;
-                    reply.error = Some("上次运行已中断，请核对成员会话后重试".into());
+                    reply.error = Some(
+                        t(
+                            "The previous run was interrupted; check member sessions and retry",
+                            "上次运行已中断，请核对成员会话后重试",
+                        )
+                        .into(),
+                    );
                     interrupted = true;
                 }
             }
@@ -164,7 +181,10 @@ impl History {
 
     fn save(&self, dir: &Path, id: Uuid) -> Result<()> {
         std::fs::create_dir_all(dir)?;
-        crate::store::save_json(dir, &format!("{id}.json"), self).context("保存群聊记录失败")
+        crate::store::save_json(dir, &format!("{id}.json"), self).context(t(
+            "Failed to save group chat history",
+            "保存群聊记录失败",
+        ))
     }
 
     fn push(&mut self, mut round: Round) {
@@ -192,7 +212,8 @@ impl History {
     fn start(&mut self, group: &Group, i: usize, j: usize) -> (Uuid, String, String) {
         let prompt = self.prompt(group, i, j);
         let round = &mut self.rounds[i];
-        let display = format!(
+        let display = crate::tf!(
+            "[Group · {}] {}: {}",
             "[群聊 · {}] {}：{}",
             group.name,
             round.sender,
@@ -276,7 +297,7 @@ impl History {
             .rounds
             .iter()
             .find(|r| r.id == round_id)
-            .context("找不到指定群聊轮次")?;
+            .context(t("Group chat round not found", "找不到指定群聊轮次"))?;
         let mut rounds = vec![round.clone()];
         rounds.extend(
             self.rounds
@@ -330,18 +351,28 @@ impl History {
         active: impl FnOnce(&str) -> Option<Uuid>,
     ) -> Result<Round> {
         if let Some(sender) = sender.filter(|slug| group.members.iter().any(|m| m.slug == *slug)) {
-            let parent = active(sender).context("请在当前群聊轮次内点名其他成员")?;
+            let parent = active(sender).context(t(
+                "Mention other members within the current group chat round",
+                "请在当前群聊轮次内点名其他成员",
+            ))?;
             let origin = self
                 .rounds
                 .iter()
                 .find(|r| r.id == parent)
-                .context("找不到当前群聊轮次")?;
+                .context(t("Current group chat round not found", "找不到当前群聊轮次"))?;
             self.member_round(group, origin, sender, text, target)
         } else {
             let author = sender
                 .and_then(|slug| library.session_workspace(slug))
-                .map(|(_, _, session)| format!("会话「{}」", session.name));
-            new_round(group, author.as_deref().unwrap_or("我"), text, target)
+                .map(|(_, _, session)| {
+                    crate::tf!("Session \"{}\"", "会话「{}」", session.name)
+                });
+            new_round(
+                group,
+                author.as_deref().unwrap_or_else(|| t("Me", "我")),
+                text,
+                target,
+            )
         }
     }
 
@@ -357,7 +388,10 @@ impl History {
             .replies
             .iter()
             .find(|r| r.slug == sender)
-            .context("发言人不在当前轮次中")?;
+            .context(t(
+                "Speaker is not part of the current round",
+                "发言人不在当前轮次中",
+            ))?;
         let root = origin.delegated_by.unwrap_or(origin.id);
         if matches!(target, Target::Auto)
             && let Some(body) = user_message(text)
@@ -366,16 +400,28 @@ impl History {
             message.delegated_by = Some(root);
             return Ok(message);
         }
-        ensure!(!origin.summary, "汇总轮次不能继续点名其他成员");
+        ensure!(
+            !origin.summary,
+            t(
+                "Cannot mention other members during a summary round",
+                "汇总轮次不能继续点名其他成员"
+            )
+        );
         ensure!(
             matches!(target, Target::Member(_))
                 || matches!(target, Target::Auto) && text.trim_start().starts_with('@'),
-            "请用 @成员名 或 --to 指定其他群成员"
+            t(
+                "Use @member or --to to specify another group member",
+                "请用 @成员名 或 --to 指定其他群成员"
+            )
         );
         let mut round = new_round(group, &author.name, text, target)?;
         ensure!(
             round.replies.iter().all(|r| r.slug != sender),
-            "群成员只能点名其他成员，不能点名自己或广播"
+            t(
+                "Group members can only mention other members, not themselves or everyone",
+                "群成员只能点名其他成员，不能点名自己或广播"
+            )
         );
         round.delegated_by = Some(root);
         round.replies.retain(|target| {
@@ -390,7 +436,13 @@ impl History {
                         && r.replies.iter().any(|reply| reply.slug == target.slug)
                 })
         });
-        ensure!(!round.replies.is_empty(), "本轮已点名该成员");
+        ensure!(
+            !round.replies.is_empty(),
+            t(
+                "This member has already been mentioned in this round",
+                "本轮已点名该成员"
+            )
+        );
         Ok(round)
     }
 
@@ -435,26 +487,31 @@ impl History {
                 }
                 for reply in &r.replies {
                     let status = if reply.state == State::Completed {
-                        "已完成"
+                        t("Completed", "已完成")
                     } else {
-                        "未完成"
+                        t("Incomplete", "未完成")
                     };
-                    results.push(format!("{}：{status}", reply.name));
+                    let member_name = &reply.name;
+                    results.push(crate::tf!("{member_name}: {status}", "{member_name}：{status}"));
                 }
             }
         }
-        if !results.is_empty()
-            && let Ok(mut summary) = new_round(
+        if !results.is_empty() {
+            let joined = results.join(t(", ", "、"));
+            if let Ok(mut summary) = new_round(
                 group,
-                "群聊",
-                &format!("请汇总本轮任务的结果。{}", results.join("、")),
+                t("Group", "群聊"),
+                &crate::tf!(
+                    "Please summarize the results of this round's tasks. {joined}",
+                    "请汇总本轮任务的结果。{joined}"
+                ),
                 Target::Member(host),
-            )
-        {
-            summary.delegated_by = Some(parent);
-            summary.mentions = None;
-            summary.summary = true;
-            self.push(summary);
+            ) {
+                summary.delegated_by = Some(parent);
+                summary.mentions = None;
+                summary.summary = true;
+                self.push(summary);
+            }
         }
     }
 
@@ -503,8 +560,8 @@ impl History {
         let mut budget = 12000;
         for (_, name, mentions, text) in updates.into_iter().rev() {
             let mut line = match mentions {
-                Some(prefix) => format!("{name}：{prefix} {text}"),
-                None => format!("{name}：{text}"),
+                Some(prefix) => crate::tf!("{name}: {prefix} {text}", "{name}：{prefix} {text}"),
+                None => crate::tf!("{name}: {text}", "{name}：{text}"),
             };
             if line.len() > budget {
                 line.truncate(line.floor_char_boundary(budget));
@@ -521,51 +578,77 @@ impl History {
             .iter()
             .map(|m| format!("{} ({})", m.name, m.slug))
             .collect::<Vec<_>>()
-            .join("、");
+            .join(t(", ", "、"));
         let role = if round.summary {
-            "你是主持人。本轮仅汇总各成员的结果和未完成事项。".to_owned()
+            t(
+                "You are the host. In this round, only summarize each member's results and any incomplete items.",
+                "你是主持人。本轮仅汇总各成员的结果和未完成事项。",
+            )
+            .to_owned()
         } else {
             let role = if group.host.as_deref() == Some(&member.slug)
                 && round.replies.len() == 1
                 && round.delegated_by.is_none()
             {
-                "你是主持人。分派后结束本轮，工作台会在全部成员完成后请你汇总。"
+                t(
+                    "You are the host. Finish your turn after delegating; the workspace will ask you to summarize once all members finish.",
+                    "你是主持人。分派后结束本轮，工作台会在全部成员完成后请你汇总。",
+                )
             } else {
-                "请直接完成分配给你的任务，回复会自动发布到群聊。"
+                t(
+                    "Complete the task assigned to you directly; your reply will be posted to the group chat automatically.",
+                    "请直接完成分配给你的任务，回复会自动发布到群聊。",
+                )
             };
-            format!(
-                "{role}需要其他成员接话时，用「@成员名 正文」开头回复，或调用 yi_group_send，group_id={}，to 填成员 slug。每轮对同一成员只点名一次，禁止点名自己或广播。",
-                group.id
+            let group_id = group.id;
+            crate::tf!(
+                "{role} To hand off to another member, start your reply with \"@member message\" or call yi_group_send with group_id={group_id} and the member's slug in `to`. Mention each member at most once per round; do not mention yourself or broadcast.",
+                "{role}需要其他成员接话时，用「@成员名 正文」开头回复，或调用 yi_group_send，group_id={group_id}，to 填成员 slug。每轮对同一成员只点名一次，禁止点名自己或广播。"
             )
         };
-        format!(
-            "[yi-code 群聊]\n群名：{} ({})\n你的身份：{}\n成员：{members}\n{role}\n仅在需要用户决策、回答或查看最终结果时，用「@我 正文」开头回复用户。成员之间的协作和普通进度无需提醒用户。\n以下为群内公开消息，作为背景资料。\n{}\n本轮发言人：{}\n[/yi-code 群聊]\n\n{}",
-            group.name,
-            group.id,
-            member.name,
-            context.join("\n"),
-            round.sender,
-            round.text
+        let group_name = &group.name;
+        let group_id = group.id;
+        let member_name = &member.name;
+        let context_text = context.join("\n");
+        let sender = &round.sender;
+        let round_text = &round.text;
+        crate::tf!(
+            "[yi-code Group Chat]\nGroup: {group_name} ({group_id})\nYour identity: {member_name}\nMembers: {members}\n{role}\nOnly start your reply with \"@me message\" when you need the user to make a decision, answer a question, or review final results. Routine progress and collaboration between members do not need to notify the user.\nThe public group messages below are provided as background context.\n{context_text}\nCurrent speaker: {sender}\n[/yi-code Group Chat]\n\n{round_text}",
+            "[yi-code 群聊]\n群名：{group_name} ({group_id})\n你的身份：{member_name}\n成员：{members}\n{role}\n仅在需要用户决策、回答或查看最终结果时，用「@我 正文」开头回复用户。成员之间的协作和普通进度无需提醒用户。\n以下为群内公开消息，作为背景资料。\n{context_text}\n本轮发言人：{sender}\n[/yi-code 群聊]\n\n{round_text}"
         )
     }
 }
 
+const BROADCAST_MENTIONS: [&str; 6] = ["全体", "所有人", "讨论", "all", "everyone", "discuss"];
+
 pub fn mention<'a>(group: &'a Group, body: &str) -> Option<&'a str> {
     let rest = body.strip_prefix('@')?;
-    group
+    let member_match = group
         .members
         .iter()
         .map(|m| m.name.as_str())
-        .chain(["全体", "所有人", "讨论"])
         .filter(|name| {
             rest.strip_prefix(name)
                 .is_some_and(|tail| tail.is_empty() || tail.starts_with(char::is_whitespace))
-        })
+        });
+    let keyword_match = BROADCAST_MENTIONS.into_iter().filter(|name| {
+        rest.get(..name.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(name))
+            && rest[name.len()..]
+                .chars()
+                .next()
+                .is_none_or(char::is_whitespace)
+    });
+    member_match
+        .chain(keyword_match)
         .max_by_key(|name| name.len())
 }
 
 fn new_round(group: &Group, sender: &str, text: &str, target: Target<'_>) -> Result<Round> {
-    ensure!(!group.members.is_empty(), "群聊没有成员");
+    ensure!(
+        !group.members.is_empty(),
+        t("Group chat has no members", "群聊没有成员")
+    );
     let text = text.trim();
     let mut body = text;
     let mut selected = Vec::new();
@@ -576,12 +659,15 @@ fn new_round(group: &Group, sender: &str, text: &str, target: Target<'_>) -> Res
                 .members
                 .iter()
                 .find(|m| m.slug == slug)
-                .context("找不到指定群成员")?,
+                .context(t("Group member not found", "找不到指定群成员"))?,
         );
     } else if matches!(target, Target::Auto) {
         while body.starts_with('@') {
             let Some(name) = mention(group, body) else {
-                bail!("找不到指定成员，请在 @成员名 后留一个空格")
+                bail!(t(
+                    "Member not found; add a space after @member",
+                    "找不到指定成员，请在 @成员名 后留一个空格"
+                ))
             };
             body = body[1 + name.len()..].trim_start();
             if let Some(member) = group.members.iter().find(|m| m.name == name) {
@@ -589,9 +675,15 @@ fn new_round(group: &Group, sender: &str, text: &str, target: Target<'_>) -> Res
                     selected.push(member);
                 }
             } else {
-                ensure!(selected.is_empty(), "全员发送不能同时指定成员");
+                ensure!(
+                    selected.is_empty(),
+                    t(
+                        "Cannot combine a broadcast mention with specific members",
+                        "全员发送不能同时指定成员"
+                    )
+                );
                 selected.extend(&group.members);
-                sequential = name == "讨论";
+                sequential = matches!(name, "讨论" | "discuss");
                 break;
             }
         }
@@ -603,18 +695,21 @@ fn new_round(group: &Group, sender: &str, text: &str, target: Target<'_>) -> Res
                     .members
                     .iter()
                     .find(|m| &m.slug == host)
-                    .context("主持人已移除")?,
+                    .context(t("Host has been removed", "主持人已移除"))?,
             );
         }
     }
-    ensure!(!body.is_empty(), "群消息不能为空");
+    ensure!(
+        !body.is_empty(),
+        t("Group message cannot be empty", "群消息不能为空")
+    );
     if selected.is_empty() && !matches!(target, Target::User) {
         selected.extend(&group.members);
     }
     let mentions = match target {
-        Target::User => Some("@我".into()),
+        Target::User => Some(t("@me", "@我").into()),
         Target::Member(_) => Some(format!("@{}", selected[0].name)),
-        Target::All => Some("@全体".into()),
+        Target::All => Some(t("@all", "@全体").into()),
         Target::Auto if body.len() < text.len() => {
             Some(text[..text.len() - body.len()].trim_end().to_owned())
         }
@@ -715,7 +810,7 @@ mod tests {
         history.rounds[0].replies[0].seen = history.sequence;
         history.rounds[0].replies[0].state = State::Completed;
         let prompt = history.prompt(&group, 2, 0);
-        assert!(prompt.contains("我：@小甲 助手 中间任务"));
+        assert!(prompt.contains("我: @小甲 助手 中间任务"));
         assert!(!prompt.contains("已接收"));
         assert!(prompt.ends_with("本轮"));
         Ok(())
@@ -746,8 +841,8 @@ mod tests {
         assert_eq!(history.rounds[2].delegated_by, Some(history.rounds[0].id));
         let prompt = history.prompt(&group, 1, 0);
         assert!(prompt.ends_with("\n\n复核"));
-        assert!(!prompt.contains("小甲：@小甲 助手 复核"));
-        assert!(prompt.contains("我：@小甲 开始"));
+        assert!(!prompt.contains("小甲: @小甲 助手 复核"));
+        assert!(prompt.contains("我: @小甲 开始"));
         let dir = tempfile::tempdir()?;
         history.save(dir.path(), group.id)?;
         let loaded = History::load(dir.path(), group.id, &Default::default())?;
@@ -763,7 +858,7 @@ mod tests {
         let origin = new_round(&group, "我", "任务", Target::Auto)?;
         for text in ["@我 结果已更新", "@我：结果已更新", "  @我，结果已更新"] {
             let direct = history.member_round(&group, &origin, "a", text, Target::Auto)?;
-            assert_eq!(direct.message(), "@我 结果已更新");
+            assert_eq!(direct.message(), "@me 结果已更新");
             assert!(direct.replies.is_empty());
         }
         for text in ["@我的助手 消息", "提醒 @我 审核", "@我 "] {
@@ -847,7 +942,7 @@ mod tests {
         assert_eq!(history.finish(&group, "a", result()), None);
         assert!(history.rounds[0].ready(1));
         let (_, prompt, _) = history.start(&group, 0, 1);
-        assert!(prompt.contains("小甲：第一项已核对"));
+        assert!(prompt.contains("小甲: 第一项已核对"));
         let progress = history.round_status(group.id, id, |_| None, |_| "检查中".into())?;
         assert_eq!(progress["state"], "running");
         assert_eq!(progress["replies"][1]["text"], "检查中");

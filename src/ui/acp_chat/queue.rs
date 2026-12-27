@@ -16,9 +16,9 @@ impl Workspace {
     ) -> Stateful<Div> {
         let disabled = busy || self.pending_command.is_some();
         let status = if chat.core.phase == Phase::Prompting {
-            "已排队"
+            t("Queued", "已排队")
         } else {
-            "队列已暂停"
+            t("Queue paused", "队列已暂停")
         };
         let agent = self
             .view
@@ -39,14 +39,16 @@ impl Workspace {
                 + message.attachments.files.len()
                 + message.attachments.contexts.len();
             let text = if message.notification {
-                "协作结果 · 等待汇总".to_owned()
+                t("Collaboration result · pending summary", "协作结果 · 等待汇总").to_owned()
             } else {
                 message.text.replace(['\n', '\r'], " ")
             };
             let raw_preview = if count == 0 {
                 text
             } else {
-                format!("[附件 × {count}] {text}").trim_end().to_owned()
+                tf!("[Attachment × {count}] {text}", "[附件 × {count}] {text}")
+                    .trim_end()
+                    .to_owned()
             };
             let preview = short(&raw_preview, 120);
             let motion = drag_sort::slot_motion(&list_id, index, window, cx);
@@ -176,13 +178,13 @@ impl Workspace {
         composer_panel(&Surfaces::for_mode(frosted, cx), cx)
             .id(surface.id("queued-messages"))
             .role(Role::Group)
-            .aria_label("待发消息")
+            .aria_label(t("Queued messages", "待发消息"))
             .child(
                 panel_header(IconName::Clock, cx.theme().ring)
                     .child(
                         label(
                             surface.id("queued-status"),
-                            format!("{status} · {} 条", queue.len()),
+                            tf!("{status} · {}", "{status} · {} 条", queue.len()),
                         )
                         .flex_1(),
                     )
@@ -191,13 +193,13 @@ impl Workspace {
                             && provider_available
                             && !disabled
                             && queue.iter().any(|m| !m.notification),
-                        |d| d.child(hint("Ctrl+Enter 插话", cx)),
+                        |d| d.child(hint(t("Ctrl+Enter to steer", "Ctrl+Enter 插话"), cx)),
                     )
                     .when(chat.core.phase == Phase::Idle, |d| {
                         d.child(
                             self.button(
                                 surface.id("resume-message-queue"),
-                                "继续发送",
+                                t("Resume", "继续发送"),
                                 Click::Chat(ChatAction::ResumeQueue(
                                     resume_slug.clone(),
                                     chat.generation,
@@ -242,28 +244,28 @@ impl Workspace {
             && chat.attachment_import.is_none();
         let actions = [
             (
-                "插入当前轮",
+                t("Steer current turn", "插入当前轮"),
                 IconName::CornerDownLeft,
                 QueuedAction::Steer,
                 provider_available && chat.can_steer(agent),
                 false,
             ),
             (
-                "移到队首",
+                t("Move to front", "移到队首"),
                 IconName::ArrowUpToLine,
                 QueuedAction::MoveToFront,
                 index != 0,
                 false,
             ),
             (
-                "取回编辑",
+                t("Edit", "取回编辑"),
                 IconName::Pencil,
                 QueuedAction::Edit,
                 can_edit,
                 false,
             ),
             (
-                "移出队列",
+                t("Remove from queue", "移出队列"),
                 IconName::Trash,
                 QueuedAction::Remove,
                 true,
@@ -274,8 +276,12 @@ impl Workspace {
             .small()
             .ghost()
             .icon(IconName::Ellipsis)
-            .accessibility_label(format!("待发消息操作 · 第 {} 条", index + 1))
-            .tooltip("待发消息操作")
+            .accessibility_label(tf!(
+                "Queued message actions · #{}",
+                "待发消息操作 · 第 {} 条",
+                index + 1
+            ))
+            .tooltip(t("Queued message actions", "待发消息操作"))
             .disabled(disabled)
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
                 for (label, icon, action, enabled, sep_before) in actions.iter().cloned() {

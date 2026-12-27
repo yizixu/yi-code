@@ -1,4 +1,5 @@
 use crate::ErrorCode;
+use crate::i18n::t;
 use crate::storage::{read_json, save_json};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -80,7 +81,7 @@ impl MessageQueues {
     pub fn load(dir: &Path, session_exists: impl Fn(&str) -> bool) -> Result<Self> {
         let path = dir.join(QUEUES_FILE);
         let mut state: QueueState = if path.try_exists()? {
-            read_json(&path).context("无法读取待发消息队列")?
+            read_json(&path).context(t("Failed to read pending message queue", "无法读取待发消息队列"))?
         } else {
             QueueState::default()
         };
@@ -106,10 +107,16 @@ impl MessageQueues {
 
     pub fn position(&self, slug: &str, id: Uuid) -> Result<usize> {
         self.get(slug)
-            .context(ErrorCode::Conflict.message("此会话没有待发消息"))?
+            .context(ErrorCode::Conflict.message(t(
+                "This session has no pending messages",
+                "此会话没有待发消息",
+            )))?
             .iter()
             .position(|item| item.id == id)
-            .context(ErrorCode::Conflict.message("消息已发出或移除"))
+            .context(ErrorCode::Conflict.message(t(
+                "Message has already been sent or removed",
+                "消息已发出或移除",
+            )))
     }
 
     pub fn remove(&mut self, slug: &str, id: Uuid) -> Result<QueuedMessage> {
@@ -118,10 +125,16 @@ impl MessageQueues {
         let queue = next
             .by_session
             .get_mut(slug)
-            .context(ErrorCode::Conflict.message("此会话没有待发消息"))?;
+            .context(ErrorCode::Conflict.message(t(
+                "This session has no pending messages",
+                "此会话没有待发消息",
+            )))?;
         let message = queue
             .remove(index)
-            .context(ErrorCode::Conflict.message("消息已发出或移除"))?;
+            .context(ErrorCode::Conflict.message(t(
+                "Message has already been sent or removed",
+                "消息已发出或移除",
+            )))?;
         if queue.is_empty() {
             next.by_session.remove(slug);
         }
@@ -138,11 +151,21 @@ impl MessageQueues {
         let queue = next
             .by_session
             .get_mut(slug)
-            .context(ErrorCode::Conflict.message("此会话没有待发消息"))?;
-        anyhow::ensure!(to < queue.len(), "目标位置已变化");
+            .context(ErrorCode::Conflict.message(t(
+                "This session has no pending messages",
+                "此会话没有待发消息",
+            )))?;
+        anyhow::ensure!(
+            to < queue.len(),
+            "{}",
+            t("Target position has changed", "目标位置已变化")
+        );
         let message = queue
             .remove(index)
-            .context(ErrorCode::Conflict.message("消息已发出或移除"))?;
+            .context(ErrorCode::Conflict.message(t(
+                "Message has already been sent or removed",
+                "消息已发出或移除",
+            )))?;
         queue.insert(to, message);
         self.save(next)
     }
@@ -217,8 +240,10 @@ impl MessageQueues {
             self.state.scheduled_heads.insert(slug.to_owned(), id);
         }
         saved?;
-        self.persist(&self.state)
-            .context("发送失败，消息仍在内存队列中，恢复写入失败")?;
+        self.persist(&self.state).context(t(
+            "Send failed; message remains in the in-memory queue and failed to persist rollback",
+            "发送失败，消息仍在内存队列中，恢复写入失败",
+        ))?;
         Ok(false)
     }
 
@@ -342,7 +367,10 @@ impl MessageQueues {
     }
 
     fn persist(&self, state: &QueueState) -> Result<()> {
-        save_json(&self.dir, QUEUES_FILE, state).context("无法保存待发消息队列")
+        save_json(&self.dir, QUEUES_FILE, state).context(t(
+            "Failed to save pending message queue",
+            "无法保存待发消息队列",
+        ))
     }
 
     fn save(&mut self, mut next: QueueState) -> Result<()> {

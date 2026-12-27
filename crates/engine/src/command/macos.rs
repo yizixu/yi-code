@@ -44,7 +44,7 @@ pub fn executable(name: &str) -> Result<PathBuf> {
             p.metadata()
                 .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
         })
-        .with_context(|| format!("未找到命令 {name}"))
+        .with_context(|| crate::tf!("Command not found: {name}", "未找到命令 {name}"))
 }
 
 pub fn command(exe: &Path) -> Command {
@@ -83,7 +83,8 @@ pub fn external_executable(name: &str) -> Result<PathBuf> {
         !resolved
             .components()
             .any(|p| p.as_os_str() == "node_modules"),
-        "由 npm 管理"
+        "{}",
+        t("Managed by npm", "由 npm 管理")
     );
     Ok(path)
 }
@@ -104,8 +105,12 @@ macro_rules! provider {
             let prefix = npm_global_prefix()?;
             ensure!(
                 $dir(&prefix).join("package.json").is_file(),
-                "未找到 npm 全局包 {}",
-                $package
+                "{}",
+                crate::tf!(
+                    "Global npm package {} not found",
+                    "未找到 npm 全局包 {}",
+                    $package
+                )
             );
             Ok(prefix)
         }
@@ -129,8 +134,12 @@ macro_rules! provider {
             let prefix = npm_global_prefix()?;
             ensure!(
                 $dir(&prefix).join("package.json").is_file(),
-                "未找到 npm 全局包 {}",
-                $package
+                "{}",
+                crate::tf!(
+                    "Global npm package {} not found",
+                    "未找到 npm 全局包 {}",
+                    $package
+                )
             );
             Ok(prefix)
         }
@@ -215,7 +224,11 @@ pub fn run_interactive_console(
         if is_complete() {
             return Ok(InteractiveConsoleOutcome::Completed);
         }
-        ensure!(start.elapsed().as_secs() < 600, "登录等待超时");
+        ensure!(
+            start.elapsed().as_secs() < 600,
+            "{}",
+            t("Login timed out", "登录等待超时")
+        );
         std::thread::sleep(std::time::Duration::from_secs(1));
     }
 }
@@ -237,25 +250,32 @@ pub fn process_job() -> io::Result<Job> {
 }
 
 pub(crate) fn assign_child_job(job: &Job, child: &tokio::process::Child) -> io::Result<()> {
-    let pid = child.id().ok_or_else(|| io::Error::other("进程已退出"))?;
+    let pid = child
+        .id()
+        .ok_or_else(|| io::Error::other(t("Process has already exited", "进程已退出")))?;
     assign_job(job, pid)
 }
 
 pub fn assign_job(job: &Job, pid: u32) -> io::Result<()> {
     let pid = pid as i32;
     if pid <= 1 || unsafe { libc::getpgid(pid) } != pid {
-        return Err(io::Error::other("未建立独立进程组"));
+        return Err(io::Error::other(t(
+            "Independent process group was not created",
+            "未建立独立进程组",
+        )));
     }
-    job.0
-        .set(pid)
-        .map_err(|_| io::Error::other("会话已绑定进程组"))
+    job.0.set(pid).map_err(|_| {
+        io::Error::other(t(
+            "Session is already bound to a process group",
+            "会话已绑定进程组",
+        ))
+    })
 }
 
 pub fn job_process_ids(job: &Job) -> io::Result<Vec<u32>> {
-    let pid = job
-        .0
-        .get()
-        .ok_or_else(|| io::Error::other("进程组未启动"))?;
+    let pid = job.0.get().ok_or_else(|| {
+        io::Error::other(t("Process group has not started", "进程组未启动"))
+    })?;
     let out = Command::new("/bin/ps")
         .args(["-axo", "pid=,ppid="])
         .output()?;
@@ -278,10 +298,9 @@ pub fn job_process_ids(job: &Job) -> io::Result<Vec<u32>> {
 }
 
 pub fn job_active_processes(job: &Job) -> io::Result<u32> {
-    let pid = job
-        .0
-        .get()
-        .ok_or_else(|| io::Error::other("进程组未启动"))?;
+    let pid = job.0.get().ok_or_else(|| {
+        io::Error::other(t("Process group has not started", "进程组未启动"))
+    })?;
     let mut child = 0i32;
     let count = unsafe {
         libc::proc_listchildpids(

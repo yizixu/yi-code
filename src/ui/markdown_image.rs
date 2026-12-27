@@ -28,6 +28,7 @@ use std::{
     time::{Duration, Instant},
 };
 use url::Url;
+use yi_session::i18n::t;
 
 const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 const MAX_IMAGE_EDGE: u32 = 2048;
@@ -72,7 +73,7 @@ impl ImageTarget {
                 })
                 .filter(|name| !name.is_empty())
                 .unwrap_or_else(|| url.clone()),
-            Self::DataUrl(_) => "内嵌图片".to_owned(),
+            Self::DataUrl(_) => t("Embedded image", "内嵌图片").to_owned(),
         }
     }
 }
@@ -248,7 +249,7 @@ fn lookup_or_schedule(target: &ImageTarget, cx: &mut App) -> LookupState {
     let now = Instant::now();
     let should_spawn = {
         let Ok(mut cache) = IMAGE_CACHE.lock() else {
-            return LookupState::Failed("图片缓存不可用".to_owned());
+            return LookupState::Failed(t("Image cache unavailable", "图片缓存不可用").to_owned());
         };
         match cache.get_mut(target) {
             Some(CacheEntry::Ready { image, last_used }) => {
@@ -394,7 +395,9 @@ fn render_image_block(
                 frame = frame
                     .cursor_pointer()
                     .hover(move |s| s.border_color(hover_border))
-                    .tooltip(|w, cx| Tooltip::new("点击查看大图").build(w, cx))
+                    .tooltip(|w, cx| {
+                        Tooltip::new(t("Click to view full image", "点击查看大图")).build(w, cx)
+                    })
                     .on_mouse_down(MouseButton::Left, |_, window, cx| {
                         gpui::base::TextSelection::end(window, cx);
                         cx.stop_propagation();
@@ -449,7 +452,7 @@ fn image_loading_card(card_bg: Hsla, border_color: Hsla, muted_fg: Hsla) -> AnyE
         .justify_center()
         .text_xs()
         .text_color(muted_fg)
-        .child("正在加载图片…")
+        .child(t("Loading image...", "正在加载图片…"))
         .into_any_element()
 }
 
@@ -478,7 +481,7 @@ fn image_error_card(
             div()
                 .flex_shrink_0()
                 .text_color(muted_fg)
-                .child("图片无法显示"),
+                .child(t("Unable to display image", "图片无法显示")),
         )
         .child(
             div()
@@ -556,10 +559,10 @@ fn resolve_target(
 ) -> Result<ImageTarget, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err("图片地址为空".to_owned());
+        return Err(t("Image URL is empty", "图片地址为空").to_owned());
     }
     if trimmed.contains('\0') {
-        return Err("图片路径无效".to_owned());
+        return Err(t("Invalid image path", "图片路径无效").to_owned());
     }
     if trimmed
         .get(..5)
@@ -571,9 +574,9 @@ fn resolve_target(
         match url.scheme() {
             "http" | "https" => return Ok(ImageTarget::Remote(url.to_string())),
             "file" => {
-                let path = url
-                    .to_file_path()
-                    .map_err(|_| "无法解析 file:// 图片路径".to_owned())?;
+                let path = url.to_file_path().map_err(|_| {
+                    t("Unable to resolve file:// image path", "无法解析 file:// 图片路径").to_owned()
+                })?;
                 return validate_local_path(path, is_windows);
             }
             _ => {}
@@ -587,15 +590,17 @@ fn resolve_target(
         let path = Url::parse(&encoded)
             .ok()
             .and_then(|url| url.to_file_path().ok())
-            .ok_or_else(|| "无法解析 file:// 图片路径".to_owned())?;
+            .ok_or_else(|| {
+                t("Unable to resolve file:// image path", "无法解析 file:// 图片路径").to_owned()
+            })?;
         return validate_local_path(path, is_windows);
     }
 
     if is_windows_device_path(trimmed) {
-        return Err("不支持设备路径".to_owned());
+        return Err(t("Device paths are not supported", "不支持设备路径").to_owned());
     }
     if has_uri_scheme(trimmed) {
-        return Err("不支持的图片协议".to_owned());
+        return Err(t("Unsupported image protocol", "不支持的图片协议").to_owned());
     }
 
     let unslashed = trimmed
@@ -605,19 +610,22 @@ fn resolve_target(
 
     if is_windows_drive_path(unslashed) {
         if !is_windows {
-            return Err("该路径为 Windows 本地路径".to_owned());
+            return Err(t("Path is a local Windows path", "该路径为 Windows 本地路径").to_owned());
         }
         return resolve_local_candidates(unslashed, None, is_windows);
     }
     if is_windows_drive_relative(unslashed) {
-        return Err("不支持不完整的盘符路径".to_owned());
+        return Err(
+            t("Incomplete drive path is not supported", "不支持不完整的盘符路径").to_owned(),
+        );
     }
 
     if let Some(rest) = trimmed
         .strip_prefix("~/")
         .or_else(|| trimmed.strip_prefix(r"~\"))
     {
-        let home = home_dir.ok_or_else(|| "无法定位用户主目录".to_owned())?;
+        let home = home_dir
+            .ok_or_else(|| t("Unable to locate home directory", "无法定位用户主目录").to_owned())?;
         return resolve_local_candidates(rest, Some(home), is_windows);
     }
 
@@ -663,14 +671,15 @@ fn build_candidate_path(
     if is_abs {
         Ok(path)
     } else {
-        let base = base_dir.ok_or_else(|| "无法解析相对图片路径".to_owned())?;
+        let base = base_dir
+            .ok_or_else(|| t("Unable to resolve relative image path", "无法解析相对图片路径").to_owned())?;
         Ok(base.join(path))
     }
 }
 
 fn validate_local_path(path: PathBuf, is_windows: bool) -> Result<ImageTarget, String> {
     if path.as_os_str().is_empty() {
-        return Err("图片路径为空".to_owned());
+        return Err(t("Image path is empty", "图片路径为空").to_owned());
     }
     if is_windows {
         let mut components = path.components();
@@ -683,7 +692,7 @@ fn validate_local_path(path: PathBuf, is_windows: bool) -> Result<ImageTarget, S
                     | Prefix::VerbatimUNC(..)
             )
         {
-            return Err("不支持的图片路径".to_owned());
+            return Err(t("Unsupported image path", "不支持的图片路径").to_owned());
         }
     }
     Ok(ImageTarget::Local(path))
@@ -699,25 +708,27 @@ fn load_target(target: &ImageTarget) -> Result<RenderedMarkdownImage, String> {
 
 fn load_local_image(path: &Path) -> Result<RenderedMarkdownImage, String> {
     if !path.is_file() {
-        return Err("文件不存在".to_owned());
+        return Err(t("File not found", "文件不存在").to_owned());
     }
     let mut bytes = Vec::new();
     File::open(path)
-        .map_err(|_| "无法读取文件".to_owned())?
+        .map_err(|_| t("Unable to read file", "无法读取文件").to_owned())?
         .take((MAX_IMAGE_BYTES + 1) as u64)
         .read_to_end(&mut bytes)
-        .map_err(|_| "读取图片失败".to_owned())?;
+        .map_err(|_| t("Failed to read image", "读取图片失败").to_owned())?;
     if bytes.len() > MAX_IMAGE_BYTES {
-        return Err("图片超过 20 MiB".to_owned());
+        return Err(t("Image exceeds 20 MiB", "图片超过 20 MiB").to_owned());
     }
     decode_image_bytes(&bytes, Some(path), None)
 }
 
 fn load_data_url_image(url: &str) -> Result<RenderedMarkdownImage, String> {
-    let rest = url.get(5..).ok_or_else(|| "无效的 data URL".to_owned())?;
+    let rest = url
+        .get(5..)
+        .ok_or_else(|| t("Invalid data URL", "无效的 data URL").to_owned())?;
     let (meta, payload) = rest
         .split_once(',')
-        .ok_or_else(|| "无效的 data URL".to_owned())?;
+        .ok_or_else(|| t("Invalid data URL", "无效的 data URL").to_owned())?;
     let mut is_base64 = false;
     let mut mime = None;
     for (idx, part) in meta.split(';').enumerate() {
@@ -728,9 +739,9 @@ fn load_data_url_image(url: &str) -> Result<RenderedMarkdownImage, String> {
             is_base64 = true;
         }
     }
-    let mime = mime.ok_or_else(|| "缺少图片 MIME 类型".to_owned())?;
+    let mime = mime.ok_or_else(|| t("Missing image MIME type", "缺少图片 MIME 类型").to_owned())?;
     if !mime.starts_with("image/") {
-        return Err("非图片 data URL".to_owned());
+        return Err(t("Not an image data URL", "非图片 data URL").to_owned());
     }
     let bytes = if is_base64 {
         let compact: String = payload
@@ -739,12 +750,12 @@ fn load_data_url_image(url: &str) -> Result<RenderedMarkdownImage, String> {
             .collect();
         STANDARD
             .decode(compact.as_bytes())
-            .map_err(|_| "图片 base64 解码失败".to_owned())?
+            .map_err(|_| t("Failed to decode base64 image", "图片 base64 解码失败").to_owned())?
     } else {
         percent_decode_str(payload).collect::<Vec<u8>>()
     };
     if bytes.len() > MAX_IMAGE_BYTES {
-        return Err("图片超过 20 MiB".to_owned());
+        return Err(t("Image exceeds 20 MiB", "图片超过 20 MiB").to_owned());
     }
     decode_image_bytes(&bytes, None, Some(&mime))
 }
@@ -756,23 +767,27 @@ fn load_remote_image(url: &str) -> Result<RenderedMarkdownImage, String> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let mut child = cmd.spawn().map_err(|_| "无法启动网络下载".to_owned())?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|_| t("Unable to start network download", "无法启动网络下载").to_owned())?;
     let mut bytes = Vec::new();
     if let Some(mut stdout) = child.stdout.take() {
         stdout
             .by_ref()
             .take((MAX_IMAGE_BYTES + 1) as u64)
             .read_to_end(&mut bytes)
-            .map_err(|_| "下载图片失败".to_owned())?;
+            .map_err(|_| t("Failed to download image", "下载图片失败").to_owned())?;
     }
     if bytes.len() > MAX_IMAGE_BYTES {
         let _ = child.kill();
         let _ = child.wait();
-        return Err("图片超过 20 MiB".to_owned());
+        return Err(t("Image exceeds 20 MiB", "图片超过 20 MiB").to_owned());
     }
-    let status = child.wait().map_err(|_| "下载图片失败".to_owned())?;
+    let status = child
+        .wait()
+        .map_err(|_| t("Failed to download image", "下载图片失败").to_owned())?;
     if !status.success() || bytes.is_empty() {
-        return Err("网络加载失败".to_owned());
+        return Err(t("Network load failed", "网络加载失败").to_owned());
     }
     let url_path = Url::parse(url)
         .ok()
@@ -785,7 +800,8 @@ fn remote_curl_command() -> Result<std::process::Command, String> {
     let mut command = crate::command::command(Path::new("/usr/bin/curl"));
     #[cfg(windows)]
     let mut command = {
-        let system = std::env::var_os("SystemRoot").ok_or_else(|| "无法定位系统目录".to_owned())?;
+        let system = std::env::var_os("SystemRoot")
+            .ok_or_else(|| t("Unable to locate system directory", "无法定位系统目录").to_owned())?;
         crate::command::command(&PathBuf::from(system).join("System32/curl.exe"))
     };
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -835,7 +851,7 @@ fn decode_image_bytes(
 ) -> Result<RenderedMarkdownImage, String> {
     if looks_like_svg(bytes, path, mime) {
         let (image, logical_w, logical_h) = crate::file_preview::render_svg_sized(bytes, 2.0)
-            .map_err(|_| "SVG 解码失败".to_owned())?;
+            .map_err(|_| t("Failed to decode SVG", "SVG 解码失败").to_owned())?;
         return Ok(RenderedMarkdownImage {
             image,
             orig_width: logical_w.round().max(1.0) as u32,
@@ -850,7 +866,7 @@ fn decode_image_bytes(
         .ok()
         .or_else(|| mime.and_then(format_from_mime))
         .or_else(|| path.and_then(|p| ImageFormat::from_path(p).ok()))
-        .ok_or_else(|| "不支持的图片格式".to_owned())?;
+        .ok_or_else(|| t("Unsupported image format", "不支持的图片格式").to_owned())?;
 
     if format == ImageFormat::Gif
         && let Ok(rendered) = decode_gif_frames(bytes)
@@ -864,7 +880,9 @@ fn decode_image_bytes(
     limits.max_image_height = Some(8192);
     limits.max_alloc = Some(256 * 1024 * 1024);
     reader.limits(limits);
-    let decoded = reader.decode().map_err(|_| "图片解码失败".to_owned())?;
+    let decoded = reader
+        .decode()
+        .map_err(|_| t("Failed to decode image", "图片解码失败").to_owned())?;
     let orig_width = decoded.width().max(1);
     let orig_height = decoded.height().max(1);
     let render = render_dynamic_image(decoded);
@@ -892,12 +910,13 @@ fn format_from_mime(mime: &str) -> Option<ImageFormat> {
 }
 
 fn decode_gif_frames(bytes: &[u8]) -> Result<RenderedMarkdownImage, String> {
-    let decoder = GifDecoder::new(Cursor::new(bytes)).map_err(|_| "GIF 解码失败".to_owned())?;
+    let decoder = GifDecoder::new(Cursor::new(bytes))
+        .map_err(|_| t("Failed to decode GIF", "GIF 解码失败").to_owned())?;
     let mut frames = Vec::new();
     let mut orig_width = 0u32;
     let mut orig_height = 0u32;
     for frame in decoder.into_frames().take(MAX_GIF_FRAMES) {
-        let frame = frame.map_err(|_| "GIF 帧解码失败".to_owned())?;
+        let frame = frame.map_err(|_| t("Failed to decode GIF frame", "GIF 帧解码失败").to_owned())?;
         let delay = frame.delay();
         let left = frame.left();
         let top = frame.top();
@@ -917,7 +936,7 @@ fn decode_gif_frames(bytes: &[u8]) -> Result<RenderedMarkdownImage, String> {
         frames.push(Frame::from_parts(rgba, left, top, delay));
     }
     if frames.is_empty() {
-        return Err("GIF 无有效帧".to_owned());
+        return Err(t("GIF has no valid frames", "GIF 无有效帧").to_owned());
     }
     Ok(RenderedMarkdownImage {
         image: Arc::new(RenderImage::new(frames)),

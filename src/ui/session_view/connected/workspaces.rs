@@ -35,8 +35,8 @@ fn workspace_command(dir: &Path, action: Work) -> Result<Value> {
 impl WorkspaceTarget {
     fn title(&self) -> &'static str {
         match self {
-            Self::Create { .. } => "新建工作区",
-            Self::Rename { .. } => "重命名工作区",
+            Self::Create { .. } => t("New Workspace", "新建工作区"),
+            Self::Rename { .. } => t("Rename Workspace", "重命名工作区"),
         }
     }
 
@@ -54,9 +54,12 @@ impl WorkspaceTarget {
                         name: None,
                     };
                     let receipt = cli::call_connected(dir, cli::Command::Project { action })
-                        .context("添加项目失败")?;
+                        .context(t("Failed to add project", "添加项目失败"))?;
                     // 宿主可能把所选目录归一到 Git 根目录，重试也使用该路径。
-                    *project = serde_json::from_value(receipt).context("宿主未返回项目目录")?;
+                    *project = serde_json::from_value(receipt).context(t(
+                        "Host did not return project directory",
+                        "宿主未返回项目目录",
+                    ))?;
                     *add = false;
                 }
                 let action = Work::Create {
@@ -71,22 +74,37 @@ impl WorkspaceTarget {
                             .as_str()
                             .filter(|id| !id.is_empty())
                             .map(str::to_owned)
-                            .context("宿主未返回新工作区 ID")
+                            .context(t(
+                                "Host did not return new workspace ID",
+                                "宿主未返回新工作区 ID",
+                            ))
                     })
                     .with_context(|| {
                         if just_added {
-                            "项目已添加，创建工作区失败"
+                            t(
+                                "Project added, but failed to create workspace",
+                                "项目已添加，创建工作区失败",
+                            )
                         } else {
-                            "创建工作区失败"
+                            t("Failed to create workspace", "创建工作区失败")
                         }
                     })?;
                 let warning = workspace_command(dir, Work::Select { id: id.clone() })
                     .and_then(|receipt| {
-                        ensure!(receipt["applied"] == true, "宿主未确认选择");
+                        ensure!(
+                            receipt["applied"] == true,
+                            "{}",
+                            t("Host did not confirm selection", "宿主未确认选择")
+                        );
                         Ok(())
                     })
                     .err()
-                    .map(|error| format!("工作区已创建，宿主选择失败：{error:#}"));
+                    .map(|error| {
+                        tf!(
+                            "Workspace created, but host failed to select it: {error:#}",
+                            "工作区已创建，宿主选择失败：{error:#}"
+                        )
+                    });
                 Ok(WorkspaceUpdate::Created { id, warning })
             }
             Self::Rename { id, .. } => {
@@ -97,8 +115,13 @@ impl WorkspaceTarget {
                     worktree: None,
                     project_dir: false,
                 };
-                let receipt = workspace_command(dir, action).context("重命名工作区失败")?;
-                ensure!(receipt["applied"] == true, "宿主未确认重命名");
+                let receipt = workspace_command(dir, action)
+                    .context(t("Failed to rename workspace", "重命名工作区失败"))?;
+                ensure!(
+                    receipt["applied"] == true,
+                    "{}",
+                    t("Host did not confirm rename", "宿主未确认重命名")
+                );
                 Ok(WorkspaceUpdate::Renamed)
             }
         }
@@ -119,26 +142,32 @@ impl ConnectedWorkspace {
         let add = weak.clone();
         let create = weak.clone();
         menu.item(
-            PopupMenuItem::new("添加项目并新建工作区…")
-                .icon(Asset::FolderPlus)
-                .disabled(busy)
-                .on_click(move |_, window, cx| {
-                    let _ = add.update(cx, |workspace, cx| {
-                        workspace.choose_project_folder(window, cx)
-                    });
-                }),
+            PopupMenuItem::new(t(
+                "Add Project & Create Workspace…",
+                "添加项目并新建工作区…",
+            ))
+            .icon(Asset::FolderPlus)
+            .disabled(busy)
+            .on_click(move |_, window, cx| {
+                let _ = add.update(cx, |workspace, cx| {
+                    workspace.choose_project_folder(window, cx)
+                });
+            }),
         )
         .item(
-            PopupMenuItem::new("在已有项目新建工作区…")
-                .icon(Asset::Plus)
-                .disabled(busy)
-                .on_click(move |_, window, cx| {
-                    let _ = create.update(cx, |workspace, cx| workspace.load_projects(window, cx));
-                }),
+            PopupMenuItem::new(t(
+                "New Workspace in Existing Project…",
+                "在已有项目新建工作区…",
+            ))
+            .icon(Asset::Plus)
+            .disabled(busy)
+            .on_click(move |_, window, cx| {
+                let _ = create.update(cx, |workspace, cx| workspace.load_projects(window, cx));
+            }),
         )
         .when(self.workspace_for_rename().is_some(), |menu| {
             menu.item(
-                PopupMenuItem::new("重命名当前工作区…")
+                PopupMenuItem::new(t("Rename Current Workspace…", "重命名当前工作区…"))
                     .icon(Asset::Pencil)
                     .disabled(busy)
                     .on_click(move |_, window, cx| {
@@ -172,7 +201,7 @@ impl ConnectedWorkspace {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("选择项目目录".into()),
+            prompt: Some(t("Choose project folder", "选择项目目录").into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = paths.await;
@@ -196,7 +225,10 @@ impl ConnectedWorkspace {
                         }
                     }
                     Ok(Err(error)) => {
-                        workspace.error = Some(format!("选择项目目录失败：{error:#}"))
+                        workspace.error = Some(tf!(
+                            "Failed to choose project folder: {error:#}",
+                            "选择项目目录失败：{error:#}"
+                        ))
                     }
                     Ok(Ok(None)) | Err(_) => {}
                 }
@@ -246,10 +278,21 @@ impl ConnectedWorkspace {
                                 cx,
                             );
                         } else {
-                            workspace.error = Some("暂无项目，请先选择目录添加项目".into());
+                            workspace.error = Some(
+                                t(
+                                    "No projects yet. Choose a folder to add a project first.",
+                                    "暂无项目，请先选择目录添加项目",
+                                )
+                                .into(),
+                            );
                         }
                     }
-                    Err(error) => workspace.error = Some(format!("读取项目失败：{error:#}")),
+                    Err(error) => {
+                        workspace.error = Some(tf!(
+                            "Failed to load projects: {error:#}",
+                            "读取项目失败：{error:#}"
+                        ))
+                    }
                 }
                 cx.notify();
             });
@@ -281,7 +324,9 @@ impl ConnectedWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("输入工作区名称"));
+        let input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t("Enter workspace name", "输入工作区名称"))
+        });
         if let WorkspaceTarget::Rename { name, .. } = &target {
             input.update(cx, |input, cx| {
                 input.set_value(name.as_str(), window, cx);
@@ -386,8 +431,8 @@ impl ConnectedWorkspace {
     ) -> impl IntoElement {
         let title = form.target.title();
         let label = match &form.target {
-            WorkspaceTarget::Create { .. } => "创建工作区",
-            WorkspaceTarget::Rename { .. } => "保存修改",
+            WorkspaceTarget::Create { .. } => t("Create Workspace", "创建工作区"),
+            WorkspaceTarget::Rename { .. } => t("Save Changes", "保存修改"),
         };
         let name = form.input.read(cx).value();
         let can_submit = !self.loading && form.target.accepts_name(name.trim());
@@ -432,12 +477,15 @@ impl ConnectedWorkspace {
                         d.child(field)
                     })
                     .child(
-                        col().gap_1p5().child(hint("工作区名称", cx)).child(
-                            Input::new(&form.input)
-                                .h(px(ACTION_HEIGHT))
-                                .aria_label("工作区名称")
-                                .disabled(self.loading),
-                        ),
+                        col()
+                            .gap_1p5()
+                            .child(hint(t("Workspace name", "工作区名称"), cx))
+                            .child(
+                                Input::new(&form.input)
+                                    .h(px(ACTION_HEIGHT))
+                                    .aria_label(t("Workspace name", "工作区名称"))
+                                    .disabled(self.loading),
+                            ),
                     )
                     .child(
                         row()
@@ -445,7 +493,7 @@ impl ConnectedWorkspace {
                             .gap_2()
                             .child(
                                 Button::new("cancel-workspace-form")
-                                    .label("取消")
+                                    .label(t("Cancel", "取消"))
                                     .disabled(self.loading)
                                     .on_click(cx.listener(|workspace, _, window, cx| {
                                         workspace.close_workspace_form(window, cx);
@@ -479,7 +527,7 @@ impl ConnectedWorkspace {
             return Some(
                 readonly_form_field(
                     "workspace-project",
-                    "项目目录",
+                    t("Project directory", "项目目录"),
                     path,
                     Asset::Folder,
                     surfaces,
@@ -494,7 +542,7 @@ impl ConnectedWorkspace {
         Some(
             col()
                 .gap_1p5()
-                .child(hint("所属项目", cx))
+                .child(hint(t("Project", "所属项目"), cx))
                 .child(
                     Button::new("workspace-project")
                         .outline()
@@ -502,7 +550,11 @@ impl ConnectedWorkspace {
                         .dropdown_caret(true)
                         .child(div().min_w_0().truncate().child(project.name.clone()))
                         .tooltip(path)
-                        .accessibility_label(format!("选择项目 · {}", project.name))
+                        .accessibility_label(tf!(
+                            "Choose project · {}",
+                            "选择项目 · {}",
+                            project.name
+                        ))
                         .disabled(self.loading)
                         .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
                             menu = menu.scrollable(true).max_h(px(280.)).max_w(px(440.));

@@ -9,7 +9,10 @@ impl Host {
     pub(super) fn bot(&mut self, action: cli::Bot, sender: Option<&str>) -> Result<Value> {
         ensure!(
             !matches!(action, cli::Bot::Run { activate: true, .. }),
-            "此命令需要打开 yi-code 窗口"
+            t(
+                "This command requires opening the yi-code window",
+                "此命令需要打开 yi-code 窗口"
+            )
         );
         let notification_turn = self.in_notification_turn(sender);
         let library = &self.store.library;
@@ -79,7 +82,7 @@ impl Host {
             .store
             .library
             .session_workspace(slug)
-            .context("找不到新建的会话")?;
+            .context(t("Newly created session not found", "找不到新建的会话"))?;
         commands::finish_creation(receipt, task);
         self.connect(slug)?.send_on_connect = true;
         Ok(())

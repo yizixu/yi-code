@@ -4,7 +4,8 @@ use std::{io::Write, path::Path};
 
 pub fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     let data = std::fs::read(path)?;
-    serde_json::from_slice(&data).with_context(|| format!("无法读取 {}", path.display()))
+    serde_json::from_slice(&data)
+        .with_context(|| crate::tf!("Failed to read {}", "无法读取 {}", path.display()))
 }
 
 pub fn save_json(dir: &Path, name: &str, value: &impl Serialize) -> Result<()> {

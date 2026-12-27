@@ -1,3 +1,4 @@
+use crate::i18n::t;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 
@@ -58,7 +59,7 @@ impl Attachments {
             if !result.trim().is_empty() {
                 result.push_str("\n\n");
             }
-            result.push_str("附件：");
+            result.push_str(t("Attachments:", "附件："));
             for file in &self.files {
                 result.push_str("\n- [");
                 for ch in file.name.chars() {

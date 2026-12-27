@@ -162,7 +162,10 @@ impl Chat {
         ensure!(
             self.core.phase != Phase::Offline,
             "{}",
-            self.turn.last_error.as_deref().unwrap_or("会话已断开")
+            self.turn
+                .last_error
+                .as_deref()
+                .unwrap_or(t("Session disconnected", "会话已断开"))
         );
         Ok(())
     }
@@ -211,7 +214,10 @@ impl Chat {
     pub fn submit(&mut self, input: Input, post: Option<Posted>) -> Result<()> {
         ensure!(
             self.core.send(input, post.clone())?,
-            "当前会话状态不允许该操作"
+            t(
+                "Current session state does not allow this action",
+                "当前会话状态不允许该操作"
+            )
         );
         if let Some(post) = post {
             self.posted(post);
@@ -247,12 +253,18 @@ impl Chat {
         commands::ensure_steer_turn(&self.core, turn)?;
         ensure!(
             self.steering,
-            "当前不支持在回复期间直接插话，消息将保留在待发队列中"
+            t(
+                "Steering during a reply is not supported; the message will remain in the queue",
+                "当前不支持在回复期间直接插话，消息将保留在待发队列中"
+            )
         );
-        ensure!(self.group_round.is_none(), "群聊轮次无法插话");
+        ensure!(
+            self.group_round.is_none(),
+            t("Cannot steer during a group chat round", "群聊轮次无法插话")
+        );
         ensure!(
             self.core.can_steer(),
-            ErrorCode::Conflict.message("当前轮无法插话")
+            ErrorCode::Conflict.message(t("Cannot steer the current turn", "当前轮无法插话"))
         );
         let index = queues.position(slug, id)?;
         self.send_queued(slug, queues, index, Some(self.next_entry))
@@ -309,7 +321,10 @@ impl Chat {
                 self.submit(input, Some(post)).is_ok()
             },
         )?;
-        ensure!(sent, "发送失败，消息仍在队列中");
+        ensure!(
+            sent,
+            t("Failed to send; the message is still in the queue", "发送失败，消息仍在队列中")
+        );
         Ok(())
     }
 
@@ -346,7 +361,7 @@ impl Chat {
                     let task = store
                         .library
                         .session_workspace(slug)
-                        .context("找不到会话")?
+                        .context(t("Session not found", "找不到会话"))?
                         .2;
                     if *restore != Restore::Unavailable && task.acp.as_ref() != Some(session) {
                         store.save_acp(slug, session.clone())?;
@@ -374,7 +389,13 @@ impl Chat {
                 }
                 if live && self.starting() {
                     if let Err(error) = result {
-                        bail!("设置会话选项失败：{error}");
+                        bail!(
+                            "{}",
+                            crate::tf!(
+                                "Failed to set session option: {error}",
+                                "设置会话选项失败：{error}"
+                            )
+                        );
                     }
                     if let Some(mode) = self.requested_mode.take() {
                         ensure!(
@@ -382,12 +403,12 @@ impl Chat {
                                 .modes
                                 .as_ref()
                                 .is_some_and(|m| m.id == mode.id && m.current == mode.value),
-                            "权限模式未生效"
+                            t("Permission mode did not take effect", "权限模式未生效")
                         );
                         let task = store
                             .library
                             .session_workspace(slug)
-                            .context("找不到会话")?
+                            .context(t("Session not found", "找不到会话"))?
                             .2;
                         let saved = task.acp.clone();
                         store.save_permission_mode(slug, task.agent, saved.as_ref(), mode)?;
@@ -409,7 +430,10 @@ impl Chat {
             let Some(id) = id else { continue };
             if !queues.is_in_flight_notification(slug, id) {
                 if live && let SteerOutcome::Rejected(error) = outcome {
-                    self.steer_error = Some(format!("插话未确认 · {error}"));
+                    self.steer_error = Some(crate::tf!(
+                        "Steer not confirmed · {error}",
+                        "插话未确认 · {error}"
+                    ));
                 }
                 continue;
             }
@@ -479,15 +503,24 @@ impl Chat {
                 || !pairs
                     .iter()
                     .any(|p| crate::session_config::is_permission_key(&p.key)),
-            "切换权限模式由用户在应用或普通终端中执行"
+            t(
+                "Switching permission mode must be performed by the user in the app or a regular terminal",
+                "切换权限模式由用户在应用或普通终端中执行"
+            )
         );
         ensure!(
             self.core.phase == Phase::Idle || self.core.phase.is_opening(),
-            ErrorCode::Conflict.message("会话当前无法修改选项")
+            ErrorCode::Conflict.message(t(
+                "Session options cannot be modified right now",
+                "会话当前无法修改选项"
+            ))
         );
         ensure!(
             self.config_job.is_none() && self.configs.is_empty(),
-            ErrorCode::Conflict.message("该会话正在应用另一项配置，请稍候")
+            ErrorCode::Conflict.message(t(
+                "This session is applying another configuration; please wait",
+                "该会话正在应用另一项配置，请稍候"
+            ))
         );
         self.configs = pairs.into();
         Ok(())
@@ -529,7 +562,10 @@ impl Chat {
                             .iter()
                             .any(|choice| choice.value == saved.value)
                 })
-                .context("上次选择的权限模式已不可用")?;
+                .context(t(
+                    "The previously selected permission mode is no longer available",
+                    "上次选择的权限模式已不可用",
+                ))?;
             if slot.current != saved.value {
                 self.submit(
                     Input::SetConfig(saved.id, saved.value, Category::Mode),

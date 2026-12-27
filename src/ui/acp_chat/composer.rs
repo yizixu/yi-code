@@ -12,6 +12,7 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
 };
+use yi_session::{i18n::t, tf};
 
 const MAX_WORKSPACE_FILES: usize = 2_000;
 const MAX_POPUP_ITEMS: usize = 12;
@@ -27,9 +28,12 @@ pub(super) enum TriggerKind {
 impl TriggerKind {
     pub(super) fn title(self) -> &'static str {
         match self {
-            Self::Mention => "@ 搜索工作台",
-            Self::Context => "# 引用上下文（变更 / 会话 / Bot）",
-            Self::Slash => "/ 命令与技能",
+            Self::Mention => t("@ Search Workbench", "@ 搜索工作台"),
+            Self::Context => t(
+                "# Reference Context (Changes / Sessions / Bots)",
+                "# 引用上下文（变更 / 会话 / Bot）",
+            ),
+            Self::Slash => t("/ Commands & Skills", "/ 命令与技能"),
         }
     }
 }
@@ -444,10 +448,17 @@ pub(super) fn build_context_items(
             score,
             PopupItem {
                 label: "#changes".into(),
-                detail: format!("引用当前 {} 个未提交变更文件", git_files.len()),
+                detail: tf!(
+                    "Reference {} uncommitted changed files",
+                    "引用当前 {} 个未提交变更文件",
+                    git_files.len()
+                ),
                 badge: Some("Git"),
                 icon: IconName::GitCompareArrows,
-                action: PopupAction::Insert(format!("当前变更文件：{summary} ")),
+                action: PopupAction::Insert(tf!(
+                    "Changed files: {summary} ",
+                    "当前变更文件：{summary} "
+                )),
             },
         ));
     }
@@ -459,10 +470,10 @@ pub(super) fn build_context_items(
             score + 2,
             PopupItem {
                 label: format!("#branch ({branch})"),
-                detail: "引用当前 Git 分支名".into(),
+                detail: t("Reference current Git branch", "引用当前 Git 分支名").into(),
                 badge: Some("Git"),
                 icon: IconName::GitBranch,
-                action: PopupAction::Insert(format!("当前分支 `{branch}` ")),
+                action: PopupAction::Insert(tf!("Current branch `{branch}` ", "当前分支 `{branch}` ")),
             },
         ));
     }
@@ -472,16 +483,16 @@ pub(super) fn build_context_items(
             continue;
         };
         let area = match file.area {
-            Area::Staged => "已暂存",
-            Area::Working => "未暂存",
-            Area::Untracked => "未跟踪",
+            Area::Staged => t("Staged", "已暂存"),
+            Area::Working => t("Unstaged", "未暂存"),
+            Area::Untracked => t("Untracked", "未跟踪"),
         };
         scored.push((
             score + 5,
             PopupItem {
                 label: file.path.clone(),
                 detail: format!("{area} · {}", file.status),
-                badge: Some("变更"),
+                badge: Some(t("Change", "变更")),
                 icon: IconName::FileDiff,
                 action: PopupAction::Insert(format_mention_path(&file.path, false)),
             },
@@ -502,7 +513,7 @@ pub(super) fn build_context_items(
             PopupItem {
                 label: session.name.clone(),
                 detail: format!("{} · {}", session.agent.name(), session.slug),
-                badge: Some("会话"),
+                badge: Some(t("Session", "会话")),
                 icon: IconName::MessageSquare,
                 action: PopupAction::Insert(format!("{} ", session.slug)),
             },
@@ -541,7 +552,7 @@ pub(super) fn build_context_items(
                 PopupItem {
                     label: entry.name.clone(),
                     detail: entry.path.clone(),
-                    badge: Some("文件"),
+                    badge: Some(t("File", "文件")),
                     icon: IconName::File,
                     action: PopupAction::Insert(format_mention_path(&entry.path, false)),
                 },
@@ -660,73 +671,125 @@ pub(super) fn build_slash_items(
     let builtins: &[(&str, &str, &str, IconName, PopupAction)] = &[
         (
             "plan",
-            "先分析需求并制定详细方案，确认后再动手",
-            "提示",
+            t(
+                "Analyze requirements and create a detailed plan before making changes",
+                "先分析需求并制定详细方案，确认后再动手",
+            ),
+            t("Prompt", "提示"),
             IconName::ClipboardList,
-            PopupAction::Insert("请先分析需求并给出实现计划，待我确认后再修改代码。".into()),
+            PopupAction::Insert(
+                t(
+                    "Please analyze the requirements and present an implementation plan before modifying any code.",
+                    "请先分析需求并给出实现计划，待我确认后再修改代码。",
+                )
+                .into(),
+            ),
         ),
         (
             "review",
-            "审查当前工作区的代码改动并指出潜在问题",
-            "提示",
+            t(
+                "Review workspace changes and point out potential issues",
+                "审查当前工作区的代码改动并指出潜在问题",
+            ),
+            t("Prompt", "提示"),
             IconName::GitCompareArrows,
             PopupAction::Insert(
-                "请审查当前工作区的代码变更，指出潜在 Bug、边界问题和改进建议。".into(),
+                t(
+                    "Please review the code changes in the current workspace and point out potential bugs, edge cases, and improvements.",
+                    "请审查当前工作区的代码变更，指出潜在 Bug、边界问题和改进建议。",
+                )
+                .into(),
             ),
         ),
         (
             "explain",
-            "解释代码结构、数据流和关键实现细节",
-            "提示",
+            t(
+                "Explain code structure, data flow, and key implementation details",
+                "解释代码结构、数据流和关键实现细节",
+            ),
+            t("Prompt", "提示"),
             IconName::BookOpen,
-            PopupAction::Insert("请解释以下代码的逻辑与关键实现：".into()),
+            PopupAction::Insert(
+                t(
+                    "Please explain the logic and key implementation details of the following code:",
+                    "请解释以下代码的逻辑与关键实现：",
+                )
+                .into(),
+            ),
         ),
         (
             "fix",
-            "定位根因并修复报错或异常行为",
-            "提示",
+            t(
+                "Identify root causes and fix errors or unexpected behavior",
+                "定位根因并修复报错或异常行为",
+            ),
+            t("Prompt", "提示"),
             IconName::Wrench,
-            PopupAction::Insert("请排查根因并修复以下问题：".into()),
+            PopupAction::Insert(
+                t(
+                    "Please investigate the root cause and fix the following issue:",
+                    "请排查根因并修复以下问题：",
+                )
+                .into(),
+            ),
         ),
         (
             "test",
-            "运行测试并补充必要的单元测试用例",
-            "提示",
+            t(
+                "Run tests and add necessary unit test cases",
+                "运行测试并补充必要的单元测试用例",
+            ),
+            t("Prompt", "提示"),
             IconName::Check,
-            PopupAction::Insert("请运行相关测试，补充必要的单元测试，并确认全部通过。".into()),
+            PopupAction::Insert(
+                t(
+                    "Please run the relevant tests, add necessary unit tests, and ensure everything passes.",
+                    "请运行相关测试，补充必要的单元测试，并确认全部通过。",
+                )
+                .into(),
+            ),
         ),
         (
             "compact",
-            "压缩或总结当前对话上下文",
-            "命令",
+            t(
+                "Compact or summarize the current conversation context",
+                "压缩或总结当前对话上下文",
+            ),
+            t("Command", "命令"),
             IconName::Minimize2,
             PopupAction::Insert("/compact ".into()),
         ),
         (
             "new",
-            "在当前工作区新建一个会话",
-            "工作台",
+            t(
+                "Start a new session in the current workspace",
+                "在当前工作区新建一个会话",
+            ),
+            t("Workbench", "工作台"),
             IconName::Plus,
             PopupAction::Local(LocalCommand::NewSession),
         ),
         (
             "clear",
-            "清空当前输入框内容和附件",
-            "工作台",
+            t(
+                "Clear the current input box and attachments",
+                "清空当前输入框内容和附件",
+            ),
+            t("Workbench", "工作台"),
             IconName::Trash,
             PopupAction::Local(LocalCommand::ClearInput),
         ),
         (
             "files",
-            "打开右侧文件浏览面板",
-            "工作台",
+            t("Open the Files panel on the right", "打开右侧文件浏览面板"),
+            t("Workbench", "工作台"),
             IconName::Folder,
             PopupAction::Local(LocalCommand::OpenFiles),
         ),
         (
             "terminal",
-            "打开右侧终端面板",
-            "工作台",
+            t("Open the Terminal panel on the right", "打开右侧终端面板"),
+            t("Workbench", "工作台"),
             IconName::Terminal,
             PopupAction::Local(LocalCommand::OpenTerminal),
         ),
@@ -755,14 +818,16 @@ pub(super) fn build_slash_items(
         ));
     }
 
-    if is_git && let Some(score) = match_score(query, "diff", "diff 打开右侧 Git 审查面板")
+    if is_git
+        && let Some(score) =
+            match_score(query, "diff", "diff open git review panel 打开右侧 Git 审查面板")
     {
         scored.push((
             score + if empty_query { 6 } else { 4 },
             PopupItem {
                 label: "/diff".into(),
-                detail: "打开右侧 Git 变更审查面板".into(),
-                badge: Some("工作台"),
+                detail: t("Open the Git diff review panel", "打开右侧 Git 变更审查面板").into(),
+                badge: Some(t("Workbench", "工作台")),
                 icon: IconName::GitCompareArrows,
                 action: PopupAction::Local(LocalCommand::OpenReview),
             },

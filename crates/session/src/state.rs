@@ -1,4 +1,5 @@
 use crate::ErrorCode;
+use crate::i18n::t;
 use crate::{
     Input, MessageReplies, ReplyOutcome,
     question::{Answer, Question},
@@ -97,11 +98,14 @@ impl Session {
     pub fn check_cancel(&self, message: Option<Uuid>) -> Result<()> {
         anyhow::ensure!(
             self.phase == Phase::Prompting,
-            ErrorCode::Conflict.message("会话没有正在执行的一轮")
+            ErrorCode::Conflict.message(t("Session has no active turn", "会话没有正在执行的一轮"))
         );
         anyhow::ensure!(
             message.is_none_or(|id| self.active_messages.contains(&id)),
-            ErrorCode::StaleTurn.message("消息已离开当前轮，请刷新会话")
+            ErrorCode::StaleTurn.message(t(
+                "Message is no longer in the current turn; please refresh the session",
+                "消息已离开当前轮，请刷新会话"
+            ))
         );
         Ok(())
     }

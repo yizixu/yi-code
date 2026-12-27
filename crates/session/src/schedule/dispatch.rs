@@ -3,6 +3,7 @@ use super::{
     ScheduledTask,
 };
 use crate::MessageQueues;
+use crate::i18n::t;
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
@@ -135,16 +136,22 @@ impl PendingRun {
                 run.message_id = Some(self.id.to_string());
                 run.detail = match &self.target {
                     ScheduleTarget::Agent { agent, .. } => {
-                        format!("已向 {} 会话投递消息", agent.name())
+                        crate::tf!(
+                            "Delivered message to {} session",
+                            "已向 {} 会话投递消息",
+                            agent.name()
+                        )
                     }
-                    ScheduleTarget::Bot { .. } => "已向 Bot 会话投递消息".into(),
-                    _ => "已向目标会话投递消息".into(),
+                    ScheduleTarget::Bot { .. } => {
+                        t("Delivered message to bot session", "已向 Bot 会话投递消息").into()
+                    }
+                    _ => t("Delivered message to target session", "已向目标会话投递消息").into(),
                 };
             }
             Ok(Delivery::Group(id)) => {
                 run.group_id = Some(id);
                 run.round_id = Some(self.id);
-                run.detail = "已向目标群聊投递消息".into();
+                run.detail = t("Delivered message to target group", "已向目标群聊投递消息").into();
             }
             Err(error) => {
                 run.status = RunStatus::Failed;
@@ -163,33 +170,75 @@ impl ScheduleStore {
         queues: &mut MessageQueues,
         configured: Option<&str>,
     ) -> Result<Action> {
-        ensure!(self.unwritten_run.is_none(), "定时任务已有待保存的执行结果");
-        let run = self.pending().context("没有待执行的定时任务")?;
+        ensure!(
+            self.unwritten_run.is_none(),
+            "{}",
+            t(
+                "Scheduled task already has an unsaved run result",
+                "定时任务已有待保存的执行结果"
+            )
+        );
+        let run = self
+            .pending()
+            .context(t("No pending scheduled task", "没有待执行的定时任务"))?;
         if let Some(slug) = queues.scheduled_target(run.id) {
             return Ok(Action::Recorded(slug.to_owned()));
         }
         let mut text = run.prompt.trim();
         let (workspace, agent, bot, reuse, model) = match &run.target {
             ScheduleTarget::Group { group_id } => {
-                ensure!(!text.is_empty(), "群聊定时任务的提示词不能为空");
+                ensure!(
+                    !text.is_empty(),
+                    "{}",
+                    t(
+                        "Prompt for a group schedule cannot be empty",
+                        "群聊定时任务的提示词不能为空"
+                    )
+                );
                 return Ok(Action::Group {
                     group_id: *group_id,
                     text: text.into(),
                 });
             }
             ScheduleTarget::Session { session_id } => {
-                let session = catalog
-                    .session(session_id)
-                    .context("目标会话不存在或已被删除")?;
-                ensure!(!session.archived, "目标会话已归档，请先恢复或更换目标");
-                ensure!(!session.group_member, "群成员会话请改为指向对应群聊");
+                let session = catalog.session(session_id).context(t(
+                    "Target session does not exist or has been deleted",
+                    "目标会话不存在或已被删除",
+                ))?;
+                ensure!(
+                    !session.archived,
+                    "{}",
+                    t(
+                        "Target session is archived; restore it or choose another target",
+                        "目标会话已归档，请先恢复或更换目标"
+                    )
+                );
+                ensure!(
+                    !session.group_member,
+                    "{}",
+                    t(
+                        "For a group member session, target its group instead",
+                        "群成员会话请改为指向对应群聊"
+                    )
+                );
                 ensure!(
                     catalog.can_use(session.agent),
-                    "供应商 {} 当前未启用或不可用",
-                    session.agent.name()
+                    "{}",
+                    crate::tf!(
+                        "Provider {} is currently disabled or unavailable",
+                        "供应商 {} 当前未启用或不可用",
+                        session.agent.name()
+                    )
                 );
                 if session.draft {
-                    ensure!(queues.get(session_id).is_none(), "目标临时会话已有待发任务");
+                    ensure!(
+                        queues.get(session_id).is_none(),
+                        "{}",
+                        t(
+                            "Target draft session already has a pending task",
+                            "目标临时会话已有待发任务"
+                        )
+                    );
                     return Ok(Action::Prepare(Preparation::CommitDraft(
                         session_id.clone(),
                     )));
@@ -207,29 +256,51 @@ impl ScheduleStore {
                 bot_id,
                 reuse_session,
             } => {
-                let (agent, prompt) = catalog.bot(*bot_id).context("目标 Bot 不存在或已被删除")?;
+                let (agent, prompt) = catalog.bot(*bot_id).context(t(
+                    "Target bot does not exist or has been deleted",
+                    "目标 Bot 不存在或已被删除",
+                ))?;
                 if text.is_empty() {
                     text = prompt.trim();
                 }
-                ensure!(!text.is_empty(), "任务提示词与 Bot 默认提示词均为空");
+                ensure!(
+                    !text.is_empty(),
+                    "{}",
+                    t(
+                        "Both the task prompt and the bot's default prompt are empty",
+                        "任务提示词与 Bot 默认提示词均为空"
+                    )
+                );
                 (workspace_id, agent, Some(*bot_id), *reuse_session, None)
             }
         };
         ensure!(
             catalog.has_workspace(workspace),
-            "目标工作区不存在或已被删除"
+            "{}",
+            t(
+                "Target workspace does not exist or has been deleted",
+                "目标工作区不存在或已被删除"
+            )
         );
         ensure!(
             catalog.can_use(agent),
-            "供应商 {} 当前未启用或不可用",
-            agent.name()
+            "{}",
+            crate::tf!(
+                "Provider {} is currently disabled or unavailable",
+                "供应商 {} 当前未启用或不可用",
+                agent.name()
+            )
         );
         let prefix = if bot.is_some() { "sched-bot" } else { "sched" };
         let created = format!("{prefix}-{}", run.id.simple());
         let (slug, reused) = if let Some(session) = catalog.session(&created) {
             ensure!(
                 session.matches(workspace, agent, bot),
-                "定时会话已归档或目标已变更"
+                "{}",
+                t(
+                    "Scheduled session is archived or its target has changed",
+                    "定时会话已归档或目标已变更"
+                )
             );
             (created.as_str(), false)
         } else if reuse
@@ -275,7 +346,11 @@ impl PendingRun {
         text: &str,
         reused: bool,
     ) -> Result<Action> {
-        ensure!(!text.is_empty(), "任务提示词不能为空");
+        ensure!(
+            !text.is_empty(),
+            "{}",
+            t("Task prompt cannot be empty", "任务提示词不能为空")
+        );
         let wake = queues.get(slug).is_none();
         queues.dispatch_scheduled(slug, text.to_owned(), self.id)?;
         Ok(Action::Queued {

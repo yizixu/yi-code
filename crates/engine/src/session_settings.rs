@@ -1,4 +1,5 @@
 use crate::agent::Agent;
+use crate::i18n::t;
 pub use crate::store::DefaultThoughtLevel;
 use agent_client_protocol::v1::schema::{SessionConfigSelectOption, SessionConfigValueId};
 use serde::{Deserialize, Serialize};
@@ -173,12 +174,21 @@ impl ChatDefaults {
     ) -> anyhow::Result<()> {
         match key {
             "default_full_access" => {
-                crate::bot_commands::require_terminal_user(sender, "修改新会话默认权限")?;
+                crate::bot_commands::require_terminal_user(
+                    sender,
+                    t(
+                        "Changing default permissions for new sessions",
+                        "修改新会话默认权限",
+                    ),
+                )?;
                 self.default_full_access = serde_json::from_value(value)?;
             }
             "default_thought_level" => self.default_thought_level = serde_json::from_value(value)?,
             "default_models" => self.default_models = serde_json::from_value(value)?,
-            _ => anyhow::bail!("独立引擎不支持设置项：{key}"),
+            _ => anyhow::bail!(crate::tf!(
+                "Setting is not supported by the standalone engine: {key}",
+                "独立引擎不支持设置项：{key}"
+            )),
         }
         Ok(())
     }

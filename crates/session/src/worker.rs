@@ -1,6 +1,7 @@
 //! Framed JSON transport and replay for a session worker and its attached frontend.
 pub mod turn;
 
+use crate::i18n::t;
 use crate::{Event, Input, Phase, Session, attachment::ImageAttachment};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -99,7 +100,13 @@ impl Session {
             (Input::Prompt(..), Some(post)) if post.steer.is_none() => {}
             (Input::Steer { entry, .. }, Some(post)) if post.steer == Some(*entry) => {}
             (Input::Prompt(..) | Input::Steer { .. }, _) | (_, Some(_)) => {
-                anyhow::bail!("会话命令与回放记录不一致")
+                anyhow::bail!(
+                    "{}",
+                    t(
+                        "Session command does not match replay record",
+                        "会话命令与回放记录不一致"
+                    )
+                )
             }
             _ => {}
         }
@@ -107,9 +114,17 @@ impl Session {
         let requests = self.worker.as_ref().map(|worker| worker.requests.clone());
         self.submit(input, message, |input| {
             requests
-                .context("会话尚未连接")?
+                .context(t("Session is not connected yet", "会话尚未连接"))?
                 .try_send(Request::Send(input, post.map(Box::new)))
-                .map_err(|_| anyhow::anyhow!("会话连接已断开，消息发送状态请以工作树和会话为准"))
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "{}",
+                        t(
+                            "Session connection lost; check the worktree and session for actual message delivery status",
+                            "会话连接已断开，消息发送状态请以工作树和会话为准"
+                        )
+                    )
+                })
         })
     }
 }
@@ -194,7 +209,11 @@ pub async fn write(writer: &mut (impl AsyncWriteExt + Unpin), bytes: &[u8]) -> R
 
 pub async fn read(reader: &mut (impl AsyncReadExt + Unpin)) -> Result<Vec<u8>> {
     let len = reader.read_u32_le().await? as usize;
-    ensure!(len <= 256 * 1024 * 1024, "会话数据包过大");
+    ensure!(
+        len <= 256 * 1024 * 1024,
+        "{}",
+        t("Session packet is too large", "会话数据包过大")
+    );
     let mut bytes = vec![0; len];
     reader.read_exact(&mut bytes).await?;
     Ok(bytes)
@@ -286,13 +305,13 @@ impl Worker {
                             } else if matches!(input, Input::Cancel) && self.started.is_some() {
                                 self.record(&Record::Cancelling)?;
                             }
-                            ensure!(send(input), "会话进程已退出");
+                            ensure!(send(input), "{}", t("Session process has exited", "会话进程已退出"));
                         }
                     }
                     request = Box::pin(read(&mut reader));
                 }
                 event = events.recv() => {
-                    let event = event.context("会话已断开")?;
+                    let event = event.context(t("Session disconnected", "会话已断开"))?;
                     let bytes = self.record_event(event)?;
                     write(&mut writer, &bytes).await?;
                 }

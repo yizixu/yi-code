@@ -348,10 +348,22 @@ fn target_available(
 
 fn target_hint(target: &NoticeTarget) -> (&'static str, &'static str) {
     match target {
-        NoticeTarget::Session(_) => ("前往会话", "点击跳转到对应会话"),
-        NoticeTarget::Group(_) => ("打开群聊", "点击跳转到对应群聊"),
-        NoticeTarget::Schedules => ("定时任务", "点击打开定时任务面板"),
-        NoticeTarget::Updates => ("查看更新", "点击查看可用更新"),
+        NoticeTarget::Session(_) => (
+            t("Go to Session", "前往会话"),
+            t("Click to jump to this session", "点击跳转到对应会话"),
+        ),
+        NoticeTarget::Group(_) => (
+            t("Open Group Chat", "打开群聊"),
+            t("Click to jump to this group chat", "点击跳转到对应群聊"),
+        ),
+        NoticeTarget::Schedules => (
+            t("Schedules", "定时任务"),
+            t("Click to open the Schedules panel", "点击打开定时任务面板"),
+        ),
+        NoticeTarget::Updates => (
+            t("View Updates", "查看更新"),
+            t("Click to view available updates", "点击查看可用更新"),
+        ),
     }
 }
 
@@ -617,6 +629,14 @@ impl Workspace {
                 .into_any_element()
         };
 
+        let bell_label = if has_unread {
+            tf!(
+                "Notifications ({unread} unread)",
+                "通知中心（{unread} 条未读）"
+            )
+        } else {
+            t("Notifications", "通知中心").into()
+        };
         let trigger = Button::new("operation-notices-trigger")
             .ghost()
             .size(px(34.))
@@ -631,16 +651,8 @@ impl Workspace {
             .when_some(linked_accent, |b, accent| {
                 b.bg(accent.opacity(0.14 * toast_progress))
             })
-            .accessibility_label(if has_unread {
-                format!("通知中心（{unread} 条未读）")
-            } else {
-                "通知中心".into()
-            })
-            .tooltip(if has_unread {
-                format!("通知中心（{unread} 条未读）")
-            } else {
-                "通知中心".into()
-            })
+            .accessibility_label(bell_label.clone())
+            .tooltip(bell_label)
             .child(
                 div()
                     .flex()
@@ -844,7 +856,7 @@ impl Workspace {
                             .with_size(px(11.))
                             .text_color(surfaces.sub),
                     )
-                    .accessibility_label("关闭提示")
+                    .accessibility_label(t("Dismiss notification", "关闭提示"))
                     .when(toast_open, |b| {
                         b.on_click(cx.listener(move |s, _, _, cx| {
                             cx.stop_propagation();
@@ -944,7 +956,7 @@ impl Workspace {
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.foreground)
-                            .child("通知中心"),
+                            .child(t("Notifications", "通知中心")),
                     )
                     .when(unread > 0, |r| {
                         r.child(
@@ -959,7 +971,7 @@ impl Workspace {
                                 .line_height(px(13.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.ring)
-                                .child(format!("{unread} 未读")),
+                                .child(tf!("{unread} unread", "{unread} 未读")),
                         )
                     }),
             )
@@ -973,9 +985,9 @@ impl Workspace {
                                 .ghost()
                                 .xsmall()
                                 .rounded(px(7.))
-                                .label("全部已读")
-                                .accessibility_label("全部标记为已读")
-                                .tooltip("全部标记为已读")
+                                .label(t("Mark All Read", "全部已读"))
+                                .accessibility_label(t("Mark all notifications as read", "全部标记为已读"))
+                                .tooltip(t("Mark all notifications as read", "全部标记为已读"))
                                 .on_click(move |_, _, cx| {
                                     let _ = weak_mark_all.update(cx, |s, cx| {
                                         if s.notices.mark_all_read() {
@@ -991,9 +1003,9 @@ impl Workspace {
                                 .ghost()
                                 .xsmall()
                                 .rounded(px(7.))
-                                .label("清空")
-                                .accessibility_label("清空全部通知")
-                                .tooltip("清空全部通知")
+                                .label(t("Clear", "清空"))
+                                .accessibility_label(t("Clear all notifications", "清空全部通知"))
+                                .tooltip(t("Clear all notifications", "清空全部通知"))
                                 .on_click(move |_, _, cx| {
                                     let _ = weak_clear.update(cx, |s, cx| {
                                         if s.notices.clear() {
@@ -1049,9 +1061,12 @@ impl Workspace {
 
         let body = if visible.is_empty() {
             let (empty_icon, empty_text) = if total > 0 && filter == NoticeFilter::Unread {
-                (Asset::CircleCheck, "暂无未读通知")
+                (
+                    Asset::CircleCheck,
+                    t("No unread notifications", "暂无未读通知"),
+                )
             } else {
-                (Asset::Bell, "暂无通知")
+                (Asset::Bell, t("No notifications", "暂无通知"))
             };
             col()
                 .w_full()
@@ -1113,7 +1128,9 @@ impl Workspace {
                         NoticeLevel::Info => surfaces.info,
                         NoticeLevel::Success => theme.ring,
                     };
-                    let click_tip = target_meta.map(|(_, tip)| tip).unwrap_or("点击标记已读");
+                    let click_tip = target_meta
+                        .map(|(_, tip)| tip)
+                        .unwrap_or_else(|| t("Click to mark as read", "点击标记已读"));
                     let aria = match &item.title {
                         Some(title) => format!("{title} · {}", item.message),
                         None => item.message.clone(),
@@ -1218,9 +1235,9 @@ impl Workspace {
                                                             surfaces.mut_fg
                                                         })
                                                         .child(if is_unread {
-                                                            "未读"
+                                                            t("Unread", "未读")
                                                         } else {
-                                                            "已读"
+                                                            t("Read", "已读")
                                                         }),
                                                 )
                                                 .child(
@@ -1264,8 +1281,8 @@ impl Workspace {
                                         .with_size(px(11.))
                                         .text_color(surfaces.mut_fg),
                                 )
-                                .accessibility_label("删除此通知")
-                                .tooltip("删除此通知")
+                                .accessibility_label(t("Delete notification", "删除此通知"))
+                                .tooltip(t("Delete notification", "删除此通知"))
                                 .on_click(move |_, _, cx| {
                                     cx.stop_propagation();
                                     let _ = weak_remove.update(cx, |s, cx| {
@@ -1290,12 +1307,12 @@ impl Workspace {
                         .gap_1()
                         .child(filter_tab(
                             "notices-filter-unread",
-                            format!("未读 ({unread})"),
+                            tf!("Unread ({unread})", "未读 ({unread})"),
                             NoticeFilter::Unread,
                         ))
                         .child(filter_tab(
                             "notices-filter-all",
-                            format!("全部 ({total})"),
+                            tf!("All ({total})", "全部 ({total})"),
                             NoticeFilter::All,
                         )),
                 )

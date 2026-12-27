@@ -56,18 +56,18 @@ impl Accent {
 
     pub(super) fn label(self) -> &'static str {
         match self {
-            Self::Violet => "紫罗兰",
-            Self::Indigo => "靛蓝",
-            Self::Blue => "钴蓝",
-            Self::Sky => "天蓝",
-            Self::Teal => "青碧",
-            Self::Emerald => "翠绿",
-            Self::Amber => "琥珀",
-            Self::Orange => "暖橙",
-            Self::Crimson => "绯红",
-            Self::Rose => "玫红",
-            Self::Fuchsia => "洋紫",
-            Self::Slate => "石墨",
+            Self::Violet => t("Violet", "紫罗兰"),
+            Self::Indigo => t("Indigo", "靛蓝"),
+            Self::Blue => t("Blue", "钴蓝"),
+            Self::Sky => t("Sky", "天蓝"),
+            Self::Teal => t("Teal", "青碧"),
+            Self::Emerald => t("Emerald", "翠绿"),
+            Self::Amber => t("Amber", "琥珀"),
+            Self::Orange => t("Orange", "暖橙"),
+            Self::Crimson => t("Crimson", "绯红"),
+            Self::Rose => t("Rose", "玫红"),
+            Self::Fuchsia => t("Fuchsia", "洋紫"),
+            Self::Slate => t("Slate", "石墨"),
         }
     }
 

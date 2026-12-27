@@ -1,4 +1,5 @@
 use super::{CLI_PATH, Command, DATA_DIR, Group, GroupMember, Session};
+use crate::i18n::t;
 use anyhow::{Context, Result, ensure};
 #[cfg(windows)]
 use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle, process::CommandExt};
@@ -39,7 +40,8 @@ pub fn is_host() -> bool {
 pub(super) fn cli_executable() -> Result<PathBuf> {
     if is_host() || is_mcp_worker() {
         return Ok(PathBuf::from(
-            std::env::var_os(CLI_PATH).context("缺少工作台 CLI 路径")?,
+            std::env::var_os(CLI_PATH)
+                .context(t("Missing workbench CLI path", "缺少工作台 CLI 路径"))?,
         ));
     }
     Ok(std::env::current_exe()?.with_file_name(format!("yi{}", std::env::consts::EXE_SUFFIX)))
@@ -121,14 +123,20 @@ impl Lease {
         while !acquire(&foreground)? {
             ensure!(
                 start.elapsed() < Duration::from_millis(250),
-                "此数据目录已有工作台窗口"
+                t(
+                    "A workbench window is already open for this data directory",
+                    "此数据目录已有工作台窗口"
+                )
             );
             std::thread::sleep(Duration::from_millis(10));
         }
         while !acquire(&owner)? {
             ensure!(
                 start.elapsed() < Duration::from_secs(15),
-                "等待后台会话交接超时"
+                t(
+                    "Timed out waiting for background session handoff",
+                    "等待后台会话交接超时"
+                )
             );
             std::thread::sleep(Duration::from_millis(40));
         }
@@ -168,7 +176,10 @@ impl Lease {
 pub(super) fn start(dir: &Path) -> Result<bool> {
     ensure!(
         dir.join("workspace.lock").is_file(),
-        "没有运行中的工作台或后台会话"
+        t(
+            "No running workbench or background session",
+            "没有运行中的工作台或后台会话"
+        )
     );
     let window = lock_file(dir, "window.lock")?;
     let controller = lock_file(dir, "controller.lock")?;
@@ -176,13 +187,19 @@ pub(super) fn start(dir: &Path) -> Result<bool> {
         return Ok(false);
     }
     drop(window);
-    let state = fs::read(dir.join("ui_state.json")).context("没有运行中的工作台或后台会话")?;
+    let state = fs::read(dir.join("ui_state.json")).context(t(
+        "No running workbench or background session",
+        "没有运行中的工作台或后台会话",
+    ))?;
     let state: serde_json::Value = serde_json::from_slice(&state)?;
     ensure!(
         state["background_sessions"]
             .as_object()
             .is_some_and(|map| !map.is_empty()),
-        "没有运行中的工作台或后台会话"
+        t(
+            "No running workbench or background session",
+            "没有运行中的工作台或后台会话"
+        )
     );
     let cli = cli_executable()?;
     let path = engine_worker()?;
@@ -200,7 +217,10 @@ pub(super) fn start(dir: &Path) -> Result<bool> {
     command.creation_flags(0x08000000);
     command
         .arg(HOST_FLAG)
-        .current_dir(path.parent().context("无法定位后台会话目录")?)
+        .current_dir(path.parent().context(t(
+            "Failed to locate background session directory",
+            "无法定位后台会话目录",
+        ))?)
         .env(DATA_DIR, std::path::absolute(dir)?)
         .env(CLI_PATH, cli)
         .env_remove(super::SESSION_ID)
@@ -211,7 +231,10 @@ pub(super) fn start(dir: &Path) -> Result<bool> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .context("无法启动后台会话控制器")?;
+        .context(t(
+            "Failed to start background session controller",
+            "无法启动后台会话控制器",
+        ))?;
     Ok(true)
 }
 
@@ -229,8 +252,13 @@ pub fn worker_executable(source: &Path) -> Result<PathBuf> {
     if let Some((path, _)) = copies.get(&source) {
         return Ok(path.clone());
     }
-    let mut executable = File::open(&source)
-        .with_context(|| format!("无法打开 Worker 程序：{}", source.display()))?;
+    let mut executable = File::open(&source).with_context(|| {
+        crate::tf!(
+            "Failed to open worker executable: {}",
+            "无法打开 Worker 程序：{}",
+            source.display()
+        )
+    })?;
     let dir = std::env::temp_dir().join("yi-code-workers");
     fs::create_dir_all(&dir)?;
     // 新副本取得防删除句柄前，其他进程不能开始清理。

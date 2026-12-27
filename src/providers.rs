@@ -9,6 +9,7 @@ use std::{
     process::{Command, Stdio},
     time::Duration,
 };
+use yi_session::{i18n::t, tf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -130,8 +131,11 @@ impl Status {
                     .as_str()
                     .filter(|provider| !provider.is_empty())
                 {
-                    Some(provider) => Identity::Label(format!("自定义模型源 · {provider}")),
-                    None => Identity::Label("自定义模型源".into()),
+                    Some(provider) => Identity::Label(tf!(
+                        "Custom provider · {provider}",
+                        "自定义模型源 · {provider}"
+                    )),
+                    None => Identity::Label(t("Custom provider", "自定义模型源").into()),
                 },
             );
         } else {
@@ -153,7 +157,7 @@ impl Status {
         let Some(limits) = limits else { return };
         let credits = &limits["rateLimits"]["credits"];
         self.credits = if credits["unlimited"] == true {
-            Some("不限量".into())
+            Some(t("Unlimited", "不限量").into())
         } else if credits["hasCredits"] == true {
             credits["balance"].as_str().map(str::to_owned)
         } else {
@@ -192,12 +196,12 @@ impl Status {
                 let window = &entry[key];
                 let used = window["usedPercent"].as_f64()?;
                 let label = match window["windowDurationMins"].as_u64() {
-                    Some(10080) => "每周".into(),
-                    Some(1440) => "每日".into(),
-                    Some(mins) if mins % 60 == 0 => format!("{} 小时", mins / 60),
-                    Some(mins) => format!("{mins} 分钟"),
-                    None if key == "primary" => "主要额度".into(),
-                    None => "附加额度".into(),
+                    Some(10080) => t("Weekly", "每周").into(),
+                    Some(1440) => t("Daily", "每日").into(),
+                    Some(mins) if mins % 60 == 0 => tf!("{}h", "{} 小时", mins / 60),
+                    Some(mins) => tf!("{mins}m", "{mins} 分钟"),
+                    None if key == "primary" => t("Primary quota", "主要额度").into(),
+                    None => t("Additional quota", "附加额度").into(),
                 };
                 Some(Quota {
                     label,
@@ -210,7 +214,7 @@ impl Status {
             .collect();
         if !windows.is_empty() {
             let name = entry["limitName"].as_str().unwrap_or(if id == "codex" {
-                "通用额度"
+                t("General quota", "通用额度")
             } else {
                 id
             });
@@ -234,8 +238,8 @@ impl Status {
                 .filter_map(|bucket| {
                     let remaining = bucket["remaining_fraction"].as_f64()?;
                     let label = match bucket["window"].as_str() {
-                        Some("5h") => "5 小时",
-                        Some("weekly") => "每周",
+                        Some("5h") => t("5h", "5 小时"),
+                        Some("weekly") => t("Weekly", "每周"),
                         _ => bucket["name"].as_str()?,
                     };
                     Some(Quota {
@@ -248,7 +252,7 @@ impl Status {
                 })
                 .collect();
             if !windows.is_empty() {
-                windows.sort_by_key(|quota| quota.label == "每周");
+                windows.sort_by_key(|quota| quota.label == t("Weekly", "每周"));
                 let name = match group["name"].as_str() {
                     Some("Gemini Models") => "Gemini",
                     Some("Claude and GPT models") => "Claude / GPT",
@@ -268,9 +272,9 @@ impl Status {
             return false;
         };
         let windows: Vec<_> = [
-            ("rolling", "5 小时"),
-            ("weekly", "每周"),
-            ("monthly", "每月"),
+            ("rolling", t("5h", "5 小时")),
+            ("weekly", t("Weekly", "每周")),
+            ("monthly", t("Monthly", "每月")),
         ]
         .into_iter()
         .filter_map(|(key, label)| {
@@ -314,11 +318,11 @@ pub enum Action {
 impl Action {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Install => "安装",
-            Self::Update => "更新",
-            Self::Uninstall => "卸载",
-            Self::Login => "登录",
-            Self::Logout => "注销",
+            Self::Install => t("Install", "安装"),
+            Self::Update => t("Update", "更新"),
+            Self::Uninstall => t("Uninstall", "卸载"),
+            Self::Login => t("Sign in", "登录"),
+            Self::Logout => t("Sign out", "注销"),
         }
     }
 }
@@ -408,7 +412,10 @@ pub fn check_latest_version(agent: Agent) -> Result<String> {
     match agent {
         Agent::AntigravityChat => antigravity::latest_version(),
         _ => {
-            let package = npm_package_name(agent).context("该供应商不支持自动版本检测")?;
+            let package = npm_package_name(agent).context(t(
+                "This provider does not support automatic version checks",
+                "该供应商不支持自动版本检测",
+            ))?;
             npm_latest_version(package)
         }
     }
@@ -630,8 +637,11 @@ fn update_npm_provider(
 ) -> Result<()> {
     ensure!(
         command::external_executable(external_exe).is_err(),
-        "检测到外部安装的 {} CLI，请通过原安装渠道更新",
-        agent.name()
+        tf!(
+            "Externally installed {} CLI detected. Update it via its original installation method",
+            "检测到外部安装的 {} CLI，请通过原安装渠道更新",
+            agent.name()
+        )
     );
     let prefix = match existing_prefix {
         Some(prefix) => prefix,
@@ -648,7 +658,10 @@ fn npm_latest_version(package: &str) -> Result<String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .context("无法初始化版本检查运行时")?;
+        .context(t(
+            "Failed to initialize version check runtime",
+            "无法初始化版本检查运行时",
+        ))?;
     let mut cmd = command::npm_command()?;
     cmd.args([
         "view",
@@ -661,16 +674,29 @@ fn npm_latest_version(package: &str) -> Result<String> {
     async_cmd.stdin(Stdio::null()).kill_on_drop(true);
     let output = runtime
         .block_on(async { tokio::time::timeout(Duration::from_secs(20), async_cmd.output()).await })
-        .map_err(|_| anyhow::anyhow!("检查 {package} 最新版本超时，请检查网络或 npm 镜像源"))?
-        .with_context(|| format!("无法运行 npm 查询 {package} 版本"))?;
+        .map_err(|_| {
+            anyhow::anyhow!(tf!(
+                "Timed out checking latest version for {package}. Check your network or npm registry",
+                "检查 {package} 最新版本超时，请检查网络或 npm 镜像源"
+            ))
+        })?
+        .with_context(|| {
+            tf!(
+                "Failed to run npm to query {package} version",
+                "无法运行 npm 查询 {package} 版本"
+            )
+        })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let cause = stderr
             .lines()
             .map(str::trim)
             .find(|line| !line.is_empty())
-            .unwrap_or("npm 查询失败");
-        anyhow::bail!("查询 {package} 最新版本失败：{cause}");
+            .unwrap_or(t("npm query failed", "npm 查询失败"));
+        anyhow::bail!(tf!(
+            "Failed to query latest version for {package}: {cause}",
+            "查询 {package} 最新版本失败：{cause}"
+        ));
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     stdout
@@ -678,7 +704,13 @@ fn npm_latest_version(package: &str) -> Result<String> {
         .rev()
         .find_map(extract_semver)
         .or_else(|| extract_semver(&stdout))
-        .with_context(|| format!("无法解析 {package} 返回的版本号：{}", stdout.trim()))
+        .with_context(|| {
+            tf!(
+                "Failed to parse version returned for {package}: {}",
+                "无法解析 {package} 返回的版本号：{}",
+                stdout.trim()
+            )
+        })
 }
 
 fn read_npm_package_version(package_dir: &std::path::Path) -> Option<String> {
@@ -751,10 +783,27 @@ fn count_opencode_auth_providers(auth_json: &Value) -> usize {
 }
 
 const OPENCODE_GO_USAGE_URL: &str = "https://opencode.ai/inference/go/v1/usage";
-const OPENCODE_GO_ONLY_HINT: &str = "仅 OpenCode Go 订阅支持官方额度查询";
-const OPENCODE_NO_GO_SUBSCRIPTION_HINT: &str =
-    "当前账号未开通 OpenCode Go 订阅（仅 Go 订阅支持官方额度查询）";
-const OPENCODE_UNAUTHENTICATED_HINT: &str = "OpenCode 凭据已失效，请重新登录";
+
+fn opencode_go_only_hint() -> &'static str {
+    t(
+        "Official quota tracking is only available with an OpenCode Go subscription",
+        "仅 OpenCode Go 订阅支持官方额度查询",
+    )
+}
+
+fn opencode_no_go_subscription_hint() -> &'static str {
+    t(
+        "No active OpenCode Go subscription on this account (official quota tracking requires Go)",
+        "当前账号未开通 OpenCode Go 订阅（仅 Go 订阅支持官方额度查询）",
+    )
+}
+
+fn opencode_unauthenticated_hint() -> &'static str {
+    t(
+        "OpenCode credentials have expired; please sign in again",
+        "OpenCode 凭据已失效，请重新登录",
+    )
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct OpenCodeCredential {
@@ -1127,9 +1176,9 @@ fn probe_opencode() -> Status {
 
         if !saw_transient {
             if saw_no_subscription {
-                status.quota_note = Some(OPENCODE_NO_GO_SUBSCRIPTION_HINT.into());
+                status.quota_note = Some(opencode_no_go_subscription_hint().into());
             } else if saw_unauthorized {
-                status.quota_note = Some(OPENCODE_UNAUTHENTICATED_HINT.into());
+                status.quota_note = Some(opencode_unauthenticated_hint().into());
             }
         }
         return status;
@@ -1137,10 +1186,11 @@ fn probe_opencode() -> Status {
 
     if stored_provider_count > 0 {
         status.signed_in = Some(true);
-        status.identity = Some(Identity::Label(format!(
+        status.identity = Some(Identity::Label(tf!(
+            "{stored_provider_count} model auth configured",
             "已配置 {stored_provider_count} 个模型认证"
         )));
-        status.quota_note = Some(OPENCODE_GO_ONLY_HINT.into());
+        status.quota_note = Some(opencode_go_only_hint().into());
         return status;
     }
 
@@ -1156,7 +1206,7 @@ fn probe_opencode() -> Status {
     {
         status.signed_in = Some(true);
         status.identity = Some(Identity::ApiKey);
-        status.quota_note = Some(OPENCODE_GO_ONLY_HINT.into());
+        status.quota_note = Some(opencode_go_only_hint().into());
         return status;
     }
 
@@ -1164,8 +1214,11 @@ fn probe_opencode() -> Status {
         let count = count_opencode_auth_list_connections(&list_json);
         if count > 0 {
             status.signed_in = Some(true);
-            status.identity = Some(Identity::Label(format!("已配置 {count} 个模型认证")));
-            status.quota_note = Some(OPENCODE_GO_ONLY_HINT.into());
+            status.identity = Some(Identity::Label(tf!(
+                "{count} model auth configured",
+                "已配置 {count} 个模型认证"
+            )));
+            status.quota_note = Some(opencode_go_only_hint().into());
             return status;
         }
     }
@@ -1245,7 +1298,7 @@ fn parse_codebuddy_auth_info(json: &Value, now_ms: i64) -> Option<String> {
         }
         (Some(name), _) => Some(name.to_owned()),
         (None, Some(ent)) => Some(ent.to_owned()),
-        (None, None) => Some("已登录".to_owned()),
+        (None, None) => Some(t("Signed in", "已登录").to_owned()),
     }
 }
 
@@ -1382,7 +1435,8 @@ fn probe_pi() -> Status {
     let total_configured = auth_count + custom_count;
     if total_configured > 0 {
         status.signed_in = Some(true);
-        status.identity = Some(Identity::Label(format!(
+        status.identity = Some(Identity::Label(tf!(
+            "{total_configured} model sources configured",
             "已配置 {total_configured} 个模型源"
         )));
     } else if has_pi_env_api_key() {
@@ -1521,30 +1575,54 @@ fn fast_auth_snapshot(
 fn authenticate_in_console(agent: Agent, cmd: Command, action: Action) -> Result<()> {
     let (title, banner) = match (agent, action) {
         (Agent::CodeBuddyChat, Action::Login) => (
-            "CodeBuddy 登录",
-            "提示：请在 CodeBuddy 终端中输入 /login 完成登录，认证成功后将自动关闭此窗口。",
+            t("CodeBuddy Sign In", "CodeBuddy 登录"),
+            t(
+                "Tip: Enter /login in the CodeBuddy terminal to sign in. This window will close automatically once authenticated.",
+                "提示：请在 CodeBuddy 终端中输入 /login 完成登录，认证成功后将自动关闭此窗口。",
+            ),
         ),
         (Agent::CodeBuddyChat, Action::Logout) => (
-            "CodeBuddy 退出登录",
-            "提示：请在 CodeBuddy 终端中输入 /logout 退出登录，完成后将自动关闭此窗口。",
+            t("CodeBuddy Sign Out", "CodeBuddy 退出登录"),
+            t(
+                "Tip: Enter /logout in the CodeBuddy terminal to sign out. This window will close automatically once complete.",
+                "提示：请在 CodeBuddy 终端中输入 /logout 退出登录，完成后将自动关闭此窗口。",
+            ),
         ),
         (Agent::OpenCodeChat, Action::Login) => (
-            "OpenCode 登录配置",
-            "提示：请在终端中完成模型认证配置，完成后将自动刷新状态。",
+            t("OpenCode Sign In", "OpenCode 登录配置"),
+            t(
+                "Tip: Complete model authentication in the terminal. Status will refresh automatically when done.",
+                "提示：请在终端中完成模型认证配置，完成后将自动刷新状态。",
+            ),
         ),
         (Agent::OpenCodeChat, Action::Logout) => (
-            "OpenCode 退出登录",
-            "提示：请在终端中移除认证配置，完成后将自动刷新状态。",
+            t("OpenCode Sign Out", "OpenCode 退出登录"),
+            t(
+                "Tip: Remove authentication settings in the terminal. Status will refresh automatically when done.",
+                "提示：请在终端中移除认证配置，完成后将自动刷新状态。",
+            ),
         ),
         (Agent::PiChat, Action::Login) => (
-            "Pi 登录配置",
-            "提示：请在 Pi 终端中输入 /login 选择模型源（如 DeepSeek）完成配置，成功后将自动关闭此窗口。",
+            t("Pi Sign In", "Pi 登录配置"),
+            t(
+                "Tip: Enter /login in the Pi terminal to select a model provider (e.g., DeepSeek). This window will close automatically once configured.",
+                "提示：请在 Pi 终端中输入 /login 选择模型源（如 DeepSeek）完成配置，成功后将自动关闭此窗口。",
+            ),
         ),
         (Agent::PiChat, Action::Logout) => (
-            "Pi 退出登录",
-            "提示：请在 Pi 终端中输入 /logout 移除认证配置，完成后将自动关闭此窗口。",
+            t("Pi Sign Out", "Pi 退出登录"),
+            t(
+                "Tip: Enter /logout in the Pi terminal to remove authentication settings. This window will close automatically when done.",
+                "提示：请在 Pi 终端中输入 /logout 移除认证配置，完成后将自动关闭此窗口。",
+            ),
         ),
-        _ => ("供应商认证", "请在终端中完成操作后关闭此窗口。"),
+        _ => (
+            t("Provider Authentication", "供应商认证"),
+            t(
+                "Complete the action in the terminal, then close this window.",
+                "请在终端中完成操作后关闭此窗口。",
+            ),
+        ),
     };
     let cb_id = (agent == Agent::CodeBuddyChat).then(codebuddy_auth_id);
     let (initial_signed_in, initial_mtime) = fast_auth_snapshot(agent, cb_id.as_deref());
@@ -1562,7 +1640,10 @@ fn authenticate_in_console(agent: Agent, cmd: Command, action: Action) -> Result
             Action::Install | Action::Update | Action::Uninstall => false,
         }
     })
-    .context("无法打开终端窗口完成供应商认证")?;
+    .context(t(
+        "Failed to open terminal window for provider authentication",
+        "无法打开终端窗口完成供应商认证",
+    ))?;
     if matches!(outcome, command::InteractiveConsoleOutcome::Completed) {
         return Ok(());
     }
@@ -1576,7 +1657,10 @@ fn authenticate_in_console(agent: Agent, cmd: Command, action: Action) -> Result
                 return Ok(());
             }
             if exit_status.success() {
-                anyhow::bail!("尚未检测到登录凭据，请确认已在终端完成认证");
+                anyhow::bail!(t(
+                    "No login credentials detected yet. Confirm that authentication completed in the terminal",
+                    "尚未检测到登录凭据，请确认已在终端完成认证",
+                ));
             }
         }
         Action::Logout => {
@@ -1586,11 +1670,12 @@ fn authenticate_in_console(agent: Agent, cmd: Command, action: Action) -> Result
         }
         Action::Install | Action::Update | Action::Uninstall => {}
     }
-    anyhow::bail!(
+    anyhow::bail!(tf!(
+        "Provider did not complete {} ({})",
         "供应商未完成{}（{}）",
         action.label(),
         exit_status.code().unwrap_or(-1)
-    );
+    ));
 }
 
 fn account_command(command: &mut Command) -> &mut Command {
@@ -1606,14 +1691,18 @@ fn authenticate(command: &mut Command, action: Action) -> Result<()> {
     } else {
         "logout"
     };
-    let status = account_command(command.arg(verb))
-        .status()
-        .context("无法启动供应商的账号命令")?;
+    let status = account_command(command.arg(verb)).status().context(t(
+        "Failed to launch provider account command",
+        "无法启动供应商的账号命令",
+    ))?;
     ensure!(
         status.success(),
-        "供应商未完成{}（{}）",
-        action.label(),
-        status.code().unwrap_or(-1)
+        tf!(
+            "Provider did not complete {} ({})",
+            "供应商未完成{}（{}）",
+            action.label(),
+            status.code().unwrap_or(-1)
+        )
     );
     Ok(())
 }
@@ -1693,7 +1782,7 @@ mod tests {
             })),
         );
         assert_eq!(custom.signed_in, Some(true));
-        assert_eq!(custom.identity.unwrap().label(), "自定义模型源 · magpie");
+        assert_eq!(custom.identity.unwrap().label(), "Custom provider · magpie");
         assert_eq!(custom.plan.as_deref(), Some("ChatGPT Plus"));
         assert_eq!(custom.groups.len(), 1);
         assert_eq!(custom.groups[0].windows[0].remaining, 75.);
@@ -1886,12 +1975,12 @@ mod tests {
         assert_eq!(status.groups[0].name, "OpenCode Go");
         let windows = &status.groups[0].windows;
         assert_eq!(windows.len(), 3);
-        assert_eq!(windows[0].label, "5 小时");
+        assert_eq!(windows[0].label, "5h");
         assert_eq!(windows[0].remaining, 70.);
         assert!(windows[0].resets_at.is_some());
-        assert_eq!(windows[1].label, "每周");
+        assert_eq!(windows[1].label, "Weekly");
         assert_eq!(windows[1].remaining, 0.);
-        assert_eq!(windows[2].label, "每月");
+        assert_eq!(windows[2].label, "Monthly");
         assert_eq!(windows[2].remaining, 50.);
 
         // Rate-limited without explicit percent still maps to 0% remaining.

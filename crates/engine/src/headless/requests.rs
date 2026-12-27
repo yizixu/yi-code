@@ -15,9 +15,10 @@ impl Host {
             watch,
         } = request;
         if cli::background::is_host() && !command.background_capable() {
-            let _ = reply.send(Err(anyhow::anyhow!(
-                ErrorCode::Unsupported.message("此命令需要打开 yi-code 窗口")
-            )));
+            let _ = reply.send(Err(anyhow::anyhow!(ErrorCode::Unsupported.message(t(
+                "This command requires opening the yi-code window",
+                "此命令需要打开 yi-code 窗口"
+            )))));
             return;
         }
         let result = match command {
@@ -88,7 +89,8 @@ impl Host {
                 action: Action::Watch { id },
             } => commands::watch_target(&self.store.library, &id, |task| self.provider_id(task))
                 .and_then(|task| {
-                    let client = watch.context("缺少会话订阅通道")?;
+                    let client =
+                        watch.context(t("Missing session subscription channel", "缺少会话订阅通道"))?;
                     let initial = session::snapshot(task, self.chats.get(&task.slug), &self.queues);
                     Ok(self.watches.subscribe(&task.slug, client, initial))
                 }),
@@ -115,9 +117,10 @@ impl Host {
             },
             Command::Project { action } => self.project(action),
             Command::Workspace { action } => self.workspace(action, sender.as_deref()),
-            _ => Err(anyhow::anyhow!(
-                ErrorCode::Unsupported.message("此操作需要工作台窗口")
-            )),
+            _ => Err(anyhow::anyhow!(ErrorCode::Unsupported.message(t(
+                "This action requires the workbench window",
+                "此操作需要工作台窗口"
+            )))),
         };
         let _ = reply.send(result);
     }
@@ -135,7 +138,10 @@ impl Host {
                 Ok(value)
             }
             ScriptCommand::Run { .. } => {
-                bail!(ErrorCode::Unsupported.message("运行脚本需要工作台终端"))
+                bail!(ErrorCode::Unsupported.message(t(
+                    "Running scripts requires the workbench terminal",
+                    "运行脚本需要工作台终端"
+                )))
             }
         }
     }
@@ -146,7 +152,10 @@ impl Host {
             cli::Project::Add { path, name } => {
                 self.store.add_with_name(&path, name)?;
                 Ok(commands::project_value(
-                    self.store.library.project().context("找不到项目")?,
+                    self.store
+                        .library
+                        .project()
+                        .context(t("Project not found", "找不到项目"))?,
                 ))
             }
         }
@@ -167,7 +176,7 @@ impl Host {
                 let (project, area) = library
                     .project()
                     .zip(library.workspace())
-                    .context("找不到新工作区")?;
+                    .context(t("New workspace not found", "找不到新工作区"))?;
                 return Ok(commands::workspace_value(project, area));
             }
             Change::SelectWorkspace(p, w) => self.store.select_workspace(p, w)?,
@@ -175,7 +184,7 @@ impl Host {
                 self.store.edit_workspace(&id, name, checkout)?
             }
             Change::DeleteWorkspace(id) => return self.delete_workspace(&id),
-            _ => unreachable!("仅处理工作区变更"),
+            _ => unreachable!("{}", t("only workspace mutations are handled", "仅处理工作区变更")),
         }
         Ok(json!({"applied":true}))
     }
@@ -247,12 +256,16 @@ impl Host {
         };
         ensure!(
             !activate,
-            ErrorCode::Unsupported.message("此命令需要打开 yi-code 窗口")
+            ErrorCode::Unsupported.message(t(
+                "This command requires opening the yi-code window",
+                "此命令需要打开 yi-code 窗口"
+            ))
         );
         let agent = Agent::from(agent);
         ensure!(
             self.settings.providers.enabled(agent),
-            ErrorCode::ProviderUnavailable.message("供应商当前不可用")
+            ErrorCode::ProviderUnavailable
+                .message(t("Provider is currently unavailable", "供应商当前不可用"))
         );
         let configs = cli::collect_configs(model, effort, speed, permission, configs);
         if sender.is_some() {
@@ -260,7 +273,10 @@ impl Host {
                 !configs
                     .iter()
                     .any(|p| crate::session_config::is_permission_key(&p.key)),
-                "切换权限模式由用户在应用或普通终端中执行"
+                t(
+                    "Switching permission mode must be performed by the user in the app or a regular terminal",
+                    "切换权限模式由用户在应用或普通终端中执行"
+                )
             );
         }
         let source = sender.map(|id| {
@@ -297,7 +313,7 @@ impl Host {
             .store
             .library
             .session_workspace(&slug)
-            .context("找不到新建的会话")?
+            .context(t("Newly created session not found", "找不到新建的会话"))?
             .2;
         commands::finish_creation(&mut receipt, task);
         if let Err(error) = self.connect(&slug) {
@@ -329,7 +345,10 @@ impl Host {
             }
             let error = match self.rollback(slug) {
                 Ok(()) => error,
-                Err(cleanup) => error.context(format!("清理新会话失败：{cleanup:#}")),
+                Err(cleanup) => error.context(crate::tf!(
+                    "Failed to clean up new session: {cleanup:#}",
+                    "清理新会话失败：{cleanup:#}"
+                )),
             };
             let _ = job.reply.send(Err(error));
         } else if chat.core.phase != Phase::Offline {
@@ -381,12 +400,15 @@ impl Host {
             commands::resolve_session(&self.store.library, id, |task| self.provider_id(task))?;
         ensure!(
             !self.available(&slug)?.is_group_member(),
-            "群成员会话请通过 group 命令访问"
+            t(
+                "Please access group member sessions using the group command",
+                "群成员会话请通过 group 命令访问"
+            )
         );
         let chat = self
             .chats
             .get_mut(&slug)
-            .context(ErrorCode::Conflict.message("请先连接会话"))?;
+            .context(ErrorCode::Conflict.message(t("Please connect the session first", "请先连接会话")))?;
         chat.prepare_config(options, sender)?;
         Ok(slug)
     }
@@ -394,9 +416,13 @@ impl Host {
     fn session(&mut self, action: Action, sender: Option<&str>) -> Result<Value> {
         let id = match &action {
             Action::BatchClose { batch } => {
-                return self
-                    .queues
-                    .close_batch(sender.context("收批需要 yi-code 托管会话身份")?, batch);
+                return self.queues.close_batch(
+                    sender.context(t(
+                        "Closing a batch requires a yi-code managed session identity",
+                        "收批需要 yi-code 托管会话身份",
+                    ))?,
+                    batch,
+                );
             }
             Action::List { .. } => {
                 return commands::list(&self.store.library, action, |task| self.info(task));
@@ -417,7 +443,10 @@ impl Host {
             | Action::Resume { id }
             | Action::Dequeue { id, .. }
             | Action::MoveToFront { id, .. } => id,
-            _ => bail!(ErrorCode::Unsupported.message("此命令需要打开 yi-code 窗口")),
+            _ => bail!(ErrorCode::Unsupported.message(t(
+                "This command requires opening the yi-code window",
+                "此命令需要打开 yi-code 窗口"
+            ))),
         };
         let slug =
             commands::resolve_session(&self.store.library, id, |task| self.provider_id(task))?;
@@ -425,8 +454,14 @@ impl Host {
             .store
             .library
             .session_workspace(&slug)
-            .context("找不到会话")?;
-        ensure!(!task.is_group_member(), "群成员会话请通过 group 命令访问");
+            .context(t("Session not found", "找不到会话"))?;
+        ensure!(
+            !task.is_group_member(),
+            t(
+                "Please access group member sessions using the group command",
+                "群成员会话请通过 group 命令访问"
+            )
+        );
         match action {
             Action::Show { .. } => {
                 let config = self.chats.get(&slug).map(|chat| chat.config.snapshot());
@@ -435,10 +470,16 @@ impl Host {
             Action::Restore { .. } => return self.restore(&slug),
             Action::Delete { confirm, .. } => return self.delete(&slug, sender, confirm),
             Action::MarkRead { .. } => {
-                ensure!(sender.is_none(), "标记会话已读由用户在应用或普通终端中执行");
+                ensure!(
+                    sender.is_none(),
+                    t(
+                        "Marking a session as read must be performed by the user in the app or a regular terminal",
+                        "标记会话已读由用户在应用或普通终端中执行"
+                    )
+                );
                 ensure!(
                     !task.archived,
-                    ErrorCode::SessionNotFound.message("会话已归档")
+                    ErrorCode::SessionNotFound.message(t("Session is archived", "会话已归档"))
                 );
                 let cleared = self
                     .chats
@@ -450,7 +491,12 @@ impl Host {
                 return HelperResult::load(&self.dir, &slug)?
                     .replies
                     .remove(&message)
-                    .with_context(|| format!("此会话中找不到消息 {message}"));
+                    .with_context(|| {
+                        crate::tf!(
+                            "Message {message} not found in this session",
+                            "此会话中找不到消息 {message}"
+                        )
+                    });
             }
             Action::Read {
                 limit,
@@ -474,7 +520,10 @@ impl Host {
                 if let Some(chat) = self.chats.get(&slug) {
                     ensure!(
                         !chat.core.phase.is_opening(),
-                        ErrorCode::HistoryLoading.message("会话正在连接或加载历史")
+                        ErrorCode::HistoryLoading.message(t(
+                            "Session is connecting or loading history",
+                            "会话正在连接或加载历史"
+                        ))
                     );
                     return Ok(Value::Array(chat.search_messages(
                         limit,
@@ -491,10 +540,12 @@ impl Host {
                     search.as_deref(),
                 )
                 .context(if task.archived {
-                    ErrorCode::SessionNotFound.message("会话已归档")
+                    ErrorCode::SessionNotFound.message(t("Session is archived", "会话已归档"))
                 } else {
-                    ErrorCode::HistoryNotLoaded
-                        .message("会话历史尚未加载且无本地缓存，请先执行 session connect")
+                    ErrorCode::HistoryNotLoaded.message(t(
+                        "Session history is not loaded yet and has no local cache; please run `session connect` first",
+                        "会话历史尚未加载且无本地缓存，请先执行 session connect",
+                    ))
                 });
             }
             _ => {}
@@ -504,7 +555,10 @@ impl Host {
         let chat = self.chats.get(&slug);
         ensure!(
             !chat.is_some_and(|chat| chat.config_job.is_some()),
-            ErrorCode::Conflict.message("会话正在配置中")
+            ErrorCode::Conflict.message(t(
+                "Session is currently being configured",
+                "会话正在配置中"
+            ))
         );
         match action {
             Action::Wait { message, .. } => {
@@ -535,7 +589,10 @@ impl Host {
                     callback.resume = !chat.core.phase.is_running();
                 }
                 let empty = self.queues.get(&slug).is_none();
-                ensure!(!draft || empty, "该临时会话已有待发任务");
+                ensure!(
+                    !draft || empty,
+                    t("This draft session already has a pending task", "该临时会话已有待发任务")
+                );
                 let (message, mut receipt) =
                     self.queues.dispatch(&slug, text, attachments, callback)?;
                 if draft && let Err(error) = self.store.commit_draft(&slug, None) {
@@ -569,7 +626,9 @@ impl Host {
             Action::Steer { message, turn, .. } => {
                 self.chats
                     .get_mut(&slug)
-                    .context(ErrorCode::Conflict.message("会话尚未连接"))?
+                    .context(
+                        ErrorCode::Conflict.message(t("Session is not connected yet", "会话尚未连接")),
+                    )?
                     .steer(&slug, &mut self.queues, message, turn)?;
                 Ok(json!({"message_id":message,"accepted":true}))
             }
@@ -578,19 +637,17 @@ impl Host {
                 Ok(json!({"accepted":true}))
             }
             Action::Cancel { message, .. } => {
-                let chat = self
-                    .chats
-                    .get_mut(&slug)
-                    .context(ErrorCode::Conflict.message("会话尚未连接"))?;
+                let chat = self.chats.get_mut(&slug).context(
+                    ErrorCode::Conflict.message(t("Session is not connected yet", "会话尚未连接")),
+                )?;
                 chat.core.check_cancel(message)?;
                 chat.cancel()?;
                 Ok(json!({"accepted":true}))
             }
             Action::Approve { .. } | Action::Answer { .. } => {
-                let chat = self
-                    .chats
-                    .get_mut(&slug)
-                    .context(ErrorCode::Conflict.message("会话尚未连接"))?;
+                let chat = self.chats.get_mut(&slug).context(
+                    ErrorCode::Conflict.message(t("Session is not connected yet", "会话尚未连接")),
+                )?;
                 commands::respond(&mut chat.core, sender, action)
             }
             Action::Resume { .. } => {

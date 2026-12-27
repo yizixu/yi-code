@@ -42,12 +42,12 @@ impl SideTab {
 
     fn name(self) -> &'static str {
         match self {
-            Self::Terminal => "终端",
-            Self::Review => "审查",
-            Self::Files => "文件",
-            Self::SideChat => "协作",
-            Self::Browser => "浏览器",
-            Self::Insights => "质量",
+            Self::Terminal => t("Terminal", "终端"),
+            Self::Review => t("Review", "审查"),
+            Self::Files => t("Files", "文件"),
+            Self::SideChat => t("Collaboration", "协作"),
+            Self::Browser => t("Browser", "浏览器"),
+            Self::Insights => t("Insights", "质量"),
         }
     }
 
@@ -158,8 +158,8 @@ impl Workspace {
             .rounded(px(10.))
             .disabled(!ready)
             .when(ready, |b| b.cursor_pointer())
-            .accessibility_label("额度查询")
-            .tooltip("额度查询")
+            .accessibility_label(t("Quota", "额度查询"))
+            .tooltip(t("Quota", "额度查询"))
             .child(
                 div()
                     .flex()
@@ -244,27 +244,42 @@ impl Workspace {
                 }
             };
 
+            let name = tab.name();
+            let shortcut = tab.shortcut_hint();
             let tip = if !can_open {
                 if tab == SideTab::Review && self.view.work_dir.is_some() {
-                    format!("{} · 当前目录不是 Git 仓库", tab.name())
+                    tf!(
+                        "{name} · Not a Git repository",
+                        "{name} · 当前目录不是 Git 仓库"
+                    )
                 } else {
-                    format!("{} · 仅在项目工作区可用", tab.name())
+                    tf!(
+                        "{name} · Available in project workspaces only",
+                        "{name} · 仅在项目工作区可用"
+                    )
                 }
             } else {
                 match tab {
                     SideTab::Review if changes > 0 => {
-                        format!(
-                            "{}（{}）· {changes} 处变更",
-                            tab.name(),
-                            tab.shortcut_hint()
+                        if is_zh() {
+                            format!("{name}（{shortcut}）· {changes} 处变更")
+                        } else {
+                            let noun = if changes == 1 { "change" } else { "changes" };
+                            format!("{name} ({shortcut}) · {changes} {noun}")
+                        }
+                    }
+                    SideTab::SideChat if count > 0 => {
+                        let active_count = count - pending;
+                        tf!(
+                            "Collaboration (Ctrl+4) · {active_count} running, {pending} pending",
+                            "协作（Ctrl+4）· {active_count} 个进行中，{pending} 个待处理"
                         )
                     }
-                    SideTab::SideChat if count > 0 => format!(
-                        "协作（Ctrl+4）· {} 个进行中，{pending} 个待处理",
-                        count - pending
-                    ),
-                    SideTab::SideChat if unread => "协作（Ctrl+4）· 有未读结果".into(),
-                    _ => format!("{}（{}）", tab.name(), tab.shortcut_hint()),
+                    SideTab::SideChat if unread => {
+                        t("Collaboration (Ctrl+4) · Unread results", "协作（Ctrl+4）· 有未读结果")
+                            .into()
+                    }
+                    _ => tf!("{name} ({shortcut})", "{name}（{shortcut}）"),
                 }
             };
 
@@ -437,14 +452,14 @@ pub(super) fn render_panel_expand_button(
     cx: &App,
 ) -> Button {
     let label = if expanded {
-        "退出铺满"
+        t("Exit Full Width", "退出铺满")
     } else {
-        "铺满应用宽度"
+        t("Expand to Full Width", "铺满应用宽度")
     };
     let tip = if expanded {
-        "退出铺满（Ctrl+Shift+M）"
+        t("Exit Full Width (Ctrl+Shift+M)", "退出铺满（Ctrl+Shift+M）")
     } else {
-        "铺满应用宽度（Ctrl+Shift+M）"
+        t("Expand to Full Width (Ctrl+Shift+M)", "铺满应用宽度（Ctrl+Shift+M）")
     };
     let icon_size = if size >= 30. { 15. } else { 14. };
     Button::new(id)

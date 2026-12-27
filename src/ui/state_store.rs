@@ -7,6 +7,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
 };
+use yi_session::i18n::t;
 
 const FILE_NAME: &str = "ui_state.json";
 const MIN_WINDOW_WIDTH: f32 = 880.;
@@ -259,7 +260,8 @@ impl UiState {
         serde_json::to_writer_pretty(file.as_file_mut(), self)?;
         file.write_all(b"\n")?;
         file.as_file().sync_all()?;
-        file.persist(&path).context("无法写入界面状态")?;
+        file.persist(&path)
+            .context(t("Failed to write UI state", "无法写入界面状态"))?;
         Ok(())
     }
 

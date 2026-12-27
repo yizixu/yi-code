@@ -1,5 +1,6 @@
 use anyhow::{Result, bail};
 use std::path::PathBuf;
+use yi_session::i18n::t;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
@@ -54,7 +55,7 @@ pub fn resolve_from(
     if let Some(first) = available.first() {
         return Ok(first.clone());
     }
-    bail!("未在本机找到可用的终端程序")
+    bail!(t("No supported terminal shell found on this machine", "未在本机找到可用的终端程序"))
 }
 
 pub fn resolve(preferred: TerminalShell) -> Result<DetectedShell> {
@@ -68,7 +69,7 @@ pub fn resolve(preferred: TerminalShell) -> Result<DetectedShell> {
             return Ok(DetectedShell::from_kind(kind, path));
         }
     }
-    bail!("未在本机找到可用的终端程序")
+    bail!(t("No supported terminal shell found on this machine", "未在本机找到可用的终端程序"))
 }
 
 #[cfg(all(test, windows))]

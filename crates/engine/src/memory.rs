@@ -1,3 +1,4 @@
+use crate::i18n::{is_zh, t};
 use anyhow::{Context, Result, bail, ensure};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
@@ -61,8 +62,17 @@ impl MemoryDoc {
             self.entries.iter().enumerate().filter(|(_, entry)| {
                 entry.content == snapshot.content && entry.date == snapshot.date
             });
-        let (position, _) = matches.next().context("该条记忆已变更，请刷新后重试")?;
-        ensure!(matches.next().is_none(), "存在多条相同的记忆，请刷新后重试");
+        let (position, _) = matches.next().context(t(
+            "This memory entry has changed; please refresh and try again",
+            "该条记忆已变更，请刷新后重试",
+        ))?;
+        ensure!(
+            matches.next().is_none(),
+            t(
+                "Multiple identical memory entries exist; please refresh and try again",
+                "存在多条相同的记忆，请刷新后重试"
+            )
+        );
         Ok(position)
     }
 }
@@ -90,8 +100,11 @@ impl MemoryEntryTarget<'_> {
             Self::Index(index) => {
                 ensure!(
                     index >= 1 && index <= doc.entries.len(),
-                    "记忆序号超出范围（共 {} 条）",
-                    doc.entries.len()
+                    crate::tf!(
+                        "Memory index out of range ({} total)",
+                        "记忆序号超出范围（共 {} 条）",
+                        doc.entries.len()
+                    )
                 );
                 Ok(index - 1)
             }
@@ -114,12 +127,12 @@ pub enum HistoryAction {
 impl HistoryAction {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Add => "新增",
-            Self::Update => "修改",
-            Self::Delete => "删除",
-            Self::Restore => "恢复",
-            Self::MoveOut => "移出",
-            Self::MoveIn => "移入",
+            Self::Add => t("Add", "新增"),
+            Self::Update => t("Edit", "修改"),
+            Self::Delete => t("Delete", "删除"),
+            Self::Restore => t("Restore", "恢复"),
+            Self::MoveOut => t("Move Out", "移出"),
+            Self::MoveIn => t("Move In", "移入"),
         }
     }
 }
@@ -226,7 +239,7 @@ impl MemoryStore {
             let markdown = format_memory_markdown(&[]);
             stage_memory_file(&path, markdown.as_bytes())?
                 .persist_noclobber(&path)
-                .context("无法初始化 MEMORY.md")?;
+                .context(t("Failed to initialize MEMORY.md", "无法初始化 MEMORY.md"))?;
         }
         Ok(path)
     }
@@ -324,7 +337,10 @@ impl MemoryStore {
             !doc.entries.iter().enumerate().any(|(index, entry)| {
                 index != position && entry.content.eq_ignore_ascii_case(&normalized)
             }),
-            "已存在相同内容的记忆"
+            t(
+                "A memory entry with the same content already exists",
+                "已存在相同内容的记忆"
+            )
         );
         let slot = &mut doc.entries[position];
         let before = std::mem::replace(&mut slot.content, normalized.clone());
@@ -378,7 +394,13 @@ impl MemoryStore {
         source: HistorySource,
         actor: &str,
     ) -> Result<MemoryEntry> {
-        ensure!(from != to, "目标记忆与当前位置相同");
+        ensure!(
+            from != to,
+            t(
+                "Target memory scope is the same as the current scope",
+                "目标记忆与当前位置相同"
+            )
+        );
         let _lock = self.lock()?;
         let mut src_doc = self.read_doc(from)?;
         let position = target.into().position(&src_doc)?;
@@ -447,8 +469,11 @@ impl MemoryStore {
         let from = target.into().position(&doc)?;
         ensure!(
             to_index < doc.entries.len(),
-            "目标位置超出范围（共 {} 条）",
-            doc.entries.len()
+            crate::tf!(
+                "Target position out of range ({} total)",
+                "目标位置超出范围（共 {} 条）",
+                doc.entries.len()
+            )
         );
         if from == to_index {
             return Ok(());
@@ -460,7 +485,10 @@ impl MemoryStore {
         let contents = read_memory_file(&doc.file_path)?;
         ensure!(
             contents.as_deref().unwrap_or_default() == doc.raw_markdown,
-            "MEMORY.md 已被外部修改，请刷新后重试"
+            t(
+                "MEMORY.md was modified externally; please refresh and try again",
+                "MEMORY.md 已被外部修改，请刷新后重试"
+            )
         );
         let body = self.stage_write(&doc.scope, MemoryFile::Markdown, contents, &markdown)?;
         self.commit(vec![body])
@@ -477,7 +505,7 @@ impl MemoryStore {
         let position = history
             .iter()
             .position(|item| item.id == history_id)
-            .context("找不到对应的历史记录")?;
+            .context(t("Matching history entry not found", "找不到对应的历史记录"))?;
         let item = &history[position];
         let mut doc = self.read_doc(scope)?;
         if item.action == HistoryAction::Update {
@@ -487,7 +515,10 @@ impl MemoryStore {
             HistoryAction::Delete | HistoryAction::MoveOut => item.before.as_deref(),
             _ => item.after.as_deref(),
         }
-        .context("该历史记录没有可恢复的文本内容")?;
+        .context(t(
+            "This history entry has no restorable text content",
+            "该历史记录没有可恢复的文本内容",
+        ))?;
 
         let normalized = normalize_memory_content(text)?;
         if let Some(existing) = doc
@@ -527,8 +558,14 @@ impl MemoryStore {
         newer: &[MemoryHistoryItem],
         actor: &str,
     ) -> Result<MemoryEntry> {
-        let before = item.before.as_deref().context("修改记录缺少原内容")?;
-        let after = item.after.as_deref().context("修改记录缺少修改后内容")?;
+        let before = item.before.as_deref().context(t(
+            "Edit history entry is missing original content",
+            "修改记录缺少原内容",
+        ))?;
+        let after = item.after.as_deref().context(t(
+            "Edit history entry is missing updated content",
+            "修改记录缺少修改后内容",
+        ))?;
         let mut previous_versions = vec![before];
         let mut content = after;
         // 历史按时间倒序读取，逐条向前追踪这条记忆的内容及尚未撤回的修改。
@@ -554,20 +591,30 @@ impl MemoryStore {
                     previous_versions.pop();
                     content = to;
                 }
-                _ => bail!("修改后的记忆已发生其他变更，无法撤回这次修改"),
+                _ => bail!(t(
+                    "The edited memory entry has other subsequent changes and cannot be undone",
+                    "修改后的记忆已发生其他变更，无法撤回这次修改"
+                )),
             }
         }
         ensure!(
             previous_versions.len() <= 1,
-            "该条记忆还有后续修改，请先撤回较新的修改"
+            t(
+                "This memory entry has newer edits; undo the newer edits first",
+                "该条记忆还有后续修改，请先撤回较新的修改"
+            )
         );
         let mut matches = doc.entries.iter().filter(|entry| entry.content == content);
-        let current = matches
-            .next()
-            .context("该条记忆已变更或移出，无法撤回这次修改")?;
+        let current = matches.next().context(t(
+            "This memory entry has changed or been moved out; cannot undo this edit",
+            "该条记忆已变更或移出，无法撤回这次修改",
+        ))?;
         ensure!(
             matches.next().is_none(),
-            "存在多条相同内容的记忆，无法撤回这次修改"
+            t(
+                "Multiple memory entries share this content; cannot undo this edit",
+                "存在多条相同内容的记忆，无法撤回这次修改"
+            )
         );
         if previous_versions.is_empty() {
             return Ok(current.clone());
@@ -577,7 +624,10 @@ impl MemoryStore {
             !doc.entries.iter().any(|entry| {
                 entry.index != current.index && entry.content.eq_ignore_ascii_case(before)
             }),
-            "原内容已存在，无法撤回这次修改"
+            t(
+                "Original content already exists; cannot undo this edit",
+                "原内容已存在，无法撤回这次修改"
+            )
         );
         doc.entries[position].content = normalize_memory_content(before)?;
         self.save(
@@ -607,15 +657,17 @@ impl MemoryStore {
     }
 
     fn lock(&self) -> Result<File> {
-        fs::create_dir_all(&self.root).context("无法创建记忆目录")?;
+        fs::create_dir_all(&self.root)
+            .context(t("Failed to create memory directory", "无法创建记忆目录"))?;
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .open(self.root.join("memory.lock"))
-            .context("无法打开记忆锁文件")?;
-        fs2::FileExt::lock_exclusive(&lock).context("无法锁定记忆目录")?;
+            .context(t("Failed to open memory lock file", "无法打开记忆锁文件"))?;
+        fs2::FileExt::lock_exclusive(&lock)
+            .context(t("Failed to lock memory directory", "无法锁定记忆目录"))?;
         self.recover_transaction()?;
         Ok(lock)
     }
@@ -636,12 +688,18 @@ impl MemoryStore {
         };
         ensure!(
             lines <= MAX_MEMORY_LINES || reducing,
-            "记忆将达到 {lines} 行，上限为 {MAX_MEMORY_LINES} 行，请先精简记忆"
+            crate::tf!(
+                "Memory would reach {lines} lines (limit is {MAX_MEMORY_LINES} lines); please trim memory first",
+                "记忆将达到 {lines} 行，上限为 {MAX_MEMORY_LINES} 行，请先精简记忆"
+            )
         );
         let contents = read_memory_file(&doc.file_path)?;
         ensure!(
             contents.as_deref().unwrap_or_default() == doc.raw_markdown,
-            "MEMORY.md 已被外部修改，请刷新后重试"
+            t(
+                "MEMORY.md was modified externally; please refresh and try again",
+                "MEMORY.md 已被外部修改，请刷新后重试"
+            )
         );
         self.stage_write(&doc.scope, MemoryFile::Markdown, contents, &markdown)
     }
@@ -656,7 +714,10 @@ impl MemoryStore {
         if !updated.is_empty() && !updated.ends_with('\n') {
             updated.push('\n');
         }
-        updated.push_str(&serde_json::to_string(&item).context("无法序列化记忆历史")?);
+        updated.push_str(&serde_json::to_string(&item).context(t(
+            "Failed to serialize memory history",
+            "无法序列化记忆历史",
+        ))?);
         updated.push('\n');
         self.stage_write(scope, MemoryFile::History, contents, &updated)
     }
@@ -670,10 +731,13 @@ impl MemoryStore {
     ) -> Result<PendingMemoryWrite> {
         let path = self.scope_dir(scope).join(file.name());
         if contents.is_some() {
-            OpenOptions::new()
-                .write(true)
-                .open(&path)
-                .with_context(|| format!("记忆文件不可写 {}", path.display()))?;
+            OpenOptions::new().write(true).open(&path).with_context(|| {
+                crate::tf!(
+                    "Memory file is not writable: {}",
+                    "记忆文件不可写 {}",
+                    path.display()
+                )
+            })?;
         }
         Ok(PendingMemoryWrite {
             backup: MemoryFileBackup {
@@ -692,10 +756,16 @@ impl MemoryStore {
     fn commit(&self, writes: Vec<PendingMemoryWrite>) -> Result<()> {
         let journal = self.transaction_path();
         let backups: Vec<_> = writes.iter().map(|write| &write.backup).collect();
-        let contents = serde_json::to_vec(&backups).context("无法序列化记忆回滚记录")?;
+        let contents = serde_json::to_vec(&backups).context(t(
+            "Failed to serialize memory rollback journal",
+            "无法序列化记忆回滚记录",
+        ))?;
         stage_memory_file(&journal, &contents)?
             .persist_noclobber(&journal)
-            .context("无法保存记忆回滚记录")?;
+            .context(t(
+                "Failed to save memory rollback journal",
+                "无法保存记忆回滚记录",
+            ))?;
 
         // 保留回滚记录直到所有文件替换完成。进程中断后，下次加锁会恢复旧内容。
         let result = (|| {
@@ -705,13 +775,17 @@ impl MemoryStore {
                     .join(write.backup.file.name());
                 replace_memory_file(write.temp, &path)?;
             }
-            fs::remove_file(&journal).context("无法提交记忆事务")
+            fs::remove_file(&journal).context(t(
+                "Failed to commit memory transaction",
+                "无法提交记忆事务",
+            ))
         })();
         if let Err(error) = result {
             if let Err(recovery) = self.recover_transaction() {
-                return Err(
-                    error.context(format!("回滚记忆事务失败，下次访问将重试：{recovery:#}"))
-                );
+                return Err(error.context(crate::tf!(
+                    "Failed to roll back memory transaction; will retry on next access: {recovery:#}",
+                    "回滚记忆事务失败，下次访问将重试：{recovery:#}"
+                )));
             }
             return Err(error);
         }
@@ -723,8 +797,10 @@ impl MemoryStore {
         let Some(contents) = read_memory_file(&journal)? else {
             return Ok(());
         };
-        let backups: Vec<MemoryFileBackup> =
-            serde_json::from_str(&contents).context("无法读取记忆回滚记录")?;
+        let backups: Vec<MemoryFileBackup> = serde_json::from_str(&contents).context(t(
+            "Failed to read memory rollback journal",
+            "无法读取记忆回滚记录",
+        ))?;
         for backup in backups.into_iter().rev() {
             let path = self.scope_dir(&backup.scope).join(backup.file.name());
             if read_memory_file(&path)? == backup.contents {
@@ -733,11 +809,19 @@ impl MemoryStore {
             if let Some(original) = backup.contents {
                 replace_memory_file(stage_memory_file(&path, original.as_bytes())?, &path)?;
             } else {
-                fs::remove_file(&path)
-                    .with_context(|| format!("无法回滚新建记忆文件 {}", path.display()))?;
+                fs::remove_file(&path).with_context(|| {
+                    crate::tf!(
+                        "Failed to roll back new memory file {}",
+                        "无法回滚新建记忆文件 {}",
+                        path.display()
+                    )
+                })?;
             }
         }
-        fs::remove_file(&journal).context("无法清除记忆回滚记录")
+        fs::remove_file(&journal).context(t(
+            "Failed to clear memory rollback journal",
+            "无法清除记忆回滚记录",
+        ))
     }
 }
 
@@ -745,12 +829,21 @@ fn read_memory_file(path: &Path) -> Result<Option<String>> {
     match fs::read_to_string(path) {
         Ok(contents) => Ok(Some(contents)),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error).with_context(|| format!("无法读取记忆文件 {}", path.display())),
+        Err(error) => Err(error).with_context(|| {
+            crate::tf!(
+                "Failed to read memory file {}",
+                "无法读取记忆文件 {}",
+                path.display()
+            )
+        }),
     }
 }
 
 fn stage_memory_file(path: &Path, contents: &[u8]) -> Result<NamedTempFile> {
-    let parent = path.parent().context("记忆文件路径缺少父目录")?;
+    let parent = path.parent().context(t(
+        "Memory file path is missing a parent directory",
+        "记忆文件路径缺少父目录",
+    ))?;
     let stage = || -> std::io::Result<NamedTempFile> {
         fs::create_dir_all(parent)?;
         let mut temp = NamedTempFile::new_in(parent)?;
@@ -758,12 +851,23 @@ fn stage_memory_file(path: &Path, contents: &[u8]) -> Result<NamedTempFile> {
         temp.as_file().sync_all()?;
         Ok(temp)
     };
-    stage().with_context(|| format!("无法暂存记忆文件 {}", path.display()))
+    stage().with_context(|| {
+        crate::tf!(
+            "Failed to stage memory file {}",
+            "无法暂存记忆文件 {}",
+            path.display()
+        )
+    })
 }
 
 fn replace_memory_file(temp: NamedTempFile, path: &Path) -> Result<()> {
-    temp.persist(path)
-        .with_context(|| format!("无法替换记忆文件 {}", path.display()))?;
+    temp.persist(path).with_context(|| {
+        crate::tf!(
+            "Failed to replace memory file {}",
+            "无法替换记忆文件 {}",
+            path.display()
+        )
+    })?;
     Ok(())
 }
 
@@ -822,10 +926,11 @@ fn build_memory_prompt_section(
     bot: Option<BotPromptContext<'_>>,
 ) -> String {
     let mut out = String::new();
-    out.push_str("[记忆系统]\n");
+    out.push_str(t("[Memory System]\n", "[记忆系统]\n"));
 
     if !global_doc.entries.is_empty() {
-        out.push_str(&format!(
+        out.push_str(&crate::tf!(
+            "Global memory (target=global, {} entries / {}/{} lines):\n",
             "全局记忆（target=global，{} 条 / {}/{} 行）：\n",
             global_doc.entries.len(),
             global_doc.line_count,
@@ -835,12 +940,16 @@ fn build_memory_prompt_section(
             out.push_str(&format_entry_for_prompt(entry));
         }
     } else {
-        out.push_str("全局记忆（target=global）：暂无条目。\n");
+        out.push_str(t(
+            "Global memory (target=global): no entries yet.\n",
+            "全局记忆（target=global）：暂无条目。\n",
+        ));
     }
 
     if let Some(project) = &project {
         if !project.doc.entries.is_empty() {
-            out.push_str(&format!(
+            out.push_str(&crate::tf!(
+                "\nCurrent project memory (target=project / project:{}, project: {}, {} entries / {}/{} lines):\n",
                 "\n当前项目记忆（target=project / project:{}，项目：{}，{} 条 / {}/{} 行）：\n",
                 project.key,
                 project.name,
@@ -852,16 +961,19 @@ fn build_memory_prompt_section(
                 out.push_str(&format_entry_for_prompt(entry));
             }
         } else {
-            out.push_str(&format!(
+            out.push_str(&crate::tf!(
+                "\nCurrent project memory (target=project / project:{}, project: {}): no entries yet.\n",
                 "\n当前项目记忆（target=project / project:{}，项目：{}）：暂无条目。\n",
-                project.key, project.name
+                project.key,
+                project.name
             ));
         }
     }
 
     if let Some(bot) = &bot {
         if !bot.doc.entries.is_empty() {
-            out.push_str(&format!(
+            out.push_str(&crate::tf!(
+                "\nCurrent Bot memory (target=self / {}, name: {}, {} entries / {}/{} lines):\n",
                 "\n当前 Bot 对话记忆（target=self / {}，名称：{}，{} 条 / {}/{} 行）：\n",
                 bot.id,
                 bot.name,
@@ -873,19 +985,30 @@ fn build_memory_prompt_section(
                 out.push_str(&format_entry_for_prompt(entry));
             }
         } else {
-            out.push_str(&format!(
+            out.push_str(&crate::tf!(
+                "\nCurrent Bot memory (target=self / {}, name: {}): no entries yet.\n",
                 "\n当前 Bot 对话记忆（target=self / {}，名称：{}）：暂无条目。\n",
-                bot.id, bot.name
+                bot.id,
+                bot.name
             ));
         }
     }
 
-    out.push_str("\n按归属维护长期记忆，每份上限 200 行。跨项目偏好与环境用 global。");
+    out.push_str(t(
+        "\nMaintain long-term memory by scope (up to 200 lines each). Use global for cross-project preferences and environment.",
+        "\n按归属维护长期记忆，每份上限 200 行。跨项目偏好与环境用 global。",
+    ));
     if project.is_some() {
-        out.push_str("当前项目规范和决策用 project。");
+        out.push_str(t(
+            " Use project for current project conventions and decisions.",
+            "当前项目规范和决策用 project。",
+        ));
     }
     if bot.is_some() {
-        out.push_str("当前 Bot 的职责和专属偏好用 self。");
+        out.push_str(t(
+            " Use self for this Bot's role and dedicated preferences.",
+            "当前 Bot 的职责和专属偏好用 self。",
+        ));
     }
     out
 }
@@ -905,14 +1028,22 @@ pub fn format_date_cn(iso: Option<&str>) -> String {
     if let Ok(date) = chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d") {
         let today = Local::now().date_naive();
         if date.format("%Y").to_string() == today.format("%Y").to_string() {
-            return format!("{}月{}日", date.format("%-m"), date.format("%-d"));
+            return if is_zh() {
+                format!("{}月{}日", date.format("%-m"), date.format("%-d"))
+            } else {
+                date.format("%b %-d").to_string()
+            };
         }
-        return format!(
-            "{}年{}月{}日",
-            date.format("%Y"),
-            date.format("%-m"),
-            date.format("%-d")
-        );
+        return if is_zh() {
+            format!(
+                "{}年{}月{}日",
+                date.format("%Y"),
+                date.format("%-m"),
+                date.format("%-d")
+            )
+        } else {
+            date.format("%b %-d, %Y").to_string()
+        };
     }
     raw.to_owned()
 }
@@ -937,10 +1068,16 @@ fn normalize_memory_content(content: &str) -> Result<String> {
         .collect();
     let joined = lines.join(" ");
     let trimmed = joined.trim();
-    ensure!(!trimmed.is_empty(), "记忆内容不能为空");
+    ensure!(
+        !trimmed.is_empty(),
+        t("Memory content cannot be empty", "记忆内容不能为空")
+    );
     ensure!(
         trimmed.chars().count() <= 2000,
-        "单条记忆内容不能超过 2000 个字符"
+        t(
+            "A single memory entry cannot exceed 2000 characters",
+            "单条记忆内容不能超过 2000 个字符"
+        )
     );
     Ok(trimmed.to_owned())
 }
@@ -1306,7 +1443,10 @@ mod tests {
         let blocked = deny_file_replacement(&history_path);
         let assert_unchanged = |result: Result<MemoryEntry>| {
             let error = result.unwrap_err();
-            assert!(error.to_string().contains("无法替换记忆文件"), "{error:#}");
+            assert!(
+                error.to_string().contains("Failed to replace memory file"),
+                "{error:#}"
+            );
             assert_eq!(store.load(&scope).unwrap(), before_doc);
             assert_eq!(fs::read(&history_path).unwrap(), before_history);
             assert!(!store.transaction_path().exists());
@@ -1479,7 +1619,12 @@ mod tests {
             store.restore_from_history(&to, deleted, "测试"),
             store.move_entry(&from, 1, &to, manual, "测试"),
         ] {
-            assert!(result.unwrap_err().to_string().contains("上限为 200 行"));
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("limit is 200 lines")
+            );
         }
         store.add(&to, "上限内可编辑", manual, "测试").unwrap();
         assert_eq!(store.load(&to).unwrap(), before_to);

@@ -5,6 +5,7 @@ use crate::pi_models::{
 use gpui::assets::IconName;
 use gpui::component::checkbox::Checkbox;
 use serde_json::Value;
+use yi_session::{i18n::t, tf};
 
 #[derive(Default)]
 pub(super) struct PiRelaysState {
@@ -130,14 +131,18 @@ impl Workspace {
         let original_name = existing.map(|p| p.name.clone());
 
         let name_input = cx.new(|cx| {
-            let mut input = InputState::new(w, cx).placeholder("例如：cpa、new-api、deepseek");
+            let mut input = InputState::new(w, cx)
+                .placeholder(t("e.g. cpa, new-api, deepseek", "例如：cpa、new-api、deepseek"));
             if !initial_name.is_empty() {
                 input.set_value(initial_name, w, cx);
             }
             input
         });
         let base_url_input = cx.new(|cx| {
-            let mut input = InputState::new(w, cx).placeholder("例如：https://api.example.com/v1");
+            let mut input = InputState::new(w, cx).placeholder(t(
+                "e.g. https://api.example.com/v1",
+                "例如：https://api.example.com/v1",
+            ));
             if !initial_url.is_empty() {
                 input.set_value(initial_url, w, cx);
             }
@@ -145,7 +150,10 @@ impl Workspace {
         });
         let api_key_input = cx.new(|cx| {
             let mut input = InputState::new(w, cx)
-                .placeholder("sk-... 或环境变量名（如 $CPA_API_KEY）")
+                .placeholder(t(
+                    "sk-... or env var (e.g. $CPA_API_KEY)",
+                    "sk-... 或环境变量名（如 $CPA_API_KEY）",
+                ))
                 .masked(true);
             if !initial_key.is_empty() {
                 input.set_value(initial_key, w, cx);
@@ -153,10 +161,17 @@ impl Workspace {
             input
         });
         let manual_model_input = cx.new(|cx| {
-            InputState::new(w, cx).placeholder("手动输入模型 ID（多个可用逗号分隔，回车添加）")
+            InputState::new(w, cx).placeholder(t(
+                "Enter model IDs (comma-separated, Enter to add)",
+                "手动输入模型 ID（多个可用逗号分隔，回车添加）",
+            ))
         });
-        let model_filter_input =
-            cx.new(|cx| InputState::new(w, cx).placeholder("按关键词筛选拉取到的模型…"));
+        let model_filter_input = cx.new(|cx| {
+            InputState::new(w, cx).placeholder(t(
+                "Filter fetched models by keyword…",
+                "按关键词筛选拉取到的模型…",
+            ))
+        });
 
         cx.subscribe_in(&model_filter_input, w, |_, _, event: &InputEvent, _, cx| {
             if matches!(event, InputEvent::Change) {
@@ -242,7 +257,13 @@ impl Workspace {
             };
             let base_url = editor.base_url_input.read(cx).value().trim().to_owned();
             if base_url.is_empty() {
-                editor.fetch_error = Some("请先填写 Base URL 再拉取模型列表".to_owned());
+                editor.fetch_error = Some(
+                    t(
+                        "Enter a Base URL before fetching models",
+                        "请先填写 Base URL 再拉取模型列表",
+                    )
+                    .to_owned(),
+                );
                 editor.fetch_notice = None;
                 cx.notify();
                 return;
@@ -276,9 +297,16 @@ impl Workspace {
                         editor.fetched_models = models;
                         editor.fetch_error = None;
                         editor.fetch_notice = Some(if count == 0 {
-                            "服务端返回空列表，可直接在上方手动添加模型 ID。".to_owned()
+                            t(
+                                "Server returned an empty list. You can add model IDs manually above.",
+                                "服务端返回空列表，可直接在上方手动添加模型 ID。",
+                            )
+                            .to_owned()
                         } else {
-                            format!("已拉取 {count} 个可用模型，请在下方勾选要启用的模型。")
+                            tf!(
+                                "Fetched {count} available models. Select the ones to enable below.",
+                                "已拉取 {count} 个可用模型，请在下方勾选要启用的模型。"
+                            )
                         });
                     }
                     Err(error) => {
@@ -307,14 +335,21 @@ impl Workspace {
 
             if name.is_empty() {
                 if let Some(ed) = self.settings.pi_relays.editor.as_mut() {
-                    ed.save_error = Some("请填写中转站名称（例如：cpa、new-api）".to_owned());
+                    ed.save_error = Some(
+                        t(
+                            "Enter a relay name (e.g. cpa, new-api)",
+                            "请填写中转站名称（例如：cpa、new-api）",
+                        )
+                        .to_owned(),
+                    );
                 }
                 cx.notify();
                 return;
             }
             if base_url.is_empty() {
                 if let Some(ed) = self.settings.pi_relays.editor.as_mut() {
-                    ed.save_error = Some("请填写中转站 Base URL".to_owned());
+                    ed.save_error =
+                        Some(t("Enter the relay Base URL", "请填写中转站 Base URL").to_owned());
                 }
                 cx.notify();
                 return;
@@ -322,7 +357,11 @@ impl Workspace {
             if models.is_empty() {
                 if let Some(ed) = self.settings.pi_relays.editor.as_mut() {
                     ed.save_error = Some(
-                        "请至少勾选或手动添加 1 个模型，否则 Pi 不会加载此中转站。".to_owned(),
+                        t(
+                            "Select or add at least 1 model, otherwise Pi won't load this relay.",
+                            "请至少勾选或手动添加 1 个模型，否则 Pi 不会加载此中转站。",
+                        )
+                        .to_owned(),
                     );
                 }
                 cx.notify();
@@ -333,7 +372,8 @@ impl Workspace {
             });
             if duplicate {
                 if let Some(ed) = self.settings.pi_relays.editor.as_mut() {
-                    ed.save_error = Some(format!(
+                    ed.save_error = Some(tf!(
+                        "A relay named \"{name}\" already exists. Choose a different name or edit the existing one.",
                         "已存在名为「{name}」的中转站，请更换名称或直接编辑原配置。"
                     ));
                 }
@@ -361,7 +401,8 @@ impl Workspace {
                 self.settings.pi_relays.providers = providers;
                 self.settings.pi_relays.load_error = None;
                 self.settings.pi_relays.editor = None;
-                self.settings.pi_relays.notice = Some(format!(
+                self.settings.pi_relays.notice = Some(tf!(
+                    "Saved relay \"{saved_name}\" ({saved_count} models) to ~/.pi/agent/models.json.",
                     "已保存中转站「{saved_name}」（{saved_count} 个模型）并写入 ~/.pi/agent/models.json。"
                 ));
                 self.chats
@@ -385,9 +426,12 @@ impl Workspace {
     ) {
         let answer = w.prompt(
             PromptLevel::Warning,
-            &format!("删除中转站「{name}」？"),
-            Some("这将从 ~/.pi/agent/models.json 中移除该中转站及其自定义模型配置。"),
-            &["删除", "取消"],
+            &tf!("Delete relay \"{name}\"?", "删除中转站「{name}」？"),
+            Some(t(
+                "This removes the relay and its custom model configuration from ~/.pi/agent/models.json.",
+                "这将从 ~/.pi/agent/models.json 中移除该中转站及其自定义模型配置。",
+            )),
+            &[t("Delete", "删除"), t("Cancel", "取消")],
             cx,
         );
         cx.spawn(async move |this, cx| {
@@ -408,7 +452,10 @@ impl Workspace {
                         {
                             s.settings.pi_relays.editor = None;
                         }
-                        s.settings.pi_relays.notice = Some(format!("已删除中转站「{name}」。"));
+                        s.settings.pi_relays.notice = Some(tf!(
+                            "Deleted relay \"{name}\".",
+                            "已删除中转站「{name}」。"
+                        ));
                         s.chats.release_provider(&s.view.library, Agent::PiChat);
                         s.run_provider_action(Agent::PiChat, None, cx);
                     }
@@ -455,7 +502,7 @@ impl Workspace {
                                 row()
                                     .gap_2()
                                     .items_center()
-                                    .child(heading("中转站与自定义模型").text_base())
+                                    .child(heading(t("Relays & Custom Models", "中转站与自定义模型")).text_base())
                                     .when(!state.providers.is_empty(), |r| {
                                         r.child(
                                             div()
@@ -465,13 +512,16 @@ impl Workspace {
                                                 .rounded(px(6.))
                                                 .px_2()
                                                 .py_0p5()
-                                                .child(format!("{} 个", state.providers.len())),
+                                                .child(tf!("{}", "{} 个", state.providers.len())),
                                         )
                                     }),
                             )
                             .child(
                                 hint(
-                                    "兼容 OpenAI / Anthropic / Gemini，写入 ~/.pi/agent/models.json",
+                                    t(
+                                        "Compatible with OpenAI / Anthropic / Gemini, saved to ~/.pi/agent/models.json",
+                                        "兼容 OpenAI / Anthropic / Gemini，写入 ~/.pi/agent/models.json",
+                                    ),
                                     cx,
                                 )
                                 .text_xs(),
@@ -487,12 +537,20 @@ impl Workspace {
                                     .small()
                                     .rounded(px(8.))
                                     .icon(IconName::RefreshCw)
-                                    .accessibility_label("重新读取 models.json")
-                                    .tooltip(format!("重新读取 {path_display}"))
+                                    .accessibility_label(t(
+                                        "Reload models.json",
+                                        "重新读取 models.json",
+                                    ))
+                                    .tooltip(tf!("Reload {path_display}", "重新读取 {path_display}"))
                                     .on_click(cx.listener(|s, _, _, cx| {
                                         s.reload_pi_relays();
-                                        s.settings.pi_relays.notice =
-                                            Some("已重新读取 ~/.pi/agent/models.json。".to_owned());
+                                        s.settings.pi_relays.notice = Some(
+                                            t(
+                                                "Reloaded ~/.pi/agent/models.json.",
+                                                "已重新读取 ~/.pi/agent/models.json。",
+                                            )
+                                            .to_owned(),
+                                        );
                                         cx.notify();
                                     })),
                             )
@@ -502,7 +560,7 @@ impl Workspace {
                                     .small()
                                     .rounded(px(8.))
                                     .icon(IconName::Plus)
-                                    .label("添加中转站")
+                                    .label(t("Add Relay", "添加中转站"))
                                     .disabled(editing_new)
                                     .on_click(cx.listener(|s, _, w, cx| {
                                         s.open_pi_relay_editor(None, w, cx);
@@ -559,9 +617,18 @@ impl Workspace {
                     div()
                         .text_sm()
                         .font_weight(FontWeight::MEDIUM)
-                        .child("尚未配置任何自定义中转站"),
+                        .child(t("No custom relays configured yet", "尚未配置任何自定义中转站")),
                 )
-                .child(hint("添加后即可在 Pi 会话中直接切换模型", cx).text_xs())
+                .child(
+                    hint(
+                        t(
+                            "Add one to switch models directly in Pi sessions",
+                            "添加后即可在 Pi 会话中直接切换模型",
+                        ),
+                        cx,
+                    )
+                    .text_xs(),
+                )
                 .child(
                     div().pt_1().child(
                         Button::new("pi-relays-add-empty")
@@ -569,7 +636,7 @@ impl Workspace {
                             .small()
                             .rounded(px(8.))
                             .icon(IconName::Plus)
-                            .label("添加第一个中转站")
+                            .label(t("Add First Relay", "添加第一个中转站"))
                             .on_click(cx.listener(|s, _, w, cx| {
                                 s.open_pi_relay_editor(None, w, cx);
                             })),
@@ -664,7 +731,11 @@ impl Workspace {
                                         .small()
                                         .rounded(px(8.))
                                         .icon(IconName::Pencil)
-                                        .label(if is_editing { "编辑中" } else { "编辑" })
+                                        .label(if is_editing {
+                                            t("Editing", "编辑中")
+                                        } else {
+                                            t("Edit", "编辑")
+                                        })
                                         .disabled(is_editing)
                                         .on_click(cx.listener(move |s, _, w, cx| {
                                             s.open_pi_relay_editor(Some(&provider_for_edit), w, cx);
@@ -676,8 +747,12 @@ impl Workspace {
                                         .small()
                                         .rounded(px(8.))
                                         .icon(IconName::Trash)
-                                        .accessibility_label(format!("删除 {}", provider.name))
-                                        .tooltip("删除此中转站")
+                                        .accessibility_label(tf!(
+                                            "Delete {}",
+                                            "删除 {}",
+                                            provider.name
+                                        ))
+                                        .tooltip(t("Delete this relay", "删除此中转站"))
                                         .on_click(cx.listener(move |s, _, w, cx| {
                                             s.confirm_delete_pi_relay(
                                                 name_for_delete.clone(),
@@ -734,7 +809,10 @@ impl Workspace {
                                 .flex_1()
                                 .text_xs()
                                 .text_color(cx.theme().warning)
-                                .child("尚未添加模型（models 为空），Pi 暂不会加载此中转站。请点击「编辑」拉取或添加模型。"),
+                                .child(t(
+                                    "No models added yet (models is empty), so Pi won't load this relay. Click \"Edit\" to fetch or add models.",
+                                    "尚未添加模型（models 为空），Pi 暂不会加载此中转站。请点击「编辑」拉取或添加模型。",
+                                )),
                         )
                 } else {
                     row()
@@ -772,7 +850,7 @@ impl Workspace {
                                     .rounded(px(6.))
                                     .px_2()
                                     .py_0p5()
-                                    .child(format!("+{hidden_count} 个模型")),
+                                    .child(tf!("+{hidden_count} more", "+{hidden_count} 个模型")),
                             )
                         })
                 })
@@ -787,8 +865,8 @@ impl Workspace {
     ) -> Div {
         let mono = self.settings.appearance.resolved_mono_font().to_owned();
         let title = match editor.original_name.as_deref() {
-            Some(name) => format!("编辑中转站 · {name}"),
-            None => "添加中转站".to_owned(),
+            Some(name) => tf!("Edit Relay · {name}", "编辑中转站 · {name}"),
+            None => t("Add Relay", "添加中转站").to_owned(),
         };
         let filter_query = editor
             .model_filter_input
@@ -836,7 +914,7 @@ impl Workspace {
                             .xsmall()
                             .rounded(px(6.))
                             .icon(IconName::X)
-                            .accessibility_label("关闭编辑器")
+                            .accessibility_label(t("Close editor", "关闭编辑器"))
                             .on_click(cx.listener(|s, _, _, cx| s.close_pi_relay_editor(cx))),
                     ),
             )
@@ -850,11 +928,11 @@ impl Workspace {
                             .w(px(196.))
                             .flex_shrink_0()
                             .gap_1()
-                            .child(field_label("中转站名称"))
+                            .child(field_label(t("Relay Name", "中转站名称")))
                             .child(
                                 Input::new(&editor.name_input)
                                     .h(px(ACTION_HEIGHT))
-                                    .aria_label("中转站名称"),
+                                    .aria_label(t("Relay Name", "中转站名称")),
                             ),
                     )
                     .child(
@@ -878,10 +956,17 @@ impl Workspace {
                         row()
                             .justify_between()
                             .items_center()
-                            .child(field_label("接口协议"))
+                            .child(field_label(t("API Protocol", "接口协议")))
                             .when_some(editor.custom_api.as_ref(), |r, custom| {
                                 r.child(
-                                    hint(format!("当前保留自定义协议：{custom}"), cx).text_xs(),
+                                    hint(
+                                        tf!(
+                                            "Keeping custom protocol: {custom}",
+                                            "当前保留自定义协议：{custom}"
+                                        ),
+                                        cx,
+                                    )
+                                    .text_xs(),
                                 )
                             }),
                     )
@@ -930,7 +1015,10 @@ impl Workspace {
                     )
                     .child(
                         hint(
-                            "支持直接填写 Key，或填写环境变量名（如 $CPA_API_KEY / DEEPSEEK_API_KEY），将原样写入 models.json。",
+                            t(
+                                "Enter an API key directly or an env var name (e.g. $CPA_API_KEY / DEEPSEEK_API_KEY); written as-is to models.json.",
+                                "支持直接填写 Key，或填写环境变量名（如 $CPA_API_KEY / DEEPSEEK_API_KEY），将原样写入 models.json。",
+                            ),
                             cx,
                         )
                         .text_xs(),
@@ -952,12 +1040,13 @@ impl Workspace {
                                 row()
                                     .gap_2()
                                     .items_center()
-                                    .child(field_label("模型配置"))
+                                    .child(field_label(t("Models", "模型配置")))
                                     .child(
                                         div()
                                             .text_xs()
                                             .text_color(surfaces.soft)
-                                            .child(format!(
+                                            .child(tf!(
+                                                "{} selected",
                                                 "已选 {} 个",
                                                 editor.selected_models.len()
                                             )),
@@ -972,9 +1061,9 @@ impl Workspace {
                                     .loading(editor.fetching)
                                     .disabled(editor.fetching)
                                     .label(if editor.fetching {
-                                        "正在拉取…"
+                                        t("Fetching…", "正在拉取…")
                                     } else {
-                                        "从接口拉取模型"
+                                        t("Fetch Models", "从接口拉取模型")
                                     })
                                     .on_click(cx.listener(|s, _, _, cx| {
                                         s.fetch_pi_relay_models(cx);
@@ -989,7 +1078,7 @@ impl Workspace {
                                 div().flex_1().min_w_0().child(
                                     Input::new(&editor.manual_model_input)
                                         .h(px(32.))
-                                        .aria_label("手动添加模型 ID"),
+                                        .aria_label(t("Add model IDs manually", "手动添加模型 ID")),
                                 ),
                             )
                             .child(
@@ -999,7 +1088,7 @@ impl Workspace {
                                     .outline()
                                     .rounded(px(8.))
                                     .icon(IconName::Plus)
-                                    .label("添加")
+                                    .label(t("Add", "添加"))
                                     .on_click(cx.listener(|s, _, w, cx| {
                                         s.add_manual_pi_relay_models(w, cx);
                                     })),
@@ -1031,7 +1120,8 @@ impl Workspace {
                                                 .text_xs()
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(surfaces.soft)
-                                                .child(format!(
+                                                .child(tf!(
+                                                    "Enabled Models ({})",
                                                     "已启用模型（{}）",
                                                     editor.selected_models.len()
                                                 )),
@@ -1040,7 +1130,7 @@ impl Workspace {
                                             Button::new("pi-relay-clear-selected")
                                                 .ghost()
                                                 .xsmall()
-                                                .label("清空")
+                                                .label(t("Clear", "清空"))
                                                 .on_click(cx.listener(|s, _, _, cx| {
                                                     if let Some(ed) =
                                                         s.settings.pi_relays.editor.as_mut()
@@ -1108,10 +1198,11 @@ impl Workspace {
                                                                                 },
                                                                             ),
                                                                     )
-                                                                    .label("思考")
-                                                                    .tooltip(
+                                                                    .label(t("Reasoning", "思考"))
+                                                                    .tooltip(t(
+                                                                        "Mark this model as supporting reasoning/thinking levels",
                                                                         "标记该模型支持思考/推理等级",
-                                                                    )
+                                                                    ))
                                                                     .on_click(cx.listener(
                                                                         move |s, _, _, cx| {
                                                                             if let Some(ed) = s
@@ -1137,7 +1228,8 @@ impl Workspace {
                                                                     .xsmall()
                                                                     .rounded(px(6.))
                                                                     .icon(IconName::X)
-                                                                    .accessibility_label(format!(
+                                                                    .accessibility_label(tf!(
+                                                                        "Remove model {}",
                                                                         "移除模型 {}",
                                                                         model.id
                                                                     ))
@@ -1192,7 +1284,10 @@ impl Workspace {
                                                 .child(
                                                     Input::new(&editor.model_filter_input)
                                                         .small()
-                                                        .aria_label("筛选拉取到的模型"),
+                                                        .aria_label(t(
+                                                            "Filter fetched models",
+                                                            "筛选拉取到的模型",
+                                                        )),
                                                 ),
                                         )
                                         .child(
@@ -1204,9 +1299,15 @@ impl Workspace {
                                                         .ghost()
                                                         .xsmall()
                                                         .label(if filter_query.is_empty() {
-                                                            format!("全选 ({total})")
+                                                            tf!(
+                                                                "Select All ({total})",
+                                                                "全选 ({total})"
+                                                            )
                                                         } else {
-                                                            format!("全选当前 ({shown})")
+                                                            tf!(
+                                                                "Select Shown ({shown})",
+                                                                "全选当前 ({shown})"
+                                                            )
                                                         })
                                                         .on_click(cx.listener(move |s, _, _, cx| {
                                                             if let Some(ed) = s
@@ -1230,7 +1331,7 @@ impl Workspace {
                                                     Button::new("pi-relay-deselect-all")
                                                         .ghost()
                                                         .xsmall()
-                                                        .label("取消勾选")
+                                                        .label(t("Deselect All", "取消勾选"))
                                                         .on_click(cx.listener(move |s, _, _, cx| {
                                                             if let Some(ed) = s
                                                                 .settings
@@ -1250,10 +1351,16 @@ impl Workspace {
                                         ),
                                 )
                                 .child(if filtered_models.is_empty() {
-                                    div()
-                                        .px_2()
-                                        .py_3()
-                                        .child(hint("没有匹配当前关键词的模型。", cx).text_xs())
+                                    div().px_2().py_3().child(
+                                        hint(
+                                            t(
+                                                "No models match the current keyword.",
+                                                "没有匹配当前关键词的模型。",
+                                            ),
+                                            cx,
+                                        )
+                                        .text_xs(),
+                                    )
                                 } else {
                                     scroll_edges::VerticalScroll::new(
                                         col().id("pi-relay-fetched-list").gap_0p5().pr_2().children(
@@ -1308,7 +1415,7 @@ impl Workspace {
                         Button::new("pi-relay-cancel")
                             .small()
                             .rounded(px(8.))
-                            .label("取消")
+                            .label(t("Cancel", "取消"))
                             .on_click(cx.listener(|s, _, _, cx| s.close_pi_relay_editor(cx))),
                     )
                     .child(
@@ -1317,7 +1424,7 @@ impl Workspace {
                             .small()
                             .rounded(px(8.))
                             .icon(IconName::Check)
-                            .label("保存并生效")
+                            .label(t("Save & Apply", "保存并生效"))
                             .on_click(cx.listener(|s, _, _, cx| s.save_pi_relay(cx))),
                     ),
             )

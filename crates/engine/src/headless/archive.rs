@@ -1,5 +1,6 @@
 use super::{Host, STATE_FILE, save_json};
 use crate::{
+    i18n::t,
     session_archive,
     store::{Conversation, HelperResult, ReplyTimings, session_file_name},
 };
@@ -59,7 +60,10 @@ impl Host {
         self.store.archive(slug, false)?;
         let mut receipt = json!({"applied": true});
         if helper && let Err(error) = HelperResult::remove(&self.dir, slug) {
-            receipt["warning"] = json!(format!("会话已恢复，清理协助结果失败：{error:#}"));
+            receipt["warning"] = json!(crate::tf!(
+                "Session restored, but failed to clean up helper result: {error:#}",
+                "会话已恢复，清理协助结果失败：{error:#}"
+            ));
         }
         Ok(receipt)
     }
@@ -70,8 +74,20 @@ impl Host {
         sender: Option<&str>,
         confirm: bool,
     ) -> Result<Value> {
-        ensure!(sender.is_none(), "删除会话由用户在应用或普通终端中执行");
-        ensure!(confirm, "请使用 --confirm 确认删除会话");
+        ensure!(
+            sender.is_none(),
+            t(
+                "Deleting a session must be performed by the user in the app or a regular terminal",
+                "删除会话由用户在应用或普通终端中执行"
+            )
+        );
+        ensure!(
+            confirm,
+            t(
+                "Please pass --confirm to confirm deleting the session",
+                "请使用 --confirm 确认删除会话"
+            )
+        );
         let helper = self.is_helper(slug);
         self.store.delete_session(slug)?;
         let mut cleanup = self.remove_session_data(&[slug]);
@@ -86,11 +102,14 @@ impl Host {
             .store
             .library
             .workspace_by_id(id)
-            .context("工作区已移除")?;
+            .context(t("Workspace has been removed", "工作区已移除"))?;
         for task in &area.sessions {
             ensure!(
                 !self.group_member_busy(&task.slug),
-                "工作区仍有进行中的会话或排队消息"
+                t(
+                    "Workspace still has active sessions or queued messages",
+                    "工作区仍有进行中的会话或排队消息"
+                )
             );
         }
         for group in &area.groups {
@@ -99,7 +118,10 @@ impl Host {
                     .members
                     .iter()
                     .any(|member| self.groups.pending(group.id, &member.slug)),
-                "工作区仍有待处理的群聊任务"
+                t(
+                    "Workspace still has pending group chat tasks",
+                    "工作区仍有待处理的群聊任务"
+                )
             );
         }
         let sessions: Vec<_> = area
@@ -140,16 +162,20 @@ impl Host {
             if let Err(error) = std::fs::remove_file(path)
                 && error.kind() != std::io::ErrorKind::NotFound
             {
-                cleanup = cleanup.and(Err(error).context("无法删除会话缓存"));
+                cleanup =
+                    cleanup.and(Err(error).context(t("Failed to delete session cache", "无法删除会话缓存")));
             }
         }
-        cleanup.context("清理会话数据失败")
+        cleanup.context(t("Failed to clean up session data", "清理会话数据失败"))
     }
 
     fn removal_receipt(&self, cleanup: Result<()>) -> Result<Value> {
         let mut receipt = json!({"applied": true});
         if let Err(error) = cleanup.and(save_json(&self.dir, STATE_FILE, &self.handoff)) {
-            receipt["warning"] = json!(format!("已删除，部分数据清理失败：{error:#}"));
+            receipt["warning"] = json!(crate::tf!(
+                "Deleted, but some data cleanup failed: {error:#}",
+                "已删除，部分数据清理失败：{error:#}"
+            ));
         }
         Ok(receipt)
     }

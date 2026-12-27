@@ -663,7 +663,7 @@ impl Workspace {
             .library
             .workspaces()
             .find(|(_, w)| &w.id == id)
-            .context("找不到指定工作区")?;
+            .context(t("Workspace not found", "找不到指定工作区"))?;
         let dir = workspace.directory(project).canonicalize()?;
         match action {
             T::List { .. } => unreachable!(),
@@ -693,12 +693,17 @@ impl Workspace {
                 }))
             }
             T::Read { terminal, .. } => {
-                let group = self.terminals.get(&dir).context("请先打开工作区终端")?;
+                let group = self
+                    .terminals
+                    .get(&dir)
+                    .context(t("Open the workspace terminal first", "请先打开工作区终端"))?;
                 let tab = match terminal {
                     Some(worker_id) => group
                         .tab_by_worker_id(worker_id)
-                        .context("找不到指定终端")?,
-                    None => group.active_tab().context("请先打开工作区终端")?,
+                        .context(t("Terminal not found", "找不到指定终端"))?,
+                    None => group
+                        .active_tab()
+                        .context(t("Open the workspace terminal first", "请先打开工作区终端"))?,
                 };
                 let state = tab.session.updates.borrow();
                 let (status, detail) = match &state.status {
@@ -721,22 +726,32 @@ impl Workspace {
                 enter,
                 ..
             } => {
-                super::cli_commands::require_terminal_user(sender, "终端输入")?;
+                super::cli_commands::require_terminal_user(sender, t("terminal input", "终端输入"))?;
                 ensure!(
                     !text.chars().any(char::is_control),
-                    "终端输入含控制字符，请使用单行文本和 --enter"
+                    "{}",
+                    t(
+                        "Terminal input contains control characters; use single-line text with --enter",
+                        "终端输入含控制字符，请使用单行文本和 --enter"
+                    )
                 );
-                let group = self.terminals.get(&dir).context("请先打开工作区终端")?;
+                let group = self
+                    .terminals
+                    .get(&dir)
+                    .context(t("Open the workspace terminal first", "请先打开工作区终端"))?;
                 let tab = match terminal {
                     Some(worker_id) => group
                         .tab_by_worker_id(worker_id)
-                        .context("找不到指定终端")?,
-                    None => group.active_tab().context("请先打开工作区终端")?,
+                        .context(t("Terminal not found", "找不到指定终端"))?,
+                    None => group
+                        .active_tab()
+                        .context(t("Open the workspace terminal first", "请先打开工作区终端"))?,
                 };
                 let session = &tab.session;
                 ensure!(
                     matches!(session.updates.borrow().status, TerminalStatus::Running),
-                    "工作区终端还未就绪"
+                    "{}",
+                    t("Workspace terminal is not ready yet", "工作区终端还未就绪")
                 );
                 if enter {
                     text.push('\r');
@@ -748,12 +763,15 @@ impl Workspace {
                 }))
             }
             T::Close { terminal, .. } => {
-                super::cli_commands::require_terminal_user(sender, "关闭终端")?;
+                super::cli_commands::require_terminal_user(sender, t("close terminal", "关闭终端"))?;
                 if let Some(worker_id) = terminal {
-                    let group = self.terminals.get_mut(&dir).context("工作区终端尚未打开")?;
+                    let group = self
+                        .terminals
+                        .get_mut(&dir)
+                        .context(t("Workspace terminal is not open", "工作区终端尚未打开"))?;
                     let tab_id = group
                         .tab_by_worker_id(worker_id)
-                        .context("找不到指定终端")?
+                        .context(t("Terminal not found", "找不到指定终端"))?
                         .id;
                     group.close_tab(tab_id);
                     let empty = group.tabs.is_empty();
@@ -774,7 +792,9 @@ impl Workspace {
                     cx.notify();
                     return Ok(json!({"terminal_id": worker_id, "closed": true}));
                 }
-                self.terminals.remove(&dir).context("工作区终端尚未打开")?;
+                self.terminals
+                    .remove(&dir)
+                    .context(t("Workspace terminal is not open", "工作区终端尚未打开"))?;
                 if self.view.work_dir.as_ref() == Some(&dir) {
                     self.terminal.clear();
                     self.panels.close(SideTab::Terminal);
@@ -1525,9 +1545,12 @@ impl Workspace {
                         .gap_2()
                         .child(hint(
                             if self.view.work_dir.is_some() {
-                                "当前没有打开的终端"
+                                t("No open terminals", "当前没有打开的终端")
                             } else {
-                                "选择可用的项目目录后打开终端"
+                                t(
+                                    "Select a valid project directory to open a terminal",
+                                    "选择可用的项目目录后打开终端",
+                                )
                             },
                             cx,
                         ))
@@ -1537,7 +1560,7 @@ impl Workspace {
                                     .small()
                                     .primary()
                                     .icon(Asset::Plus)
-                                    .label("新建终端")
+                                    .label(t("New Terminal", "新建终端"))
                                     .on_click(cx.listener(|s, _, w, cx| {
                                         s.spawn_side_terminal_tab(w, cx);
                                     })),
@@ -1580,7 +1603,7 @@ impl Workspace {
             let selected = id == active_id;
             let running = matches!(tab.session.updates.borrow().status, TerminalStatus::Running);
             let title = if selected && exited {
-                format!("{} (已退出)", tab.title)
+                tf!("{} (Exited)", "{} (已退出)", tab.title)
             } else {
                 tab.title.clone()
             };
@@ -1667,8 +1690,8 @@ impl Workspace {
                                 .with_size(px(11.))
                                 .text_color(surfaces.mut_fg),
                         )
-                        .tooltip("关闭此终端")
-                        .accessibility_label("关闭此终端")
+                        .tooltip(t("Close This Terminal", "关闭此终端"))
+                        .accessibility_label(t("Close This Terminal", "关闭此终端"))
                         .on_click(cx.listener(move |s, _, w, cx| {
                             cx.stop_propagation();
                             s.close_side_terminal_tab(id, w, cx);
@@ -1811,7 +1834,7 @@ impl Workspace {
                                 .h(px(30.))
                                 .px_2p5()
                                 .rounded(px(8.))
-                                .label("重新打开")
+                                .label(t("Reopen", "重新打开"))
                                 .on_click(cx.listener(|s, _, w, cx| {
                                     s.ensure_side_terminal(true, cx);
                                     s.terminal.focus.focus(w, cx);
@@ -1827,8 +1850,8 @@ impl Workspace {
                             .flex_shrink_0()
                             .rounded(px(8.))
                             .icon(Asset::Plus)
-                            .tooltip("新建终端标签")
-                            .accessibility_label("新建终端标签")
+                            .tooltip(t("New Terminal Tab", "新建终端标签"))
+                            .accessibility_label(t("New Terminal Tab", "新建终端标签"))
                             .on_click(cx.listener(|s, _, w, cx| {
                                 s.spawn_side_terminal_tab(w, cx);
                             })),
@@ -2004,7 +2027,7 @@ impl Workspace {
             px(f32::from(row_idx) * cell_h),
         );
         let message = match &updates.status {
-            TerminalStatus::Starting => format!("正在启动 {}…", session.shell_name),
+            TerminalStatus::Starting => tf!("Starting {}…", "正在启动 {}…", session.shell_name),
             TerminalStatus::Running => session.shell_name.to_owned(),
             TerminalStatus::Exited(message) => message.clone(),
         };
@@ -2306,17 +2329,41 @@ fn build_terminal_tab_menu_items(
     let has_all = !all_ids.is_empty();
     let has_idle = !idle_ids.is_empty();
     menu.item(
-        PopupMenuItem::new("复制终端 ID")
+        PopupMenuItem::new(t("Copy Terminal ID", "复制终端 ID"))
             .icon(Asset::Copy)
             .on_click(move |_, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(terminal_id.clone()));
             }),
     )
     .separator()
-    .item(close_item("关闭标签页", Asset::X, vec![tab_id], None))
-    .item(close_item("关闭其他标签页", Asset::CopyX, other_ids, Some(tab_id)).disabled(!has_other))
-    .item(close_item("关闭全部标签页", Asset::SquareX, all_ids, None).disabled(!has_all))
-    .item(close_item("关闭空闲标签页", Asset::BrushCleaning, idle_ids, None).disabled(!has_idle))
+    .item(close_item(
+        t("Close Tab", "关闭标签页"),
+        Asset::X,
+        vec![tab_id],
+        None,
+    ))
+    .item(
+        close_item(
+            t("Close Other Tabs", "关闭其他标签页"),
+            Asset::CopyX,
+            other_ids,
+            Some(tab_id),
+        )
+        .disabled(!has_other),
+    )
+    .item(
+        close_item(t("Close All Tabs", "关闭全部标签页"), Asset::SquareX, all_ids, None)
+            .disabled(!has_all),
+    )
+    .item(
+        close_item(
+            t("Close Idle Tabs", "关闭空闲标签页"),
+            Asset::BrushCleaning,
+            idle_ids,
+            None,
+        )
+        .disabled(!has_idle),
+    )
 }
 
 #[cfg(test)]

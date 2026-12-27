@@ -47,14 +47,14 @@ impl Host {
                         let mut next = self.settings.providers;
                         next.set_enabled(agent, enabled);
                         SessionSettings::save_section(&self.dir, "providers", &next)
-                            .context("保存供应商设置失败")?;
+                            .context(t("Failed to save provider settings", "保存供应商设置失败"))?;
                         self.settings.providers = next;
                         Ok(())
                     },
                 )
             }
             Provider::Refresh | Provider::Manage { .. } => Err(ErrorCode::Unsupported
-                .message("此操作需要工作台窗口")
+                .message(t("This action requires the workbench window", "此操作需要工作台窗口"))
                 .into()),
         };
         let _ = reply.send(result);
@@ -115,7 +115,7 @@ impl Host {
                         }
                     }
                 } else if probe && refresh {
-                    error = Some("未发现 Codex CLI".to_owned());
+                    error = Some(t("Codex CLI not found", "未发现 Codex CLI").to_owned());
                 }
                 commands::provider_entry(agent, enabled, available, config, error)
             });

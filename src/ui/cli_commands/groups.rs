@@ -1,6 +1,7 @@
 use super::*;
 use crate::store::{Conversation, Group, GroupMember};
 use crate::ui::acp_chat::groups::Target;
+use yi_session::{i18n::t, tf};
 
 impl Workspace {
     fn is_group_member_sender(&self, sender: Option<&str>) -> bool {
@@ -17,7 +18,10 @@ impl Workspace {
     fn require_non_group_member(&self, sender: Option<&str>, action: &str) -> Result<()> {
         ensure!(
             !self.is_group_member_sender(sender),
-            "{action}由用户在应用或普通终端中执行"
+            tf!(
+                "{action} must be performed by the user in the app or a regular terminal",
+                "{action}由用户在应用或普通终端中执行"
+            )
         );
         Ok(())
     }
@@ -30,19 +34,31 @@ impl Workspace {
             .view
             .library
             .session_workspace(slug)
-            .context("找不到发起会话")?;
-        ensure!(!source.archived, "发起会话已归档");
+            .context(t("Originating session not found", "找不到发起会话"))?;
+        ensure!(
+            !source.archived,
+            t("Originating session is archived", "发起会话已归档")
+        );
         ensure!(
             !source.is_group_member() && self.view.library.member_group(slug).is_none(),
-            "{action}不能由群成员会话执行，请由普通会话或用户在应用、普通终端中执行"
+            tf!(
+                "Group member sessions cannot {action}; run from a regular session, the app, or a regular terminal",
+                "{action}不能由群成员会话执行，请由普通会话或用户在应用、普通终端中执行"
+            )
         );
         ensure!(
             source.helper_for.is_none() || source.allow_delegation,
-            "当前协作会话未获准继续{action}，请由发起会话统一分派"
+            tf!(
+                "This collaboration session is not authorized to {action}; let the originating session dispatch it",
+                "当前协作会话未获准继续{action}，请由发起会话统一分派"
+            )
         );
         ensure!(
             !self.chats.notification_turn(slug),
-            "异步结果汇总轮次不能{action}"
+            tf!(
+                "Async result summary turns cannot {action}",
+                "异步结果汇总轮次不能{action}"
+            )
         );
         Ok(())
     }
@@ -58,26 +74,39 @@ impl Workspace {
         let library = &self.view.library;
         let group_id = match action {
             G::Member { action } => {
-                self.require_non_group_member(sender, "操作群成员会话")?;
+                self.require_non_group_member(
+                    sender,
+                    t("Managing group member sessions", "操作群成员会话"),
+                )?;
                 return self.handle_group_member(action, sender, w, cx);
             }
             G::Close { group_id } => {
-                self.require_non_group_member(sender, "关闭群聊")?;
+                self.require_non_group_member(sender, t("Closing a group chat", "关闭群聊"))?;
                 self.cli_available()?;
-                let current = library.selected_group().context("当前没有打开群聊")?;
+                let current = library
+                    .selected_group()
+                    .context(t("No group chat is currently open", "当前没有打开群聊"))?;
                 ensure!(
                     group_id.is_none_or(|id| id == current),
-                    "当前打开的是其他群聊"
+                    t("A different group chat is currently open", "当前打开的是其他群聊")
                 );
                 return Ok(backend(Command::SelectGroup(None)));
             }
             G::Mentions { group_id, clear } => {
-                require_terminal_user(sender, "查看或清除群聊提醒")?;
+                require_terminal_user(
+                    sender,
+                    t("Viewing or clearing group mentions", "查看或清除群聊提醒"),
+                )?;
                 if let Some(id) = group_id {
-                    library.group(id).context("找不到指定群聊")?;
+                    library
+                        .group(id)
+                        .context(t("Group chat not found", "找不到指定群聊"))?;
                 }
                 if clear {
-                    let id = group_id.context("请指定要标记已读的群聊")?;
+                    let id = group_id.context(t(
+                        "Specify the group chat to mark as read",
+                        "请指定要标记已读的群聊",
+                    ))?;
                     let mut state = self.ui_state.clone();
                     state.unread_group_mentions.remove(&id);
                     state.save(&self.ui_state_dir)?;
@@ -134,11 +163,14 @@ impl Workspace {
                 member,
                 host,
             } => {
-                self.ensure_can_create_group_member(sender, "创建群聊")?;
+                self.ensure_can_create_group_member(sender, t("create a group chat", "创建群聊"))?;
                 self.cli_available()?;
                 self.cli_workspace(&workspace)?;
                 let name = name.trim().to_owned();
-                ensure!(!name.is_empty(), "群名不能为空");
+                ensure!(
+                    !name.is_empty(),
+                    t("Group name cannot be empty", "群名不能为空")
+                );
                 let mut group = Group {
                     id: Uuid::new_v4(),
                     name,
@@ -179,10 +211,15 @@ impl Workspace {
                 library
                     .member_group(sender)
                     .is_some_and(|group| group.id == group_id),
-                "托管会话只能访问自己所在的群聊"
+                t(
+                    "Managed sessions can only access their own group chat",
+                    "托管会话只能访问自己所在的群聊",
+                )
             );
         }
-        let (area, group) = library.group(group_id).context("找不到指定群聊")?;
+        let (area, group) = library
+            .group(group_id)
+            .context(t("Group chat not found", "找不到指定群聊"))?;
         if matches!(
             action,
             G::Add { .. } | G::Remove { .. } | G::Rename { .. } | G::Delete { .. } | G::Host { .. }
@@ -191,22 +228,28 @@ impl Workspace {
         }
         let result = match action {
             G::Open { .. } => {
-                self.require_non_group_member(sender, "打开群聊")?;
+                self.require_non_group_member(sender, t("Opening a group chat", "打开群聊"))?;
                 self.cli_available()?;
                 return Ok(backend(Command::SelectGroup(Some(group_id))));
             }
             G::Host {
                 member_slug, clear, ..
             } => {
-                self.require_non_group_member(sender, "修改群聊主持人")?;
-                ensure!(clear == member_slug.is_none(), "请指定成员或使用 --clear");
+                self.require_non_group_member(
+                    sender,
+                    t("Changing the group host", "修改群聊主持人"),
+                )?;
+                ensure!(
+                    clear == member_slug.is_none(),
+                    t("Specify a member or use --clear", "请指定成员或使用 --clear")
+                );
                 validate_group_target(group, member_slug.as_deref())?;
                 let mut next = group.clone();
                 next.host = member_slug;
                 return self.save_cli_group(area.id.clone(), next, None);
             }
             G::Draft { text, clear, .. } => {
-                require_terminal_user(sender, "管理群聊草稿")?;
+                require_terminal_user(sender, t("Managing group drafts", "管理群聊草稿"))?;
                 self.cli_available()?;
                 self.cli_group_draft(group_id, text, clear, w, cx)?
             }
@@ -240,7 +283,10 @@ impl Workspace {
                 host,
                 ..
             } => {
-                self.ensure_can_create_group_member(sender, "添加群成员")?;
+                self.ensure_can_create_group_member(
+                    sender,
+                    t("add a group member", "添加群成员"),
+                )?;
                 let (member, conversation) = crate::group_history::new_member(
                     &self.view.library,
                     group,
@@ -256,13 +302,16 @@ impl Workspace {
                 return self.save_cli_group(area.id.clone(), group, Some(conversation));
             }
             G::Remove { member_slug, .. } => {
-                self.require_non_group_member(sender, "移除群成员")?;
+                self.require_non_group_member(sender, t("Removing a group member", "移除群成员"))?;
                 let mut group = group.clone();
                 let index = group
                     .members
                     .iter()
                     .position(|member| member.slug == member_slug)
-                    .context("指定会话不是群成员")?;
+                    .context(t(
+                        "Specified session is not a member of this group",
+                        "指定会话不是群成员",
+                    ))?;
                 group.members.remove(index);
                 if group.host.as_deref() == Some(member_slug.as_str()) {
                     group.host = None;
@@ -270,21 +319,36 @@ impl Workspace {
                 return self.save_cli_group(area.id.clone(), group, None);
             }
             G::Rename { name, .. } => {
-                self.require_non_group_member(sender, "重命名群聊")?;
+                self.require_non_group_member(sender, t("Renaming a group chat", "重命名群聊"))?;
                 let mut group = group.clone();
                 group.name = name.trim().to_owned();
-                ensure!(!group.name.is_empty(), "群名不能为空");
+                ensure!(
+                    !group.name.is_empty(),
+                    t("Group name cannot be empty", "群名不能为空")
+                );
                 return self.save_cli_group(area.id.clone(), group, None);
             }
             G::Delete { confirm, .. } => {
-                require_terminal_user(sender, "删除群聊")?;
-                ensure!(confirm, "请使用 --confirm 确认删除群聊");
+                require_terminal_user(sender, t("Deleting a group chat", "删除群聊"))?;
+                ensure!(
+                    confirm,
+                    t(
+                        "Use --confirm to confirm deleting the group chat",
+                        "请使用 --confirm 确认删除群聊",
+                    )
+                );
                 self.validate_group_change(group_id, None)?;
                 return Ok(backend(Command::DeleteGroup(area.id.clone(), group_id)));
             }
             G::Send { text, to, all, .. } => {
-                ensure!(!all || to.is_none(), "--all 和 --to 不能同时使用");
-                ensure!(!text.trim().is_empty(), "消息内容为空");
+                ensure!(
+                    !all || to.is_none(),
+                    t("--all and --to cannot be used together", "--all 和 --to 不能同时使用")
+                );
+                ensure!(
+                    !text.trim().is_empty(),
+                    t("Message content is empty", "消息内容为空")
+                );
                 validate_group_target(group, to.as_deref())?;
                 let target = if all {
                     Target::All
@@ -296,7 +360,7 @@ impl Workspace {
             G::Read { limit, .. } => self.group_read(group_id, limit)?,
             G::Status { .. } => self.group_status(group_id)?,
             G::Stop { member, .. } => {
-                self.require_non_group_member(sender, "停止群成员")?;
+                self.require_non_group_member(sender, t("Stopping a group member", "停止群成员"))?;
                 validate_group_target(group, member.as_deref())?;
                 self.group_stop(group_id, member.as_deref(), w, cx)?;
                 json!({"accepted": true})
@@ -315,7 +379,10 @@ impl Workspace {
         ensure!(
             self.form != Some(Form::GroupEditor(Some(id)))
                 && self.form != Some(Form::DeleteGroup(id)),
-            "该群聊正在窗口中编辑，请完成编辑后重试"
+            t(
+                "This group chat is being edited in the window; finish editing and try again",
+                "该群聊正在窗口中编辑，请完成编辑后重试",
+            )
         );
         Ok(())
     }
@@ -353,17 +420,24 @@ impl Workspace {
                 ..
             } => (*group_id, member_slug.as_str()),
         };
-        let (area, group) = self.view.library.group(id).context("找不到指定群聊")?;
+        let (area, group) = self
+            .view
+            .library
+            .group(id)
+            .context(t("Group chat not found", "找不到指定群聊"))?;
         let index = group
             .members
             .iter()
             .position(|m| m.slug == slug)
-            .context("指定会话不是群成员")?;
+            .context(t(
+                "Specified session is not a member of this group",
+                "指定会话不是群成员",
+            ))?;
         let task = area
             .sessions
             .iter()
             .find(|s| s.slug == slug)
-            .context("成员会话已移除")?;
+            .context(t("Member session has been removed", "成员会话已移除"))?;
         if matches!(action, M::Show { .. }) {
             let mut value = self.cli_session_details(task, &area.id, cx);
             value["group_id"] = json!(id);
@@ -391,11 +465,11 @@ impl Workspace {
                     .iter()
                     .any(|pair| acp_chat::cli::is_permission_key(&pair.key))
                 {
-                    require_terminal_user(sender, "切换权限模式")?;
+                    require_terminal_user(sender, t("Switching permission mode", "切换权限模式"))?;
                 }
                 ensure!(
                     self.settings.can_use_provider(task.agent),
-                    "供应商当前不可用"
+                    t("Provider is currently unavailable", "供应商当前不可用")
                 );
                 self.open_chat(&member_slug, w, cx);
                 Ok(Outcome::Deferred(self.chats.cli_config_batch(
@@ -411,7 +485,7 @@ impl Workspace {
                 confirm,
                 ..
             } => {
-                require_terminal_user(sender, "群成员审批")?;
+                require_terminal_user(sender, t("Approving group member actions", "群成员审批"))?;
                 if confirm {
                     let action = cli::Session::Approve {
                         id: member_slug.clone(),
@@ -467,7 +541,10 @@ fn group_summary(area: &WorkArea, group: &Group) -> Value {
 fn validate_group_target(group: &Group, slug: Option<&str>) -> Result<()> {
     ensure!(
         slug.is_none_or(|slug| group.members.iter().any(|member| member.slug == slug)),
-        "指定会话不是群成员"
+        t(
+            "Specified session is not a member of this group",
+            "指定会话不是群成员",
+        )
     );
     Ok(())
 }

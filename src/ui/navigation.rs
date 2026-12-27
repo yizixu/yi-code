@@ -117,7 +117,10 @@ pub(super) struct ArchiveModalState {
 impl ArchiveModalState {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
         let search = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("搜索已归档会话（名称、项目、工作区或智能体）…")
+            InputState::new(window, cx).placeholder(t(
+                "Search archived sessions (name, project, workspace, or agent)…",
+                "搜索已归档会话（名称、项目、工作区或智能体）…",
+            ))
         });
         cx.subscribe_in(&search, window, |s, _, event: &InputEvent, _, cx| {
             if matches!(event, InputEvent::Change) {
@@ -199,7 +202,7 @@ fn archived_session_scope_label(
     session: &Conversation,
 ) -> String {
     if project.scratch {
-        format!("对话 · {}", session.name)
+        tf!("Chat · {}", "对话 · {}", session.name)
     } else {
         format!("{} / {} · {}", project.name(), ws.name, session.name)
     }
@@ -286,7 +289,7 @@ pub(super) fn format_short_time(time: chrono::DateTime<chrono::Local>) -> String
     if date == today {
         time.format("%H:%M").to_string()
     } else if Some(date) == today.pred_opt() {
-        "昨天".into()
+        t("Yesterday", "昨天").into()
     } else {
         time.format("%m-%d").to_string()
     }
@@ -335,6 +338,7 @@ const PENDING_BUTTON_RESERVE_WIDTH: f32 = 120.0;
 fn pending_queue_button_style(
     next_severity: PendingSeverity,
     surfaces: &Surfaces,
+    cx: &App,
 ) -> (Asset, Hsla, Hsla, Hsla) {
     match next_severity {
         PendingSeverity::NeedsAttention => (
@@ -349,6 +353,26 @@ fn pending_queue_button_style(
             surfaces.positive.opacity(0.11),
             surfaces.positive.opacity(0.24),
         ),
+        PendingSeverity::Running => (
+            Asset::LoaderCircle,
+            cx.theme().ring,
+            cx.theme().ring.opacity(0.12),
+            cx.theme().ring.opacity(0.28),
+        ),
+    }
+}
+
+fn pending_queue_button_label(
+    next_severity: PendingSeverity,
+    attention_count: usize,
+    unread_count: usize,
+    running_count: usize,
+) -> String {
+    match next_severity {
+        PendingSeverity::Running => tf!("Running ({running_count})", "进行中（{running_count}）"),
+        PendingSeverity::NeedsAttention | PendingSeverity::Unread => {
+            tf!("Pending ({})", "待处理（{}）", attention_count + unread_count)
+        }
     }
 }
 
@@ -383,14 +407,18 @@ fn group_meta(
     cx: &App,
 ) -> (&'static str, Hsla, Hsla) {
     match group {
-        WorkspaceStatusGroup::Pending => {
-            ("待处理", surfaces.warning, surfaces.warning.opacity(0.12))
-        }
-        WorkspaceStatusGroup::Running => {
-            ("正在回复", cx.theme().ring, cx.theme().ring.opacity(0.12))
-        }
+        WorkspaceStatusGroup::Pending => (
+            t("Pending", "待处理"),
+            surfaces.warning,
+            surfaces.warning.opacity(0.12),
+        ),
+        WorkspaceStatusGroup::Running => (
+            t("Running", "正在回复"),
+            cx.theme().ring,
+            cx.theme().ring.opacity(0.12),
+        ),
         WorkspaceStatusGroup::Unread => (
-            "已完成未读",
+            t("Unread", "已完成未读"),
             surfaces.positive_badge_fg,
             surfaces.positive.opacity(0.11),
         ),
@@ -584,9 +612,15 @@ impl Workspace {
                 WorkspaceStatusGroup::Unread => surfaces.positive_badge_fg,
             });
             let tip = match status {
-                Some(WorkspaceStatusGroup::Pending) => format!("{label} · 有待处理审批"),
-                Some(WorkspaceStatusGroup::Running) => format!("{label} · 有正在回复的会话"),
-                Some(WorkspaceStatusGroup::Unread) => format!("{label} · 有已完成未读"),
+                Some(WorkspaceStatusGroup::Pending) => {
+                    tf!("{label} · Pending approvals", "{label} · 有待处理审批")
+                }
+                Some(WorkspaceStatusGroup::Running) => {
+                    tf!("{label} · Active responses", "{label} · 有正在回复的会话")
+                }
+                Some(WorkspaceStatusGroup::Unread) => {
+                    tf!("{label} · Unread responses", "{label} · 有已完成未读")
+                }
                 None => label.to_owned(),
             };
             let icon_color = if open_active {
@@ -665,8 +699,8 @@ impl Workspace {
                 transparent_black()
             })
             .when(memory_active, |b| b.bg(surfaces.tint))
-            .accessibility_label("记忆中心")
-            .tooltip("记忆中心")
+            .accessibility_label(t("Memory Center", "记忆中心"))
+            .tooltip(t("Memory Center", "记忆中心"))
             .child(
                 div()
                     .flex()
@@ -709,14 +743,17 @@ impl Workspace {
             })
             .when(archived_active, |b| b.bg(surfaces.tint))
             .accessibility_label(if archived_total > 0 {
-                format!("已归档（{archived_total}）")
+                tf!("Archived ({archived_total})", "已归档（{archived_total}）")
             } else {
-                "已归档".into()
+                t("Archived", "已归档").into()
             })
             .tooltip(if archived_total > 0 {
-                format!("已归档会话（{archived_total}）")
+                tf!(
+                    "Archived sessions ({archived_total})",
+                    "已归档会话（{archived_total}）"
+                )
             } else {
-                "已归档会话".into()
+                t("Archived sessions", "已归档会话").into()
             })
             .child(
                 div()
@@ -740,9 +777,9 @@ impl Workspace {
 
         let dark = cx.theme().is_dark();
         let theme_label = if dark {
-            "切换为浅色主题"
+            t("Switch to light theme", "切换为浅色主题")
         } else {
-            "切换为深色主题"
+            t("Switch to dark theme", "切换为深色主题")
         };
         let theme_btn = Button::new("activity-theme-toggle")
             .ghost()
@@ -777,8 +814,8 @@ impl Workspace {
                 transparent_black()
             })
             .when(settings_active, |b| b.bg(surfaces.tint))
-            .accessibility_label("设置")
-            .tooltip("设置（Ctrl+,）")
+            .accessibility_label(t("Settings", "设置"))
+            .tooltip(t("Settings (Ctrl+,)", "设置（Ctrl+,）"))
             .child(
                 div()
                     .flex()
@@ -810,28 +847,28 @@ impl Workspace {
                         "activity-nav-projects",
                         NavSection::Projects,
                         Asset::Folder,
-                        "项目",
+                        t("Projects", "项目"),
                         cx,
                     ))
                     .child(nav_button(
                         "activity-nav-conversations",
                         NavSection::Conversations,
                         Asset::MessageSquare,
-                        "对话",
+                        t("Chats", "对话"),
                         cx,
                     ))
                     .child(nav_button(
                         "activity-nav-bots-groups",
                         NavSection::BotsAndGroups,
                         Asset::BotMessageSquare,
-                        "Bot 与群聊",
+                        t("Bots & Groups", "Bot 与群聊"),
                         cx,
                     ))
                     .child(nav_button(
                         "activity-nav-schedules",
                         NavSection::Schedules,
                         Asset::Clock,
-                        "定时任务",
+                        t("Schedules", "定时任务"),
                         cx,
                     )),
             )
@@ -953,7 +990,7 @@ impl Workspace {
                     Input::new(&self.sidebar_search)
                         .appearance(false)
                         .h(px(28.))
-                        .aria_label("搜索"),
+                        .aria_label(t("Search", "搜索")),
                 ),
             )
             .map(|bar| {
@@ -965,8 +1002,8 @@ impl Workspace {
                             .size(px(26.))
                             .rounded(px(6.))
                             .icon(IconName::Close)
-                            .tooltip("清除搜索")
-                            .accessibility_label("清除搜索")
+                            .tooltip(t("Clear search", "清除搜索"))
+                            .accessibility_label(t("Clear search", "清除搜索"))
                             .on_click(
                                 cx.listener(|s, _, w, cx| s.click(Click::ClearSearch, w, cx)),
                             ),
@@ -1009,7 +1046,7 @@ impl Workspace {
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(surfaces.sub)
-                                    .child("项目"),
+                                    .child(t("Projects", "项目")),
                             )
                             .child(
                                 div()
@@ -1019,7 +1056,7 @@ impl Workspace {
                                     .child(
                                         self.toolbar_button(
                                             "add",
-                                            "添加项目（Ctrl+O）",
+                                            t("Add project (Ctrl+O)", "添加项目（Ctrl+O）"),
                                             Asset::FolderPlus,
                                             Click::Form(Form::Project),
                                             cx,
@@ -1032,7 +1069,12 @@ impl Workspace {
                     )
                     .child(projects)
                     .when(!has_projects && !searching, |d| {
-                        d.child(div().px_2().py_1().child(hint("尚未添加项目", cx)))
+                        d.child(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .child(hint(t("No projects added yet", "尚未添加项目"), cx)),
+                        )
                     }),
             )
         } else {
@@ -1087,7 +1129,12 @@ impl Workspace {
 
         let mut list = col().id("sidebar-scroll").min_w_0();
         if sections.is_empty() && searching {
-            list = list.child(div().px_2().py_2().child(hint("没有找到匹配的结果", cx)));
+            list = list.child(
+                div()
+                    .px_2()
+                    .py_2()
+                    .child(hint(t("No matching results", "没有找到匹配的结果"), cx)),
+            );
         } else {
             for (idx, section) in sections.into_iter().enumerate() {
                 if idx > 0 {
@@ -1241,44 +1288,86 @@ impl Workspace {
         };
 
         let chat_rows = vec![
-            shortcut_row("发送消息", send_combos),
-            shortcut_row("排队时插话（插入当前轮）", &[&["Ctrl", "Enter"]]),
-            shortcut_row("输入框换行", &[newline_keys]),
-            shortcut_row("聚焦聊天输入框", &[&["Ctrl", "L"]]),
-            shortcut_row("引用文件 / 上下文 / 命令", &[&["@"], &["#"], &["/"]]),
-            shortcut_row("候选弹窗上下选择", &[&["↑"], &["↓"]]),
-            shortcut_row("候选弹窗确认 / 关闭", &[&["Enter"], &["Tab"], &["Esc"]]),
-            shortcut_row("粘贴图片或文件", &[&["Ctrl", "V"]]),
-            shortcut_row("搜索当前会话消息", &[&["Ctrl", "F"]]),
-            shortcut_row("搜索下一条 / 上一条", &[&["Enter"], &["Shift", "Enter"]]),
+            shortcut_row(t("Send message", "发送消息"), send_combos),
+            shortcut_row(
+                t(
+                    "Steer while queued (inject into current turn)",
+                    "排队时插话（插入当前轮）",
+                ),
+                &[&["Ctrl", "Enter"]],
+            ),
+            shortcut_row(t("Insert newline", "输入框换行"), &[newline_keys]),
+            shortcut_row(t("Focus chat input", "聚焦聊天输入框"), &[&["Ctrl", "L"]]),
+            shortcut_row(
+                t("Reference files / context / commands", "引用文件 / 上下文 / 命令"),
+                &[&["@"], &["#"], &["/"]],
+            ),
+            shortcut_row(
+                t("Navigate completion list", "候选弹窗上下选择"),
+                &[&["↑"], &["↓"]],
+            ),
+            shortcut_row(
+                t("Accept / close completion list", "候选弹窗确认 / 关闭"),
+                &[&["Enter"], &["Tab"], &["Esc"]],
+            ),
+            shortcut_row(t("Paste image or file", "粘贴图片或文件"), &[&["Ctrl", "V"]]),
+            shortcut_row(
+                t("Search messages in session", "搜索当前会话消息"),
+                &[&["Ctrl", "F"]],
+            ),
+            shortcut_row(
+                t("Next / previous search match", "搜索下一条 / 上一条"),
+                &[&["Enter"], &["Shift", "Enter"]],
+            ),
             shortcut_row(
                 if self.settings.general.escape_stops_agent {
-                    "停止智能体 / 关闭浮层"
+                    t("Stop agent / close overlay", "停止智能体 / 关闭浮层")
                 } else {
-                    "关闭弹窗与浮层"
+                    t("Close dialogs and overlays", "关闭弹窗与浮层")
                 },
                 &[&["Esc"]],
             ),
         ];
 
         let nav_rows = vec![
-            shortcut_row("新建会话", &[&["Ctrl", "N"]]),
-            shortcut_row("跳转下一条待处理会话", &[&["Ctrl", "J"]]),
-            shortcut_row("搜索侧栏项目与会话", &[&["Ctrl", "K"]]),
-            shortcut_row("添加本地项目", &[&["Ctrl", "O"]]),
-            shortcut_row("展开 / 收起左侧栏", &[&["Ctrl", "B"]]),
-            shortcut_row("打开 / 返回设置", &[&["Ctrl", ","]]),
+            shortcut_row(t("New session", "新建会话"), &[&["Ctrl", "N"]]),
+            shortcut_row(
+                t(
+                    "Jump to next pending / running session",
+                    "跳转下一条待处理 / 进行中会话",
+                ),
+                &[&["Ctrl", "J"]],
+            ),
+            shortcut_row(
+                t("Search sidebar projects & sessions", "搜索侧栏项目与会话"),
+                &[&["Ctrl", "K"]],
+            ),
+            shortcut_row(t("Add local project", "添加本地项目"), &[&["Ctrl", "O"]]),
+            shortcut_row(t("Toggle left sidebar", "展开 / 收起左侧栏"), &[&["Ctrl", "B"]]),
+            shortcut_row(t("Open / return from Settings", "打开 / 返回设置"), &[&["Ctrl", ","]]),
         ];
 
         let panel_rows = vec![
-            shortcut_row("切换文件面板", &[&["Ctrl", "1"]]),
-            shortcut_row("切换审查（Git 变更）面板", &[&["Ctrl", "2"]]),
-            shortcut_row("切换终端面板", &[&["Ctrl", "3"]]),
-            shortcut_row("切换协作面板", &[&["Ctrl", "4"]]),
-            shortcut_row("切换浏览器面板", &[&["Ctrl", "5"]]),
-            shortcut_row("右侧面板铺满 / 还原应用宽度", &[&["Ctrl", "Shift", "M"]]),
-            shortcut_row("打开并聚焦终端", &[&["F6"]]),
-            shortcut_row("终端粘贴文本", &[&["Ctrl", "V"], &["Shift", "Ins"]]),
+            shortcut_row(t("Toggle Files panel", "切换文件面板"), &[&["Ctrl", "1"]]),
+            shortcut_row(
+                t("Toggle Review (Git changes) panel", "切换审查（Git 变更）面板"),
+                &[&["Ctrl", "2"]],
+            ),
+            shortcut_row(t("Toggle Terminal panel", "切换终端面板"), &[&["Ctrl", "3"]]),
+            shortcut_row(t("Toggle Collaboration panel", "切换协作面板"), &[&["Ctrl", "4"]]),
+            shortcut_row(t("Toggle Browser panel", "切换浏览器面板"), &[&["Ctrl", "5"]]),
+            shortcut_row(
+                t(
+                    "Expand / restore right panel width",
+                    "右侧面板铺满 / 还原应用宽度",
+                ),
+                &[&["Ctrl", "Shift", "M"]],
+            ),
+            shortcut_row(t("Open and focus terminal", "打开并聚焦终端"), &[&["F6"]]),
+            shortcut_row(
+                t("Paste text in terminal", "终端粘贴文本"),
+                &[&["Ctrl", "V"], &["Shift", "Ins"]],
+            ),
         ];
 
         col()
@@ -1286,10 +1375,22 @@ impl Workspace {
             .max_w(px(720.))
             .mx_auto()
             .gap_4()
-            .child(heading("快捷键"))
-            .child(section(Asset::MessageSquare, "会话与输入", chat_rows))
-            .child(section(Asset::Compass, "工作区与导航", nav_rows))
-            .child(section(Asset::PanelRight, "右侧面板与终端", panel_rows))
+            .child(heading(t("Shortcuts", "快捷键")))
+            .child(section(
+                Asset::MessageSquare,
+                t("Sessions & Input", "会话与输入"),
+                chat_rows,
+            ))
+            .child(section(
+                Asset::Compass,
+                t("Workspace & Navigation", "工作区与导航"),
+                nav_rows,
+            ))
+            .child(section(
+                Asset::PanelRight,
+                t("Right Panel & Terminal", "右侧面板与终端"),
+                panel_rows,
+            ))
     }
 
     fn sidebar_row_feedback(
@@ -1453,7 +1554,7 @@ impl Workspace {
                         .font_weight(FontWeight::SEMIBOLD)
                         .disabled(self.is_processing())
                         .when(!self.is_processing(), |b| b.cursor_pointer())
-                        .accessibility_label(format!("项目 · {name}"))
+                        .accessibility_label(tf!("Project · {name}", "项目 · {name}"))
                         .icon(
                             Icon::new(if expanded {
                                 Asset::FolderOpen
@@ -1500,7 +1601,7 @@ impl Workspace {
                         })
                         .id(("project-workspaces", index))
                         .role(Role::Group)
-                        .aria_label(format!("项目工作区 · {name}"))
+                        .aria_label(tf!("Project workspaces · {name}", "项目工作区 · {name}"))
                         .ml(px(16.))
                         .pl(px(11.))
                         .mt_0p5()
@@ -1696,7 +1797,7 @@ impl Workspace {
                     .child(
                         self.toolbar_button(
                             "sidebar-new-bot",
-                            "新建 Bot",
+                            t("New Bot", "新建 Bot"),
                             Asset::Plus,
                             Click::Form(Form::BotEditor(None)),
                             cx,
@@ -1752,14 +1853,17 @@ impl Workspace {
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.foreground)
                                     .truncate()
-                                    .child("创建专属 Bot"),
+                                    .child(t("Create a dedicated Bot", "创建专属 Bot")),
                             )
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(surfaces.sub)
                                     .truncate()
-                                    .child("独立人设 + 专属记忆"),
+                                    .child(t(
+                                        "Custom persona + dedicated memory",
+                                        "独立人设 + 专属记忆",
+                                    )),
                             ),
                     )
                     .child(
@@ -1868,12 +1972,16 @@ impl Workspace {
         };
 
         let (subtitle_text, subtitle_color) = match highlight_status {
-            Some(SessionStatus::Approval) => ("待审批".to_owned(), theme.warning),
-            Some(SessionStatus::Question) => ("等待回答".to_owned(), theme.warning),
-            Some(SessionStatus::Failed) => ("回复异常".to_owned(), theme.danger),
-            Some(SessionStatus::Running) => ("思考中…".to_owned(), theme.primary),
-            Some(SessionStatus::Queued) => ("排队中".to_owned(), theme.primary),
-            Some(SessionStatus::Unread) => ("有新回复".to_owned(), theme.ring),
+            Some(SessionStatus::Approval) => {
+                (t("Pending approval", "待审批").to_owned(), theme.warning)
+            }
+            Some(SessionStatus::Question) => {
+                (t("Needs input", "等待回答").to_owned(), theme.warning)
+            }
+            Some(SessionStatus::Failed) => (t("Reply error", "回复异常").to_owned(), theme.danger),
+            Some(SessionStatus::Running) => (t("Thinking…", "思考中…").to_owned(), theme.primary),
+            Some(SessionStatus::Queued) => (t("Queued", "排队中").to_owned(), theme.primary),
+            Some(SessionStatus::Unread) => (t("New reply", "有新回复").to_owned(), theme.ring),
             _ => (bot.agent.name().to_owned(), surfaces.sub),
         };
 
@@ -2006,13 +2114,17 @@ impl Workspace {
                 .icon(Asset::Plus)
                 .disabled(busy || self.tx.is_none() || !can_chat)
                 .tooltip(if can_chat {
-                    format!("与「{}」新建话题", bot.name)
+                    tf!("New topic with \"{}\"", "与「{}」新建话题", bot.name)
                 } else if !can_open_chat {
-                    "当前无可用工作区目录".into()
+                    t("No available workspace directory", "当前无可用工作区目录").into()
                 } else {
-                    format!("{} 当前不可用", bot.agent.name())
+                    tf!(
+                        "{} is currently unavailable",
+                        "{} 当前不可用",
+                        bot.agent.name()
+                    )
                 })
-                .accessibility_label(format!("与 {} 新建话题", bot.name));
+                .accessibility_label(tf!("New topic with {}", "与 {} 新建话题", bot.name));
 
         let new_topic_button: AnyElement = if !has_project_workspaces {
             topic_button_base
@@ -2026,13 +2138,15 @@ impl Workspace {
                 .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, cx| {
                     menu = menu.scrollable(true).max_h(px(320.));
                     let global_weak = topic_weak.clone();
-                    menu = menu.item(PopupMenuItem::new("全局话题").icon(Asset::Globe).on_click(
-                        move |_, w, cx| {
-                            _ = global_weak.update(cx, |s, cx| {
-                                s.click(Click::NewBotTopic(bot_id), w, cx);
-                            });
-                        },
-                    ));
+                    menu = menu.item(
+                        PopupMenuItem::new(t("Global topic", "全局话题"))
+                            .icon(Asset::Globe)
+                            .on_click(move |_, w, cx| {
+                                _ = global_weak.update(cx, |s, cx| {
+                                    s.click(Click::NewBotTopic(bot_id), w, cx);
+                                });
+                            }),
+                    );
                     let project_workspaces: Vec<(String, String, String)> = topic_weak
                         .read_with(cx, |s, _| {
                             s.view
@@ -2189,7 +2303,11 @@ impl Workspace {
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .child(format!("{} 个话题", topics.len())),
+                        .child(if topics.len() == 1 {
+                            tf!("{} topic", "{} 个话题", topics.len())
+                        } else {
+                            tf!("{} topics", "{} 个话题", topics.len())
+                        }),
                 )
                 .when_some(latest_time.filter(|_| !expanded), |d, time| {
                     d.child(div().flex_shrink_0().text_xs().child(time))
@@ -2352,20 +2470,20 @@ impl Workspace {
         };
         self.show_menu_at(event.position, window, cx, |menu| {
             menu.item(item(
-                "专属记忆",
+                t("Bot memory", "专属记忆"),
                 Asset::Brain,
                 Click::Form(Form::Memory {
                     scope: MemoryScope::Bot(bot_id),
                 }),
             ))
             .item(item(
-                "人设与配置",
+                t("Persona & settings", "人设与配置"),
                 Asset::Pencil,
                 Click::Form(Form::BotEditor(Some(bot_id))),
             ))
             .separator()
             .item(item(
-                "删除 Bot",
+                t("Delete Bot", "删除 Bot"),
                 Asset::Trash,
                 Click::Form(Form::DeleteBot(bot_id)),
             ))
@@ -2520,7 +2638,7 @@ impl Workspace {
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(surfaces.sub)
-                                .child("对话"),
+                                .child(t("Chats", "对话")),
                         )
                         .child(
                             div()
@@ -2530,7 +2648,7 @@ impl Workspace {
                                 .child(
                                     self.toolbar_button(
                                         "new-conversation",
-                                        "新建对话",
+                                        t("New chat", "新建对话"),
                                         Asset::Plus,
                                         new_session,
                                         cx,
@@ -2552,19 +2670,20 @@ impl Workspace {
                             }))
                             .id("conversation-list")
                             .role(Role::List)
-                            .aria_label("对话列表")
+                            .aria_label(t("Chat list", "对话列表"))
                             .flex_shrink_0()
                             .gap_0p5()
                             .children(rows),
                     )
                 })
                 .when(!has_rows && !searching, |d| {
-                    d.child(
-                        div()
-                            .px_2()
-                            .py_1()
-                            .child(hint("还没有对话，点击右上角 + 新建", cx)),
-                    )
+                    d.child(div().px_2().py_1().child(hint(
+                        t(
+                            "No chats yet — click + above to start one",
+                            "还没有对话，点击右上角 + 新建",
+                        ),
+                        cx,
+                    )))
                 }),
         )
     }
@@ -2654,14 +2773,22 @@ impl Workspace {
             cx,
         )
         .flex_1();
-        let merged_tip =
-            merged_info.map(|info| format!("分支 {} 已合并到 {}", info.branch, info.base_branch));
+        let merged_tip = merged_info.map(|info| {
+            tf!(
+                "Branch {} merged into {}",
+                "分支 {} 已合并到 {}",
+                info.branch,
+                info.base_branch
+            )
+        });
         let workspace_a11y = match merged_info {
-            Some(info) => format!(
+            Some(info) => tf!(
+                "Workspace · {} · Merged into {}",
                 "工作区 · {} · 已合并到 {}",
-                workspace.name, info.base_branch
+                workspace.name,
+                info.base_branch
             ),
-            None => format!("工作区 · {}", workspace.name),
+            None => tf!("Workspace · {}", "工作区 · {}", workspace.name),
         };
         let title = Button::new(SharedString::from(workspace.id.clone()))
             .custom(row_button)
@@ -2713,12 +2840,19 @@ impl Workspace {
                 let (group_label, fg, bg) = group_meta(*group, surfaces, cx);
                 let tip = if count == 1 {
                     format!("{group_label} · {}", items[0].0.name)
-                } else {
+                } else if is_zh() {
                     format!(
                         "{} {} 条{}会话",
                         if expanded { "收起" } else { "展开" },
                         count,
                         group_label
+                    )
+                } else {
+                    format!(
+                        "{} {} {} sessions",
+                        if expanded { "Collapse" } else { "Expand" },
+                        count,
+                        group_label.to_lowercase()
                     )
                 };
                 let action = if count == 1 {
@@ -2946,18 +3080,18 @@ impl Workspace {
         };
         self.show_menu_at(event.position, window, cx, |menu| {
             menu.item(item(
-                "重命名项目",
+                t("Rename project", "重命名项目"),
                 Asset::Pencil,
                 Form::RenameProject(project_index, name),
             ))
             .item(item(
-                "新建工作区",
+                t("New workspace", "新建工作区"),
                 Asset::Plus,
                 Form::WorkArea(project_index),
             ))
             .separator()
             .item(item(
-                "项目记忆",
+                t("Project memory", "项目记忆"),
                 Asset::Brain,
                 Form::Memory {
                     scope: crate::memory::MemoryScope::Project(memory_key),
@@ -2965,7 +3099,7 @@ impl Workspace {
             ))
             .separator()
             .item(item(
-                "删除项目",
+                t("Delete project", "删除项目"),
                 Asset::Trash,
                 Form::DeleteProject(project_index),
             ))
@@ -2995,12 +3129,16 @@ impl Workspace {
         };
         self.show_menu_at(event.position, window, cx, |menu| {
             menu.item(item(
-                "编辑工作区",
+                t("Edit workspace", "编辑工作区"),
                 Asset::Pencil,
                 Form::EditWorkspace(id.clone()),
             ))
             .separator()
-            .item(item("删除工作区", Asset::Trash, Form::DeleteWorkspace(id)))
+            .item(item(
+                t("Delete workspace", "删除工作区"),
+                Asset::Trash,
+                Form::DeleteWorkspace(id),
+            ))
         });
     }
 
@@ -3010,14 +3148,20 @@ impl Workspace {
         cx: &Context<Self>,
     ) -> Option<Button> {
         let summary = self.pending_queue_summary()?;
-        let label = format!("待处理（{}）", summary.total);
         let next = summary.next;
+        let label = pending_queue_button_label(
+            next.severity,
+            summary.attention_count,
+            summary.unread_count,
+            summary.running_count,
+        );
         let target = next.target;
         let status_label = match next.status {
-            SessionStatus::Approval => "待审批",
-            SessionStatus::Question => "待回答",
-            SessionStatus::Failed => "有错误",
-            SessionStatus::Unread => "已完成未读",
+            SessionStatus::Approval => t("Pending approval", "待审批"),
+            SessionStatus::Question => t("Needs input", "待回答"),
+            SessionStatus::Failed => t("Error", "有错误"),
+            SessionStatus::Unread => t("Unread", "已完成未读"),
+            SessionStatus::Running => t("Running", "进行中"),
             other => other.label(),
         };
         let target_display = if next.same_workspace {
@@ -3025,15 +3169,46 @@ impl Workspace {
         } else {
             format!("{} / {}", next.context_name, next.label)
         };
-        let tip = if summary.attention_count > 0 && summary.unread_count > 0 {
-            format!(
-                "下一条：{} · {}（Ctrl+J）\n需人工 {} · 已完成未读 {}",
-                status_label, target_display, summary.attention_count, summary.unread_count
+        let mut breakdown = Vec::new();
+        if summary.attention_count > 0 {
+            breakdown.push(tf!(
+                "Needs attention {}",
+                "需人工 {}",
+                summary.attention_count
+            ));
+        }
+        if summary.unread_count > 0 {
+            breakdown.push(tf!("Unread {}", "已完成未读 {}", summary.unread_count));
+        }
+        if summary.running_count > 0 {
+            breakdown.push(tf!("Running {}", "进行中 {}", summary.running_count));
+        }
+        let tip = if breakdown.len() > 1 {
+            tf!(
+                "Next: {} · {} (Ctrl+J)\n{}",
+                "下一条：{} · {}（Ctrl+J）\n{}",
+                status_label,
+                target_display,
+                breakdown.join(" · ")
             )
         } else {
-            format!("下一条：{} · {}（Ctrl+J）", status_label, target_display)
+            tf!(
+                "Next: {} · {} (Ctrl+J)",
+                "下一条：{} · {}（Ctrl+J）",
+                status_label,
+                target_display
+            )
         };
-        let (icon, fg, bg, border) = pending_queue_button_style(next.severity, surfaces);
+        let (icon, fg, bg, border) = pending_queue_button_style(next.severity, surfaces, cx);
+        let leading_icon: AnyElement = if next.severity == PendingSeverity::Running {
+            Spinner::new()
+                .icon(Icon::new(icon))
+                .with_size(px(14.))
+                .color(fg)
+                .into_any_element()
+        } else {
+            Icon::new(icon).with_size(px(14.)).into_any_element()
+        };
         Some(
             Button::new("next-unread-session")
                 .ghost()
@@ -3047,7 +3222,8 @@ impl Workspace {
                 .border_color(border)
                 .disabled(self.is_processing())
                 .tooltip(tip)
-                .accessibility_label(format!(
+                .accessibility_label(tf!(
+                    "{label} (Ctrl+J) · {status_label} · {target_display}",
                     "{label}（Ctrl+J）· {status_label} · {target_display}"
                 ))
                 .child(
@@ -3056,7 +3232,7 @@ impl Workspace {
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(fg)
-                        .child(Icon::new(icon).with_size(px(14.)))
+                        .child(leading_icon)
                         .child(div().whitespace_nowrap().child(label))
                         .child(Icon::new(Asset::ChevronRight).with_size(px(12.))),
                 )
@@ -3150,8 +3326,8 @@ impl Workspace {
             .flex_shrink_0()
             .rounded(px(8.))
             .icon(Asset::ListCollapse)
-            .accessibility_label("会话管理")
-            .tooltip("会话管理")
+            .accessibility_label(t("Session manager", "会话管理"))
+            .tooltip(t("Session manager", "会话管理"))
             .disabled(pending);
         let session_list = Popover::new("session-list-popover")
             .anchor(Anchor::TopRight)
@@ -3370,8 +3546,8 @@ impl Workspace {
                                 .with_size(px(11.))
                                 .text_color(surfaces.mut_fg),
                         )
-                        .accessibility_label(format!("关闭标签 · {}", session.name))
-                        .tooltip(format!("关闭标签 · {}", session.name))
+                        .accessibility_label(tf!("Close tab · {}", "关闭标签 · {}", session.name))
+                        .tooltip(tf!("Close tab · {}", "关闭标签 · {}", session.name))
                         .disabled(pending)
                         .on_click(cx.listener(move |s, _, w, cx| {
                             s.click(Click::CloseSession(close_slug.clone()), w, cx);
@@ -3559,8 +3735,8 @@ impl Workspace {
                             .flex_shrink_0()
                             .rounded(px(8.))
                             .icon(Asset::Plus)
-                            .accessibility_label("新建会话（Ctrl+N）")
-                            .tooltip("新建会话（Ctrl+N）")
+                            .accessibility_label(t("New session (Ctrl+N)", "新建会话（Ctrl+N）"))
+                            .tooltip(t("New session (Ctrl+N)", "新建会话（Ctrl+N）"))
                             .disabled(pending)
                             .on_click(cx.listener(move |s, _, w, cx| {
                                 s.click(Click::NewSession(project, workspace_index), w, cx);
@@ -3623,7 +3799,7 @@ impl Workspace {
             PromptLevel::Warning,
             &title,
             Some(&detail),
-            &["取消", "确认删除"],
+            &[t("Cancel", "取消"), t("Delete", "确认删除")],
             cx,
         );
         cx.spawn(async move |this, cx| {
@@ -3655,7 +3831,7 @@ impl Workspace {
                 div()
                     .text_xs()
                     .text_color(surfaces.sub)
-                    .child("工作区不可用"),
+                    .child(t("Workspace unavailable", "工作区不可用")),
             );
         };
         let active_slug = workspace.session().map(|s| s.slug.as_str());
@@ -3711,7 +3887,7 @@ impl Workspace {
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.foreground)
-                            .child("会话管理"),
+                            .child(t("Session Manager", "会话管理")),
                     ),
             )
             .when(tab == SessionListTab::Closed && closed_count > 0, |r| {
@@ -3724,9 +3900,15 @@ impl Workspace {
                                 .ghost()
                                 .xsmall()
                                 .rounded(px(7.))
-                                .label("全部归档")
-                                .accessibility_label("归档全部已关闭会话")
-                                .tooltip("将全部已关闭会话归档")
+                                .label(t("Archive all", "全部归档"))
+                                .accessibility_label(t(
+                                    "Archive all closed sessions",
+                                    "归档全部已关闭会话",
+                                ))
+                                .tooltip(t(
+                                    "Archive all closed sessions",
+                                    "将全部已关闭会话归档",
+                                ))
                                 .disabled(pending)
                                 .on_click(move |_, w, cx| {
                                     let slugs = archive_all_slugs.clone();
@@ -3744,9 +3926,15 @@ impl Workspace {
                                 .ghost()
                                 .xsmall()
                                 .rounded(px(7.))
-                                .label("清空")
-                                .accessibility_label("删除全部已关闭会话")
-                                .tooltip("永久删除全部已关闭会话")
+                                .label(t("Clear", "清空"))
+                                .accessibility_label(t(
+                                    "Delete all closed sessions",
+                                    "删除全部已关闭会话",
+                                ))
+                                .tooltip(t(
+                                    "Permanently delete all closed sessions",
+                                    "永久删除全部已关闭会话",
+                                ))
                                 .disabled(pending)
                                 .on_click(move |_, w, cx| {
                                     let slugs = clear_closed_slugs.clone();
@@ -3754,9 +3942,22 @@ impl Workspace {
                                     let _ = weak_clear_closed.update(cx, |s, cx| {
                                         s.confirm_delete_sessions(
                                             slugs,
-                                            format!("清空 {count} 个已关闭的会话？"),
-                                            "将永久删除这些已关闭会话及其对话记录，此操作无法撤销。工作区代码目录会保留。"
-                                                .into(),
+                                            if count == 1 {
+                                                tf!(
+                                                    "Clear {count} closed session?",
+                                                    "清空 {count} 个已关闭的会话？"
+                                                )
+                                            } else {
+                                                tf!(
+                                                    "Clear {count} closed sessions?",
+                                                    "清空 {count} 个已关闭的会话？"
+                                                )
+                                            },
+                                            t(
+                                                "This will permanently delete these closed sessions and their chat history. This action cannot be undone. The workspace code directory will be kept.",
+                                                "将永久删除这些已关闭会话及其对话记录，此操作无法撤销。工作区代码目录会保留。",
+                                            )
+                                            .into(),
                                             w,
                                             cx,
                                         );
@@ -3835,9 +4036,13 @@ impl Workspace {
 
         let body = if visible.is_empty() {
             let (empty_icon, empty_text) = match tab {
-                SessionListTab::Open => (Asset::MessageSquare, "暂无打开的会话"),
-                SessionListTab::Closed => (Asset::ListCollapse, "暂无已关闭的会话"),
-                SessionListTab::Archived => (Asset::Archive, "暂无已归档的会话"),
+                SessionListTab::Open => (Asset::MessageSquare, t("No open sessions", "暂无打开的会话")),
+                SessionListTab::Closed => {
+                    (Asset::ListCollapse, t("No closed sessions", "暂无已关闭的会话"))
+                }
+                SessionListTab::Archived => {
+                    (Asset::Archive, t("No archived sessions", "暂无已归档的会话"))
+                }
             };
             col()
                 .w_full()
@@ -3889,7 +4094,12 @@ impl Workspace {
                         .or_else(|| self.chats.last_activity_at(&slug))
                         .map(format_short_time);
                     let row_tip = if tab != SessionListTab::Open {
-                        format!("{} · {}（点击重新打开）", name, session.agent.name())
+                        tf!(
+                            "{} · {} (click to reopen)",
+                            "{} · {}（点击重新打开）",
+                            name,
+                            session.agent.name()
+                        )
                     } else {
                         format!("{} · {} · {}", name, session.agent.name(), status.label())
                     };
@@ -3982,7 +4192,7 @@ impl Workspace {
                             action_btn(
                                 SharedString::from(format!("sl-rename-{slug}")),
                                 Asset::Pencil,
-                                "重命名",
+                                t("Rename", "重命名"),
                                 false,
                             )
                             .on_click(move |_, w, cx| {
@@ -4007,7 +4217,7 @@ impl Workspace {
                             action_btn(
                                 SharedString::from(format!("sl-archive-{slug}")),
                                 Asset::Archive,
-                                "归档",
+                                t("Archive", "归档"),
                                 false,
                             )
                             .on_click(move |_, w, cx| {
@@ -4029,7 +4239,7 @@ impl Workspace {
                             action_btn(
                                 SharedString::from(format!("sl-close-{slug}")),
                                 Asset::Close,
-                                "关闭标签",
+                                t("Close tab", "关闭标签"),
                                 false,
                             )
                             .on_click(move |_, w, cx| {
@@ -4048,7 +4258,7 @@ impl Workspace {
                             action_btn(
                                 SharedString::from(format!("sl-restore-{slug}")),
                                 Asset::RotateCcw,
-                                "重新打开",
+                                t("Reopen", "重新打开"),
                                 false,
                             )
                             .on_click(move |_, w, cx| {
@@ -4072,7 +4282,7 @@ impl Workspace {
                         action_btn(
                             SharedString::from(format!("sl-delete-{slug}")),
                             Asset::Trash,
-                            "删除",
+                            t("Delete", "删除"),
                             true,
                         )
                         .on_click(move |_, w, cx| {
@@ -4080,9 +4290,12 @@ impl Workspace {
                             let _ = weak_del.update(cx, |s, cx| {
                                 s.confirm_delete_sessions(
                                     vec![del_slug.clone()],
-                                    format!("删除会话「{del_name}」？"),
-                                    "将永久删除该会话及其对话记录，此操作无法撤销。工作区代码目录会保留。"
-                                        .into(),
+                                    tf!("Delete session \"{del_name}\"?", "删除会话「{del_name}」？"),
+                                    t(
+                                        "This will permanently delete this session and its chat history. This action cannot be undone. The workspace code directory will be kept.",
+                                        "将永久删除该会话及其对话记录，此操作无法撤销。工作区代码目录会保留。",
+                                    )
+                                    .into(),
                                     w,
                                     cx,
                                 );
@@ -4119,17 +4332,17 @@ impl Workspace {
                     .gap_1()
                     .child(tab_button(
                         "session-list-tab-open",
-                        format!("已打开 ({open_count})"),
+                        tf!("Open ({open_count})", "已打开 ({open_count})"),
                         SessionListTab::Open,
                     ))
                     .child(tab_button(
                         "session-list-tab-closed",
-                        format!("已关闭 ({closed_count})"),
+                        tf!("Closed ({closed_count})", "已关闭 ({closed_count})"),
                         SessionListTab::Closed,
                     ))
                     .child(tab_button(
                         "session-list-tab-archived",
-                        format!("已归档 ({archived_count})"),
+                        tf!("Archived ({archived_count})", "已归档 ({archived_count})"),
                         SessionListTab::Archived,
                     )),
             )
@@ -4254,29 +4467,31 @@ impl Workspace {
                         .pr_10()
                         .justify_between()
                         .gap_2()
-                        .child(row().gap_2().child(heading("已归档会话")).when(
-                            total_count > 0,
-                            |r| {
-                                r.child(
-                                    div()
-                                        .px_1p5()
-                                        .py(px(1.))
-                                        .rounded_full()
-                                        .bg(surfaces.tint)
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .font_family(mono_font(cx))
-                                        .text_color(cx.theme().ring)
-                                        .child(count_label),
-                                )
-                            },
-                        ))
+                        .child(
+                            row()
+                                .gap_2()
+                                .child(heading(t("Archived Sessions", "已归档会话")))
+                                .when(total_count > 0, |r| {
+                                    r.child(
+                                        div()
+                                            .px_1p5()
+                                            .py(px(1.))
+                                            .rounded_full()
+                                            .bg(surfaces.tint)
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .font_family(mono_font(cx))
+                                            .text_color(cx.theme().ring)
+                                            .child(count_label),
+                                    )
+                                }),
+                        )
                         .when(total_count > 0, |r| {
                             r.child(
                                 div()
                                     .text_xs()
                                     .text_color(surfaces.sub)
-                                    .child("点击会话即可重新打开"),
+                                    .child(t("Click a session to reopen it", "点击会话即可重新打开")),
                             )
                         }),
                 )
@@ -4301,7 +4516,7 @@ impl Workspace {
                                     Input::new(&self.archive_modal.search)
                                         .appearance(false)
                                         .h(px(28.))
-                                        .aria_label("搜索已归档会话"),
+                                        .aria_label(t("Search archived sessions", "搜索已归档会话")),
                                 ),
                             )
                             .when(searching, |bar| {
@@ -4312,8 +4527,8 @@ impl Workspace {
                                         .size(px(20.))
                                         .rounded(px(5.))
                                         .icon(IconName::Close)
-                                        .tooltip("清除搜索")
-                                        .accessibility_label("清除搜索")
+                                        .tooltip(t("Clear search", "清除搜索"))
+                                        .accessibility_label(t("Clear search", "清除搜索"))
                                         .on_click(cx.listener(|s, _, w, cx| {
                                             s.archive_modal.clear_search(w, cx);
                                             cx.notify();
@@ -4336,7 +4551,10 @@ impl Workspace {
                         .with_size(px(22.))
                         .text_color(surfaces.sub.opacity(0.7)),
                 )
-                .child(hint("当前没有已归档的会话。", cx))
+                .child(hint(
+                    t("No archived sessions yet.", "当前没有已归档的会话。"),
+                    cx,
+                ))
         } else if filtered_count == 0 {
             col()
                 .flex_1()
@@ -4350,12 +4568,15 @@ impl Workspace {
                         .with_size(px(22.))
                         .text_color(surfaces.sub.opacity(0.7)),
                 )
-                .child(hint("没有匹配的已归档会话。", cx))
+                .child(hint(
+                    t("No matching archived sessions.", "没有匹配的已归档会话。"),
+                    cx,
+                ))
                 .child(
                     Button::new("reset-archived-search")
                         .ghost()
                         .small()
-                        .label("清除搜索")
+                        .label(t("Clear search", "清除搜索"))
                         .on_click(cx.listener(|s, _, w, cx| {
                             s.archive_modal.clear_search(w, cx);
                             cx.notify();
@@ -4393,7 +4614,8 @@ impl Workspace {
                                             false,
                                             cx,
                                         )
-                                        .accessibility_label(format!(
+                                        .accessibility_label(tf!(
+                                            "Reopen · {}",
                                             "重新打开 · {}",
                                             session.name
                                         )),
@@ -4405,8 +4627,8 @@ impl Workspace {
                                         session.slug
                                     )))
                                     .icon(gpui::assets::IconName::Trash)
-                                    .accessibility_label(format!("删除 · {}", session.name))
-                                    .tooltip(format!("删除 · {}", session.name))
+                                    .accessibility_label(tf!("Delete · {}", "删除 · {}", session.name))
+                                    .tooltip(tf!("Delete · {}", "删除 · {}", session.name))
                                     .ghost()
                                     .small()
                                     .focus_ring(false)
@@ -4414,9 +4636,15 @@ impl Workspace {
                                     .on_click(cx.listener(move |s, _, w, cx| {
                                         s.confirm_delete_sessions(
                                             vec![del_slug.clone()],
-                                            format!("删除会话「{del_name}」？"),
-                                            "删除会话记录并结束关联的进程。工作树、Git 分支和已写入的文件会保留。"
-                                                .into(),
+                                            tf!(
+                                                "Delete session \"{del_name}\"?",
+                                                "删除会话「{del_name}」？"
+                                            ),
+                                            t(
+                                                "Delete the session history and stop its associated process. The worktree, Git branch, and written files will be kept.",
+                                                "删除会话记录并结束关联的进程。工作树、Git 分支和已写入的文件会保留。",
+                                            )
+                                            .into(),
                                             w,
                                             cx,
                                         );
@@ -4438,7 +4666,8 @@ impl Workspace {
                                 .ghost()
                                 .small()
                                 .focus_ring(false)
-                                .label(format!(
+                                .label(tf!(
+                                    "Load more (showing {shown_count} / {filtered_count})",
                                     "加载更多（已显示 {shown_count} / {filtered_count}）"
                                 ))
                                 .on_click(cx.listener(move |s, _, _, cx| {
@@ -4457,7 +4686,10 @@ impl Workspace {
                         .py_2()
                         .text_xs()
                         .text_color(surfaces.sub)
-                        .child(format!("已显示全部 {filtered_count} 个已归档会话")),
+                        .child(tf!(
+                            "Showing all {filtered_count} archived sessions",
+                            "已显示全部 {filtered_count} 个已归档会话"
+                        )),
                 );
             }
 
@@ -4528,9 +4760,12 @@ impl Workspace {
                 anyhow::Ok(worktrees)
             });
             self.worktree_lookup = Some(cx.spawn(async move |this, cx| {
-                let result = load
-                    .await
-                    .map_err(|error| format!("无法读取已有工作树（{error:#}）"));
+                let result = load.await.map_err(|error| {
+                    tf!(
+                        "Unable to read existing worktrees ({error:#})",
+                        "无法读取已有工作树（{error:#}）"
+                    )
+                });
                 _ = this.update(cx, |s, cx| {
                     if s.form == form {
                         s.worktree_choices = Some(result);
@@ -4551,13 +4786,21 @@ impl Workspace {
         let project = &self.view.library.projects[project];
         let existing = workspace.map(|index| &project.workspaces[index]);
         let (title, save_id, save_label) = if existing.is_some() {
-            ("编辑工作区", "edit-workspace", "保存修改")
+            (
+                t("Edit Workspace", "编辑工作区"),
+                "edit-workspace",
+                t("Save Changes", "保存修改"),
+            )
         } else {
-            ("新建工作区", "create-workspace", "创建工作区")
+            (
+                t("New Workspace", "新建工作区"),
+                "create-workspace",
+                t("Create Workspace", "创建工作区"),
+            )
         };
         let label = match &self.checkout {
-            Checkout::Project => "项目目录".to_owned(),
-            Checkout::NewWorktree => "新建工作树".to_owned(),
+            Checkout::Project => t("Project directory", "项目目录").to_owned(),
+            Checkout::NewWorktree => t("New worktree", "新建工作树").to_owned(),
             Checkout::ExistingWorktree(dir) => dir
                 .file_name()
                 .unwrap_or(dir.as_os_str())
@@ -4579,7 +4822,7 @@ impl Workspace {
             .h(px(ACTION_HEIGHT))
             .label(label)
             .dropdown_caret(true)
-            .accessibility_label("选择工作区目录")
+            .accessibility_label(t("Select workspace directory", "选择工作区目录"))
             .disabled(self.is_processing())
             .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
                 let menu_width = px(500.);
@@ -4600,13 +4843,21 @@ impl Workspace {
                 };
                 menu = menu
                     .max_w(menu_width)
-                    .item(item(PopupMenuItem::new("项目目录"), Checkout::Project))
                     .item(item(
-                        PopupMenuItem::new("新建工作树（从当前 HEAD）"),
+                        PopupMenuItem::new(t("Project directory", "项目目录")),
+                        Checkout::Project,
+                    ))
+                    .item(item(
+                        PopupMenuItem::new(t(
+                            "New worktree (from current HEAD)",
+                            "新建工作树（从当前 HEAD）",
+                        )),
                         Checkout::NewWorktree,
                     ));
                 match &available {
-                    None => menu.separator().label("正在读取已有工作树…"),
+                    None => menu
+                        .separator()
+                        .label(t("Loading existing worktrees…", "正在读取已有工作树…")),
                     Some(Err(error)) => menu.separator().label(error.clone()),
                     Some(Ok(worktrees)) if !worktrees.is_empty() => {
                         menu = menu.separator();
@@ -4649,20 +4900,23 @@ impl Workspace {
             .child(div().pr_8().child(heading(title)))
             .child(readonly_form_field(
                 "workspace-form-project-name",
-                "所属项目",
+                t("Project", "所属项目"),
                 project.name(),
                 Asset::Folder,
                 &surfaces,
                 cx,
             ))
             .child(
-                col().gap_1p5().child(hint("工作区名称", cx)).child(
-                    Input::new(&self.workspace_name)
-                        .bg(field_fill)
-                        .h(px(ACTION_HEIGHT))
-                        .aria_label("工作区名称")
-                        .disabled(self.is_processing()),
-                ),
+                col()
+                    .gap_1p5()
+                    .child(hint(t("Workspace name", "工作区名称"), cx))
+                    .child(
+                        Input::new(&self.workspace_name)
+                            .bg(field_fill)
+                            .h(px(ACTION_HEIGHT))
+                            .aria_label(t("Workspace name", "工作区名称"))
+                            .disabled(self.is_processing()),
+                    ),
             )
             .when(project.is_git(), |d| {
                 let directory = if let Some(workspace) =
@@ -4671,13 +4925,19 @@ impl Workspace {
                     let path = dunce::simplified(workspace.directory(project)).display();
                     col()
                         .gap_1p5()
-                        .child(hint("工作目录", cx))
+                        .child(hint(t("Working directory", "工作目录"), cx))
                         .child(div().child(path.to_string()))
-                        .child(hint("已有会话使用此工作目录。", cx))
+                        .child(hint(
+                            t(
+                                "Existing sessions use this working directory.",
+                                "已有会话使用此工作目录。",
+                            ),
+                            cx,
+                        ))
                 } else {
                     col()
                         .gap_1p5()
-                        .child(hint("工作目录", cx))
+                        .child(hint(t("Working directory", "工作目录"), cx))
                         .child(checkout)
                         .when_some(
                             match &self.checkout {
@@ -4700,7 +4960,7 @@ impl Workspace {
                     .border_color(cx.theme().border)
                     .child(self.button(
                         "cancel-workspace",
-                        "取消",
+                        t("Cancel", "取消"),
                         Click::Cancel,
                         self.is_processing(),
                         cx,
@@ -4733,25 +4993,25 @@ fn build_session_menu_items(
     let weak_details = weak.clone();
     menu.when(can_promote, |menu| {
         menu.item(item(
-            "转为常规会话",
+            t("Promote to regular session", "转为常规会话"),
             Asset::ArrowUpRight,
             Click::Run(Command::PromoteSideChat(slug_owned.clone())),
         ))
         .separator()
     })
     .item(item(
-        "重命名会话",
+        t("Rename session", "重命名会话"),
         Asset::Pencil,
         Click::Form(Form::RenameSession(slug_owned.clone(), name.clone())),
     ))
     .item(session_view::menu_item(weak.clone(), slug_owned.clone()))
     .item(item(
-        "导出 Markdown",
+        t("Export Markdown", "导出 Markdown"),
         Asset::Download,
         Click::Chat(ChatAction::ExportMarkdown(slug_owned.clone())),
     ))
     .item(
-        PopupMenuItem::new("复制会话详情")
+        PopupMenuItem::new(t("Copy session details", "复制会话详情"))
             .icon(Asset::Copy)
             .on_click(move |_, _, cx| {
                 let _ = weak_details.update(cx, |workspace, cx| {
@@ -4761,7 +5021,7 @@ fn build_session_menu_items(
     )
     .when_some(session_id, |menu, id| {
         menu.item(
-            PopupMenuItem::new("复制会话 ID")
+            PopupMenuItem::new(t("Copy session ID", "复制会话 ID"))
                 .icon(Asset::Copy)
                 .on_click(move |_, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(id.clone()));
@@ -4776,13 +5036,13 @@ fn build_session_menu_items(
             let has_idle = !idle_slugs.is_empty();
             menu.separator()
                 .item(item(
-                    "关闭标签页",
+                    t("Close tab", "关闭标签页"),
                     Asset::X,
                     Click::CloseSession(slug_owned.clone()),
                 ))
                 .item(
                     item(
-                        "关闭其他标签页",
+                        t("Close other tabs", "关闭其他标签页"),
                         Asset::CopyX,
                         Click::CloseSessions(other_slugs, Some(slug_owned.clone())),
                     )
@@ -4790,7 +5050,7 @@ fn build_session_menu_items(
                 )
                 .item(
                     item(
-                        "关闭全部标签页",
+                        t("Close all tabs", "关闭全部标签页"),
                         Asset::SquareX,
                         Click::CloseSessions(all_slugs, None),
                     )
@@ -4798,7 +5058,7 @@ fn build_session_menu_items(
                 )
                 .item(
                     item(
-                        "关闭空闲标签页",
+                        t("Close idle tabs", "关闭空闲标签页"),
                         Asset::BrushCleaning,
                         Click::CloseSessions(idle_slugs, None),
                     )
@@ -4808,12 +5068,12 @@ fn build_session_menu_items(
     )
     .separator()
     .item(item(
-        "归档会话",
+        t("Archive session", "归档会话"),
         Asset::Archive,
         Click::Run(Command::Archive(slug_owned.clone(), true)),
     ))
     .item(item(
-        "删除会话",
+        t("Delete session", "删除会话"),
         Asset::Trash,
         Click::Form(Form::Delete(slug_owned, name)),
     ))
@@ -4987,7 +5247,11 @@ mod tests {
 
     #[gpui::test]
     fn pending_queue_button_style_follows_next_item_severity(cx: &mut gpui::TestAppContext) {
-        use super::{Asset, PendingSeverity, Surfaces, pending_queue_button_style};
+        use super::{
+            Asset, PendingSeverity, Surfaces, pending_queue_button_label,
+            pending_queue_button_style,
+        };
+        use gpui::component::ActiveTheme as _;
 
         cx.update(|cx| {
             gpui::init(cx);
@@ -4995,18 +5259,38 @@ mod tests {
             let surfaces = Surfaces::new(cx);
 
             let (unread_icon, unread_fg, unread_bg, unread_border) =
-                pending_queue_button_style(PendingSeverity::Unread, &surfaces);
+                pending_queue_button_style(PendingSeverity::Unread, &surfaces, cx);
             assert!(matches!(unread_icon, Asset::CircleCheck));
             assert_eq!(unread_fg, surfaces.positive_badge_fg);
             assert_eq!(unread_bg, surfaces.positive.opacity(0.11));
             assert_eq!(unread_border, surfaces.positive.opacity(0.24));
 
             let (attn_icon, attn_fg, attn_bg, attn_border) =
-                pending_queue_button_style(PendingSeverity::NeedsAttention, &surfaces);
+                pending_queue_button_style(PendingSeverity::NeedsAttention, &surfaces, cx);
             assert!(matches!(attn_icon, Asset::CircleAlert));
             assert_eq!(attn_fg, surfaces.warning);
             assert_eq!(attn_bg, surfaces.warning.opacity(0.12));
             assert_eq!(attn_border, surfaces.warning.opacity(0.28));
+
+            let (running_icon, running_fg, running_bg, running_border) =
+                pending_queue_button_style(PendingSeverity::Running, &surfaces, cx);
+            assert!(matches!(running_icon, Asset::LoaderCircle));
+            assert_eq!(running_fg, cx.theme().ring);
+            assert_eq!(running_bg, cx.theme().ring.opacity(0.12));
+            assert_eq!(running_border, cx.theme().ring.opacity(0.28));
+
+            assert_eq!(
+                pending_queue_button_label(PendingSeverity::NeedsAttention, 1, 2, 3),
+                "Pending (3)"
+            );
+            assert_eq!(
+                pending_queue_button_label(PendingSeverity::Unread, 0, 2, 3),
+                "Pending (2)"
+            );
+            assert_eq!(
+                pending_queue_button_label(PendingSeverity::Running, 0, 0, 2),
+                "Running (2)"
+            );
         });
     }
 

@@ -57,7 +57,11 @@ impl QuestionCard {
                             if state.selected.is_empty() && !other.default.is_empty() {
                                 state.selected.push(options.len());
                             }
-                            Some((other.default.clone(), other.secret, Some("输入自定义答案…")))
+                            Some((
+                                other.default.clone(),
+                                other.secret,
+                                Some(t("Enter custom answer…", "输入自定义答案…")),
+                            ))
                         } else {
                             None
                         }
@@ -209,7 +213,7 @@ fn clamp_active_index(index: usize, count: usize) -> Option<usize> {
 fn tab_label_fallback(label: &str, index: usize) -> String {
     let trimmed = label.trim();
     if trimmed.is_empty() {
-        format!("问题 {}", index + 1)
+        tf!("Question {}", "问题 {}", index + 1)
     } else {
         trimmed.to_owned()
     }
@@ -297,7 +301,7 @@ impl FieldState {
                 input()
                     .trim()
                     .parse::<i64>()
-                    .map_err(|_| "请输入有效的整数")?
+                    .map_err(|_| t("Please enter a valid integer", "请输入有效的整数"))?
             )),
             FieldKind::Number { .. } => Some(json!(
                 input()
@@ -305,7 +309,7 @@ impl FieldState {
                     .parse::<f64>()
                     .ok()
                     .filter(|value| value.is_finite())
-                    .ok_or("请输入有效的数字")?
+                    .ok_or_else(|| t("Please enter a valid number", "请输入有效的数字"))?
             )),
             FieldKind::Toggle { .. } => self.selected.first().map(|&index| json!(index == 0)),
         };
@@ -338,9 +342,9 @@ impl QuestionCard {
                 .on_click(cx.listener(move |s, _, w, cx| on_action(s, action, w, cx)))
         };
         let title = if card.question.source.is_empty() {
-            "智能体提问".to_owned()
+            t("Agent question", "智能体提问").to_owned()
         } else {
-            format!("提问 · {}", card.question.source)
+            tf!("Question · {}", "提问 · {}", card.question.source)
         };
         let total = card.question.fields.len();
         let active = clamp_active_index(card.active, total).unwrap_or(0);
@@ -374,13 +378,13 @@ impl QuestionCard {
                             let has_error = state.error.is_some();
                             let tab_title = tab_label_fallback(&field.label, index);
                             let status_hint = if has_error {
-                                "（有待修正）"
+                                t(" (needs fix)", "（有待修正）")
                             } else if answered {
-                                "（已作答）"
+                                t(" (answered)", "（已作答）")
                             } else if field.required {
-                                "（必填）"
+                                t(" (required)", "（必填）")
                             } else {
-                                "（可选）"
+                                t(" (optional)", "（可选）")
                             };
                             let tooltip_text =
                                 format!("{}. {}{}", index + 1, tab_title, status_hint);
@@ -526,7 +530,7 @@ impl QuestionCard {
                         )
                         .when(field.required, |d| {
                             d.child(
-                                label("question-required", "必填")
+                                label("question-required", t("Required", "必填"))
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
                                     .flex_shrink_0(),
@@ -564,17 +568,27 @@ impl QuestionCard {
         let footer = if total > 1 {
             let has_prev = active > 0;
             let has_next = active + 1 < total;
-            let next_btn = button("next-question", "下一题", QuestionAction::Tab(active + 1));
+            let next_btn = button(
+                "next-question",
+                t("Next", "下一题"),
+                QuestionAction::Tab(active + 1),
+            );
             let next_btn = if can_submit {
                 next_btn.ghost()
             } else {
                 next_btn.primary()
             };
-            let submit_btn = button("submit-answer", "提交答案", QuestionAction::Submit).primary();
+            let submit_btn = button(
+                "submit-answer",
+                t("Submit", "提交答案"),
+                QuestionAction::Submit,
+            )
+            .primary();
             panel_footer()
                 .child(
                     hint(
-                        format!(
+                        tf!(
+                            "Question {} / {} · {}/{} answered",
                             "第 {} / {} 题 · 已答 {}/{}",
                             active + 1,
                             total,
@@ -586,10 +600,17 @@ impl QuestionCard {
                     .flex_1()
                     .min_w_0(),
                 )
-                .child(button("skip-question", "跳过", QuestionAction::Decline).ghost())
+                .child(
+                    button("skip-question", t("Skip", "跳过"), QuestionAction::Decline).ghost(),
+                )
                 .when(has_prev, |d| {
                     d.child(
-                        button("prev-question", "上一题", QuestionAction::Tab(active - 1)).ghost(),
+                        button(
+                            "prev-question",
+                            t("Previous", "上一题"),
+                            QuestionAction::Tab(active - 1),
+                        )
+                        .ghost(),
                     )
                 })
                 .when(has_next, |d| d.child(next_btn))
@@ -597,9 +618,18 @@ impl QuestionCard {
         } else {
             panel_footer()
                 .justify_end()
-                .child(button("skip-question", "跳过", QuestionAction::Decline).ghost())
+                .child(
+                    button("skip-question", t("Skip", "跳过"), QuestionAction::Decline).ghost(),
+                )
                 .when(can_submit, |d| {
-                    d.child(button("submit-answer", "提交答案", QuestionAction::Submit).primary())
+                    d.child(
+                        button(
+                            "submit-answer",
+                            t("Submit", "提交答案"),
+                            QuestionAction::Submit,
+                        )
+                        .primary(),
+                    )
                 })
         };
 
@@ -623,7 +653,7 @@ impl QuestionCard {
                             .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
                     })
                     .when(pending > 1, |d| {
-                        d.child(hint(format!("{} 组待回答", pending), cx))
+                        d.child(hint(tf!("{pending} pending", "{pending} 组待回答"), cx))
                     }),
             )
             .when(total > 0 && !card.question.message.is_empty(), |d| {
@@ -760,7 +790,10 @@ impl QuestionCard {
                 }))
                 .when_some(other.as_ref(), |d, other| {
                     let other_index = options.len();
-                    let description = other.description.as_deref().or(Some("自定义输入"));
+                    let description = other
+                        .description
+                        .as_deref()
+                        .or_else(|| Some(t("Custom input", "自定义输入")));
                     d.child(
                         div()
                             .w_full()
@@ -788,13 +821,13 @@ impl QuestionCard {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(choice(0, "是".into(), None, false)),
+                        .child(choice(0, t("Yes", "是").into(), None, false)),
                 )
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(choice(1, "否".into(), None, false)),
+                        .child(choice(1, t("No", "否").into(), None, false)),
                 ),
             _ => col().pt_0p5().child(input(field.label.clone())),
         }
@@ -817,6 +850,6 @@ mod tests {
     fn tab_label_uses_trimmed_label_or_numbered_fallback() {
         assert_eq!(tab_label_fallback("框架选择", 0), "框架选择");
         assert_eq!(tab_label_fallback("  数据库  ", 1), "数据库");
-        assert_eq!(tab_label_fallback("   ", 2), "问题 3");
+        assert_eq!(tab_label_fallback("   ", 2), "Question 3");
     }
 }

@@ -7,6 +7,7 @@ use crate::session_messages::{
     CACHE_VERSION, CachedRole, MAX_CACHE_BYTES, cache_file_size, read_cache,
 };
 use crate::store::session_file_name as file_name;
+use crate::ui::t;
 use crate::{acp, attachment::ImageAttachment, store::ReplyTimings};
 use agent_client_protocol::v1::schema::{SessionId, ToolCallId, ToolCallStatus, ToolKind};
 use anyhow::Result;
@@ -212,10 +213,10 @@ impl From<CachedToolResult> for ToolResult {
         match result {
             CachedToolResult::Text { label, text } => {
                 let label = match label.as_str() {
-                    "输出" => "输出",
-                    "终端" => "终端",
-                    "关联会话" => "关联会话",
-                    _ => "输出",
+                    "输出" | "Output" => t("Output", "输出"),
+                    "终端" | "Terminal" => t("Terminal", "终端"),
+                    "关联会话" | "Linked session" => t("Linked session", "关联会话"),
+                    _ => t("Output", "输出"),
                 };
                 Self::Text(label, text)
             }
@@ -252,11 +253,17 @@ struct CachedTool {
 
 fn static_interrupted_label(text: &str) -> &'static str {
     match text {
-        "本轮已取消" => "本轮已取消",
-        "网络中断，结果待核对" => "网络中断，结果待核对",
-        "请求失败，结果待核对" => "请求失败，结果待核对",
-        "连接已断开，结果待核对" => "连接已断开，结果待核对",
-        _ => "已中断",
+        "本轮已取消" | "Turn cancelled" => t("Turn cancelled", "本轮已取消"),
+        "网络中断，结果待核对" | "Network interrupted, check result" => {
+            t("Network interrupted, check result", "网络中断，结果待核对")
+        }
+        "请求失败，结果待核对" | "Request failed, check result" => {
+            t("Request failed, check result", "请求失败，结果待核对")
+        }
+        "连接已断开，结果待核对" | "Disconnected, check result" => {
+            t("Disconnected, check result", "连接已断开，结果待核对")
+        }
+        _ => t("Interrupted", "已中断"),
     }
 }
 
@@ -378,7 +385,7 @@ impl From<CachedTool> for Tool {
                     tool.status,
                     ToolCallStatus::Pending | ToolCallStatus::InProgress
                 )
-                .then_some("已中断")
+                .then(|| t("Interrupted", "已中断"))
             });
         Self {
             title: tool.title,

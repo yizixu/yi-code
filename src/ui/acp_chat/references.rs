@@ -7,38 +7,141 @@ use gpui::{
 use std::rc::Rc;
 
 #[derive(Clone, Copy)]
-struct Category(&'static str, IconName, &'static str);
+struct Category {
+    en: &'static str,
+    zh: &'static str,
+    icon: IconName,
+    detail_en: &'static str,
+    detail_zh: &'static str,
+}
 
-const SESSION: Category = Category(
+impl Category {
+    const fn new(
+        en: &'static str,
+        zh: &'static str,
+        icon: IconName,
+        detail_en: &'static str,
+        detail_zh: &'static str,
+    ) -> Self {
+        Self {
+            en,
+            zh,
+            icon,
+            detail_en,
+            detail_zh,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        t(self.en, self.zh)
+    }
+
+    fn detail(self) -> &'static str {
+        t(self.detail_en, self.detail_zh)
+    }
+
+    fn matches_prefix(self, prefix: &str) -> bool {
+        self.en.eq_ignore_ascii_case(prefix) || self.zh.eq_ignore_ascii_case(prefix)
+    }
+
+    fn strip_name(self, text: &str) -> Option<&str> {
+        text.strip_prefix(self.zh)
+            .or_else(|| text.strip_prefix(self.en))
+    }
+}
+
+const SESSION: Category = Category::new(
+    "Session",
     "会话",
     IconName::MessageSquare,
+    "All workspaces, side chats, group members, and archived sessions",
     "所有工作区、协作会话、群成员和已归档会话",
 );
-const MODEL: Category = Category(
+const MODEL: Category = Category::new(
+    "Model",
     "模型",
     IconName::Sparkles,
+    "Search by name or ID, or type @Codex:<model-id>",
     "按名称或 ID 搜索，也可输入 @Codex:模型ID",
 );
-const AGENT: Category = Category(
+const AGENT: Category = Category::new(
+    "Agent",
     "智能体",
     IconName::Zap,
+    "Antigravity, Codex, OpenCode, CodeBuddy",
     "Antigravity、Codex、OpenCode、CodeBuddy",
 );
-const FILE: Category = Category("文件", IconName::File, "当前工作区的文件和目录");
-const TERMINAL: Category = Category(
+const FILE: Category = Category::new(
+    "File",
+    "文件",
+    IconName::File,
+    "Files and directories in the current workspace",
+    "当前工作区的文件和目录",
+);
+const TERMINAL: Category = Category::new(
+    "Terminal",
     "终端",
     IconName::SquareTerminal,
+    "Open terminal tabs across all workspaces",
     "所有工作区已打开的终端标签页",
 );
-const BOT: Category = Category("Bot", IconName::Bot, "全局 Bot");
-const GROUP: Category = Category("群聊", IconName::MessageSquare, "所有项目的群聊");
-const PROJECT: Category = Category("项目", IconName::Folder, "项目名称和路径");
-const WORKSPACE: Category = Category("工作区", IconName::FolderTree, "工作区名称、ID 和目录");
-const GIT: Category = Category("Git", IconName::GitBranch, "分支、最近提交和变更");
-const MESSAGE: Category = Category("消息", IconName::FileText, "已加载会话和群聊的消息摘录");
-const MEMORY: Category = Category("记忆", IconName::Brain, "全局、项目和 Bot 的记忆摘录");
-const PLAN: Category = Category("计划", IconName::ClipboardList, "当前会话的任务和计划文档");
-const COMMAND: Category = Category("技能", IconName::Wrench, "当前智能体提供的技能和命令");
+const BOT: Category = Category::new("Bot", "Bot", IconName::Bot, "Global bots", "全局 Bot");
+const GROUP: Category = Category::new(
+    "Group",
+    "群聊",
+    IconName::MessageSquare,
+    "Group chats across all projects",
+    "所有项目的群聊",
+);
+const PROJECT: Category = Category::new(
+    "Project",
+    "项目",
+    IconName::Folder,
+    "Project names and paths",
+    "项目名称和路径",
+);
+const WORKSPACE: Category = Category::new(
+    "Workspace",
+    "工作区",
+    IconName::FolderTree,
+    "Workspace names, IDs, and directories",
+    "工作区名称、ID 和目录",
+);
+const GIT: Category = Category::new(
+    "Git",
+    "Git",
+    IconName::GitBranch,
+    "Branches, recent commits, and changes",
+    "分支、最近提交和变更",
+);
+const MESSAGE: Category = Category::new(
+    "Message",
+    "消息",
+    IconName::FileText,
+    "Message excerpts from loaded sessions and groups",
+    "已加载会话和群聊的消息摘录",
+);
+const MEMORY: Category = Category::new(
+    "Memory",
+    "记忆",
+    IconName::Brain,
+    "Global, project, and bot memory excerpts",
+    "全局、项目和 Bot 的记忆摘录",
+);
+const PLAN: Category = Category::new(
+    "Plan",
+    "计划",
+    IconName::ClipboardList,
+    "Tasks and plan documents in the current session",
+    "当前会话的任务和计划文档",
+);
+const COMMAND: Category = Category::new(
+    "Skill",
+    "技能",
+    IconName::Wrench,
+    "Skills and commands provided by the current agent",
+    "当前智能体提供的技能和命令",
+);
 const CATEGORIES: &[Category] = &[
     SESSION, MODEL, AGENT, FILE, TERMINAL, BOT, GROUP, PROJECT, WORKSPACE, GIT, MESSAGE, MEMORY,
     PLAN, COMMAND,
@@ -47,12 +150,13 @@ const CATEGORIES: &[Category] = &[
 pub(super) fn categories() -> Rc<[Row]> {
     CATEGORIES
         .iter()
-        .map(|&Category(name, icon, detail)| {
+        .map(|&category| {
+            let name = category.name();
             Row::Ready(PopupItem {
                 label: name.into(),
-                detail: detail.into(),
+                detail: category.detail().into(),
                 badge: None,
-                icon,
+                icon: category.icon,
                 action: PopupAction::Insert(format!("@{name}:")),
             })
         })
@@ -71,7 +175,7 @@ impl<'a> Query<'a> {
         let provider = Agent::ALL
             .into_iter()
             .find(|a| a.name().eq_ignore_ascii_case(prefix));
-        let category = CATEGORIES.iter().find(|c| c.0.eq_ignore_ascii_case(prefix));
+        let category = CATEGORIES.iter().find(|c| c.matches_prefix(prefix));
         let term = if provider.is_some() || category.is_some() {
             term
         } else {
@@ -85,7 +189,7 @@ impl<'a> Query<'a> {
     }
 
     fn includes(&self, category: Category) -> bool {
-        self.provider.is_none() && self.category.is_none_or(|c| c.0 == category.0)
+        self.provider.is_none() && self.category.is_none_or(|c| c.en == category.en)
     }
 }
 
@@ -111,15 +215,17 @@ fn title(text: &str) -> &str {
         return body;
     };
     let field = match kind {
-        "@会话" | "@消息" if body.contains(" · group_id=") => " · group_id=",
-        "@会话" | "@消息" => " · session_id=",
-        "@群聊" => " · group_id=",
-        "@工作区" => " · workspace_id=",
-        "@终端" if body.contains(" · workspace_id=") => " · workspace_id=",
-        "@终端" => " · terminal_id=",
+        "@Session" | "@会话" | "@Message" | "@消息" if body.contains(" · group_id=") => {
+            " · group_id="
+        }
+        "@Session" | "@会话" | "@Message" | "@消息" => " · session_id=",
+        "@Group" | "@群聊" => " · group_id=",
+        "@Workspace" | "@工作区" => " · workspace_id=",
+        "@Terminal" | "@终端" if body.contains(" · workspace_id=") => " · workspace_id=",
+        "@Terminal" | "@终端" => " · terminal_id=",
         "@Bot" => " · bot_id=",
-        "@模型" => " · model=",
-        "@记忆" => " · target=",
+        "@Model" | "@模型" => " · model=",
+        "@Memory" | "@记忆" => " · target=",
         _ => return body,
     };
     body.rsplit_once(field).map_or(body, |(label, _)| label)
@@ -137,10 +243,10 @@ fn spans(text: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
             return None;
         }
         let rest = &text[start + 1..];
-        let category = CATEGORIES
+        let after_category = CATEGORIES
             .iter()
-            .find(|category| rest.starts_with(category.0))?;
-        let body = rest[category.0.len()..].strip_prefix('「')?;
+            .find_map(|category| category.strip_name(rest))?;
+        let body = after_category.strip_prefix('「')?;
         let (value, tail) = body.split_once("」 ")?;
         if value.is_empty() || value.contains(char::is_control) {
             return None;
@@ -204,12 +310,12 @@ impl Reference {
     }
 
     fn item(&self) -> PopupItem {
-        let Category(kind, icon, _) = self.category;
+        let kind = self.category.name();
         PopupItem {
             label: self.label.clone(),
             detail: self.detail.clone(),
             badge: Some(kind),
-            icon,
+            icon: self.category.icon,
             action: PopupAction::Reference(format!("@{kind}「{}」 ", single_line(&self.value))),
         }
     }
@@ -252,7 +358,7 @@ impl Row {
                 };
                 let (_, _, session) = ws.view.library.session_workspace(slug)?;
                 let speaker = match role {
-                    RoleInChat::User => "我",
+                    RoleInChat::User => t("Me", "我"),
                     RoleInChat::Agent => session.agent.name(),
                     RoleInChat::Thought => return None,
                 };
@@ -364,7 +470,7 @@ impl Catalog {
                         .iter()
                         .map(|m| m.name.as_str())
                         .collect::<Vec<_>>()
-                        .join("、");
+                        .join(t(", ", "、"));
                     catalog.entries.push(Reference::new(
                         GROUP,
                         &group.name,
@@ -452,14 +558,14 @@ impl Catalog {
             for tab in &group.tabs {
                 let update = tab.session.updates.borrow();
                 let status = match update.status {
-                    TerminalStatus::Starting => "启动中",
-                    TerminalStatus::Exited(_) => "已退出",
-                    TerminalStatus::Running if update.busy => "运行中",
-                    TerminalStatus::Running => "空闲",
+                    TerminalStatus::Starting => t("Starting", "启动中"),
+                    TerminalStatus::Exited(_) => t("Exited", "已退出"),
+                    TerminalStatus::Running if update.busy => t("Running", "运行中"),
+                    TerminalStatus::Running => t("Idle", "空闲"),
                 };
                 let mut state = String::new();
                 if is_current_dir && active_id == Some(tab.id) {
-                    state.push_str("当前 · ");
+                    state.push_str(t("Current · ", "当前 · "));
                 }
                 state.push_str(status);
                 state.push_str(" · ");
@@ -495,21 +601,21 @@ impl Catalog {
         let slug = &session.slug;
         let mut state = String::new();
         if task(&ws.view).is_some_and(|t| t.slug == *slug) {
-            state.push_str("当前 · ");
+            state.push_str(t("Current · ", "当前 · "));
         }
         if session.archived {
-            state.push_str("已归档 · ");
+            state.push_str(t("Archived · ", "已归档 · "));
         } else if session.closed && !session.is_group_member() {
-            state.push_str("已关闭 · ");
+            state.push_str(t("Closed · ", "已关闭 · "));
         }
         if session.side_chat {
-            state.push_str("协作 · ");
+            state.push_str(t("Side chat · ", "协作 · "));
         }
         let mut id = format!("session_id={slug}");
         if session.is_group_member()
             && let Some(group) = ws.view.library.member_group(slug)
         {
-            state.push_str(&format!("群成员 · {} · ", group.name));
+            state.push_str(&tf!("Group member · {} · ", "群成员 · {} · ", group.name));
             id = format!("group_id={} · member_id={slug}", group.id);
         }
         let mut detail = format!("{state}{origin} · {agent} · {slug}");
@@ -565,10 +671,13 @@ impl Catalog {
                 composer::match_score(
                     term,
                     "",
-                    &format!("消息 {speaker} · {} · session_id={slug}", session.name),
+                    &format!(
+                        "message 消息 {speaker} · {} · session_id={slug}",
+                        session.name
+                    ),
                 )
             };
-            let user = score("我");
+            let user = score(t("Me", "我"));
             let agent = score(session.agent.name());
             for (index, entry) in chat.entries.iter().enumerate().rev() {
                 let Entry::Message(role, _, text, _) = entry else {
@@ -593,7 +702,7 @@ impl Catalog {
             }
         }
         for (_, _, group) in ws.view.library.groups() {
-            let source = format!("消息 {} · group_id={}", group.name, group.id);
+            let source = format!("message 消息 {} · group_id={}", group.name, group.id);
             let source_score = composer::match_score(term, "", &source);
             for (index, round) in ws.groups.public_rounds(group.id).iter().enumerate().rev() {
                 let round_score = source_score.or_else(|| {
@@ -671,23 +780,28 @@ impl Catalog {
             .filter(|b| !b.is_empty())
         {
             let detail = if branch == &view.branch {
-                "当前分支"
+                t("Current branch", "当前分支")
             } else {
-                "分支"
+                t("Branch", "分支")
             };
             entries.push(Reference::new(
                 GIT,
                 branch,
                 detail.into(),
-                format!("分支 {branch}"),
+                tf!("Branch {branch}", "分支 {branch}"),
             ));
         }
         for commit in &view.commits {
             entries.push(Reference::new(
                 GIT,
                 &commit.subject,
-                format!("提交 {} · {}", commit.hash, commit.time),
-                format!("提交 {} · {}", commit.hash, commit.subject),
+                tf!("Commit {} · {}", "提交 {} · {}", commit.hash, commit.time),
+                tf!(
+                    "Commit {} · {}",
+                    "提交 {} · {}",
+                    commit.hash,
+                    commit.subject
+                ),
             ));
         }
         if !view.files.is_empty() {
@@ -696,19 +810,19 @@ impl Catalog {
                 .iter()
                 .map(|f| f.path.as_str())
                 .collect::<Vec<_>>()
-                .join("、");
+                .join(t(", ", "、"));
             entries.push(Reference::new(
                 GIT,
                 "git-changes",
-                format!("当前 {} 项变更", view.files.len()),
-                format!("当前变更 · {paths}"),
+                tf!("{} current changes", "当前 {} 项变更", view.files.len()),
+                tf!("Current changes · {paths}", "当前变更 · {paths}"),
             ));
             for file in &view.files {
                 entries.push(Reference::new(
                     GIT,
                     &file.path,
-                    format!("变更 · {}", file.status),
-                    format!("变更 {} · {}", file.path, file.status),
+                    tf!("Change · {}", "变更 · {}", file.status),
+                    tf!("Change {} · {}", "变更 {} · {}", file.path, file.status),
                 ));
             }
         }
@@ -730,10 +844,13 @@ impl Catalog {
             .collect();
         if provider.is_none() {
             for entry in self.entries.iter().chain(self.memories.iter().flatten()) {
-                if category.is_some_and(|c| c.0 != entry.category.0) {
+                if category.is_some_and(|c| c.en != entry.category.en) {
                     continue;
                 }
-                let search = format!("{} {} {}", entry.category.0, entry.label, entry.detail);
+                let search = format!(
+                    "{} {} {} {}",
+                    entry.category.en, entry.category.zh, entry.label, entry.detail
+                );
                 if let Some(score) = composer::match_score(term, &entry.label, &search) {
                     results.push((score, Row::Ready(entry.item())));
                 }
@@ -753,7 +870,7 @@ impl Catalog {
                     let mut item = Reference::new(FILE, &file.name, file.path.clone(), path).item();
                     if file.is_dir {
                         item.icon = IconName::Folder;
-                        item.badge = Some("目录");
+                        item.badge = Some(t("Directory", "目录"));
                     }
                     results.push((score, Row::Ready(item)));
                 }
@@ -770,7 +887,7 @@ impl Catalog {
         term: &str,
     ) -> Vec<(u32, PopupItem)> {
         let mut results = Vec::new();
-        if category.is_some_and(|c| c.0 != AGENT.0 && c.0 != MODEL.0) {
+        if category.is_some_and(|c| c.en != AGENT.en && c.en != MODEL.en) {
             return results;
         }
         for agent in Agent::ALL {
@@ -780,21 +897,25 @@ impl Catalog {
             let name = agent.name();
             let key = settings::provider_config_key(agent);
             if provider.is_none()
-                && category.is_none_or(|c| c.0 == AGENT.0)
-                && let Some(score) = composer::match_score(term, name, &format!("智能体 {name}"))
+                && category.is_none_or(|c| c.en == AGENT.en)
+                && let Some(score) =
+                    composer::match_score(term, name, &format!("agent 智能体 {name}"))
             {
                 results.push((
                     score,
                     Reference::new(
                         AGENT,
                         name,
-                        format!("@{name}: 搜索此智能体的模型"),
+                        tf!(
+                            "@{name}: Search models for this agent",
+                            "@{name}: 搜索此智能体的模型"
+                        ),
                         name.into(),
                     )
                     .item(),
                 ));
             }
-            if category.is_some_and(|c| c.0 == AGENT.0) {
+            if category.is_some_and(|c| c.en == AGENT.en) {
                 continue;
             }
             let mut seen = HashSet::new();
@@ -802,9 +923,11 @@ impl Catalog {
                 if !id.is_empty() && seen.insert(id.to_owned()) {
                     let score = if id.eq_ignore_ascii_case(term) {
                         0
-                    } else if let Some(score) =
-                        composer::match_score(term, label, &format!("模型 {name} {id} {label}"))
-                    {
+                    } else if let Some(score) = composer::match_score(
+                        term,
+                        label,
+                        &format!("model 模型 {name} {id} {label}"),
+                    ) {
                         score
                     } else {
                         return;
@@ -847,18 +970,22 @@ impl Catalog {
                     101,
                     Reference::new(
                         MODEL,
-                        &format!("按 ID 引用 {term}"),
-                        format!("{name} · 自填 ID，未验证"),
+                        &tf!("Reference by ID: {term}", "按 ID 引用 {term}"),
+                        tf!(
+                            "{name} · Custom ID (unverified)",
+                            "{name} · 自填 ID，未验证"
+                        ),
                         format!("{name} / {term} · model={term}"),
                     )
                     .item(),
                 ));
-            } else if category.is_some_and(|c| c.0 == MODEL.0) && term.is_empty() {
+            } else if category.is_some_and(|c| c.en == MODEL.en) && term.is_empty() {
                 results.push((
                     101,
                     PopupItem {
                         label: format!("{name}…"),
-                        detail: "筛选模型或输入模型 ID".into(),
+                        detail: t("Filter models or enter a model ID", "筛选模型或输入模型 ID")
+                            .into(),
                         badge: None,
                         icon: IconName::Search,
                         action: PopupAction::Insert(format!("@{name}:")),
@@ -884,7 +1011,10 @@ impl Workspace {
         if query.is_empty() {
             return;
         }
-        let models = query.starts_with("模型") || query.to_ascii_lowercase().starts_with("codex");
+        let lower = query.to_ascii_lowercase();
+        let models = query.starts_with("模型")
+            || lower.starts_with("model")
+            || lower.starts_with("codex");
         let query = Query::parse(query);
         let files = query.includes(FILE);
         let memories = query.includes(MEMORY);
@@ -917,7 +1047,11 @@ impl Workspace {
 
     fn load_reference_memories(&mut self, cx: &mut Context<Self>) {
         let store = MemoryStore::new(&self.ui_state_dir);
-        let mut scopes = vec![("全局".to_owned(), "global".to_owned(), MemoryScope::Global)];
+        let mut scopes = vec![(
+            t("Global", "全局").to_owned(),
+            "global".to_owned(),
+            MemoryScope::Global,
+        )];
         for project in self.view.library.projects.iter().filter(|p| !p.scratch) {
             let key = project.memory_key();
             scopes.push((
@@ -1050,7 +1184,11 @@ mod tests {
             assert!(!catalog.loading() && catalog.memories.is_none());
             assert_eq!(items.len(), 16);
             let last = &items[15].resolve(ws).unwrap().detail;
-            assert!(last.contains("移动端") && last.contains("协作") && last.contains("已归档"));
+            assert!(
+                last.contains("移动端")
+                    && last.contains("Side chat")
+                    && last.contains("Archived")
+            );
         });
         cx.simulate_keystrokes("up tab");
         cx.simulate_input("@auto/example");
@@ -1061,7 +1199,7 @@ mod tests {
             assert!(
                 items
                     .iter()
-                    .all(|item| item.resolve(ws).unwrap().badge == Some("模型"))
+                    .all(|item| item.resolve(ws).unwrap().badge == Some("Model"))
             );
         });
         cx.simulate_keystrokes("down enter");
@@ -1078,7 +1216,7 @@ mod tests {
         assert!(text.contains("session_id=chat-remote-0"));
         assert!(text.contains("Codex / 测试模型 · model=auto/example"));
         assert!(text.contains("OpenCode / custom/alpha · model=custom/alpha"));
-        assert!(text.ends_with("@文件「src/test file.rs」 "));
+        assert!(text.ends_with("@File「src/test file.rs」 "));
         assert!(!display(&text).contains("session_id="));
         workspace.read_with(cx, |ws, _| assert_eq!(ws.ui_state.drafts[&slug], text));
         cx.update(|w, cx| input.update(cx, |input, cx| restore(input, &text, w, cx)));
@@ -1204,7 +1342,7 @@ mod tests {
             assert!(
                 items
                     .iter()
-                    .any(|item| item.resolve(ws).is_some_and(|i| i.label == "终端"))
+                    .any(|item| item.resolve(ws).is_some_and(|i| i.label == "Terminal"))
             );
         });
 
@@ -1214,12 +1352,12 @@ mod tests {
             let items = ws.composer_popup_items(cx);
             assert_eq!(items.len(), 2);
             let first = items[0].resolve(ws).unwrap();
-            assert_eq!(first.badge, Some("终端"));
+            assert_eq!(first.badge, Some("Terminal"));
             assert_eq!(first.label, "dev-server");
-            assert!(first.detail.contains("当前 · 运行中"));
+            assert!(first.detail.contains("Current · Running"));
             assert!(first.detail.contains(&dev_worker.to_string()));
             let second = items[1].resolve(ws).unwrap();
-            assert!(second.detail.contains("空闲"));
+            assert!(second.detail.contains("Idle"));
             assert!(second.detail.contains(&idle_worker.to_string()));
         });
 
@@ -1238,7 +1376,7 @@ mod tests {
             assert_eq!(input.tokens().len(), 1);
             input.value().to_string()
         });
-        assert!(text.starts_with("@终端「dev-server · "));
+        assert!(text.starts_with("@Terminal「dev-server · "));
         assert!(text.contains(&format!("workspace_id={ws_id}")));
         assert!(text.contains(&format!("terminal_id={dev_worker}")));
         assert!(!display(&text).contains("workspace_id="));

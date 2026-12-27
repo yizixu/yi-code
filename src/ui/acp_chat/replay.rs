@@ -2,7 +2,7 @@ use super::{
     Entry, ForkSeed, MessageDetails, ReplyKeys, RoleInChat, Tool, attachments, content,
     parse_fork_context_message, plan, transcript,
 };
-use crate::{acp, agent::Agent, store::ReplyTimings};
+use crate::{acp, agent::Agent, store::ReplyTimings, ui::t};
 use agent_client_protocol::v1::schema::{ContentBlock, SessionUpdate, ToolCallId, ToolCallStatus};
 use std::{collections::HashMap, path::Path, time::Duration};
 
@@ -74,7 +74,7 @@ impl ReplayBuffer {
                                 true,
                                 RoleInChat::User,
                                 id,
-                                "［非文本内容］".into(),
+                                t("[Non-text content]", "［非文本内容］").into(),
                             );
                         }
                     }
@@ -132,7 +132,7 @@ impl ReplayBuffer {
                                 true,
                                 RoleInChat::Agent,
                                 id,
-                                "［非文本内容］".into(),
+                                t("[Non-text content]", "［非文本内容］").into(),
                             );
                         }
                     }
@@ -246,7 +246,8 @@ impl ReplayBuffer {
                 tool.status,
                 ToolCallStatus::Pending | ToolCallStatus::InProgress
             ) {
-                tool.interrupted.get_or_insert("已中断");
+                tool.interrupted
+                    .get_or_insert_with(|| t("Interrupted", "已中断"));
             }
         }
         if restore == acp::Restore::Load {

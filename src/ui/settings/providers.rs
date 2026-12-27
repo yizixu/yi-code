@@ -8,6 +8,10 @@ use std::{
     time::Instant,
 };
 use terminal_pane::TerminalTarget;
+use yi_session::{
+    i18n::{is_zh, t},
+    tf,
+};
 
 pub(in crate::ui) struct ProviderTerminalSession {
     pub(super) agent: Agent,
@@ -71,14 +75,34 @@ fn provider_terminal_action_spec(
     match (agent, action) {
         (Agent::OpenCodeChat, Action::Login) => Some(("opencode auth login", None)),
         (Agent::OpenCodeChat, Action::Logout) => Some(("opencode auth logout", None)),
-        (Agent::CodeBuddyChat, Action::Login) => {
-            Some(("codebuddy", Some("在终端中输入 /login 完成认证")))
-        }
-        (Agent::CodeBuddyChat, Action::Logout) => {
-            Some(("codebuddy", Some("在终端中输入 /logout 退出登录")))
-        }
-        (Agent::PiChat, Action::Login) => Some(("pi", Some("在终端中输入 /login 配置模型源"))),
-        (Agent::PiChat, Action::Logout) => Some(("pi", Some("在终端中输入 /logout 移除认证"))),
+        (Agent::CodeBuddyChat, Action::Login) => Some((
+            "codebuddy",
+            Some(t(
+                "Run /login in the terminal to authenticate",
+                "在终端中输入 /login 完成认证",
+            )),
+        )),
+        (Agent::CodeBuddyChat, Action::Logout) => Some((
+            "codebuddy",
+            Some(t(
+                "Run /logout in the terminal to sign out",
+                "在终端中输入 /logout 退出登录",
+            )),
+        )),
+        (Agent::PiChat, Action::Login) => Some((
+            "pi",
+            Some(t(
+                "Run /login in the terminal to configure model sources",
+                "在终端中输入 /login 配置模型源",
+            )),
+        )),
+        (Agent::PiChat, Action::Logout) => Some((
+            "pi",
+            Some(t(
+                "Run /logout in the terminal to remove auth",
+                "在终端中输入 /logout 移除认证",
+            )),
+        )),
         _ => None,
     }
 }
@@ -100,7 +124,10 @@ fn provider_setup_command_spec(
         (Agent::CodeBuddyChat, false) => Some((
             "codebuddy  →  /login",
             "codebuddy",
-            Some("在终端中输入 /login 完成认证"),
+            Some(t(
+                "Run /login in the terminal to authenticate",
+                "在终端中输入 /login 完成认证",
+            )),
         )),
         (Agent::PiChat, true) => Some((
             "npm i -g @earendil-works/pi-coding-agent",
@@ -110,7 +137,10 @@ fn provider_setup_command_spec(
         (Agent::PiChat, false) => Some((
             "pi  →  /login",
             "pi",
-            Some("在终端中输入 /login 配置模型源"),
+            Some(t(
+                "Run /login in the terminal to configure model sources",
+                "在终端中输入 /login 配置模型源",
+            )),
         )),
         _ => None,
     }
@@ -121,10 +151,22 @@ fn provider_terminal_hint_for_signed_in(
     signed_in: Option<bool>,
 ) -> Option<&'static str> {
     match (agent, signed_in) {
-        (Agent::CodeBuddyChat, Some(true)) => Some("已登录 · 在终端中输入 /logout 退出登录"),
-        (Agent::CodeBuddyChat, Some(false)) => Some("在终端中输入 /login 完成认证"),
-        (Agent::PiChat, Some(true)) => Some("已配置模型源 · 在终端中输入 /logout 移除认证"),
-        (Agent::PiChat, Some(false)) => Some("在终端中输入 /login 配置模型源"),
+        (Agent::CodeBuddyChat, Some(true)) => Some(t(
+            "Signed in · Run /logout in the terminal to sign out",
+            "已登录 · 在终端中输入 /logout 退出登录",
+        )),
+        (Agent::CodeBuddyChat, Some(false)) => Some(t(
+            "Run /login in the terminal to authenticate",
+            "在终端中输入 /login 完成认证",
+        )),
+        (Agent::PiChat, Some(true)) => Some(t(
+            "Model source configured · Run /logout in the terminal to remove auth",
+            "已配置模型源 · 在终端中输入 /logout 移除认证",
+        )),
+        (Agent::PiChat, Some(false)) => Some(t(
+            "Run /login in the terminal to configure model sources",
+            "在终端中输入 /login 配置模型源",
+        )),
         _ => None,
     }
 }
@@ -179,13 +221,13 @@ fn format_relative_updated(
 ) -> String {
     let secs = (now - updated_at).num_seconds().max(0);
     if secs < 60 {
-        "刚刚更新".to_owned()
+        t("Updated just now", "刚刚更新").to_owned()
     } else if secs < 3600 {
-        format!("{} 分钟前", secs / 60)
+        tf!("{}m ago", "{} 分钟前", secs / 60)
     } else if secs < 86_400 {
-        format!("{} 小时前", secs / 3600)
+        tf!("{}h ago", "{} 小时前", secs / 3600)
     } else {
-        format!("{} 天前", secs / 86_400)
+        tf!("{}d ago", "{} 天前", secs / 86_400)
     }
 }
 
@@ -197,16 +239,36 @@ fn format_stale_age(
         Some(time) => {
             let secs = (now - time).num_seconds().max(0);
             if secs < 60 {
-                "刷新失败，仍显示刚刚的数据".to_owned()
+                t(
+                    "Refresh failed; showing data from just now",
+                    "刷新失败，仍显示刚刚的数据",
+                )
+                .to_owned()
             } else if secs < 3600 {
-                format!("刷新失败，显示 {} 分钟前数据", secs / 60)
+                tf!(
+                    "Refresh failed; showing data from {}m ago",
+                    "刷新失败，显示 {} 分钟前数据",
+                    secs / 60
+                )
             } else if secs < 86_400 {
-                format!("刷新失败，显示 {} 小时前数据", secs / 3600)
+                tf!(
+                    "Refresh failed; showing data from {}h ago",
+                    "刷新失败，显示 {} 小时前数据",
+                    secs / 3600
+                )
             } else {
-                format!("刷新失败，显示 {} 天前数据", secs / 86_400)
+                tf!(
+                    "Refresh failed; showing data from {}d ago",
+                    "刷新失败，显示 {} 天前数据",
+                    secs / 86_400
+                )
             }
         }
-        None => "刷新失败，仍显示上次数据".to_owned(),
+        None => t(
+            "Refresh failed; showing previous data",
+            "刷新失败，仍显示上次数据",
+        )
+        .to_owned(),
     }
 }
 
@@ -221,19 +283,25 @@ fn format_quota_reset(
     let formatted = local.format("%m/%d %H:%M").to_string();
     if dimmed && time <= now {
         let label = if checking {
-            "已到期 · 更新中".to_owned()
+            t("Expired · Updating", "已到期 · 更新中").to_owned()
         } else {
-            "已到期".to_owned()
+            t("Expired", "已到期").to_owned()
         };
-        let tip = format!("原定 {formatted} 自动重置，等待最新数据");
+        let tip = tf!(
+            "Scheduled to reset at {formatted}, waiting for latest data",
+            "原定 {formatted} 自动重置，等待最新数据"
+        );
         (label, tip)
     } else {
         let label = if with_suffix {
-            format!("{formatted} 重置")
+            tf!("Resets {formatted}", "{formatted} 重置")
         } else {
             formatted.clone()
         };
-        let tip = format!("将于 {formatted} 自动重置");
+        let tip = tf!(
+            "Resets automatically at {formatted}",
+            "将于 {formatted} 自动重置"
+        );
         (label, tip)
     }
 }
@@ -393,9 +461,13 @@ fn credit_dates(credit: &ResetCredit) -> String {
     };
     let expiry = credit
         .expires
-        .map(|time| format!("{} 到期", local(time)))
-        .unwrap_or_else(|| "长期有效".into());
-    format!("{} 发放  ·  {expiry}", local(credit.granted))
+        .map(|time| tf!("Expires {}", "{} 到期", local(time)))
+        .unwrap_or_else(|| t("Never expires", "长期有效").into());
+    tf!(
+        "Granted {}  ·  {expiry}",
+        "{} 发放  ·  {expiry}",
+        local(credit.granted)
+    )
 }
 
 fn quota_meter(
@@ -436,7 +508,7 @@ fn quota_meter(
                 .child(
                     div()
                         .text_color(label_color)
-                        .child(format!("{}剩余", quota.label)),
+                        .child(tf!("{} left", "{}剩余", quota.label)),
                 )
                 .child(
                     div()
@@ -450,7 +522,12 @@ fn quota_meter(
                 .small()
                 .value(quota.remaining)
                 .color(color)
-                .accessibility_label(format!("{} {}剩余 {percent}", name, quota.label)),
+                .accessibility_label(tf!(
+                    "{} {} left {percent}",
+                    "{} {}剩余 {percent}",
+                    name,
+                    quota.label
+                )),
         )
         .child(
             row()
@@ -485,13 +562,19 @@ fn provider_usage(
         .gap_3()
         .when(info.groups.is_empty(), |body| {
             let message = if card.checking {
-                "正在刷新额度…"
+                t("Refreshing quota…", "正在刷新额度…")
             } else if let Some(note) = info.quota_note.as_deref() {
                 note
             } else if matches!(info.identity, Some(providers::Identity::ApiKey)) {
-                "API Key 用量请在供应商控制台查看"
+                t(
+                    "Check API key usage in the provider console",
+                    "API Key 用量请在供应商控制台查看",
+                )
             } else {
-                "暂时无法获取额度，请稍后刷新"
+                t(
+                    "Quota unavailable right now. Try refreshing later.",
+                    "暂时无法获取额度，请稍后刷新",
+                )
             };
             body.child(hint(message, cx))
         })
@@ -519,7 +602,7 @@ fn provider_usage(
                 ))
         }))
         .when_some(info.credits.as_ref(), |body, balance| {
-            body.child(hint(format!("点数余额 {balance}"), cx))
+            body.child(hint(tf!("Credit balance {balance}", "点数余额 {balance}"), cx))
         })
         .when(
             agent == Agent::CodexChat && (!info.groups.is_empty() || info.reset_credits > 0),
@@ -532,7 +615,14 @@ fn provider_usage(
                             col()
                                 .flex_1()
                                 .min_w_0()
-                                .child(hint(format!("剩余重置次数  {}", info.reset_credits), cx))
+                                .child(hint(
+                                    tf!(
+                                        "Resets remaining  {}",
+                                        "剩余重置次数  {}",
+                                        info.reset_credits
+                                    ),
+                                    cx,
+                                ))
                                 .children(
                                     info.resets
                                         .iter()
@@ -546,8 +636,8 @@ fn provider_usage(
                                     .small()
                                     .outline()
                                     .rounded(px(8.))
-                                    .label("重置额度")
-                                    .accessibility_label("重置 Codex 额度")
+                                    .label(t("Reset Quota", "重置额度"))
+                                    .accessibility_label(t("Reset Codex quota", "重置 Codex 额度"))
                                     .disabled(disabled || dimmed || !credit.valid())
                                     .on_click(cx.listener(move |s, _, window, cx| {
                                         s.confirm_reset(credit.clone(), window, cx)
@@ -559,7 +649,13 @@ fn provider_usage(
         )
         .when(!info.groups.is_empty(), |body| {
             if card.checking {
-                body.child(hint("正在更新额度，当前显示上次快照…", cx))
+                body.child(hint(
+                    t(
+                        "Updating quota, showing last snapshot…",
+                        "正在更新额度，当前显示上次快照…",
+                    ),
+                    cx,
+                ))
             } else if card.refresh_failed {
                 body.child(
                     div()
@@ -575,7 +671,27 @@ fn provider_usage(
         })
 }
 
-const PROVIDER_BUSY_FEEDBACK: &str = "有会话正在使用此供应商，请结束本轮后重试。";
+fn provider_busy_feedback() -> &'static str {
+    t(
+        "A session is currently using this provider. Finish the current turn and try again.",
+        "有会话正在使用此供应商，请结束本轮后重试。",
+    )
+}
+
+fn action_in_progress_label(action: Action) -> String {
+    if is_zh() {
+        format!("正在{}…", action.label())
+    } else {
+        match action {
+            Action::Install => "Installing…",
+            Action::Update => "Updating…",
+            Action::Uninstall => "Uninstalling…",
+            Action::Login => "Signing in…",
+            Action::Logout => "Signing out…",
+        }
+        .to_owned()
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BatchUpdateSkip {
@@ -588,20 +704,29 @@ enum BatchUpdateSkip {
 impl BatchUpdateSkip {
     fn single_message(self, agent: Agent) -> String {
         let detail = match self {
-            Self::SessionBusy => PROVIDER_BUSY_FEEDBACK,
-            Self::Checking => "正在刷新状态，请稍后重试。",
-            Self::AccountBusy => "正在切换或添加账号，请稍后重试。",
-            Self::ActionInProgress => "正在处理其他操作，请稍后重试。",
+            Self::SessionBusy => provider_busy_feedback(),
+            Self::Checking => t(
+                "Refreshing status. Try again later.",
+                "正在刷新状态，请稍后重试。",
+            ),
+            Self::AccountBusy => t(
+                "Switching or adding an account. Try again later.",
+                "正在切换或添加账号，请稍后重试。",
+            ),
+            Self::ActionInProgress => t(
+                "Another action is in progress. Try again later.",
+                "正在处理其他操作，请稍后重试。",
+            ),
         };
         format!("{} · {detail}", agent.name())
     }
 
     fn short_reason(self) -> &'static str {
         match self {
-            Self::SessionBusy => "有活跃会话",
-            Self::Checking => "正在刷新状态",
-            Self::AccountBusy => "账号操作中",
-            Self::ActionInProgress => "正在处理中",
+            Self::SessionBusy => t("active session", "有活跃会话"),
+            Self::Checking => t("refreshing", "正在刷新状态"),
+            Self::AccountBusy => t("account busy", "账号操作中"),
+            Self::ActionInProgress => t("busy", "正在处理中"),
         }
     }
 }
@@ -610,6 +735,7 @@ fn summarize_batch_update_skips(
     started: usize,
     skipped: &[(Agent, BatchUpdateSkip)],
 ) -> Option<(notices::NoticeLevel, String)> {
+    let sep = if is_zh() { "、" } else { ", " };
     match (started, skipped) {
         (_, []) => None,
         (0, [(agent, reason)]) => {
@@ -618,23 +744,26 @@ fn summarize_batch_update_skips(
         (0, many) => {
             let details = many
                 .iter()
-                .map(|(agent, reason)| format!("{}（{}）", agent.name(), reason.short_reason()))
+                .map(|(agent, reason)| tf!("{} ({})", "{}（{}）", agent.name(), reason.short_reason()))
                 .collect::<Vec<_>>()
-                .join("、");
+                .join(sep);
             Some((
                 notices::NoticeLevel::Warning,
-                format!("暂无法更新：{details}"),
+                tf!("Unable to update: {details}", "暂无法更新：{details}"),
             ))
         }
         (started, many) => {
             let details = many
                 .iter()
-                .map(|(agent, reason)| format!("{}（{}）", agent.name(), reason.short_reason()))
+                .map(|(agent, reason)| tf!("{} ({})", "{}（{}）", agent.name(), reason.short_reason()))
                 .collect::<Vec<_>>()
-                .join("、");
+                .join(sep);
             Some((
                 notices::NoticeLevel::Warning,
-                format!("已开始更新 {started} 个供应商；已跳过：{details}"),
+                tf!(
+                    "Started updating {started} provider(s); skipped: {details}",
+                    "已开始更新 {started} 个供应商；已跳过：{details}"
+                ),
             ))
         }
     }
@@ -849,13 +978,24 @@ impl Workspace {
                 },
             ),
             P::Manage { agent, operation } => {
-                super::super::cli_commands::require_terminal_user(sender, "管理供应商")?;
+                super::super::cli_commands::require_terminal_user(
+                    sender,
+                    t("manage providers", "管理供应商"),
+                )?;
                 let agent = agent.into();
                 let card = &self.settings.provider_cards[agent as usize];
-                ensure!(!card.checking && card.action.is_none(), "供应商正在处理中");
+                ensure!(
+                    !card.checking && card.action.is_none(),
+                    "{}",
+                    t("Provider is currently busy", "供应商正在处理中")
+                );
                 ensure!(
                     !self.chats.provider_busy(&self.view.library, agent),
-                    "有会话正在使用此供应商"
+                    "{}",
+                    t(
+                        "A session is currently using this provider",
+                        "有会话正在使用此供应商"
+                    )
                 );
                 let operation = match operation {
                     Op::Install => Action::Install,
@@ -877,16 +1017,17 @@ impl Workspace {
             .identity
             .as_ref()
             .map(providers::Identity::label)
-            .unwrap_or("当前 Codex 账号");
-        let detail = format!(
+            .unwrap_or_else(|| t("Current Codex account", "当前 Codex 账号"));
+        let detail = tf!(
+            "{identity}\nUses 1 reset credit to reset both 5-hour and weekly quotas. This cannot be undone.\n{}",
             "{identity}\n将消耗 1 次重置机会，同时重置 5 小时和每周额度。此操作无法撤销。\n{}",
             credit_dates(&credit)
         );
         let answer = window.prompt(
             PromptLevel::Warning,
-            "重置 Codex 额度？",
+            t("Reset Codex quota?", "重置 Codex 额度？"),
             Some(&detail),
-            &["取消", "确认重置"],
+            &[t("Cancel", "取消"), t("Confirm Reset", "确认重置")],
             cx,
         );
         cx.spawn(async move |this, cx| {
@@ -935,7 +1076,10 @@ impl Workspace {
                     Ok(msg) => (notices::NoticeLevel::Success, format!("Codex · {msg}")),
                     Err(err) => (
                         notices::NoticeLevel::Error,
-                        format!("Codex 额度重置失败 · {err}"),
+                        tf!(
+                            "Failed to reset Codex quota · {err}",
+                            "Codex 额度重置失败 · {err}"
+                        ),
                     ),
                 };
                 let card = &mut s.settings.provider_cards[agent as usize];
@@ -1126,7 +1270,7 @@ impl Workspace {
             } else if agent == Agent::AntigravityChat && antigravity_account_busy {
                 skipped.push((agent, BatchUpdateSkip::AccountBusy));
             } else if self.chats.provider_busy(&self.view.library, agent) {
-                card.feedback = Some(Err(PROVIDER_BUSY_FEEDBACK.into()));
+                card.feedback = Some(Err(provider_busy_feedback().into()));
                 updated_feedback = true;
                 skipped.push((agent, BatchUpdateSkip::SessionBusy));
             } else {
@@ -1265,7 +1409,7 @@ impl Workspace {
             .filter_map(|&agent| self.settings.provider_cards[agent as usize].updated_at)
             .max();
         let header_status = if checking {
-            Some("更新中…".to_owned())
+            Some(t("Updating…", "更新中…").to_owned())
         } else {
             latest_updated.map(|time| format_relative_updated(time, now))
         };
@@ -1277,11 +1421,13 @@ impl Workspace {
         let weak_manage = weak;
 
         let body = if enabled.is_empty() {
-            col()
-                .w_full()
-                .px_3p5()
-                .py_3p5()
-                .child(hint("未启用任何供应商，点击右上角设置图标开启。", cx))
+            col().w_full().px_3p5().py_3p5().child(hint(
+                t(
+                    "No providers enabled. Click the settings icon in the top right to enable one.",
+                    "未启用任何供应商，点击右上角设置图标开启。",
+                ),
+                cx,
+            ))
         } else {
             col()
                 .w_full()
@@ -1298,7 +1444,7 @@ impl Workspace {
                 let identity_sub = match installation {
                     None | Some(Installation::Missing) => None,
                     Some(_) => status
-                        .and_then(|info| info.credits.as_ref().map(|c| format!("余额 {c}")))
+                        .and_then(|info| info.credits.as_ref().map(|c| tf!("Balance {c}", "余额 {c}")))
                         .or_else(|| {
                             (signed_in == Some(true)).then(|| {
                                 status
@@ -1310,19 +1456,26 @@ impl Workspace {
                         .filter(|text| !text.is_empty()),
                 };
                 let (subtitle, subtitle_tip) = if status.is_none() {
-                    (Some("查询中…".to_owned()), Some("正在查询账号与额度…".to_owned()))
+                    (
+                        Some(t("Checking…", "查询中…").to_owned()),
+                        Some(t("Checking account and quota…", "正在查询账号与额度…").to_owned()),
+                    )
                 } else if card.checking {
                     let tip = match (&identity_sub, card.updated_at) {
-                        (Some(id), Some(updated)) => {
-                            format!("{id} · 上次更新：{}", format_relative_updated(updated, now))
-                        }
-                        (Some(id), None) => format!("{id} · 正在更新额度"),
-                        (None, Some(updated)) => {
-                            format!("正在更新额度 · 上次更新：{}", format_relative_updated(updated, now))
-                        }
-                        (None, None) => "正在更新额度…".to_owned(),
+                        (Some(id), Some(updated)) => tf!(
+                            "{id} · Last updated: {}",
+                            "{id} · 上次更新：{}",
+                            format_relative_updated(updated, now)
+                        ),
+                        (Some(id), None) => tf!("{id} · Updating quota", "{id} · 正在更新额度"),
+                        (None, Some(updated)) => tf!(
+                            "Updating quota · Last updated: {}",
+                            "正在更新额度 · 上次更新：{}",
+                            format_relative_updated(updated, now)
+                        ),
+                        (None, None) => t("Updating quota…", "正在更新额度…").to_owned(),
                     };
-                    (Some("更新中…".to_owned()), Some(tip))
+                    (Some(t("Updating…", "更新中…").to_owned()), Some(tip))
                 } else {
                     (identity_sub.clone(), identity_sub)
                 };
@@ -1410,20 +1563,26 @@ impl Workspace {
                                     .child(Skeleton::new().h(px(5.)).rounded_full())
                             })),
                         Some(info) if info.installation == Installation::Missing => {
-                            col().child(hint("尚未安装 CLI", cx))
+                            col().child(hint(t("CLI not installed", "尚未安装 CLI"), cx))
                         }
                         Some(info) if info.signed_in == Some(false) => {
-                            col().child(hint("尚未登录账号", cx))
+                            col().child(hint(t("Not signed in", "尚未登录账号"), cx))
                         }
                         Some(info) if info.groups.is_empty() => {
                             let message = if card.checking {
-                                "正在刷新额度…"
+                                t("Refreshing quota…", "正在刷新额度…")
                             } else if let Some(note) = info.quota_note.as_deref() {
                                 note
                             } else if matches!(info.identity, Some(providers::Identity::ApiKey)) {
-                                "API Key 用量请在供应商控制台查看"
+                                t(
+                                    "Check API key usage in the provider console",
+                                    "API Key 用量请在供应商控制台查看",
+                                )
                             } else {
-                                "暂时无法获取额度，请稍后刷新"
+                                t(
+                                    "Quota unavailable right now. Try refreshing later.",
+                                    "暂时无法获取额度，请稍后刷新",
+                                )
                             };
                             col().child(hint(message, cx))
                         }
@@ -1478,7 +1637,8 @@ impl Workspace {
                                                             .child(
                                                                 div()
                                                                     .text_color(label_color)
-                                                                    .child(format!(
+                                                                    .child(tf!(
+                                                                        "{} left",
                                                                         "{}剩余",
                                                                         quota.label
                                                                     )),
@@ -1532,9 +1692,11 @@ impl Workspace {
                                                         .small()
                                                         .value(quota.remaining)
                                                         .color(color)
-                                                        .accessibility_label(format!(
+                                                        .accessibility_label(tf!(
+                                                            "{} {} left {percent}",
                                                             "{} {}剩余 {percent}",
-                                                            group.name, quota.label
+                                                            group.name,
+                                                            quota.label
                                                         )),
                                                     )
                                             },
@@ -1554,7 +1716,11 @@ impl Workspace {
                                                 .gap_2()
                                                 .pt_0p5()
                                                 .child(hint(
-                                                    format!("可用重置次数 {}", info.reset_credits),
+                                                    tf!(
+                                                        "Reset credits {}",
+                                                        "可用重置次数 {}",
+                                                        info.reset_credits
+                                                    ),
                                                     cx,
                                                 ))
                                                 .when_some(info.resets.first(), |r, credit| {
@@ -1565,8 +1731,11 @@ impl Workspace {
                                                             .xsmall()
                                                             .outline()
                                                             .rounded(px(7.))
-                                                            .label("重置")
-                                                            .accessibility_label("重置 Codex 额度")
+                                                            .label(t("Reset", "重置"))
+                                                            .accessibility_label(t(
+                                                                "Reset Codex quota",
+                                                                "重置 Codex 额度",
+                                                            ))
                                                             .tooltip(tip)
                                                             .disabled(card_busy || !credit.valid())
                                                             .on_click(move |_, window, cx| {
@@ -1638,7 +1807,7 @@ impl Workspace {
                                 div()
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child("额度概览"),
+                                    .child(t("Quota Overview", "额度概览")),
                             )
                             .when_some(header_status, |r, text| {
                                 r.child(div().text_xs().text_color(surfaces.mut_fg).child(text))
@@ -1656,8 +1825,8 @@ impl Workspace {
                                     .icon(IconName::RefreshCw)
                                     .loading(checking)
                                     .disabled(checking)
-                                    .accessibility_label("刷新额度")
-                                    .tooltip("刷新额度")
+                                    .accessibility_label(t("Refresh quota", "刷新额度"))
+                                    .tooltip(t("Refresh quota", "刷新额度"))
                                     .on_click(move |_, _, cx| {
                                         let _ = weak_refresh
                                             .update(cx, |s, cx| s.refresh_enabled_providers(cx));
@@ -1670,8 +1839,8 @@ impl Workspace {
                                     .size(px(26.))
                                     .rounded(px(7.))
                                     .icon(IconName::Settings)
-                                    .accessibility_label("管理供应商额度")
-                                    .tooltip("前往供应商设置")
+                                    .accessibility_label(t("Manage provider quotas", "管理供应商额度"))
+                                    .tooltip(t("Open Provider Settings", "前往供应商设置"))
                                     .on_click(move |_, window, cx| {
                                         let _ = popover.update(cx, |state, cx| {
                                             state.dismiss(window, cx);
@@ -1702,7 +1871,10 @@ impl Workspace {
             .save(self.settings.appearance.clone(), self.settings.general);
         if let Err(error) = result {
             self.settings.providers = old;
-            self.settings.error = Some(format!("保存供应商设置失败 · {error:#}"));
+            self.settings.error = Some(tf!(
+                "Failed to save provider settings · {error:#}",
+                "保存供应商设置失败 · {error:#}"
+            ));
         } else {
             self.settings.error = None;
         }
@@ -1944,17 +2116,23 @@ impl Workspace {
             None
         };
         if matches!(action, Action::Uninstall | Action::Logout) {
-            let title = format!("{} {}？", action.label(), agent.name());
+            let title = tf!("{} {}?", "{} {}？", action.label(), agent.name());
             let detail = if action == Action::Uninstall {
-                "将移除本机 CLI。项目和会话记录会保留。"
+                t(
+                    "This removes the local CLI. Projects and session history will be preserved.",
+                    "将移除本机 CLI。项目和会话记录会保留。",
+                )
             } else {
-                "将退出本机 CLI 的账号，重新登录后可继续使用。"
+                t(
+                    "This signs out the local CLI account. You can sign back in anytime.",
+                    "将退出本机 CLI 的账号，重新登录后可继续使用。",
+                )
             };
             let answer = w.prompt(
                 PromptLevel::Warning,
                 &title,
                 Some(detail),
-                &["取消", action.label()],
+                &[t("Cancel", "取消"), action.label()],
                 cx,
             );
             cx.spawn_in(w, async move |this, cx| {
@@ -1990,10 +2168,11 @@ impl Workspace {
         let previous_version = card.current_version().map(str::to_owned);
         if let Some(action) = action {
             if self.chats.provider_busy(&self.view.library, agent) {
-                card.feedback = Some(Err(PROVIDER_BUSY_FEEDBACK.into()));
+                let busy_msg = provider_busy_feedback();
+                card.feedback = Some(Err(busy_msg.into()));
                 self.push_notice(
                     notices::NoticeLevel::Warning,
-                    format!("{} · {PROVIDER_BUSY_FEEDBACK}", agent.name()),
+                    format!("{} · {busy_msg}", agent.name()),
                     cx,
                 );
                 cx.notify();
@@ -2038,7 +2217,14 @@ impl Workspace {
                                 !agent.uses_browser_login() || status.signed_in == Some(false)
                             }
                         };
-                        anyhow::ensure!(confirmed, "CLI 返回后未能确认状态已更新");
+                        anyhow::ensure!(
+                            confirmed,
+                            "{}",
+                            t(
+                                "Could not confirm status update after CLI exited",
+                                "CLI 返回后未能确认状态已更新"
+                            )
+                        );
                         let msg = match action {
                             Action::Login => None,
                             Action::Update => Some(
@@ -2046,28 +2232,32 @@ impl Workspace {
                                     (Some(old), Some(new))
                                         if providers::is_newer_version(new, old) =>
                                     {
-                                        format!(
+                                        tf!(
+                                            "Updated from {} to {}",
                                             "已从 {} 更新至 {}",
                                             providers::format_version_tag(old),
                                             providers::format_version_tag(new)
                                         )
                                     }
                                     (_, Some(new)) => {
-                                        format!(
+                                        tf!(
+                                            "Already on latest version {}",
                                             "已是最新版本 {}",
                                             providers::format_version_tag(new)
                                         )
                                     }
-                                    _ => "更新完成".into(),
+                                    _ => t("Update complete", "更新完成").into(),
                                 },
                             ),
-                            _ => Some(format!("{}完成", action.label())),
+                            _ => Some(tf!("{} complete", "{}完成", action.label())),
                         };
                         Ok(msg)
                     });
                     action_succeeded = outcome.is_ok();
                     card.feedback = outcome
-                        .map_err(|error| format!("{}失败 · {error:#}", action.label()))
+                        .map_err(|error| {
+                            tf!("{} failed · {error:#}", "{}失败 · {error:#}", action.label())
+                        })
                         .transpose();
                 }
                 if status.installation == Installation::Missing {
@@ -2151,7 +2341,12 @@ impl Workspace {
                         None if login_succeeded => {
                             s.push_notice(
                                 notices::NoticeLevel::Success,
-                                format!("{} · {}完成", agent.name(), action.label()),
+                                tf!(
+                                    "{} · {} complete",
+                                    "{} · {}完成",
+                                    agent.name(),
+                                    action.label()
+                                ),
                                 cx,
                             );
                         }
@@ -2197,13 +2392,19 @@ impl Workspace {
                     .items_center()
                     .gap_3()
                     .child(
-                        col().gap_0p5().child(heading("供应商")).child(
-                            hint(
-                                "管理本地 CLI 供应商、版本更新、账号额度与 Pi 中转站自定义模型。",
-                                cx,
-                            )
-                            .text_xs(),
-                        ),
+                        col()
+                            .gap_0p5()
+                            .child(heading(t("Providers", "供应商")))
+                            .child(
+                                hint(
+                                    t(
+                                        "Manage local CLI providers, updates, account quotas, and custom Pi relays.",
+                                        "管理本地 CLI 供应商、版本更新、账号额度与 Pi 中转站自定义模型。",
+                                    ),
+                                    cx,
+                                )
+                                .text_xs(),
+                            ),
                     )
                     .child(
                         row()
@@ -2219,11 +2420,17 @@ impl Workspace {
                                         .loading(any_updating)
                                         .disabled(any_updating)
                                         .label(if any_updating {
-                                            "正在更新…".to_owned()
+                                            t("Updating…", "正在更新…").to_owned()
                                         } else {
-                                            format!("一键更新全部 ({updatable_count})")
+                                            tf!(
+                                                "Update All ({updatable_count})",
+                                                "一键更新全部 ({updatable_count})"
+                                            )
                                         })
-                                        .accessibility_label("一键更新全部可更新供应商")
+                                        .accessibility_label(t(
+                                            "Update all eligible providers",
+                                            "一键更新全部可更新供应商",
+                                        ))
                                         .on_click(cx.listener(|s, _, _, cx| {
                                             s.update_all_providers(cx);
                                         })),
@@ -2236,8 +2443,11 @@ impl Workspace {
                                     .icon(IconName::RefreshCw)
                                     .loading(checking)
                                     .disabled(checking)
-                                    .label("刷新全部")
-                                    .accessibility_label("刷新全部供应商状态与版本")
+                                    .label(t("Refresh All", "刷新全部"))
+                                    .accessibility_label(t(
+                                        "Refresh all provider statuses and versions",
+                                        "刷新全部供应商状态与版本",
+                                    ))
                                     .on_click(cx.listener(|s, _, _, cx| {
                                         #[cfg(windows)]
                                         s.reload_antigravity_accounts();
@@ -2289,11 +2499,11 @@ impl Workspace {
             .as_deref()
             .map(providers::format_version_tag);
         let (dot_color, status_text): (Hsla, String) = if let Some(action) = card.action {
-            (cx.theme().ring, format!("正在{}…", action.label()))
+            (cx.theme().ring, action_in_progress_label(action))
         } else if installation.is_none() && card.checking {
-            (surfaces.soft, "检测中…".into())
+            (surfaces.soft, t("Checking…", "检测中…").into())
         } else if installation == Some(Installation::Missing) {
-            (surfaces.soft, "未安装".into())
+            (surfaces.soft, t("Not installed", "未安装").into())
         } else if has_update
             && let (Some(cur), Some(lat)) = (current_ver.as_deref(), latest_ver.as_deref())
         {
@@ -2305,18 +2515,18 @@ impl Workspace {
             (color, format!("{cur} → {lat}"))
         } else if signed_in == Some(true) {
             let label = match current_ver.as_deref() {
-                Some(ver) => format!("已就绪 · {ver}"),
-                None => "已就绪".into(),
+                Some(ver) => tf!("Ready · {ver}", "已就绪 · {ver}"),
+                None => t("Ready", "已就绪").into(),
             };
             (cx.theme().success, label)
         } else if signed_in == Some(false) {
             let label = match current_ver.as_deref() {
-                Some(ver) => format!("未登录 · {ver}"),
-                None => "未登录".into(),
+                Some(ver) => tf!("Signed out · {ver}", "未登录 · {ver}"),
+                None => t("Signed out", "未登录").into(),
             };
             (cx.theme().warning, label)
         } else {
-            (surfaces.soft, "待检测".into())
+            (surfaces.soft, t("Pending", "待检测").into())
         };
 
         let pi_relay_count = if agent == Agent::PiChat {
@@ -2352,7 +2562,7 @@ impl Workspace {
                 transparent_black()
             })
             .when(active, |b| b.bg(surfaces.tint))
-            .accessibility_label(format!("选择供应商 {}", agent.name()))
+            .accessibility_label(tf!("Select provider {}", "选择供应商 {}", agent.name()))
             .child(
                 row()
                     .flex_1()
@@ -2400,7 +2610,7 @@ impl Workspace {
                                                 .rounded(px(5.))
                                                 .px_1p5()
                                                 .py_0p5()
-                                                .child("已停用"),
+                                                .child(t("Disabled", "已停用")),
                                         )
                                     })
                                     .when(enabled && has_update, |r| {
@@ -2416,7 +2626,7 @@ impl Workspace {
                                                 .rounded(px(5.))
                                                 .px_1p5()
                                                 .py(px(1.))
-                                                .child("可更新"),
+                                                .child(t("Update", "可更新")),
                                         )
                                     })
                                     .when(enabled && !has_update && pi_relay_count > 0, |r| {
@@ -2429,7 +2639,10 @@ impl Workspace {
                                                 .rounded(px(5.))
                                                 .px_1p5()
                                                 .py_0p5()
-                                                .child(format!("{pi_relay_count} 中转")),
+                                                .child(tf!(
+                                                    "{pi_relay_count} relays",
+                                                    "{pi_relay_count} 中转"
+                                                )),
                                         )
                                     })
                                     .when(enabled && !has_update && agy_account_count >= 2, |r| {
@@ -2442,7 +2655,10 @@ impl Workspace {
                                                 .rounded(px(5.))
                                                 .px_1p5()
                                                 .py_0p5()
-                                                .child(format!("{agy_account_count} 账号")),
+                                                .child(tf!(
+                                                    "{agy_account_count} accounts",
+                                                    "{agy_account_count} 账号"
+                                                )),
                                         )
                                     }),
                             )
@@ -2518,43 +2734,55 @@ impl Workspace {
             .size(px(30.))
             .rounded(px(8.))
             .icon(gpui::assets::IconName::Ellipsis)
-            .accessibility_label(format!("管理 {}", agent.name()))
-            .tooltip("更多操作")
+            .accessibility_label(tf!("Manage {}", "管理 {}", agent.name()))
+            .tooltip(t("More actions", "更多操作"))
             .disabled(disabled)
             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
                 let item = |action: Action| {
                     let weak = weak.clone();
-                    PopupMenuItem::new(action.label()).on_click(move |_, window, cx| {
-                        let _ = weak.update(cx, |s, cx| {
-                            s.request_provider_action(agent, action, window, cx)
-                        });
-                    })
-                };
-                let weak_refresh = weak.clone();
-                let mut menu = menu.item(PopupMenuItem::new("刷新状态与版本").on_click(
-                    move |_, _, cx| {
-                        let _ = weak_refresh.update(cx, |s, cx| {
-                            #[cfg(windows)]
-                            if agent == Agent::AntigravityChat {
-                                s.reload_antigravity_accounts();
-                            }
-                            if agent == Agent::PiChat {
-                                s.reload_pi_relays();
-                            }
-                            s.run_provider_action(agent, None, cx);
-                            s.check_provider_version(agent, true, cx);
-                        });
-                    },
-                ));
-                if installation == Some(Installation::Managed) {
-                    let weak_update = weak.clone();
-                    menu = menu.item(PopupMenuItem::new("更新到最新").on_click(
+                    let icon = match action {
+                        Action::Install | Action::Update => gpui::assets::IconName::Download,
+                        Action::Login => gpui::assets::IconName::LogIn,
+                        Action::Logout => gpui::assets::IconName::LogOut,
+                        Action::Uninstall => gpui::assets::IconName::Trash,
+                    };
+                    PopupMenuItem::new(action.label()).icon(icon).on_click(
                         move |_, window, cx| {
-                            let _ = weak_update.update(cx, |s, cx| {
-                                s.request_provider_action(agent, Action::Update, window, cx)
+                            let _ = weak.update(cx, |s, cx| {
+                                s.request_provider_action(agent, action, window, cx)
                             });
                         },
-                    ));
+                    )
+                };
+                let weak_refresh = weak.clone();
+                let mut menu = menu.item(
+                    PopupMenuItem::new(t("Refresh status & version", "刷新状态与版本"))
+                        .icon(gpui::assets::IconName::RotateCw)
+                        .on_click(move |_, _, cx| {
+                            let _ = weak_refresh.update(cx, |s, cx| {
+                                #[cfg(windows)]
+                                if agent == Agent::AntigravityChat {
+                                    s.reload_antigravity_accounts();
+                                }
+                                if agent == Agent::PiChat {
+                                    s.reload_pi_relays();
+                                }
+                                s.run_provider_action(agent, None, cx);
+                                s.check_provider_version(agent, true, cx);
+                            });
+                        }),
+                );
+                if installation == Some(Installation::Managed) {
+                    let weak_update = weak.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(t("Update to latest", "更新到最新"))
+                            .icon(gpui::assets::IconName::Download)
+                            .on_click(move |_, window, cx| {
+                                let _ = weak_update.update(cx, |s, cx| {
+                                    s.request_provider_action(agent, Action::Update, window, cx)
+                                });
+                            }),
+                    );
                 }
                 menu = menu.separator();
                 let menu = if matches!(agent, Agent::PiChat | Agent::OpenCodeChat)
@@ -2570,7 +2798,8 @@ impl Workspace {
                 };
                 if installation == Some(Installation::External) {
                     menu.item(
-                        PopupMenuItem::new("系统卸载")
+                        PopupMenuItem::new(t("System Uninstall", "系统卸载"))
+                            .icon(gpui::assets::IconName::Trash)
                             .on_click(|_, _, cx| cx.open_url("ms-settings:appsfeatures")),
                     )
                 } else {
@@ -2594,25 +2823,35 @@ impl Workspace {
         let identity = match installation {
             None => {
                 if agent.supports_quota() {
-                    "正在读取账号和额度…"
+                    t("Loading account and quota…", "正在读取账号和额度…")
                 } else {
-                    "正在检测本地 CLI 状态…"
+                    t("Checking local CLI status…", "正在检测本地 CLI 状态…")
                 }
             }
-            Some(Installation::Missing) => "尚未安装本地 CLI",
+            Some(Installation::Missing) => t("Local CLI not installed", "尚未安装本地 CLI"),
             Some(_) => match signed_in {
                 Some(true) => status
                     .and_then(|info| info.identity.as_ref().map(providers::Identity::label))
-                    .unwrap_or("已登录"),
+                    .unwrap_or_else(|| t("Signed in", "已登录")),
                 Some(false) => match agent {
-                    Agent::OpenCodeChat => "已安装 · 点击登录配置模型（opencode auth login）",
-                    Agent::CodeBuddyChat => "已安装 · 点击登录并在终端输入 /login",
-                    Agent::PiChat => {
-                        "已安装 · 可在下方直接添加中转站，或通过终端 /login 登录官方模型源"
-                    }
-                    _ => "已安装 · 尚未登录",
+                    Agent::OpenCodeChat => t(
+                        "Installed · Click Sign in to configure models (opencode auth login)",
+                        "已安装 · 点击登录配置模型（opencode auth login）",
+                    ),
+                    Agent::CodeBuddyChat => t(
+                        "Installed · Click Sign in and run /login in the terminal",
+                        "已安装 · 点击登录并在终端输入 /login",
+                    ),
+                    Agent::PiChat => t(
+                        "Installed · Add a relay below, or run /login in the terminal for official sources",
+                        "已安装 · 可在下方直接添加中转站，或通过终端 /login 登录官方模型源",
+                    ),
+                    _ => t("Installed · Not signed in", "已安装 · 尚未登录"),
                 },
-                None => "已安装 · 无法确认登录状态",
+                None => t(
+                    "Installed · Unable to confirm sign-in status",
+                    "已安装 · 无法确认登录状态",
+                ),
             },
         }
         .to_owned();
@@ -2648,7 +2887,8 @@ impl Workspace {
                     .gap_2()
                     .items_center()
                     .child(Spinner::new().xsmall().color(cx.theme().ring))
-                    .child(div().text_xs().text_color(surfaces.sub).child(format!(
+                    .child(div().text_xs().text_color(surfaces.sub).child(tf!(
+                        "Updating {} CLI to the latest version, please wait…",
                         "正在将 {} CLI 更新至最新版本，请稍候…",
                         agent.name()
                     ))),
@@ -2660,10 +2900,12 @@ impl Workspace {
             ) {
                 (Some(cur), Some(lat)) => format!("{cur} → {lat}"),
                 (_, Some(lat)) => lat.to_owned(),
-                _ => "最新版本".to_owned(),
+                _ => t("latest version", "最新版本").to_owned(),
             };
-            let external_note = (installation == Some(Installation::External))
-                .then_some("外部安装，请通过原安装渠道更新");
+            let external_note = (installation == Some(Installation::External)).then_some(t(
+                "Externally installed — update via your original package manager",
+                "外部安装，请通过原安装渠道更新",
+            ));
             Some(
                 row()
                     .w_full()
@@ -2699,7 +2941,10 @@ impl Workspace {
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(cx.theme().foreground)
                                             .truncate()
-                                            .child(format!("发现新版本  {version_arrow}")),
+                                            .child(tf!(
+                                                "Update available  {version_arrow}",
+                                                "发现新版本  {version_arrow}"
+                                            )),
                                     )
                                     .when_some(external_note, |c, note| {
                                         c.child(
@@ -2715,8 +2960,12 @@ impl Workspace {
                                 .small()
                                 .rounded(px(8.))
                                 .flex_shrink_0()
-                                .label("一键更新")
-                                .accessibility_label(format!("一键更新 {}", agent.name()))
+                                .label(t("Update Now", "一键更新"))
+                                .accessibility_label(tf!(
+                                    "Update {} now",
+                                    "一键更新 {}",
+                                    agent.name()
+                                ))
                                 .disabled(disabled)
                                 .on_click(cx.listener(move |s, _, w, cx| {
                                     s.request_provider_action(agent, Action::Update, w, cx);
@@ -2738,8 +2987,11 @@ impl Workspace {
                     .child(Spinner::new().xsmall().color(cx.theme().ring))
                     .child(div().text_xs().text_color(surfaces.sub).truncate().child(
                         match current_version_tag.as_deref() {
-                            Some(ver) => format!("当前版本 {ver} · 正在检测最新版本…"),
-                            None => "正在检测最新版本…".to_owned(),
+                            Some(ver) => tf!(
+                                "Current {ver} · Checking for updates…",
+                                "当前版本 {ver} · 正在检测最新版本…"
+                            ),
+                            None => t("Checking for updates…", "正在检测最新版本…").to_owned(),
                         },
                     ))
             } else if let Some(err) = card.version_error.as_ref() {
@@ -2766,7 +3018,7 @@ impl Workspace {
                             .tooltip(move |window, cx| {
                                 Tooltip::new(err_tip.clone()).build(window, cx)
                             })
-                            .child(format!("版本检测失败 · {err}")),
+                            .child(tf!("Version check failed · {err}", "版本检测失败 · {err}")),
                     )
             } else if let Some(latest) = latest_version_tag.as_deref() {
                 row()
@@ -2788,8 +3040,14 @@ impl Workspace {
                             .text_xs()
                             .text_color(surfaces.soft)
                             .child(match current_version_tag.as_deref() {
-                                Some(cur) => format!("当前已是最新（{cur}）{checked_suffix}"),
-                                None => format!("最新版本 {latest}{checked_suffix}"),
+                                Some(cur) => tf!(
+                                    "Up to date ({cur}){checked_suffix}",
+                                    "当前已是最新（{cur}）{checked_suffix}"
+                                ),
+                                None => tf!(
+                                    "Latest {latest}{checked_suffix}",
+                                    "最新版本 {latest}{checked_suffix}"
+                                ),
                             }),
                     )
             } else {
@@ -2801,8 +3059,15 @@ impl Workspace {
                         .text_xs()
                         .text_color(surfaces.soft)
                         .child(match current_version_tag.as_deref() {
-                            Some(cur) => format!("当前版本 {cur} · 尚未检测远程更新"),
-                            None => "未能读取当前 CLI 版本".to_owned(),
+                            Some(cur) => tf!(
+                                "Current {cur} · Not checked for updates yet",
+                                "当前版本 {cur} · 尚未检测远程更新"
+                            ),
+                            None => t(
+                                "Unable to read current CLI version",
+                                "未能读取当前 CLI 版本",
+                            )
+                            .to_owned(),
                         }),
                 )
             };
@@ -2826,8 +3091,9 @@ impl Workspace {
                                     .small()
                                     .rounded(px(8.))
                                     .disabled(disabled)
-                                    .label("重试")
-                                    .accessibility_label(format!(
+                                    .label(t("Retry", "重试"))
+                                    .accessibility_label(tf!(
+                                        "Recheck latest version for {}",
                                         "重新检测 {} 最新版本",
                                         agent.name()
                                     ))
@@ -2944,7 +3210,7 @@ impl Workspace {
                                     let cta_label = if agent == Agent::PiChat
                                         && action == Action::Login
                                     {
-                                        "终端登录"
+                                        t("Terminal Sign In", "终端登录")
                                     } else {
                                         action.label()
                                     };
@@ -2967,7 +3233,11 @@ impl Workspace {
                             })
                             .child(
                                 Switch::new(("enable-provider", agent as usize))
-                                    .accessibility_label(format!("启用 {}", agent.name()))
+                                    .accessibility_label(tf!(
+                                        "Enable {}",
+                                        "启用 {}",
+                                        agent.name()
+                                    ))
                                     .checked(enabled)
                                     .on_click(cx.listener(move |s, on: &bool, _, cx| {
                                         s.toggle_provider(agent, *on, cx)
@@ -2996,13 +3266,20 @@ impl Workspace {
                             .child(hint(
                                 if action == Action::Login {
                                     if agent.uses_browser_login() {
-                                        "请在供应商打开的浏览器中完成登录。".into()
+                                        t(
+                                            "Complete sign-in in the browser window opened by the provider.",
+                                            "请在供应商打开的浏览器中完成登录。",
+                                        )
+                                        .into()
                                     } else {
-                                        "请在弹出的终端窗口中完成登录配置，认证成功后将自动关闭终端并刷新状态。"
-                                            .into()
+                                        t(
+                                            "Complete sign-in in the terminal below. Status will refresh automatically once authenticated.",
+                                            "请在弹出的终端窗口中完成登录配置，认证成功后将自动关闭终端并刷新状态。",
+                                        )
+                                        .into()
                                     }
                                 } else {
-                                    format!("正在{}…", action.label())
+                                    action_in_progress_label(action)
                                 },
                                 cx,
                             )),
@@ -3037,7 +3314,7 @@ impl Workspace {
                         .bg(surfaces.card)
                         .p_5()
                         .gap_3()
-                        .child(heading("账号额度").text_base())
+                        .child(heading(t("Account Quota", "账号额度")).text_base())
                         .child(usage_placeholder(agent, cx)),
                 );
             } else if let Some(info) = status.filter(|info| info.signed_in == Some(true)) {
@@ -3050,7 +3327,7 @@ impl Workspace {
                         .bg(surfaces.card)
                         .p_5()
                         .gap_3()
-                        .child(heading("账号额度").text_base())
+                        .child(heading(t("Account Quota", "账号额度")).text_base())
                         .child(provider_usage(agent, info, card, disabled, cx)),
                 );
             }
@@ -3103,7 +3380,7 @@ impl Workspace {
             .default_model(agent)
             .map(str::to_owned);
         let current_label = match &current_val {
-            None => "跟随供应商默认".to_owned(),
+            None => t("Follow provider default", "跟随供应商默认").to_owned(),
             Some(val) => choices
                 .iter()
                 .find(|c| c.value.eq_ignore_ascii_case(val))
@@ -3116,7 +3393,7 @@ impl Workspace {
         let can_refresh_codex = is_codex && self.settings.can_probe_provider(Agent::CodexChat);
 
         let dropdown_label = if probing_codex && choices.is_empty() && current_val.is_none() {
-            "读取模型列表中…".to_owned()
+            t("Loading models…", "读取模型列表中…").to_owned()
         } else {
             current_label
         };
@@ -3130,7 +3407,11 @@ impl Workspace {
             .border_color(cx.theme().input)
             .dropdown_caret(true)
             .tooltip(tip_label)
-            .accessibility_label(format!("{} 默认模型 · {dropdown_label}", agent.name()))
+            .accessibility_label(tf!(
+                "{} default model · {dropdown_label}",
+                "{} 默认模型 · {dropdown_label}",
+                agent.name()
+            ))
             .child(
                 div()
                     .flex_1()
@@ -3142,7 +3423,7 @@ impl Workspace {
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
                 let weak_reset = weak_model.clone();
                 menu = menu.item(
-                    PopupMenuItem::new("跟随供应商默认")
+                    PopupMenuItem::new(t("Follow provider default", "跟随供应商默认"))
                         .checked(current_val_menu.is_none())
                         .on_click(move |_, _, cx| {
                             let _ = weak_reset.update(cx, |s, cx| {
@@ -3154,9 +3435,15 @@ impl Workspace {
                 );
                 if dropdown_choices.is_empty() {
                     menu = menu.separator().label(if is_codex {
-                        "点击刷新按钮或新建一次 Codex 会话以载入模型"
+                        t(
+                            "Click refresh or start a Codex session to load models",
+                            "点击刷新按钮或新建一次 Codex 会话以载入模型",
+                        )
                     } else {
-                        "打开一次该供应商会话后将自动载入可选模型"
+                        t(
+                            "Start a session with this provider to auto-load models",
+                            "打开一次该供应商会话后将自动载入可选模型",
+                        )
                     });
                 } else {
                     menu = menu.separator();
@@ -3194,8 +3481,11 @@ impl Workspace {
                         .size(px(30.))
                         .rounded(px(8.))
                         .loading(probing_codex)
-                        .tooltip("刷新 Codex 可选模型列表")
-                        .accessibility_label("刷新 Codex 可选模型列表")
+                        .tooltip(t("Refresh available Codex models", "刷新 Codex 可选模型列表"))
+                        .accessibility_label(t(
+                            "Refresh available Codex models",
+                            "刷新 Codex 可选模型列表",
+                        ))
                         .disabled(probing_codex || !can_refresh_codex)
                         .on_click(cx.listener(|s, _, _, cx| {
                             s.probe_codex_models(cx);
@@ -3206,9 +3496,9 @@ impl Workspace {
 
         let subtitle = if choices.is_empty() {
             Some(if is_codex {
-                "点击刷新获取模型列表"
+                t("Click refresh to load models", "点击刷新获取模型列表")
             } else {
-                "打开一次会话后自动载入"
+                t("Auto-loads after opening a session", "打开一次会话后自动载入")
             })
         } else {
             None
@@ -3232,7 +3522,7 @@ impl Workspace {
                             .flex_1()
                             .min_w_0()
                             .gap_1()
-                            .child(heading("默认模型").text_base())
+                            .child(heading(t("Default Model", "默认模型")).text_base())
                             .when_some(subtitle, |c, text| c.child(hint(text, cx).text_sm())),
                     )
                     .child(right_controls),
@@ -3249,26 +3539,75 @@ impl Workspace {
     ) -> Div {
         let missing = installation == Some(Installation::Missing);
         let (title, summary) = match (agent, missing) {
-            (Agent::AntigravityChat, true) => {
-                ("安装与登录", "点击右上角「安装」后登录 Google 账号。")
-            }
-            (Agent::AntigravityChat, false) => ("登录", "点击右上角「登录」完成 Google 账号授权。"),
-            (Agent::CodexChat, true) => ("安装与登录", "点击右上角「安装」后登录 ChatGPT 账号。"),
-            (Agent::CodexChat, false) => ("登录", "点击右上角「登录」完成 ChatGPT 账号授权。"),
-            (Agent::OpenCodeChat, true) => {
-                ("安装", "点击右上角「安装」或下方命令安装 OpenCode CLI。")
-            }
-            (Agent::OpenCodeChat, false) => {
-                ("登录与模型源", "点击下方命令在内置终端登录管理模型源。")
-            }
-            (Agent::CodeBuddyChat, true) => {
-                ("安装", "点击右上角「安装」或下方命令安装 CodeBuddy CLI。")
-            }
-            (Agent::CodeBuddyChat, false) => ("登录", "点击下方命令启动后输入 /login 完成认证。"),
-            (Agent::PiChat, true) => ("安装", "点击右上角「安装」或下方命令安装 Pi CLI。"),
+            (Agent::AntigravityChat, true) => (
+                t("Install & Sign In", "安装与登录"),
+                t(
+                    "Click \"Install\" in the top right, then sign in with your Google account.",
+                    "点击右上角「安装」后登录 Google 账号。",
+                ),
+            ),
+            (Agent::AntigravityChat, false) => (
+                t("Sign In", "登录"),
+                t(
+                    "Click \"Sign In\" in the top right to authorize your Google account.",
+                    "点击右上角「登录」完成 Google 账号授权。",
+                ),
+            ),
+            (Agent::CodexChat, true) => (
+                t("Install & Sign In", "安装与登录"),
+                t(
+                    "Click \"Install\" in the top right, then sign in with your ChatGPT account.",
+                    "点击右上角「安装」后登录 ChatGPT 账号。",
+                ),
+            ),
+            (Agent::CodexChat, false) => (
+                t("Sign In", "登录"),
+                t(
+                    "Click \"Sign In\" in the top right to authorize your ChatGPT account.",
+                    "点击右上角「登录」完成 ChatGPT 账号授权。",
+                ),
+            ),
+            (Agent::OpenCodeChat, true) => (
+                t("Install", "安装"),
+                t(
+                    "Click \"Install\" in the top right or run the command below to install OpenCode CLI.",
+                    "点击右上角「安装」或下方命令安装 OpenCode CLI。",
+                ),
+            ),
+            (Agent::OpenCodeChat, false) => (
+                t("Sign In & Model Sources", "登录与模型源"),
+                t(
+                    "Click the command below to sign in and manage model sources in the built-in terminal.",
+                    "点击下方命令在内置终端登录管理模型源。",
+                ),
+            ),
+            (Agent::CodeBuddyChat, true) => (
+                t("Install", "安装"),
+                t(
+                    "Click \"Install\" in the top right or run the command below to install CodeBuddy CLI.",
+                    "点击右上角「安装」或下方命令安装 CodeBuddy CLI。",
+                ),
+            ),
+            (Agent::CodeBuddyChat, false) => (
+                t("Sign In", "登录"),
+                t(
+                    "Click the command below to launch, then type /login to authenticate.",
+                    "点击下方命令启动后输入 /login 完成认证。",
+                ),
+            ),
+            (Agent::PiChat, true) => (
+                t("Install", "安装"),
+                t(
+                    "Click \"Install\" in the top right or run the command below to install Pi CLI.",
+                    "点击右上角「安装」或下方命令安装 Pi CLI。",
+                ),
+            ),
             (Agent::PiChat, false) => (
-                "内置登录",
-                "除上方中转站外，也可运行 /login 登录官方源或使用系统 API Key 环境变量。",
+                t("Built-in Sign In", "内置登录"),
+                t(
+                    "Besides the relays above, you can also run /login for official sources or set system API key env vars.",
+                    "除上方中转站外，也可运行 /login 登录官方源或使用系统 API Key 环境变量。",
+                ),
             ),
         };
         let command_spec = provider_setup_command_spec(agent, missing);
@@ -3297,7 +3636,10 @@ impl Workspace {
             .child(hint(summary, cx).text_sm())
             .when_some(command_spec, |card, (display_cmd, run_cmd, tip_hint)| {
                 let running_this = active_terminal.is_some();
-                let run_tooltip = format!("点击使用 {configured_shell_label} 直接在此运行");
+                let run_tooltip = tf!(
+                    "Click to run directly here in {configured_shell_label}",
+                    "点击使用 {configured_shell_label} 直接在此运行"
+                );
                 card.child(
                     div()
                         .id(("provider-run-cmd", agent as usize))
@@ -3368,9 +3710,15 @@ impl Workspace {
                                                     surfaces.soft
                                                 })
                                                 .child(if running_this {
-                                                    format!("重新在 {configured_shell_label} 运行")
+                                                    tf!(
+                                                        "Rerun in {configured_shell_label}",
+                                                        "重新在 {configured_shell_label} 运行"
+                                                    )
                                                 } else {
-                                                    format!("在 {configured_shell_label} 运行")
+                                                    tf!(
+                                                        "Run in {configured_shell_label}",
+                                                        "在 {configured_shell_label} 运行"
+                                                    )
                                                 }),
                                         )
                                         .child(
@@ -3397,9 +3745,9 @@ impl Workspace {
                 let rerun_hint = active.hint;
                 let shell_name = active.session.shell_name.clone();
                 let status_label = match &active.updates.status {
-                    TerminalStatus::Starting => "启动中…",
-                    TerminalStatus::Running => "运行中",
-                    TerminalStatus::Exited(_) => "已退出",
+                    TerminalStatus::Starting => t("Starting…", "启动中…"),
+                    TerminalStatus::Running => t("Running", "运行中"),
+                    TerminalStatus::Exited(_) => t("Exited", "已退出"),
                 };
                 let grid = self.render_terminal_grid(
                     TerminalTarget::Provider,
@@ -3476,8 +3824,14 @@ impl Workspace {
                                                 .xsmall()
                                                 .rounded(px(6.))
                                                 .icon(IconName::RefreshCw)
-                                                .tooltip("刷新当前供应商登录状态")
-                                                .accessibility_label("刷新当前供应商登录状态")
+                                                .tooltip(t(
+                                                    "Refresh current provider sign-in status",
+                                                    "刷新当前供应商登录状态",
+                                                ))
+                                                .accessibility_label(t(
+                                                    "Refresh current provider sign-in status",
+                                                    "刷新当前供应商登录状态",
+                                                ))
                                                 .on_click(cx.listener(move |s, _, _, cx| {
                                                     if agent == Agent::PiChat {
                                                         s.reload_pi_relays();
@@ -3491,8 +3845,14 @@ impl Workspace {
                                                 .xsmall()
                                                 .rounded(px(6.))
                                                 .icon(gpui::assets::IconName::RotateCcw)
-                                                .tooltip("重新启动终端并运行")
-                                                .accessibility_label("重新启动终端并运行")
+                                                .tooltip(t(
+                                                    "Restart terminal and rerun",
+                                                    "重新启动终端并运行",
+                                                ))
+                                                .accessibility_label(t(
+                                                    "Restart terminal and rerun",
+                                                    "重新启动终端并运行",
+                                                ))
                                                 .on_click(cx.listener(move |s, _, w, cx| {
                                                     s.open_provider_terminal(
                                                         agent,
@@ -3509,8 +3869,14 @@ impl Workspace {
                                                 .xsmall()
                                                 .rounded(px(6.))
                                                 .icon(gpui::assets::IconName::X)
-                                                .tooltip("关闭终端并刷新状态")
-                                                .accessibility_label("关闭终端并刷新状态")
+                                                .tooltip(t(
+                                                    "Close terminal and refresh status",
+                                                    "关闭终端并刷新状态",
+                                                ))
+                                                .accessibility_label(t(
+                                                    "Close terminal and refresh status",
+                                                    "关闭终端并刷新状态",
+                                                ))
                                                 .on_click(cx.listener(|s, _, w, cx| {
                                                     s.close_provider_terminal(true, Some(w), cx);
                                                 })),
@@ -3665,28 +4031,28 @@ mod tests {
         let now = chrono::DateTime::from_timestamp(1_765_000_000, 0).unwrap();
         assert_eq!(
             format_relative_updated(now - ChronoDuration::seconds(30), now),
-            "刚刚更新"
+            "Updated just now"
         );
         assert_eq!(
             format_relative_updated(now - ChronoDuration::minutes(4), now),
-            "4 分钟前"
+            "4m ago"
         );
         assert_eq!(
             format_relative_updated(now - ChronoDuration::hours(2), now),
-            "2 小时前"
+            "2h ago"
         );
         assert_eq!(
             format_stale_age(Some(now - ChronoDuration::minutes(7)), now),
-            "刷新失败，显示 7 分钟前数据"
+            "Refresh failed; showing data from 7m ago"
         );
 
         let past = now - ChronoDuration::minutes(10);
         let (label_checking, tip) = format_quota_reset(past, now, true, true, false);
-        assert_eq!(label_checking, "已到期 · 更新中");
-        assert!(tip.contains("等待最新数据"));
+        assert_eq!(label_checking, "Expired · Updating");
+        assert!(tip.contains("waiting for latest data"));
 
         let (label_idle, _) = format_quota_reset(past, now, true, false, false);
-        assert_eq!(label_idle, "已到期");
+        assert_eq!(label_idle, "Expired");
     }
 
     #[test]
@@ -3784,15 +4150,15 @@ mod tests {
 
         assert_eq!(
             super::provider_terminal_hint_for_signed_in(Agent::CodeBuddyChat, Some(true)),
-            Some("已登录 · 在终端中输入 /logout 退出登录")
+            Some("Signed in · Run /logout in the terminal to sign out")
         );
         assert_eq!(
             super::provider_terminal_hint_for_signed_in(Agent::CodeBuddyChat, Some(false)),
-            Some("在终端中输入 /login 完成认证")
+            Some("Run /login in the terminal to authenticate")
         );
         assert_eq!(
             super::provider_terminal_hint_for_signed_in(Agent::PiChat, Some(true)),
-            Some("已配置模型源 · 在终端中输入 /logout 移除认证")
+            Some("Model source configured · Run /logout in the terminal to remove auth")
         );
         assert_eq!(
             super::provider_terminal_hint_for_signed_in(Agent::CodexChat, Some(true)),
@@ -3853,7 +4219,7 @@ mod tests {
             ),
             Some((
                 NoticeLevel::Warning,
-                "Antigravity · 有会话正在使用此供应商，请结束本轮后重试。".to_owned(),
+                "Antigravity · A session is currently using this provider. Finish the current turn and try again.".to_owned(),
             ))
         );
 
@@ -3861,7 +4227,7 @@ mod tests {
             summarize_batch_update_skips(0, &[(Agent::AntigravityChat, BatchUpdateSkip::Checking)]),
             Some((
                 NoticeLevel::Warning,
-                "Antigravity · 正在刷新状态，请稍后重试。".to_owned(),
+                "Antigravity · Refreshing status. Try again later.".to_owned(),
             ))
         );
 
@@ -3875,7 +4241,7 @@ mod tests {
             ),
             Some((
                 NoticeLevel::Warning,
-                "暂无法更新：Antigravity（有活跃会话）、Codex（正在刷新状态）".to_owned(),
+                "Unable to update: Antigravity (active session), Codex (refreshing)".to_owned(),
             ))
         );
 
@@ -3886,7 +4252,7 @@ mod tests {
             ),
             Some((
                 NoticeLevel::Warning,
-                "已开始更新 1 个供应商；已跳过：Antigravity（账号操作中）".to_owned(),
+                "Started updating 1 provider(s); skipped: Antigravity (account busy)".to_owned(),
             ))
         );
     }

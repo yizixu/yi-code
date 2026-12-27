@@ -30,7 +30,10 @@ impl Groups {
     }
 
     fn log_mut(&mut self, id: Uuid) -> Result<(&Path, &mut History)> {
-        let log = self.logs.get_mut(&id).context("群聊已移除")?;
+        let log = self
+            .logs
+            .get_mut(&id)
+            .context(t("Group chat has been removed", "群聊已移除"))?;
         Ok((&self.dir, log))
     }
 
@@ -62,7 +65,7 @@ impl Host {
             .store
             .library
             .group(group_id)
-            .context("找不到指定群聊")?;
+            .context(t("Group chat not found", "找不到指定群聊"))?;
         let (dir, log) = self.groups.log_mut(group_id)?;
         if let Some(round) = log.enqueue_scheduled(dir, group, run_id, &text, Ok(()))? {
             Self::reset_offline(&mut self.chats, round);
@@ -75,7 +78,7 @@ impl Host {
         let (dir, log) = self.groups.log_mut(id)?;
         let round = log.enqueue(dir, id, round)?;
         let receipt = round.receipt(id);
-        if round.mentions.as_deref() == Some("@我") {
+        if round.replies.is_empty() && matches!(round.mentions.as_deref(), Some("@我" | "@me")) {
             self.mark_group_mention(id)?;
         } else {
             Self::reset_offline(&mut self.chats, round);
@@ -127,7 +130,11 @@ impl Host {
             }
         }
         for id in self.groups.active.iter().copied().collect::<Vec<_>>() {
-            let (_, group) = self.store.library.group(id).context("找不到指定群聊")?;
+            let (_, group) = self
+                .store
+                .library
+                .group(id)
+                .context(t("Group chat not found", "找不到指定群聊"))?;
             let group = group.clone();
             history::drive(self, &group)?;
             if !self.groups.logs[&id].has_pending(&group) {
@@ -179,7 +186,10 @@ impl GroupHost for Host {
     }
 
     fn cancel(&mut self, slug: &str) -> Result<()> {
-        let chat = self.chats.get_mut(slug).context("成员会话已移除")?;
+        let chat = self
+            .chats
+            .get_mut(slug)
+            .context(t("Member session has been removed", "成员会话已移除"))?;
         if chat.core.phase == Phase::Prompting {
             chat.cancel()?;
         }
@@ -206,7 +216,10 @@ impl GroupHost for Host {
         display: String,
     ) -> Result<()> {
         let post = Posted::new(display, None, Some(round_id), None);
-        let chat = self.chats.get_mut(slug).context("成员会话已移除")?;
+        let chat = self
+            .chats
+            .get_mut(slug)
+            .context(t("Member session has been removed", "成员会话已移除"))?;
         chat.submit(Input::Prompt(prompt, Default::default()), Some(post))
     }
 }

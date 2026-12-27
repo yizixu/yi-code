@@ -66,7 +66,18 @@ use yi_session::{
 const APPROVAL_MAX_HEIGHT: f32 = 210.;
 const REGENERATE_PROMPT_PREFIX: &str =
     "请针对我上一条请求重新生成一次回复（尝试更清晰或不同的实现方案）：\n\n";
+const REGENERATE_PROMPT_PREFIX_EN: &str =
+    "Please regenerate a reply for my previous request (try a clearer or different approach):\n\n";
 const REGENERATE_DISPLAY_PREFIX: &str = "↻ 重新生成\n\n";
+const REGENERATE_DISPLAY_PREFIX_EN: &str = "↻ Regenerate\n\n";
+
+fn regenerate_prompt_prefix() -> &'static str {
+    t(REGENERATE_PROMPT_PREFIX_EN, REGENERATE_PROMPT_PREFIX)
+}
+
+fn regenerate_display_prefix() -> &'static str {
+    t(REGENERATE_DISPLAY_PREFIX_EN, REGENERATE_DISPLAY_PREFIX)
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum ChatSurface {
@@ -164,15 +175,15 @@ pub(super) trait StatusLabel {
 impl StatusLabel for SessionStatus {
     fn label(self) -> &'static str {
         match self {
-            Self::Approval => "待审批",
-            Self::Question => "待回答",
-            Self::Failed => "有错误",
-            Self::Running => "运行中",
-            Self::Connecting => "连接中",
-            Self::Queued => "有排队消息",
-            Self::Unread => "已完成 · 未读",
-            Self::Ready => "空闲",
-            Self::Offline => "未连接",
+            Self::Approval => t("Needs approval", "待审批"),
+            Self::Question => t("Needs answer", "待回答"),
+            Self::Failed => t("Error", "有错误"),
+            Self::Running => t("Running", "运行中"),
+            Self::Connecting => t("Connecting", "连接中"),
+            Self::Queued => t("Queued", "有排队消息"),
+            Self::Unread => t("Done · Unread", "已完成 · 未读"),
+            Self::Ready => t("Idle", "空闲"),
+            Self::Offline => t("Offline", "未连接"),
         }
     }
 }
@@ -187,6 +198,7 @@ pub(super) enum PendingTarget {
 pub(super) enum PendingSeverity {
     NeedsAttention = 0,
     Unread = 1,
+    Running = 2,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -204,6 +216,7 @@ pub(super) struct PendingQueueSummary {
     pub(super) total: usize,
     pub(super) attention_count: usize,
     pub(super) unread_count: usize,
+    pub(super) running_count: usize,
     pub(super) next: PendingItem,
 }
 
@@ -223,7 +236,7 @@ pub(super) fn select_pending_queue<T: Ord + Copy>(
     for (project, workspace) in library.workspaces() {
         let same_workspace = current_workspace_id == Some(workspace.id.as_str());
         let workspace_label = if project.scratch {
-            "对话".to_owned()
+            t("Chat", "对话").to_owned()
         } else {
             workspace.name.clone()
         };
@@ -246,12 +259,13 @@ pub(super) fn select_pending_queue<T: Ord + Copy>(
                     PendingSeverity::NeedsAttention
                 }
                 SessionStatus::Unread => PendingSeverity::Unread,
+                SessionStatus::Running => PendingSeverity::Running,
                 _ => continue,
             };
             let context_name = if session.is_scheduled() {
-                "定时任务".to_owned()
+                t("Scheduled", "定时任务").to_owned()
             } else if session.side_chat {
-                format!("{workspace_label} · 边栏")
+                tf!("{workspace_label} · Side", "{workspace_label} · 边栏")
             } else {
                 workspace_label.clone()
             };
@@ -269,9 +283,10 @@ pub(super) fn select_pending_queue<T: Ord + Copy>(
 
     for (_, workspace, group) in library.ordered_groups() {
         let is_selected_group = selected_group == Some(group.id);
-        let mut best_status: Option<SessionStatus> = None;
+        let mut best: Option<(PendingSeverity, SessionStatus)> = None;
         let mut earliest_attention: Option<T> = None;
         let mut earliest_unread: Option<T> = None;
+        let mut earliest_running: Option<T> = None;
         for member in &group.members {
             let Some(session) = workspace
                 .sessions
@@ -285,7 +300,8 @@ pub(super) fn select_pending_queue<T: Ord + Copy>(
             };
             match status {
                 SessionStatus::Approval | SessionStatus::Question | SessionStatus::Failed => {
-                    best_status = Some(best_status.map_or(status, |prev| prev.min(status)));
+                    let cand = (PendingSeverity::NeedsAttention, status);
+                    best = Some(best.map_or(cand, |prev| prev.min(cand)));
                     if let Some(ts) = timestamp
                         && earliest_attention.is_none_or(|cur| ts < cur)
                     {
@@ -293,35 +309,44 @@ pub(super) fn select_pending_queue<T: Ord + Copy>(
                     }
                 }
                 SessionStatus::Unread if !is_selected_group => {
-                    best_status = Some(best_status.map_or(status, |prev| prev.min(status)));
+                    let cand = (PendingSeverity::Unread, status);
+                    best = Some(best.map_or(cand, |prev| prev.min(cand)));
                     if let Some(ts) = timestamp
                         && earliest_unread.is_none_or(|cur| ts < cur)
                     {
                         earliest_unread = Some(ts);
                     }
                 }
+                SessionStatus::Running => {
+                    let cand = (PendingSeverity::Running, status);
+                    best = Some(best.map_or(cand, |prev| prev.min(cand)));
+                    if let Some(ts) = timestamp
+                        && earliest_running.is_none_or(|cur| ts < cur)
+                    {
+                        earliest_running = Some(ts);
+                    }
+                }
                 _ => {}
             }
         }
         if !is_selected_group && unread_group_mentions.contains(&group.id) {
-            best_status = Some(best_status.map_or(SessionStatus::Unread, |prev| {
-                prev.min(SessionStatus::Unread)
-            }));
+            let cand = (PendingSeverity::Unread, SessionStatus::Unread);
+            best = Some(best.map_or(cand, |prev| prev.min(cand)));
         }
-        let Some(status) = best_status else {
+        let Some((severity, status)) = best else {
             continue;
         };
-        let (severity, timestamp) = if status == SessionStatus::Unread {
-            (PendingSeverity::Unread, earliest_unread)
-        } else {
-            (PendingSeverity::NeedsAttention, earliest_attention)
+        let timestamp = match severity {
+            PendingSeverity::NeedsAttention => earliest_attention,
+            PendingSeverity::Unread => earliest_unread,
+            PendingSeverity::Running => earliest_running,
         };
         let item = PendingItem {
             target: PendingTarget::Group(group.id),
             status,
             severity,
             label: group.name.clone(),
-            context_name: "群聊".to_owned(),
+            context_name: t("Group", "群聊").to_owned(),
             same_workspace: false,
         };
         entries.push(((severity, status, timestamp, 1, group.id.to_string()), item));
@@ -349,7 +374,14 @@ pub(super) fn select_pending_queue<T: Ord + Copy>(
         .iter()
         .filter(|(_, item)| item.severity == PendingSeverity::NeedsAttention)
         .count();
-    let unread_count = total - attention_count;
+    let unread_count = entries
+        .iter()
+        .filter(|(_, item)| item.severity == PendingSeverity::Unread)
+        .count();
+    let running_count = entries
+        .iter()
+        .filter(|(_, item)| item.severity == PendingSeverity::Running)
+        .count();
 
     let current_idx = active_target
         .and_then(|active| entries.iter().position(|(_, item)| &item.target == active))
@@ -377,23 +409,38 @@ pub(super) fn select_pending_queue<T: Ord + Copy>(
         total,
         attention_count,
         unread_count,
+        running_count,
         next,
     })
 }
 
 fn composer_placeholder(send_key: SendKey) -> String {
     match send_key {
-        SendKey::Enter => "继续对话，@ 引用会话、模型或文件，/ 使用命令".into(),
-        SendKey::ControlEnter => {
-            "继续对话，@ 引用会话、模型或文件，/ 使用命令（Ctrl+Enter 发送）".into()
-        }
+        SendKey::Enter => t(
+            "Continue chatting, @ to reference sessions, models, or files, / for commands",
+            "继续对话，@ 引用会话、模型或文件，/ 使用命令",
+        )
+        .into(),
+        SendKey::ControlEnter => t(
+            "Continue chatting, @ to reference sessions, models, or files, / for commands (Ctrl+Enter to send)",
+            "继续对话，@ 引用会话、模型或文件，/ 使用命令（Ctrl+Enter 发送）",
+        )
+        .into(),
     }
 }
 
 fn side_composer_placeholder(send_key: SendKey) -> String {
     match send_key {
-        SendKey::Enter => "给协作会话发消息，@ 引用，/ 命令".into(),
-        SendKey::ControlEnter => "给协作会话发消息（Ctrl+Enter 发送）".into(),
+        SendKey::Enter => t(
+            "Message collaboration session, @ to reference, / for commands",
+            "给协作会话发消息，@ 引用，/ 命令",
+        )
+        .into(),
+        SendKey::ControlEnter => t(
+            "Message collaboration session (Ctrl+Enter to send)",
+            "给协作会话发消息（Ctrl+Enter 发送）",
+        )
+        .into(),
     }
 }
 
@@ -594,25 +641,25 @@ fn model_selector_trigger_state(
         switching_provider || matches!(phase, Phase::Connecting | Phase::LoadingConfig);
     let loading = is_connecting || switching_model;
     let label = if switching_provider {
-        format!("切换至 {}…", display_agent.name())
+        tf!("Switching to {}…", "切换至 {}…", display_agent.name())
     } else if matches!(phase, Phase::Connecting) && showing_cache {
-        "正在恢复会话…".to_owned()
+        t("Restoring session…", "正在恢复会话…").to_owned()
     } else if matches!(phase, Phase::Connecting) {
-        format!("连接 {}…", display_agent.name())
+        tf!("Connecting to {}…", "连接 {}…", display_agent.name())
     } else if matches!(phase, Phase::LoadingConfig) {
-        format!("加载 {} 模型…", display_agent.name())
+        tf!("Loading {} models…", "加载 {} 模型…", display_agent.name())
     } else if switching_model {
         current_model_name
             .map(str::to_owned)
-            .unwrap_or_else(|| "切换模型中…".to_owned())
+            .unwrap_or_else(|| t("Switching model…", "切换模型中…").to_owned())
     } else if let Some(name) = current_model_name {
         name.to_owned()
     } else if can_switch_provider {
         display_agent.name().to_owned()
     } else if matches!(phase, Phase::Offline) {
-        "连接后选择模型".to_owned()
+        t("Connect to select model", "连接后选择模型").to_owned()
     } else {
-        "运行时默认模型".to_owned()
+        t("Runtime default model", "运行时默认模型").to_owned()
     };
     let can_open = can_switch_provider || has_selectable_models;
     ModelSelectorTriggerState {
@@ -652,7 +699,7 @@ struct Chat {
     subagent_states: HashMap<ToolCallId, transcript::subagents::AntigravitySubagentState>,
     subagent_poll: Option<Task<()>>,
     subagent_poll_generation: Uuid,
-    subagent_poll_key: (usize, usize, usize),
+    subagent_poll_key: (usize, usize, usize, bool),
     background_tasks: background_tasks::BackgroundTasksState,
     runtime_steering_supported: Option<bool>,
     question_cards: HashMap<Uuid, questions::QuestionCard>,
@@ -816,7 +863,9 @@ impl Chat {
             });
         }
         match outcome {
-            SteerOutcome::Rejected(error) => Some(format!("插话未确认 · {error}")),
+            SteerOutcome::Rejected(error) => {
+                Some(tf!("Steer unconfirmed · {error}", "插话未确认 · {error}"))
+            }
             _ => None,
         }
     }
@@ -830,7 +879,13 @@ impl Chat {
                     .iter()
                     .any(|choice| choice.value == saved.value)
         }) else {
-            self.set_error("上次选择的权限模式在当前运行时不可用，请重新选择。".into());
+            self.set_error(
+                t(
+                    "The previously selected permission mode is unavailable in the current runtime. Please choose again.",
+                    "上次选择的权限模式在当前运行时不可用，请重新选择。",
+                )
+                .into(),
+            );
             return;
         };
         if modes.current != saved.value
@@ -1092,7 +1147,7 @@ impl Chat {
         self.helper_retry_after = None;
         self.clear_error();
         self.add_user_message(display, previews, saved_images, None);
-        self.interrupt_tools("已中断");
+        self.interrupt_tools(t("Interrupted", "已中断"));
         self.active_turn = Some(ActiveTurn {
             first_entry: self.entries.len(),
             started_at: Instant::now(),
@@ -1241,11 +1296,11 @@ impl Chat {
 
     fn turn_status(&self, turn: &ActiveTurn) -> &'static str {
         if self.core.phase == Phase::Cancelling {
-            "正在取消…"
+            t("Cancelling…", "正在取消…")
         } else if !self.core.permissions().is_empty() {
-            "等待审批"
+            t("Waiting for approval", "等待审批")
         } else if !self.core.questions().is_empty() {
-            "等待回答"
+            t("Waiting for answer", "等待回答")
         } else {
             let prompt_text = turn
                 .first_entry
@@ -1276,39 +1331,48 @@ impl Chat {
                                     tool.status,
                                     ToolCallStatus::Pending | ToolCallStatus::InProgress
                                 )
-                                && (tool.title.contains(acp::COMPACT_TOOL_TITLE)
-                                    || tool.title.contains("压缩上下文"))
+                                && (tool.title.contains(acp::compact_tool_title())
+                                    || tool.title.contains(acp::COMPACT_TOOL_TITLE)
+                                    || tool.title.contains("压缩上下文")
+                                    || tool.title.to_ascii_lowercase().contains("compact context")
+                                    || tool
+                                        .title
+                                        .to_ascii_lowercase()
+                                        .contains("compact session context"))
                         })
                     });
                     if compacting {
-                        "正在压缩上下文…"
+                        t("Compacting context…", "正在压缩上下文…")
                     } else {
-                        "正在处理工具调用…"
+                        t("Running tools…", "正在处理工具调用…")
                     }
                 }
                 Some(Entry::Message(RoleInChat::Agent, ..)) => {
                     if self.has_running_background_tasks() {
-                        "正在回复 · 后台任务运行中…"
+                        t(
+                            "Replying · background task running…",
+                            "正在回复 · 后台任务运行中…",
+                        )
                     } else {
-                        "正在回复…"
+                        t("Replying…", "正在回复…")
                     }
                 }
                 Some(Entry::Thought { .. }) => {
                     if prompt_text.is_some_and(acp::is_compact_command) {
-                        "正在压缩上下文…"
+                        t("Compacting context…", "正在压缩上下文…")
                     } else {
-                        "思考中"
+                        t("Thinking", "思考中")
                     }
                 }
                 _ => {
                     if prompt_text.is_some_and(acp::is_compact_command) {
-                        "正在压缩上下文…"
+                        t("Compacting context…", "正在压缩上下文…")
                     } else if prompt_text
                         .is_some_and(|text| acp::parse_slash_command_name(text).is_some())
                     {
-                        "正在执行命令…"
+                        t("Running command…", "正在执行命令…")
                     } else {
-                        "思考中"
+                        t("Thinking", "思考中")
                     }
                 }
             }
@@ -1442,10 +1506,10 @@ impl Chat {
             self.subagent_states.clear();
             self.subagent_poll = None;
             self.subagent_poll_generation = Uuid::nil();
-            self.subagent_poll_key = (0, 0, 0);
+            self.subagent_poll_key = (0, 0, 0, false);
             self.background_tasks.clear();
         }
-        self.interrupt_tools("连接已断开，结果待核对");
+        self.interrupt_tools(t("Disconnected; check results", "连接已断开，结果待核对"));
         self.clear_config();
         self.requested_mode = None;
         self.runtime_steering_supported = None;
@@ -1593,7 +1657,7 @@ impl Chat {
             self.subagent_states.clear();
             self.subagent_poll = None;
             self.subagent_poll_generation = Uuid::nil();
-            self.subagent_poll_key = (0, 0, 0);
+            self.subagent_poll_key = (0, 0, 0, false);
             self.turn_timings.clear();
             self.activity_expanded.clear();
             self.plan = buffer.plan;
@@ -1648,7 +1712,7 @@ impl Chat {
             self.tools = buffer.tools;
             self.subagent_poll = None;
             self.subagent_poll_generation = Uuid::nil();
-            self.subagent_poll_key = (0, 0, 0);
+            self.subagent_poll_key = (0, 0, 0, false);
             self.reply_timings = buffer.reply_timings;
             self.reply_keys = buffer.reply_keys;
             self.timing_error = buffer.timing_error;
@@ -1728,7 +1792,7 @@ impl Chat {
         self.subagent_states.clear();
         self.subagent_poll = None;
         self.subagent_poll_generation = Uuid::nil();
-        self.subagent_poll_key = (0, 0, 0);
+        self.subagent_poll_key = (0, 0, 0, false);
         self.turn_timings = buffer.turn_timings;
         self.activity_expanded = next_activity_expanded;
         self.plan = buffer.plan;
@@ -1866,7 +1930,11 @@ impl Chat {
                         {
                             self.user_image(id, attachment, render);
                         } else {
-                            self.message(RoleInChat::User, id, "［非文本内容］".into());
+                            self.message(
+                                RoleInChat::User,
+                                id,
+                                t("[Non-text content]", "［非文本内容］").into(),
+                            );
                         }
                     }
                     ContentBlock::ResourceLink(link) => {
@@ -1902,7 +1970,11 @@ impl Chat {
                         {
                             self.agent_image(id, attachment, render);
                         } else {
-                            self.message(RoleInChat::Agent, id, "［非文本内容］".into());
+                            self.message(
+                                RoleInChat::Agent,
+                                id,
+                                t("[Non-text content]", "［非文本内容］").into(),
+                            );
                         }
                         true
                     }
@@ -2329,7 +2401,10 @@ impl Chats {
             }
         })
         .detach();
-        let search_input = cx.new(|cx| InputState::new(w, cx).placeholder("搜索当前会话消息…"));
+        let search_input = cx.new(|cx| {
+            InputState::new(w, cx)
+                .placeholder(t("Search messages in this session…", "搜索当前会话消息…"))
+        });
         cx.subscribe_in(&search_input, w, |s, _, event, _, cx| {
             match event {
                 InputEvent::Change => {
@@ -2343,8 +2418,9 @@ impl Chats {
             cx.notify();
         })
         .detach();
-        let model_search_input =
-            cx.new(|cx| InputState::new(w, cx).placeholder("搜索模型名称或 ID…"));
+        let model_search_input = cx.new(|cx| {
+            InputState::new(w, cx).placeholder(t("Search model name or ID…", "搜索模型名称或 ID…"))
+        });
         cx.subscribe_in(
             &model_search_input,
             w,
@@ -2489,13 +2565,13 @@ impl Chats {
     pub fn task_label(&self, task: &Conversation) -> String {
         if let Some(chat) = self.tasks.get(&task.slug) {
             if !chat.core.permissions().is_empty() {
-                return format!("待审批 · {}", task.name);
+                return tf!("Needs approval · {}", "待审批 · {}", task.name);
             }
             if !chat.core.questions().is_empty() {
-                return format!("待回答 · {}", task.name);
+                return tf!("Needs answer · {}", "待回答 · {}", task.name);
             }
             if chat.core.phase == Phase::Prompting {
-                return format!("生成中 · {}", task.name);
+                return tf!("Generating · {}", "生成中 · {}", task.name);
             }
         }
         task.name.clone()
@@ -2558,6 +2634,7 @@ impl Chats {
                         self.unread_at(&session.slug)
                             .or_else(|| self.last_activity_at(&session.slug)),
                     )),
+                    SessionStatus::Running => Some((status, self.last_activity_at(&session.slug))),
                     _ => None,
                 }
             },
@@ -2576,7 +2653,10 @@ impl Chats {
             && chat.core.phase == Phase::Saving
         {
             if let Some(error) = error {
-                let message = format!("保存 ACP 会话失败。{error}");
+                let message = tf!(
+                    "Failed to save ACP session. {error}",
+                    "保存 ACP 会话失败。{error}"
+                );
                 self.fail_cli_job(slug, &message);
                 if let Some(chat) = self.tasks.get_mut(slug) {
                     chat.disconnect(message);
@@ -2607,7 +2687,10 @@ impl Chats {
         {
             chat.core.phase = Phase::Idle;
             if let Some(error) = error {
-                let message = format!("权限模式已切换，但保存失败。{error}");
+                let message = tf!(
+                    "Permission mode switched, but failed to save. {error}",
+                    "权限模式已切换，但保存失败。{error}"
+                );
                 chat.set_error(message.clone());
                 failed = Some(message);
             }
@@ -3226,9 +3309,9 @@ impl Workspace {
         let status = if query_empty {
             String::new()
         } else if total == 0 && self.chats.search.pending.is_some() {
-            "搜索中…".to_owned()
+            t("Searching…", "搜索中…").to_owned()
         } else if total == 0 {
-            "无匹配".to_owned()
+            t("No matches", "无匹配").to_owned()
         } else {
             format!("{} / {total}", self.chats.search.cursor + 1)
         };
@@ -3263,7 +3346,7 @@ impl Workspace {
                         Input::new(&self.chats.search_input)
                             .appearance(false)
                             .cleanable(true)
-                            .aria_label("搜索当前会话消息"),
+                            .aria_label(t("Search messages in this session", "搜索当前会话消息")),
                     ),
                 )
                 .when(!status.is_empty(), |d| {
@@ -3288,8 +3371,8 @@ impl Workspace {
                         .size(px(24.))
                         .rounded(px(6.))
                         .icon(gpui::assets::IconName::ChevronUp)
-                        .tooltip("上一条（Shift+Enter）")
-                        .accessibility_label("上一条匹配")
+                        .tooltip(t("Previous (Shift+Enter)", "上一条（Shift+Enter）"))
+                        .accessibility_label(t("Previous match", "上一条匹配"))
                         .disabled(total == 0)
                         .on_click(cx.listener(|s, _, w, cx| {
                             s.click(Click::Chat(ChatAction::SearchStep(-1)), w, cx);
@@ -3302,8 +3385,8 @@ impl Workspace {
                         .size(px(24.))
                         .rounded(px(6.))
                         .icon(gpui::assets::IconName::ChevronDown)
-                        .tooltip("下一条（Enter）")
-                        .accessibility_label("下一条匹配")
+                        .tooltip(t("Next (Enter)", "下一条（Enter）"))
+                        .accessibility_label(t("Next match", "下一条匹配"))
                         .disabled(total == 0)
                         .on_click(cx.listener(|s, _, w, cx| {
                             s.click(Click::Chat(ChatAction::SearchStep(1)), w, cx);
@@ -3316,8 +3399,8 @@ impl Workspace {
                         .size(px(24.))
                         .rounded(px(6.))
                         .icon(IconName::Close)
-                        .tooltip("关闭搜索（Esc）")
-                        .accessibility_label("关闭搜索")
+                        .tooltip(t("Close search (Esc)", "关闭搜索（Esc）"))
+                        .accessibility_label(t("Close search", "关闭搜索"))
                         .on_click(cx.listener(|s, _, w, cx| {
                             s.click(Click::Chat(ChatAction::CloseSearch), w, cx);
                         })),
@@ -3636,7 +3719,7 @@ impl Workspace {
         if !is_antigravity {
             chat.subagent_poll = None;
             chat.subagent_poll_generation = Uuid::nil();
-            chat.subagent_poll_key = (0, 0, 0);
+            chat.subagent_poll_key = (0, 0, 0, false);
             return;
         }
         let queries = chat.antigravity_invoke_queries();
@@ -3646,15 +3729,22 @@ impl Workspace {
             .map(|t| t.task_id)
             .collect();
         let pending_steers = chat.pending_steer_queries();
+        let discover_bg_tasks = chat.should_discover_antigravity_background_tasks();
         let Some(session_id) = chat.antigravity_session_id() else {
             chat.subagent_poll = None;
-            chat.subagent_poll_key = (0, 0, 0);
+            chat.subagent_poll_key = (0, 0, 0, false);
             return;
         };
-        let poll_key = (queries.len(), bg_task_ids.len(), pending_steers.len());
+        let poll_key = (
+            queries.len(),
+            bg_task_ids.len(),
+            pending_steers.len(),
+            discover_bg_tasks,
+        );
         let needs_sync = chat.needs_subagent_sync(&queries)
             || !bg_task_ids.is_empty()
-            || !pending_steers.is_empty();
+            || !pending_steers.is_empty()
+            || discover_bg_tasks;
         if !needs_sync {
             chat.subagent_poll = None;
             chat.subagent_poll_generation = Uuid::nil();
@@ -3675,11 +3765,13 @@ impl Workspace {
             let mut active_queries = queries;
             let mut active_bg_ids = bg_task_ids;
             let mut active_steers = pending_steers;
+            let mut active_discover_bg = discover_bg_tasks;
             loop {
                 let sid = session_id.clone();
                 let qs = active_queries.clone();
                 let tids = active_bg_ids.clone();
                 let steers = active_steers.clone();
+                let discover_bg = active_discover_bg;
                 let (resolved, live_sync) = cx
                     .background_executor()
                     .spawn(async move {
@@ -3688,10 +3780,15 @@ impl Workspace {
                         } else {
                             transcript::subagents::resolve_antigravity_subagents(&sid, &qs)
                         };
-                        let live = if tids.is_empty() && steers.is_empty() {
+                        let live = if tids.is_empty() && steers.is_empty() && !discover_bg {
                             background_tasks::AntigravityLiveSyncResult::default()
                         } else {
-                            background_tasks::resolve_antigravity_live_sync(&sid, &tids, &steers)
+                            background_tasks::resolve_antigravity_live_sync(
+                                &sid,
+                                &tids,
+                                discover_bg,
+                                &steers,
+                            )
                         };
                         (subagents, live)
                     })
@@ -3758,17 +3855,26 @@ impl Workspace {
                             .map(|t| t.task_id)
                             .collect();
                         let latest_steers = chat.pending_steer_queries();
+                        let latest_discover_bg =
+                            chat.should_discover_antigravity_background_tasks();
                         let latest_key = (
                             latest_queries.len(),
                             latest_bg_ids.len(),
                             latest_steers.len(),
+                            latest_discover_bg,
                         );
                         chat.subagent_poll_key = latest_key;
                         if chat.needs_subagent_sync(&latest_queries)
                             || !latest_bg_ids.is_empty()
                             || !latest_steers.is_empty()
+                            || latest_discover_bg
                         {
-                            Some((latest_queries, latest_bg_ids, latest_steers))
+                            Some((
+                                latest_queries,
+                                latest_bg_ids,
+                                latest_steers,
+                                latest_discover_bg,
+                            ))
                         } else {
                             chat.subagent_poll = None;
                             None
@@ -3776,12 +3882,13 @@ impl Workspace {
                     })
                     .ok()
                     .flatten();
-                let Some((next_qs, next_bgs, next_steers)) = next_work else {
+                let Some((next_qs, next_bgs, next_steers, next_discover_bg)) = next_work else {
                     break;
                 };
                 active_queries = next_qs;
                 active_bg_ids = next_bgs;
                 active_steers = next_steers;
+                active_discover_bg = next_discover_bg;
                 cx.background_executor()
                     .timer(Duration::from_millis(1000))
                     .await;
@@ -3877,7 +3984,7 @@ impl Workspace {
             chat.tools.clear();
             chat.subagent_states.clear();
             chat.subagent_poll = None;
-            chat.subagent_poll_key = (0, 0, 0);
+            chat.subagent_poll_key = (0, 0, 0, false);
             chat.background_tasks.clear();
             chat.plan.clear();
             chat.reading = ReadingState::Following;
@@ -3888,7 +3995,7 @@ impl Workspace {
         chat.generation = generation;
         chat.subagent_poll = None;
         chat.subagent_poll_generation = Uuid::nil();
-        chat.subagent_poll_key = (0, 0, 0);
+        chat.subagent_poll_key = (0, 0, 0, false);
         chat.attachment_import = None;
         self.sync_antigravity_subagents(&slug, cx);
         if resume.is_none() {
@@ -4165,7 +4272,10 @@ impl Workspace {
             return;
         }
         if let ChatAction::PrefillStopBackgroundTask(target, surface, task_id) = action {
-            let instruction = format!("请调用 manage_task 终止后台任务 {task_id}");
+            let instruction = tf!(
+                "Please call manage_task to terminate background task {task_id}",
+                "请调用 manage_task 终止后台任务 {task_id}"
+            );
             let input = self.chat_surface_input(surface).clone();
             let current = input.read(cx).value().to_string();
             let next_text = if current.trim().is_empty() {
@@ -4410,7 +4520,7 @@ impl Workspace {
                 let fork_seed = chat.pending_fork.take();
                 let display = attachments.prompt_text(&text).into_owned();
                 let wire_text = if let Some(fork) = &fork_seed {
-                    format!("{}{FORK_PROMPT_DELIMITER}{text}", fork.context_prompt)
+                    format!("{}{}{text}", fork.context_prompt, fork_prompt_delimiter())
                 } else {
                     text.clone()
                 };
@@ -4452,19 +4562,30 @@ impl Workspace {
                         let _ = self.ui_state.save(&self.ui_state_dir);
                     }
                     let next_title = if current_name == "新会话"
+                        || current_name == "New session"
+                        || current_name == "New chat"
                         || current_name.starts_with("快速会话 ")
+                        || current_name.starts_with("Quick session ")
+                        || current_name.starts_with("Quick chat ")
                     {
                         let title = if text.trim().is_empty() && has_attachments {
-                            attachment_title
-                                .map_or_else(|| "图片消息".into(), |name| derive_title(&name))
+                            attachment_title.map_or_else(
+                                || t("Image message", "图片消息").into(),
+                                |name| derive_title(&name),
+                            )
                         } else {
                             derive_title(&references::display(&text))
                         };
                         (title != current_name).then_some(title)
-                    } else if let Some(bot_prefix) = current_name.strip_suffix(" · 新话题") {
+                    } else if let Some(bot_prefix) = current_name
+                        .strip_suffix(" · 新话题")
+                        .or_else(|| current_name.strip_suffix(" · New topic"))
+                    {
                         let topic = if text.trim().is_empty() && has_attachments {
-                            attachment_title
-                                .map_or_else(|| "图片消息".into(), |name| derive_title(&name))
+                            attachment_title.map_or_else(
+                                || t("Image message", "图片消息").into(),
+                                |name| derive_title(&name),
+                            )
                         } else {
                             derive_title(&references::display(&text))
                         };
@@ -4863,7 +4984,13 @@ impl Workspace {
                         tx.send(Command::SaveAcp(slug.to_owned(), session, generation))
                             .is_err()
                     }) {
-                        chat.disconnect("保存 ACP 会话失败，后台工作线程已关闭".into());
+                        chat.disconnect(
+                            t(
+                                "Failed to save ACP session: background worker closed",
+                                "保存 ACP 会话失败，后台工作线程已关闭",
+                            )
+                            .into(),
+                        );
                     }
                 }
             }
@@ -4984,8 +5111,11 @@ impl Workspace {
                                 active.id == mode.id && active.current == mode.value
                             }) {
                                 if !was_default {
-                                    let message =
-                                        "运行时未确认所选权限模式，请检查当前模式。".to_owned();
+                                    let message = t(
+                                        "Runtime did not confirm the selected permission mode. Please check the current mode.",
+                                        "运行时未确认所选权限模式，请检查当前模式。",
+                                    )
+                                    .to_owned();
                                     chat.set_error(message.clone());
                                     cli_error = Some(message);
                                 }
@@ -5008,7 +5138,11 @@ impl Workspace {
                                 {
                                     chat.core.phase = Phase::SwitchingMode;
                                 } else if !was_default {
-                                    let message = "权限模式已切换，但无法保存。".to_owned();
+                                    let message = t(
+                                        "Permission mode switched, but could not be saved.",
+                                        "权限模式已切换，但无法保存。",
+                                    )
+                                    .to_owned();
                                     chat.set_error(message.clone());
                                     cli_error = Some(message);
                                 }
@@ -5023,7 +5157,10 @@ impl Workspace {
                             chat.drive_defaults();
                         } else {
                             let message = if restoring {
-                                format!("无法恢复上次的权限模式。{error}")
+                                tf!(
+                                    "Failed to restore previous permission mode. {error}",
+                                    "无法恢复上次的权限模式。{error}"
+                                )
                             } else {
                                 error
                             };
@@ -5112,7 +5249,7 @@ impl Workspace {
                 chat.unread_completed_at = None;
                 chat.mark_running_background_tasks_cancelled();
                 chat.finish_turn(ReplyOutcome::Failed(error.clone()));
-                chat.interrupt_tools("请求失败，结果待核对");
+                chat.interrupt_tools(t("Request failed; check results", "请求失败，结果待核对"));
                 if auth_failed {
                     chat.release_connection();
                 } else {
@@ -5313,27 +5450,36 @@ impl Workspace {
             .sessions()
             .find(|task| task.slug == slug)
             .map(|task| task.name.as_str())
-            .unwrap_or("会话");
+            .unwrap_or_else(|| t("Session", "会话"));
         let (level, title, body) = match kind {
             crate::notify::AlertKind::Mention => (
                 notices::NoticeLevel::Info,
-                "群聊中有人 @ 我",
-                format!("{session_name} 提到了你"),
+                t("Mentioned in group chat", "群聊中有人 @ 我"),
+                tf!("{session_name} mentioned you", "{session_name} 提到了你"),
             ),
             crate::notify::AlertKind::Approval => (
                 notices::NoticeLevel::Warning,
-                "需要审批",
-                format!("{session_name} 正在等待你的权限确认"),
+                t("Approval needed", "需要审批"),
+                tf!(
+                    "{session_name} is waiting for your permission",
+                    "{session_name} 正在等待你的权限确认"
+                ),
             ),
             crate::notify::AlertKind::Question => (
                 notices::NoticeLevel::Warning,
-                "等待回答",
-                format!("{session_name} 提出了需要回答的问题"),
+                t("Question pending", "等待回答"),
+                tf!(
+                    "{session_name} asked a question",
+                    "{session_name} 提出了需要回答的问题"
+                ),
             ),
             crate::notify::AlertKind::Completed => (
                 notices::NoticeLevel::Info,
-                "回复已完成",
-                format!("{session_name} 已完成本轮回复"),
+                t("Reply completed", "回复已完成"),
+                tf!(
+                    "{session_name} finished replying",
+                    "{session_name} 已完成本轮回复"
+                ),
             ),
             crate::notify::AlertKind::Failed => {
                 let detail = self
@@ -5344,10 +5490,17 @@ impl Workspace {
                     .map(str::trim)
                     .filter(|text| !text.is_empty());
                 let body = match detail {
-                    Some(detail) => format!("{session_name}：{detail}"),
-                    None => format!("{session_name} 本轮回复已中断"),
+                    Some(detail) => tf!("{session_name}: {detail}", "{session_name}：{detail}"),
+                    None => tf!(
+                        "{session_name} reply was interrupted",
+                        "{session_name} 本轮回复已中断"
+                    ),
                 };
-                (notices::NoticeLevel::Error, "回复中断", body)
+                (
+                    notices::NoticeLevel::Error,
+                    t("Reply interrupted", "回复中断"),
+                    body,
+                )
             }
         };
         if !window.is_window_active() {
@@ -5394,9 +5547,9 @@ impl Workspace {
         let provider_enabled = self.settings.provider_enabled(task.agent);
         let provider_available = self.settings.can_use_provider(task.agent);
         let provider_notice = if provider_enabled {
-            "正在管理供应商…"
+            t("Managing provider…", "正在管理供应商…")
         } else {
-            "供应商已停用"
+            t("Provider disabled", "供应商已停用")
         };
         let send_ready = *phase == Phase::Idle && !busy && provider_available;
         let input_enabled = !busy && provider_available && phase.accepts_input();
@@ -5494,14 +5647,24 @@ impl Workspace {
                 transcript = transcript
                     .justify_center()
                     .pb(px(dock_h))
-                    .child(connection_indicator("正在恢复会话…", false, cx));
+                    .child(connection_indicator(
+                        t("Restoring session…", "正在恢复会话…"),
+                        false,
+                        cx,
+                    ));
             } else {
                 transcript = transcript
                     .justify_center()
                     .pb(px(dock_h))
                     .child(agent_icon(task.agent, cx).with_size(px(30.)))
-                    .child(heading("恢复已保存的会话"))
-                    .child(hint("从原工作目录恢复已保存的会话。", cx));
+                    .child(heading(t("Restore saved session", "恢复已保存的会话")))
+                    .child(hint(
+                        t(
+                            "Restore the saved session from its original working directory.",
+                            "从原工作目录恢复已保存的会话。",
+                        ),
+                        cx,
+                    ));
             }
         } else if compact && empty_entries {
             transcript = transcript
@@ -5519,9 +5682,12 @@ impl Workspace {
                         .child(agent_icon(task.agent, cx).with_size(px(28.)))
                         .child(hint(
                             if phase.is_opening() {
-                                "正在连接协作会话…"
+                                t("Connecting collaboration session…", "正在连接协作会话…")
                             } else {
-                                "暂无消息记录，可在下方继续协作"
+                                t(
+                                    "No messages yet. Start collaborating below.",
+                                    "暂无消息记录，可在下方继续协作",
+                                )
                             },
                             cx,
                         )),
@@ -5534,9 +5700,9 @@ impl Workspace {
                 self.button(
                     surface.id("chat-open"),
                     if saved.is_some() {
-                        "恢复原会话"
+                        t("Restore session", "恢复原会话")
                     } else {
-                        "开始新对话"
+                        t("Start new chat", "开始新对话")
                     },
                     Click::Chat(ChatAction::Open(task.slug.clone())),
                     busy,
@@ -5547,7 +5713,7 @@ impl Workspace {
             } else {
                 self.button(
                     surface.id("chat-retry-worktree"),
-                    "刷新工作区",
+                    t("Refresh workspace", "刷新工作区"),
                     Click::Run(Command::Refresh),
                     busy,
                     cx,
@@ -5565,14 +5731,14 @@ impl Workspace {
             let stop = ChatAction::Cancel(task.slug.clone(), generation);
             let send_key = self.settings.general.send_key.label();
             let stop_tooltip = if self.settings.general.escape_stops_agent {
-                "取消本轮（Esc）"
+                t("Cancel turn (Esc)", "取消本轮（Esc）")
             } else {
-                "取消本轮"
+                t("Cancel turn", "取消本轮")
             };
             let (icon, label, tooltip, action, disabled) = if running && !has_payload {
                 (
                     gpui::assets::IconName::Pause,
-                    "取消本轮",
+                    t("Cancel turn", "取消本轮"),
                     stop_tooltip.to_owned(),
                     stop.clone(),
                     busy || *phase == Phase::Cancelling,
@@ -5581,22 +5747,25 @@ impl Workspace {
                 (
                     gpui::assets::IconName::CornerDownLeft,
                     if enqueue {
-                        "加入队列"
+                        t("Enqueue", "加入队列")
                     } else {
-                        "发送消息"
+                        t("Send", "发送消息")
                     },
                     if enqueue && task.draft {
-                        "正在保存会话".into()
+                        t("Saving session", "正在保存会话").into()
                     } else if enqueue {
                         if chat.can_steer(task.agent)
                             && self.settings.general.send_key == SendKey::Enter
                         {
-                            format!("加入队列（{send_key}）· Ctrl+Enter 插话")
+                            tf!(
+                                "Enqueue ({send_key}) · Ctrl+Enter to steer",
+                                "加入队列（{send_key}）· Ctrl+Enter 插话"
+                            )
                         } else {
-                            format!("加入队列（{send_key}）")
+                            tf!("Enqueue ({send_key})", "加入队列（{send_key}）")
                         }
                     } else {
-                        format!("发送消息（{send_key}）")
+                        tf!("Send ({send_key})", "发送消息（{send_key}）")
                     },
                     ChatAction::Send(task.slug.clone(), generation),
                     !has_payload
@@ -5626,7 +5795,7 @@ impl Workspace {
                             .icon(gpui::assets::IconName::Pause)
                             .size(px(32.))
                             .rounded(px(8.))
-                            .accessibility_label("取消本轮")
+                            .accessibility_label(t("Cancel turn", "取消本轮"))
                             .tooltip(stop_tooltip)
                             .disabled(busy || *phase == Phase::Cancelling)
                             .on_click(cx.listener(move |s, _, w, cx| {
@@ -5723,15 +5892,19 @@ impl Workspace {
                                     .text_xs()
                                     .text_color(cx.theme().foreground)
                                     .tooltip({
-                                        let tip = format!(
+                                        let tip = tf!(
+                                            "Forked from \"{}\" · First message will include the prior {} messages as context",
                                             "已从「{}」分叉 · 首条消息将自动附带前 {} 条历史上下文",
-                                            fork.origin_name, fork.message_count
+                                            fork.origin_name,
+                                            fork.message_count
                                         );
                                         move |w, cx| Tooltip::new(tip.clone()).build(w, cx)
                                     })
-                                    .child(format!(
+                                    .child(tf!(
+                                        "Forked from \"{}\" · First message will include the prior {} messages as context",
                                         "已从「{}」分叉 · 首条消息将自动附带前 {} 条历史上下文",
-                                        fork.origin_name, fork.message_count
+                                        fork.origin_name,
+                                        fork.message_count
                                     )),
                             )
                             .child(
@@ -5741,8 +5914,11 @@ impl Workspace {
                                     .size(px(20.))
                                     .rounded(px(5.))
                                     .icon(IconName::Close)
-                                    .tooltip("移除分叉上下文（作为全新会话发送）")
-                                    .accessibility_label("移除分叉上下文")
+                                    .tooltip(t(
+                                        "Remove fork context (send as a brand new session)",
+                                        "移除分叉上下文（作为全新会话发送）",
+                                    ))
+                                    .accessibility_label(t("Remove fork context", "移除分叉上下文"))
                                     .on_click(cx.listener(move |s, _, w, cx| {
                                         s.click(
                                             Click::Chat(ChatAction::ClearForkSeed(
@@ -5762,7 +5938,7 @@ impl Workspace {
                         row()
                             .id(surface.id("draft-attachments"))
                             .role(Role::Group)
-                            .aria_label("待发附件")
+                            .aria_label(t("Pending attachments", "待发附件"))
                             .flex_wrap()
                             .items_end()
                             .gap_2()
@@ -5774,7 +5950,7 @@ impl Workspace {
                     )
                 })
                 .when(chat.attachment_import.is_some(), |d| {
-                    d.child(hint("正在添加附件…", cx))
+                    d.child(hint(t("Adding attachments…", "正在添加附件…"), cx))
                 })
                 .when_some(chat.attachment_error.as_ref(), |d, error| {
                     d.child(error_message("attachment-error", error, cx))
@@ -5823,9 +5999,9 @@ impl Workspace {
                                 })
                                 .appearance(false)
                                 .aria_label(if compact {
-                                    "协作消息"
+                                    t("Collaboration message", "协作消息")
                                 } else {
-                                    "聊天消息"
+                                    t("Chat message", "聊天消息")
                                 })
                                 .disabled(!can_type),
                         ),
@@ -5856,8 +6032,11 @@ impl Workspace {
                                         .icon(gpui::assets::IconName::Paperclip)
                                         .size(px(30.))
                                         .rounded(px(8.))
-                                        .accessibility_label("添加附件")
-                                        .tooltip("添加附件 · 支持多选、拖入、Ctrl+V")
+                                        .accessibility_label(t("Add attachments", "添加附件"))
+                                        .tooltip(t(
+                                            "Add attachments · Multi-select, drag & drop, or Ctrl+V",
+                                            "添加附件 · 支持多选、拖入、Ctrl+V",
+                                        ))
                                         .disabled(!can_type || chat.attachment_import.is_some())
                                         .on_click(cx.listener(move |s, _, w, cx| {
                                             s.click(Click::Chat(action.clone()), w, cx)
@@ -5869,8 +6048,14 @@ impl Workspace {
                                         .icon(gpui::assets::IconName::AtSign)
                                         .size(px(30.))
                                         .rounded(px(8.))
-                                        .accessibility_label("引用工作台数据")
-                                        .tooltip("引用会话、模型、文件等（@）")
+                                        .accessibility_label(t(
+                                            "Reference workspace data",
+                                            "引用工作台数据",
+                                        ))
+                                        .tooltip(t(
+                                            "Reference sessions, models, files, etc. (@)",
+                                            "引用会话、模型、文件等（@）",
+                                        ))
                                         .disabled(!input_enabled)
                                         .on_click(cx.listener(move |s, _, w, cx| {
                                             s.click(
@@ -5902,7 +6087,13 @@ impl Workspace {
                                             .gap_1p5()
                                             .items_center()
                                             .child(loading_bars(cx.theme().ring, 0.45))
-                                            .child(hint("后台恢复中…", cx).text_xs()),
+                                            .child(
+                                                hint(
+                                                    t("Restoring in background…", "后台恢复中…"),
+                                                    cx,
+                                                )
+                                                .text_xs(),
+                                            ),
                                     )
                                 },
                             )
@@ -6019,11 +6210,20 @@ impl Workspace {
                     let agent = task.agent;
                     let (logging_in, busy) = self.settings.provider_login_state(agent);
                     let wait_hint = if agent.uses_browser_login() {
-                        "正在等待登录完成，请在打开的浏览器中完成认证…"
+                        t(
+                            "Waiting for login… Complete authentication in the opened browser.",
+                            "正在等待登录完成，请在打开的浏览器中完成认证…",
+                        )
                     } else if matches!(agent, Agent::CodeBuddyChat | Agent::PiChat) {
-                        "请在弹出的终端中输入 /login 完成认证，登录成功后将自动关闭终端并刷新状态…"
+                        t(
+                            "Run /login in the opened terminal to authenticate. The terminal will close and refresh automatically once signed in…",
+                            "请在弹出的终端中输入 /login 完成认证，登录成功后将自动关闭终端并刷新状态…",
+                        )
                     } else {
-                        "正在等待登录完成，请在弹出的终端中完成认证，完成后将自动刷新状态…"
+                        t(
+                            "Waiting for login… Complete authentication in the opened terminal. Status will refresh automatically…",
+                            "正在等待登录完成，请在弹出的终端中完成认证，完成后将自动刷新状态…",
+                        )
                     };
                     let banner = row()
                         .w_full()
@@ -6058,11 +6258,15 @@ impl Workspace {
                                         .loading(logging_in)
                                         .disabled(busy)
                                         .label(if logging_in {
-                                            "登录中…"
+                                            t("Signing in…", "登录中…")
                                         } else {
-                                            "立即登录"
+                                            t("Sign in", "立即登录")
                                         })
-                                        .accessibility_label(format!("立即登录 {}", agent.name()))
+                                        .accessibility_label(tf!(
+                                            "Sign in to {}",
+                                            "立即登录 {}",
+                                            agent.name()
+                                        ))
                                         .on_click(cx.listener(move |s, _, w, cx| {
                                             s.open_provider_login(agent, w, cx);
                                         })),
@@ -6072,8 +6276,11 @@ impl Workspace {
                                         .small()
                                         .ghost()
                                         .rounded(px(8.))
-                                        .label("供应商设置")
-                                        .accessibility_label("打开供应商设置")
+                                        .label(t("Provider settings", "供应商设置"))
+                                        .accessibility_label(t(
+                                            "Open provider settings",
+                                            "打开供应商设置",
+                                        ))
                                         .on_click(cx.listener(|s, _, w, cx| {
                                             s.open_providers_settings(w, cx);
                                         })),
@@ -6186,15 +6393,21 @@ impl Workspace {
                             let selected = task.bot_id == Some(bot.id);
                             let next = (!selected).then_some(bot.id);
                             let tip = if selected {
-                                format!("取消使用 Bot「{}」", bot.name)
+                                tf!(
+                                    "Stop using Bot \"{}\"",
+                                    "取消使用 Bot「{}」",
+                                    bot.name
+                                )
                             } else if in_project {
-                                format!(
+                                tf!(
+                                    "Chat as Bot \"{}\" in this project ({} · includes project & personal memory)",
                                     "在当前项目中以 Bot「{}」身份对话（{} · 携带项目记忆与专属记忆）",
                                     bot.name,
                                     bot.agent.name()
                                 )
                             } else {
-                                format!(
+                                tf!(
+                                    "Chat as Bot \"{}\" ({})",
                                     "以 Bot「{}」身份对话（{}）",
                                     bot.name,
                                     bot.agent.name()
@@ -6216,7 +6429,7 @@ impl Workspace {
                         .flex_wrap()
                         .justify_center()
                         .items_center()
-                        .child(hint("以 Bot 身份", cx).text_xs())
+                        .child(hint(t("As Bot", "以 Bot 身份"), cx).text_xs())
                         .child(segment_group(cx).flex_wrap().justify_center().children(pills))
                 });
                 let hero_icon = if active_bot.is_some() {
@@ -6247,14 +6460,20 @@ impl Workspace {
                         .child(agent_icon(task.agent, cx).with_size(px(19.)))
                 };
                 let hero_title = match active_bot {
-                    Some(bot) => format!("与 {} 对话", bot.name),
-                    None => "有什么可以帮你？".to_owned(),
+                    Some(bot) => tf!("Chat with {}", "与 {} 对话", bot.name),
+                    None => t("How can I help?", "有什么可以帮你？").to_owned(),
                 };
                 let hero_subtitle = active_bot.map(|_| {
                     if in_project {
-                        "已启用角色设定、专属记忆与当前项目记忆"
+                        t(
+                            "Persona, personal memory, and project memory enabled",
+                            "已启用角色设定、专属记忆与当前项目记忆",
+                        )
                     } else {
-                        "已启用角色设定与专属记忆"
+                        t(
+                            "Persona and personal memory enabled",
+                            "已启用角色设定与专属记忆",
+                        )
                     }
                 });
                 let hero = chat_column()
@@ -6325,7 +6544,7 @@ impl Workspace {
                         row().px_3().py_1().child(
                             self.button(
                                 "return-to-group",
-                                format!("返回群聊 · {}", group.name),
+                                tf!("Back to group · {}", "返回群聊 · {}", group.name),
                                 Click::Run(Command::SelectGroup(Some(group.id))),
                                 busy,
                                 cx,
@@ -6476,7 +6695,7 @@ impl Workspace {
         let approvals = col()
             .id(SharedString::from(format!("approvals-{}", task.slug)))
             .role(Role::Group)
-            .aria_label("会话审批")
+            .aria_label(t("Session approvals", "会话审批"))
             .min_h_0()
             .max_h(px(APPROVAL_MAX_HEIGHT))
             .occlude();
@@ -6551,7 +6770,8 @@ impl Workspace {
             enabled && models.is_some_and(|m| !m.choices.is_empty()),
         );
         let tooltip = if can_switch_provider {
-            format!(
+            tf!(
+                "{} · {} (Click to switch provider or model)",
                 "{} · {}（点击切换供应商或模型）",
                 display_agent.name(),
                 trigger_state.label
@@ -6579,7 +6799,11 @@ impl Workspace {
                         r.child(Spinner::new().xsmall().color(cx.theme().ring))
                     }),
             )
-            .accessibility_label(format!("选择模型 · {}", trigger_state.label))
+            .accessibility_label(tf!(
+                "Select model · {}",
+                "选择模型 · {}",
+                trigger_state.label
+            ))
             .tooltip(tooltip)
             .dropdown_caret(true);
 
@@ -6767,7 +6991,7 @@ impl Workspace {
                         .appearance(false)
                         .cleanable(true)
                         .h(px(28.))
-                        .aria_label("搜索模型"),
+                        .aria_label(t("Search models", "搜索模型")),
                 ),
             )
             .when(has_query, |r| {
@@ -6800,14 +7024,18 @@ impl Workspace {
                     .text_xs()
                     .text_color(surfaces.soft)
                     .text_center()
-                    .child(format!("未找到匹配「{}」的模型", query.trim())),
+                    .child(tf!(
+                        "No models matching \"{}\"",
+                        "未找到匹配「{}」的模型",
+                        query.trim()
+                    )),
             )
             .child(
                 Button::new("model-popover-clear-search")
                     .ghost()
                     .xsmall()
                     .rounded(px(7.))
-                    .label("清除搜索")
+                    .label(t("Clear search", "清除搜索"))
                     .on_click(move |_, w, cx| {
                         search_input.update(cx, |input, cx| {
                             input.set_value("", w, cx);
@@ -6827,7 +7055,9 @@ impl Workspace {
     ) -> Div {
         let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
         let Some((_, _, task)) = self.view.library.session_workspace(slug) else {
-            return col().p_3().child(hint("会话不可用", cx).text_xs());
+            return col()
+                .p_3()
+                .child(hint(t("Session unavailable", "会话不可用"), cx).text_xs());
         };
         let chat = self.chats.tasks.get(slug);
         let phase = chat.map_or(&Phase::Offline, |chat| &chat.core.phase);
@@ -6902,9 +7132,9 @@ impl Workspace {
                     .child(Spinner::new().xsmall().color(cx.theme().ring))
                     .child(div().text_xs().text_color(cx.theme().ring).child(
                         if switching_provider_target.is_some() {
-                            "切换中…"
+                            t("Switching…", "切换中…")
                         } else {
-                            "连接中…"
+                            t("Connecting…", "连接中…")
                         },
                     ))
                     .into_any_element(),
@@ -6916,7 +7146,12 @@ impl Workspace {
                     .items_center()
                     .flex_shrink_0()
                     .child(Spinner::new().xsmall().color(cx.theme().ring))
-                    .child(div().text_xs().text_color(cx.theme().ring).child("切换中…"))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().ring)
+                            .child(t("Switching…", "切换中…")),
+                    )
                     .into_any_element(),
             )
         } else {
@@ -6931,7 +7166,7 @@ impl Workspace {
                             .flex_shrink_0()
                             .text_xs()
                             .text_color(surfaces.negative)
-                            .child("连接异常")
+                            .child(t("Connection error", "连接异常"))
                             .into_any_element(),
                     )
                 } else {
@@ -6940,7 +7175,7 @@ impl Workspace {
                             .flex_shrink_0()
                             .text_xs()
                             .text_color(surfaces.soft)
-                            .child(format!("{} 个模型", m.choices.len()))
+                            .child(tf!("{} models", "{} 个模型", m.choices.len()))
                             .into_any_element()
                     })
                 }
@@ -6957,7 +7192,11 @@ impl Workspace {
                     let weak_click = weak.clone();
                     let slug_click = slug_owned.clone();
                     let tip = if !available {
-                        format!("{} · 正在管理中，暂不可切换", agent.name())
+                        tf!(
+                            "{} · Managing provider, switching unavailable",
+                            "{} · 正在管理中，暂不可切换",
+                            agent.name()
+                        )
                     } else {
                         agent.name().to_owned()
                     };
@@ -7097,7 +7336,7 @@ impl Workspace {
                     div()
                         .text_xs()
                         .text_color(surfaces.soft)
-                        .child("会话已绑定供应商")
+                        .child(t("Provider bound to session", "会话已绑定供应商"))
                         .into_any_element()
                 }))
         };
@@ -7155,7 +7394,7 @@ impl Workspace {
                                         .text_xs()
                                         .text_color(surfaces.soft)
                                         .flex_shrink_0()
-                                        .child("默认"),
+                                        .child(t("Default", "默认")),
                                 )
                             })
                     });
@@ -7329,7 +7568,7 @@ impl Workspace {
                                     .small()
                                     .ghost()
                                     .icon(gpui::assets::IconName::RotateCcw)
-                                    .label("重试连接")
+                                    .label(t("Retry connection", "重试连接"))
                                     .on_click(move |_, w, cx| {
                                         let _ = weak_retry.update(cx, |s, cx| {
                                             s.click(
@@ -7346,7 +7585,7 @@ impl Workspace {
                                 Button::new("model-popover-open-providers")
                                     .small()
                                     .primary()
-                                    .label("前往登录")
+                                    .label(t("Sign in", "前往登录"))
                                     .on_click(move |_, w, cx| {
                                         let _ = pop_settings.update(cx, |st, cx| st.dismiss(w, cx));
                                         let _ = weak_settings.update(cx, |s, cx| {
@@ -7365,7 +7604,11 @@ impl Workspace {
                 .gap_2()
                 .child(
                     hint(
-                        format!("{} 尚未连接，连接后即可选择模型。", display_agent.name()),
+                        tf!(
+                            "{} is not connected. Connect to select a model.",
+                            "{} 尚未连接，连接后即可选择模型。",
+                            display_agent.name()
+                        ),
                         cx,
                     )
                     .text_xs(),
@@ -7376,7 +7619,7 @@ impl Workspace {
                             Button::new("model-popover-connect")
                                 .small()
                                 .primary()
-                                .label("立即连接")
+                                .label(t("Connect now", "立即连接"))
                                 .on_click(move |_, w, cx| {
                                     let _ = weak_open.update(cx, |s, cx| {
                                         s.click(
@@ -7390,10 +7633,16 @@ impl Workspace {
                     )
                 })
         } else {
-            col()
-                .w_full()
-                .p_3()
-                .child(hint("当前供应商暂无可切换模型，将使用运行时默认模型。", cx).text_xs())
+            col().w_full().p_3().child(
+                hint(
+                    t(
+                        "No switchable models for this provider. Using runtime default.",
+                        "当前供应商暂无可切换模型，将使用运行时默认模型。",
+                    ),
+                    cx,
+                )
+                .text_xs(),
+            )
         };
 
         col()
@@ -7426,8 +7675,11 @@ impl Workspace {
             .ghost()
             .icon(gpui::assets::IconName::Brain)
             .label(name.to_owned())
-            .accessibility_label(format!("选择思考程度 · {name}"))
-            .tooltip(format!("思考程度 · {name}"))
+            .accessibility_label(tf!(
+                "Select thinking effort · {name}",
+                "选择思考程度 · {name}"
+            ))
+            .tooltip(tf!("Thinking effort · {name}", "思考程度 · {name}"))
             .dropdown_caret(true);
         if !enabled {
             return Some(button.disabled(true).into_any_element());
@@ -7493,8 +7745,8 @@ impl Workspace {
             .selected(fast_on)
             .icon(gpui::assets::IconName::Zap)
             .child(name.to_owned())
-            .accessibility_label(format!("选择速度模式 · {name}"))
-            .tooltip(format!("速度模式 · {name}"))
+            .accessibility_label(tf!("Select speed mode · {name}", "选择速度模式 · {name}"))
+            .tooltip(tf!("Speed mode · {name}", "速度模式 · {name}"))
             .dropdown_caret(true);
         if !enabled {
             return Some(button.disabled(true).into_any_element());
@@ -7560,13 +7812,18 @@ impl Workspace {
         );
         let tooltip = current
             .and_then(|c| c.description.as_deref())
-            .unwrap_or("选择当前会话的权限模式");
+            .unwrap_or_else(|| {
+                t(
+                    "Select permission mode for this session",
+                    "选择当前会话的权限模式",
+                )
+            });
         let button = Button::new(SharedString::from(format!("chat-mode-{}", task.slug)))
             .small()
             .ghost()
             .icon(icon)
             .child(div().max_w(px(104.)).truncate().child(name.to_owned()))
-            .accessibility_label(format!("权限模式 · {name}"))
+            .accessibility_label(tf!("Permission mode · {name}", "权限模式 · {name}"))
             .tooltip(tooltip.to_owned())
             .dropdown_caret(true);
         if !enabled {
@@ -7636,7 +7893,7 @@ impl Workspace {
             .as_deref()
             .or_else(|| known.map(|t| t.title.as_str()))
             .filter(|title| !title.is_empty())
-            .unwrap_or("运行时请求执行工具");
+            .unwrap_or_else(|| t("Runtime requests tool execution", "运行时请求执行工具"));
         let operation = fields
             .kind
             .map(tool_kind)
@@ -7656,13 +7913,14 @@ impl Workspace {
             .map(|value| scope(Some(value)))
             .or_else(|| known.map(|t| scope(t.input.as_ref())))
             .unwrap_or_default();
+        let path_prefix = t("Path: ", "路径　");
         details.retain(|detail| {
             !paths
                 .iter()
-                .any(|path| detail.strip_prefix("路径　") == Some(path))
+                .any(|path| detail.strip_prefix(path_prefix) == Some(path))
         });
         if !paths.is_empty() {
-            details.push(format!("文件位置　{}", paths.join(" · ")));
+            details.push(tf!("Locations: {}", "文件位置　{}", paths.join(" · ")));
         }
         let choices = p.options.iter().enumerate().map(|(i, option)| {
             let caption = permission_caption(&p.options, i, task.agent.name());
@@ -7701,18 +7959,28 @@ impl Workspace {
                         .child(
                             panel_header(gpui::assets::IconName::ShieldAlert, surfaces.warning)
                                 .child(
-                                    label(("acp-approval", index), format!("请求审批 · {title}"))
-                                        .flex_1()
-                                        .min_w_0(),
+                                    label(
+                                        ("acp-approval", index),
+                                        tf!("Approval needed · {title}", "请求审批 · {title}"),
+                                    )
+                                    .flex_1()
+                                    .min_w_0(),
                                 ),
                         )
                         .when_some(operation, |d, operation| {
-                            d.child(hint(format!("操作类型　{operation}"), cx).px_1p5())
+                            d.child(
+                                hint(
+                                    tf!("Operation: {operation}", "操作类型　{operation}"),
+                                    cx,
+                                )
+                                .px_1p5(),
+                            )
                         })
                         .child(
                             label(
                                 ("acp-approval-root", index),
-                                format!(
+                                tf!(
+                                    "Workspace: {}",
                                     "工作区目录　{}",
                                     self.view.work_dir.as_deref().map_or(String::new(), |dir| {
                                         dunce::simplified(dir).display().to_string()
@@ -7727,7 +7995,11 @@ impl Workspace {
                             label(
                                 ("acp-approval-scope", index),
                                 if details.is_empty() {
-                                    "运行时未提供具体文件或命令范围".into()
+                                    t(
+                                        "Runtime did not provide specific file or command scope",
+                                        "运行时未提供具体文件或命令范围",
+                                    )
+                                    .into()
                                 } else {
                                     details.join("\n")
                                 },
@@ -7757,13 +8029,16 @@ impl Workspace {
 fn mode_presentation<'a>(id: &str, name: Option<&'a str>, warning: Hsla) -> (&'a str, Icon) {
     use gpui::assets::IconName;
     let (label, icon) = match id {
-        "default" | "ask" => ("请求批准", IconName::Hand),
-        "accept-edits" | "workspace" => ("接受编辑", IconName::FilePen),
-        "auto" => ("自动审批", IconName::ShieldCheck),
-        "auto-review" => ("替我批准", IconName::ShieldCheck),
-        "plan" => ("计划模式", IconName::ClipboardList),
-        "full-access" => ("完全访问", IconName::ShieldAlert),
-        _ => (name.unwrap_or("当前配置"), IconName::Shield),
+        "default" | "ask" => (t("Ask to approve", "请求批准"), IconName::Hand),
+        "accept-edits" | "workspace" => (t("Accept edits", "接受编辑"), IconName::FilePen),
+        "auto" => (t("Auto-approve", "自动审批"), IconName::ShieldCheck),
+        "auto-review" => (t("Approve for me", "替我批准"), IconName::ShieldCheck),
+        "plan" => (t("Plan mode", "计划模式"), IconName::ClipboardList),
+        "full-access" => (t("Full access", "完全访问"), IconName::ShieldAlert),
+        _ => (
+            name.unwrap_or_else(|| t("Current config", "当前配置")),
+            IconName::Shield,
+        ),
     };
     (
         label,
@@ -7778,9 +8053,9 @@ pub(super) fn transcript_area(surface: ChatSurface) -> Stateful<Div> {
         .debug_selector(move || transcript_selector.clone())
         .role(Role::Log)
         .aria_label(if surface.is_compact() {
-            "协作聊天记录"
+            t("Collaboration transcript", "协作聊天记录")
         } else {
-            "聊天记录"
+            t("Chat transcript", "聊天记录")
         })
         .relative()
         .flex_1()
@@ -7970,10 +8245,13 @@ fn task_model_status(
     cx: &App,
 ) -> Div {
     let color = match status {
-        "已完成" | "已完成 · 未读" => surfaces.positive,
-        "失败" | "有错误" | "未找到" | "已中断" => surfaces.negative,
-        "待审批" | "待回答" | "已取消" => surfaces.warning,
-        "已归档" | "已移除" => surfaces.sub,
+        "已完成" | "已完成 · 未读" | "Completed" | "Done · Unread" => surfaces.positive,
+        "失败" | "有错误" | "未找到" | "已中断" | "Failed" | "Error" | "Not found"
+        | "Interrupted" => surfaces.negative,
+        "待审批" | "待回答" | "已取消" | "Needs approval" | "Needs answer" | "Cancelled" => {
+            surfaces.warning
+        }
+        "已归档" | "已移除" | "Archived" | "Removed" => surfaces.sub,
         _ => cx.theme().ring,
     };
     line.when_some(model, |line, model| {
@@ -8099,7 +8377,7 @@ fn scroll_to_bottom_overlay(
     let pill = div()
         .id(surface.id("chat-scroll-to-bottom"))
         .role(Role::Button)
-        .aria_label("回到底部")
+        .aria_label(t("Scroll to bottom", "回到底部"))
         .occlude()
         .h(px(30.))
         .rounded_full()
@@ -8126,7 +8404,7 @@ fn scroll_to_bottom_overlay(
                     6.,
                 ))
                 .child(
-                    label(surface.id("chat-unread"), "有新消息")
+                    label(surface.id("chat-unread"), t("New messages", "有新消息"))
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(cx.theme().foreground),
@@ -8141,7 +8419,7 @@ fn scroll_to_bottom_overlay(
             d.cursor_pointer()
                 .hover(move |s| s.bg(glass_hover))
                 .active(move |s| s.bg(glass_active))
-                .tooltip(|w, cx| Tooltip::new("回到底部").build(w, cx))
+                .tooltip(|w, cx| Tooltip::new(t("Scroll to bottom", "回到底部")).build(w, cx))
                 .on_click(cx.listener(move |s, _, w, cx| s.click(action.clone(), w, cx)))
         });
     let pill_el: AnyElement = if unread {
@@ -8187,7 +8465,7 @@ fn derive_title(prompt: &str) -> String {
     let compact: String = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
     let trimmed = compact.trim();
     if trimmed.is_empty() {
-        return "新会话".into();
+        return t("New session", "新会话").into();
     }
     if trimmed.chars().count() > 24 {
         format!("{}…", trimmed.chars().take(24).collect::<String>())
@@ -8208,7 +8486,13 @@ fn is_auth_error(error: &str) -> bool {
         || error.contains("未认证")
         || lower.contains("401")
         || lower.contains("unauthorized")
+        || lower.contains("unauthenticated")
         || lower.contains("auth_required")
+        || lower.contains("authentication required")
+        || lower.contains("login required")
+        || lower.contains("login expired")
+        || lower.contains("not logged in")
+        || lower.contains("login failed")
         || lower.contains("no api key")
 }
 
@@ -8222,7 +8506,7 @@ fn content(block: ContentBlock) -> String {
                 link.uri
             }
         }
-        _ => "［非文本内容］".into(),
+        _ => t("[Non-text content]", "［非文本内容］").into(),
     }
 }
 
@@ -8230,7 +8514,11 @@ fn file_locations(locations: &[ToolCallLocation]) -> Vec<String> {
     locations
         .iter()
         .map(|location| match location.line {
-            Some(line) => format!("{}（第 {line} 行）", location.path.display()),
+            Some(line) => tf!(
+                "{} (line {line})",
+                "{}（第 {line} 行）",
+                location.path.display()
+            ),
             None => location.path.display().to_string(),
         })
         .collect()
@@ -8261,11 +8549,13 @@ pub(super) fn permission_caption<'a>(
         return &option.name;
     }
     match option.kind {
-        PermissionOptionKind::AllowOnce => "允许一次",
-        PermissionOptionKind::AllowAlways if agent == Agent::CodexChat.name() => "本会话持续允许",
-        PermissionOptionKind::AllowAlways => "持续允许",
-        PermissionOptionKind::RejectOnce => "拒绝一次",
-        PermissionOptionKind::RejectAlways => "持续拒绝",
+        PermissionOptionKind::AllowOnce => t("Allow once", "允许一次"),
+        PermissionOptionKind::AllowAlways if agent == Agent::CodexChat.name() => {
+            t("Always allow in session", "本会话持续允许")
+        }
+        PermissionOptionKind::AllowAlways => t("Always allow", "持续允许"),
+        PermissionOptionKind::RejectOnce => t("Reject once", "拒绝一次"),
+        PermissionOptionKind::RejectAlways => t("Always reject", "持续拒绝"),
         _ => &option.name,
     }
 }
@@ -8278,17 +8568,17 @@ pub(super) fn scope(input: Option<&serde_json::Value>) -> Vec<String> {
         return vec![text.into()];
     }
     [
-        ("command", "命令"),
-        ("cmd", "命令"),
-        ("args", "参数"),
-        ("cwd", "目录"),
-        ("directory", "目录"),
-        ("path", "路径"),
-        ("paths", "路径"),
-        ("filePath", "路径"),
-        ("file_path", "路径"),
-        ("grantRoot", "授权目录"),
-        ("reason", "原因"),
+        ("command", t("Command", "命令")),
+        ("cmd", t("Command", "命令")),
+        ("args", t("Args", "参数")),
+        ("cwd", t("Directory", "目录")),
+        ("directory", t("Directory", "目录")),
+        ("path", t("Path", "路径")),
+        ("paths", t("Path", "路径")),
+        ("filePath", t("Path", "路径")),
+        ("file_path", t("Path", "路径")),
+        ("grantRoot", t("Grant root", "授权目录")),
+        ("reason", t("Reason", "原因")),
     ]
     .into_iter()
     .filter_map(|(key, label)| {
@@ -8303,7 +8593,7 @@ pub(super) fn scope(input: Option<&serde_json::Value>) -> Vec<String> {
                 .collect::<Option<Vec<_>>>()?
                 .join(" · ")
         };
-        Some(format!("{label}　{text}"))
+        Some(tf!("{label}: {text}", "{label}　{text}"))
     })
     .collect()
 }
@@ -8311,26 +8601,26 @@ pub(super) fn scope(input: Option<&serde_json::Value>) -> Vec<String> {
 fn tool_kind(kind: agent_client_protocol::v1::schema::ToolKind) -> String {
     use agent_client_protocol::v1::schema::ToolKind::*;
     match kind {
-        Read => "读取",
-        Edit => "编辑",
-        Delete => "删除",
-        Move => "移动",
-        Search => "搜索",
-        Execute => "执行命令",
-        Think => "思考",
-        Fetch => "获取",
-        _ => "其他操作",
+        Read => t("Read", "读取"),
+        Edit => t("Edit", "编辑"),
+        Delete => t("Delete", "删除"),
+        Move => t("Move", "移动"),
+        Search => t("Search", "搜索"),
+        Execute => t("Run command", "执行命令"),
+        Think => t("Think", "思考"),
+        Fetch => t("Fetch", "获取"),
+        _ => t("Other", "其他操作"),
     }
     .into()
 }
 
 fn tool_status(status: ToolCallStatus) -> &'static str {
     match status {
-        ToolCallStatus::Pending => "待处理",
-        ToolCallStatus::InProgress => "执行中",
-        ToolCallStatus::Completed => "已完成",
-        ToolCallStatus::Failed => "失败",
-        _ => "状态未知",
+        ToolCallStatus::Pending => t("Pending", "待处理"),
+        ToolCallStatus::InProgress => t("Running", "执行中"),
+        ToolCallStatus::Completed => t("Completed", "已完成"),
+        ToolCallStatus::Failed => t("Failed", "失败"),
+        _ => t("Unknown", "状态未知"),
     }
 }
 
@@ -8726,10 +9016,15 @@ impl Workspace {
         if can_inline {
             let prompt_text = prompt_text
                 .strip_prefix(REGENERATE_DISPLAY_PREFIX)
-                .or_else(|| (prompt_text == REGENERATE_DISPLAY_PREFIX.trim_end()).then_some(""))
+                .or_else(|| prompt_text.strip_prefix(REGENERATE_DISPLAY_PREFIX_EN))
+                .or_else(|| {
+                    (prompt_text == REGENERATE_DISPLAY_PREFIX.trim_end()
+                        || prompt_text == REGENERATE_DISPLAY_PREFIX_EN.trim_end())
+                    .then_some("")
+                })
                 .unwrap_or(prompt_text);
-            let wire_text = format!("{REGENERATE_PROMPT_PREFIX}{prompt_text}");
-            let display = format!("{REGENERATE_DISPLAY_PREFIX}{prompt_text}");
+            let wire_text = format!("{}{prompt_text}", regenerate_prompt_prefix());
+            let display = format!("{}{prompt_text}", regenerate_display_prefix());
             let previews = details.map_or_else(Vec::new, |details| details.images.clone());
             if let Some(chat) = self.chats.tasks.get_mut(slug)
                 && chat.start_prompt_with_display(
@@ -8749,7 +9044,11 @@ impl Workspace {
         if !self.settings.can_use_provider(agent) {
             self.push_notice(
                 notices::NoticeLevel::Error,
-                format!("{} 当前不可用，请在供应商设置中检查。", agent.name()),
+                tf!(
+                    "{} is currently unavailable. Please check Provider settings.",
+                    "{} 当前不可用，请在供应商设置中检查。",
+                    agent.name()
+                ),
                 cx,
             );
             return;
@@ -8760,21 +9059,26 @@ impl Workspace {
             &chat.entries[..user_index],
         );
         let wire_prompt = match &prior {
-            Some(fork) => format!(
-                "{}{FORK_PROMPT_DELIMITER}请基于以上上下文，针对以下请求重新生成回复（提供新的实现思路或更优方案）：\n\n{prompt_text}",
-                fork.context_prompt
+            Some(fork) => tf!(
+                "{}{}Based on the context above, please regenerate a reply for the following request (provide a fresh approach or a better solution):\n\n{prompt_text}",
+                "{}{}请基于以上上下文，针对以下请求重新生成回复（提供新的实现思路或更优方案）：\n\n{prompt_text}",
+                fork.context_prompt,
+                fork_prompt_delimiter()
             ),
             None => prompt_text.to_owned(),
         };
         let new_slug = format!("fork-{}", Uuid::new_v4().simple());
-        let title = build_fork_title(&origin_name, "重生成");
+        let title = build_fork_title(&origin_name, t("Regenerated", "重生成"));
         if let Err(error) =
             self.chats
                 .queue_first_prompt_with_attachments(&new_slug, wire_prompt, attachments)
         {
             self.push_notice(
                 notices::NoticeLevel::Error,
-                format!("无法创建重生成会话 · {error:#}"),
+                tf!(
+                    "Failed to create regenerated session · {error:#}",
+                    "无法创建重生成会话 · {error:#}"
+                ),
                 cx,
             );
             return;
@@ -8812,7 +9116,11 @@ impl Workspace {
         if !self.settings.can_use_provider(agent) {
             self.push_notice(
                 notices::NoticeLevel::Error,
-                format!("{} 当前不可用，请在供应商设置中检查。", agent.name()),
+                tf!(
+                    "{} is currently unavailable. Please check Provider settings.",
+                    "{} 当前不可用，请在供应商设置中检查。",
+                    agent.name()
+                ),
                 cx,
             );
             return;
@@ -8837,7 +9145,7 @@ impl Workspace {
         };
         let fork_seed = build_fork_context(&origin_name, Some(slug.to_owned()), context_slice);
         let new_slug = format!("fork-{}", Uuid::new_v4().simple());
-        let title = build_fork_title(&origin_name, "分叉");
+        let title = build_fork_title(&origin_name, t("Fork", "分叉"));
         {
             let forked = self.chats.tasks.entry(new_slug.clone()).or_default();
             forked.pending_fork = fork_seed;
@@ -8881,7 +9189,7 @@ impl Workspace {
                 if let Err(error) = result {
                     self.push_notice(
                         notices::NoticeLevel::Error,
-                        format!("插入引用失败：{error}"),
+                        tf!("Failed to insert reference: {error}", "插入引用失败：{error}"),
                         cx,
                     );
                 }
@@ -8965,7 +9273,7 @@ impl Workspace {
         let trigger = self.chats.popup.trigger.as_ref()?;
         let in_group = surface == ChatSurface::Main && self.view.library.active_group().is_some();
         let title = if in_group {
-            "群聊成员"
+            t("Group members", "群聊成员")
         } else {
             trigger.kind.title()
         };
@@ -9009,10 +9317,16 @@ impl Workspace {
                         )
                         .when(!surface.is_compact(), |d| {
                             d.child(
-                                hint("↑↓ 选择 · Enter/Tab 确认 · Esc 关闭", cx)
-                                    .min_w_0()
-                                    .truncate()
-                                    .font_weight(FontWeight::NORMAL),
+                                hint(
+                                    t(
+                                        "↑↓ Navigate · Enter/Tab Confirm · Esc Close",
+                                        "↑↓ 选择 · Enter/Tab 确认 · Esc 关闭",
+                                    ),
+                                    cx,
+                                )
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(FontWeight::NORMAL),
                             )
                         }),
                 )
@@ -9023,9 +9337,9 @@ impl Workspace {
                         .text_sm()
                         .text_color(cx.theme().muted_foreground)
                         .child(if loading {
-                            "正在搜索工作台…"
+                            t("Searching workspace…", "正在搜索工作台…")
                         } else {
-                            "没有匹配项"
+                            t("No matching items", "没有匹配项")
                         })
                         .into_any_element()
                 } else {
@@ -9041,7 +9355,7 @@ impl Workspace {
                                             .id(("composer-trigger-item", index))
                                             .h(px(32.))
                                             .px_2()
-                                            .child(hint("消息已失效", cx));
+                                            .child(hint(t("Message expired", "消息已失效"), cx));
                                     };
                                     let active = index == selected;
                                     let click_item = item.clone();
@@ -9135,7 +9449,13 @@ impl Workspace {
 const MAX_FORK_CONTEXT_CHARS: usize = 16_000;
 const MAX_FORK_MESSAGE_CHARS: usize = 3_000;
 const FORK_CONTEXT_HEADER: &str = "[会话分叉上下文]\n";
+const FORK_CONTEXT_HEADER_EN: &str = "[Forked Session Context]\n";
 const FORK_PROMPT_DELIMITER: &str = "\n\n[分叉后的新消息]\n";
+const FORK_PROMPT_DELIMITER_EN: &str = "\n\n[New Message After Fork]\n";
+
+fn fork_prompt_delimiter() -> &'static str {
+    t(FORK_PROMPT_DELIMITER_EN, FORK_PROMPT_DELIMITER)
+}
 
 fn resolve_fork_origin_slug(
     library: &Library,
@@ -9191,9 +9511,9 @@ fn build_fork_context(
                 continue;
             }
             let speaker = if *role == RoleInChat::User {
-                "用户"
+                t("User", "用户")
             } else {
-                "助手"
+                t("Assistant", "助手")
             };
             let snippet = truncate_chars(trimmed, MAX_FORK_MESSAGE_CHARS);
             turns.push(ForkTurn {
@@ -9223,13 +9543,25 @@ fn build_fork_context(
     kept_blocks.reverse();
     kept_turns.reverse();
     let omitted = total.saturating_sub(kept_turns.len());
-    let mut out = format!(
-        "{FORK_CONTEXT_HEADER}以下为从原会话「{origin_name}」分叉前的历史对话（共 {total} 条消息"
-    );
-    if omitted > 0 {
-        out.push_str(&format!("，已省略最早 {omitted} 条"));
-    }
-    out.push_str("），请基于此上下文继续或探索新的实现方案：\n\n");
+    let mut out = if is_zh() {
+        let mut s = format!(
+            "{FORK_CONTEXT_HEADER}以下为从原会话「{origin_name}」分叉前的历史对话（共 {total} 条消息"
+        );
+        if omitted > 0 {
+            s.push_str(&format!("，已省略最早 {omitted} 条"));
+        }
+        s.push_str("），请基于此上下文继续或探索新的实现方案：\n\n");
+        s
+    } else {
+        let mut s = format!(
+            "{FORK_CONTEXT_HEADER_EN}Below is the prior conversation forked from \"{origin_name}\" ({total} messages"
+        );
+        if omitted > 0 {
+            s.push_str(&format!(", earliest {omitted} omitted"));
+        }
+        s.push_str("). Continue or explore a new approach based on this context:\n\n");
+        s
+    };
     out.push_str(&kept_blocks.join("\n\n"));
     Some(ForkSeed {
         origin_name: origin_name.to_owned(),
@@ -9242,25 +9574,47 @@ fn build_fork_context(
 }
 
 fn parse_fork_context_message(raw: &str) -> Option<(ForkSeed, String)> {
-    let stripped = raw.strip_prefix(FORK_CONTEXT_HEADER)?;
+    let (header, stripped) = if let Some(rest) = raw.strip_prefix(FORK_CONTEXT_HEADER) {
+        (FORK_CONTEXT_HEADER, rest)
+    } else if let Some(rest) = raw.strip_prefix(FORK_CONTEXT_HEADER_EN) {
+        (FORK_CONTEXT_HEADER_EN, rest)
+    } else {
+        return None;
+    };
     let (body, user_prompt) = stripped
         .split_once(FORK_PROMPT_DELIMITER)
+        .or_else(|| stripped.split_once(FORK_PROMPT_DELIMITER_EN))
         .or_else(|| stripped.rsplit_once("\n\n---\n\n"))?;
-    let context_prompt = format!("{FORK_CONTEXT_HEADER}{body}");
+    let context_prompt = format!("{header}{body}");
     let intro = body.lines().next().unwrap_or_default();
     let origin_name = intro
         .split_once("原会话「")
         .and_then(|(_, rest)| rest.split_once('」'))
+        .or_else(|| {
+            intro
+                .split_once("forked from \"")
+                .and_then(|(_, rest)| rest.split_once('"'))
+        })
         .map(|(name, _)| name.to_owned())
         .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| "原会话".to_owned());
+        .unwrap_or_else(|| t("Original session", "原会话").to_owned());
     let parsed_total = intro
         .split_once("共 ")
         .and_then(|(_, rest)| rest.split_once(" 条消息"))
+        .or_else(|| {
+            intro
+                .split_once('(')
+                .and_then(|(_, rest)| rest.split_once(" messages"))
+        })
         .and_then(|(n, _)| n.trim().parse::<usize>().ok());
     let omitted_count = intro
         .split_once("已省略最早 ")
         .and_then(|(_, rest)| rest.split_once(" 条"))
+        .or_else(|| {
+            intro
+                .split_once("earliest ")
+                .and_then(|(_, rest)| rest.split_once(" omitted"))
+        })
         .and_then(|(n, _)| n.trim().parse::<usize>().ok())
         .unwrap_or(0);
     let turns_text = body.split_once("\n\n").map_or("", |(_, rest)| rest);
@@ -9299,13 +9653,13 @@ fn parse_fork_turns(text: &str) -> Vec<ForkTurn> {
     };
     for line in text.lines() {
         match line.trim() {
-            "[用户]" => {
+            "[用户]" | "[User]" => {
                 flush(current_speaker, &mut current_lines, &mut turns);
-                current_speaker = Some("用户");
+                current_speaker = Some(t("User", "用户"));
             }
-            "[助手]" => {
+            "[助手]" | "[Assistant]" => {
                 flush(current_speaker, &mut current_lines, &mut turns);
-                current_speaker = Some("助手");
+                current_speaker = Some(t("Assistant", "助手"));
             }
             _ => {
                 if current_speaker.is_some() {
@@ -9323,7 +9677,7 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
         text.to_owned()
     } else {
         let mut out: String = text.chars().take(max_chars).collect();
-        out.push_str("\n…（已截断）");
+        out.push_str(t("\n… (truncated)", "\n…（已截断）"));
         out
     }
 }
@@ -9334,8 +9688,15 @@ fn build_fork_title(origin_name: &str, suffix: &str) -> String {
         .trim_end_matches(" · 分叉")
         .trim_end_matches(" · 重生成")
         .trim_end_matches(" · 重试")
+        .trim_end_matches(" · Fork")
+        .trim_end_matches(" · Regenerated")
+        .trim_end_matches(" · Retry")
         .trim();
-    let base = if base.is_empty() { "会话" } else { base };
+    let base = if base.is_empty() {
+        t("Session", "会话")
+    } else {
+        base
+    };
     let tail = format!(" · {suffix}");
     let max_base = 80usize.saturating_sub(tail.chars().count());
     let trimmed: String = base.chars().take(max_base).collect();
@@ -9627,6 +9988,176 @@ mod unread_tests {
     }
 
     #[test]
+    fn pending_queue_includes_running_sessions_at_lowest_priority_for_cycling() -> anyhow::Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let project_dir = temp.path().join("demo");
+        std::fs::create_dir(&project_dir)?;
+        let mut store = Store::open(temp.path().join("data"))?;
+        store.add_with_name(&project_dir, None)?;
+        let p = store.library.selected.unwrap();
+
+        store.create_workspace(p, "开发".into(), Checkout::Project)?;
+        let ws0 = store.library.workspace().unwrap().id.clone();
+        store.create_session(
+            &ws0,
+            "idle".into(),
+            "空闲会话".into(),
+            Agent::CodexChat,
+            SessionLaunch::Active,
+        )?;
+        store.create_session(
+            &ws0,
+            "run-1".into(),
+            "任务一".into(),
+            Agent::CodexChat,
+            SessionLaunch::Regular { activate: false },
+        )?;
+        store.create_session(
+            &ws0,
+            "run-2".into(),
+            "任务二".into(),
+            Agent::CodexChat,
+            SessionLaunch::Regular { activate: false },
+        )?;
+
+        store.create_workspace(p, "移动端".into(), Checkout::Project)?;
+        let ws1 = store.library.workspace().unwrap().id.clone();
+        store.create_session(
+            &ws1,
+            "ws1-unread".into(),
+            "已完成".into(),
+            Agent::CodexChat,
+            SessionLaunch::Regular { activate: false },
+        )?;
+
+        let member_unread = GroupMember {
+            slug: GroupMember::new_slug(),
+            name: "成员未读".into(),
+        };
+        let member_running = GroupMember {
+            slug: GroupMember::new_slug(),
+            name: "成员运行".into(),
+        };
+        let group_id = Uuid::new_v4();
+        store.save_group(
+            &ws0,
+            Group {
+                id: group_id,
+                name: "联调群".into(),
+                host: Some(member_unread.slug.clone()),
+                members: vec![member_unread.clone(), member_running.clone()],
+            },
+            vec![
+                Conversation::group_member(
+                    member_unread.slug.clone(),
+                    member_unread.name.clone(),
+                    Agent::CodexChat,
+                    None,
+                ),
+                Conversation::group_member(
+                    member_running.slug.clone(),
+                    member_running.name.clone(),
+                    Agent::CodexChat,
+                    None,
+                ),
+            ],
+        )?;
+
+        store.select_session("idle")?;
+        let empty_mentions = BTreeSet::new();
+
+        // 1. Cross-workspace Unread still outranks same-workspace Running; group prefers Unread over Running.
+        let mixed = HashMap::from([
+            ("run-1".to_owned(), (SessionStatus::Running, Some(1u64))),
+            ("ws1-unread".to_owned(), (SessionStatus::Unread, Some(10u64))),
+            (
+                member_unread.slug.clone(),
+                (SessionStatus::Unread, Some(20u64)),
+            ),
+            (
+                member_running.slug.clone(),
+                (SessionStatus::Running, Some(2u64)),
+            ),
+        ]);
+        let mixed_summary = select_pending_queue(
+            &store.library,
+            Some(&PendingTarget::Session("idle".into())),
+            None,
+            &empty_mentions,
+            |s| mixed.get(&s.slug).copied(),
+        )
+        .unwrap();
+        assert_eq!(mixed_summary.total, 3);
+        assert_eq!(mixed_summary.attention_count, 0);
+        assert_eq!(mixed_summary.unread_count, 2);
+        assert_eq!(mixed_summary.running_count, 1);
+        assert_eq!(mixed_summary.next.severity, PendingSeverity::Unread);
+        assert_eq!(
+            mixed_summary.next.target,
+            PendingTarget::Session("ws1-unread".into())
+        );
+
+        // 2. When only Running sessions exist, clicking cycles through all of them.
+        let running_only = HashMap::from([
+            ("run-1".to_owned(), (SessionStatus::Running, Some(10u64))),
+            ("run-2".to_owned(), (SessionStatus::Running, Some(20u64))),
+        ]);
+        let from_run2 = select_pending_queue(
+            &store.library,
+            Some(&PendingTarget::Session("run-2".into())),
+            None,
+            &empty_mentions,
+            |s| running_only.get(&s.slug).copied(),
+        )
+        .unwrap();
+        assert_eq!(from_run2.total, 2);
+        assert_eq!(from_run2.running_count, 2);
+        assert_eq!(from_run2.next.severity, PendingSeverity::Running);
+        assert_eq!(
+            from_run2.next.target,
+            PendingTarget::Session("run-1".into())
+        );
+
+        let from_run1 = select_pending_queue(
+            &store.library,
+            Some(&PendingTarget::Session("run-1".into())),
+            None,
+            &empty_mentions,
+            |s| running_only.get(&s.slug).copied(),
+        )
+        .unwrap();
+        assert_eq!(
+            from_run1.next.target,
+            PendingTarget::Session("run-2".into())
+        );
+
+        // 3. Single running session hides when already viewing it, shows when viewing idle.
+        let single_running =
+            HashMap::from([("run-1".to_owned(), (SessionStatus::Running, Some(10u64)))]);
+        assert!(
+            select_pending_queue(
+                &store.library,
+                Some(&PendingTarget::Session("run-1".into())),
+                None,
+                &empty_mentions,
+                |s| single_running.get(&s.slug).copied(),
+            )
+            .is_none()
+        );
+        let from_idle = select_pending_queue(
+            &store.library,
+            Some(&PendingTarget::Session("idle".into())),
+            None,
+            &empty_mentions,
+            |s| single_running.get(&s.slug).copied(),
+        )
+        .unwrap();
+        assert_eq!(from_idle.next.target, PendingTarget::Session("run-1".into()));
+        Ok(())
+    }
+
+    #[test]
     fn fork_helpers_find_turn_prompt_build_context_and_trim_titles() {
         use super::{
             Entry, RoleInChat, build_fork_context, build_fork_title, find_turn_prompt,
@@ -9673,9 +10204,9 @@ mod unread_tests {
         assert_eq!(parsed_new.origin_name, "架构讨论");
         assert_eq!(parsed_new.message_count, 2);
         assert_eq!(parsed_new.turns.len(), 2);
-        assert_eq!(parsed_new.turns[0].speaker, "用户");
+        assert_eq!(parsed_new.turns[0].speaker, "User");
         assert_eq!(parsed_new.turns[0].body, "实现缓存层");
-        assert_eq!(parsed_new.turns[1].speaker, "助手");
+        assert_eq!(parsed_new.turns[1].speaker, "Assistant");
         assert_eq!(clean_new, "换个无锁方案");
 
         let wire_legacy = format!("{}\n\n---\n\n你好", fork.context_prompt);
@@ -10325,7 +10856,7 @@ mod unread_tests {
                 );
                 assert_eq!(
                     chat.tools[&tool_id].interrupted,
-                    Some("网络中断，结果待核对")
+                    Some("Network interrupted, check result")
                 );
                 let completion = chat.core.replies.completion(reply_id, None).unwrap();
                 assert_eq!(completion.state, crate::store::TaskState::Failed);
@@ -10336,7 +10867,7 @@ mod unread_tests {
 
                 let latest = ws.notices.active_toast().expect("failure notice");
                 assert_eq!(latest.level, notices::NoticeLevel::Error);
-                assert_eq!(latest.title.as_deref(), Some("回复中断"));
+                assert_eq!(latest.title.as_deref(), Some("Reply interrupted"));
                 assert!(ws.notices.has_unread_error());
             });
         });
@@ -10470,7 +11001,7 @@ mod unread_tests {
                     .unwrap();
                 assert_eq!(
                     ws.chats.tasks[&first_slug].error.as_deref(),
-                    Some("插话未确认 · OpenCode 插话失败 (错误码 -32603)")
+                    Some("Steer unconfirmed · OpenCode 插话失败 (错误码 -32603)")
                 );
                 assert_eq!(ws.chats.session_status(first_task), SessionStatus::Ready);
                 assert!(
@@ -10621,7 +11152,7 @@ mod unread_tests {
         let err = deliver(&mut rejected, 0, "OpenCode 插话失败 (错误码 -32603)");
         assert_eq!(
             err.as_deref(),
-            Some("插话未确认 · OpenCode 插话失败 (错误码 -32603)")
+            Some("Steer unconfirmed · OpenCode 插话失败 (错误码 -32603)")
         );
         assert!(matches!(
             &rejected.entries[0],
@@ -11687,7 +12218,7 @@ mod unread_tests {
         );
         assert!(switching.loading);
         assert!(switching.can_open);
-        assert_eq!(switching.label, "切换至 Codex…");
+        assert_eq!(switching.label, "Switching to Codex…");
 
         let connecting = super::model_selector_trigger_state(
             Agent::CodexChat,
@@ -11701,7 +12232,7 @@ mod unread_tests {
         );
         assert!(connecting.loading);
         assert!(connecting.can_open);
-        assert_eq!(connecting.label, "连接 Codex…");
+        assert_eq!(connecting.label, "Connecting to Codex…");
 
         let loading_cfg = super::model_selector_trigger_state(
             Agent::PiChat,
@@ -11715,7 +12246,7 @@ mod unread_tests {
         );
         assert!(loading_cfg.loading);
         assert!(loading_cfg.can_open);
-        assert_eq!(loading_cfg.label, "加载 Pi 模型…");
+        assert_eq!(loading_cfg.label, "Loading Pi models…");
 
         let switching_model = super::model_selector_trigger_state(
             Agent::PiChat,
@@ -11744,7 +12275,7 @@ mod unread_tests {
         );
         assert!(!locked_offline.loading);
         assert!(!locked_offline.can_open);
-        assert_eq!(locked_offline.label, "连接后选择模型");
+        assert_eq!(locked_offline.label, "Connect to select model");
 
         // Active non-draft session with ready models can open without loading indicator
         let ready = super::model_selector_trigger_state(
@@ -12242,17 +12773,17 @@ mod unread_tests {
             started_at: Instant::now(),
             finished: None,
         };
-        assert_eq!(chat.turn_status(&turn), "正在压缩上下文…");
+        assert_eq!(chat.turn_status(&turn), "Compacting context…");
 
         // Active compaction tool also reports compacting even for non-/compact auto-compaction.
         chat.entries[0] = Entry::Message(RoleInChat::User, None, "继续开发".into(), None);
         let compact_id = ToolCallId::new("cmp-1");
         chat.tool_update(
-            ToolCall::new(compact_id, acp::COMPACT_TOOL_TITLE)
+            ToolCall::new(compact_id, acp::compact_tool_title())
                 .status(ToolCallStatus::InProgress)
                 .into(),
         );
-        assert_eq!(chat.turn_status(&turn), "正在压缩上下文…");
+        assert_eq!(chat.turn_status(&turn), "Compacting context…");
 
         // Generic slash command reports executing command before thoughts/tools arrive.
         let cmd_chat = Chat {
@@ -12265,7 +12796,7 @@ mod unread_tests {
             )],
             ..Chat::default()
         };
-        assert_eq!(cmd_chat.turn_status(&turn), "正在执行命令…");
+        assert_eq!(cmd_chat.turn_status(&turn), "Running command…");
     }
 
     #[gpui::test]
@@ -12435,7 +12966,7 @@ mod unread_tests {
                     [
                         Entry::Message(RoleInChat::User, None, u, None),
                         Entry::Message(RoleInChat::Agent, None, a, Some(_)),
-                    ] if u == "/status" && a == "命令 `/status` 已执行完成。"
+                    ] if u == "/status" && a == "Command `/status` completed."
                 ));
             });
         });

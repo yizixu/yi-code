@@ -2,6 +2,7 @@
 pub mod agent;
 pub mod attachment;
 mod error;
+pub mod i18n;
 mod outcome;
 mod protocol;
 pub mod question;

@@ -1,14 +1,19 @@
-#[cfg(windows)]
-const INSTALL_LABEL: &str = "立即更新并重启";
-#[cfg(target_os = "macos")]
-const INSTALL_LABEL: &str = "下载并打开安装包";
-
 use super::*;
 use crate::updater::{self, UpdateChannel, UpdateConfig, UpdateInfo};
 use gpui::component::{
     popover::{Popover, PopoverState},
     spinner::Spinner,
 };
+use yi_session::{i18n::t, tf};
+
+#[cfg(windows)]
+fn install_label() -> &'static str {
+    t("Update & Restart", "立即更新并重启")
+}
+#[cfg(target_os = "macos")]
+fn install_label() -> &'static str {
+    t("Download & Open Installer", "下载并打开安装包")
+}
 
 const AUTO_UPDATE_INITIAL_DELAY: Duration = Duration::from_secs(3);
 const LOCAL_UPDATE_POLL_INTERVAL: Duration = Duration::from_secs(5);
@@ -36,11 +41,9 @@ fn update_notification_key(info: &UpdateInfo) -> String {
         }) => {
             format!("{sha256}|{cli_sha256}")
         }
-        Some(updater::UpdateArtifact::LocalZip { sha256, .. }) => sha256.clone(),
-        Some(updater::UpdateArtifact::WebsitePackage { url, .. })
-        | Some(updater::UpdateArtifact::RemoteBinary { url, .. })
-        | Some(updater::UpdateArtifact::RemoteZip { url, .. }) => url.clone(),
-        _ => info.detail.clone(),
+        Some(updater::UpdateArtifact::LocalZip { sha256, .. })
+        | Some(updater::UpdateArtifact::SignedPackage { sha256, .. }) => sha256.clone(),
+        None => info.detail.clone(),
     };
     format!(
         "{}|{}|{}",
@@ -66,7 +69,12 @@ fn popover_version_summary(info: &UpdateInfo) -> String {
 
 fn popover_release_notes(info: &UpdateInfo) -> Option<&str> {
     let notes = info.notes.as_deref()?.trim();
-    if notes.is_empty() || notes.starts_with("目标文件：") || notes.starts_with("压缩包：")
+    if notes.is_empty()
+        || notes.starts_with("目标文件：")
+        || notes.starts_with("压缩包：")
+        || notes.starts_with("Target file:")
+        || notes.starts_with("Archive:")
+        || notes.starts_with("Package:")
     {
         None
     } else {
@@ -100,8 +108,10 @@ impl UpdateState {
     pub(super) fn new(config: UpdateConfig, w: &mut Window, cx: &mut Context<Workspace>) -> Self {
         let initial_dir = config.local_dir.clone();
         let local_dir_input = cx.new(|cx| {
-            let mut input =
-                InputState::new(w, cx).placeholder(r"例如：D:\code\yi-code\target\release");
+            let mut input = InputState::new(w, cx).placeholder(t(
+                r"e.g. D:\code\yi-code\target\release",
+                r"例如：D:\code\yi-code\target\release",
+            ));
             if !initial_dir.is_empty() {
                 input.set_value(initial_dir, w, cx);
             }
@@ -222,7 +232,8 @@ impl Workspace {
                             break;
                         }
                     }
-                    UpdateChannel::Website | UpdateChannel::Stable | UpdateChannel::Beta => {
+                    UpdateChannel::Unavailable => continue,
+                    UpdateChannel::Stable | UpdateChannel::Beta => {
                         if last_remote.is_none_or(|t| t.elapsed() >= REMOTE_UPDATE_CHECK_INTERVAL)
                             && this
                                 .update(cx, |s, cx| {
@@ -281,7 +292,7 @@ impl Workspace {
                             s.settings.updates.last_notified_key = Some(key);
                             s.push_notice_with(
                                 notices::NoticeLevel::Success,
-                                Some("发现可用更新".into()),
+                                Some(t("Update available", "发现可用更新").into()),
                                 info.detail.clone(),
                                 Some(notices::NoticeTarget::Updates),
                                 cx,
@@ -315,7 +326,10 @@ impl Workspace {
             .save(self.settings.appearance.clone(), self.settings.general)
         {
             self.settings.updates.config = old;
-            self.settings.error = Some(format!("保存更新渠道失败 · {error:#}"));
+            self.settings.error = Some(tf!(
+                "Failed to save update channel · {error:#}",
+                "保存更新渠道失败 · {error:#}"
+            ));
         } else {
             self.settings.error = None;
             self.check_for_updates_silent(cx);
@@ -340,7 +354,10 @@ impl Workspace {
             .save(self.settings.appearance.clone(), self.settings.general)
         {
             self.settings.updates.config.local_dir = old;
-            self.settings.error = Some(format!("保存本地更新目录失败 · {error:#}"));
+            self.settings.error = Some(tf!(
+                "Failed to save local update directory · {error:#}",
+                "保存本地更新目录失败 · {error:#}"
+            ));
         } else {
             self.settings.error = None;
         }
@@ -355,7 +372,7 @@ impl Workspace {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("选择本地更新检查目录".into()),
+            prompt: Some(t("Select local update directory", "选择本地更新检查目录").into()),
         });
         cx.spawn_in(w, async move |this, cx| {
             let result = paths.await;
@@ -427,7 +444,7 @@ impl Workspace {
                                 Some(update_notification_key(&info));
                             s.push_notice(
                                 notices::NoticeLevel::Success,
-                                format!("检查更新 · {}", info.detail),
+                                tf!("Update check · {}", "检查更新 · {}", info.detail),
                                 cx,
                             );
                         } else {
@@ -439,7 +456,7 @@ impl Workspace {
                         let msg = format!("{error:#}");
                         s.push_notice(
                             notices::NoticeLevel::Error,
-                            format!("检查更新失败 · {msg}"),
+                            tf!("Update check failed · {msg}", "检查更新失败 · {msg}"),
                             cx,
                         );
                         s.settings.updates.result = Some(Err(msg));
@@ -464,21 +481,23 @@ impl Workspace {
         let info = info.clone();
         let generation = self.settings.updates.check_generation;
         #[cfg(target_os = "macos")]
-        let detail = format!(
+        let detail = tf!(
+            "v{} will be downloaded and verified. After opening the disk image, quit yi-code and drag the new version into Applications.",
             "将下载并校验 v{}。打开磁盘映像后，请退出 yi-code，再将新版拖入应用程序文件夹。",
             info.latest_version
         );
         #[cfg(windows)]
-        let detail = format!(
+        let detail = tf!(
+            "Update from \"{}\" to {} and automatically restart yi-code when complete.\nMake sure no critical tasks are currently running.",
             "将从「{}」更新至 {}，完成后自动重启 yi-code。\n请确保当前没有正在进行中的关键任务。",
             info.channel.label(),
             info.latest_version
         );
         let answer = w.prompt(
             PromptLevel::Info,
-            INSTALL_LABEL,
+            install_label(),
             Some(&detail),
-            &["取消", "立即更新"],
+            &[t("Cancel", "取消"), t("Update Now", "立即更新")],
             cx,
         );
         cx.spawn_in(w, async move |this, cx| {
@@ -519,7 +538,10 @@ impl Workspace {
                             let _ = w;
                             s.push_notice(
                                 notices::NoticeLevel::Success,
-                                "已打开安装包，请退出后拖动安装新版",
+                                t(
+                                    "Installer opened. Quit yi-code and drag the new version to install.",
+                                    "已打开安装包，请退出后拖动安装新版",
+                                ),
                                 cx,
                             );
                             cx.notify();
@@ -532,7 +554,10 @@ impl Workspace {
                         }
                     }
                     Err(error) => {
-                        let msg = format!("更新安装失败 · {error:#}");
+                        let msg = tf!(
+                            "Update installation failed · {error:#}",
+                            "更新安装失败 · {error:#}"
+                        );
                         s.settings.updates.result = Some(Err(msg.clone()));
                         s.push_notice(notices::NoticeLevel::Error, msg, cx);
                         cx.notify();
@@ -563,8 +588,11 @@ impl Workspace {
                         .border_1()
                         .border_color(surfaces.accent_edge)
                         .disabled(true)
-                        .tooltip("正在下载并校验更新包")
-                        .accessibility_label("正在更新")
+                        .tooltip(t(
+                            "Downloading and verifying update package",
+                            "正在下载并校验更新包",
+                        ))
+                        .accessibility_label(t("Updating", "正在更新"))
                         .child(
                             row()
                                 .gap_1p5()
@@ -574,7 +602,7 @@ impl Workspace {
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme.ring)
-                                        .child("正在更新…"),
+                                        .child(t("Updating…", "正在更新…")),
                                 ),
                         ),
                 ),
@@ -582,7 +610,11 @@ impl Workspace {
         }
 
         let info = updates.available_update()?;
-        let tip = format!("{} · 点击查看或安装更新", info.detail);
+        let tip = tf!(
+            "{} · Click to view or install update",
+            "{} · 点击查看或安装更新",
+            info.detail
+        );
         let trigger = Button::new("titlebar-update-trigger")
             .ghost()
             .h(px(32.))
@@ -592,7 +624,11 @@ impl Workspace {
             .border_1()
             .border_color(surfaces.accent_edge)
             .tooltip(tip)
-            .accessibility_label(format!("有可用更新：{}", info.detail))
+            .accessibility_label(tf!(
+                "Update available: {}",
+                "有可用更新：{}",
+                info.detail
+            ))
             .child(
                 row()
                     .gap_1p5()
@@ -608,7 +644,7 @@ impl Workspace {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.ring)
                             .whitespace_nowrap()
-                            .child("有更新"),
+                            .child(t("Update", "有更新")),
                     ),
             );
 
@@ -671,7 +707,10 @@ impl Workspace {
         let theme = cx.theme();
         let updates = &self.settings.updates;
         let Some(info) = updates.available_update() else {
-            return col().w_full().p_4().child(hint("当前已是最新版本。", cx));
+            return col()
+                .w_full()
+                .p_4()
+                .child(hint(t("You're up to date.", "当前已是最新版本。"), cx));
         };
 
         let busy = updates.checking || updates.installing;
@@ -680,15 +719,15 @@ impl Workspace {
         let notes = popover_release_notes(info).map(str::to_owned);
         let version_line = popover_version_summary(info);
         let subtitle = if !can_install {
-            Some("该版本暂未提供安装包".to_owned())
+            Some(t("No installer available for this version yet", "该版本暂未提供安装包").to_owned())
         } else {
             info.published_at.as_deref().map(|time| {
-                let verb = if info.channel == UpdateChannel::Local {
-                    "构建于"
+                let formatted = format_popover_time(time);
+                if info.channel == UpdateChannel::Local {
+                    tf!("Built {formatted}", "构建于 {formatted}")
                 } else {
-                    "发布于"
-                };
-                format!("{verb} {}", format_popover_time(time))
+                    tf!("Released {formatted}", "发布于 {formatted}")
+                }
             })
         };
         let weak_install = weak.clone();
@@ -720,7 +759,7 @@ impl Workspace {
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.foreground)
-                                    .child("发现可用更新"),
+                                    .child(t("Update available", "发现可用更新")),
                             ),
                     )
                     .child(
@@ -788,7 +827,7 @@ impl Workspace {
                                 .primary()
                                 .small()
                                 .rounded(px(8.))
-                                .label(INSTALL_LABEL)
+                                .label(install_label())
                                 .disabled(busy)
                                 .on_click(move |_, window, cx| {
                                     let _ = popover_install.update(cx, |state, cx| {
@@ -809,7 +848,7 @@ impl Workspace {
                                         .ghost()
                                         .small()
                                         .rounded(px(8.))
-                                        .label("发布页")
+                                        .label(t("Release page", "发布页"))
                                         .on_click(move |_, _, cx| {
                                             cx.open_url(&url);
                                         }),
@@ -820,7 +859,7 @@ impl Workspace {
                                     .ghost()
                                     .small()
                                     .rounded(px(8.))
-                                    .label("设置")
+                                    .label(t("Settings", "设置"))
                                     .on_click(move |_, window, cx| {
                                         let _ = popover_settings.update(cx, |state, cx| {
                                             state.dismiss(window, cx);
@@ -893,11 +932,11 @@ impl Workspace {
                         .loading(updates.installing)
                         .disabled(busy)
                         .label(if updates.installing {
-                            "正在更新…"
+                            t("Updating…", "正在更新…")
                         } else {
-                            INSTALL_LABEL
+                            install_label()
                         })
-                        .accessibility_label(INSTALL_LABEL)
+                        .accessibility_label(install_label())
                         .on_click(cx.listener(|s, _, w, cx| s.install_available_update(w, cx))),
                 )
             })
@@ -910,11 +949,11 @@ impl Workspace {
                     .loading(updates.checking)
                     .disabled(busy)
                     .label(if updates.checking {
-                        "检查中…"
+                        t("Checking…", "检查中…")
                     } else {
-                        "检查更新"
+                        t("Check for Updates", "检查更新")
                     })
-                    .accessibility_label("检查更新")
+                    .accessibility_label(t("Check for Updates", "检查更新"))
                     .on_click(cx.listener(|s, _, _, cx| s.check_for_updates(cx))),
             );
 
@@ -928,9 +967,12 @@ impl Workspace {
                 .child(
                     col()
                         .gap_1()
-                        .child(option_label("本地更新目录"))
+                        .child(option_label(t("Local update directory", "本地更新目录")))
                         .child(hint(
-                            "支持更新清单、yi-code*.zip 或 yi-code.exe / yi.exe",
+                            t(
+                                "Supports update manifest, yi-code*.zip, or yi-code.exe / yi.exe",
+                                "支持更新清单、yi-code*.zip 或 yi-code.exe / yi.exe",
+                            ),
                             cx,
                         )),
                 )
@@ -950,8 +992,11 @@ impl Workspace {
                                 .small()
                                 .h(px(34.))
                                 .rounded(px(8.))
-                                .label("浏览…")
-                                .accessibility_label("浏览选择本地更新目录")
+                                .label(t("Browse…", "浏览…"))
+                                .accessibility_label(t(
+                                    "Browse for local update directory",
+                                    "浏览选择本地更新目录",
+                                ))
                                 .disabled(busy)
                                 .on_click(
                                     cx.listener(|s, _, w, cx| s.browse_update_local_dir(w, cx)),
@@ -973,7 +1018,11 @@ impl Workspace {
                         div()
                             .text_xs()
                             .text_color(surfaces.sub)
-                            .child(format!("正在从「{}」渠道检查更新…", channel.label())),
+                            .child(tf!(
+                                "Checking for updates from \"{}\" channel…",
+                                "正在从「{}」渠道检查更新…",
+                                channel.label()
+                            )),
                     ),
             )
         } else if updates.installing {
@@ -989,7 +1038,10 @@ impl Workspace {
                         div()
                             .text_xs()
                             .text_color(surfaces.sub)
-                            .child("正在下载并校验更新包…"),
+                            .child(t(
+                                "Downloading and verifying update package…",
+                                "正在下载并校验更新包…",
+                            )),
                     ),
             )
         } else {
@@ -1045,9 +1097,12 @@ impl Workspace {
                                             )
                                         }),
                                 )
-                                .child(div().text_xs().text_color(surfaces.sub).child(format!(
+                                .child(div().text_xs().text_color(surfaces.sub).child(tf!(
+                                    "Source: {} · Current v{} → {}",
                                     "来源：{} · 当前 v{} → {}",
-                                    info.source_label, info.current_version, info.latest_version
+                                    info.source_label,
+                                    info.current_version,
+                                    info.latest_version
                                 )))
                                 .when_some(info.notes.as_ref(), |c, notes| {
                                     c.child(
@@ -1081,7 +1136,7 @@ impl Workspace {
                                                         .primary()
                                                         .small()
                                                         .rounded(px(8.))
-                                                        .label(INSTALL_LABEL)
+                                                        .label(install_label())
                                                         .disabled(busy)
                                                         .on_click(cx.listener(|s, _, w, cx| {
                                                             s.install_available_update(w, cx)
@@ -1095,7 +1150,7 @@ impl Workspace {
                                                         .small()
                                                         .rounded(px(8.))
                                                         .icon(gpui::assets::IconName::ExternalLink)
-                                                        .label("查看发布页")
+                                                        .label(t("View release page", "查看发布页"))
                                                         .on_click(move |_, _, cx| {
                                                             cx.open_url(&url);
                                                         }),
@@ -1153,23 +1208,30 @@ impl Workspace {
                         .min_w_0()
                         .gap_1()
                         .child(
-                            row().gap_2().child(option_label("软件更新")).child(
-                                div()
-                                    .px_1p5()
-                                    .py(px(1.))
-                                    .rounded_full()
-                                    .bg(surfaces.tint)
-                                    .border_1()
-                                    .border_color(surfaces.accent_edge)
-                                    .text_size(px(10.))
-                                    .line_height(px(13.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.ring)
-                                    .child(format!("{}渠道", channel.label())),
-                            ),
+                            row()
+                                .gap_2()
+                                .child(option_label(t("Software updates", "软件更新")))
+                                .child(
+                                    div()
+                                        .px_1p5()
+                                        .py(px(1.))
+                                        .rounded_full()
+                                        .bg(surfaces.tint)
+                                        .border_1()
+                                        .border_color(surfaces.accent_edge)
+                                        .text_size(px(10.))
+                                        .line_height(px(13.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.ring)
+                                        .child(tf!("{} channel", "{}渠道", channel.label())),
+                                ),
                         )
                         .child(hint(
-                            format!("当前版本 v{}", updater::current_version()),
+                            tf!(
+                                "Current version v{}",
+                                "当前版本 v{}",
+                                updater::current_version()
+                            ),
                             cx,
                         )),
                     action_buttons,
@@ -1177,7 +1239,12 @@ impl Workspace {
                 .min_h(px(64.)),
             )
             .child(
-                option_row_with_hint("更新渠道", channel.description(), channel_buttons, cx)
+                option_row_with_hint(
+                    t("Update channel", "更新渠道"),
+                    channel.description(),
+                    channel_buttons,
+                    cx,
+                )
                     .border_t_1()
                     .border_color(theme.border),
             )

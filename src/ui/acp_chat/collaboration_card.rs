@@ -23,7 +23,9 @@ impl TaskRow<'_> {
         surfaces: &Surfaces,
         cx: &Context<Workspace>,
     ) -> Stateful<Div> {
-        let name = self.session.map_or("会话已移除", |s| s.name.as_str());
+        let name = self
+            .session
+            .map_or(t("Session removed", "会话已移除"), |s| s.name.as_str());
         let line = row()
             .min_w_0()
             .gap_2()
@@ -59,11 +61,11 @@ impl TaskRow<'_> {
             let slug = session.slug.clone();
             let archived = session.archived;
             let action = if archived {
-                "恢复并在右侧打开"
+                t("Restore & open on right", "恢复并在右侧打开")
             } else if session.side_chat {
-                "在右侧打开协作"
+                t("Open collaboration on right", "在右侧打开协作")
             } else {
-                "打开会话"
+                t("Open session", "打开会话")
             };
             let mut tip = format!("{action} · {name}");
             if let Some(model) = &self.model {
@@ -93,7 +95,7 @@ impl TaskRow<'_> {
 
 fn collaboration_header(tasks: &[TaskRow<'_>], surfaces: &Surfaces, cx: &App) -> Div {
     let header = panel_header(Asset::Network, cx.theme().ring)
-        .child(label("helper-title", "协助会话").flex_shrink_0());
+        .child(label("helper-title", t("Helper sessions", "协助会话")).flex_shrink_0());
     match tasks {
         [task] => task.model_status(header.child(div().flex_1()), surfaces, cx),
         tasks => header.child(format!("× {}", tasks.len())),
@@ -148,7 +150,7 @@ impl Workspace {
             .view
             .library
             .session_workspace(task.helper_for.as_deref()?)?;
-        let title = format!("返回发起会话 · {}", parent.name);
+        let title = tf!("Back to origin · {}", "返回发起会话 · {}", parent.name);
         Some(
             row().px_3().py_1().min_w_0().child(
                 self.button(
@@ -175,12 +177,12 @@ impl Workspace {
         let session = self.view.library.session_workspace(slug).map(|(_, _, s)| s);
         let status = if let Some(result) = result {
             match result.state {
-                TaskState::Completed => "已完成",
-                TaskState::Failed => "失败",
-                TaskState::Cancelled => "已取消",
-                TaskState::Interrupted => "已中断",
-                TaskState::Running => "运行中",
-                TaskState::Queued => "排队中",
+                TaskState::Completed => t("Completed", "已完成"),
+                TaskState::Failed => t("Failed", "失败"),
+                TaskState::Cancelled => t("Cancelled", "已取消"),
+                TaskState::Interrupted => t("Interrupted", "已中断"),
+                TaskState::Running => t("Running", "运行中"),
+                TaskState::Queued => t("Queued", "排队中"),
             }
         } else if self
             .chats
@@ -190,12 +192,12 @@ impl Workspace {
             .and_then(|q| q.get(slug))
             .is_some_and(|q| q.iter().any(|m| Some(m.id) == message))
         {
-            "排队中"
+            t("Queued", "排队中")
         } else {
             match session {
-                Some(s) if s.archived => "已归档",
+                Some(s) if s.archived => t("Archived", "已归档"),
                 Some(s) => self.chats.session_status(s).label(),
-                None => "已移除",
+                None => t("Removed", "已移除"),
             }
         };
         let model = match result {
@@ -301,10 +303,10 @@ impl Workspace {
                 Button::new("show-collaborations")
                     .ghost()
                     .xsmall()
-                    .when(total > 1, |b| b.label("查看协作"))
-                    .tooltip("查看协作")
+                    .when(total > 1, |b| b.label(t("View collaborations", "查看协作")))
+                    .tooltip(t("View collaborations", "查看协作"))
                     .icon(Asset::ArrowUpRight)
-                    .accessibility_label("查看协作")
+                    .accessibility_label(t("View collaborations", "查看协作"))
                     .on_click(cx.listener(|s, _, w, cx| {
                         s.open_collaboration(CollaborationView::Current, w, cx)
                     })),
@@ -319,9 +321,9 @@ impl Workspace {
                         Asset::ChevronUp
                     })
                     .accessibility_label(if collapsed {
-                        "展开协作任务"
+                        t("Expand collaboration tasks", "展开协作任务")
                     } else {
-                        "收起协作任务"
+                        t("Collapse collaboration tasks", "收起协作任务")
                     })
                     .on_click(cx.listener(move |s, _, _, cx| {
                         if let Some(chat) = s.chats.tasks.get_mut(&slug) {
@@ -334,15 +336,18 @@ impl Workspace {
             composer_panel(&surfaces, cx)
                 .id("live-collaborations")
                 .role(Role::Group)
-                .aria_label(format!("协作任务 · {done} / {total}"))
+                .aria_label(tf!(
+                    "Collaboration tasks · {done} / {total}",
+                    "协作任务 · {done} / {total}"
+                ))
                 .flex_shrink_0()
                 .child(header)
                 .when(!collapsed, |d| {
                     d.when_some(batch.name.as_ref(), |d, name| {
                         let mode = if batch.closed {
-                            "自动汇总"
+                            t("Auto-summarize", "自动汇总")
                         } else {
-                            "等待收批"
+                            t("Awaiting batch close", "等待收批")
                         };
                         d.child(
                             label("batch-name", format!("{name} · {mode}"))
@@ -378,7 +383,7 @@ impl Workspace {
             index,
             !expanded,
         ));
-        let count = format!("{} 项已回传", tasks.len());
+        let count = tf!("{} returned", "{} 项已回传", tasks.len());
         let footer = row()
             .gap_2()
             .min_w_0()
@@ -415,8 +420,8 @@ impl Workspace {
                     Button::new(("view-collaboration-results", index))
                         .ghost()
                         .xsmall()
-                        .label("查看归档")
-                        .accessibility_label("查看协作归档")
+                        .label(t("View archive", "查看归档"))
+                        .accessibility_label(t("View collaboration archive", "查看协作归档"))
                         .on_click(cx.listener(|s, _, w, cx| {
                             s.open_collaboration(CollaborationView::Archived, w, cx);
                         })),
@@ -448,7 +453,9 @@ impl Workspace {
                                 d.child(
                                     div().truncate().text_xs().text_color(surfaces.sub).child(
                                         task.session
-                                            .map_or("会话已移除", |s| s.name.as_str())
+                                            .map_or(t("Session removed", "会话已移除"), |s| {
+                                                s.name.as_str()
+                                            })
                                             .to_owned(),
                                     ),
                                 )
@@ -458,7 +465,7 @@ impl Workspace {
                     .child(details::copy_icon_button(
                         ("copy-collaboration", i),
                         text.to_owned(),
-                        "复制回传内容",
+                        t("Copy returned content", "复制回传内容"),
                     ));
                 card = card.child(transcript::activity_branch(
                     result,

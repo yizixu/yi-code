@@ -10,6 +10,7 @@ use std::{
     path::Path,
     sync::{Arc, Mutex, OnceLock},
 };
+use yi_session::{i18n::t, tf};
 
 const OFFICE_FILE_LIMIT: u64 = 64 * 1024 * 1024;
 const SHEET_MAX_DIM: u32 = 3072;
@@ -118,37 +119,70 @@ pub(super) fn read(
     prefix: &[u8],
 ) -> Result<OfficePreview> {
     if matches!(extension, "doc" | "xls" | "ppt") {
-        bail!("暂不支持旧版二进制 Office 格式（.{extension}），请使用系统默认应用打开。");
+        bail!(
+            "{}",
+            tf!(
+                "Legacy binary Office format (.{extension}) is not supported yet. Please open it with the default app.",
+                "暂不支持旧版二进制 Office 格式（.{extension}），请使用系统默认应用打开。"
+            )
+        );
     }
     if prefix.starts_with(&OLE2_MAGIC) {
-        bail!("此文档受密码保护，请使用系统默认应用打开。");
+        bail!(
+            "{}",
+            t(
+                "This document is password-protected. Please open it with the default app.",
+                "此文档受密码保护，请使用系统默认应用打开。"
+            )
+        );
     }
-    ensure!(size <= OFFICE_FILE_LIMIT, "Office 文档超过 64 MiB 预览上限");
+    ensure!(
+        size <= OFFICE_FILE_LIMIT,
+        "{}",
+        t(
+            "Office document exceeds the 64 MiB preview limit",
+            "Office 文档超过 64 MiB 预览上限"
+        )
+    );
     ensure_font_source();
     let bytes: Arc<[u8]> = read_bounded_bytes(path, OFFICE_FILE_LIMIT)?.into();
     match extension {
-        "docx" => load_docx(&bytes).context("无法预览 Word 文档"),
-        "xlsx" => load_xlsx(bytes).context("无法预览 Excel 工作簿"),
-        "pptx" => load_pptx(bytes).context("无法预览 PowerPoint 演示文稿"),
-        _ => bail!("不支持的 Office 文档格式（.{extension}）"),
+        "docx" => load_docx(&bytes).context(t("Unable to preview Word document", "无法预览 Word 文档")),
+        "xlsx" => load_xlsx(bytes).context(t("Unable to preview Excel workbook", "无法预览 Excel 工作簿")),
+        "pptx" => load_pptx(bytes).context(t(
+            "Unable to preview PowerPoint presentation",
+            "无法预览 PowerPoint 演示文稿",
+        )),
+        _ => bail!(
+            "{}",
+            tf!(
+                "Unsupported Office document format (.{extension})",
+                "不支持的 Office 文档格式（.{extension}）"
+            )
+        ),
     }
 }
 
 fn read_bounded_bytes(path: &Path, limit: u64) -> Result<Vec<u8>> {
-    let file = fs::File::open(path).context("无法读取 Office 文档")?;
+    let file = fs::File::open(path).context(t("Unable to read Office document", "无法读取 Office 文档"))?;
     let mut bytes = Vec::new();
     file.take(limit.saturating_add(1))
         .read_to_end(&mut bytes)
-        .context("无法读取 Office 文档")?;
+        .context(t("Unable to read Office document", "无法读取 Office 文档"))?;
     ensure!(
         bytes.len() as u64 <= limit,
-        "Office 文档超过 64 MiB 预览上限"
+        "{}",
+        t(
+            "Office document exceeds the 64 MiB preview limit",
+            "Office 文档超过 64 MiB 预览上限"
+        )
     );
     Ok(bytes)
 }
 
 fn load_docx(bytes: &[u8]) -> Result<OfficePreview> {
-    let document = betteroffice_docx::Document::open(bytes).context("Word 文档解析失败")?;
+    let document = betteroffice_docx::Document::open(bytes)
+        .context(t("Failed to parse Word document", "Word 文档解析失败"))?;
     let markdown: Arc<str> = document
         .export_markdown(&betteroffice_docx::ExportOptions::new(
             betteroffice_docx::RevisionView::Accepted,
@@ -158,8 +192,9 @@ fn load_docx(bytes: &[u8]) -> Result<OfficePreview> {
         .into();
     let pdf_export = document
         .export_pdf(&betteroffice_docx::PdfOptions::default())
-        .context("Word 文档排版失败")?;
-    let pdf = load_pdf_bytes(&pdf_export.bytes).context("无法渲染 Word 页面")?;
+        .context(t("Failed to lay out Word document", "Word 文档排版失败"))?;
+    let pdf = load_pdf_bytes(&pdf_export.bytes)
+        .context(t("Unable to render Word page", "无法渲染 Word 页面"))?;
     let mut extracted = pdf_text::extract_pdf_text_layers(&pdf_export.bytes);
     extracted.resize_with(pdf.count as usize, PageTextLayer::default);
     let text_layers: Vec<Arc<PageTextLayer>> = extracted.into_iter().map(Arc::new).collect();
@@ -176,7 +211,7 @@ fn open_workbook(bytes: &[u8]) -> Result<betteroffice_xlsx::Workbook> {
         betteroffice_xlsx::CalculationOptions::default(),
     )
     .or_else(|_| betteroffice_xlsx::Workbook::open(bytes))
-    .context("Excel 工作簿解析失败")
+    .context(t("Failed to parse Excel workbook", "Excel 工作簿解析失败"))
 }
 
 fn load_xlsx(bytes: Arc<[u8]>) -> Result<OfficePreview> {
@@ -191,8 +226,14 @@ fn load_xlsx(bytes: Arc<[u8]>) -> Result<OfficePreview> {
         .map(|exported| strip_anchor_comments(&exported.content.markdown))
         .unwrap_or_default()
         .into();
-    let info = workbook.sheet_info().context("无法读取工作表列表")?;
-    ensure!(!info.sheet_names.is_empty(), "工作簿没有工作表");
+    let info = workbook
+        .sheet_info()
+        .context(t("Unable to read worksheet list", "无法读取工作表列表"))?;
+    ensure!(
+        !info.sheet_names.is_empty(),
+        "{}",
+        t("Workbook has no worksheets", "工作簿没有工作表")
+    );
     let sheets: Vec<SheetTab> = info
         .sheet_names
         .into_iter()
@@ -222,8 +263,10 @@ fn load_xlsx(bytes: Arc<[u8]>) -> Result<OfficePreview> {
 }
 
 fn load_pptx(bytes: Arc<[u8]>) -> Result<OfficePreview> {
-    let presentation =
-        betteroffice_pptx::Presentation::open(&bytes).context("PowerPoint 演示文稿解析失败")?;
+    let presentation = betteroffice_pptx::Presentation::open(&bytes).context(t(
+        "Failed to parse PowerPoint presentation",
+        "PowerPoint 演示文稿解析失败",
+    ))?;
     let markdown: Arc<str> = presentation
         .export_markdown(&betteroffice_pptx::PptxExportOptions::default())
         .ok()
@@ -232,7 +275,11 @@ fn load_pptx(bytes: Arc<[u8]>) -> Result<OfficePreview> {
         .unwrap_or_default()
         .into();
     let count = presentation.slides().len();
-    ensure!(count > 0, "演示文稿没有幻灯片");
+    ensure!(
+        count > 0,
+        "{}",
+        t("Presentation has no slides", "演示文稿没有幻灯片")
+    );
     let (image, text_layer) = render_slide(&presentation, 0)?;
     let mut cache = HashMap::new();
     cache.insert(0, (image.clone(), text_layer.clone()));
@@ -251,7 +298,11 @@ const MAX_CACHED_SLIDES: usize = 16;
 
 impl SpreadsheetPreview {
     pub fn select_sheet(mut self, active: usize) -> Result<Self> {
-        ensure!(active < self.sheets.len(), "工作表索引超出范围");
+        ensure!(
+            active < self.sheets.len(),
+            "{}",
+            t("Worksheet index out of range", "工作表索引超出范围")
+        );
         self.active = active;
         let cached = self
             .cache
@@ -307,16 +358,21 @@ fn render_sheet_from(
             {
                 return Ok((None, false, Arc::new(PageTextLayer::default())));
             }
-            return Err(error).context("无法渲染工作表");
+            return Err(error).context(t("Unable to render worksheet", "无法渲染工作表"));
         }
     };
-    let image = render_png_bytes(&rendered.bytes).context("无法解码工作表图像")?;
+    let image = render_png_bytes(&rendered.bytes)
+        .context(t("Unable to decode worksheet image", "无法解码工作表图像"))?;
     Ok((Some(image), truncated, text_layer))
 }
 
 impl PresentationPreview {
     pub fn slide(mut self, index: usize) -> Result<Self> {
-        ensure!(index < self.count, "幻灯片索引超出范围");
+        ensure!(
+            index < self.count,
+            "{}",
+            t("Slide index out of range", "幻灯片索引超出范围")
+        );
         let cached = self
             .cache
             .lock()
@@ -329,8 +385,10 @@ impl PresentationPreview {
             return Ok(self);
         }
         ensure_font_source();
-        let presentation = betteroffice_pptx::Presentation::open(&self.bytes)
-            .context("PowerPoint 演示文稿解析失败")?;
+        let presentation = betteroffice_pptx::Presentation::open(&self.bytes).context(t(
+            "Failed to parse PowerPoint presentation",
+            "PowerPoint 演示文稿解析失败",
+        ))?;
         let (image, text_layer) = render_slide(&presentation, index)?;
         if let Ok(mut guard) = self.cache.lock() {
             if guard.len() >= MAX_CACHED_SLIDES {
@@ -355,12 +413,13 @@ fn render_slide(
     };
     let rendered = presentation
         .render_png(betteroffice_pptx::PngTarget { slide: index }, &options)
-        .context("无法渲染幻灯片")?;
+        .context(t("Unable to render slide", "无法渲染幻灯片"))?;
     let text_layer = presentation
         .render_slide(index)
         .map(|slide| Arc::new(build_pptx_text_layer(&slide.display_list)))
         .unwrap_or_default();
-    let image = render_png_bytes(&rendered.bytes).context("无法解码幻灯片图像")?;
+    let image = render_png_bytes(&rendered.bytes)
+        .context(t("Unable to decode slide image", "无法解码幻灯片图像"))?;
     Ok((image, text_layer))
 }
 
@@ -826,7 +885,9 @@ impl FontProvider for WindowsSystemFonts {
         )
         .unwrap_or_else(|| {
             FontFaceHandle::new("Segoe UI", bold, italic, || {
-                Err(FontError::InvalidFontData("未找到可用的系统字体".into()))
+                Err(FontError::InvalidFontData(
+                    t("No usable system font found", "未找到可用的系统字体").into(),
+                ))
             })
         })
     }
@@ -843,50 +904,60 @@ fn extract_sfnt_face(data: Vec<u8>, face_index: u32) -> Result<Vec<u8>, FontErro
     let read_u32 = |off: usize| -> Option<u32> {
         Some(u32::from_be_bytes(data.get(off..off + 4)?.try_into().ok()?))
     };
-    let num_fonts =
-        read_u32(8).ok_or_else(|| FontError::InvalidFontData("TTC 头部不完整".into()))?;
+    let num_fonts = read_u32(8).ok_or_else(|| {
+        FontError::InvalidFontData(t("Incomplete TTC header", "TTC 头部不完整").into())
+    })?;
     if num_fonts == 0 {
-        return Err(FontError::InvalidFontData("TTC 不包含字体".into()));
+        return Err(FontError::InvalidFontData(
+            t("TTC contains no fonts", "TTC 不包含字体").into(),
+        ));
     }
     let idx = (face_index as usize).min(num_fonts as usize - 1);
-    let face_off = read_u32(12 + idx * 4)
-        .ok_or_else(|| FontError::InvalidFontData("TTC 字体索引无效".into()))?
-        as usize;
-    let num_tables = read_u16(face_off + 4)
-        .ok_or_else(|| FontError::InvalidFontData("SFNT 表头不完整".into()))?
-        as usize;
+    let face_off = read_u32(12 + idx * 4).ok_or_else(|| {
+        FontError::InvalidFontData(t("Invalid TTC font index", "TTC 字体索引无效").into())
+    })? as usize;
+    let num_tables = read_u16(face_off + 4).ok_or_else(|| {
+        FontError::InvalidFontData(t("Incomplete SFNT table header", "SFNT 表头不完整").into())
+    })? as usize;
     let dir_len = 12 + num_tables * 16;
-    let header = data
-        .get(face_off..face_off + 12)
-        .ok_or_else(|| FontError::InvalidFontData("SFNT 头部越界".into()))?;
+    let header = data.get(face_off..face_off + 12).ok_or_else(|| {
+        FontError::InvalidFontData(t("SFNT header out of bounds", "SFNT 头部越界").into())
+    })?;
     let mut out = Vec::with_capacity(dir_len + 65536);
     out.extend_from_slice(header);
     let mut table_slices = Vec::with_capacity(num_tables);
     let mut next_offset = dir_len as u32;
     for i in 0..num_tables {
         let rec = face_off + 12 + i * 16;
-        let tag = data
-            .get(rec..rec + 4)
-            .ok_or_else(|| FontError::InvalidFontData("SFNT 表目录越界".into()))?;
-        let checksum = read_u32(rec + 4)
-            .ok_or_else(|| FontError::InvalidFontData("SFNT 校验和越界".into()))?;
-        let old_off = read_u32(rec + 8)
-            .ok_or_else(|| FontError::InvalidFontData("SFNT 表偏移越界".into()))?
-            as usize;
-        let len = read_u32(rec + 12)
-            .ok_or_else(|| FontError::InvalidFontData("SFNT 表长度越界".into()))?
-            as usize;
-        let slice = data
-            .get(old_off..old_off + len)
-            .ok_or_else(|| FontError::InvalidFontData("SFNT 表数据越界".into()))?;
+        let tag = data.get(rec..rec + 4).ok_or_else(|| {
+            FontError::InvalidFontData(
+                t("SFNT table directory out of bounds", "SFNT 表目录越界").into(),
+            )
+        })?;
+        let checksum = read_u32(rec + 4).ok_or_else(|| {
+            FontError::InvalidFontData(t("SFNT checksum out of bounds", "SFNT 校验和越界").into())
+        })?;
+        let old_off = read_u32(rec + 8).ok_or_else(|| {
+            FontError::InvalidFontData(
+                t("SFNT table offset out of bounds", "SFNT 表偏移越界").into(),
+            )
+        })? as usize;
+        let len = read_u32(rec + 12).ok_or_else(|| {
+            FontError::InvalidFontData(
+                t("SFNT table length out of bounds", "SFNT 表长度越界").into(),
+            )
+        })? as usize;
+        let slice = data.get(old_off..old_off + len).ok_or_else(|| {
+            FontError::InvalidFontData(t("SFNT table data out of bounds", "SFNT 表数据越界").into())
+        })?;
         out.extend_from_slice(tag);
         out.extend_from_slice(&checksum.to_be_bytes());
         out.extend_from_slice(&next_offset.to_be_bytes());
         out.extend_from_slice(&(len as u32).to_be_bytes());
         let padded = (len + 3) & !3;
-        next_offset = next_offset
-            .checked_add(padded as u32)
-            .ok_or_else(|| FontError::InvalidFontData("SFNT 偏移溢出".into()))?;
+        next_offset = next_offset.checked_add(padded as u32).ok_or_else(|| {
+            FontError::InvalidFontData(t("SFNT offset overflow", "SFNT 偏移溢出").into())
+        })?;
         table_slices.push(slice);
     }
     for slice in table_slices {
@@ -1020,14 +1091,14 @@ mod tests {
         fs::write(&legacy, OLE2_MAGIC)?;
         let err = super::super::read(&legacy).err().unwrap();
         assert!(
-            err.to_string().contains("旧版二进制 Office 格式"),
+            err.to_string().contains("Legacy binary Office format"),
             "{err:#}"
         );
 
         let encrypted = dir.path().join("secret.docx");
         fs::write(&encrypted, OLE2_MAGIC)?;
         let err = super::super::read(&encrypted).err().unwrap();
-        assert!(err.to_string().contains("受密码保护"), "{err:#}");
+        assert!(err.to_string().contains("password-protected"), "{err:#}");
         Ok(())
     }
 

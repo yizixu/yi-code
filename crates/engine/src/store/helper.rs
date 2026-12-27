@@ -13,7 +13,8 @@ impl HelperResult {
     fn file_name(slug: &str) -> Result<String> {
         ensure!(
             slug.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'),
-            "无效的协助会话 ID"
+            "{}",
+            t("Invalid helper chat ID", "无效的协助会话 ID")
         );
         Ok(format!("{slug}.json"))
     }
@@ -22,7 +23,10 @@ impl HelperResult {
         let path = root
             .join("library/helper-results")
             .join(Self::file_name(slug)?);
-        command::read_json(&path).context("无法读取已归档的协助结果")
+        command::read_json(&path).context(t(
+            "Failed to read archived helper result",
+            "无法读取已归档的协助结果",
+        ))
     }
 
     pub fn modified_at(root: &Path, slug: &str) -> Option<chrono::DateTime<chrono::Local>> {
@@ -54,13 +58,17 @@ impl Store {
             return self.save(library);
         }
         let dir = self.dir.join("helper-results");
-        fs::create_dir_all(&dir).context("无法创建协助结果目录")?;
+        fs::create_dir_all(&dir).context(t(
+            "Failed to create helper results directory",
+            "无法创建协助结果目录",
+        ))?;
         let mut written = Vec::new();
         let saved = results
             .iter()
             .try_for_each(|result| -> Result<()> {
                 let name = HelperResult::file_name(&result.slug)?;
-                save_json(&dir, &name, result).context("无法保存协助结果")?;
+                save_json(&dir, &name, result)
+                    .context(t("Failed to save helper result", "无法保存协助结果"))?;
                 written.push(dir.join(name));
                 Ok(())
             })

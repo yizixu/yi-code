@@ -1,5 +1,6 @@
 use crate::command::executable;
 use serde::{Deserialize, Serialize};
+use yi_session::i18n::t;
 use std::{
     env,
     ffi::OsString,
@@ -33,11 +34,11 @@ impl TerminalShell {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Auto => "自动（优先 PowerShell 7）",
+            Self::Auto => t("Auto (prefer PowerShell 7)", "自动（优先 PowerShell 7）"),
             Self::Pwsh => "PowerShell 7",
             Self::Powershell => "Windows PowerShell",
             Self::GitBash => "Git Bash",
-            Self::Cmd => "命令提示符 (CMD)",
+            Self::Cmd => t("Command Prompt (CMD)", "命令提示符 (CMD)"),
             Self::Wsl => "WSL",
         }
     }

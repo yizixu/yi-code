@@ -27,7 +27,7 @@ use yi_engine::{
     schedule_commands, session_archive, session_commands, session_config, session_messages,
     session_settings, store, workspace,
 };
-use yi_session::{agent, attachment, question, schedule};
+use yi_session::{agent, attachment, i18n, question, schedule, tf};
 
 fn main() {
     #[cfg(target_os = "macos")]
@@ -36,19 +36,20 @@ fn main() {
     }
     if let Some(id) = stream::worker::worker_id() {
         if let Err(error) = stream::worker::run(id) {
-            eprintln!("后台终端退出：{error:#}");
+            eprintln!("{}", tf!("Background terminal exited: {error:#}", "后台终端退出：{error:#}"));
             std::process::exit(1);
         }
         return;
     }
     let dir = default_data_dir();
+    i18n::init_from_data_dir(&dir);
     let mut args = std::env::args_os().skip(1);
     let mode = args.next();
     let mode = mode.as_ref().and_then(|arg| arg.to_str());
     if mode == Some("--connect") {
         let id = args.next().map(|id| id.to_string_lossy().into_owned());
         if args.next().is_some() || id.as_ref().is_some_and(|id| id.trim().is_empty()) {
-            eprintln!("用法：yi-code --connect [会话ID]");
+            eprintln!("{}", i18n::t("Usage: yi-code --connect [session-id]", "用法：yi-code --connect [会话ID]"));
             std::process::exit(2);
         }
         ui::session_view::run_connected(dir, id);
@@ -60,7 +61,13 @@ fn main() {
             .and_then(|arg| arg.into_string().ok())
             .filter(|id| !id.trim().is_empty())
         else {
-            eprintln!("请提供会话 ID，例如 yi-code --watch-session chat-...");
+            eprintln!(
+                "{}",
+                i18n::t(
+                    "Please provide a session ID, e.g. yi-code --watch-session chat-...",
+                    "请提供会话 ID，例如 yi-code --watch-session chat-..."
+                )
+            );
             std::process::exit(2);
         };
         ui::session_view::run(dir, id);
@@ -75,7 +82,7 @@ fn main() {
             if tray::try_activate_existing_instance(&dir) {
                 return;
             }
-            eprintln!("启动工作台失败：{error:#}");
+            eprintln!("{}", tf!("Failed to launch workbench: {error:#}", "启动工作台失败：{error:#}"));
             std::process::exit(1);
         }
     };
@@ -104,10 +111,13 @@ fn run_workbench<V: Render + 'static>(
                 ..TitleBar::window_options()
             };
             open_window(options, cx, |window, cx| {
-                window.set_window_title("yi-code · 本地开发工作台");
+                window.set_window_title(i18n::t(
+                    "yi-code · Local Dev Workbench",
+                    "yi-code · 本地开发工作台",
+                ));
                 cx.new(|cx| create(dir, window, cx))
             })
-            .expect("无法打开 GPUI 窗口");
+            .expect("Failed to open GPUI window");
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     tray::shutdown();

@@ -4,6 +4,7 @@
 //! Codex `mcpServer/elicitation/request` (form mode) all map to [`Question`],
 //! and the user's reply comes back as an [`Answer`].
 
+use crate::i18n::t;
 use agent_client_protocol::v1::schema::{
     ElicitationContentValue, ElicitationPropertySchema, ElicitationSchema, MultiSelectItems,
 };
@@ -223,7 +224,7 @@ fn merge_companion_other_fields(fields: &mut Vec<QuestionField>) {
         }) = slots[choice_idx].as_mut()
         {
             let label = if is_other_label(&other_field.label) {
-                "其他".to_owned()
+                t("Other", "其他").to_owned()
             } else {
                 other_field.label
             };
@@ -453,7 +454,7 @@ impl Question {
                         multiple: false,
                         other: flag("isOther").then(|| OtherOption {
                             field_id: None,
-                            label: "其他".to_owned(),
+                            label: t("Other", "其他").to_owned(),
                             description: None,
                             secret: flag("isSecret"),
                             default: String::new(),
@@ -606,7 +607,7 @@ mod tests {
             *other,
             Some(OtherOption {
                 field_id: None,
-                label: "其他".into(),
+                label: "Other".into(),
                 description: None,
                 secret: false,
                 default: String::new(),
@@ -899,7 +900,7 @@ mod tests {
                     ..
                 }),
                 ..
-            } if other_id == "q0_other" && label == "其他"
+            } if other_id == "q0_other" && label == "Other"
         ));
         let q1 = q.fields.iter().find(|f| f.id == "q1").unwrap();
         assert!(matches!(

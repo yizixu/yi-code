@@ -3,6 +3,7 @@ use crate::antigravity;
 use crate::cli::HostContext;
 use crate::{
     command,
+    i18n::t,
     question::{self, Answer, Question},
     store::Conversation,
 };
@@ -62,9 +63,11 @@ impl ChatHost {
             cli.set_capabilities(bot.defaults.skills.clone(), bot.defaults.tools.clone());
             let prompt = bot.prompt.trim();
             if !prompt.is_empty() {
-                cli = cli.with_persona_section(format!(
+                cli = cli.with_persona_section(crate::tf!(
+                    "[Bot Persona]\nCurrent identity: {}\nAlways follow the persona and working guidelines below when responding to the user:\n{}",
                     "[Bot 角色设定]\n当前身份：{}\n请始终遵循以下角色设定与工作准则响应用户：\n{}",
-                    bot.name, prompt
+                    bot.name,
+                    prompt
                 ));
             }
         }
@@ -82,7 +85,10 @@ impl ChatHost {
         match self.memory.prompt_section() {
             Ok(section) => Some(section),
             Err(error) => {
-                let _ = events.try_send(Event::PromptError(format!("读取记忆失败：{error:#}")));
+                let _ = events.try_send(Event::PromptError(crate::tf!(
+                    "Failed to read memory: {error:#}",
+                    "读取记忆失败：{error:#}"
+                )));
                 None
             }
         }
@@ -114,7 +120,7 @@ impl Connection {
                 let result = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
-                    .context("无法启动聊天任务线程")
+                    .context(t("Failed to start chat worker thread", "无法启动聊天任务线程"))
                     .and_then(|runtime| {
                         runtime.block_on(async {
                             tokio::select! {
@@ -157,6 +163,17 @@ impl Connection {
 pub const ANTIGRAVITY_FULL_ACCESS: &str = "full-access";
 pub const COMPACT_TOOL_TITLE: &str = "压缩会话上下文";
 pub const COMPACT_COMPLETED_MESSAGE: &str = "已完成当前会话上下文压缩。";
+
+pub fn compact_tool_title() -> &'static str {
+    t("Compact session context", COMPACT_TOOL_TITLE)
+}
+
+pub fn compact_completed_message() -> &'static str {
+    t(
+        "Session context compaction completed.",
+        COMPACT_COMPLETED_MESSAGE,
+    )
+}
 
 /// Extracts the slash command name (without leading `/`) when `text` starts with a
 /// valid slash command token (such as `/compact`, `/review`, `/skill:foo`), ignoring
@@ -204,7 +221,10 @@ fn augment_antigravity_config_options(options: &mut [SessionConfigOption], skip_
             continue;
         };
         let full_access = SessionConfigSelectOption::new(ANTIGRAVITY_FULL_ACCESS, "Full access")
-            .description("以 --dangerously-skip-permissions 启动，自动跳过所有工具审批");
+            .description(t(
+                "Launch with --dangerously-skip-permissions to automatically skip all tool approvals",
+                "以 --dangerously-skip-permissions 启动，自动跳过所有工具审批",
+            ));
         match &mut select.options {
             SessionConfigSelectOptions::Ungrouped(choices) => {
                 if !choices
@@ -289,10 +309,21 @@ struct PendingPermission {
 }
 
 pub fn resolve_cwd(task: &Conversation, directory: &std::path::Path) -> Result<(PathBuf, PathBuf)> {
-    ensure!(directory.is_dir(), "工作区目录不存在");
+    ensure!(
+        directory.is_dir(),
+        "{}",
+        t("Workspace directory does not exist", "工作区目录不存在")
+    );
     let canonical = directory.canonicalize()?;
     if let Some(saved) = &task.acp {
-        ensure!(canonical == saved.cwd, "已保存会话的工作目录已变化");
+        ensure!(
+            canonical == saved.cwd,
+            "{}",
+            t(
+                "Saved session working directory has changed",
+                "已保存会话的工作目录已变化",
+            )
+        );
     }
     Ok((dunce::simplified(&canonical).to_owned(), canonical))
 }
@@ -375,16 +406,31 @@ async fn connect(
                 (command, None)
             }
             crate::agent::Agent::CodexChat => {
-                anyhow::bail!("Codex 使用 App-Server 协议，不通过 ACP 启动")
+                anyhow::bail!(
+                    "{}",
+                    t(
+                        "Codex uses the App-Server protocol and is not launched via ACP",
+                        "Codex 使用 App-Server 协议，不通过 ACP 启动",
+                    )
+                )
             }
             crate::agent::Agent::PiChat => {
-                anyhow::bail!("Pi 使用 RPC 协议，不通过 ACP 启动")
+                anyhow::bail!(
+                    "{}",
+                    t(
+                        "Pi uses the RPC protocol and is not launched via ACP",
+                        "Pi 使用 RPC 协议，不通过 ACP 启动",
+                    )
+                )
             }
         };
         if let Some(host) = host {
             host.cli.configure(&mut command);
         }
-        let job = crate::command::process_job().context("无法创建 ACP 进程作业")?;
+        let job = crate::command::process_job().context(t(
+            "Failed to create ACP process job",
+            "无法创建 ACP 进程作业",
+        ))?;
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
         let mut child = Command::from(command)
@@ -394,13 +440,23 @@ async fn connect(
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
-            .with_context(|| format!("无法启动 {} ACP", task.agent.name()))?;
+            .with_context(|| {
+                crate::tf!("Failed to start {} ACP", "无法启动 {} ACP", task.agent.name())
+            })?;
         #[cfg(not(feature = "acp-smoke"))]
         drop(_official_guard);
-        crate::command::assign_child_job(&job, &child)
-            .context("无法将 ACP 进程绑定到会话生命周期")?;
-        let stdin = child.stdin.take().context("ACP 缺少标准输入")?;
-        let stdout = child.stdout.take().context("ACP 缺少标准输出")?;
+        crate::command::assign_child_job(&job, &child).context(t(
+            "Failed to bind ACP process to session lifecycle",
+            "无法将 ACP 进程绑定到会话生命周期",
+        ))?;
+        let stdin = child
+            .stdin
+            .take()
+            .context(t("ACP is missing standard input", "ACP 缺少标准输入"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .context(t("ACP is missing standard output", "ACP 缺少标准输出"))?;
         let stderr_tail = Arc::new(Mutex::new(VecDeque::<String>::with_capacity(24)));
         let stderr_handle = child.stderr.take().map(|stream| {
             let tail = stderr_tail.clone();
@@ -595,15 +651,23 @@ async fn connect(
                         let summary = format_stderr_summary(&stderr_tail);
                         return Ok(Err(protocol_error_with_stderr(
                             agent,
-                            "初始化",
+                            t("initialization", "初始化"),
                             &error,
                             summary.as_deref(),
                         )));
                     }
-                    Err(_) => return Ok(Err(anyhow::anyhow!("等待 ACP 初始化超时"))),
+                    Err(_) => {
+                        return Ok(Err(anyhow::anyhow!(
+                            "{}",
+                            t("Timed out waiting for ACP initialization", "等待 ACP 初始化超时")
+                        )));
+                    }
                 };
                 if init.protocol_version != ProtocolVersion::V1 {
-                    return Ok(Err(anyhow::anyhow!("ACP 协议版本不受支持")));
+                    return Ok(Err(anyhow::anyhow!(
+                        "{}",
+                        t("Unsupported ACP protocol version", "ACP 协议版本不受支持")
+                    )));
                 }
                 let use_steering_extension = supports_steering_extension(&init);
                 let caps = init.agent_capabilities;
@@ -617,9 +681,9 @@ async fn connect(
                 // Loading a session may stream its history before the runtime acknowledges it.
                 let restored = load_id.is_some();
                 let (operation, deadline) = if restored {
-                    ("恢复会话", Duration::from_secs(120))
+                    (t("session restore", "恢复会话"), Duration::from_secs(120))
                 } else {
-                    ("创建会话", Duration::from_secs(30))
+                    (t("session creation", "创建会话"), Duration::from_secs(30))
                 };
                 let opened = timeout(deadline, async {
                     let mut servers = Vec::new();
@@ -634,21 +698,31 @@ async fn connect(
                         let config = match restore {
                             Restore::Load => {
                                 wire.send_request(LoadSessionRequest::new(saved_id.clone(), &cwd).mcp_servers(servers))
-                                    .block_task().await.map_err(|error| protocol_error(agent, "加载会话", &error))?.config_options
+                                    .block_task().await.map_err(|error| protocol_error(agent, t("session loading", "加载会话"), &error))?.config_options
                             }
                             Restore::Resume => {
                                 wire.send_request(ResumeSessionRequest::new(saved_id.clone(), &cwd).mcp_servers(servers))
-                                    .block_task().await.map_err(|error| protocol_error(agent, "续接会话", &error))?.config_options
+                                    .block_task().await.map_err(|error| protocol_error(agent, t("session resume", "续接会话"), &error))?.config_options
                             }
-                            Restore::Unavailable => anyhow::bail!("当前运行时未声明恢复能力，原会话已保留"),
+                            Restore::Unavailable => anyhow::bail!(
+                                "{}",
+                                t(
+                                    "The current runtime does not declare restore support; original session preserved",
+                                    "当前运行时未声明恢复能力，原会话已保留",
+                                )
+                            ),
                         };
                         (saved_id, config)
                     } else {
                         let response = wire.send_request(NewSessionRequest::new(&cwd).mcp_servers(servers))
-                            .block_task().await.map_err(|error| protocol_error(agent, "创建会话", &error))?;
+                            .block_task().await.map_err(|error| protocol_error(agent, t("session creation", "创建会话"), &error))?;
                         (response.session_id, response.config_options)
                     };
-                    ensure!(!id.0.is_empty(), "运行时未返回有效会话标识");
+                    ensure!(
+                        !id.0.is_empty(),
+                        "{}",
+                        t("Runtime did not return a valid session ID", "运行时未返回有效会话标识")
+                    );
                     let mut guard = route.lock().unwrap();
                     guard.id = Some(id.clone());
                     guard.suppress_notifications = false;
@@ -657,7 +731,15 @@ async fn connect(
                 let (id, mut config) = match opened {
                     Ok(Ok(opened)) => opened,
                     Ok(Err(error)) => return Ok(Err(error)),
-                    Err(_) => return Ok(Err(anyhow::anyhow!("等待 ACP {operation}超时"))),
+                    Err(_) => {
+                        return Ok(Err(anyhow::anyhow!(
+                            "{}",
+                            crate::tf!(
+                                "Timed out waiting for ACP {operation}",
+                                "等待 ACP {operation}超时"
+                            )
+                        )));
+                    }
                 };
 
                 if restarting {
@@ -705,11 +787,19 @@ async fn connect(
                         {
                             Ok(Ok(reply)) => reply,
                             Ok(Err(error)) => {
-                                return Ok(Err(protocol_error(agent, "切换权限模式", &error)));
+                                return Ok(Err(protocol_error(
+                                    agent,
+                                    t("permission mode switch", "切换权限模式"),
+                                    &error,
+                                )));
                             }
                             Err(_) => {
                                 return Ok(Err(anyhow::anyhow!(
-                                    "切换权限模式超时，请重新连接以核对当前设置"
+                                    "{}",
+                                    t(
+                                        "Timed out switching permission mode; reconnect to verify current settings",
+                                        "切换权限模式超时，请重新连接以核对当前设置",
+                                    )
                                 )));
                             }
                         };
@@ -782,7 +872,7 @@ async fn connect(
                 loop {
                     let input = tokio::select! {
                         biased;
-                        _ = wire.incoming_closed() => return Ok(Err(anyhow::anyhow!("ACP 已断开连接"))),
+                        _ = wire.incoming_closed() => return Ok(Err(anyhow::anyhow!("{}", t("ACP disconnected", "ACP 已断开连接")))),
                         input = commands.recv() => input,
                     };
                     match input {
@@ -806,9 +896,9 @@ async fn connect(
                                 }
                             }
                             let operation = if category == SessionConfigOptionCategory::Mode {
-                                "切换权限模式"
+                                t("permission mode switch", "切换权限模式")
                             } else {
-                                "切换模型"
+                                t("model switch", "切换模型")
                             };
                             let request = SetSessionConfigOptionRequest::new(
                                 id.clone(),
@@ -816,11 +906,23 @@ async fn connect(
                                 value.clone(),
                             );
                             let result = tokio::select! {
-                                _ = wire.incoming_closed() => return Ok(Err(anyhow::anyhow!("{operation}时 ACP 已断开"))),
+                                _ = wire.incoming_closed() => return Ok(Err(anyhow::anyhow!(
+                                    "{}",
+                                    crate::tf!(
+                                        "ACP disconnected during {operation}",
+                                        "{operation}时 ACP 已断开"
+                                    )
+                                ))),
                                 result = timeout(Duration::from_secs(30), wire.send_request(request).block_task()) => result,
                             };
                             let Ok(reply) = result else {
-                                return Ok(Err(anyhow::anyhow!("{operation}超时，请重新连接以核对当前设置")));
+                                return Ok(Err(anyhow::anyhow!(
+                                    "{}",
+                                    crate::tf!(
+                                        "Timed out during {operation}; reconnect to verify current settings",
+                                        "{operation}超时，请重新连接以核对当前设置"
+                                    )
+                                )));
                             };
                             let config = match reply {
                                 Ok(mut r) => {
@@ -861,7 +963,10 @@ async fn connect(
                                     model_val,
                                 );
                                 let applied = tokio::select! {
-                                    _ = wire.incoming_closed() => return Ok(Err(anyhow::anyhow!("切换模型时 ACP 已断开"))),
+                                    _ = wire.incoming_closed() => return Ok(Err(anyhow::anyhow!(
+                                        "{}",
+                                        t("ACP disconnected during model switch", "切换模型时 ACP 已断开")
+                                    ))),
                                     result = timeout(Duration::from_secs(15), wire.send_request(req).block_task()) => result,
                                 };
                                 if let Ok(Ok(mut r)) = applied {
@@ -908,7 +1013,10 @@ async fn connect(
                             }
                         }
                         Ok(Input::Steer { entry, .. }) => {
-                            let _ = events.try_send(Event::SteerResult(entry, Err("本轮已结束".into())));
+                            let _ = events.try_send(Event::SteerResult(
+                                entry,
+                                Err(t("Turn has already ended", "本轮已结束").into()),
+                            ));
                         }
                         Err(_) => return Ok(Ok(SessionExit::Done)),
                         _ => {}
@@ -930,7 +1038,7 @@ async fn connect(
                     if let Some(detail) = detail {
                         let base = format!("{err:#}");
                         if !base.contains(&detail) {
-                            anyhow::bail!("{base}（{detail}）");
+                            anyhow::bail!("{}", crate::tf!("{base} ({detail})", "{base}（{detail}）"));
                         }
                     }
                     return Err(err);
@@ -946,7 +1054,7 @@ async fn connect(
                     let summary = format_exit_and_stderr(exit_status, &stderr_tail);
                     return Err(protocol_error_with_stderr(
                         agent,
-                        "连接",
+                        t("connection", "连接"),
                         &error,
                         summary.as_deref(),
                     ));
@@ -958,8 +1066,22 @@ async fn connect(
                 }
                 let detail = format_exit_and_stderr(status, &stderr_tail);
                 match detail {
-                    Some(detail) => anyhow::bail!("{} ACP 进程已退出（{detail}）", agent.name()),
-                    None => anyhow::bail!("{} ACP 进程已退出，连接已断开", agent.name()),
+                    Some(detail) => anyhow::bail!(
+                        "{}",
+                        crate::tf!(
+                            "{} ACP process exited ({detail})",
+                            "{} ACP 进程已退出（{detail}）",
+                            agent.name()
+                        )
+                    ),
+                    None => anyhow::bail!(
+                        "{}",
+                        crate::tf!(
+                            "{} ACP process exited and disconnected",
+                            "{} ACP 进程已退出，连接已断开",
+                            agent.name()
+                        )
+                    ),
                 }
             }
         };
@@ -1069,8 +1191,14 @@ fn interpret_steering_response(
                         .map(str::trim)
                         .filter(|r| !r.is_empty());
                     match reason {
-                        Some("noRunningTurn") | None => Err("本轮已结束".into()),
-                        Some(reason) => Err(format!("{} 当前无法插话（{reason}）", agent.name())),
+                        Some("noRunningTurn") | None => {
+                            Err(t("Turn has already ended", "本轮已结束").into())
+                        }
+                        Some(reason) => Err(crate::tf!(
+                            "{} cannot steer right now ({reason})",
+                            "{} 当前无法插话（{reason}）",
+                            agent.name()
+                        )),
                     }
                 }
                 Some("failed") => {
@@ -1080,14 +1208,26 @@ fn interpret_steering_response(
                         .map(str::trim)
                         .filter(|r| !r.is_empty());
                     match reason {
-                        Some(reason) => Err(format!("{} 插话失败：{reason}", agent.name())),
-                        None => Err(format!("{} 插话失败", agent.name())),
+                        Some(reason) => Err(crate::tf!(
+                            "{} steering failed: {reason}",
+                            "{} 插话失败：{reason}",
+                            agent.name()
+                        )),
+                        None => Err(crate::tf!(
+                            "{} steering failed",
+                            "{} 插话失败",
+                            agent.name()
+                        )),
                     }
                 }
-                Some(other) => Err(format!("{} 未确认插话（{other}）", agent.name())),
+                Some(other) => Err(crate::tf!(
+                    "{} did not confirm steering ({other})",
+                    "{} 未确认插话（{other}）",
+                    agent.name()
+                )),
             }
         }
-        Err(error) => Err(protocol_error(agent, "插话", &error).to_string()),
+        Err(error) => Err(protocol_error(agent, t("steering", "插话"), &error).to_string()),
     }
 }
 
@@ -1144,9 +1284,11 @@ async fn prompt(
             Some((entry, result)) = replies.next() => {
                 if let Some(entry) = entry {
                     let reported = match &result {
-                        Ok(reply) if reply.stop_reason == StopReason::Cancelled => Err("本轮已取消".into()),
+                        Ok(reply) if reply.stop_reason == StopReason::Cancelled => {
+                            Err(t("Turn was cancelled", "本轮已取消").into())
+                        }
                         Ok(_) => Ok(()),
-                        Err(e) => Err(protocol_error(agent, "插话", e).to_string()),
+                        Err(e) => Err(protocol_error(agent, t("steering", "插话"), e).to_string()),
                     };
                     let _ = events.try_send(Event::SteerResult(entry, reported));
                 }
@@ -1157,14 +1299,26 @@ async fn prompt(
                     newest = Some((order, result));
                 }
             }
-            _ = wire.incoming_closed() => anyhow::bail!("ACP 在回复期间断开，可能已有工作树变更"),
+            _ = wire.incoming_closed() => anyhow::bail!(
+                "{}",
+                t(
+                    "ACP disconnected during reply; the worktree may have partial changes",
+                    "ACP 在回复期间断开，可能已有工作树变更",
+                )
+            ),
             _ = async {
                 if let Some(deadline) = cancel_deadline {
                     tokio::time::sleep_until(deadline).await;
                 } else {
                     std::future::pending::<()>().await;
                 }
-            } => anyhow::bail!("运行时未确认取消，已关闭 ACP 连接"),
+            } => anyhow::bail!(
+                "{}",
+                t(
+                    "Runtime did not confirm cancellation; closed ACP connection",
+                    "运行时未确认取消，已关闭 ACP 连接",
+                )
+            ),
             input = commands.recv() => match input {
                 Ok(Input::Steer { entry, text, attachments }) => {
                     let waiting = {
@@ -1172,7 +1326,14 @@ async fn prompt(
                         !route.pending.is_empty() || !route.questions.is_empty()
                     };
                     if cancel_deadline.is_some() || waiting {
-                        let _ = events.try_send(Event::SteerResult(entry, Err("请先处理当前请求或等待取消完成".into())));
+                        let _ = events.try_send(Event::SteerResult(
+                            entry,
+                            Err(t(
+                                "Please resolve the current request or wait for cancellation to finish first",
+                                "请先处理当前请求或等待取消完成",
+                            )
+                            .into()),
+                        ));
                     } else if use_steering_extension {
                         pending_steers.insert(entry);
                         steers.push(steer_request(entry, text, attachments));
@@ -1182,7 +1343,8 @@ async fn prompt(
                     } else {
                         let _ = events.try_send(Event::SteerResult(
                             entry,
-                            Err(format!(
+                            Err(crate::tf!(
+                                "{} does not support steering during a reply; please queue your message instead",
                                 "{} 当前不支持在回复期间直接插话，请改用排队发送",
                                 agent.name()
                             )),
@@ -1192,7 +1354,7 @@ async fn prompt(
                 Ok(Input::Cancel) if cancel_deadline.is_none() => {
                     end_turn(route);
                     wire.send_notification(CancelNotification::new(id.clone()))
-                        .map_err(|error| protocol_error(agent, "取消", &error))?;
+                        .map_err(|error| protocol_error(agent, t("cancellation", "取消"), &error))?;
                     cancel_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(5));
                 }
                 Ok(Input::Decide(token, choice)) => {
@@ -1228,19 +1390,27 @@ async fn prompt(
         }
     }
     for entry in pending_steers {
-        let _ = events.try_send(Event::SteerResult(entry, Err("本轮已结束".into())));
+        let _ = events.try_send(Event::SteerResult(
+            entry,
+            Err(t("Turn has already ended", "本轮已结束").into()),
+        ));
     }
     end_turn(route);
-    let (_, result) = newest.context("ACP 未返回本轮结果")?;
+    let (_, result) = newest.context(t(
+        "ACP did not return a turn result",
+        "ACP 未返回本轮结果",
+    ))?;
     let event = match result {
         Ok(result) => Event::End(result.stop_reason),
         Err(error)
             if sdk::is_incoming_transport_closed(&error)
                 || sdk::is_connection_terminated(&error) =>
         {
-            return Err(protocol_error(agent, "发送消息", &error));
+            return Err(protocol_error(agent, t("message send", "发送消息"), &error));
         }
-        Err(error) => Event::PromptError(protocol_error(agent, "发送消息", &error).to_string()),
+        Err(error) => {
+            Event::PromptError(protocol_error(agent, t("message send", "发送消息"), &error).to_string())
+        }
     };
     let _ = events.try_send(event);
     Ok(())
@@ -1280,10 +1450,14 @@ fn format_stderr_summary(tail: &Mutex<VecDeque<String>>) -> Option<String> {
 fn format_exit_status(status: std::process::ExitStatus) -> String {
     match status.code() {
         Some(code) if !(0..0x10000).contains(&code) => {
-            format!("退出码 {code} / 0x{:08X}", code as u32)
+            crate::tf!(
+                "exit code {code} / 0x{:08X}",
+                "退出码 {code} / 0x{:08X}",
+                code as u32
+            )
         }
-        Some(code) => format!("退出码 {code}"),
-        None => "进程异常终止".to_owned(),
+        Some(code) => crate::tf!("exit code {code}", "退出码 {code}"),
+        None => t("process terminated abnormally", "进程异常终止").to_owned(),
     }
 }
 
@@ -1294,7 +1468,7 @@ fn format_exit_and_stderr(
     let exit_str = status.map(format_exit_status);
     let stderr_str = format_stderr_summary(tail);
     match (exit_str, stderr_str) {
-        (Some(exit), Some(stderr)) => Some(format!("{exit}；{stderr}")),
+        (Some(exit), Some(stderr)) => Some(crate::tf!("{exit}; {stderr}", "{exit}；{stderr}")),
         (Some(exit), None) => Some(exit),
         (None, Some(stderr)) => Some(stderr),
         (None, None) => None,
@@ -1334,31 +1508,46 @@ fn protocol_error_with_stderr(
     let code = i32::from(error.code);
     if code == -32000 {
         let message = match agent {
-            crate::agent::Agent::AntigravityChat => {
-                "Antigravity 需要登录。请点击「立即登录」完成浏览器认证后重试。"
-            }
-            crate::agent::Agent::CodeBuddyChat => {
-                "CodeBuddy 登录已过期或尚未登录。请点击「立即登录」并在终端输入 /login 完成认证后重试。"
-            }
-            crate::agent::Agent::OpenCodeChat => {
-                "OpenCode 尚未完成模型认证。请点击「立即登录」在终端完成配置后重试。"
-            }
-            crate::agent::Agent::CodexChat => "Codex 需要登录。请点击「立即登录」完成认证后重试。",
-            crate::agent::Agent::PiChat => {
-                "Pi 尚未完成模型认证。请点击「立即登录」并在终端输入 /login 完成配置后重试。"
-            }
+            crate::agent::Agent::AntigravityChat => t(
+                "Antigravity requires sign-in. Click \"Sign in now\" to complete browser authentication and try again.",
+                "Antigravity 需要登录。请点击「立即登录」完成浏览器认证后重试。",
+            ),
+            crate::agent::Agent::CodeBuddyChat => t(
+                "CodeBuddy sign-in has expired or is missing. Click \"Sign in now\" and run /login in the terminal to authenticate, then try again.",
+                "CodeBuddy 登录已过期或尚未登录。请点击「立即登录」并在终端输入 /login 完成认证后重试。",
+            ),
+            crate::agent::Agent::OpenCodeChat => t(
+                "OpenCode model authentication is incomplete. Click \"Sign in now\" to finish setup in the terminal and try again.",
+                "OpenCode 尚未完成模型认证。请点击「立即登录」在终端完成配置后重试。",
+            ),
+            crate::agent::Agent::CodexChat => t(
+                "Codex requires sign-in. Click \"Sign in now\" to authenticate and try again.",
+                "Codex 需要登录。请点击「立即登录」完成认证后重试。",
+            ),
+            crate::agent::Agent::PiChat => t(
+                "Pi model authentication is incomplete. Click \"Sign in now\" and run /login in the terminal to finish setup, then try again.",
+                "Pi 尚未完成模型认证。请点击「立即登录」并在终端输入 /login 完成配置后重试。",
+            ),
         };
         return anyhow::anyhow!("{message}");
     }
     if sdk::is_incoming_transport_closed(error) || sdk::is_connection_terminated(error) {
         return match stderr_summary {
             Some(detail) => anyhow::anyhow!(
-                "{} {operation}失败：进程连接意外中断（{detail}）",
-                agent.name()
+                "{}",
+                crate::tf!(
+                    "{} {operation} failed: process connection closed unexpectedly ({detail})",
+                    "{} {operation}失败：进程连接意外中断（{detail}）",
+                    agent.name()
+                )
             ),
             None => anyhow::anyhow!(
-                "{} {operation}失败：进程在响应前提前退出或关闭连接（错误码 {code}）",
-                agent.name()
+                "{}",
+                crate::tf!(
+                    "{} {operation} failed: process exited or closed connection before responding (code {code})",
+                    "{} {operation}失败：进程在响应前提前退出或关闭连接（错误码 {code}）",
+                    agent.name()
+                )
             ),
         };
     }
@@ -1372,22 +1561,41 @@ fn protocol_error_with_stderr(
         (Some(msg), Some(detail)) => {
             let clipped: String = msg.chars().take(180).collect();
             anyhow::anyhow!(
-                "{} {operation}失败（错误码 {code}）：{clipped}（{detail}）",
-                agent.name()
+                "{}",
+                crate::tf!(
+                    "{} {operation} failed (code {code}): {clipped} ({detail})",
+                    "{} {operation}失败（错误码 {code}）：{clipped}（{detail}）",
+                    agent.name()
+                )
             )
         }
         (Some(msg), None) => {
             let clipped: String = msg.chars().take(200).collect();
             anyhow::anyhow!(
-                "{} {operation}失败（错误码 {code}）：{clipped}",
-                agent.name()
+                "{}",
+                crate::tf!(
+                    "{} {operation} failed (code {code}): {clipped}",
+                    "{} {operation}失败（错误码 {code}）：{clipped}",
+                    agent.name()
+                )
             )
         }
         (None, Some(detail)) => anyhow::anyhow!(
-            "{} {operation}失败（错误码 {code}）：{detail}",
-            agent.name()
+            "{}",
+            crate::tf!(
+                "{} {operation} failed (code {code}): {detail}",
+                "{} {operation}失败（错误码 {code}）：{detail}",
+                agent.name()
+            )
         ),
-        (None, None) => anyhow::anyhow!("{} {operation}失败（错误码 {code}）", agent.name()),
+        (None, None) => anyhow::anyhow!(
+            "{}",
+            crate::tf!(
+                "{} {operation} failed (code {code})",
+                "{} {operation}失败（错误码 {code}）",
+                agent.name()
+            )
+        ),
     }
 }
 
@@ -1574,7 +1782,7 @@ mod tests {
                     "reason": "noRunningTurn"
                 }))
             ),
-            Err("本轮已结束".into())
+            Err("Turn has already ended".into())
         );
         assert_eq!(
             interpret_steering_response(
@@ -1584,7 +1792,7 @@ mod tests {
                     "reason": "queue full"
                 }))
             ),
-            Err("OpenCode 插话失败：queue full".into())
+            Err("OpenCode steering failed: queue full".into())
         );
         let rpc_err =
             interpret_steering_response(agent, Err(sdk::Error::internal_error().data("boom")));

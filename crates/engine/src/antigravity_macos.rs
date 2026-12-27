@@ -1,4 +1,5 @@
 use crate::command;
+use crate::i18n::t;
 use anyhow::{Context, Result, ensure};
 use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, process::Command};
 
@@ -13,7 +14,10 @@ pub struct Installed {
 
 fn target() -> Result<PathBuf> {
     Ok(std::env::home_dir()
-        .context("无法定位用户主目录")?
+        .context(t(
+            "Failed to locate user home directory",
+            "无法定位用户主目录",
+        ))?
         .join(".local/bin/agy"))
 }
 
@@ -43,7 +47,11 @@ fn deploy(replace: bool) -> Result<()> {
     let binary = stage.path().join("antigravity");
     ensure!(
         binary.symlink_metadata()?.is_file(),
-        "Antigravity CLI 安装包缺少可执行文件"
+        "{}",
+        t(
+            "Antigravity CLI installer package is missing the executable",
+            "Antigravity CLI 安装包缺少可执行文件",
+        )
     );
     command::run(
         Command::new("/usr/bin/codesign")
@@ -56,7 +64,10 @@ fn deploy(replace: bool) -> Result<()> {
         None,
         &[0],
     )
-    .context("Antigravity CLI 的 Google 签名验证失败")?;
+    .context(t(
+        "Failed to verify Google signature for Antigravity CLI",
+        "Antigravity CLI 的 Google 签名验证失败",
+    ))?;
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o755))?;
     command::run(Command::new(&binary).arg("--version"), None, &[0])?;
     if replace {
@@ -68,17 +79,38 @@ fn deploy(replace: bool) -> Result<()> {
 }
 
 pub fn install() -> Result<()> {
-    ensure!(installed().is_err(), "已安装 Antigravity CLI");
+    ensure!(
+        installed().is_err(),
+        "{}",
+        t("Antigravity CLI is already installed", "已安装 Antigravity CLI")
+    );
     deploy(false)
 }
 
 pub fn update() -> Result<()> {
-    ensure!(installed()?.managed, "请通过原安装渠道更新 Antigravity CLI");
+    ensure!(
+        installed()?.managed,
+        "{}",
+        t(
+            "Please update Antigravity CLI through its original installation channel",
+            "请通过原安装渠道更新 Antigravity CLI",
+        )
+    );
     deploy(true)
 }
 
 pub fn uninstall() -> Result<()> {
     let cli = installed()?;
-    ensure!(cli.managed, "请通过原安装渠道卸载 Antigravity CLI");
-    fs::remove_file(cli.path).context("无法卸载 Antigravity CLI")
+    ensure!(
+        cli.managed,
+        "{}",
+        t(
+            "Please uninstall Antigravity CLI through its original installation channel",
+            "请通过原安装渠道卸载 Antigravity CLI",
+        )
+    );
+    fs::remove_file(cli.path).context(t(
+        "Failed to uninstall Antigravity CLI",
+        "无法卸载 Antigravity CLI",
+    ))
 }

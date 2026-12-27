@@ -33,17 +33,51 @@ fn status_accent_color(status: SessionStatus, surfaces: &Surfaces, cx: &App) -> 
     }
 }
 
+const SIDE_CHAT_SWITCHER_MENU_MIN_WIDTH: f32 = 220.;
+const SIDE_CHAT_SWITCHER_MENU_MAX_WIDTH: f32 = 300.;
+
+fn side_chat_switcher_menu_width(panel_width: f32) -> Pixels {
+    px((panel_width - 24.).clamp(
+        SIDE_CHAT_SWITCHER_MENU_MIN_WIDTH,
+        SIDE_CHAT_SWITCHER_MENU_MAX_WIDTH,
+    ))
+}
+
+fn status_dot_color(status: SessionStatus, surfaces: &Surfaces, cx: &App) -> Hsla {
+    match status {
+        SessionStatus::Approval | SessionStatus::Question => surfaces.warning,
+        SessionStatus::Failed => surfaces.negative,
+        SessionStatus::Running | SessionStatus::Connecting => cx.theme().ring,
+        SessionStatus::Queued => surfaces.info,
+        SessionStatus::Unread => surfaces.positive_badge_fg,
+        SessionStatus::Ready => surfaces.positive,
+        SessionStatus::Offline => surfaces.mut_fg.opacity(0.55),
+    }
+}
+
+fn status_dot_has_halo(status: SessionStatus) -> bool {
+    matches!(
+        status,
+        SessionStatus::Approval
+            | SessionStatus::Question
+            | SessionStatus::Failed
+            | SessionStatus::Running
+            | SessionStatus::Connecting
+            | SessionStatus::Unread
+    )
+}
+
 fn status_short_label(status: SessionStatus) -> &'static str {
     match status {
-        SessionStatus::Approval => "待审批",
-        SessionStatus::Question => "待回答",
-        SessionStatus::Failed => "出错",
-        SessionStatus::Running => "运行中",
-        SessionStatus::Connecting => "连接中",
-        SessionStatus::Queued => "排队中",
-        SessionStatus::Unread => "有结果",
-        SessionStatus::Ready => "空闲",
-        SessionStatus::Offline => "未连接",
+        SessionStatus::Approval => t("Pending Approval", "待审批"),
+        SessionStatus::Question => t("Needs Input", "待回答"),
+        SessionStatus::Failed => t("Failed", "出错"),
+        SessionStatus::Running => t("Running", "运行中"),
+        SessionStatus::Connecting => t("Connecting", "连接中"),
+        SessionStatus::Queued => t("Queued", "排队中"),
+        SessionStatus::Unread => t("Unread", "有结果"),
+        SessionStatus::Ready => t("Idle", "空闲"),
+        SessionStatus::Offline => t("Disconnected", "未连接"),
     }
 }
 
@@ -89,12 +123,13 @@ pub(super) fn selection_session_title(selected: &str) -> String {
     let compact: String = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
     let trimmed = compact.trim();
     if trimmed.is_empty() {
-        return "协作提问".to_owned();
+        return t("Collaboration Question", "协作提问").to_owned();
     }
     if trimmed.chars().count() > 24 {
-        format!("提问 · {}…", trimmed.chars().take(24).collect::<String>())
+        let prefix = trimmed.chars().take(24).collect::<String>();
+        tf!("Ask · {prefix}…", "提问 · {prefix}…")
     } else {
-        format!("提问 · {trimmed}")
+        tf!("Ask · {trimmed}", "提问 · {trimmed}")
     }
 }
 
@@ -168,24 +203,28 @@ impl Workspace {
                 let ws = weak.clone();
                 let sel = selected.clone();
                 menu = menu.item(
-                    PopupMenuItem::new(format!("带入当前协作提问 · {}", short(&active_name, 14)))
-                        .icon(Asset::Network)
-                        .on_click(move |_, w, cx| {
-                            let _ = ws.update(cx, |s, cx| {
-                                s.send_selection_to_side_chat(
-                                    Some(active_slug.clone()),
-                                    sel.clone(),
-                                    w,
-                                    cx,
-                                );
-                            });
-                        }),
+                    PopupMenuItem::new(tf!(
+                        "Ask in current collaboration · {}",
+                        "带入当前协作提问 · {}",
+                        short(&active_name, 14)
+                    ))
+                    .icon(Asset::Network)
+                    .on_click(move |_, w, cx| {
+                        let _ = ws.update(cx, |s, cx| {
+                            s.send_selection_to_side_chat(
+                                Some(active_slug.clone()),
+                                sel.clone(),
+                                w,
+                                cx,
+                            );
+                        });
+                    }),
                 );
                 if can_create {
                     let ws = weak.clone();
                     let sel = selected.clone();
                     menu = menu.item(
-                        PopupMenuItem::new("新建协作提问")
+                        PopupMenuItem::new(t("New Collaboration Question", "新建协作提问"))
                             .icon(Asset::Plus)
                             .on_click(move |_, w, cx| {
                                 let _ = ws.update(cx, |s, cx| {
@@ -199,9 +238,9 @@ impl Workspace {
                     let ws = weak.clone();
                     let sel = selected.clone();
                     let label = if other_sides.is_empty() {
-                        "带入协作提问"
+                        t("Ask in Collaboration", "带入协作提问")
                     } else {
-                        "新建协作提问"
+                        t("New Collaboration Question", "新建协作提问")
                     };
                     menu = menu.item(PopupMenuItem::new(label).icon(Asset::Network).on_click(
                         move |_, w, cx| {
@@ -215,30 +254,33 @@ impl Workspace {
                     let ws = weak.clone();
                     let sel = selected.clone();
                     menu = menu.item(
-                        PopupMenuItem::new(format!("带入「{}」提问", short(&name, 14)))
-                            .icon(Asset::MessageSquare)
-                            .on_click(move |_, w, cx| {
-                                let _ = ws.update(cx, |s, cx| {
-                                    s.send_selection_to_side_chat(
-                                        Some(slug.clone()),
-                                        sel.clone(),
-                                        w,
-                                        cx,
-                                    );
-                                });
-                            }),
+                        PopupMenuItem::new(tf!(
+                            "Ask in \"{}\"",
+                            "带入「{}」提问",
+                            short(&name, 14)
+                        ))
+                        .icon(Asset::MessageSquare)
+                        .on_click(move |_, w, cx| {
+                            let _ = ws.update(cx, |s, cx| {
+                                s.send_selection_to_side_chat(
+                                    Some(slug.clone()),
+                                    sel.clone(),
+                                    w,
+                                    cx,
+                                );
+                            });
+                        }),
                     );
                 }
             }
             let copy_text = selected.clone();
-            menu.separator()
-                .item(
-                    PopupMenuItem::new("复制")
-                        .icon(Asset::Copy)
-                        .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
-                        }),
-                )
+            menu.separator().item(
+                PopupMenuItem::new(t("Copy", "复制"))
+                    .icon(Asset::Copy)
+                    .on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+                    }),
+            )
         });
     }
 
@@ -276,7 +318,10 @@ impl Workspace {
         let Some(workspace_id) = self.view.library.workspace().map(|ws| ws.id.clone()) else {
             self.push_notice(
                 notices::NoticeLevel::Error,
-                "请先打开一个工作区再发起协作提问。",
+                t(
+                    "Open a workspace before starting a collaboration question.",
+                    "请先打开一个工作区再发起协作提问。",
+                ),
                 cx,
             );
             return;
@@ -294,7 +339,10 @@ impl Workspace {
         else {
             self.push_notice(
                 notices::NoticeLevel::Error,
-                "请在设置中启用可用的供应商。",
+                t(
+                    "Enable an available provider in Settings.",
+                    "请在设置中启用可用的供应商。",
+                ),
                 cx,
             );
             return;
@@ -426,27 +474,28 @@ impl Workspace {
             None
         };
 
-        let switcher_items: Vec<(String, String, &'static str, bool)> = siblings
+        let switcher_items: Vec<(String, String, SessionStatus, bool)> = siblings
             .iter()
             .map(|s| {
                 let st = self.chats.session_status(s);
-                (
-                    s.slug.clone(),
-                    s.name.clone(),
-                    status_short_label(st),
-                    s.slug == session.slug,
-                )
+                (s.slug.clone(), s.name.clone(), st, s.slug == session.slug)
             })
             .collect();
         let sibling_count = switcher_items.len();
+        let switcher_menu_width = side_chat_switcher_menu_width(width);
+        let switcher_item_content_width = switcher_menu_width - px(44.);
+        let frosted_glass = self.settings.appearance.frosted_glass;
 
         let switcher_tip = {
             let mut tip = name.clone();
             if let Some(parent) = origin {
-                tip.push_str(&format!("\n来自 {}", parent.name));
+                tip.push_str(&tf!("\nFrom {}", "\n来自 {}", parent.name));
             }
             if sibling_count > 1 {
-                tip.push_str(&format!("\n点击切换其他协作会话（共 {sibling_count} 个）"));
+                tip.push_str(&tf!(
+                    "\nClick to switch collaboration sessions ({sibling_count} total)",
+                    "\n点击切换其他协作会话（共 {sibling_count} 个）"
+                ));
             }
             tip
         };
@@ -459,7 +508,10 @@ impl Workspace {
             .rounded(px(8.))
             .disabled(busy)
             .tooltip(switcher_tip)
-            .accessibility_label(format!("切换协作会话 · {name}"))
+            .accessibility_label(tf!(
+                "Switch collaboration session · {name}",
+                "切换协作会话 · {name}"
+            ))
             .child(
                 row()
                     .min_w_0()
@@ -487,23 +539,64 @@ impl Workspace {
                     ),
             )
             .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
-                menu = menu.scrollable(true).max_h(px(280.));
+                menu = menu
+                    .min_w(switcher_menu_width)
+                    .max_w(switcher_menu_width)
+                    .scrollable(true)
+                    .max_h(px(280.));
                 for (item_slug, item_name, item_status, is_current) in
                     switcher_items.iter().cloned()
                 {
                     let weak = weak_switch.clone();
-                    let label = format!("{item_name}  ·  {item_status}");
-                    menu = menu.item(PopupMenuItem::new(label).checked(is_current).on_click(
-                        move |_, w, cx| {
+                    let click_slug = item_slug.clone();
+                    let status_label = status_short_label(item_status);
+                    let aria_label = SharedString::from(format!("{item_name} · {status_label}"));
+                    let tooltip_label = aria_label.clone();
+                    let element_id =
+                        SharedString::from(format!("side-chat-switcher-item-{item_slug}"));
+                    menu = menu.item(
+                        PopupMenuItem::element(move |_, cx| {
+                            let surfaces = Surfaces::for_mode(frosted_glass, cx);
+                            let dot_color = status_dot_color(item_status, &surfaces, cx);
+                            let has_halo = status_dot_has_halo(item_status);
+                            let tip = tooltip_label.clone();
+                            row()
+                                .id(element_id.clone())
+                                .role(Role::Label)
+                                .aria_label(aria_label.clone())
+                                .aria_value(aria_label.clone())
+                                .w(switcher_item_content_width)
+                                .min_w_0()
+                                .gap_2()
+                                .items_center()
+                                .justify_between()
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(tip.clone()).build(window, cx)
+                                })
+                                .child(div().flex_1().min_w_0().truncate().child(item_name.clone()))
+                                .child(
+                                    div()
+                                        .size(px(11.))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded_full()
+                                        .when(has_halo, |d| d.bg(dot_color.opacity(0.22)))
+                                        .child(div().size(px(7.)).rounded_full().bg(dot_color)),
+                                )
+                        })
+                        .checked(is_current)
+                        .on_click(move |_, w, cx| {
                             let _ = weak.update(cx, |s, cx| {
-                                s.open_side_chat_session(&item_slug, false, w, cx);
+                                s.open_side_chat_session(&click_slug, false, w, cx);
                             });
-                        },
-                    ));
+                        }),
+                    );
                 }
                 let weak_back = weak_switch.clone();
                 menu.separator().item(
-                    PopupMenuItem::new("返回协作列表")
+                    PopupMenuItem::new(t("Back to Collaboration List", "返回协作列表"))
                         .icon(Asset::ArrowLeft)
                         .on_click(move |_, w, cx| {
                             let _ = weak_back.update(cx, |s, cx| {
@@ -523,38 +616,45 @@ impl Workspace {
             .rounded(px(7.))
             .icon(Asset::Ellipsis)
             .disabled(busy)
-            .tooltip("更多操作")
-            .accessibility_label("协作会话更多操作")
+            .tooltip(t("More actions", "更多操作"))
+            .accessibility_label(t("More collaboration session actions", "协作会话更多操作"))
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
                 let weak = weak_more.clone();
                 let s_promote = more_slug.clone();
                 menu = menu.item(
-                    PopupMenuItem::new("转为常规会话（主区打开）")
-                        .icon(Asset::ArrowUpRight)
+                    PopupMenuItem::new(t(
+                        "Promote to Regular Session (Open in Main)",
+                        "转为常规会话（主区打开）",
+                    ))
+                    .icon(Asset::ArrowUpRight)
+                    .on_click(move |_, w, cx| {
+                        let _ = weak.update(cx, |s, cx| {
+                            s.click(
+                                Click::Run(Command::PromoteSideChat(s_promote.clone())),
+                                w,
+                                cx,
+                            );
+                        });
+                    }),
+                );
+                if let Some((origin_slug, origin_name)) = more_origin.clone() {
+                    let weak = weak_more.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(tf!(
+                            "Switch to Origin Session · {}",
+                            "切到发起会话 · {}",
+                            short(&origin_name, 16)
+                        ))
+                        .icon(Asset::GitBranch)
                         .on_click(move |_, w, cx| {
                             let _ = weak.update(cx, |s, cx| {
                                 s.click(
-                                    Click::Run(Command::PromoteSideChat(s_promote.clone())),
+                                    Click::Run(Command::SelectSession(origin_slug.clone())),
                                     w,
                                     cx,
                                 );
                             });
                         }),
-                );
-                if let Some((origin_slug, origin_name)) = more_origin.clone() {
-                    let weak = weak_more.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(format!("切到发起会话 · {}", short(&origin_name, 16)))
-                            .icon(Asset::GitBranch)
-                            .on_click(move |_, w, cx| {
-                                let _ = weak.update(cx, |s, cx| {
-                                    s.click(
-                                        Click::Run(Command::SelectSession(origin_slug.clone())),
-                                        w,
-                                        cx,
-                                    );
-                                });
-                            }),
                     );
                 }
                 menu = menu.separator();
@@ -562,7 +662,7 @@ impl Workspace {
                 let s_rename = more_slug.clone();
                 let n_rename = more_name.clone();
                 menu = menu.item(
-                    PopupMenuItem::new("重命名会话")
+                    PopupMenuItem::new(t("Rename Session", "重命名会话"))
                         .icon(Asset::Pencil)
                         .on_click(move |_, w, cx| {
                             let _ = weak.update(cx, |s, cx| {
@@ -584,7 +684,7 @@ impl Workspace {
                 let weak = weak_more.clone();
                 let s_export = more_slug.clone();
                 menu = menu.item(
-                    PopupMenuItem::new("导出 Markdown")
+                    PopupMenuItem::new(t("Export Markdown", "导出 Markdown"))
                         .icon(Asset::FileText)
                         .on_click(move |_, w, cx| {
                             let _ = weak.update(cx, |s, cx| {
@@ -599,7 +699,7 @@ impl Workspace {
                 let weak = weak_more.clone();
                 let s_details = more_slug.clone();
                 menu = menu.item(
-                    PopupMenuItem::new("复制会话详情")
+                    PopupMenuItem::new(t("Copy Session Details", "复制会话详情"))
                         .icon(Asset::Copy)
                         .on_click(move |_, _, cx| {
                             let _ = weak.update(cx, |s, cx| {
@@ -609,7 +709,7 @@ impl Workspace {
                 );
                 if let Some(id) = session_id.clone() {
                     menu = menu.item(
-                        PopupMenuItem::new("复制会话 ID")
+                        PopupMenuItem::new(t("Copy Session ID", "复制会话 ID"))
                             .icon(Asset::Copy)
                             .on_click(move |_, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(id.clone()));
@@ -620,7 +720,7 @@ impl Workspace {
                 let weak = weak_more.clone();
                 let s_archive = more_slug.clone();
                 menu = menu.item(
-                    PopupMenuItem::new("归档协作会话")
+                    PopupMenuItem::new(t("Archive Collaboration Session", "归档协作会话"))
                         .icon(Asset::Archive)
                         .on_click(move |_, w, cx| {
                             let _ = weak.update(cx, |s, cx| {
@@ -636,14 +736,21 @@ impl Workspace {
                 let s_delete = more_slug.clone();
                 let n_delete = more_name.clone();
                 menu.item(
-                    PopupMenuItem::new("删除协作会话")
+                    PopupMenuItem::new(t("Delete Collaboration Session", "删除协作会话"))
                         .icon(Asset::Trash)
                         .on_click(move |_, w, cx| {
                             let _ = weak.update(cx, |s, cx| {
                                 s.confirm_delete_sessions(
                                     vec![s_delete.clone()],
-                                    format!("删除协作会话「{n_delete}」？"),
-                                    "将永久删除会话记录和协助结果。".into(),
+                                    tf!(
+                                        "Delete collaboration session \"{n_delete}\"?",
+                                        "删除协作会话「{n_delete}」？"
+                                    ),
+                                    t(
+                                        "This will permanently delete the session history and helper results.",
+                                        "将永久删除会话记录和协助结果。",
+                                    )
+                                    .into(),
                                     w,
                                     cx,
                                 );
@@ -689,8 +796,8 @@ impl Workspace {
                             .size(px(26.))
                             .rounded(px(7.))
                             .icon(Asset::ArrowLeft)
-                            .tooltip("返回协作列表")
-                            .accessibility_label("返回协作列表")
+                            .tooltip(t("Back to collaboration list", "返回协作列表"))
+                            .accessibility_label(t("Back to collaboration list", "返回协作列表"))
                             .on_click(cx.listener(|s, _, w, cx| {
                                 s.close_side_chat_session(w, cx);
                             })),
@@ -725,8 +832,14 @@ impl Workspace {
                             .rounded(px(7.))
                             .icon(Asset::GitBranch)
                             .disabled(busy)
-                            .tooltip(format!("切到发起会话 · {origin_name}"))
-                            .accessibility_label(format!("切到发起会话 · {origin_name}"))
+                            .tooltip(tf!(
+                                "Switch to origin session · {origin_name}",
+                                "切到发起会话 · {origin_name}"
+                            ))
+                            .accessibility_label(tf!(
+                                "Switch to origin session · {origin_name}",
+                                "切到发起会话 · {origin_name}"
+                            ))
                             .on_click(cx.listener(
                                 move |s, _, w, cx| {
                                     s.click(
@@ -747,8 +860,11 @@ impl Workspace {
                         .rounded(px(7.))
                         .icon(Asset::ExternalLink)
                         .disabled(busy)
-                        .tooltip("转为常规会话（在主内容区打开）")
-                        .accessibility_label("转为常规会话")
+                        .tooltip(t(
+                            "Promote to regular session (open in main area)",
+                            "转为常规会话（在主内容区打开）",
+                        ))
+                        .accessibility_label(t("Promote to regular session", "转为常规会话"))
                         .on_click(cx.listener(move |s, _, w, cx| {
                             s.click(
                                 Click::Run(Command::PromoteSideChat(promote_slug.clone())),
@@ -850,7 +966,7 @@ impl Workspace {
         let mut list = col()
             .id(("side-chats", view as usize))
             .role(Role::List)
-            .aria_label("协作会话列表")
+            .aria_label(t("Collaboration sessions", "协作会话列表"))
             .px_2p5()
             .pb_3()
             .gap_1p5();
@@ -859,8 +975,8 @@ impl Workspace {
             let source = parent.and_then(|id| parents.get(id).copied());
             let title = match (source, parent) {
                 (Some(s), _) => s.name.as_str(),
-                (_, None) => "独立协作",
-                _ => "发起会话已移除",
+                (_, None) => t("Standalone Collaboration", "独立协作"),
+                _ => t("Origin Session Removed", "发起会话已移除"),
             };
             let header = row()
                 .px_1p5()
@@ -907,8 +1023,11 @@ impl Workspace {
                             .size(px(20.))
                             .rounded(px(6.))
                             .icon(Asset::ArrowUpRight)
-                            .accessibility_label(format!("打开发起会话 · {title}"))
-                            .tooltip("在主区打开发起会话")
+                            .accessibility_label(tf!(
+                                "Open origin session · {title}",
+                                "打开发起会话 · {title}"
+                            ))
+                            .tooltip(t("Open origin session in main area", "在主区打开发起会话"))
                             .on_click(cx.listener(move |s, _, w, cx| {
                                 s.open_session_target(slug.clone(), w, cx);
                             })),
@@ -923,9 +1042,17 @@ impl Workspace {
         }
 
         let tabs = [
-            (CollaborationView::Current, "当前会话", current_count),
-            (CollaborationView::All, "全部", all_count),
-            (CollaborationView::Archived, "已归档", archived_count),
+            (
+                CollaborationView::Current,
+                t("Current Session", "当前会话"),
+                current_count,
+            ),
+            (CollaborationView::All, t("All", "全部"), all_count),
+            (
+                CollaborationView::Archived,
+                t("Archived", "已归档"),
+                archived_count,
+            ),
         ];
 
         col()
@@ -962,7 +1089,7 @@ impl Workspace {
                                             .text_sm()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(cx.theme().foreground)
-                                            .child("协作"),
+                                            .child(t("Collaboration", "协作")),
                                     ),
                             )
                             .child(
@@ -981,7 +1108,10 @@ impl Workspace {
                                                     .text_size(px(11.))
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(surfaces.warning)
-                                                    .child(format!("{pending_count} 待处理")),
+                                                    .child(tf!(
+                                                        "{pending_count} pending",
+                                                        "{pending_count} 待处理"
+                                                    )),
                                             )
                                         })
                                         .when(
@@ -996,7 +1126,10 @@ impl Workspace {
                                                         .text_size(px(11.))
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .text_color(cx.theme().ring)
-                                                        .child(format!("{running} 运行中")),
+                                                        .child(tf!(
+                                                            "{running} running",
+                                                            "{running} 运行中"
+                                                        )),
                                                 )
                                             },
                                         )
@@ -1042,7 +1175,10 @@ impl Workspace {
                                             .font_weight(FontWeight::MEDIUM)
                                     })
                                     .label(label)
-                                    .accessibility_label(format!("协作 · {title}"))
+                                    .accessibility_label(tf!(
+                                        "Collaboration · {title}",
+                                        "协作 · {title}"
+                                    ))
                                     .selected(selected)
                                     .disabled(disabled)
                                     .on_click(cx.listener(move |s, _, _, cx| {
@@ -1082,18 +1218,31 @@ impl Workspace {
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(surfaces.soft)
                                 .child(match view {
-                                    CollaborationView::Current => "当前会话暂无协作任务",
-                                    CollaborationView::All => "当前工作区暂无协作会话",
-                                    CollaborationView::Archived => "当前工作区暂无已归档协作",
+                                    CollaborationView::Current => t(
+                                        "No collaboration tasks for this session",
+                                        "当前会话暂无协作任务",
+                                    ),
+                                    CollaborationView::All => t(
+                                        "No collaboration sessions in this workspace",
+                                        "当前工作区暂无协作会话",
+                                    ),
+                                    CollaborationView::Archived => t(
+                                        "No archived collaborations in this workspace",
+                                        "当前工作区暂无已归档协作",
+                                    ),
                                 }),
                         )
                         .child(
                             hint(
                                 match view {
-                                    CollaborationView::Archived => {
-                                        "已归档的协作会话可随时恢复并在此处查看"
-                                    }
-                                    _ => "分派给智能体或 Bot 的协作任务将在此处打开，不打断主对话",
+                                    CollaborationView::Archived => t(
+                                        "Archived collaboration sessions can be restored and viewed here anytime",
+                                        "已归档的协作会话可随时恢复并在此处查看",
+                                    ),
+                                    _ => t(
+                                        "Collaboration tasks delegated to agents or bots open here without interrupting the main chat",
+                                        "分派给智能体或 Bot 的协作任务将在此处打开，不打断主对话",
+                                    ),
                                 },
                                 cx,
                             )
@@ -1138,11 +1287,23 @@ impl Workspace {
             surfaces.card
         };
         let label = if archived {
-            format!("恢复并在右侧打开 · {}", session.name)
+            tf!(
+                "Restore and open on the right · {}",
+                "恢复并在右侧打开 · {}",
+                session.name
+            )
         } else if is_side {
-            format!("在右侧打开协作 · {}", session.name)
+            tf!(
+                "Open collaboration on the right · {}",
+                "在右侧打开协作 · {}",
+                session.name
+            )
         } else {
-            format!("在主区打开会话 · {}", session.name)
+            tf!(
+                "Open session in main area · {}",
+                "在主区打开会话 · {}",
+                session.name
+            )
         };
         let tip = if let Some(preview) = &preview {
             format!("{}\n{}\n\n{}", session.name, identity, preview)
@@ -1237,10 +1398,14 @@ impl Workspace {
                                 .px_2()
                                 .rounded(px(7.))
                                 .icon(Asset::RotateCcw)
-                                .label("恢复")
+                                .label(t("Restore", "恢复"))
                                 .disabled(self.is_processing())
-                                .accessibility_label(format!("恢复协作会话 · {}", session.name))
-                                .tooltip("恢复并在右侧打开")
+                                .accessibility_label(tf!(
+                                    "Restore collaboration session · {}",
+                                    "恢复协作会话 · {}",
+                                    session.name
+                                ))
+                                .tooltip(t("Restore and open on the right", "恢复并在右侧打开"))
                                 .on_click(cx.listener(move |s, _, w, cx| {
                                     cx.stop_propagation();
                                     s.click(
@@ -1258,14 +1423,24 @@ impl Workspace {
                                 .rounded(px(7.))
                                 .icon(Asset::Trash)
                                 .disabled(self.is_processing())
-                                .accessibility_label(format!("删除协作会话 · {delete_name}"))
-                                .tooltip("删除协作会话")
+                                .accessibility_label(tf!(
+                                    "Delete collaboration session · {delete_name}",
+                                    "删除协作会话 · {delete_name}"
+                                ))
+                                .tooltip(t("Delete collaboration session", "删除协作会话"))
                                 .on_click(cx.listener(move |s, _, w, cx| {
                                     cx.stop_propagation();
                                     s.confirm_delete_sessions(
                                         vec![delete_slug.clone()],
-                                        format!("删除协作会话「{delete_name}」？"),
-                                        "将永久删除会话记录和协助结果。".into(),
+                                        tf!(
+                                            "Delete collaboration session \"{delete_name}\"?",
+                                            "删除协作会话「{delete_name}」？"
+                                        ),
+                                        t(
+                                            "This will permanently delete the session history and helper results.",
+                                            "将永久删除会话记录和协助结果。",
+                                        )
+                                        .into(),
                                         w,
                                         cx,
                                     );
@@ -1362,7 +1537,7 @@ impl Workspace {
                                     .bg(surfaces.over)
                                     .text_size(px(10.))
                                     .text_color(surfaces.sub)
-                                    .child("主区"),
+                                    .child(t("Main", "主区")),
                             )
                         }),
                 )
@@ -1643,13 +1818,13 @@ mod tests {
         assert_eq!(merge_selection_quote("   ", "bar()"), "> bar()\n\n");
         assert_eq!(
             selection_session_title("## NavigationStarting 回调"),
-            "提问 · NavigationStarting 回调"
+            "Ask · NavigationStarting 回调"
         );
         assert_eq!(
             selection_session_title("abcdefghijklmnopqrstuvwxyz12345"),
-            "提问 · abcdefghijklmnopqrstuvwx…"
+            "Ask · abcdefghijklmnopqrstuvwx…"
         );
-        assert_eq!(selection_session_title("   \n  "), "协作提问");
+        assert_eq!(selection_session_title("   \n  "), "Collaboration Question");
     }
 
     #[gpui::test]
@@ -1728,7 +1903,7 @@ mod tests {
             match cmd {
                 Command::CreateSession(ws_id, slug, title, _, SessionLaunch::CliActive) => {
                     assert_eq!(ws_id, "scratch");
-                    assert_eq!(title, "提问 · NavigationStarting 同步执行");
+                    assert_eq!(title, "Ask · NavigationStarting 同步执行");
                     assert_eq!(
                         ws.panels.pending_focus_side_chat.as_deref(),
                         Some(slug.as_str())
@@ -1740,6 +1915,51 @@ mod tests {
                 }
                 other => panic!("unexpected command: {other:?}"),
             }
+        });
+    }
+
+    #[test]
+    fn side_chat_switcher_menu_width_is_clamped_consistently() {
+        use super::side_chat_switcher_menu_width;
+        use gpui::px;
+
+        assert_eq!(side_chat_switcher_menu_width(180.), px(220.));
+        assert_eq!(side_chat_switcher_menu_width(280.), px(256.));
+        assert_eq!(side_chat_switcher_menu_width(420.), px(300.));
+    }
+
+    #[gpui::test]
+    fn side_chat_switcher_status_dot_distinguishes_ready_offline_and_active_states(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::{SessionStatus, Surfaces, status_dot_color, status_dot_has_halo};
+        use gpui::component::ActiveTheme as _;
+
+        cx.update(|cx| {
+            gpui::init(cx);
+            crate::ui::init(cx);
+            let surfaces = Surfaces::new(cx);
+            let ready = status_dot_color(SessionStatus::Ready, &surfaces, cx);
+            let offline = status_dot_color(SessionStatus::Offline, &surfaces, cx);
+            let running = status_dot_color(SessionStatus::Running, &surfaces, cx);
+            let approval = status_dot_color(SessionStatus::Approval, &surfaces, cx);
+            let failed = status_dot_color(SessionStatus::Failed, &surfaces, cx);
+            let queued = status_dot_color(SessionStatus::Queued, &surfaces, cx);
+
+            assert_ne!(ready, offline);
+            assert_eq!(ready, surfaces.positive);
+            assert_eq!(running, cx.theme().ring);
+            assert_eq!(approval, surfaces.warning);
+            assert_eq!(failed, surfaces.negative);
+            assert_eq!(queued, surfaces.info);
+
+            assert!(!status_dot_has_halo(SessionStatus::Ready));
+            assert!(!status_dot_has_halo(SessionStatus::Offline));
+            assert!(!status_dot_has_halo(SessionStatus::Queued));
+            assert!(status_dot_has_halo(SessionStatus::Running));
+            assert!(status_dot_has_halo(SessionStatus::Unread));
+            assert!(status_dot_has_halo(SessionStatus::Approval));
+            assert!(status_dot_has_halo(SessionStatus::Failed));
         });
     }
 }

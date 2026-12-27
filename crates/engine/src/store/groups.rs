@@ -1,5 +1,5 @@
 use super::{Conversation, Library, Project, Store, WorkArea};
-use crate::agent::Agent;
+use crate::{agent::Agent, i18n::t};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -37,16 +37,31 @@ impl GroupMember {
             !name
                 .chars()
                 .any(|c| c == '@' || c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')),
-            "群成员名称不能包含 @ 或换行等控制字符"
+            "{}",
+            t(
+                "Group member name cannot contain @ or control characters such as newlines",
+                "群成员名称不能包含 @ 或换行等控制字符"
+            )
         );
         let name = name.trim();
-        ensure!(!name.is_empty(), "请输入群成员名称");
         ensure!(
-            !matches!(
-                name.split_whitespace().next(),
-                Some("全体" | "所有人" | "讨论" | "我")
-            ),
-            "群成员名称不能以群聊保留词「全体」「所有人」「讨论」或「我」开头"
+            !name.is_empty(),
+            "{}",
+            t("Please enter a group member name", "请输入群成员名称")
+        );
+        ensure!(
+            !name.split_whitespace().next().is_some_and(|word| {
+                matches!(word, "全体" | "所有人" | "讨论" | "我")
+                    || word.eq_ignore_ascii_case("all")
+                    || word.eq_ignore_ascii_case("everyone")
+                    || word.eq_ignore_ascii_case("discuss")
+                    || word.eq_ignore_ascii_case("me")
+            }),
+            "{}",
+            t(
+                "Group member name cannot start with a reserved group keyword (\"all\", \"everyone\", \"discuss\", \"me\", \"全体\", \"所有人\", \"讨论\", or \"我\")",
+                "群成员名称不能以群聊保留词「全体」「所有人」「讨论」或「我」开头"
+            )
         );
         Ok(name)
     }
@@ -69,11 +84,22 @@ impl Group {
     }
 
     fn validate_member_names(&mut self) -> Result<()> {
-        ensure!(!self.members.is_empty(), "群聊至少需要一名成员");
+        ensure!(
+            !self.members.is_empty(),
+            "{}",
+            t(
+                "A group chat requires at least one member",
+                "群聊至少需要一名成员"
+            )
+        );
         let mut names = HashSet::new();
         for member in &mut self.members {
             let name = GroupMember::validate_name(&member.name)?;
-            ensure!(names.insert(name.to_lowercase()), "群成员名称重复：{name}");
+            ensure!(
+                names.insert(name.to_lowercase()),
+                "{}",
+                crate::tf!("Duplicate group member name: {name}", "群成员名称重复：{name}")
+            );
             member.name = name.to_owned();
         }
         Ok(())
@@ -148,11 +174,11 @@ impl Library {
         let from = order
             .iter()
             .position(|id| *id == from_id)
-            .context("群聊已移除")?;
+            .context(t("Group chat has been removed", "群聊已移除"))?;
         let to = order
             .iter()
             .position(|id| *id == to_id)
-            .context("群聊已移除")?;
+            .context(t("Group chat has been removed", "群聊已移除"))?;
         if !super::move_vec_item(&mut order, from, to) {
             return Ok(false);
         }
@@ -190,7 +216,14 @@ impl Library {
     ) -> Result<()> {
         for slug in slugs {
             if let Some(group) = self.member_group(slug) {
-                anyhow::bail!("此会话属于群聊「{}」，请在群聊中移除成员", group.name);
+                anyhow::bail!(
+                    "{}",
+                    crate::tf!(
+                        "This chat belongs to group \"{}\"; please remove the member in the group",
+                        "此会话属于群聊「{}」，请在群聊中移除成员",
+                        group.name
+                    )
+                );
             }
         }
         Ok(())
@@ -201,10 +234,12 @@ impl Store {
     pub fn select_group(&mut self, id: Option<Uuid>) -> Result<()> {
         let mut lib = self.library.clone();
         if let Some(id) = id {
-            let (workspace, _) = lib.group(id).context("群聊已移除")?;
+            let (workspace, _) = lib
+                .group(id)
+                .context(t("Group chat has been removed", "群聊已移除"))?;
             let (p, w) = lib
                 .find_workspace_index(&workspace.id, true)
-                .context("工作区已移除")?;
+                .context(t("Workspace has been removed", "工作区已移除"))?;
             lib.activate_workspace(p, w);
             lib.group_selection = Some(GroupSelection { id, member: None });
         } else {
@@ -222,22 +257,34 @@ impl Store {
         let (p, w) = self
             .library
             .find_workspace_index(workspace_id, true)
-            .context("工作区已移除")?;
+            .context(t("Workspace has been removed", "工作区已移除"))?;
         let project = &self.library.projects[p];
         let workspace = &project.workspaces[w];
         ensure!(
             self.library
                 .group(group.id)
                 .is_none_or(|(owner, _)| std::ptr::eq(owner, workspace)),
-            "群聊属于其他工作区"
+            "{}",
+            t(
+                "Group chat belongs to another workspace",
+                "群聊属于其他工作区"
+            )
         );
         group.name = group.name.trim().to_owned();
-        ensure!(!group.name.is_empty(), "请输入群聊名称");
+        ensure!(
+            !group.name.is_empty(),
+            "{}",
+            t("Please enter a group chat name", "请输入群聊名称")
+        );
         ensure!(
             !workspace.groups.iter().any(|existing| {
                 existing.id != group.id && existing.name.eq_ignore_ascii_case(&group.name)
             }),
-            "工作区里已有同名群聊"
+            "{}",
+            t(
+                "A group chat with this name already exists in the workspace",
+                "工作区里已有同名群聊"
+            )
         );
         group.validate_member_names()?;
         let members: HashMap<&str, &str> = group
@@ -245,13 +292,18 @@ impl Store {
             .iter()
             .map(|member| (member.slug.as_str(), member.name.as_str()))
             .collect();
-        ensure!(members.len() == group.members.len(), "群成员会话重复");
+        ensure!(
+            members.len() == group.members.len(),
+            "{}",
+            t("Duplicate group member session", "群成员会话重复")
+        );
         ensure!(
             group
                 .host
                 .as_deref()
                 .is_none_or(|slug| members.contains_key(slug)),
-            "主持人必须是当前群成员"
+            "{}",
+            t("Host must be a current group member", "主持人必须是当前群成员")
         );
 
         let current = workspace.groups.iter().position(|item| item.id == group.id);
@@ -267,32 +319,69 @@ impl Store {
             .collect();
         ensure!(
             pending.len() == additions.len(),
-            "新增成员必须提供对应的新会话"
+            "{}",
+            t(
+                "New members must provide corresponding new sessions",
+                "新增成员必须提供对应的新会话"
+            )
         );
         if !additions.is_empty() {
-            ensure!(workspace.directory(project).is_dir(), "工作区目录不存在");
+            ensure!(
+                workspace.directory(project).is_dir(),
+                "{}",
+                t("Workspace directory does not exist", "工作区目录不存在")
+            );
         }
         for session in &mut additions {
             let slug = session.slug.as_str();
-            ensure!(pending.remove(slug), "新增会话与群成员不匹配：{slug}");
+            ensure!(
+                pending.remove(slug),
+                "{}",
+                crate::tf!(
+                    "New session does not match group member: {slug}",
+                    "新增会话与群成员不匹配：{slug}"
+                )
+            );
             ensure!(
                 slug.strip_prefix(MEMBER_SLUG_PREFIX)
                     .and_then(|id| Uuid::try_parse(id).ok())
                     .is_some_and(|id| format!("{MEMBER_SLUG_PREFIX}{}", id.simple()) == slug),
-                "群成员会话 ID 格式无效：{slug}"
+                "{}",
+                crate::tf!(
+                    "Invalid group member session ID format: {slug}",
+                    "群成员会话 ID 格式无效：{slug}"
+                )
             );
             ensure!(
                 self.library.member_group(slug).is_none()
                     && self.library.session_workspace(slug).is_none(),
-                "群成员不能使用已有会话：{slug}"
+                "{}",
+                crate::tf!(
+                    "Group member cannot use an existing session: {slug}",
+                    "群成员不能使用已有会话：{slug}"
+                )
             );
             ensure!(
                 !session.archived && !session.draft && session.acp.is_none(),
-                "群成员必须使用新的持久会话：{slug}"
+                "{}",
+                crate::tf!(
+                    "Group member must use a new persistent session: {slug}",
+                    "群成员必须使用新的持久会话：{slug}"
+                )
             );
             if let Some(id) = session.bot_id {
-                let bot = self.library.global_bot(id).context("全局 Bot 已移除")?;
-                ensure!(bot.agent == session.agent, "群成员与 Bot 的智能体不匹配");
+                let bot = self
+                    .library
+                    .global_bot(id)
+                    .context(t("Global Bot has been removed", "全局 Bot 已移除"))?;
+                ensure!(
+                    bot.agent == session.agent,
+                    "{}",
+                    t(
+                        "Group member agent does not match the Bot's agent",
+                        "群成员与 Bot 的智能体不匹配"
+                    )
+                );
             }
             session.closed = true;
         }
@@ -306,7 +395,11 @@ impl Store {
                     .sessions
                     .iter()
                     .any(|session| { session.slug == slug && !session.draft && !session.archived }),
-                "群成员会话已变化：{slug}"
+                "{}",
+                crate::tf!(
+                    "Group member session has changed: {slug}",
+                    "群成员会话已变化：{slug}"
+                )
             );
         }
 
@@ -355,14 +448,17 @@ impl Store {
         let (p, w) = self
             .library
             .find_workspace_index(workspace_id, true)
-            .context("工作区已移除")?;
+            .context(t("Workspace has been removed", "工作区已移除"))?;
         let mut lib = self.library.clone();
         let workspace = &mut lib.projects[p].workspaces[w];
         let index = workspace
             .groups
             .iter()
             .position(|group| group.id == id)
-            .context("此工作区中的群聊已移除")?;
+            .context(t(
+                "Group chat in this workspace has been removed",
+                "此工作区中的群聊已移除",
+            ))?;
         let group = workspace.groups.remove(index);
         let slugs = group
             .members

@@ -19,11 +19,17 @@ pub(super) struct BotEditor {
 
 impl BotEditor {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
-        let name =
-            cx.new(|cx| InputState::new(window, cx).placeholder("例如：秘书、翻译官、架构顾问"));
+        let name = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t(
+                "e.g. Secretary, Translator, Architecture Advisor",
+                "例如：秘书、翻译官、架构顾问",
+            ))
+        });
         let prompt = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .placeholder("例如：你是我的私人工作秘书，擅长整理周报、追踪待办和润色邮件。回答精炼直接，重要事项先给结论。")
+            TextareaState::new(window, cx).placeholder(t(
+                "e.g. You are my personal assistant skilled at weekly reports, tracking tasks, and polishing emails. Keep replies concise and lead with key takeaways.",
+                "例如：你是我的私人工作秘书，擅长整理周报、追踪待办和润色邮件。回答精炼直接，重要事项先给结论。",
+            ))
         });
         cx.subscribe_in(&prompt, window, |_, input, event: &InputEvent, w, cx| {
             if matches!(
@@ -39,8 +45,12 @@ impl BotEditor {
             }
         })
         .detach();
-        let model =
-            cx.new(|cx| InputState::new(window, cx).placeholder("留空跟随全局设置，或输入模型 ID"));
+        let model = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t(
+                "Leave blank to follow global default, or enter a model ID",
+                "留空跟随全局设置，或输入模型 ID",
+            ))
+        });
         cx.observe(&model, |_, _, cx| cx.notify()).detach();
         Self {
             name,
@@ -65,8 +75,8 @@ enum BotPicker {
 impl BotPicker {
     fn label(self) -> &'static str {
         match self {
-            Self::Skills => "技能",
-            Self::Tools => "工作台工具",
+            Self::Skills => t("Skills", "技能"),
+            Self::Tools => t("Workbench Tools", "工作台工具"),
         }
     }
 
@@ -93,12 +103,12 @@ impl BotPicker {
                 .map(|skill| {
                     let name = skill.name.as_str();
                     let label = match name {
-                        "yi-code" => "工作台操作",
-                        "yi-orchestration" => "多智能体协作",
-                        "yi-code-review" => "代码审查",
-                        "yi-advisor" => "第二意见",
-                        "yi-committee" => "委员会会诊",
-                        "yi-handoff" => "任务交接",
+                        "yi-code" => t("Workbench Operations", "工作台操作"),
+                        "yi-orchestration" => t("Multi-Agent Collaboration", "多智能体协作"),
+                        "yi-code-review" => t("Code Review", "代码审查"),
+                        "yi-advisor" => t("Second Opinion", "第二意见"),
+                        "yi-committee" => t("Committee Consultation", "委员会会诊"),
+                        "yi-handoff" => t("Task Handoff", "任务交接"),
                         other => other,
                     };
                     (name, label, skill.description.as_str())
@@ -106,7 +116,18 @@ impl BotPicker {
                 .collect(),
             Self::Tools => skills::TOOL_GROUPS
                 .iter()
-                .map(|&(key, label)| (key, label, ""))
+                .map(|&(key, label)| {
+                    let display = match key {
+                        "workspace" => t("Workbench", "工作台"),
+                        "session" => t("Session", "会话"),
+                        "bot" => t("Bot", "Bot"),
+                        "group" => t("Group Chat", "群聊"),
+                        "schedule" => t("Schedules", "定时任务"),
+                        "memory" => t("Memory", "记忆"),
+                        _ => label,
+                    };
+                    (key, display, "")
+                })
                 .collect(),
         }
     }
@@ -234,7 +255,10 @@ impl Workspace {
         else {
             self.push_notice(
                 notices::NoticeLevel::Error,
-                "没有可用的工作区目录来打开 Bot 对话。",
+                t(
+                    "No available workspace directory to open a Bot chat.",
+                    "没有可用的工作区目录来打开 Bot 对话。",
+                ),
                 cx,
             );
             return;
@@ -252,13 +276,21 @@ impl Workspace {
             return;
         }
         let Some(bot) = self.view.library.global_bot(id).cloned() else {
-            self.push_notice(notices::NoticeLevel::Error, "Bot 已移除，请重新选择。", cx);
+            self.push_notice(
+                notices::NoticeLevel::Error,
+                t("Bot has been removed; please choose another.", "Bot 已移除，请重新选择。"),
+                cx,
+            );
             return;
         };
         if !self.settings.can_use_provider(bot.agent) {
             self.push_notice(
                 notices::NoticeLevel::Error,
-                format!("{} 当前不可用，请在供应商设置中检查。", bot.agent.name()),
+                tf!(
+                    "{} is currently unavailable. Check Providers settings.",
+                    "{} 当前不可用，请在供应商设置中检查。",
+                    bot.agent.name()
+                ),
                 cx,
             );
             return;
@@ -282,7 +314,10 @@ impl Workspace {
         if let Err(error) = result {
             self.push_notice(
                 notices::NoticeLevel::Error,
-                format!("无法清理首条待发消息。{error:#}"),
+                tf!(
+                    "Failed to clear the first queued message. {error:#}",
+                    "无法清理首条待发消息。{error:#}"
+                ),
                 cx,
             );
         }
@@ -339,11 +374,11 @@ impl Workspace {
         let menu = Button::new("bot-choose-model")
             .h(px(ACTION_HEIGHT))
             .label(if loading {
-                "读取中…"
+                t("Loading…", "读取中…")
             } else {
-                "选择模型"
+                t("Select Model", "选择模型")
             })
-            .accessibility_label("选择 Bot 模型")
+            .accessibility_label(t("Select Bot model", "选择 Bot 模型"))
             .dropdown_caret(true)
             .disabled(self.is_processing() || loading)
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, cx| {
@@ -351,12 +386,15 @@ impl Workspace {
                 let current = model.read(cx).value();
                 let input = model.clone();
                 menu = menu.item(
-                    PopupMenuItem::new("跟随全局设置")
+                    PopupMenuItem::new(t("Follow global setting", "跟随全局设置"))
                         .checked(current.is_empty())
                         .on_click(move |_, w, cx| input.update(cx, |i, cx| i.set_value("", w, cx))),
                 );
                 if choices.is_empty() {
-                    return menu.label("连接此智能体后可选择模型，也可直接输入 ID");
+                    return menu.label(t(
+                        "Connect this agent to select a model, or enter a model ID directly",
+                        "连接此智能体后可选择模型，也可直接输入 ID",
+                    ));
                 }
                 for choice in &choices {
                     let input = model.clone();
@@ -371,20 +409,23 @@ impl Workspace {
                 }
                 menu
             });
-        col().gap_1p5().child(hint("默认模型", cx)).child(
-            row()
-                .items_center()
-                .gap_2()
-                .child(
-                    div().flex_1().min_w_0().child(
-                        Input::new(&self.bot_editor.model)
-                            .h(px(ACTION_HEIGHT))
-                            .aria_label("Bot 默认模型")
-                            .disabled(self.is_processing()),
-                    ),
-                )
-                .child(menu),
-        )
+        col()
+            .gap_1p5()
+            .child(hint(t("Default Model", "默认模型"), cx))
+            .child(
+                row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(&self.bot_editor.model)
+                                .h(px(ACTION_HEIGHT))
+                                .aria_label(t("Bot default model", "Bot 默认模型"))
+                                .disabled(self.is_processing()),
+                        ),
+                    )
+                    .child(menu),
+            )
     }
 
     fn bot_preference<T: Copy + Eq + 'static>(
@@ -436,7 +477,7 @@ impl Workspace {
     fn bot_preferences(&self, cx: &Context<Self>) -> Div {
         let levels = DefaultThoughtLevel::value_variants().iter().map(|&level| {
             let label = if level == DefaultThoughtLevel::Auto {
-                "跟随全局"
+                t("Follow Global", "跟随全局")
             } else {
                 settings::thought_label(level)
             };
@@ -445,7 +486,7 @@ impl Workspace {
         row()
             .gap_3()
             .child(self.bot_preference(
-                "思考程度",
+                t("Thinking Effort", "思考程度"),
                 self.bot_editor.effort,
                 levels,
                 |b, v| b.effort = v,
@@ -453,12 +494,12 @@ impl Workspace {
             ))
             .when(self.bot_speed_support(cx) == Some(true), |row| {
                 row.child(self.bot_preference(
-                    "速度",
+                    t("Speed", "速度"),
                     self.bot_editor.fast,
                     [
-                        (None, "智能体默认"),
-                        (Some(false), "标准"),
-                        (Some(true), "快速"),
+                        (None, t("Agent Default", "智能体默认")),
+                        (Some(false), t("Standard", "标准")),
+                        (Some(true), t("Fast", "快速")),
                     ],
                     |b, v| b.fast = v,
                     cx,
@@ -469,19 +510,22 @@ impl Workspace {
     fn bot_picker(&self, picker: BotPicker, cx: &Context<Self>) -> Div {
         let label = picker.label();
         let summary = match picker.selected(&self.bot_editor) {
-            None => "全部".to_owned(),
-            Some(keys) if keys.is_empty() => "全关".to_owned(),
-            Some(keys) => format!("已选 {} 项", keys.len()),
+            None => t("All", "全部").to_owned(),
+            Some(keys) if keys.is_empty() => t("None", "全关").to_owned(),
+            Some(keys) => tf!("{} selected", "已选 {} 项", keys.len()),
         };
         let busy = self.is_processing();
         let trigger = Button::new(label)
             .w_full()
             .h(px(ACTION_HEIGHT))
             .dropdown_caret(true)
-            .accessibility_label(format!("选择 Bot {label}，{summary}"))
+            .accessibility_label(tf!("Select Bot {label}, {summary}", "选择 Bot {label}，{summary}"))
             .label(summary)
             .when(matches!(picker, BotPicker::Tools), |button| {
-                button.tooltip("选择向模型提供的工作台 MCP 工具组")
+                button.tooltip(t(
+                    "Select workbench MCP tool groups exposed to the model",
+                    "选择向模型提供的工作台 MCP 工具组",
+                ))
             })
             .disabled(busy);
         let field = col().flex_1().min_w_0().gap_1p5().child(hint(label, cx));
@@ -510,7 +554,10 @@ impl Workspace {
         let options = picker.options(&self.bot_editor);
         let all = selected.is_none();
         let off = selected.as_ref().is_some_and(Vec::is_empty);
-        let actions = [("全选", all, None), ("全关", off, Some(Vec::new()))];
+        let actions = [
+            (t("Select All", "全选"), all, None),
+            (t("Clear All", "全关"), off, Some(Vec::new())),
+        ];
         let panel = col().gap_2().child(row().gap_2().children(actions.map(
             |(action, active, value)| {
                 let weak = weak.clone();
@@ -530,9 +577,11 @@ impl Workspace {
 
         if options.is_empty() {
             let message = match picker {
-                BotPicker::Skills if self.bot_editor.available_skills.is_err() => "读取技能失败",
-                BotPicker::Skills => "暂无可选技能",
-                BotPicker::Tools => "暂无可选工作台工具",
+                BotPicker::Skills if self.bot_editor.available_skills.is_err() => {
+                    t("Failed to load skills", "读取技能失败")
+                }
+                BotPicker::Skills => t("No skills available", "暂无可选技能"),
+                BotPicker::Tools => t("No workbench tools available", "暂无可选工作台工具"),
             };
             return panel.child(hint(message, cx));
         }
@@ -579,7 +628,7 @@ impl Workspace {
                     agent_icon(agent, cx),
                     selected,
                     busy,
-                    format!("Bot 智能体 · {}", agent.name()),
+                    tf!("Bot Agent · {}", "Bot 智能体 · {}", agent.name()),
                     cx,
                 )
                 .when(!busy && !selected, |d| {
@@ -602,23 +651,31 @@ impl Workspace {
             .px_5()
             .py_4()
             .child(div().pr_8().child(heading(if editing.is_some() {
-                "编辑 Bot"
+                t("Edit Bot", "编辑 Bot")
             } else {
-                "新建 Bot"
+                t("New Bot", "新建 Bot")
             })))
             .child(hint(
-                "Bot 跨会话共享专属记忆，默认完全访问。项目会话可单独调整。",
+                t(
+                    "Bots share dedicated memory across sessions with full access by default. Project sessions can override settings.",
+                    "Bot 跨会话共享专属记忆，默认完全访问。项目会话可单独调整。",
+                ),
                 cx,
             ))
             .child(
-                col().gap_1p5().child(hint("名称", cx)).child(
+                col().gap_1p5().child(hint(t("Name", "名称"), cx)).child(
                     Input::new(&self.bot_editor.name)
                         .h(px(ACTION_HEIGHT))
-                        .aria_label("Bot 名称")
+                        .aria_label(t("Bot name", "Bot 名称"))
                         .disabled(busy),
                 ),
             )
-            .child(col().gap_1p5().child(hint("智能体", cx)).child(agents))
+            .child(
+                col()
+                    .gap_1p5()
+                    .child(hint(t("Agent", "智能体"), cx))
+                    .child(agents),
+            )
             .child(self.bot_model_field(cx))
             .child(self.bot_preferences(cx))
             .child(
@@ -630,11 +687,14 @@ impl Workspace {
             .child(
                 col()
                     .gap_1p5()
-                    .child(hint("角色设定（System Prompt）", cx))
+                    .child(hint(
+                        t("Role Prompt (System Prompt)", "角色设定（System Prompt）"),
+                        cx,
+                    ))
                     .child(
                         Textarea::new(&self.bot_editor.prompt)
                             .h(px(100.))
-                            .aria_label("Bot 角色设定")
+                            .aria_label(t("Bot role prompt", "Bot 角色设定"))
                             .disabled(busy),
                     ),
             )
@@ -645,8 +705,8 @@ impl Workspace {
                     .border_t_1()
                     .border_color(cx.theme().border)
                     .justify_end()
-                    .child(self.button("cancel-bot", "取消", Click::Cancel, busy, cx))
-                    .child(self.action("save-bot", "保存 Bot", Click::Save, cx)),
+                    .child(self.button("cancel-bot", t("Cancel", "取消"), Click::Cancel, busy, cx))
+                    .child(self.action("save-bot", t("Save Bot", "保存 Bot"), Click::Save, cx)),
             )
     }
 }

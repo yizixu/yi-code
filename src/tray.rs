@@ -76,6 +76,7 @@ pub fn shutdown() {
 #[cfg(windows)]
 mod windows_tray {
     use super::{TrayEvent, tray_window_class};
+    use yi_session::i18n::t;
     use std::{
         ffi::OsStr,
         mem::size_of,
@@ -113,7 +114,6 @@ mod windows_tray {
     };
 
     const APP_ICON_BYTES: &[u8] = include_bytes!("../assets/yi-code.ico");
-    const TRAY_TOOLTIP: &str = "yi-code · 本地开发工作台";
     const TRAY_ICON_ID: u32 = 1;
     const WM_TRAY_ICON: u32 = WM_APP + 1;
     const WM_TRAY_ACTIVATE: u32 = WM_APP + 2;
@@ -158,7 +158,9 @@ mod windows_tray {
             hIcon: hicon,
             ..Default::default()
         };
-        let tip: Vec<u16> = TRAY_TOOLTIP.encode_utf16().collect();
+        let tip: Vec<u16> = t("yi-code · Local Dev Workbench", "yi-code · 本地开发工作台")
+            .encode_utf16()
+            .collect();
         let max_len = nid.szTip.len().saturating_sub(1);
         let copy_len = tip.len().min(max_len);
         nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
@@ -362,10 +364,12 @@ mod windows_tray {
             let Ok(menu) = CreatePopupMenu() else {
                 return;
             };
-            let _ = AppendMenuW(menu, MF_STRING, IDM_OPEN, w!("打开 yi-code"));
+            let open_label = to_wide_null(t("Open yi-code", "打开 yi-code"));
+            let quit_label = to_wide_null(t("Quit", "退出后台"));
+            let _ = AppendMenuW(menu, MF_STRING, IDM_OPEN, PCWSTR(open_label.as_ptr()));
             let _ = SetMenuDefaultItem(menu, IDM_OPEN as u32, 0);
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(menu, MF_STRING, IDM_QUIT, w!("退出后台"));
+            let _ = AppendMenuW(menu, MF_STRING, IDM_QUIT, PCWSTR(quit_label.as_ptr()));
 
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);

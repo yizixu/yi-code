@@ -3,6 +3,7 @@ use anyhow::{Context as _, Result, ensure};
 use image::{ImageEncoder, ImageFormat, codecs::png::PngEncoder};
 use serde::{Deserialize, Serialize};
 use std::io::Cursor;
+use yi_session::{i18n::t, tf};
 
 const ANNOTATION_OVERLAY_JS: &str = include_str!("annotation_overlay.js");
 const ANNOTATION_MSG_TYPE: &str = "yi_code_annotation";
@@ -221,11 +222,15 @@ pub(super) fn crop_annotation_png(
     target_rects: &[CssRect],
 ) -> Result<Option<Vec<u8>>> {
     let rgba = image::load_from_memory_with_format(png_bytes, ImageFormat::Png)
-        .context("无法解码网页截图")?
+        .context(t("Failed to decode webpage screenshot", "无法解码网页截图"))?
         .to_rgba8();
     let full_w = rgba.width();
     let full_h = rgba.height();
-    ensure!(full_w > 0 && full_h > 0, "网页截图尺寸无效");
+    ensure!(
+        full_w > 0 && full_h > 0,
+        "{}",
+        t("Invalid webpage screenshot dimensions", "网页截图尺寸无效")
+    );
 
     let fallback_scale = if device_pixel_ratio.is_finite() && device_pixel_ratio > 0.0 {
         device_pixel_ratio
@@ -299,7 +304,10 @@ pub(super) fn crop_annotation_png(
             cropped.height(),
             image::ExtendedColorType::Rgba8,
         )
-        .context("编码标注裁剪 PNG 失败")?;
+        .context(t(
+            "Failed to encode cropped annotation PNG",
+            "编码标注裁剪 PNG 失败",
+        ))?;
     Ok(Some(out))
 }
 
@@ -309,15 +317,25 @@ pub(super) fn format_annotation_reference(payload: &AnnotationPayload) -> String
     let trimmed_title = payload.page_title.trim();
 
     if !trimmed_title.is_empty() && !trimmed_url.is_empty() {
-        lines.push(format!("网页标注：「{trimmed_title}」({trimmed_url})"));
+        lines.push(tf!(
+            "Webpage Annotation: \"{trimmed_title}\" ({trimmed_url})",
+            "网页标注：「{trimmed_title}」({trimmed_url})"
+        ));
     } else if !trimmed_url.is_empty() {
-        lines.push(format!("网页标注：{trimmed_url}"));
+        lines.push(tf!(
+            "Webpage Annotation: {trimmed_url}",
+            "网页标注：{trimmed_url}"
+        ));
     } else {
-        lines.push("网页标注：当前页面".to_owned());
+        lines.push(t("Webpage Annotation: Current Page", "网页标注：当前页面").to_owned());
     }
 
     if !payload.elements.is_empty() {
-        lines.push(format!("选中元素（{} 个）：", payload.elements.len()));
+        lines.push(tf!(
+            "Selected Elements ({}):",
+            "选中元素（{} 个）：",
+            payload.elements.len()
+        ));
         for el in &payload.elements {
             let selector = if !el.selector.trim().is_empty() {
                 el.selector.trim()
@@ -330,11 +348,15 @@ pub(super) fn format_annotation_reference(payload: &AnnotationPayload) -> String
             let h = el.rect.height.round().max(0.0) as u32;
             let mut item = format!("- `{selector}` ({w}×{h}px)");
             if !el.text.trim().is_empty() {
-                item.push_str(&format!(" — 「{}」", el.text.trim()));
+                item.push_str(&tf!(" — \"{}\"", " — 「{}」", el.text.trim()));
             }
             lines.push(item);
             if !el.styles.trim().is_empty() {
-                lines.push(format!("  - 样式：`{}`", el.styles.trim()));
+                lines.push(tf!(
+                    "  - Styles: `{}`",
+                    "  - 样式：`{}`",
+                    el.styles.trim()
+                ));
             }
             if !el.html_preview.trim().is_empty() {
                 let preview = el.html_preview.trim();
@@ -344,7 +366,7 @@ pub(super) fn format_annotation_reference(payload: &AnnotationPayload) -> String
                 } else {
                     preview.to_owned()
                 };
-                lines.push(format!("  - HTML：`{short}`"));
+                lines.push(tf!("  - HTML: `{short}`", "  - HTML：`{short}`"));
             }
         }
     }
@@ -363,18 +385,24 @@ pub(super) fn format_annotation_reference(payload: &AnnotationPayload) -> String
                 )
             })
             .collect();
-        lines.push(format!("框选区域：{}", desc.join("、")));
+        let sep = t(", ", "、");
+        lines.push(tf!(
+            "Selected Regions: {}",
+            "框选区域：{}",
+            desc.join(sep)
+        ));
     }
 
     if !payload.strokes.is_empty() {
-        lines.push(format!(
+        lines.push(tf!(
+            "Freehand Annotations: {} (see attached screenshot)",
             "自由涂鸦标注：{} 处（详见附带截图）",
             payload.strokes.len()
         ));
     }
 
     if !payload.style_changes.is_empty() {
-        lines.push("样式微调建议：".to_owned());
+        lines.push(t("Style Adjustment Suggestions:", "样式微调建议：").to_owned());
         for change in &payload.style_changes {
             let target = if !change.selector.trim().is_empty() {
                 format!("`{}` ", change.selector.trim())
@@ -402,7 +430,7 @@ pub(super) fn build_annotation_context(
         payload.page_url.trim().to_owned()
     };
     crate::attachment::ContextAttachment {
-        label: "网页标注".to_owned(),
+        label: t("Webpage Annotation", "网页标注").to_owned(),
         summary,
         content: format_annotation_reference(payload),
     }
@@ -472,7 +500,10 @@ impl Workspace {
         else {
             self.push_notice(
                 notices::NoticeLevel::Info,
-                "请先打开任意网页后再使用页面标注功能",
+                t(
+                    "Open a webpage first before using page annotation",
+                    "请先打开任意网页后再使用页面标注功能",
+                ),
                 cx,
             );
             return;
@@ -485,7 +516,7 @@ impl Workspace {
         if let Err(err) = wv.execute_script_async(&script) {
             self.push_notice(
                 notices::NoticeLevel::Error,
-                format!("启动页面标注失败：{err:#}"),
+                tf!("Failed to start page annotation: {err:#}", "启动页面标注失败：{err:#}"),
                 cx,
             );
             return;
@@ -558,7 +589,10 @@ impl Workspace {
                         );
                         self.push_notice(
                             notices::NoticeLevel::Error,
-                            format!("截取标注区域失败：{err:#}"),
+                            tf!(
+                                "Failed to capture annotated region: {err:#}",
+                                "截取标注区域失败：{err:#}"
+                            ),
                             cx,
                         );
                         return;
@@ -584,7 +618,11 @@ impl Workspace {
                                     .await
                             }
                             Ok(Err(err)) => Err(err),
-                            Err(_) => Err("网页截图任务意外中断".to_owned()),
+                            Err(_) => Err(t(
+                                "Webpage screenshot task was interrupted unexpectedly",
+                                "网页截图任务意外中断",
+                            )
+                            .to_owned()),
                         };
                         let _ = this.update_in(cx, |s, w, cx| {
                             s.browser.annotation_capture_task = None;
@@ -593,7 +631,10 @@ impl Workspace {
                                 Err(err) => {
                                     s.push_notice(
                                         notices::NoticeLevel::Warning,
-                                        format!("选区截图失败，将仅带入标注文字：{err}"),
+                                        tf!(
+                                            "Region capture failed; inserting annotation text only: {err}",
+                                            "选区截图失败，将仅带入标注文字：{err}"
+                                        ),
                                         cx,
                                     );
                                     None
@@ -800,7 +841,7 @@ mod tests {
             }],
         };
         let ctx = build_annotation_context(&payload);
-        assert_eq!(ctx.label, "网页标注");
+        assert_eq!(ctx.label, "Webpage Annotation");
         assert_eq!(ctx.summary, "Checkout");
         assert!(!ctx.content.contains("请把按钮改为紫色圆角"));
         let attachments = crate::attachment::Attachments {
@@ -808,14 +849,14 @@ mod tests {
             ..Default::default()
         };
         let combined = attachments.prompt_text("请把按钮改为紫色圆角");
-        assert!(combined.starts_with("请把按钮改为紫色圆角\n\n网页标注：「Checkout」"));
+        assert!(combined.starts_with("请把按钮改为紫色圆角\n\nWebpage Annotation: \"Checkout\""));
         assert!(combined.contains("`button#pay` `border-radius`: `6px` → `12px`"));
 
         let prompt = format_annotation_prompt(&payload);
-        assert!(prompt.contains("「Checkout」(http://localhost:5173/checkout)"));
-        assert!(prompt.contains("`button#pay` (120×40px) — 「立即支付」"));
-        assert!(prompt.contains("框选区域：(5, 10, 200×100px)"));
-        assert!(prompt.contains("自由涂鸦标注：1 处"));
+        assert!(prompt.contains("\"Checkout\" (http://localhost:5173/checkout)"));
+        assert!(prompt.contains("`button#pay` (120×40px) — \"立即支付\""));
+        assert!(prompt.contains("Selected Regions: (5, 10, 200×100px)"));
+        assert!(prompt.contains("Freehand Annotations: 1"));
         assert!(prompt.contains("`button#pay` `border-radius`: `6px` → `12px`"));
         assert!(prompt.contains("请把按钮改为紫色圆角"));
         assert_eq!(

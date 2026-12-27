@@ -60,8 +60,8 @@ impl SendKey {
 
     pub(super) fn newline_hint(self) -> &'static str {
         match self {
-            Self::Enter => "Shift+Enter 换行",
-            Self::ControlEnter => "Enter 换行",
+            Self::Enter => t("Shift+Enter for new line", "Shift+Enter 换行"),
+            Self::ControlEnter => t("Enter for new line", "Enter 换行"),
         }
     }
 }
@@ -72,6 +72,8 @@ fn default_true() -> bool {
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 pub(super) struct General {
+    #[serde(default)]
+    pub language: Language,
     #[serde(default)]
     pub send_key: SendKey,
     #[serde(default)]
@@ -99,6 +101,7 @@ pub(super) struct General {
 impl Default for General {
     fn default() -> Self {
         Self {
+            language: Language::default(),
             send_key: SendKey::default(),
             compact_mode: cfg!(target_os = "macos"),
             escape_stops_agent: false,
@@ -141,14 +144,22 @@ impl Default for SidebarWidths {
 
 pub(super) fn thought_label(level: DefaultThoughtLevel) -> &'static str {
     match level {
-        DefaultThoughtLevel::Auto => "跟随供应商默认",
-        DefaultThoughtLevel::None => "关闭",
-        DefaultThoughtLevel::Minimal => "极低",
-        DefaultThoughtLevel::Low => "低",
-        DefaultThoughtLevel::Medium => "中",
-        DefaultThoughtLevel::High => "高",
-        DefaultThoughtLevel::XHigh => "极高",
+        DefaultThoughtLevel::Auto => t("Provider default", "跟随供应商默认"),
+        DefaultThoughtLevel::None => t("Off", "关闭"),
+        DefaultThoughtLevel::Minimal => t("Minimal", "极低"),
+        DefaultThoughtLevel::Low => t("Low", "低"),
+        DefaultThoughtLevel::Medium => t("Medium", "中"),
+        DefaultThoughtLevel::High => t("High", "高"),
+        DefaultThoughtLevel::XHigh => t("Extra High", "极高"),
     }
+}
+
+fn follow_ui_font_label() -> &'static str {
+    t("Follow interface font", FOLLOW_UI_FONT_LABEL)
+}
+
+fn is_follow_ui_font(value: &str) -> bool {
+    value == FOLLOW_UI_FONT_LABEL || value == "Follow interface font"
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -173,34 +184,41 @@ impl Preferences {
             return Ok(Self::default());
         }
         let mut fields: serde_json::Map<String, serde_json::Value> =
-            crate::command::read_json(path).context("无法读取设置")?;
+            crate::command::read_json(path).context(t("Failed to read settings", "无法读取设置"))?;
         // 独立引擎首次创建设置时，只写入会话和供应商字段。
         if !fields.contains_key("theme") {
             let appearance = serde_json::to_value(Appearance::default())?;
-            for (key, value) in appearance.as_object().context("无法读取默认外观")? {
+            for (key, value) in appearance
+                .as_object()
+                .context(t("Failed to read default appearance", "无法读取默认外观"))?
+            {
                 fields.entry(key.clone()).or_insert_with(|| value.clone());
             }
         }
         let mut preferences: Self =
-            serde_json::from_value(fields.into()).context("无法读取设置")?;
+            serde_json::from_value(fields.into()).context(t("Failed to read settings", "无法读取设置"))?;
         preferences.appearance.size = preferences.appearance.size.clamp(12, 18);
         Ok(preferences)
     }
 
     fn save(&self, path: &Path) -> Result<()> {
-        let dir = path.parent().context("设置文件缺少目录")?;
+        let dir = path
+            .parent()
+            .context(t("Settings file is missing a parent directory", "设置文件缺少目录"))?;
         std::fs::create_dir_all(dir)?;
         let mut file = tempfile::NamedTempFile::new_in(dir)?;
         serde_json::to_writer_pretty(file.as_file_mut(), self)?;
         file.write_all(b"\n")?;
         file.as_file().sync_all()?;
-        file.persist(path).context("无法写入设置")?;
+        file.persist(path)
+            .context(t("Failed to write settings", "无法写入设置"))?;
         Ok(())
     }
 }
 
 pub(super) fn session_preferences(dir: &Path) -> (Appearance, SendKey) {
     let preferences = Preferences::load(&dir.join("settings.json")).unwrap_or_default();
+    i18n::set_language(preferences.general.language);
     (preferences.appearance, preferences.general.send_key)
 }
 
@@ -253,6 +271,7 @@ impl Settings {
             providers,
             updates,
         } = preferences;
+        i18n::set_language(general.language);
         let mut families = cx.text_system().all_font_names();
         families.sort_unstable_by_key(|name| name.to_lowercase());
         families.dedup();
@@ -268,7 +287,7 @@ impl Settings {
         }
         let selected = families.iter().position(|name| name == &appearance.font);
         let mut mono_choices = Vec::with_capacity(families.len() + 1);
-        mono_choices.push(FOLLOW_UI_FONT_LABEL.to_owned());
+        mono_choices.push(follow_ui_font_label().to_owned());
         mono_choices.extend(families.iter().cloned());
         let selected_mono = match appearance.mono_font.as_deref() {
             Some(name) => mono_choices.iter().position(|item| item == name),
@@ -303,7 +322,7 @@ impl Settings {
         cx.subscribe_in(&mono_fonts, w, |workspace, _, event, w, cx| {
             if let SelectEvent::Confirm(Some(choice)) = event {
                 let mut appearance = workspace.settings.appearance.clone();
-                appearance.mono_font = if choice == FOLLOW_UI_FONT_LABEL {
+                appearance.mono_font = if is_follow_ui_font(choice) {
                     None
                 } else {
                     Some(choice.clone())
@@ -371,7 +390,7 @@ impl Settings {
         self.error = self
             .save(self.appearance.clone(), self.general)
             .err()
-            .map(|error| format!("保存设置失败 · {error:#}"));
+            .map(|error| tf!("Failed to save settings · {error:#}", "保存设置失败 · {error:#}"));
     }
 
     pub(super) fn resolve_terminal_shell(&self) -> Option<DetectedShell> {
@@ -391,7 +410,10 @@ impl Settings {
         cx: &mut Context<Workspace>,
     ) {
         if let Err(error) = self.save(appearance.clone(), self.general) {
-            self.error = Some(format!("保存设置失败 · {error:#}"));
+            self.error = Some(tf!(
+                "Failed to save settings · {error:#}",
+                "保存设置失败 · {error:#}"
+            ));
             self.fonts.update(cx, |fonts, cx| {
                 fonts.set_selected_value(&self.appearance.font, w, cx);
             });
@@ -399,7 +421,7 @@ impl Settings {
                 .appearance
                 .mono_font
                 .clone()
-                .unwrap_or_else(|| FOLLOW_UI_FONT_LABEL.to_owned());
+                .unwrap_or_else(|| follow_ui_font_label().to_owned());
             self.mono_fonts.update(cx, |fonts, cx| {
                 fonts.set_selected_value(&mono_val, w, cx);
             });
@@ -438,13 +460,17 @@ impl Workspace {
                     let next: Option<String> = from_value(value)?;
                     appearance.mono_font = next
                         .map(|s| s.trim().to_owned())
-                        .filter(|s| !s.is_empty() && s != FOLLOW_UI_FONT_LABEL);
+                        .filter(|s| !s.is_empty() && !is_follow_ui_font(s));
                 }
                 "size" => {
                     appearance.size = from_value(value)?;
                     ensure!(
                         (12..=18).contains(&appearance.size),
-                        "字号需要在 12 至 18 之间"
+                        "{}",
+                        t(
+                            "Font size must be between 12 and 18",
+                            "字号需要在 12 至 18 之间",
+                        )
                     );
                 }
                 "frosted_glass" => appearance.frosted_glass = from_value(value)?,
@@ -475,7 +501,11 @@ impl Workspace {
                             width.map(|width| width.clamp(LEFT_SIDEBAR_MIN, max)),
                         );
                     } else {
-                        ensure!(self.view.work_dir.is_some(), "请先选中工作区");
+                        ensure!(
+                            self.view.work_dir.is_some(),
+                            "{}",
+                            t("Please select a workspace first", "请先选中工作区")
+                        );
                         let left = ACTIVITY_BAR_RESERVE
                             + if self.left_sidebar_open {
                                 self.left_sidebar_width(viewport, true) + SIDEBAR_HANDLE
@@ -493,7 +523,7 @@ impl Workspace {
                         self.settings.sidebar_widths = previous;
                     }
                 }
-                _ => bail!("未知设置项：{key}"),
+                _ => bail!("{}", tf!("Unknown setting key: {key}", "未知设置项：{key}")),
             }
             if self.settings.appearance != appearance {
                 self.settings.update(appearance, w, cx);
@@ -505,7 +535,7 @@ impl Workspace {
                     .appearance
                     .mono_font
                     .clone()
-                    .unwrap_or_else(|| FOLLOW_UI_FONT_LABEL.to_owned());
+                    .unwrap_or_else(|| follow_ui_font_label().to_owned());
                 self.settings
                     .mono_fonts
                     .update(cx, |fonts, cx| fonts.set_selected_value(&mono_val, w, cx));
@@ -541,6 +571,65 @@ impl Workspace {
         }))
     }
 
+    fn refresh_localized_inputs(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.chats.search_input.update(cx, |input, cx| {
+            input.set_placeholder(
+                t("Search messages in current session…", "搜索当前会话消息…"),
+                w,
+                cx,
+            );
+        });
+        self.chats.model_search_input.update(cx, |input, cx| {
+            input.set_placeholder(
+                t("Search model name or ID…", "搜索模型名称或 ID…"),
+                w,
+                cx,
+            );
+        });
+        self.memory_panel.add_input.update(cx, |input, cx| {
+            input.set_placeholder(t("Remember something new…", "记住新的内容…"), w, cx);
+        });
+        self.memory_panel.edit_input.update(cx, |input, cx| {
+            input.set_placeholder(t("Edit memory entry…", "修改记忆内容…"), w, cx);
+        });
+        self.browser.address_input.update(cx, |input, cx| {
+            input.set_placeholder(
+                t(
+                    "Enter URL, localhost:port, or search…",
+                    "输入网址、localhost:端口 或搜索内容…",
+                ),
+                w,
+                cx,
+            );
+        });
+        self.settings.updates.local_dir_input.update(cx, |input, cx| {
+            input.set_placeholder(
+                t(
+                    r"e.g. D:\code\yi-code\target\release",
+                    r"例如：D:\code\yi-code\target\release",
+                ),
+                w,
+                cx,
+            );
+        });
+        let mut families = cx.text_system().all_font_names();
+        families.sort_unstable_by_key(|name| name.to_lowercase());
+        families.dedup();
+        let mut mono_choices = Vec::with_capacity(families.len() + 1);
+        mono_choices.push(follow_ui_font_label().to_owned());
+        mono_choices.extend(families);
+        let mono_val = self
+            .settings
+            .appearance
+            .mono_font
+            .clone()
+            .unwrap_or_else(|| follow_ui_font_label().to_owned());
+        self.settings.mono_fonts.update(cx, |fonts, cx| {
+            fonts.set_items(SearchableVec::new(mono_choices), w, cx);
+            fonts.set_selected_value(&mono_val, w, cx);
+        });
+    }
+
     fn update_general(&mut self, general: General, w: &mut Window, cx: &mut Context<Self>) {
         match self
             .settings
@@ -549,21 +638,45 @@ impl Workspace {
             Ok(()) => {
                 let enabled_auto_clean = !self.settings.general.auto_clean_merged_workspaces
                     && general.auto_clean_merged_workspaces;
+                let language_changed = general.language != self.settings.general.language;
                 if general.compact_mode != self.settings.general.compact_mode {
                     self.chats.reset_activity_expansion();
                 }
                 self.settings.general = general;
                 self.settings.error = None;
+                if language_changed {
+                    i18n::set_language(general.language);
+                    w.set_window_title(t(
+                        "yi-code · Local Dev Workbench",
+                        "yi-code · 本地开发工作台",
+                    ));
+                    self.refresh_localized_inputs(w, cx);
+                }
                 self.chats.set_send_key(general.send_key, w, cx);
                 self.groups.input.update(cx, |input, cx| {
-                    input.set_submit_on_enter(general.send_key == SendKey::Enter, cx)
+                    input.set_submit_on_enter(general.send_key == SendKey::Enter, cx);
+                    if language_changed {
+                        input.set_placeholder(
+                            t(
+                                "Send a group message, type @ to mention members…",
+                                "发送群消息，输入 @ 指定成员…",
+                            ),
+                            w,
+                            cx,
+                        );
+                    }
                 });
                 if enabled_auto_clean {
                     self.merged_clean_attempted.clear();
                     self.refresh_merged_workspaces(true, cx);
                 }
             }
-            Err(error) => self.settings.error = Some(format!("保存设置失败 · {error:#}")),
+            Err(error) => {
+                self.settings.error = Some(tf!(
+                    "Failed to save settings · {error:#}",
+                    "保存设置失败 · {error:#}"
+                ))
+            }
         }
         cx.notify();
     }
@@ -578,7 +691,12 @@ impl Workspace {
                 self.settings.chat_defaults = defaults;
                 self.settings.error = None;
             }
-            Err(error) => self.settings.error = Some(format!("保存设置失败 · {error:#}")),
+            Err(error) => {
+                self.settings.error = Some(tf!(
+                    "Failed to save settings · {error:#}",
+                    "保存设置失败 · {error:#}"
+                ))
+            }
         }
         cx.notify();
     }
@@ -758,11 +876,14 @@ impl Workspace {
                                 .size(px(32.))
                                 .rounded(px(9.))
                                 .icon(IconName::ArrowLeft)
-                                .accessibility_label("返回工作区")
-                                .tooltip("返回工作区（Esc / Ctrl+,）")
+                                .accessibility_label(t("Back to workspace", "返回工作区"))
+                                .tooltip(t(
+                                    "Back to workspace (Esc / Ctrl+,)",
+                                    "返回工作区（Esc / Ctrl+,）",
+                                ))
                                 .on_click(cx.listener(|s, _, w, cx| s.close_settings(w, cx))),
                         )
-                        .child(heading("设置").text_sm()),
+                        .child(heading(t("Settings", "设置")).text_sm()),
                 ),
             ))
             .child(
@@ -786,13 +907,17 @@ impl Workspace {
                         .gap_1()
                         .children(
                             [
-                                (Page::General, "通用", IconName::Settings),
-                                (Page::Appearance, "外观", IconName::Palette),
-                                (Page::Notifications, "通知", IconName::Bell),
-                                (Page::Providers, "供应商", IconName::Cable),
-                                (Page::Mobile, "移动端", IconName::Smartphone),
-                                (Page::Shortcuts, "快捷键", IconName::Keyboard),
-                                (Page::About, "关于", IconName::Info),
+                                (Page::General, t("General", "通用"), IconName::Settings),
+                                (Page::Appearance, t("Appearance", "外观"), IconName::Palette),
+                                (
+                                    Page::Notifications,
+                                    t("Notifications", "通知"),
+                                    IconName::Bell,
+                                ),
+                                (Page::Providers, t("Providers", "供应商"), IconName::Cable),
+                                (Page::Mobile, t("Mobile", "移动端"), IconName::Smartphone),
+                                (Page::Shortcuts, t("Shortcuts", "快捷键"), IconName::Keyboard),
+                                (Page::About, t("About", "关于"), IconName::Info),
                             ]
                             .into_iter()
                             .enumerate()
@@ -903,6 +1028,36 @@ impl Workspace {
 
     fn general_options(&self, cx: &Context<Self>) -> Div {
         let general = self.settings.general;
+        let weak_lang = cx.weak_entity();
+        let language_dropdown = Button::new("settings-language")
+            .min_w(px(136.))
+            .h(px(32.))
+            .bg(cx.theme().secondary)
+            .border_color(cx.theme().input)
+            .dropdown_caret(true)
+            .label(general.language.native_label())
+            .accessibility_label(tf!(
+                "Language · {}",
+                "语言 · {}",
+                general.language.native_label()
+            ))
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+                for lang in Language::ALL {
+                    let weak = weak_lang.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(lang.native_label())
+                            .checked(general.language == lang)
+                            .on_click(move |_, w, cx| {
+                                let _ = weak.update(cx, |s, cx| {
+                                    let mut general = s.settings.general;
+                                    general.language = lang;
+                                    s.update_general(general, w, cx);
+                                });
+                            }),
+                    );
+                }
+                menu
+            });
         let weak = cx.weak_entity();
         let key = Button::new("settings-send-key")
             .min_w(px(136.))
@@ -911,7 +1066,11 @@ impl Workspace {
             .border_color(cx.theme().input)
             .dropdown_caret(true)
             .label(general.send_key.label())
-            .accessibility_label(format!("发送消息的按键 · {}", general.send_key.label()))
+            .accessibility_label(tf!(
+                "Send message key · {}",
+                "发送消息的按键 · {}",
+                general.send_key.label()
+            ))
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
                 for key in [SendKey::Enter, SendKey::ControlEnter] {
                     let weak = weak.clone();
@@ -930,7 +1089,7 @@ impl Workspace {
                 menu
             });
         let compact = Switch::new("settings-compact-mode")
-            .accessibility_label("紧凑模式")
+            .accessibility_label(t("Compact mode", "紧凑模式"))
             .checked(general.compact_mode)
             .color(cx.theme().ring)
             .on_change(cx.listener(|s, enabled: &bool, w, cx| {
@@ -939,7 +1098,7 @@ impl Workspace {
                 s.update_general(general, w, cx);
             }));
         let escape = Switch::new("settings-escape-stops-agent")
-            .accessibility_label("按 Escape 停止智能体")
+            .accessibility_label(t("Press Escape to stop agent", "按 Escape 停止智能体"))
             .checked(general.escape_stops_agent)
             .color(cx.theme().ring)
             .on_change(cx.listener(|s, enabled: &bool, w, cx| {
@@ -951,28 +1110,33 @@ impl Workspace {
         let scanning_shells = self.settings.shells_scanning;
         let current_shell = general.terminal_shell;
         let shell_button_label = if scanning_shells && detected_shells.is_empty() {
-            "扫描本机终端中…".to_owned()
+            t("Scanning local terminals…", "扫描本机终端中…").to_owned()
         } else if current_shell == TerminalShell::Auto {
             match detected_shells.first() {
-                Some(best) => format!("自动 · {}", best.tab_title),
-                None => "自动".to_owned(),
+                Some(best) => tf!("Auto · {}", "自动 · {}", best.tab_title),
+                None => t("Auto", "自动").to_owned(),
             }
         } else {
             current_shell.label().to_owned()
         };
         let shell_subtitle = if scanning_shells && detected_shells.is_empty() {
-            "正在扫描本机终端…".to_owned()
+            t("Scanning local terminals…", "正在扫描本机终端…").to_owned()
         } else if current_shell != TerminalShell::Auto
             && self.settings.shells_scanned
             && !detected_shells.iter().any(|s| s.kind == current_shell)
         {
             match detected_shells.first() {
-                Some(fallback) => format!(
+                Some(fallback) => tf!(
+                    "{} not detected; falling back to {}",
                     "未检测到 {}，将回退至 {}",
                     current_shell.label(),
                     fallback.name
                 ),
-                None => format!("未检测到 {}", current_shell.label()),
+                None => tf!(
+                    "{} not detected",
+                    "未检测到 {}",
+                    current_shell.label()
+                ),
             }
         } else {
             String::new()
@@ -981,11 +1145,11 @@ impl Workspace {
         let shell_choices = detected_shells.clone();
         let shell_tip = if current_shell == TerminalShell::Auto {
             match detected_shells.first() {
-                Some(best) => format!("{}（{}）", best.name, best.path.display()),
+                Some(best) => tf!("{} ({})", "{}（{}）", best.name, best.path.display()),
                 None => shell_button_label.clone(),
             }
         } else if let Some(found) = detected_shells.iter().find(|s| s.kind == current_shell) {
-            format!("{}（{}）", found.name, found.path.display())
+            tf!("{} ({})", "{}（{}）", found.name, found.path.display())
         } else {
             shell_button_label.clone()
         };
@@ -997,7 +1161,10 @@ impl Workspace {
             .border_color(cx.theme().input)
             .dropdown_caret(true)
             .tooltip(shell_tip)
-            .accessibility_label(format!("默认终端 · {shell_button_label}"))
+            .accessibility_label(tf!(
+                "Default terminal · {shell_button_label}",
+                "默认终端 · {shell_button_label}"
+            ))
             .child(
                 div()
                     .flex_1()
@@ -1021,9 +1188,12 @@ impl Workspace {
                 );
                 if shell_choices.is_empty() {
                     menu = menu.separator().label(if scanning_shells {
-                        "正在扫描本机终端…"
+                        t("Scanning local terminals…", "正在扫描本机终端…")
                     } else {
-                        "未扫描到可用终端，可点击右侧刷新按钮重试"
+                        t(
+                            "No terminals found. Click refresh on the right to retry.",
+                            "未扫描到可用终端，可点击右侧刷新按钮重试",
+                        )
                     });
                 } else {
                     menu = menu.separator();
@@ -1054,8 +1224,8 @@ impl Workspace {
                     .icon(gpui::assets::IconName::RefreshCw)
                     .size(px(30.))
                     .rounded(px(8.))
-                    .tooltip("重新扫描本机终端")
-                    .accessibility_label("重新扫描本机终端")
+                    .tooltip(t("Rescan local terminals", "重新扫描本机终端"))
+                    .accessibility_label(t("Rescan local terminals", "重新扫描本机终端"))
                     .disabled(scanning_shells)
                     .on_click(cx.listener(|s, _, _, cx| {
                         s.scan_terminal_shells(cx);
@@ -1063,7 +1233,10 @@ impl Workspace {
             )
             .child(terminal_shell_dropdown);
         let keep_terminals = Switch::new("settings-keep-terminals-in-background")
-            .accessibility_label("退出时保持终端后台运行")
+            .accessibility_label(t(
+                "Keep terminals running in background on exit",
+                "退出时保持终端后台运行",
+            ))
             .checked(general.keep_terminals_in_background)
             .color(cx.theme().ring)
             .on_change(cx.listener(|s, enabled: &bool, w, cx| {
@@ -1072,7 +1245,7 @@ impl Workspace {
                 s.update_general(general, w, cx);
             }));
         let auto_clean_merged = Switch::new("settings-auto-clean-merged-workspaces")
-            .accessibility_label("自动清理已合并工作区")
+            .accessibility_label(t("Auto-clean merged workspaces", "自动清理已合并工作区"))
             .checked(general.auto_clean_merged_workspaces)
             .color(cx.theme().ring)
             .on_change(cx.listener(|s, enabled: &bool, w, cx| {
@@ -1082,7 +1255,10 @@ impl Workspace {
             }));
         let defaults = self.settings.chat_defaults.clone();
         let default_full_access = Switch::new("settings-default-full-access")
-            .accessibility_label("新建会话默认完全访问")
+            .accessibility_label(t(
+                "Default to Full Access for new sessions",
+                "新建会话默认完全访问",
+            ))
             .checked(defaults.default_full_access)
             .color(cx.theme().ring)
             .on_change(cx.listener(|s, enabled: &bool, _, cx| {
@@ -1101,7 +1277,10 @@ impl Workspace {
             .border_color(cx.theme().input)
             .dropdown_caret(true)
             .label(current_label)
-            .accessibility_label(format!("默认思考程度 · {current_label}"))
+            .accessibility_label(tf!(
+                "Default thinking level · {current_label}",
+                "默认思考程度 · {current_label}"
+            ))
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
                 for &level in DefaultThoughtLevel::value_variants() {
                     let weak = weak_thought.clone();
@@ -1125,7 +1304,7 @@ impl Workspace {
             .max_w(px(720.))
             .mx_auto()
             .gap_4()
-            .child(heading("通用"))
+            .child(heading(t("General", "通用")))
             .child(
                 col()
                     .px_4()
@@ -1134,24 +1313,48 @@ impl Workspace {
                     .border_color(cx.theme().border)
                     .bg(Surfaces::new(cx).card)
                     .child(option_row_with_hint(
-                        "发送消息的按键",
-                        general.send_key.newline_hint(),
-                        key,
+                        t("Language", "语言"),
+                        t(
+                            "Interface display language (English by default)",
+                            "界面显示语言（默认英文）",
+                        ),
+                        language_dropdown,
                         cx,
                     ))
                     .child(
-                        option_row_with_hint("紧凑模式", "默认折叠思考过程与工具", compact, cx)
-                            .border_t_1()
-                            .border_color(cx.theme().border),
-                    )
-                    .child(
-                        option_row("按 Escape 停止智能体", escape)
-                            .border_t_1()
-                            .border_color(cx.theme().border),
+                        option_row_with_hint(
+                            t("Send message key", "发送消息的按键"),
+                            general.send_key.newline_hint(),
+                            key,
+                            cx,
+                        )
+                        .border_t_1()
+                        .border_color(cx.theme().border),
                     )
                     .child(
                         option_row_with_hint(
-                            "默认终端",
+                            t("Compact mode", "紧凑模式"),
+                            t(
+                                "Collapse thinking process and tools by default",
+                                "默认折叠思考过程与工具",
+                            ),
+                            compact,
+                            cx,
+                        )
+                        .border_t_1()
+                        .border_color(cx.theme().border),
+                    )
+                    .child(
+                        option_row(
+                            t("Press Escape to stop agent", "按 Escape 停止智能体"),
+                            escape,
+                        )
+                        .border_t_1()
+                        .border_color(cx.theme().border),
+                    )
+                    .child(
+                        option_row_with_hint(
+                            t("Default terminal", "默认终端"),
                             shell_subtitle,
                             terminal_shell_controls,
                             cx,
@@ -1161,8 +1364,11 @@ impl Workspace {
                     )
                     .child(
                         option_row_with_hint(
-                            "退出时保持终端后台运行",
-                            "下次打开自动重连",
+                            t(
+                                "Keep terminals running in background on exit",
+                                "退出时保持终端后台运行",
+                            ),
+                            t("Automatically reconnect on next launch", "下次打开自动重连"),
                             keep_terminals,
                             cx,
                         )
@@ -1171,8 +1377,11 @@ impl Workspace {
                     )
                     .child(
                         option_row_with_hint(
-                            "自动清理已合并工作区",
-                            "分支已合并且无未提交改动与活跃会话时自动清理",
+                            t("Auto-clean merged workspaces", "自动清理已合并工作区"),
+                            t(
+                                "Clean up automatically when branch is merged with no uncommitted changes or active sessions",
+                                "分支已合并且无未提交改动与活跃会话时自动清理",
+                            ),
                             auto_clean_merged,
                             cx,
                         )
@@ -1180,7 +1389,10 @@ impl Workspace {
                         .border_color(cx.theme().border),
                     ),
             )
-            .child(hint("新会话默认配置", cx).font_weight(FontWeight::SEMIBOLD))
+            .child(
+                hint(t("New session defaults", "新会话默认配置"), cx)
+                    .font_weight(FontWeight::SEMIBOLD),
+            )
             .child(
                 col()
                     .px_4()
@@ -1188,11 +1400,17 @@ impl Workspace {
                     .border_1()
                     .border_color(cx.theme().border)
                     .bg(Surfaces::new(cx).card)
-                    .child(option_row("默认「完全访问」权限", default_full_access))
+                    .child(option_row(
+                        t("Default to Full Access", "默认「完全访问」权限"),
+                        default_full_access,
+                    ))
                     .child(
-                        option_row("默认思考程度", thought_dropdown)
-                            .border_t_1()
-                            .border_color(cx.theme().border),
+                        option_row(
+                            t("Default thinking level", "默认思考程度"),
+                            thought_dropdown,
+                        )
+                        .border_t_1()
+                        .border_color(cx.theme().border),
                     ),
             )
             .when_some(self.settings.error.as_ref(), |d, err| {
@@ -1203,7 +1421,7 @@ impl Workspace {
     fn notification_options(&self, cx: &Context<Self>) -> Div {
         let general = self.settings.general;
         let desktop_notifications = Switch::new("settings-desktop-notifications")
-            .accessibility_label("后台桌面提醒")
+            .accessibility_label(t("Background desktop notifications", "后台桌面提醒"))
             .checked(general.desktop_notifications)
             .color(cx.theme().ring)
             .on_change(cx.listener(|s, enabled: &bool, w, cx| {
@@ -1212,7 +1430,7 @@ impl Workspace {
                 s.update_general(general, w, cx);
             }));
         let notification_sound = Switch::new("settings-notification-sound")
-            .accessibility_label("提醒提示音")
+            .accessibility_label(t("Notification sound", "提醒提示音"))
             .checked(general.notification_sound)
             .color(cx.theme().ring)
             .on_change(cx.listener(|s, enabled: &bool, w, cx| {
@@ -1221,7 +1439,7 @@ impl Workspace {
                 s.update_general(general, w, cx);
             }));
         let notify_complete = Switch::new("settings-notify-complete")
-            .accessibility_label("本轮回复完成时提醒")
+            .accessibility_label(t("Notify when turn completes", "本轮回复完成时提醒"))
             .checked(general.notify_on_complete)
             .color(cx.theme().ring)
             .on_change(cx.listener(|s, enabled: &bool, w, cx| {
@@ -1230,7 +1448,7 @@ impl Workspace {
                 s.update_general(general, w, cx);
             }));
         let notify_approval = Switch::new("settings-notify-approval")
-            .accessibility_label("请求审批时提醒")
+            .accessibility_label(t("Notify on approval request", "请求审批时提醒"))
             .checked(general.notify_on_approval)
             .color(cx.theme().ring)
             .on_change(cx.listener(|s, enabled: &bool, w, cx| {
@@ -1239,7 +1457,7 @@ impl Workspace {
                 s.update_general(general, w, cx);
             }));
         let notify_question = Switch::new("settings-notify-question")
-            .accessibility_label("提问卡片出现时提醒")
+            .accessibility_label(t("Notify when a question appears", "提问卡片出现时提醒"))
             .checked(general.notify_on_question)
             .color(cx.theme().ring)
             .on_change(cx.listener(|s, enabled: &bool, w, cx| {
@@ -1256,15 +1474,18 @@ impl Workspace {
             .bg(cx.theme().secondary)
             .border_1()
             .border_color(cx.theme().border)
-            .label("发送测试提醒")
+            .label(t("Send test notification", "发送测试提醒"))
             .on_click(cx.listener(|s, _, _, cx| {
                 if s.settings.general.notification_sound {
                     crate::notify::play_sound(crate::notify::AlertKind::Completed);
                 }
                 if s.settings.general.desktop_notifications {
                     crate::notify::send_windows_toast(
-                        "测试提醒",
-                        "点击此系统通知可切换回 yi-code 窗口。",
+                        t("Test notification", "测试提醒"),
+                        t(
+                            "Click this notification to return to yi-code.",
+                            "点击此系统通知可切换回 yi-code 窗口。",
+                        ),
                         None,
                     );
                 }
@@ -1272,19 +1493,36 @@ impl Workspace {
                     s.settings.general.desktop_notifications,
                     s.settings.general.notification_sound,
                 ) {
-                    (true, true) => "已发送系统通知与应用内提醒，请确认是否收到通知及提示音。",
-                    (true, false) => "已发送系统通知与应用内提醒，提示音已关闭。",
-                    (false, true) => "已发送应用内提醒，桌面通知已关闭，请确认是否听到提示音。",
-                    (false, false) => "已发送应用内提醒，桌面通知与提示音均已关闭。",
+                    (true, true) => t(
+                        "Sent system and in-app notifications. Check that you received the notification and heard the sound.",
+                        "已发送系统通知与应用内提醒，请确认是否收到通知及提示音。",
+                    ),
+                    (true, false) => t(
+                        "Sent system and in-app notifications (sound is off).",
+                        "已发送系统通知与应用内提醒，提示音已关闭。",
+                    ),
+                    (false, true) => t(
+                        "Sent in-app notification (desktop notifications are off). Check that you heard the sound.",
+                        "已发送应用内提醒，桌面通知已关闭，请确认是否听到提示音。",
+                    ),
+                    (false, false) => t(
+                        "Sent in-app notification (desktop notifications and sound are off).",
+                        "已发送应用内提醒，桌面通知与提示音均已关闭。",
+                    ),
                 };
-                s.push_notice_titled(notices::NoticeLevel::Info, "测试提醒", message, cx);
+                s.push_notice_titled(
+                    notices::NoticeLevel::Info,
+                    t("Test notification", "测试提醒"),
+                    message,
+                    cx,
+                );
             }));
         col()
             .w_full()
             .max_w(px(720.))
             .mx_auto()
             .gap_4()
-            .child(heading("通知"))
+            .child(heading(t("Notifications", "通知")))
             .child(
                 col()
                     .px_4()
@@ -1293,23 +1531,26 @@ impl Workspace {
                     .border_color(cx.theme().border)
                     .bg(Surfaces::new(cx).card)
                     .child(option_row_with_hint(
-                        "后台桌面提醒",
-                        "窗口在后台时发送系统通知",
+                        t("Background desktop notifications", "后台桌面提醒"),
+                        t(
+                            "Send system notifications when the window is in the background",
+                            "窗口在后台时发送系统通知",
+                        ),
                         desktop_notifications,
                         cx,
                     ))
                     .child(
-                        option_row("提醒提示音", notification_sound)
+                        option_row(t("Notification sound", "提醒提示音"), notification_sound)
                             .border_t_1()
                             .border_color(cx.theme().border),
                     )
                     .child(
-                        option_row("验证提醒效果", test_button)
+                        option_row(t("Test notifications", "验证提醒效果"), test_button)
                             .border_t_1()
                             .border_color(cx.theme().border),
                     ),
             )
-            .child(hint("触发场景", cx).font_weight(FontWeight::SEMIBOLD))
+            .child(hint(t("Triggers", "触发场景"), cx).font_weight(FontWeight::SEMIBOLD))
             .child(
                 col()
                     .px_4()
@@ -1317,16 +1558,22 @@ impl Workspace {
                     .border_1()
                     .border_color(cx.theme().border)
                     .bg(Surfaces::new(cx).card)
-                    .child(option_row("本轮回复完成", notify_complete))
+                    .child(option_row(
+                        t("Turn completed", "本轮回复完成"),
+                        notify_complete,
+                    ))
                     .child(
-                        option_row("请求权限审批", notify_approval)
+                        option_row(t("Approval requested", "请求权限审批"), notify_approval)
                             .border_t_1()
                             .border_color(cx.theme().border),
                     )
                     .child(
-                        option_row("出现提问卡片", notify_question)
-                            .border_t_1()
-                            .border_color(cx.theme().border),
+                        option_row(
+                            t("Question prompt appeared", "出现提问卡片"),
+                            notify_question,
+                        )
+                        .border_t_1()
+                        .border_color(cx.theme().border),
                     ),
             )
             .when_some(self.settings.error.as_ref(), |d, err| {
@@ -1343,11 +1590,11 @@ impl Workspace {
             [
                 (
                     ThemeChoice::System,
-                    "跟随系统",
+                    t("System", "跟随系统"),
                     Icon::new(IconName::Monitor),
                 ),
-                (ThemeChoice::Light, "白天", sun_icon()),
-                (ThemeChoice::Dark, "黑夜", moon_icon()),
+                (ThemeChoice::Light, t("Light", "白天"), sun_icon()),
+                (ThemeChoice::Dark, t("Dark", "黑夜"), moon_icon()),
             ]
             .into_iter()
             .map(|(theme, label, icon)| {
@@ -1388,7 +1635,7 @@ impl Workspace {
                 .size(px(32.))
                 .px_0()
                 .rounded_md()
-                .accessibility_label(format!("主题色 · {label}"))
+                .accessibility_label(tf!("Accent color · {label}", "主题色 · {label}"))
                 .tooltip(label)
                 .selected(active)
                 .child(
@@ -1419,7 +1666,7 @@ impl Workspace {
         }));
         let size = prefs.size;
         let glass_switch = Switch::new("settings-frosted-glass")
-            .accessibility_label("毛玻璃效果")
+            .accessibility_label(t("Frosted glass", "毛玻璃效果"))
             .checked(prefs.frosted_glass)
             .color(cx.theme().ring)
             .on_change(cx.listener(|s, enabled: &bool, w, cx| {
@@ -1435,7 +1682,7 @@ impl Workspace {
             .border_color(cx.theme().input)
             .dropdown_caret(true)
             .label(format!("{size} px"))
-            .accessibility_label(format!("字号 · {size} px"))
+            .accessibility_label(tf!("Font size · {size} px", "字号 · {size} px"))
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
                 for next in 12..=18 {
                     let weak = weak.clone();
@@ -1458,7 +1705,7 @@ impl Workspace {
             .max_w(px(720.))
             .mx_auto()
             .gap_4()
-            .child(heading("外观"))
+            .child(heading(t("Appearance", "外观")))
             .child(
                 col()
                     .px_4()
@@ -1466,27 +1713,32 @@ impl Workspace {
                     .border_1()
                     .border_color(cx.theme().border)
                     .bg(surfaces.card)
-                    .child(option_row("主题", theme_choices))
+                    .child(option_row(t("Theme", "主题"), theme_choices))
                     .child(
-                        option_row("毛玻璃效果", glass_switch)
+                        option_row(t("Frosted glass", "毛玻璃效果"), glass_switch)
                             .border_t_1()
                             .border_color(cx.theme().border),
                     )
                     .child(
-                        option_row_with_hint("主题色", prefs.accent.label(), accents, cx)
-                            .border_t_1()
-                            .border_color(cx.theme().border),
+                        option_row_with_hint(
+                            t("Accent color", "主题色"),
+                            prefs.accent.label(),
+                            accents,
+                            cx,
+                        )
+                        .border_t_1()
+                        .border_color(cx.theme().border),
                     )
                     .child(
                         option_row(
-                            "字体",
+                            t("Font", "字体"),
                             div().w(px(226.)).child(
                                 Select::new(&self.settings.fonts)
                                     .py_0()
                                     .h(px(32.))
-                                    .accessibility_label("界面字体")
-                                    .placeholder("选择系统字体")
-                                    .search_placeholder("搜索字体")
+                                    .accessibility_label(t("Interface font", "界面字体"))
+                                    .placeholder(t("Choose system font", "选择系统字体"))
+                                    .search_placeholder(t("Search fonts", "搜索字体"))
                                     .menu_max_h(px(280.)),
                             ),
                         )
@@ -1495,14 +1747,17 @@ impl Workspace {
                     )
                     .child(
                         option_row(
-                            "代码与终端字体",
+                            t("Code & terminal font", "代码与终端字体"),
                             div().w(px(226.)).child(
                                 Select::new(&self.settings.mono_fonts)
                                     .py_0()
                                     .h(px(32.))
-                                    .accessibility_label("代码与终端字体")
-                                    .placeholder("选择代码与终端字体")
-                                    .search_placeholder("搜索字体")
+                                    .accessibility_label(t("Code & terminal font", "代码与终端字体"))
+                                    .placeholder(t(
+                                        "Choose code & terminal font",
+                                        "选择代码与终端字体",
+                                    ))
+                                    .search_placeholder(t("Search fonts", "搜索字体"))
                                     .menu_max_h(px(280.)),
                             ),
                         )
@@ -1510,7 +1765,7 @@ impl Workspace {
                         .border_color(cx.theme().border),
                     )
                     .child(
-                        option_row("字号", sizes)
+                        option_row(t("Font size", "字号"), sizes)
                             .border_t_1()
                             .border_color(cx.theme().border),
                     ),
@@ -1533,7 +1788,7 @@ impl Workspace {
             .max_w(px(720.))
             .mx_auto()
             .gap_4()
-            .child(heading("关于"))
+            .child(heading(t("About", "关于")))
             .child(
                 col()
                     .px_4()
@@ -1546,17 +1801,17 @@ impl Workspace {
                             col()
                                 .gap_1()
                                 .child(heading("yi-code").text_lg())
-                                .child(hint("本地开发工作台", cx)),
+                                .child(hint(t("Local Dev Workbench", "本地开发工作台"), cx)),
                         ),
                     )
                     .child(
-                        option_row("版本", hint(version, cx).text_sm())
+                        option_row(t("Version", "版本"), hint(version, cx).text_sm())
                             .border_t_1()
                             .border_color(cx.theme().border),
                     )
                     .child(
                         option_row(
-                            "平台",
+                            t("Platform", "平台"),
                             hint(format!("{platform} · {}", std::env::consts::ARCH), cx).text_sm(),
                         )
                         .border_t_1()
@@ -1564,9 +1819,15 @@ impl Workspace {
                     )
                     .child(
                         option_row(
-                            "支持的运行时",
-                            hint("Codex、Antigravity、OpenCode、CodeBuddy、Pi、系统终端", cx)
-                                .text_sm(),
+                            t("Supported runtimes", "支持的运行时"),
+                            hint(
+                                t(
+                                    "Codex, Antigravity, OpenCode, CodeBuddy, Pi, System Terminal",
+                                    "Codex、Antigravity、OpenCode、CodeBuddy、Pi、系统终端",
+                                ),
+                                cx,
+                            )
+                            .text_sm(),
                         )
                         .border_t_1()
                         .border_color(cx.theme().border),
@@ -1730,11 +1991,13 @@ mod tests {
     #[test]
     fn general_terminal_shell_defaults_and_roundtrips() {
         let legacy: super::General = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.language, super::Language::En);
         assert_eq!(legacy.terminal_shell, super::TerminalShell::Auto);
         assert!(legacy.keep_terminals_in_background);
         assert!(!legacy.auto_clean_merged_workspaces);
 
         let updated = super::General {
+            language: super::Language::ZhCn,
             terminal_shell: super::TerminalShell::Pwsh,
             keep_terminals_in_background: false,
             auto_clean_merged_workspaces: true,
@@ -1742,9 +2005,11 @@ mod tests {
         };
         let json = serde_json::to_string(&updated).unwrap();
         let restored: super::General = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.language, super::Language::ZhCn);
         assert_eq!(restored.terminal_shell, super::TerminalShell::Pwsh);
         assert!(!restored.keep_terminals_in_background);
         assert!(restored.auto_clean_merged_workspaces);
+        assert_eq!(super::General::default().language, super::Language::En);
         assert!(!super::General::default().auto_clean_merged_workspaces);
     }
 }

@@ -25,6 +25,10 @@ use gpui::{
 use std::{collections::HashSet, path::PathBuf, sync::Arc, time::Duration};
 use uuid::Uuid;
 use yi_session::short;
+pub(crate) use yi_session::{
+    i18n::{self, Language, is_zh, t},
+    tf,
+};
 
 mod acp_chat;
 mod ambient_floor;
@@ -180,14 +184,17 @@ pub fn init(cx: &mut App) {
         ]);
         cx.set_menus([
             gpui::Menu::new("yi-code").items([
-                gpui::MenuItem::action("关于 yi-code 与软件更新", ShowAbout),
-                gpui::MenuItem::action("设置…", OpenSettings),
+                gpui::MenuItem::action(
+                    t("About yi-code & Updates", "关于 yi-code 与软件更新"),
+                    ShowAbout,
+                ),
+                gpui::MenuItem::action(t("Settings…", "设置…"), OpenSettings),
                 gpui::MenuItem::Separator,
-                gpui::MenuItem::action("退出 yi-code", QuitWorkbench),
+                gpui::MenuItem::action(t("Quit yi-code", "退出 yi-code"), QuitWorkbench),
             ]),
-            gpui::Menu::new("文件").items([
-                gpui::MenuItem::action("添加项目…", AddProject),
-                gpui::MenuItem::action("新建会话", NewSession),
+            gpui::Menu::new(t("File", "文件")).items([
+                gpui::MenuItem::action(t("Add Project…", "添加项目…"), AddProject),
+                gpui::MenuItem::action(t("New Session", "新建会话"), NewSession),
             ]),
         ]);
     }
@@ -513,15 +520,20 @@ pub struct Workspace {
 impl Workspace {
     pub fn new(dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let path = cx.new(|cx| InputState::new(window, cx).placeholder(r"D:\code\project"));
-        let project_name =
-            cx.new(|cx| InputState::new(window, cx).placeholder("留空则默认使用目录名"));
-        let workspace_name = cx.new(|cx| InputState::new(window, cx).placeholder("输入工作区名称"));
+        let project_name = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t("Leave blank to use folder name", "留空则默认使用目录名"))
+        });
+        let workspace_name = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t("Enter workspace name", "输入工作区名称"))
+        });
         let review_message = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(2, 4)
-                .placeholder("填写提交说明…")
+                .placeholder(t("Commit message…", "填写提交说明…"))
         });
-        let sidebar_search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索"));
+        let sidebar_search =
+            cx.new(|cx| InputState::new(window, cx).placeholder(t("Search", "搜索")));
         cx.subscribe_in(&sidebar_search, window, |_, _, _: &InputEvent, _, cx| {
             cx.notify();
         })
@@ -1109,7 +1121,10 @@ impl Workspace {
                             if !deleted_sessions.is_empty()
                                 && let Err(error) = s.chats.delete_session_data(&deleted_sessions)
                             {
-                                cleanup_errors.push(format!("部分会话数据清理失败：{error:#}"));
+                                cleanup_errors.push(tf!(
+                                    "Failed to clean up some session data: {error:#}",
+                                    "部分会话数据清理失败：{error:#}"
+                                ));
                             }
                             let restored = match &cmd {
                                 Command::Archive(slug, false) => vec![slug.as_str()],
@@ -1120,11 +1135,17 @@ impl Workspace {
                                 if s.view.library.session_workspace(slug).is_some_and(|(_, _, t)| t.helper_for.is_some())
                                     && let Err(error) = HelperResult::remove(&s.ui_state_dir, slug)
                                 {
-                                    let warning = format!("清理协助结果失败：{error:#}");
+                                    let warning = tf!(
+                                        "Failed to clean up collaboration result: {error:#}",
+                                        "清理协助结果失败：{error:#}"
+                                    );
                                     if matches!(&cmd, Command::Archive(_, false))
                                         && let Some(pending) = &mut s.pending_cli
                                     {
-                                        pending.warn(format!("会话已恢复，{warning}"));
+                                        pending.warn(tf!(
+                                            "Session restored, {warning}",
+                                            "会话已恢复，{warning}"
+                                        ));
                                     }
                                     cleanup_errors.push(warning);
                                 }
@@ -1274,14 +1295,13 @@ impl Workspace {
                         {
                             let project = &s.view.library.projects[p];
                             let workspace = &project.workspaces[w];
+                            let project_name = project.name();
+                            let workspace_name = &workspace.name;
                             Some((
                                 id.clone(),
-                                format!(
-                                    "工作区「{} / {}」（分支 {} 已合并到 {}）已自动清理。",
-                                    project.name(),
-                                    workspace.name,
-                                    branch,
-                                    base_branch
+                                tf!(
+                                    "Workspace \"{project_name} / {workspace_name}\" (branch {branch} merged into {base_branch}) was automatically cleaned up.",
+                                    "工作区「{project_name} / {workspace_name}」（分支 {branch} 已合并到 {base_branch}）已自动清理。"
                                 ),
                             ))
                         } else {
@@ -1331,7 +1351,10 @@ impl Workspace {
                             s.worktree_lookup = None;
                             s.push_notice_with(
                                 notices::NoticeLevel::Success,
-                                Some("已自动清理已合并工作区".into()),
+                                Some(
+                                    t("Auto-cleaned Merged Workspace", "已自动清理已合并工作区")
+                                        .into(),
+                                ),
                                 msg,
                                 None,
                                 cx,
@@ -1796,7 +1819,11 @@ impl Workspace {
                     return;
                 }
             } else {
-                let msg = "后台工作线程已关闭，请重新打开应用".to_string();
+                let msg = t(
+                    "Background worker closed. Please reopen the app.",
+                    "后台工作线程已关闭，请重新打开应用",
+                )
+                .to_string();
                 if self.form.as_ref().is_some_and(Form::is_modal) {
                     self.error = Some(msg.clone());
                 }
@@ -1892,7 +1919,11 @@ impl Workspace {
                             self.begin_workspace_form(project, Some(workspace), w, cx);
                         } else {
                             self.form = self.form_backdrop.take();
-                            self.push_notice(notices::NoticeLevel::Error, "工作区已移除", cx);
+                            self.push_notice(
+                                notices::NoticeLevel::Error,
+                                t("Workspace was removed", "工作区已移除"),
+                                cx,
+                            );
                         }
                         return;
                     }
@@ -1994,7 +2025,7 @@ impl Workspace {
                     files: false,
                     directories: true,
                     multiple: false,
-                    prompt: Some("选择项目目录".into()),
+                    prompt: Some(t("Select Project Directory", "选择项目目录").into()),
                 });
                 cx.spawn_in(w, async move |this, cx| {
                     let result = paths.await;
@@ -2026,7 +2057,7 @@ impl Workspace {
                 Some(Form::RenameProject(project, _)) => {
                     let name = self.project_name.read(cx).value().to_string();
                     if name.trim().is_empty() {
-                        self.error = Some("请输入项目名称".into());
+                        self.error = Some(t("Please enter a project name", "请输入项目名称").into());
                         self.project_name.focus_handle(cx).focus(w, cx);
                     } else {
                         self.run(Command::RenameProject(project, name), cx);
@@ -2035,7 +2066,7 @@ impl Workspace {
                 Some(Form::RenameSession(slug, _)) => {
                     let name = self.workspace_name.read(cx).value().to_string();
                     if name.trim().is_empty() {
-                        self.error = Some("请输入会话名称".into());
+                        self.error = Some(t("Please enter a session name", "请输入会话名称").into());
                         self.workspace_name.focus_handle(cx).focus(w, cx);
                     } else {
                         self.run(Command::RenameSession(slug, name), cx);
@@ -2044,7 +2075,7 @@ impl Workspace {
                 Some(Form::NewBranch(wid)) => {
                     let branch = self.workspace_name.read(cx).value().to_string();
                     if branch.trim().is_empty() {
-                        self.error = Some("请输入新分支名称".into());
+                        self.error = Some(t("Please enter a branch name", "请输入新分支名称").into());
                         self.workspace_name.focus_handle(cx).focus(w, cx);
                     } else {
                         self.run(Command::CheckoutBranch(wid, branch, true), cx);
@@ -2096,7 +2127,8 @@ impl Workspace {
                 Some(Form::Project) => {
                     let path = self.path.read(cx).value();
                     if path.trim().is_empty() {
-                        self.error = Some("请选择项目目录".into());
+                        self.error =
+                            Some(t("Please select a project directory", "请选择项目目录").into());
                         self.path.focus_handle(cx).focus(w, cx);
                     } else {
                         let name = self.project_name.read(cx).value().trim().to_owned();
@@ -2122,7 +2154,10 @@ impl Workspace {
                 else {
                     self.push_notice(
                         notices::NoticeLevel::Error,
-                        "请在设置中启用可用的供应商。",
+                        t(
+                            "Please enable an available provider in Settings.",
+                            "请在设置中启用可用的供应商。",
+                        ),
                         cx,
                     );
                     return;
@@ -2804,8 +2839,8 @@ impl Workspace {
                                 .icon(gpui::assets::IconName::X)
                                 .size(px(28.))
                                 .rounded(px(8.))
-                                .accessibility_label("关闭弹窗")
-                                .tooltip("关闭（Esc）")
+                                .accessibility_label(t("Close dialog", "关闭弹窗"))
+                                .tooltip(t("Close (Esc)", "关闭（Esc）"))
                                 .disabled(busy)
                                 .on_click(cx.listener(|s, _, w, cx| {
                                     s.click(Click::Cancel, w, cx);
@@ -2861,11 +2896,15 @@ impl Workspace {
 
     fn command_form(&self, form: &Form, cx: &Context<Self>) -> Div {
         let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
-        let deletion: Option<(String, SharedString, &str)> = match form {
+        let deletion: Option<(String, SharedString, &'static str)> = match form {
             Form::Delete(_, name) => Some((
-                format!("删除「{name}」？"),
-                "删除会话记录并结束关联的进程。工作树、Git 分支和已写入的文件会保留。".into(),
-                "确认删除",
+                tf!("Delete \"{name}\"?", "删除「{name}」？"),
+                t(
+                    "Deletes the session record and ends its associated process. Worktrees, Git branches, and written files are preserved.",
+                    "删除会话记录并结束关联的进程。工作树、Git 分支和已写入的文件会保留。",
+                )
+                .into(),
+                t("Delete", "确认删除"),
             )),
             Form::DeleteProject(project_index) => self
                 .view
@@ -2881,41 +2920,76 @@ impl Workspace {
                         .map(|ws| ws.sessions.len())
                         .sum();
                     let detail: SharedString = if ws_count == 0 && session_count == 0 {
-                        "将从项目列表中移除该项目及其脚本配置。本地项目目录、Git 工作树、项目记忆与全局 Bot 均会保留。".into()
+                        t(
+                            "Removes this project and its script configurations from the project list. Local project directories, Git worktrees, project memory, and global bots are preserved.",
+                            "将从项目列表中移除该项目及其脚本配置。本地项目目录、Git 工作树、项目记忆与全局 Bot 均会保留。",
+                        )
+                        .into()
                     } else {
-                        format!(
+                        tf!(
+                            "Removes this project from the list and deletes its {ws_count} workspace(s), {session_count} session(s), scripts, and group chat records. Running sessions will stop. Local project directories, Git worktrees, project memory, and global bots are preserved.",
                             "将从项目列表中移除该项目，同时删除其下 {ws_count} 个工作区、{session_count} 个会话及脚本与群聊记录，运行中的会话会结束。本地项目目录、Git 工作树、项目记忆与全局 Bot 均会保留。"
                         )
                         .into()
                     };
-                    (format!("删除项目「{}」？", project.name()), detail, "确认删除")
+                    let project_name = project.name();
+                    (
+                        tf!(
+                            "Delete project \"{project_name}\"?",
+                            "删除项目「{project_name}」？"
+                        ),
+                        detail,
+                        t("Delete", "确认删除"),
+                    )
                 }),
             Form::DeleteWorkspace(id) => self.view.library.workspace_index(id).map(|(p, w)| {
                 let workspace = &self.view.library.projects[p].workspaces[w];
                 let detail = if workspace.sessions.is_empty() {
-                    "项目文件、Git 工作树、项目记忆与全局 Bot 均会保留。"
+                    t(
+                        "Project files, Git worktrees, project memory, and global bots are preserved.",
+                        "项目文件、Git 工作树、项目记忆与全局 Bot 均会保留。",
+                    )
                 } else {
-                    "此工作区的会话和待发消息将一并删除，运行中的会话会结束。项目文件、Git 工作树、项目记忆与全局 Bot 均会保留。"
+                    t(
+                        "Sessions and queued messages in this workspace will be deleted, and running sessions will stop. Project files, Git worktrees, project memory, and global bots are preserved.",
+                        "此工作区的会话和待发消息将一并删除，运行中的会话会结束。项目文件、Git 工作树、项目记忆与全局 Bot 均会保留。",
+                    )
                 };
+                let ws_name = &workspace.name;
                 (
-                    format!("删除工作区「{}」？", workspace.name),
+                    tf!(
+                        "Delete workspace \"{ws_name}\"?",
+                        "删除工作区「{ws_name}」？"
+                    ),
                     detail.into(),
-                    "确认删除",
+                    t("Delete", "确认删除"),
                 )
             }),
             Form::DeleteGroup(id) => self.view.library.group(*id).map(|(_, group)| {
+                let group_name = &group.name;
                 (
-                    format!("删除群聊「{}」？", group.name),
-                    "将删除群聊记录和成员的专属会话，保留全局 Bot 和项目文件。".into(),
-                    "确认删除",
+                    tf!(
+                        "Delete group chat \"{group_name}\"?",
+                        "删除群聊「{group_name}」？"
+                    ),
+                    t(
+                        "Deletes the group chat history and member sessions. Global bots and project files are preserved.",
+                        "将删除群聊记录和成员的专属会话，保留全局 Bot 和项目文件。",
+                    )
+                    .into(),
+                    t("Delete", "确认删除"),
                 )
             }),
             Form::DeleteBot(id) => self.view.library.global_bot(*id).map(|bot| {
+                let bot_name = &bot.name;
                 (
-                    format!("删除 Bot「{}」？", bot.name),
-                    "删除 Bot 配置并清理其专属对话记忆。全局记忆、项目记忆与已运行的会话均会保留。"
-                        .into(),
-                    "确认删除",
+                    tf!("Delete bot \"{bot_name}\"?", "删除 Bot「{bot_name}」？"),
+                    t(
+                        "Deletes the bot configuration and its private conversation memory. Global memory, project memory, and running sessions are preserved.",
+                        "删除 Bot 配置并清理其专属对话记忆。全局记忆、项目记忆与已运行的会话均会保留。",
+                    )
+                    .into(),
+                    t("Delete", "确认删除"),
                 )
             }),
             Form::DeleteScript(project, id) => self
@@ -2925,30 +2999,56 @@ impl Workspace {
                 .get(*project)
                 .and_then(|p| p.script(*id))
                 .map(|script| {
+                    let script_name = &script.name;
                     (
-                        format!("删除脚本「{}」？", script.name),
-                        "仅从当前项目配置中移除该脚本，不会影响已运行的终端或项目文件。".into(),
-                        "确认删除",
+                        tf!(
+                            "Delete script \"{script_name}\"?",
+                            "删除脚本「{script_name}」？"
+                        ),
+                        t(
+                            "Removes this script from the current project configuration only. Running terminals and project files are unaffected.",
+                            "仅从当前项目配置中移除该脚本，不会影响已运行的终端或项目文件。",
+                        )
+                        .into(),
+                        t("Delete", "确认删除"),
                     )
                 }),
             Form::DeleteSchedule(id) => self.schedules.store.get(*id).map(|task| {
+                let task_name = &task.name;
                 (
-                    format!("删除定时任务「{}」？", task.name),
-                    "将移除该定时任务及其执行记录。之前已触发创建的会话、群聊和消息均会保留。".into(),
-                    "确认删除",
+                    tf!(
+                        "Delete scheduled task \"{task_name}\"?",
+                        "删除定时任务「{task_name}」？"
+                    ),
+                    t(
+                        "Removes this scheduled task and its run history. Previously triggered sessions, group chats, and messages are preserved.",
+                        "将移除该定时任务及其执行记录。之前已触发创建的会话、群聊和消息均会保留。",
+                    )
+                    .into(),
+                    t("Delete", "确认删除"),
                 )
             }),
             Form::DiscardFiles(_, files) if files.len() == 1 => {
                 let file = &files[0];
+                let file_path = &file.path;
                 Some((
-                    format!("丢弃「{}」的未暂存改动？", file.path),
+                    tf!(
+                        "Discard unstaged changes in \"{file_path}\"?",
+                        "丢弃「{file_path}」的未暂存改动？"
+                    ),
                     if file.area == Area::Untracked {
-                        "该文件尚未跟踪，丢弃后将直接从磁盘删除且无法恢复。"
+                        t(
+                            "This file is untracked. Discarding it will permanently delete it from disk.",
+                            "该文件尚未跟踪，丢弃后将直接从磁盘删除且无法恢复。",
+                        )
                     } else {
-                        "将使用 Git 恢复该文件到上次暂存/提交的版本，本地未暂存修改将丢失。"
+                        t(
+                            "Restores this file via Git to the last staged/committed version. Local unstaged changes will be lost.",
+                            "将使用 Git 恢复该文件到上次暂存/提交的版本，本地未暂存修改将丢失。",
+                        )
                     }
                     .into(),
-                    "确认丢弃",
+                    t("Discard", "确认丢弃"),
                 ))
             }
             _ => None,
@@ -2968,7 +3068,7 @@ impl Workspace {
                         .gap_2()
                         .child(self.button(
                             "cancel-delete",
-                            "取消",
+                            t("Cancel", "取消"),
                             Click::Cancel,
                             self.is_processing(),
                             cx,
@@ -2982,27 +3082,26 @@ impl Workspace {
         if let Form::DiscardFiles(_, files) = form
             && files.len() > 1
         {
+            let file_count = files.len();
             let untracked_count = files.iter().filter(|f| f.area == Area::Untracked).count();
             let detail = if untracked_count > 0 {
-                format!(
-                    "将丢弃选中的 {} 个文件（其中 {} 个未跟踪文件将从磁盘直接删除），此操作无法恢复。",
-                    files.len(),
-                    untracked_count
+                tf!(
+                    "Discards changes in {file_count} selected files ({untracked_count} untracked will be permanently deleted from disk). This cannot be undone.",
+                    "将丢弃选中的 {file_count} 个文件（其中 {untracked_count} 个未跟踪文件将从磁盘直接删除），此操作无法恢复。"
                 )
             } else {
-                format!(
-                    "将使用 Git 恢复选中的 {} 个文件到上次暂存/提交的版本，本地未暂存修改将丢失。",
-                    files.len()
+                tf!(
+                    "Restores {file_count} selected files via Git to the last staged/committed version. Local unstaged changes will be lost.",
+                    "将使用 Git 恢复选中的 {file_count} 个文件到上次暂存/提交的版本，本地未暂存修改将丢失。"
                 )
             };
             return col()
                 .gap_4()
                 .p_5()
-                .child(
-                    div()
-                        .pr_8()
-                        .child(heading(format!("批量丢弃 {} 个文件的改动？", files.len()))),
-                )
+                .child(div().pr_8().child(heading(tf!(
+                    "Discard changes in {file_count} files?",
+                    "批量丢弃 {file_count} 个文件的改动？"
+                ))))
                 .child(hint(detail, cx))
                 .child(
                     scroll_edges::VerticalScroll::new(
@@ -3030,14 +3129,19 @@ impl Workspace {
                         .gap_2()
                         .child(self.button(
                             "cancel-discard-batch",
-                            "取消",
+                            t("Cancel", "取消"),
                             Click::Cancel,
                             self.is_processing(),
                             cx,
                         ))
                         .child(
-                            self.action("confirm-discard-batch", "确认批量丢弃", Click::Save, cx)
-                                .danger(),
+                            self.action(
+                                "confirm-discard-batch",
+                                t("Discard All", "确认批量丢弃"),
+                                Click::Save,
+                                cx,
+                            )
+                            .danger(),
                         ),
                 );
         }
@@ -3051,11 +3155,11 @@ impl Workspace {
             return col()
                 .gap_4()
                 .p_5()
-                .child(div().pr_8().child(heading("重命名项目")))
+                .child(div().pr_8().child(heading(t("Rename Project", "重命名项目"))))
                 .when_some(dir_hint, |d, dir| {
                     d.child(readonly_form_field(
                         "rename-project-dir",
-                        "项目目录",
+                        t("Project Directory", "项目目录"),
                         dir,
                         gpui::assets::IconName::Folder,
                         &surfaces,
@@ -3063,12 +3167,15 @@ impl Workspace {
                     ))
                 })
                 .child(
-                    col().gap_1p5().child(hint("项目名称", cx)).child(
-                        Input::new(&self.project_name)
-                            .h(px(ACTION_HEIGHT))
-                            .aria_label("项目名称")
-                            .disabled(self.is_processing()),
-                    ),
+                    col()
+                        .gap_1p5()
+                        .child(hint(t("Project Name", "项目名称"), cx))
+                        .child(
+                            Input::new(&self.project_name)
+                                .h(px(ACTION_HEIGHT))
+                                .aria_label(t("Project Name", "项目名称"))
+                                .disabled(self.is_processing()),
+                        ),
                 )
                 .child(
                     row()
@@ -3079,26 +3186,34 @@ impl Workspace {
                         .gap_2()
                         .child(self.button(
                             "cancel-rename-project",
-                            "取消",
+                            t("Cancel", "取消"),
                             Click::Cancel,
                             self.is_processing(),
                             cx,
                         ))
-                        .child(self.action("save-rename-project", "保存", Click::Save, cx)),
+                        .child(self.action(
+                            "save-rename-project",
+                            t("Save", "保存"),
+                            Click::Save,
+                            cx,
+                        )),
                 );
         }
         if matches!(form, Form::RenameSession(_, _)) {
             return col()
                 .gap_4()
                 .p_5()
-                .child(div().pr_8().child(heading("重命名会话")))
+                .child(div().pr_8().child(heading(t("Rename Session", "重命名会话"))))
                 .child(
-                    col().gap_1p5().child(hint("会话名称", cx)).child(
-                        Input::new(&self.workspace_name)
-                            .h(px(ACTION_HEIGHT))
-                            .aria_label("会话名称")
-                            .disabled(self.is_processing()),
-                    ),
+                    col()
+                        .gap_1p5()
+                        .child(hint(t("Session Name", "会话名称"), cx))
+                        .child(
+                            Input::new(&self.workspace_name)
+                                .h(px(ACTION_HEIGHT))
+                                .aria_label(t("Session Name", "会话名称"))
+                                .disabled(self.is_processing()),
+                        ),
                 )
                 .child(
                     row()
@@ -3109,30 +3224,39 @@ impl Workspace {
                         .gap_2()
                         .child(self.button(
                             "cancel-rename-session",
-                            "取消",
+                            t("Cancel", "取消"),
                             Click::Cancel,
                             self.is_processing(),
                             cx,
                         ))
-                        .child(self.action("save-rename-session", "保存", Click::Save, cx)),
+                        .child(self.action(
+                            "save-rename-session",
+                            t("Save", "保存"),
+                            Click::Save,
+                            cx,
+                        )),
                 );
         }
         if matches!(form, Form::NewBranch(_)) {
+            let branch = &self.view.branch;
             return col()
                 .gap_4()
                 .p_5()
-                .child(div().pr_8().child(heading("新建 Git 分支")))
+                .child(div().pr_8().child(heading(t("New Git Branch", "新建 Git 分支"))))
                 .child(
                     col()
                         .gap_1p5()
                         .child(hint(
-                            format!("基于当前分支 {} 创建并切换", self.view.branch),
+                            tf!(
+                                "Create and switch from branch {branch}",
+                                "基于当前分支 {branch} 创建并切换"
+                            ),
                             cx,
                         ))
                         .child(
                             Input::new(&self.workspace_name)
                                 .h(px(ACTION_HEIGHT))
-                                .aria_label("新分支名称")
+                                .aria_label(t("New Branch Name", "新分支名称"))
                                 .disabled(self.is_processing()),
                         ),
                 )
@@ -3145,42 +3269,59 @@ impl Workspace {
                         .gap_2()
                         .child(self.button(
                             "cancel-new-branch",
-                            "取消",
+                            t("Cancel", "取消"),
                             Click::Cancel,
                             self.is_processing(),
                             cx,
                         ))
-                        .child(self.action("save-new-branch", "创建并切换", Click::Save, cx)),
+                        .child(self.action(
+                            "save-new-branch",
+                            t("Create & Switch", "创建并切换"),
+                            Click::Save,
+                            cx,
+                        )),
                 );
         }
         col()
             .gap_4()
             .p_5()
-            .child(div().pr_8().child(heading("添加本地项目")))
+            .child(div().pr_8().child(heading(t("Add Local Project", "添加本地项目"))))
             .child(
-                col().gap_1p5().child(hint("项目目录", cx)).child(
-                    row()
-                        .gap_2()
-                        .child(
-                            div().flex_1().min_w_0().child(
-                                Input::new(&self.path)
-                                    .h(px(ACTION_HEIGHT))
-                                    .aria_label("项目目录"),
-                            ),
-                        )
-                        .child(
-                            self.button("browse", "浏览…", Click::Browse, self.is_processing(), cx)
+                col()
+                    .gap_1p5()
+                    .child(hint(t("Project Directory", "项目目录"), cx))
+                    .child(
+                        row()
+                            .gap_2()
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Input::new(&self.path)
+                                        .h(px(ACTION_HEIGHT))
+                                        .aria_label(t("Project Directory", "项目目录")),
+                                ),
+                            )
+                            .child(
+                                self.button(
+                                    "browse",
+                                    t("Browse…", "浏览…"),
+                                    Click::Browse,
+                                    self.is_processing(),
+                                    cx,
+                                )
                                 .icon(IconName::FolderOpen),
-                        ),
-                ),
+                            ),
+                    ),
             )
             .child(
-                col().gap_1p5().child(hint("项目名称", cx)).child(
-                    Input::new(&self.project_name)
-                        .h(px(ACTION_HEIGHT))
-                        .aria_label("项目名称")
-                        .disabled(self.is_processing()),
-                ),
+                col()
+                    .gap_1p5()
+                    .child(hint(t("Project Name", "项目名称"), cx))
+                    .child(
+                        Input::new(&self.project_name)
+                            .h(px(ACTION_HEIGHT))
+                            .aria_label(t("Project Name", "项目名称"))
+                            .disabled(self.is_processing()),
+                    ),
             )
             .child(
                 row()
@@ -3191,13 +3332,13 @@ impl Workspace {
                     .gap_2()
                     .child(self.button(
                         "cancel-form",
-                        "取消",
+                        t("Cancel", "取消"),
                         Click::Cancel,
                         self.is_processing(),
                         cx,
                     ))
                     .child(
-                        self.action("commit-form", "添加项目", Click::Save, cx)
+                        self.action("commit-form", t("Add Project", "添加项目"), Click::Save, cx)
                             .icon(IconName::Plus),
                     ),
             )
@@ -3210,31 +3351,40 @@ impl Workspace {
                     && let Some(workspace) = project.selected =>
             {
                 (
-                    "开始新对话",
-                    "选择智能体，开始一段对话。",
-                    "新建对话",
+                    t("Start a New Conversation", "开始新对话"),
+                    t("Choose an agent to start chatting.", "选择智能体，开始一段对话。"),
+                    t("New Conversation", "新建对话"),
                     Click::NewSession(p, workspace),
                     gpui::assets::IconName::MessageSquare,
                 )
             }
             (Some(p), Some(project)) if project.workspace().is_none() => (
-                "创建工作区",
-                "先为项目创建工作区，再在其中新建会话。",
-                "新建工作区",
+                t("Create a Workspace", "创建工作区"),
+                t(
+                    "Create a workspace for this project before starting a session.",
+                    "先为项目创建工作区，再在其中新建会话。",
+                ),
+                t("New Workspace", "新建工作区"),
                 Click::Form(Form::WorkArea(p)),
                 gpui::assets::IconName::FolderPlus,
             ),
             (Some(p), Some(project)) if let Some(workspace) = project.selected => (
-                "开始新会话",
-                "在当前工作区开始与智能体对话。",
-                "新建会话",
+                t("Start a New Session", "开始新会话"),
+                t(
+                    "Start chatting with an agent in this workspace.",
+                    "在当前工作区开始与智能体对话。",
+                ),
+                t("New Session", "新建会话"),
                 Click::NewSession(p, workspace),
                 gpui::assets::IconName::MessageSquare,
             ),
             _ => (
-                "打开本地项目",
-                "选择项目目录后创建工作区。",
-                "添加项目",
+                t("Open a Local Project", "打开本地项目"),
+                t(
+                    "Select a project directory to create a workspace.",
+                    "选择项目目录后创建工作区。",
+                ),
+                t("Add Project", "添加项目"),
                 Click::Form(Form::Project),
                 gpui::assets::IconName::FolderOpen,
             ),
@@ -3409,7 +3559,7 @@ fn readonly_form_field(
         row()
             .id(id)
             .role(Role::Label)
-            .aria_label(format!("{label}：{value}"))
+            .aria_label(tf!("{label}: {value}", "{label}：{value}"))
             .h(px(ACTION_HEIGHT))
             .px_3()
             .gap_2()
@@ -4084,10 +4234,10 @@ impl WindowControlKind {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Minimize => "最小化",
-            Self::Maximize => "最大化",
-            Self::Restore => "还原",
-            Self::Close => "关闭",
+            Self::Minimize => t("Minimize", "最小化"),
+            Self::Maximize => t("Maximize", "最大化"),
+            Self::Restore => t("Restore", "还原"),
+            Self::Close => t("Close", "关闭"),
         }
     }
 
@@ -4292,8 +4442,11 @@ impl Workspace {
             })
             .or_else(|| self.detected_editors.first());
         let pill_label = match primary {
-            Some(editor) => format!("在 {} 中打开", editor.name),
-            None => "在编辑器中打开".into(),
+            Some(editor) => {
+                let name = editor.name;
+                tf!("Open in {name}", "在 {name} 中打开")
+            }
+            None => t("Open in Editor", "在编辑器中打开").into(),
         };
         let trigger_icon = match primary {
             Some(editor) => editor_icon(editor.kind).with_size(px(15.)),
@@ -4334,7 +4487,7 @@ impl Workspace {
                         let exe = editor.exe;
                         let kind = editor.kind;
                         let editor_name = editor.name;
-                        let label = format!("在 {editor_name} 中打开");
+                        let label = tf!("Open in {editor_name}", "在 {editor_name} 中打开");
                         let dir = dir.clone();
                         let weak = weak.clone();
                         let aria_label = label.clone();
@@ -4355,9 +4508,15 @@ impl Workspace {
                                     .tooltip(move |w, cx| {
                                         Tooltip::new(tip_label.clone()).build(w, cx)
                                     })
-                                    .child("在")
-                                    .child(editor_icon(kind).with_size(px(15.)))
-                                    .child("中打开")
+                                    .when(is_zh(), |r| {
+                                        r.child("在")
+                                            .child(editor_icon(kind).with_size(px(15.)))
+                                            .child("中打开")
+                                    })
+                                    .when(!is_zh(), |r| {
+                                        r.child("Open in")
+                                            .child(editor_icon(kind).with_size(px(15.)))
+                                    })
                             })
                             .on_click(move |_, window, cx| {
                                 let _ = weak.update(cx, |workspace, cx| {
@@ -4377,7 +4536,10 @@ impl Workspace {
                                             let _ = cx.update(|_, cx| {
                                                 notices::push_global_notice(
                                                     notices::NoticeLevel::Error,
-                                                    format!("{label}失败（{err:#}）"),
+                                                    tf!(
+                                                        "{label} failed ({err:#})",
+                                                        "{label}失败（{err:#}）"
+                                                    ),
                                                     cx,
                                                 );
                                             });
@@ -4388,7 +4550,7 @@ impl Workspace {
                         );
                     }
                     if menu.is_empty() {
-                        menu.label("没有可用的编辑器")
+                        menu.label(t("No editors available", "没有可用的编辑器"))
                     } else {
                         menu
                     }
@@ -4400,25 +4562,25 @@ impl Workspace {
         let (id, label, icon, action) = match (side, self.left_sidebar_open, self.panels.open) {
             (SidebarSide::Left, true, _) => (
                 "toggle-left-sidebar",
-                "收起左侧栏",
+                t("Collapse Left Sidebar", "收起左侧栏"),
                 gpui::assets::IconName::PanelLeft,
                 Click::ToggleLeftSidebar,
             ),
             (SidebarSide::Left, false, _) => (
                 "toggle-left-sidebar",
-                "展开左侧栏",
+                t("Expand Left Sidebar", "展开左侧栏"),
                 gpui::assets::IconName::PanelLeft,
                 Click::ToggleLeftSidebar,
             ),
             (SidebarSide::Right, _, true) => (
                 "toggle-right-sidebar",
-                "收起右侧栏",
+                t("Collapse Right Sidebar", "收起右侧栏"),
                 gpui::assets::IconName::PanelRight,
                 Click::ToggleSidebar,
             ),
             (SidebarSide::Right, _, false) => (
                 "toggle-right-sidebar",
-                "展开右侧栏",
+                t("Expand Right Sidebar", "展开右侧栏"),
                 gpui::assets::IconName::PanelRight,
                 Click::ToggleSidebar,
             ),
@@ -4430,7 +4592,7 @@ impl Workspace {
             .icon(icon)
             .accessibility_label(label)
             .tooltip(if side == SidebarSide::Left {
-                format!("{label}（Ctrl+B）")
+                tf!("{label} (Ctrl+B)", "{label}（Ctrl+B）")
             } else {
                 label.to_owned()
             })
@@ -4480,11 +4642,11 @@ impl Workspace {
                 .and_then(|id| self.schedules.store.get(id))
                 .or_else(|| self.schedules.store.tasks().first())
                 .map(|task| task.name.clone())
-                .unwrap_or_else(|| "全部任务".into())
+                .unwrap_or_else(|| t("All Tasks", "全部任务").into())
         } else if let Some(session) = scheduled_session {
             self.schedule_task_for_session(session)
                 .map(|t| t.name.clone())
-                .unwrap_or_else(|| "定时任务".into())
+                .unwrap_or_else(|| t("Schedules", "定时任务").into())
         } else {
             v.library
                 .selected_group()
@@ -4493,13 +4655,20 @@ impl Workspace {
                 .or_else(|| standalone_bot.map(|bot| bot.name.clone()))
                 .or_else(|| workspace.map(|w| w.name.clone()))
                 .or_else(|| p.map(|p| p.name()))
-                .unwrap_or_else(|| "对话".into())
+                .unwrap_or_else(|| t("Chat", "对话").into())
         };
         let parent_crumb: Option<(gpui::assets::IconName, String)> = if in_schedule_view {
-            Some((gpui::assets::IconName::Clock, "定时任务".into()))
+            Some((
+                gpui::assets::IconName::Clock,
+                t("Schedules", "定时任务").into(),
+            ))
         } else if let Some(session) = scheduled_session {
-            self.schedule_task_for_session(session)
-                .map(|_| (gpui::assets::IconName::Clock, "定时任务".into()))
+            self.schedule_task_for_session(session).map(|_| {
+                (
+                    gpui::assets::IconName::Clock,
+                    t("Schedules", "定时任务").into(),
+                )
+            })
         } else {
             p.filter(|p| workspace.is_some() && !p.scratch)
                 .map(|p| (gpui::assets::IconName::FolderOpen, p.name()))
@@ -4510,14 +4679,17 @@ impl Workspace {
         let branch_label = if !v.branch.is_empty() {
             &v.branch
         } else {
-            "本地"
+            t("Local", "本地")
         };
         let branch_tip = if workspace.is_some_and(|w| w.worktree.is_some()) {
             format!("Worktree · {branch_label}\n{location}")
         } else {
             format!("{branch_label}\n{location}")
         };
-        let branch_aria = SharedString::from(format!("当前分支 · {branch_label}"));
+        let branch_aria = SharedString::from(tf!(
+            "Current branch · {branch_label}",
+            "当前分支 · {branch_label}"
+        ));
         AppTitleBar::new()
             .controls_divider(true)
             .child(
@@ -4785,7 +4957,10 @@ impl Workspace {
             self.ui_state.background_terminals = previous_terminals;
             self.push_notice(
                 notices::NoticeLevel::Error,
-                format!("保存后台会话失败：{error:#}"),
+                tf!(
+                    "Failed to save background sessions: {error:#}",
+                    "保存后台会话失败：{error:#}"
+                ),
                 cx,
             );
             return false;
@@ -5010,12 +5185,15 @@ impl Workspace {
             )
             .role(Role::Splitter)
             .aria_label(match side {
-                SidebarSide::Left => "调整左侧栏宽度",
-                SidebarSide::Right => "调整右侧栏宽度",
+                SidebarSide::Left => t("Resize Left Sidebar", "调整左侧栏宽度"),
+                SidebarSide::Right => t("Resize Right Sidebar", "调整右侧栏宽度"),
             })
             .aria_value(format!("{width:.0}"))
             .when(side == SidebarSide::Left, |d| {
-                d.aria_description("使用左、右方向键调整宽度")
+                d.aria_description(t(
+                    "Use Left and Right arrow keys to resize",
+                    "使用左、右方向键调整宽度",
+                ))
                     .track_focus(&self.left_resize_focus)
                     .focus_visible(|style| style.bg(active.opacity(0.22)))
                     .on_key_down(cx.listener(move |s, event: &KeyDownEvent, w, cx| {

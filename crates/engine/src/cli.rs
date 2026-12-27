@@ -1,3 +1,4 @@
+use crate::i18n::t;
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Duration as ChronoDuration, Local, NaiveDate, NaiveDateTime, TimeZone};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -25,12 +26,12 @@ use tokio::net::windows::named_pipe::ServerOptions;
 pub mod mcp;
 
 #[derive(Parser)]
-#[command(name = "yi", version = crate::VERSION, about = "控制本机 yi-code 工作台和后台会话")]
+#[command(name = "yi", version = crate::VERSION, about = "Control the local yi-code workbench and background sessions")]
 pub struct Arguments {
-    /// 指定应用数据目录，默认使用 YI_CODE_DATA_DIR、程序旁已有 data 目录或系统应用数据目录
+    /// Application data directory (defaults to YI_CODE_DATA_DIR, adjacent data/ directory, or system app data directory)
     #[arg(long, global = true)]
     pub data_dir: Option<PathBuf>,
-    /// 输出可供脚本读取的 JSON 回执
+    /// Output machine-readable JSON response
     #[arg(long, global = true)]
     pub json: bool,
     #[command(subcommand)]
@@ -39,98 +40,98 @@ pub struct Arguments {
 
 #[derive(Subcommand, Serialize, Deserialize)]
 pub enum Command {
-    /// 启动独立会话引擎并持续处理本机请求
+    /// Start the standalone session engine and handle local requests
     Serve,
-    /// 在标准输入输出上启动 yi-code MCP 服务
+    /// Start the yi-code MCP server over stdio
     Mcp,
-    /// 列出、读取、安装、导出或移除工作台技能
+    /// List, read, install, export, or remove workbench skills
     Skill {
         #[command(subcommand)]
         action: Skill,
     },
-    /// 查看窗口当前选中的项目、工作区和会话
+    /// Show the currently selected project, workspace, and session
     Status,
-    /// 一次查看工作区、供应商及可用模型配置目录
+    /// Show projects, workspaces, providers, and available model catalog
     Catalog {
-        /// 强制重新探测支持的供应商模型目录
+        /// Force re-probing supported provider model catalogs
         #[arg(long)]
         refresh: bool,
     },
-    /// 刷新当前工作区及其 Git 状态
+    /// Refresh the current workspace and its Git status
     Refresh,
-    /// 查看注入的会话和工作区 ID
+    /// Show the injected session and workspace IDs
     Whoami,
-    /// 查看或添加项目
+    /// View or add projects
     Project {
         #[command(subcommand)]
         action: Project,
     },
-    /// 管理工作区和工作树绑定
+    /// Manage workspaces and worktree bindings
     Workspace {
         #[command(subcommand)]
         action: Workspace,
     },
-    /// 管理会话、读取消息或发送指令
+    /// Manage sessions, read messages, or send instructions
     Session {
         #[command(subcommand)]
         action: Session,
     },
-    #[command(about = "管理群聊、查看群消息或向群成员发送任务")]
+    #[command(about = "Manage group chats, read group messages, or send tasks to group members")]
     Group {
         #[command(subcommand)]
         action: Group,
     },
-    /// 管理或运行全局 Bot
+    /// Manage or run global Bots
     Bot {
         #[command(subcommand)]
         action: Bot,
     },
-    /// 管理或触发定时任务
+    /// Manage or trigger scheduled tasks
     Schedule {
         #[command(subcommand)]
         action: Schedule,
     },
-    /// 读取或维护全局、项目和 Bot 记忆
+    /// Read or maintain global, project, and Bot memory
     Memory {
         #[command(subcommand)]
         action: Memory,
     },
-    /// 操作工作区的终端
+    /// Interact with workspace terminals
     Terminal {
         #[command(subcommand)]
         action: Terminal,
     },
-    /// 管理或运行当前项目的快捷脚本
+    /// Manage or run project shortcut scripts
     Script {
         #[command(subcommand)]
         action: Script,
     },
-    /// 查看或操作工作区的 Git 变更
+    /// Inspect or operate on Git changes in a workspace
     Git {
         #[command(subcommand)]
         action: Git,
     },
-    /// 查看或打开工作区文件
+    /// Inspect or open workspace files
     File {
         #[command(subcommand)]
         action: File,
     },
-    /// 查看或修改应用设置
+    /// View or update application settings
     Settings {
         #[command(subcommand)]
         action: Settings,
     },
-    /// 查看或管理供应商
+    /// View or manage providers
     Provider {
         #[command(subcommand)]
         action: Provider,
     },
-    /// 操作当前工作区的右侧面板
+    /// Control the right-side panels of the current workspace
     Panel {
         #[command(subcommand)]
         action: Panel,
     },
-    /// 查看可用编辑器或用编辑器打开工作区
+    /// List available editors or open a workspace in an editor
     Editor {
         #[command(subcommand)]
         action: Editor,
@@ -139,15 +140,15 @@ pub enum Command {
 
 #[derive(Subcommand, Serialize, Deserialize)]
 pub enum Skill {
-    #[command(about = "列出可用技能及适用场景")]
+    #[command(about = "List available skills and when to use them")]
     List,
-    #[command(about = "读取指定技能的 SKILL.md 正文")]
+    #[command(about = "Read the SKILL.md body of a skill")]
     Read { name: String },
-    #[command(about = "安装本地 .md 文件或只含 SKILL.md 的目录")]
+    #[command(about = "Install a local .md file or directory containing only SKILL.md")]
     Install { source: PathBuf },
-    #[command(about = "将技能原文导出为新的 Markdown 文件")]
+    #[command(about = "Export raw skill markdown to a new file")]
     Export { name: String, destination: PathBuf },
-    #[command(about = "移除用户安装的技能")]
+    #[command(about = "Remove a user-installed skill")]
     Remove { name: String },
 }
 
@@ -180,13 +181,21 @@ pub struct ConfigPair {
 }
 
 pub fn parse_config_pair(input: &str) -> std::result::Result<ConfigPair, String> {
-    let (key, value) = input
-        .split_once('=')
-        .ok_or_else(|| "配置项格式应为 KEY=VALUE".to_owned())?;
+    let (key, value) = input.split_once('=').ok_or_else(|| {
+        t(
+            "Config option must be in KEY=VALUE format",
+            "配置项格式应为 KEY=VALUE",
+        )
+        .to_owned()
+    })?;
     let key = key.trim();
     let value = value.trim();
     if key.is_empty() || value.is_empty() {
-        return Err("配置项的键和值均不能为空".to_owned());
+        return Err(t(
+            "Config option key and value cannot be empty",
+            "配置项的键和值均不能为空",
+        )
+        .to_owned());
     }
     Ok(ConfigPair {
         key: key.to_owned(),
@@ -223,14 +232,22 @@ fn resolve_local_naive(naive: NaiveDateTime) -> Result<DateTime<Local>> {
         .from_local_datetime(&naive)
         .earliest()
         .or_else(|| Local.from_local_datetime(&naive).latest())
-        .with_context(|| format!("无法将本地时间「{naive}」转换为带时区的时间戳"))
+        .with_context(|| {
+            crate::tf!(
+                "Failed to convert local time \"{naive}\" to a timezone-aware timestamp",
+                "无法将本地时间「{naive}」转换为带时区的时间戳"
+            )
+        })
 }
 
 pub fn parse_since_cutoff(input: &str, now: DateTime<Local>) -> Result<DateTime<Local>> {
     let trimmed = input.trim();
     ensure!(
         !trimmed.is_empty(),
-        "since 不能为空，可使用如 7d、24h、2026-12-14 或 RFC3339 时间"
+        t(
+            "since cannot be empty; use values like 7d, 24h, 2026-12-14, or an RFC3339 timestamp",
+            "since 不能为空，可使用如 7d、24h、2026-12-14 或 RFC3339 时间"
+        )
     );
     if let Some(duration) = parse_relative_since(trimmed) {
         return Ok(now - duration);
@@ -253,9 +270,10 @@ pub fn parse_since_cutoff(input: &str, now: DateTime<Local>) -> Result<DateTime<
     {
         return resolve_local_naive(naive);
     }
-    bail!(
+    bail!(crate::tf!(
+        "Failed to parse since time \"{trimmed}\"; supported formats: relative duration (e.g. 7d, 24h, 30m, 1w), date (YYYY-MM-DD), local time (YYYY-MM-DD HH:MM), or RFC3339",
         "无法解析 since 时间「{trimmed}」，支持相对时长（如 7d、24h、30m、1w）、日期（YYYY-MM-DD）、本地时间（YYYY-MM-DD HH:MM）或 RFC3339"
-    )
+    ))
 }
 
 pub fn collect_configs(
@@ -309,7 +327,10 @@ pub fn resolve_config_args(
         let value = args[1].trim();
         ensure!(
             !key.is_empty() && !value.is_empty(),
-            "配置项的键和值均不能为空"
+            t(
+                "Config option key and value cannot be empty",
+                "配置项的键和值均不能为空"
+            )
         );
         pairs.push(ConfigPair {
             key: key.to_owned(),
@@ -322,7 +343,10 @@ pub fn resolve_config_args(
     }
     ensure!(
         !pairs.is_empty(),
-        "请至少提供一个配置项（如 KEY VALUE、KEY=VALUE 或 --model）"
+        t(
+            "Please provide at least one config option (e.g. KEY VALUE, KEY=VALUE, or --model)",
+            "请至少提供一个配置项（如 KEY VALUE、KEY=VALUE 或 --model）"
+        )
     );
     pairs.sort_by_key(|pair| !pair.key.eq_ignore_ascii_case("model"));
     Ok(pairs)
@@ -330,12 +354,12 @@ pub fn resolve_config_args(
 
 #[derive(Subcommand, Serialize, Deserialize)]
 pub enum Project {
-    /// 列出项目及其工作区
+    /// List projects and their workspaces
     List,
-    /// 添加本地目录
+    /// Add a local directory as a project
     Add {
         path: PathBuf,
-        /// 自定义项目名称（留空默认使用目录名）
+        /// Custom project name (defaults to directory name)
         #[arg(long)]
         name: Option<String>,
     },
@@ -343,13 +367,13 @@ pub enum Project {
 
 #[derive(Subcommand, Serialize, Deserialize)]
 pub enum Workspace {
-    /// 列出工作区
+    /// List workspaces
     List,
-    /// 显示指定工作区
+    /// Show details for a workspace
     Show { id: String },
-    /// 选中宿主当前工作区
+    /// Select the active workspace in the host
     Select { id: String },
-    /// 在给定项目目录创建工作区
+    /// Create a workspace in a project directory
     Create {
         project: PathBuf,
         #[arg(long)]
@@ -359,7 +383,7 @@ pub enum Workspace {
         #[arg(long)]
         worktree: Option<PathBuf>,
     },
-    /// 改名或修改工作树绑定
+    /// Rename a workspace or update its worktree binding
     Edit {
         id: String,
         #[arg(long)]
@@ -371,7 +395,7 @@ pub enum Workspace {
         #[arg(long)]
         project_dir: bool,
     },
-    /// 删除工作区记录和会话
+    /// Delete a workspace record and its sessions
     Delete {
         id: String,
         #[arg(long)]
@@ -383,11 +407,11 @@ pub enum Workspace {
 pub struct SessionMessage {
     #[arg(long, conflicts_with = "file")]
     pub text: Option<String>,
-    /// 从 UTF-8 文件读取消息正文
+    /// Read message text from a UTF-8 file
     #[arg(long)]
     #[serde(skip)]
     pub file: Option<PathBuf>,
-    /// 附加图片或文件，可重复指定
+    /// Attach images or files (repeatable)
     #[arg(long, value_name = "PATH")]
     #[serde(skip)]
     pub attach: Vec<PathBuf>,
@@ -397,69 +421,69 @@ pub struct SessionMessage {
 
 #[derive(Subcommand, Serialize, Deserialize)]
 pub enum Session {
-    /// 列出会话及其状态
+    /// List sessions and their status
     List {
         #[arg(long)]
         workspace: Option<String>,
         #[arg(long)]
         archived: bool,
-        #[arg(long, help = "只列出协作面板中的会话")]
+        #[arg(long, help = "List only collaboration panel sessions")]
         side_chat: bool,
         #[arg(
             long,
             value_name = "SESSION_ID",
-            help = "只列出指定父会话的直接协助会话"
+            help = "List only direct child sessions of the specified parent session"
         )]
         parent: Option<String>,
         #[arg(
             long,
             value_name = "TIME",
-            help = "只列出指定时间之后有活动的会话，并按活跃时间倒序排列（如 7d、24h、2026-12-14 或 RFC3339）"
+            help = "List only sessions active after this time, sorted newest first (e.g. 7d, 24h, 2026-12-14, or RFC3339)"
         )]
         since: Option<String>,
     },
-    /// 显示会话状态、模型选项、待审批操作和问题
+    /// Show session status, model options, pending approvals, and questions
     Show { id: String },
-    /// 订阅运行中宿主的会话，立即输出完整快照，之后每次变化输出一行 JSON
+    /// Subscribe to a session on a running host, outputting an initial snapshot then one JSON line per change
     Watch { id: String },
-    /// 读取会话消息（支持已加载会话、本地磁盘缓存或已归档协助记录）
+    /// Read session messages (loaded session, local disk cache, or archived collaboration records)
     Read {
         id: String,
         #[arg(long, default_value_t = 20)]
         limit: usize,
-        /// 按正文子串搜索，忽略大小写
+        /// Case-insensitive substring search in message text
         #[arg(long)]
         search: Option<String>,
         #[arg(
             long,
             value_name = "TIME",
-            help = "只返回指定时间之后的消息（如 7d、24h、2026-12-14 或 RFC3339）"
+            help = "Return only messages after this time (e.g. 7d, 24h, 2026-12-14, or RFC3339)"
         )]
         since: Option<String>,
     },
-    /// 新建独立会话，默认在后台启动
+    /// Create an independent session (starts in the background by default)
     New {
         workspace: String,
         #[arg(long)]
         agent: ProviderName,
-        #[arg(long, default_value = "新会话")]
+        #[arg(long, default_value = "New Session")]
         name: String,
-        /// 设置初始模型（支持精确值或唯一标签/子串匹配）
+        /// Initial model (exact value or unique label/substring match)
         #[arg(long)]
         model: Option<String>,
-        /// 设置初始思考程度（如 low、medium、high）
+        /// Initial reasoning effort (e.g. low, medium, high)
         #[arg(long)]
         effort: Option<String>,
-        /// 设置初始速度模式（如 default、priority）
+        /// Initial speed mode (e.g. default, priority)
         #[arg(long)]
         speed: Option<String>,
-        /// 设置初始权限模式（仅终端用户可用）
+        /// Initial permission mode (terminal user only)
         #[arg(long)]
         permission: Option<String>,
-        /// 设置任意初始选项，格式 KEY=VALUE，可重复传入
+        /// Initial option in KEY=VALUE format (repeatable)
         #[arg(long = "config", value_name = "KEY=VALUE", value_parser = parse_config_pair)]
         configs: Vec<ConfigPair>,
-        /// 等待会话就绪并返回当前配置快照（传入任意配置项时自动启用）
+        /// Wait until the session is ready and return its config snapshot (enabled automatically when any config is passed)
         #[arg(long)]
         wait: bool,
         #[command(flatten)]
@@ -469,117 +493,117 @@ pub enum Session {
         #[arg(
             long,
             conflicts_with_all = ["notify", "batch", "allow_delegation"],
-            help = "作为目标工作区的常规标签页会话创建（不进入协作面板、不回传、不自动归档）"
+            help = "Create as a regular tab session in the target workspace (not in collaboration panel, no report-back, no auto-archive)"
         )]
         standalone: bool,
-        #[arg(long, help = "首条任务结束后自动唤醒调用会话")]
+        #[arg(long, help = "Automatically wake the calling session when the first task finishes")]
         notify: bool,
         #[arg(
             long,
             conflicts_with = "activate",
-            help = "用户指定多层协作时，允许新协作会话继续创建会话"
+            help = "Allow the new collaboration session to create child sessions when multi-level delegation is requested"
         )]
         allow_delegation: bool,
         #[arg(
             long,
-            help = "加入调用会话的同名批次，隐含 --notify，派发完用 batch-close 收批"
+            help = "Join the calling session's named batch (implies --notify; finish dispatching with batch-close)"
         )]
         batch: Option<String>,
     },
-    /// 后台连接会话，加载已有历史
+    /// Connect to a session in the background and load existing history
     Connect { id: String },
-    /// 标记指定会话的未读回复为已读
+    /// Mark unread replies in a session as read
     MarkRead { id: String },
-    /// 在窗口中打开会话标签
+    /// Open a session tab in the window
     Open { id: String },
-    /// 关闭会话标签
+    /// Close a session tab
     Close { id: String },
-    /// 归档一个或多个会话，逐项返回已归档 ID 和跳过原因
+    /// Archive one or more sessions, returning archived IDs and skip reasons
     Archive {
         #[arg(required = true, num_args = 1.., value_name = "ID")]
         ids: Vec<String>,
     },
-    /// 从归档中恢复会话
+    /// Restore a session from archive
     Restore { id: String },
-    /// 删除本地会话记录
+    /// Delete a local session record
     Delete {
         id: String,
         #[arg(long)]
         confirm: bool,
     },
-    /// 向指定会话发送消息，忙碌时排队
+    /// Send a message to a session (queued if busy)
     Send {
         id: String,
         #[command(flatten)]
         message: Box<SessionMessage>,
-        #[arg(long, help = "消息执行结束后自动唤醒调用会话")]
+        #[arg(long, help = "Automatically wake the calling session when the message finishes")]
         notify: bool,
         #[arg(
             long,
-            help = "加入调用会话的同名批次，隐含 --notify，派发完用 batch-close 收批"
+            help = "Join the calling session's named batch (implies --notify; finish dispatching with batch-close)"
         )]
         batch: Option<String>,
     },
-    /// 结束指定批次的派发，全部任务结束后自动汇总一次
+    /// Close a named dispatch batch; summarizes once when all tasks finish
     BatchClose { batch: String },
-    /// 按消息 ID 等待指定回复，遇到审批或追问时返回当前状态
+    /// Wait for a reply by message ID; returns immediately on approval or question
     Wait {
         id: String,
         message: Uuid,
-        /// 最长等待秒数，0 表示只查询一次
+        /// Maximum seconds to wait (0 checks once)
         #[arg(long, default_value_t = 300)]
         timeout: u32,
     },
-    /// 查看会话的待发队列
+    /// Show the pending message queue for a session
     Queue { id: String },
-    /// 从队列中移除指定消息
+    /// Remove a message from the queue
     Dequeue { id: String, message: Uuid },
-    /// 将指定消息移到队首
+    /// Move a queued message to the front
     MoveToFront { id: String, message: Uuid },
-    /// 将指定队列消息插入当前回复轮次
+    /// Steer a queued message into the active turn
     Steer {
         id: String,
         message: Uuid,
-        /// 仅当指定轮次仍在进行时插话（取自 session watch 的 active_messages 首项）
+        /// Steer only if the specified turn is still active (first item of active_messages from session watch)
         #[arg(long)]
         turn: Option<Uuid>,
     },
-    /// 继续发送待发队列
+    /// Resume sending the pending queue
     Resume { id: String },
-    /// 中断正在执行的一轮
+    /// Cancel an in-progress turn
     Cancel {
         id: String,
-        /// 仅当该消息仍在当前轮时取消
+        /// Cancel only if this message is still in the active turn
         #[arg(long)]
         message: Option<Uuid>,
     },
-    /// 设置运行时提供的模型、思考程度、速度或权限选项
+    /// Set runtime model, reasoning effort, speed, or permission options
     Config {
         id: String,
         #[command(flatten)]
         options: ConfigOptions,
     },
-    /// 确认当前审批选项（仅终端用户可用）
+    /// Confirm a pending approval option (terminal user only)
     Approve {
         id: String,
         request: Uuid,
         option: String,
-        /// 已核对工具调用和选项
+        /// Confirm after reviewing the tool call and option
         #[arg(long)]
         confirm: bool,
     },
-    /// 回答当前问题（仅终端用户可用）
+    /// Answer a pending question (terminal user only)
     Answer {
         id: String,
         request: Uuid,
-        /// UTF-8 JSON 对象，按字段 ID 填值，传 - 从标准输入读取
+        /// UTF-8 JSON object keyed by field ID; pass - to read from stdin
         #[arg(long, conflicts_with_all = ["decline", "cancel"])]
         #[serde(skip)]
         file: Option<PathBuf>,
-        /// 跳过问题
+        /// Decline the question
         #[arg(long, conflicts_with = "cancel")]
         decline: bool,
-        /// 取消本次提问
+        /// Cancel this question
         #[arg(long)]
         cancel: bool,
         #[arg(skip)]
@@ -589,17 +613,17 @@ pub enum Session {
 
 #[derive(clap::Args, Default, Serialize, Deserialize)]
 pub struct ConfigOptions {
-    #[arg(value_name = "KEY_OR_PAIR", help = "传入 KEY VALUE 或多个 KEY=VALUE")]
+    #[arg(value_name = "KEY_OR_PAIR", help = "Pass KEY VALUE or one or more KEY=VALUE pairs")]
     args: Vec<String>,
-    #[arg(long, help = "设置模型，支持精确值或唯一标签、子串匹配")]
+    #[arg(long, help = "Set model (exact value or unique label/substring match)")]
     model: Option<String>,
-    #[arg(long, help = "设置思考程度")]
+    #[arg(long, help = "Set reasoning effort")]
     effort: Option<String>,
-    #[arg(long, help = "设置速度模式")]
+    #[arg(long, help = "Set speed mode")]
     speed: Option<String>,
-    #[arg(long, help = "设置权限模式（仅终端用户可用）")]
+    #[arg(long, help = "Set permission mode (terminal user only)")]
     permission: Option<String>,
-    #[arg(long = "config", value_name = "KEY=VALUE", value_parser = parse_config_pair, help = "设置任意选项，可重复传入")]
+    #[arg(long = "config", value_name = "KEY=VALUE", value_parser = parse_config_pair, help = "Set any option (repeatable)")]
     configs: Vec<ConfigPair>,
 }
 
@@ -638,25 +662,25 @@ impl ConfigOptions {
 
 #[derive(Subcommand, Serialize, Deserialize)]
 pub enum GroupMember {
-    #[command(about = "查看成员会话状态、配置及待审批操作")]
+    #[command(about = "Show member session status, config, and pending approvals")]
     Show { group_id: Uuid, member_slug: String },
-    #[command(about = "在窗口中打开成员会话")]
+    #[command(about = "Open a member session in the window")]
     Open { group_id: Uuid, member_slug: String },
-    #[command(about = "修改现有成员昵称")]
+    #[command(about = "Rename an existing group member")]
     Rename {
         group_id: Uuid,
         member_slug: String,
         #[arg(long)]
         name: String,
     },
-    #[command(about = "连接并配置成员的模型、思考程度等选项")]
+    #[command(about = "Connect and configure a member's model, effort, and other options")]
     Config {
         group_id: Uuid,
         member_slug: String,
         #[command(flatten)]
         options: ConfigOptions,
     },
-    #[command(about = "在窗口中核对群成员审批，或由终端用户使用 --confirm 确认")]
+    #[command(about = "Review a member approval in the window, or confirm with --confirm as terminal user")]
     Approve {
         group_id: Uuid,
         member_slug: String,
@@ -669,23 +693,23 @@ pub enum GroupMember {
 
 #[derive(Subcommand, Serialize, Deserialize)]
 pub enum Group {
-    #[command(about = "列出群聊")]
+    #[command(about = "List group chats")]
     List {
         #[arg(long)]
         workspace: Option<String>,
     },
-    #[command(about = "查看群聊及其成员")]
+    #[command(about = "Show a group chat and its members")]
     Show { group_id: Uuid },
-    #[command(about = "在窗口中打开指定群聊")]
+    #[command(about = "Open a group chat in the window")]
     Open { group_id: Uuid },
-    #[command(about = "关闭当前群聊，可指定群 ID 核对")]
+    #[command(about = "Close the current group chat, optionally verifying by group ID")]
     Close { group_id: Option<Uuid> },
-    #[command(about = "管理群成员的昵称、会话、配置和审批")]
+    #[command(about = "Manage group member nicknames, sessions, config, and approvals")]
     Member {
         #[command(subcommand)]
         action: GroupMember,
     },
-    #[command(about = "指定已有成员为主持人，或用 --clear 取消主持人")]
+    #[command(about = "Designate an existing member as host, or use --clear to unset")]
     Host {
         group_id: Uuid,
         #[arg(required_unless_present = "clear", conflicts_with = "clear")]
@@ -693,13 +717,13 @@ pub enum Group {
         #[arg(long)]
         clear: bool,
     },
-    #[command(about = "查询群聊的 @我 未读标记，可用 --clear 将指定群标记为已读")]
+    #[command(about = "Query unread @me mentions for group chats, or use --clear to mark a group as read")]
     Mentions {
         group_id: Option<Uuid>,
         #[arg(long, requires = "group_id")]
         clear: bool,
     },
-    #[command(about = "读取群聊草稿，用 --text 保存或 --clear 清空")]
+    #[command(about = "Read a group chat draft, save with --text, or clear with --clear")]
     Draft {
         group_id: Uuid,
         #[arg(long, conflicts_with = "clear")]
@@ -707,7 +731,7 @@ pub enum Group {
         #[arg(long)]
         clear: bool,
     },
-    #[command(about = "创建群聊和首位成员")]
+    #[command(about = "Create a group chat with its first member")]
     Create {
         workspace: String,
         #[arg(long)]
@@ -722,7 +746,7 @@ pub enum Group {
         #[serde(default)]
         host: bool,
     },
-    #[command(about = "添加群成员")]
+    #[command(about = "Add a member to a group chat")]
     Add {
         group_id: Uuid,
         #[arg(long, required_unless_present = "bot", conflicts_with = "bot")]
@@ -734,46 +758,46 @@ pub enum Group {
         #[arg(long)]
         host: bool,
     },
-    #[command(about = "移除群成员")]
+    #[command(about = "Remove a group member")]
     Remove { group_id: Uuid, member_slug: String },
-    #[command(about = "重命名群聊")]
+    #[command(about = "Rename a group chat")]
     Rename {
         group_id: Uuid,
         #[arg(long)]
         name: String,
     },
-    #[command(about = "删除群聊")]
+    #[command(about = "Delete a group chat")]
     Delete {
         group_id: Uuid,
         #[arg(long)]
         confirm: bool,
     },
-    #[command(about = "向群聊发送任务，正文开头支持连续 @昵称、@全体、@讨论，群成员可在本轮 @我")]
+    #[command(about = "Send a task to a group chat; supports leading @name, @all/@全体, @discuss/@讨论, and members can @me/@我 in the current round")]
     Send {
         group_id: Uuid,
         #[arg(long)]
         text: String,
-        #[arg(long, help = "指定 group show 返回的成员 slug")]
+        #[arg(long, help = "Target member slug returned by group show")]
         to: Option<String>,
-        #[arg(long, help = "向全员并行发送")]
+        #[arg(long, help = "Send to all members in parallel")]
         all: bool,
     },
-    #[command(about = "等待指定轮次及其接力和汇总，遇到审批或提问时返回")]
+    #[command(about = "Wait for a round and its relays/summary; returns on approval or question")]
     Wait {
         group_id: Uuid,
         round_id: Uuid,
-        #[arg(long, default_value_t = 300, help = "最长等待秒数，0 表示只查询一次")]
+        #[arg(long, default_value_t = 300, help = "Maximum seconds to wait (0 checks once)")]
         timeout: u32,
     },
-    #[command(about = "读取群消息")]
+    #[command(about = "Read group messages")]
     Read {
         group_id: Uuid,
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
-    #[command(about = "查看群聊运行状态")]
+    #[command(about = "Show group chat running status")]
     Status { group_id: Uuid },
-    #[command(about = "停止全部或指定群成员")]
+    #[command(about = "Stop all or a specific group member")]
     Stop {
         group_id: Uuid,
         #[arg(long)]
@@ -783,11 +807,11 @@ pub enum Group {
 
 #[derive(Subcommand, Serialize, Deserialize)]
 pub enum Bot {
-    /// 列出全局 Bot
+    /// List global Bots
     List,
-    /// 查看 Bot 配置
+    /// Show Bot configuration
     Show { id: Uuid },
-    /// 新建全局 Bot，传入 ID 时更新。Bot 默认完全访问，仅限用户操作
+    /// Create a global Bot, or update when --id is passed (full access by default; terminal user only)
     Save {
         #[arg(long)]
         id: Option<Uuid>,
@@ -795,20 +819,20 @@ pub enum Bot {
         name: String,
         #[arg(long)]
         agent: ProviderName,
-        /// 默认模型 ID，空字符串表示跟随全局设置
+        /// Default model ID (empty string follows global setting)
         #[arg(long)]
         model: Option<String>,
-        /// 默认思考程度，auto 表示跟随全局设置
+        /// Default reasoning effort (auto follows global setting)
         #[arg(long, value_parser = ["auto", "none", "minimal", "low", "medium", "high", "xhigh"])]
         effort: Option<String>,
-        /// 使用快速模式
+        /// Use fast mode
         #[arg(long, num_args = 0..=1, default_missing_value = "true")]
         fast: Option<bool>,
-        #[arg(long, help = "技能名，逗号分隔，all 表示全部，none 表示关闭")]
+        #[arg(long, help = "Comma-separated skill names, all, or none")]
         skills: Option<String>,
         #[arg(
             long,
-            help = "MCP 工具组 workspace,session,bot,group,memory，支持 all 或 none"
+            help = "MCP tool groups (workspace,session,bot,group,schedule,memory), all, or none"
         )]
         tools: Option<String>,
         #[arg(long, required_unless_present = "file", conflicts_with = "file")]
@@ -816,26 +840,26 @@ pub enum Bot {
         #[arg(long)]
         file: Option<PathBuf>,
     },
-    /// 删除 Bot 配置并保留已有会话
+    /// Delete a Bot configuration while keeping existing sessions
     Delete {
         id: Uuid,
         #[arg(long)]
         confirm: bool,
     },
-    /// 在指定工作区使用 Bot 创建新会话并发送任务
+    /// Create a new session with a Bot in a workspace and send its task
     Run {
         workspace: String,
         id: Uuid,
         #[arg(long)]
         activate: bool,
-        #[arg(long, help = "Bot 任务结束后自动唤醒调用会话")]
+        #[arg(long, help = "Automatically wake the calling session when the Bot task finishes")]
         notify: bool,
-        #[arg(long, help = "加入协作批次，派发完用 batch-close 收批")]
+        #[arg(long, help = "Join a collaboration batch; close with batch-close after dispatching")]
         batch: Option<String>,
         #[arg(
             long,
             conflicts_with = "activate",
-            help = "用户指定多层协作时，允许 Bot 继续创建会话"
+            help = "Allow the Bot to create child sessions when multi-level delegation is requested"
         )]
         allow_delegation: bool,
     },
@@ -847,79 +871,79 @@ pub struct ScheduleSaveArgs {
     pub id: Option<Uuid>,
     #[arg(long)]
     pub name: Option<String>,
-    /// 一次性触发时间（YYYY-MM-DD HH:MM 或 RFC3339）
+    /// One-shot trigger time (YYYY-MM-DD HH:MM or RFC3339)
     #[arg(long, conflicts_with_all = ["every", "daily", "weekly", "cron"])]
     pub once: Option<String>,
-    /// 固定间隔分钟数（1-10080）
+    /// Fixed interval in minutes (1-10080)
     #[arg(long, conflicts_with_all = ["once", "daily", "weekly", "cron"])]
     pub every: Option<u32>,
-    /// 每天触发时间（HH:MM，如 09:00）
+    /// Daily trigger time (HH:MM, e.g. 09:00)
     #[arg(long, conflicts_with_all = ["once", "every", "weekly", "cron"])]
     pub daily: Option<String>,
-    /// 每周触发（格式：星期@HH:MM，如 1,3,5@09:30 或 周一,周五@18:00）
+    /// Weekly trigger (format: days@HH:MM, e.g. 1,3,5@09:30 or mon,fri@18:00)
     #[arg(long, conflicts_with_all = ["once", "every", "daily", "cron"])]
     pub weekly: Option<String>,
-    /// 标准 5 字段 Cron 表达式（分 时 日 月 周，如 "0 9 * * 1-5"）
+    /// Standard 5-field cron expression (min hour dom month dow, e.g. "0 9 * * 1-5")
     #[arg(long, conflicts_with_all = ["once", "every", "daily", "weekly"])]
     pub cron: Option<String>,
-    /// 目标工作区 ID（智能体或 Bot 模式，默认 scratch）
+    /// Target workspace ID (for agent or Bot mode, defaults to scratch)
     #[arg(long)]
     pub workspace: Option<String>,
-    /// 使用指定智能体执行
+    /// Run with the specified agent
     #[arg(long, conflicts_with_all = ["bot", "session", "group"])]
     pub agent: Option<ProviderName>,
-    /// 指定模型（仅智能体模式）
+    /// Specify model (agent mode only)
     #[arg(long)]
     pub model: Option<String>,
-    /// 使用指定全局 Bot 执行
+    /// Run with the specified global Bot
     #[arg(long, conflicts_with_all = ["agent", "session", "group"])]
     pub bot: Option<Uuid>,
-    /// 向指定已有会话发送消息
+    /// Send message to an existing session
     #[arg(long, conflicts_with_all = ["agent", "bot", "group"])]
     pub session: Option<String>,
-    /// 向指定群聊发送消息
+    /// Send message to a group chat
     #[arg(long, conflicts_with_all = ["agent", "bot", "session"])]
     pub group: Option<Uuid>,
-    /// 智能体/Bot 模式下复用固定会话
+    /// Reuse a dedicated session in agent/Bot mode
     #[arg(long)]
     pub reuse_session: Option<bool>,
-    /// 任务提示词（Bot 模式留空则沿用 Bot 默认提示词）
+    /// Task prompt (in Bot mode, omit to use the Bot's default prompt)
     #[arg(long, conflicts_with = "file")]
     pub text: Option<String>,
-    /// 从 UTF-8 文件读取任务提示词
+    /// Read task prompt from a UTF-8 file
     #[arg(long, conflicts_with = "text")]
     pub file: Option<PathBuf>,
-    /// 是否启用（新建默认启用）
+    /// Whether the schedule is enabled (enabled by default when creating)
     #[arg(long)]
     pub enabled: Option<bool>,
-    /// 错过计划时下次打开工作台补跑一次
+    /// Run once on next workbench launch if a scheduled run was missed
     #[arg(long)]
     pub catch_up: Option<bool>,
 }
 
 #[derive(Subcommand, Serialize, Deserialize)]
 pub enum Schedule {
-    /// 列出所有定时任务
+    /// List all scheduled tasks
     List {
-        /// 仅列出已启用的任务
+        /// List only enabled tasks
         #[arg(long)]
         enabled: bool,
     },
-    /// 查看指定定时任务详情与最近执行记录
+    /// Show details and recent run history for a scheduled task
     Show {
         id: Uuid,
         #[arg(long, default_value_t = 10)]
         limit: usize,
     },
-    /// 新建或修改定时任务（传入 --id 更新现有任务）
+    /// Create or update a scheduled task (pass --id to update an existing one)
     Save(Box<ScheduleSaveArgs>),
-    /// 启用定时任务
+    /// Enable a scheduled task
     Enable { id: Uuid },
-    /// 暂停定时任务
+    /// Pause a scheduled task
     Disable { id: Uuid },
-    /// 立即手动执行一次定时任务
+    /// Manually run a scheduled task immediately
     Run { id: Uuid },
-    /// 删除定时任务
+    /// Delete a scheduled task
     Delete {
         id: Uuid,
         #[arg(long)]
@@ -929,21 +953,21 @@ pub enum Schedule {
 
 #[derive(Subcommand, Serialize, Deserialize)]
 pub enum Memory {
-    /// 列出全局、项目和 Bot 记忆目标
+    /// List global, project, and Bot memory targets
     Targets,
-    /// 查看记忆列表（target 支持 global、project、project:KEY、self 或 Bot UUID）
+    /// List memory entries (target: global, project, project:KEY, self, or Bot UUID)
     List {
         #[arg(long, default_value = "global")]
         target: String,
     },
-    /// 新增一条记忆（target 支持 global、project、project:KEY、self 或 Bot UUID）
+    /// Add a memory entry (target: global, project, project:KEY, self, or Bot UUID)
     Add {
         #[arg(long)]
         target: String,
         #[arg(long)]
         text: String,
     },
-    /// 修改指定序号（从 1 开始）的记忆内容
+    /// Update the memory entry at a 1-based index
     Update {
         #[arg(long)]
         target: String,
@@ -952,7 +976,7 @@ pub enum Memory {
         #[arg(long)]
         text: String,
     },
-    /// 删除指定序号（从 1 开始）的记忆
+    /// Delete the memory entry at a 1-based index
     Delete {
         #[arg(long)]
         target: String,
@@ -963,20 +987,20 @@ pub enum Memory {
 
 #[derive(Subcommand, Serialize, Deserialize)]
 pub enum Terminal {
-    /// 列出已打开的终端标签页
+    /// List open terminal tabs
     List {
         #[arg(long)]
         workspace: Option<String>,
     },
-    /// 启动或复用工作区终端
+    /// Launch or reuse a workspace terminal
     Open { workspace: String },
-    /// 读取终端当前屏幕
+    /// Read the current terminal screen
     Read {
         workspace: String,
         #[arg(long)]
         terminal: Option<Uuid>,
     },
-    /// 输入文本，可用 --enter 执行一行命令
+    /// Send text input (use --enter to execute a command line)
     Send {
         workspace: String,
         #[arg(long)]
@@ -986,7 +1010,7 @@ pub enum Terminal {
         #[arg(long)]
         enter: bool,
     },
-    /// 关闭工作区终端（传入 --terminal 时仅关闭对应标签页）
+    /// Close workspace terminals (pass --terminal to close only that tab)
     Close {
         workspace: String,
         #[arg(long)]
@@ -996,18 +1020,18 @@ pub enum Terminal {
 
 #[derive(Subcommand, Serialize, Deserialize)]
 pub enum Script {
-    /// 列出项目脚本（默认使用当前工作区所属项目）
+    /// List project scripts (defaults to the current workspace's project)
     List {
         #[arg(long)]
         workspace: Option<String>,
     },
-    /// 查看指定脚本详情（支持脚本 UUID 或名称）
+    /// Show details for a script (by UUID or name)
     Show {
         script: String,
         #[arg(long)]
         workspace: Option<String>,
     },
-    /// 新增一条项目脚本
+    /// Add a project script
     Add {
         #[arg(long)]
         name: String,
@@ -1018,7 +1042,7 @@ pub enum Script {
         #[arg(long)]
         workspace: Option<String>,
     },
-    /// 修改指定项目脚本（支持脚本 UUID 或名称）
+    /// Update a project script (by UUID or name)
     Update {
         script: String,
         #[arg(long)]
@@ -1030,18 +1054,18 @@ pub enum Script {
         #[arg(long)]
         workspace: Option<String>,
     },
-    /// 删除指定项目脚本（支持脚本 UUID 或名称）
+    /// Delete a project script (by UUID or name)
     Delete {
         script: String,
         #[arg(long)]
         workspace: Option<String>,
     },
-    /// 在工作区终端中运行指定项目脚本
+    /// Run a project script in a workspace terminal
     Run {
         script: String,
         #[arg(long)]
         workspace: Option<String>,
-        /// 若工作区为当前活动工作区，打开并切换到终端面板
+        /// Open and switch to the terminal panel if the workspace is active
         #[arg(long)]
         activate: bool,
     },
@@ -1056,22 +1080,22 @@ pub enum GitArea {
 
 #[derive(Subcommand, Serialize, Deserialize)]
 pub enum Git {
-    /// 查看分支和文件变更
+    /// Show branch and file changes
     Status { workspace: String },
-    /// 查看单文件差异
+    /// Show diff for a single file
     Diff {
         workspace: String,
         path: String,
         #[arg(long)]
         area: GitArea,
     },
-    /// 暂存一个工作区文件
+    /// Stage a workspace file
     Stage { workspace: String, path: String },
-    /// 取消暂存一个文件
+    /// Unstage a file
     Unstage { workspace: String, path: String },
-    /// 核对暂存区，返回提交时使用的确认值
+    /// Review the staging area and return a confirmation token for committing
     Review { workspace: String },
-    /// 提交已经核对的暂存内容
+    /// Commit the reviewed staged changes
     Commit {
         workspace: String,
         #[arg(long)]
@@ -1083,58 +1107,58 @@ pub enum Git {
 
 #[derive(Subcommand, Serialize, Deserialize)]
 pub enum File {
-    /// 列出工作区内一个目录的文件
+    /// List files in a workspace directory
     List {
         workspace: String,
         #[arg(default_value = ".")]
         path: PathBuf,
     },
-    /// 读取工作区内一个文件的预览
+    /// Read a preview of a workspace file
     Read { workspace: String, path: PathBuf },
-    /// 在当前工作区的右侧面板预览文件
+    /// Preview a file in the current workspace's right panel
     Preview {
         workspace: String,
         path: PathBuf,
         #[arg(long)]
         line: Option<u32>,
     },
-    /// 将文件路径复制到剪贴板
+    /// Copy the file path to the clipboard
     CopyPath { workspace: String, path: PathBuf },
-    /// 将文件内容复制到剪贴板
+    /// Copy the file contents to the clipboard
     CopyContent { workspace: String, path: PathBuf },
-    /// 用系统默认应用打开文件
+    /// Open the file with the system default application
     Open { workspace: String, path: PathBuf },
-    /// 在资源管理器中显示文件
+    /// Reveal the file in the system file manager
     Reveal { workspace: String, path: PathBuf },
 }
 
 #[derive(Subcommand, Serialize, Deserialize)]
 pub enum Settings {
-    /// 查看外观、通用及侧栏设置
+    /// View appearance, general, and sidebar settings
     Get,
-    /// 以 JSON 参数保存设置项
+    /// Save a setting as a JSON value
     Set { key: String, value: String },
 }
 
 #[derive(Subcommand, Serialize, Deserialize)]
 pub enum Provider {
-    /// 查看供应商状态
+    /// Show provider statuses
     List,
-    /// 查看供应商可用的模型与配置项
+    /// Show available models and config options for providers
     Models {
         #[arg(long)]
         agent: Option<ProviderName>,
-        /// 强制重新探测支持的供应商模型目录
+        /// Force re-probing supported provider model catalogs
         #[arg(long)]
         refresh: bool,
     },
-    /// 开始重新检测供应商状态
+    /// Start re-detecting provider statuses
     Refresh,
-    /// 启用供应商
+    /// Enable a provider
     Enable { agent: ProviderName },
-    /// 停用供应商
+    /// Disable a provider
     Disable { agent: ProviderName },
-    /// 在界面中开始安装、更新、卸载、登录或注销
+    /// Start install, update, uninstall, login, or logout in the UI
     Manage {
         agent: ProviderName,
         operation: ProviderOperation,
@@ -1152,11 +1176,11 @@ pub enum ProviderOperation {
 
 #[derive(Subcommand, Serialize, Deserialize)]
 pub enum Panel {
-    /// 展开或切换面板
+    /// Expand or switch to a panel
     Open { panel: PanelName },
-    /// 关闭一个面板标签
+    /// Close a panel tab
     Close { panel: PanelName },
-    /// 设置左侧或右侧栏的展开状态
+    /// Set left or right sidebar visibility
     Sidebar {
         side: SidebarName,
         visibility: Visibility,
@@ -1177,9 +1201,9 @@ pub enum Visibility {
 
 #[derive(Subcommand, Serialize, Deserialize)]
 pub enum Editor {
-    /// 列出已检测到的编辑器
+    /// List detected editors
     List,
-    /// 用已检测到的编辑器打开工作区
+    /// Open a workspace in a detected editor
     Open { workspace: String, name: String },
 }
 
@@ -1198,7 +1222,8 @@ pub const WORKSPACE_ID: &str = "YI_CODE_WORKSPACE_ID";
 pub const CLI_PATH: &str = "YI_CODE_CLI";
 const SKILLS: &str = "YI_CODE_SKILLS";
 const TOOLS: &str = "YI_CODE_TOOLS";
-const INSTRUCTIONS: &str = "本会话由 yi-code 托管。按用户授权使用已启用的工作台工具，审批交给用户。CLI 帮助见 `& $env:YI_CODE_CLI --help`。";
+const INSTRUCTIONS_EN: &str = "This session is managed by yi-code. Use enabled workbench tools as authorized by the user and leave approvals to the user. See `& $env:YI_CODE_CLI --help` for CLI help.";
+const INSTRUCTIONS_ZH: &str = "本会话由 yi-code 托管。按用户授权使用已启用的工作台工具，审批交给用户。CLI 帮助见 `& $env:YI_CODE_CLI --help`。";
 
 #[derive(Serialize, Deserialize)]
 pub struct HostContext {
@@ -1270,7 +1295,12 @@ impl HostContext {
         let worker = std::env::current_exe()?
             .into_os_string()
             .into_string()
-            .map_err(|_| anyhow::anyhow!("后台进程路径无法传给智能体"))?;
+            .map_err(|_| {
+                anyhow::anyhow!(t(
+                    "Background process path cannot be passed to the agent",
+                    "后台进程路径无法传给智能体"
+                ))
+            })?;
         Ok((
             worker,
             vec![background::MCP_FLAG.into()],
@@ -1292,12 +1322,21 @@ impl HostContext {
         {
             parts.push(persona.trim().to_owned());
         }
-        parts.push(format!(
-            "当前会话：workspace_id={}，session_id={}\n{INSTRUCTIONS}",
-            self.workspace, self.session
+        parts.push(crate::tf!(
+            "Current session: workspace_id={}, session_id={}\n{}",
+            "当前会话：workspace_id={}，session_id={}\n{}",
+            self.workspace,
+            self.session,
+            t(INSTRUCTIONS_EN, INSTRUCTIONS_ZH),
         ));
         if self.skills.as_ref().is_none_or(|skills| !skills.is_empty()) {
-            parts.push("操作工作台或代码审查时，用 yi_skill_list 发现适用技能，按需用 yi_skill_read 读取。用户指定智能体、模型、Bot 协助或要求异步、多线程时，读取 yi-orchestration，使用工作台协作。要第二意见、两方会诊或交接任务时，分别读取 yi-advisor、yi-committee、yi-handoff。原生子代理用于当前会话内部工作。".into());
+            parts.push(
+                t(
+                    "When operating the workbench or reviewing code, use yi_skill_list to discover applicable skills and yi_skill_read to load them as needed. When the user requests assistance from another agent, model, or Bot, or asks for asynchronous/multi-threaded work, read yi-orchestration and use workbench collaboration. For a second opinion, two-party consultation, or task handoff, read yi-advisor, yi-committee, or yi-handoff respectively. Use native subagents for internal work within the current session.",
+                    "操作工作台或代码审查时，用 yi_skill_list 发现适用技能，按需用 yi_skill_read 读取。用户指定智能体、模型、Bot 协助或要求异步、多线程时，读取 yi-orchestration，使用工作台协作。要第二意见、两方会诊或交接任务时，分别读取 yi-advisor、yi-committee、yi-handoff。原生子代理用于当前会话内部工作。",
+                )
+                .into(),
+            );
         }
         if let Some(section) = memory
             && !section.trim().is_empty()
@@ -1339,7 +1378,11 @@ fn local_app_data_known_folder() -> PathBuf {
         unsafe { SHGetKnownFolderPath(&FOLDERID_LocalAppData, 0, std::ptr::null_mut(), &mut raw) };
     assert!(
         hr >= 0 && !raw.is_null(),
-        "无法定位 Windows LocalAppData 目录: {hr:#x}"
+        "{}",
+        crate::tf!(
+            "Failed to locate Windows LocalAppData directory: {hr:#x}",
+            "无法定位 Windows LocalAppData 目录: {hr:#x}"
+        )
     );
     let len = unsafe {
         let mut n = 0;
@@ -1358,7 +1401,7 @@ fn local_app_data_known_folder() -> PathBuf {
 #[cfg(target_os = "macos")]
 fn local_app_data_known_folder() -> PathBuf {
     std::env::home_dir()
-        .expect("缺少用户主目录")
+        .expect(t("Missing user home directory", "缺少用户主目录"))
         .join("Library/Application Support")
 }
 
@@ -1407,7 +1450,7 @@ fn selection(key: &str) -> Result<Option<Vec<String>>> {
     std::env::var_os(key)
         .map(|raw| {
             serde_json::from_str(&raw.to_string_lossy())
-                .with_context(|| format!("无效的 {key} 列表"))
+                .with_context(|| crate::tf!("Invalid {key} list", "无效的 {key} 列表"))
         })
         .transpose()
 }
@@ -1420,7 +1463,10 @@ fn skill_command(dir: &Path, action: Skill) -> Result<Value> {
     ) {
         ensure!(
             std::env::var_os(SESSION_ID).is_none(),
-            "安装、导出和移除技能由用户在普通终端中执行"
+            t(
+                "Installing, exporting, and removing skills must be run by the user in a regular terminal",
+                "安装、导出和移除技能由用户在普通终端中执行"
+            )
         );
     }
     let selected = selection(SKILLS)?;
@@ -1437,7 +1483,13 @@ fn skill_command(dir: &Path, action: Skill) -> Result<Value> {
                 .collect::<Vec<_>>()
         )),
         Skill::Read { name } => {
-            ensure!(enabled(&name), "当前 Bot 未启用此技能");
+            ensure!(
+                enabled(&name),
+                t(
+                    "This skill is not enabled for the current Bot",
+                    "当前 Bot 未启用此技能"
+                )
+            );
             Ok(json!({"name": name, "content": skills::read(dir, &name)?}))
         }
         Skill::Install { source } => Ok(json!(skills::install(dir, &source)?)),
@@ -1496,10 +1548,12 @@ impl Request {
                 watch,
             })
             .await
-            .context("应用已关闭")?;
+            .context(t("Application has closed", "应用已关闭"))?;
         // A handoff can drop the host before it replies. Close the pipe so a
         // waiting client can reconnect. Only command errors go on the wire.
-        result.await.context("命令没有返回结果")
+        result
+            .await
+            .context(t("Command did not return a result", "命令没有返回结果"))
     }
 }
 
@@ -1515,30 +1569,52 @@ const MAX_PACKET: usize = 16 * 1024 * 1024;
 const DEADLINE: Duration = Duration::from_secs(65);
 
 fn pipe_name(dir: &Path) -> Result<String> {
-    let dir = dir
-        .canonicalize()
-        .context("找不到应用数据目录，请先运行 yi serve 或启动工作台")?;
+    let dir = dir.canonicalize().context(t(
+        "Application data directory not found; run `yi serve` or start the workbench first",
+        "找不到应用数据目录，请先运行 yi serve 或启动工作台",
+    ))?;
     let digest = Sha256::digest(dir.to_string_lossy().to_lowercase().as_bytes());
     Ok(ipc::endpoint(&format!("{digest:x}")))
 }
 
 fn read_task_file(path: &Path) -> Result<String> {
     const MAX_BYTES: u64 = 1024 * 1024;
-    let metadata = path
-        .metadata()
-        .with_context(|| format!("无法访问任务文件：{}", path.display()))?;
+    let metadata = path.metadata().with_context(|| {
+        crate::tf!(
+            "Failed to access task file: {}",
+            "无法访问任务文件：{}",
+            path.display()
+        )
+    })?;
     ensure!(
         metadata.is_file(),
-        "任务文件必须是普通文件：{}",
-        path.display()
+        crate::tf!(
+            "Task file must be a regular file: {}",
+            "任务文件必须是普通文件：{}",
+            path.display()
+        )
     );
     let mut bytes = Vec::new();
     std::fs::File::open(path)
         .and_then(|file| file.take(MAX_BYTES + 1).read_to_end(&mut bytes))
-        .with_context(|| format!("无法读取任务文件：{}", path.display()))?;
-    ensure!(bytes.len() as u64 <= MAX_BYTES, "任务文件超过 1 MiB");
-    let mut text = String::from_utf8(bytes)
-        .with_context(|| format!("无法读取 UTF-8 任务文件：{}", path.display()))?;
+        .with_context(|| {
+            crate::tf!(
+                "Failed to read task file: {}",
+                "无法读取任务文件：{}",
+                path.display()
+            )
+        })?;
+    ensure!(
+        bytes.len() as u64 <= MAX_BYTES,
+        t("Task file exceeds 1 MiB", "任务文件超过 1 MiB")
+    );
+    let mut text = String::from_utf8(bytes).with_context(|| {
+        crate::tf!(
+            "Failed to read UTF-8 task file: {}",
+            "无法读取 UTF-8 任务文件：{}",
+            path.display()
+        )
+    })?;
     if text.starts_with('\u{feff}') {
         text.remove(0);
     }
@@ -1600,14 +1676,18 @@ fn watch_until(
             Result::<_>::Ok((stream, reply))
         })
         .await
-        .context(ErrorCode::Timeout.message("等待会话首份快照超时"))??;
+        .context(ErrorCode::Timeout.message(t(
+            "Timed out waiting for initial session snapshot",
+            "等待会话首份快照超时",
+        )))??;
         loop {
             on_event(reply.map_err(anyhow::Error::new)?)?;
             // 消费完才确认，慢客户端等待期间只保留最新的待发快照。
             stream.write_u8(1).await?;
-            reply = read_packet(&mut stream)
-                .await
-                .context(ErrorCode::Disconnected.message("会话订阅已断开"))?;
+            reply = read_packet(&mut stream).await.context(
+                ErrorCode::Disconnected
+                    .message(t("Session subscription disconnected", "会话订阅已断开")),
+            )?;
         }
     };
     tokio::runtime::Builder::new_current_thread()
@@ -1645,14 +1725,19 @@ async fn dispatch(dir: &Path, mut command: Command, allow_start: bool) -> Result
                     const LIMIT: u64 = 1024 * 1024;
                     let mut text = String::new();
                     std::io::stdin().take(LIMIT + 1).read_to_string(&mut text)?;
-                    ensure!(text.len() as u64 <= LIMIT, "回答超过 1 MiB");
+                    ensure!(
+                        text.len() as u64 <= LIMIT,
+                        t("Answer exceeds 1 MiB", "回答超过 1 MiB")
+                    );
                     text
                 } else {
                     read_task_file(&path)?
                 };
                 *values = Some(
-                    serde_json::from_str(text.trim_start_matches('\u{feff}'))
-                        .context("回答必须是 JSON 对象")?,
+                    serde_json::from_str(text.trim_start_matches('\u{feff}')).context(t(
+                        "Answer must be a JSON object",
+                        "回答必须是 JSON 对象",
+                    ))?,
                 );
             }
         }
@@ -1747,7 +1832,10 @@ async fn wait_for_reply(
     match followed {
         Ok(result) => result,
         Err(_) => {
-            let mut status = latest.context("等待超时，尚未取得消息状态")?;
+            let mut status = latest.context(t(
+                "Timed out before receiving message status",
+                "等待超时，尚未取得消息状态",
+            ))?;
             status["timed_out"] = json!(true);
             Ok(status)
         }
@@ -1776,7 +1864,10 @@ async fn call_pipe(
             let _ = directory.keep();
         }
     }
-    result.context(ErrorCode::Timeout.message("命令结果等待超时，请先查询状态再决定是否重试"))?
+    result.context(ErrorCode::Timeout.message(t(
+        "Timed out waiting for command result; check status before retrying",
+        "命令结果等待超时，请先查询状态再决定是否重试",
+    )))?
 }
 
 async fn open_request(
@@ -1802,10 +1893,10 @@ async fn open_request(
                 tokio::time::sleep(Duration::from_millis(40)).await;
             }
             (Err(error), _) => {
-                return Err(error)
-                    .context(ErrorCode::Disconnected.message(
-                        "无法连接 yi-code，请确认该数据目录的 yi serve 或工作台正在运行",
-                    ));
+                return Err(error).context(ErrorCode::Disconnected.message(t(
+                    "Failed to connect to yi-code; verify that `yi serve` or the workbench is running for this data directory",
+                    "无法连接 yi-code，请确认该数据目录的 yi serve 或工作台正在运行",
+                )));
             }
         }
     };
@@ -1829,7 +1920,9 @@ pub fn serve(dir: &Path, inbox: async_channel::Sender<Invocation>) -> Result<()>
                 }
             }
         })?;
-    startup.recv().context("CLI 未能启动")?
+    startup
+        .recv()
+        .context(t("CLI failed to start", "CLI 未能启动"))?
 }
 
 async fn listen(
@@ -1883,7 +1976,10 @@ pub fn make_pipe(pipe: &str, first: bool) -> Result<ServerStream> {
         )
     } == 0
     {
-        return Err(std::io::Error::last_os_error()).context("无法创建 CLI 管道访问规则");
+        return Err(std::io::Error::last_os_error()).context(t(
+            "Failed to create CLI pipe security descriptor",
+            "无法创建 CLI 管道访问规则",
+        ));
     }
     let mut attributes = SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -1902,7 +1998,7 @@ pub fn make_pipe(pipe: &str, first: bool) -> Result<ServerStream> {
     unsafe {
         LocalFree(descriptor);
     }
-    result.context("无法创建 yi-code CLI 管道")
+    result.context(t("Failed to create yi-code CLI pipe", "无法创建 yi-code CLI 管道"))
 }
 
 async fn handle(
@@ -1951,7 +2047,10 @@ async fn write_packet(
     value: &impl Serialize,
 ) -> Result<()> {
     let bytes = serde_json::to_vec(value)?;
-    ensure!(bytes.len() <= MAX_PACKET, "数据超过 CLI 大小上限");
+    ensure!(
+        bytes.len() <= MAX_PACKET,
+        t("Data exceeds CLI packet size limit", "数据超过 CLI 大小上限")
+    );
     stream.write_u32_le(bytes.len() as u32).await?;
     stream.write_all(&bytes).await?;
     Ok(())
@@ -1959,7 +2058,10 @@ async fn write_packet(
 
 async fn read_packet<T: DeserializeOwned>(stream: &mut (impl AsyncReadExt + Unpin)) -> Result<T> {
     let len = stream.read_u32_le().await? as usize;
-    ensure!(len <= MAX_PACKET, "数据超过 CLI 大小上限");
+    ensure!(
+        len <= MAX_PACKET,
+        t("Data exceeds CLI packet size limit", "数据超过 CLI 大小上限")
+    );
     let mut bytes = vec![0; len];
     stream.read_exact(&mut bytes).await?;
     Ok(serde_json::from_slice(&bytes)?)
@@ -2136,7 +2238,7 @@ mod tests {
         std::fs::write(&path, &bytes).unwrap();
         assert_eq!(
             read_task_file(&path).unwrap_err().to_string(),
-            "任务文件超过 1 MiB"
+            "Task file exceeds 1 MiB"
         );
     }
 

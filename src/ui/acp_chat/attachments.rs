@@ -343,11 +343,20 @@ pub(super) fn clipboard_sources(item: Option<&ClipboardItem>) -> Result<Vec<Atta
         GpuiImageFormat::Bmp => ImageFormat::Bmp,
         GpuiImageFormat::Tiff => ImageFormat::Tiff,
         GpuiImageFormat::Ico => ImageFormat::Ico,
-        _ => return Err(anyhow!("剪贴板里的图片格式无法读取，请保存成文件后添加")),
+        _ => {
+            return Err(anyhow!(
+                "{}",
+                t(
+                    "Unsupported clipboard image format; save it as a file and attach it instead",
+                    "剪贴板里的图片格式无法读取，请保存成文件后添加",
+                )
+            ));
+        }
     };
     ensure!(
         image.bytes().len() as u64 <= MAX_FILE_BYTES,
-        "剪贴板图片超过 20 MiB"
+        "{}",
+        t("Clipboard image exceeds 20 MiB", "剪贴板图片超过 20 MiB")
     );
     Ok(vec![AttachmentSource::EncodedImage(
         image.bytes().to_vec(),
@@ -375,7 +384,8 @@ fn clipboard_bitmap() -> Result<Option<Vec<u8>>> {
         }
         ensure!(
             OpenClipboard(std::ptr::null_mut()) != 0,
-            "无法读取剪贴板，请重试"
+            "{}",
+            t("Failed to read clipboard; please try again", "无法读取剪贴板，请重试")
         );
     }
     struct Close;
@@ -392,7 +402,11 @@ fn clipboard_bitmap() -> Result<Option<Vec<u8>>> {
                 continue;
             }
             let size = GlobalSize(handle);
-            ensure!(size <= MAX_BITMAP_BYTES, "剪贴板位图超过 128 MiB");
+            ensure!(
+                size <= MAX_BITMAP_BYTES,
+                "{}",
+                t("Clipboard bitmap exceeds 128 MiB", "剪贴板位图超过 128 MiB")
+            );
             let ptr = GlobalLock(handle).cast::<u8>();
             if ptr.is_null() {
                 continue;
@@ -418,17 +432,17 @@ pub(super) fn prepare(
             errors.push(error.to_string());
             break;
         }
-        let paste_name = || format!("粘贴图片-{number}.png");
+        let paste_name = || tf!("pasted-image-{number}.png", "粘贴图片-{number}.png");
         let result = match source {
             AttachmentSource::File(path) => prepare_path(&path, directory).map(DraftKind::from),
             AttachmentSource::EncodedImage(bytes, format) => decode(Cursor::new(bytes), format)
                 .and_then(|image| prepare_image(paste_name(), image))
                 .map(DraftKind::from)
-                .context("无法解码剪贴板图片"),
+                .with_context(|| t("Failed to decode clipboard image", "无法解码剪贴板图片")),
             AttachmentSource::Bitmap(bytes) => decode_bitmap(&bytes)
                 .and_then(|image| prepare_image(paste_name(), image))
                 .map(DraftKind::from)
-                .context("无法解码剪贴板位图"),
+                .with_context(|| t("Failed to decode clipboard bitmap", "无法解码剪贴板位图")),
             AttachmentSource::Context(ctx) => Ok(DraftKind::Context(ctx)),
         };
         match result {
@@ -462,7 +476,7 @@ pub(super) fn read_message_image(
     let image = decode_message_image(&bytes, &mime_type)?;
     Some((
         ImageAttachment {
-            name: "历史图片".into(),
+            name: t("History image", "历史图片").into(),
             mime_type,
             data,
             width: image.width(),
@@ -527,12 +541,19 @@ fn preview(image: DynamicImage) -> Arc<RenderImage> {
 }
 
 fn decode_bitmap(bytes: &[u8]) -> Result<DynamicImage> {
-    let header = bytes.get(..4).context("剪贴板位图缺少文件头")?;
+    let header = bytes
+        .get(..4)
+        .with_context(|| t("Clipboard bitmap is missing a file header", "剪贴板位图缺少文件头"))?;
     let header_size = u32::from_le_bytes(header.try_into().unwrap());
     if matches!(header_size, 108 | 124) {
         let header = bytes
             .get(..header_size as usize)
-            .context("剪贴板位图的文件头不完整")?;
+            .with_context(|| {
+                t(
+                    "Clipboard bitmap header is incomplete",
+                    "剪贴板位图的文件头不完整",
+                )
+            })?;
         let depth = u16::from_le_bytes(header[14..16].try_into().unwrap());
         let colors = match u32::from_le_bytes(header[32..36].try_into().unwrap()) {
             0 if depth <= 8 => 1 << depth,
@@ -542,7 +563,11 @@ fn decode_bitmap(bytes: &[u8]) -> Result<DynamicImage> {
         // Supplying the pixel offset avoids the decoder assuming extra masks.
         let offset = 14 + u64::from(header_size) + u64::from(colors) * 4;
         let size = 14 + bytes.len() as u64;
-        ensure!(offset < size, "剪贴板位图缺少像素数据");
+        ensure!(
+            offset < size,
+            "{}",
+            t("Clipboard bitmap is missing pixel data", "剪贴板位图缺少像素数据")
+        );
         let mut bmp = Vec::with_capacity(size as usize);
         bmp.extend_from_slice(b"BM");
         bmp.extend_from_slice(&(size as u32).to_le_bytes());
@@ -591,7 +616,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> std::result::Result<String, &'static str> {
         let label = if context.label.trim().is_empty() {
-            "标注".to_owned()
+            t("Annotation", "标注").to_owned()
         } else {
             context.label.trim().to_owned()
         };
@@ -614,11 +639,12 @@ impl Workspace {
                     GpuiImageFormat::Png,
                     bytes,
                 )));
-                return Ok(format!(
+                return Ok(tf!(
+                    "Added {label} to group input (selection screenshot copied to clipboard)",
                     "已将{label}带入群聊输入框（选区截图已复制到剪贴板）"
                 ));
             }
-            return Ok(format!("已将{label}带入群聊输入框"));
+            return Ok(tf!("Added {label} to group input", "已将{label}带入群聊输入框"));
         }
 
         if task(&self.view).is_some() {
@@ -644,9 +670,12 @@ impl Workspace {
                 sources.push(AttachmentSource::Context(context));
                 self.import_chat_attachments(slug, generation, std::future::ready(Ok(sources)), cx);
                 return Ok(if has_image {
-                    format!("已将{label}与截图带入会话框")
+                    tf!(
+                        "Added {label} and screenshot to chat input",
+                        "已将{label}与截图带入会话框"
+                    )
                 } else {
-                    format!("已将{label}带入会话框")
+                    tf!("Added {label} to chat input", "已将{label}带入会话框")
                 });
             }
 
@@ -662,12 +691,18 @@ impl Workspace {
                     GpuiImageFormat::Png,
                     bytes,
                 )));
-                return Ok(format!("已将{label}带入会话框（选区截图已复制到剪贴板）"));
+                return Ok(tf!(
+                    "Added {label} to chat input (selection screenshot copied to clipboard)",
+                    "已将{label}带入会话框（选区截图已复制到剪贴板）"
+                ));
             }
-            return Ok(format!("已将{label}带入会话框"));
+            return Ok(tf!("Added {label} to chat input", "已将{label}带入会话框"));
         }
 
-        Err("请先打开或新建一个会话后再带入")
+        Err(t(
+            "Open or create a session before inserting",
+            "请先打开或新建一个会话后再带入",
+        ))
     }
 
     pub(super) fn choose_chat_attachments(
@@ -680,7 +715,7 @@ impl Workspace {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some("添加附件".into()),
+            prompt: Some(t("Attach files", "添加附件").into()),
         });
         self.import_chat_attachments(
             slug,
@@ -730,7 +765,7 @@ impl Workspace {
             return;
         };
         if chat.attachment_import.is_some() {
-            chat.attachment_error = Some("正在添加附件，请稍候".into());
+            chat.attachment_error = Some(t("Attaching files, please wait", "正在添加附件，请稍候").into());
             cx.notify();
             return;
         }
@@ -779,10 +814,15 @@ impl Workspace {
             DraftKind::File(file, _) => &file.name,
             DraftKind::Context(ctx) => &ctx.label,
         };
-        let remove_label = format!("移除附件 · {name}");
+        let remove_label = tf!("Remove attachment · {name}", "移除附件 · {name}");
         match &draft.kind {
             DraftKind::Image(image, preview) => {
-                let tip = format!("{name}（{}×{}）· 点击查看大图", image.width, image.height);
+                let tip = tf!(
+                    "{name} ({}×{}) · Click to view full size",
+                    "{name}（{}×{}）· 点击查看大图",
+                    image.width,
+                    image.height
+                );
                 let remove_slug = slug.clone();
                 let preview_slug = slug.clone();
                 let preview_id = id;
@@ -871,7 +911,7 @@ impl Workspace {
                                     .border_color(theme.danger)
                                     .text_color(theme.danger_foreground)
                             })
-                            .tooltip(|w, cx| Tooltip::new("移除附件").build(w, cx))
+                            .tooltip(|w, cx| Tooltip::new(t("Remove attachment", "移除附件")).build(w, cx))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |s, _, _, cx| {
                                 cx.stop_propagation();
@@ -943,7 +983,7 @@ impl Workspace {
                             .cursor_pointer()
                             .text_color(theme.muted_foreground)
                             .hover(|s| s.bg(surfaces.over).text_color(theme.foreground))
-                            .tooltip(|w, cx| Tooltip::new("移除附件").build(w, cx))
+                            .tooltip(|w, cx| Tooltip::new(t("Remove attachment", "移除附件")).build(w, cx))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |s, _, _, cx| {
                                 cx.stop_propagation();
@@ -962,7 +1002,8 @@ impl Workspace {
                 let tip = ctx.content.clone();
                 let label = ctx.label.clone();
                 let summary = ctx.summary.trim().to_owned();
-                let icon = if label == "网页标注" {
+                let icon = if matches!(label.as_str(), "网页标注" | "Web annotation" | "Web Annotation")
+                {
                     IconName::Globe
                 } else {
                     IconName::FileText
@@ -1028,7 +1069,10 @@ impl Workspace {
                             .cursor_pointer()
                             .text_color(theme.muted_foreground)
                             .hover(|s| s.bg(surfaces.over).text_color(theme.foreground))
-                            .tooltip(|w, cx| Tooltip::new("移除标注引用").build(w, cx))
+                            .tooltip(|w, cx| {
+                                Tooltip::new(t("Remove annotation reference", "移除标注引用"))
+                                    .build(w, cx)
+                            })
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |s, _, _, cx| {
                                 cx.stop_propagation();
@@ -1117,9 +1161,15 @@ impl Workspace {
         let modal_focus = preview.focus.clone();
         let title_tip = current.title.clone();
         let reset_tip = if total > 1 {
-            "重置视图 (Ctrl+0) · Ctrl+滚轮缩放，滚轮切换上一张/下一张，拖拽可平移"
+            t(
+                "Reset view (Ctrl+0) · Ctrl+Scroll to zoom, Scroll to switch images, drag to pan",
+                "重置视图 (Ctrl+0) · Ctrl+滚轮缩放，滚轮切换上一张/下一张，拖拽可平移",
+            )
         } else {
-            "重置视图 (Ctrl+0) · 滚轮缩放，拖拽平移，双击放大/还原"
+            t(
+                "Reset view (Ctrl+0) · Scroll to zoom, drag to pan, double-click to zoom/reset",
+                "重置视图 (Ctrl+0) · 滚轮缩放，拖拽平移，双击放大/还原",
+            )
         };
 
         Some(
@@ -1211,7 +1261,7 @@ impl Workspace {
                     col()
                         .id("image-preview-card")
                         .role(Role::Dialog)
-                        .aria_label(format!("大图预览 · {}", current.title))
+                        .aria_label(tf!("Image preview · {}", "大图预览 · {}", current.title))
                         .when_some(modal_focus, |d, focus| d.track_focus(&focus))
                         .w(px(modal_w))
                         .h(px(modal_h))
@@ -1357,11 +1407,14 @@ impl Workspace {
                                                         .size(px(24.))
                                                         .rounded_full()
                                                         .disabled(!can_zoom_out)
-                                                        .accessibility_label("缩小")
+                                                        .accessibility_label(t("Zoom out", "缩小"))
                                                         .tooltip(if total > 1 {
-                                                            "缩小 (- / Ctrl+滚轮)"
+                                                            t(
+                                                                "Zoom out (- / Ctrl+Scroll)",
+                                                                "缩小 (- / Ctrl+滚轮)",
+                                                            )
                                                         } else {
-                                                            "缩小 (- / 滚轮)"
+                                                            t("Zoom out (- / Scroll)", "缩小 (- / 滚轮)")
                                                         })
                                                         .on_click(cx.listener(|s, _, _, cx| {
                                                             if let Some(preview) =
@@ -1392,7 +1445,7 @@ impl Workspace {
                                                         .rounded_full()
                                                         .disabled(!is_zoomed)
                                                         .label(format!("{zoom_percent}%"))
-                                                        .accessibility_label("重置缩放")
+                                                        .accessibility_label(t("Reset zoom", "重置缩放"))
                                                         .tooltip(reset_tip)
                                                         .on_click(cx.listener(|s, _, _, cx| {
                                                             if let Some(preview) =
@@ -1412,11 +1465,14 @@ impl Workspace {
                                                         .size(px(24.))
                                                         .rounded_full()
                                                         .disabled(!can_zoom_in)
-                                                        .accessibility_label("放大")
+                                                        .accessibility_label(t("Zoom in", "放大"))
                                                         .tooltip(if total > 1 {
-                                                            "放大 (+ / Ctrl+滚轮)"
+                                                            t(
+                                                                "Zoom in (+ / Ctrl+Scroll)",
+                                                                "放大 (+ / Ctrl+滚轮)",
+                                                            )
                                                         } else {
-                                                            "放大 (+ / 滚轮)"
+                                                            t("Zoom in (+ / Scroll)", "放大 (+ / 滚轮)")
                                                         })
                                                         .on_click(cx.listener(|s, _, _, cx| {
                                                             if let Some(preview) =
@@ -1455,8 +1511,14 @@ impl Workspace {
                                                             .icon(IconName::ChevronLeft)
                                                             .size(px(24.))
                                                             .rounded_full()
-                                                            .accessibility_label("上一张")
-                                                            .tooltip("上一张（滚轮向上）")
+                                                            .accessibility_label(t(
+                                                                "Previous image",
+                                                                "上一张",
+                                                            ))
+                                                            .tooltip(t(
+                                                                "Previous image (Scroll up)",
+                                                                "上一张（滚轮向上）",
+                                                            ))
                                                             .on_click(cx.listener(
                                                                 |s, _, w, cx| {
                                                                     s.click(
@@ -1483,8 +1545,14 @@ impl Workspace {
                                                             .icon(IconName::ChevronRight)
                                                             .size(px(24.))
                                                             .rounded_full()
-                                                            .accessibility_label("下一张")
-                                                            .tooltip("下一张（滚轮向下）")
+                                                            .accessibility_label(t(
+                                                                "Next image",
+                                                                "下一张",
+                                                            ))
+                                                            .tooltip(t(
+                                                                "Next image (Scroll down)",
+                                                                "下一张（滚轮向下）",
+                                                            ))
                                                             .on_click(cx.listener(
                                                                 |s, _, w, cx| {
                                                                     s.click(
@@ -1503,8 +1571,11 @@ impl Workspace {
                                                 .icon(gpui::assets::IconName::X)
                                                 .size(px(28.))
                                                 .rounded(px(8.))
-                                                .accessibility_label("关闭预览")
-                                                .tooltip("关闭预览（Esc）")
+                                                .accessibility_label(t("Close preview", "关闭预览"))
+                                                .tooltip(t(
+                                                    "Close preview (Esc)",
+                                                    "关闭预览（Esc）",
+                                                ))
                                                 .on_click(cx.listener(|s, _, w, cx| {
                                                     s.click(Click::CloseImagePreview, w, cx);
                                                 })),

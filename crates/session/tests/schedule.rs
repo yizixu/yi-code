@@ -384,7 +384,7 @@ fn completion_notices_wait_for_persisted_records_and_do_not_repeat() -> Result<(
     assert_eq!(host.completions[0].run.session_id.as_deref(), Some(slug));
     assert_eq!(
         host.completions[0].message(),
-        "手动触发：已向目标会话投递消息"
+        "Manual: Delivered message to target session"
     );
 
     host.scheduler.failed(sent, anyhow!("迟到的配置结果"));
@@ -394,7 +394,7 @@ fn completion_notices_wait_for_persisted_records_and_do_not_repeat() -> Result<(
     assert_eq!(host.completions.len(), 2);
     assert_eq!(host.completions[1].run.id, failed);
     assert_eq!(host.completions[1].run.status, RunStatus::Failed);
-    assert_eq!(host.completions[1].message(), "手动触发：配置失败");
+    assert_eq!(host.completions[1].message(), "Manual: 配置失败");
     assert_eq!(host.wakes, [slug]);
     assert_eq!(host.queues.get(slug).unwrap().len(), 1);
     assert!(host.queues.scheduled_target(sent).is_none());

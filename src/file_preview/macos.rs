@@ -1,6 +1,7 @@
 use super::{PdfPreview, render_png_bytes};
 use anyhow::{Result, ensure};
 use std::{path::Path, process::Command, sync::Arc};
+use yi_session::i18n::t;
 
 pub fn reveal(path: &Path) -> Result<()> {
     ensure!(
@@ -9,7 +10,8 @@ pub fn reveal(path: &Path) -> Result<()> {
             .arg(path)
             .status()?
             .success(),
-        "访达无法定位文件"
+        "{}",
+        t("Finder could not locate the file", "访达无法定位文件")
     );
     Ok(())
 }
@@ -21,7 +23,8 @@ pub fn open_default(path: &Path) -> Result<()> {
             .arg(path)
             .status()?
             .success(),
-        "无法打开文件"
+        "{}",
+        t("Unable to open file", "无法打开文件")
     );
     Ok(())
 }
@@ -62,7 +65,14 @@ fn render(document: Arc<[u8]>, index: u32) -> Result<PdfPreview> {
             &mut count,
             &mut size,
         );
-        ensure!(!data.is_null(), "PDF 页面无法读取或需要密码");
+        ensure!(
+            !data.is_null(),
+            "{}",
+            t(
+                "PDF page could not be read or requires a password",
+                "PDF 页面无法读取或需要密码"
+            )
+        );
         let result = render_png_bytes(std::slice::from_raw_parts(data, size));
         libc::free(data.cast());
         result?

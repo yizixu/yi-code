@@ -1,5 +1,6 @@
 use super::*;
 use crate::file_preview;
+use yi_session::i18n::t;
 
 impl Workspace {
     fn cli_directory(&self, id: &str) -> Result<PathBuf> {
@@ -34,19 +35,29 @@ impl Workspace {
                     .library
                     .workspace()
                     .is_some_and(|current| current.id == *workspace),
-                "请先选中要预览文件的工作区"
+                t(
+                    "Select the workspace for the file you want to preview first",
+                    "请先选中要预览文件的工作区",
+                )
             );
             let path = file_in_workspace(&dir, path)?;
-            ensure!(path.is_file(), "此路径不是普通文件");
+            ensure!(
+                path.is_file(),
+                t("This path is not a regular file", "此路径不是普通文件")
+            );
             self.click(Click::SideTab(SideTab::Files), window, cx);
-            let tree = self.panels.files.as_ref().context("文件面板未打开")?;
+            let tree = self
+                .panels
+                .files
+                .as_ref()
+                .context(t("Files panel is not open", "文件面板未打开"))?;
             tree.update(cx, |tree, cx| {
                 tree.open_preview(path.into(), line.and_then(|line| line.checked_sub(1)), cx)
             });
             return Ok(Outcome::Now(json!({"accepted": true})));
         }
         if matches!(action, F::Open { .. } | F::Reveal { .. }) {
-            require_terminal_user(sender, "打开系统应用")?;
+            require_terminal_user(sender, t("Opening system apps", "打开系统应用"))?;
         }
         if matches!(action, F::CopyPath { .. } | F::CopyContent { .. }) {
             let path = file_in_workspace(&dir, path)?;
@@ -173,7 +184,13 @@ impl Workspace {
             cli::PanelName::SideChat => SideTab::SideChat,
             cli::PanelName::Browser => SideTab::Browser,
         };
-        ensure!(tab.can_open(&self.view), "当前工作区没有此面板");
+        ensure!(
+            tab.can_open(&self.view),
+            t(
+                "This panel is not available in the current workspace",
+                "当前工作区没有此面板",
+            )
+        );
         self.click(
             if open {
                 Click::SideTab(tab)
@@ -196,7 +213,7 @@ impl Workspace {
         let directory = match &action {
             cli::Editor::List => None,
             cli::Editor::Open { workspace, .. } => {
-                require_terminal_user(sender, "打开外部编辑器")?;
+                require_terminal_user(sender, t("Opening an external editor", "打开外部编辑器"))?;
                 Some(self.cli_directory(workspace)?)
             }
         };
@@ -215,8 +232,13 @@ impl Workspace {
                             .iter()
                             .find(|editor| editor.name.eq_ignore_ascii_case(&name))
                             .and_then(|editor| editor.locate())
-                            .context("未检测到指定编辑器")?;
-                        editors::open(&exe, directory.as_deref().context("找不到工作目录")?)?;
+                            .context(t("Specified editor not detected", "未检测到指定编辑器"))?;
+                        editors::open(
+                            &exe,
+                            directory
+                                .as_deref()
+                                .context(t("Working directory not found", "找不到工作目录"))?,
+                        )?;
                         Ok(json!({"opened": true}))
                     }
                 }
@@ -228,6 +250,9 @@ impl Workspace {
 fn file_in_workspace(dir: &Path, path: &Path) -> Result<PathBuf> {
     let dir = dir.canonicalize()?;
     let path = dir.join(path).canonicalize()?;
-    ensure!(path.starts_with(&dir), "文件不在指定工作区内");
+    ensure!(
+        path.starts_with(&dir),
+        t("File is outside the specified workspace", "文件不在指定工作区内")
+    );
     Ok(path)
 }

@@ -1,4 +1,5 @@
 use crate::cli;
+use crate::i18n::t;
 use crate::{
     agent::Agent,
     memory::{HistorySource, MAX_MEMORY_LINES, MemoryScope, MemoryStore},
@@ -34,8 +35,11 @@ pub fn validate_member_updates(
         .try_for_each(|task| {
             ensure!(
                 !busy(task),
-                "群成员「{}」正在工作，请在任务完成后保存 Bot。",
-                task.name
+                crate::tf!(
+                    "Group member \"{}\" is busy; please save the Bot after the task finishes.",
+                    "群成员「{}」正在工作，请在任务完成后保存 Bot。",
+                    task.name
+                )
             );
             Ok(())
         })
@@ -51,7 +55,9 @@ pub fn prepare_bot(
     use cli::Bot as B;
     Ok(match action {
         B::List => BotCommand::Now(json!(library.global_bots)),
-        B::Show { id } => BotCommand::Now(json!(library.global_bot(id).context("找不到指定 Bot")?)),
+        B::Show { id } => {
+            BotCommand::Now(json!(library.global_bot(id).context(t("Bot not found", "找不到指定 Bot"))?))
+        }
         B::Save {
             id,
             name,
@@ -64,7 +70,7 @@ pub fn prepare_bot(
             text,
             ..
         } => {
-            require_terminal_user(sender, "保存 Bot 配置")?;
+            require_terminal_user(sender, t("Saving Bot configuration", "保存 Bot 配置"))?;
             let id = id.unwrap_or_else(Uuid::new_v4);
             let agent = agent.into();
             let current = library.global_bot(id);
@@ -95,14 +101,20 @@ pub fn prepare_bot(
                 id,
                 name,
                 agent,
-                prompt: text.context("任务内容为空")?,
+                prompt: text.context(t("Task content is empty", "任务内容为空"))?,
                 defaults,
             };
             BotCommand::Save(bot, json!({"bot_id": id, "scope": "global"}))
         }
         B::Delete { id, confirm } => {
-            require_terminal_user(sender, "删除 Bot")?;
-            ensure!(confirm, "请使用 --confirm 确认删除 Bot");
+            require_terminal_user(sender, t("Deleting a Bot", "删除 Bot"))?;
+            ensure!(
+                confirm,
+                t(
+                    "Please confirm Bot deletion with --confirm",
+                    "请使用 --confirm 确认删除 Bot"
+                )
+            );
             BotCommand::Delete(id)
         }
         B::Run {
@@ -141,11 +153,16 @@ pub fn dispatch_bot(
     callback: Option<CallbackRequest>,
     can_use_provider: impl FnOnce(Agent) -> bool,
 ) -> Result<(String, Uuid, Value)> {
-    let bot = library.global_bot(id).context("找不到指定 Bot")?;
-    ensure!(can_use_provider(bot.agent), "供应商当前不可用");
+    let bot = library
+        .global_bot(id)
+        .context(t("Bot not found", "找不到指定 Bot"))?;
+    ensure!(
+        can_use_provider(bot.agent),
+        t("Provider is currently unavailable", "供应商当前不可用")
+    );
     ensure!(
         library.workspaces().any(|(_, area)| area.id == workspace),
-        "找不到指定工作区"
+        t("Workspace not found", "找不到指定工作区")
     );
     let slug = format!("bot-{}", Uuid::new_v4().simple());
     let (message, mut receipt) =
@@ -162,7 +179,13 @@ fn bot_selection(value: &str, known: impl Fn(&str) -> bool) -> Result<Option<Vec
         value => {
             let mut selected = Vec::new();
             for key in value.split(',').map(str::trim) {
-                ensure!(known(key), "未知技能或工具组：{key}");
+                ensure!(
+                    known(key),
+                    crate::tf!(
+                        "Unknown skill or tool group: {key}",
+                        "未知技能或工具组：{key}"
+                    )
+                );
                 if !selected.iter().any(|s| s == key) {
                     selected.push(key.to_owned());
                 }
@@ -175,7 +198,10 @@ fn bot_selection(value: &str, known: impl Fn(&str) -> bool) -> Result<Option<Vec
 pub fn require_terminal_user(sender: Option<&str>, action: &str) -> Result<()> {
     ensure!(
         sender.is_none(),
-        yi_session::ErrorCode::Forbidden.message(format!("{action}由用户在应用或普通终端中执行"))
+        yi_session::ErrorCode::Forbidden.message(crate::tf!(
+            "{action} must be performed by the user in the app or a regular terminal",
+            "{action}由用户在应用或普通终端中执行"
+        ))
     );
     Ok(())
 }
@@ -194,36 +220,54 @@ fn memory_scope(library: &Library, target: &str, sender: Option<&str>) -> Result
         return Ok(MemoryScope::Global);
     }
     if trimmed.eq_ignore_ascii_case("self") {
-        let slug = sender.context("当前调用未关联会话，无法使用 --target self")?;
-        let (_, _, session) = library.session_workspace(slug).context("找不到当前会话")?;
-        let bot_id = session
-            .bot_id
-            .context("当前会话不是 Bot 会话，请指定 --target global、project 或具体 Bot UUID")?;
+        let slug = sender.context(t(
+            "No session is associated with this call; cannot use --target self",
+            "当前调用未关联会话，无法使用 --target self",
+        ))?;
+        let (_, _, session) = library
+            .session_workspace(slug)
+            .context(t("Current session not found", "找不到当前会话"))?;
+        let bot_id = session.bot_id.context(t(
+            "Current session is not a Bot session; specify --target global, project, or a Bot UUID",
+            "当前会话不是 Bot 会话，请指定 --target global、project 或具体 Bot UUID",
+        ))?;
         ensure!(
             library.global_bot(bot_id).is_some(),
-            "当前会话关联的 Bot 已移除"
+            t(
+                "The Bot associated with the current session has been removed",
+                "当前会话关联的 Bot 已移除"
+            )
         );
         return Ok(MemoryScope::Bot(bot_id));
     }
     if trimmed.eq_ignore_ascii_case("project") {
-        let project = current_project(library, sender)
-            .context("当前不在具体项目中，请改用 --target global 或 --target project:<KEY>")?;
+        let project = current_project(library, sender).context(t(
+            "Not currently in a project; use --target global or --target project:<KEY> instead",
+            "当前不在具体项目中，请改用 --target global 或 --target project:<KEY>",
+        ))?;
         return Ok(MemoryScope::Project(project.memory_key()));
     }
     if let Some(key) = trimmed.strip_prefix("project:") {
         let key = key.trim();
         ensure!(
             library.project_by_memory_key(key).is_some(),
-            "找不到指定项目（请先用 memory targets 查询可用 project:<KEY>）"
+            t(
+                "Project not found (run `memory targets` to list available project:<KEY> values)",
+                "找不到指定项目（请先用 memory targets 查询可用 project:<KEY>）"
+            )
         );
         return Ok(MemoryScope::Project(key.to_owned()));
     }
-    let id = Uuid::parse_str(trimmed).context(
+    let id = Uuid::parse_str(trimmed).context(t(
+        "target must be global, self, project, project:<KEY>, or a valid Bot UUID (run `memory targets` to list)",
         "target 必须是 global、self、project、project:<KEY> 或有效的 Bot UUID（可用 memory targets 查询）",
-    )?;
+    ))?;
     ensure!(
         library.global_bot(id).is_some(),
-        "找不到指定 Bot（请先用 memory targets 查询可用 ID）"
+        t(
+            "Bot not found (run `memory targets` to list available IDs)",
+            "找不到指定 Bot（请先用 memory targets 查询可用 ID）"
+        )
     );
     Ok(MemoryScope::Bot(id))
 }
@@ -233,7 +277,7 @@ fn memory_actor<'a>(library: &'a Library, sender: Option<&str>) -> (HistorySourc
         return (HistorySource::Manual, "CLI");
     };
     let Some((_, _, session)) = library.session_workspace(slug) else {
-        return (HistorySource::Agent, "智能体");
+        return (HistorySource::Agent, t("Agent", "智能体"));
     };
     let actor = session
         .bot_id
@@ -301,7 +345,7 @@ fn memory_targets(library: &Library, store: &MemoryStore, sender: Option<&str>) 
     Ok(json!({
         "global": {
             "target": "global",
-            "label": "全局记忆",
+            "label": t("Global Memory", "全局记忆"),
             "count": global_doc.entries.len(),
             "lines": global_doc.line_count,
             "max_lines": global_doc.max_lines,

@@ -13,6 +13,8 @@ use winreg::{
     RegKey,
     enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE},
 };
+#[cfg(windows)]
+use yi_session::i18n::t;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -161,17 +163,20 @@ impl Editor {
 
 #[cfg(windows)]
 pub fn open(exe: &Path, directory: &Path) -> Result<()> {
-    ensure!(directory.is_dir(), "工作目录已不存在");
+    ensure!(
+        directory.is_dir(),
+        t("Working directory no longer exists", "工作目录已不存在")
+    );
     command(exe)
         .arg(dunce::simplified(directory))
         .spawn()
-        .context("无法启动编辑器")?;
+        .context(t("Failed to launch editor", "无法启动编辑器"))?;
     Ok(())
 }
 
 #[cfg(windows)]
 pub fn open_file(path: &Path, preferred: Option<EditorKind>) -> Result<()> {
-    ensure!(path.is_file(), "文件不存在");
+    ensure!(path.is_file(), t("File does not exist", "文件不存在"));
     let target = dunce::simplified(path);
     if let Some(kind) = preferred
         && let Some(editor) = EDITORS.iter().find(|e| e.kind == kind)
@@ -180,14 +185,14 @@ pub fn open_file(path: &Path, preferred: Option<EditorKind>) -> Result<()> {
         command(&exe)
             .arg(target)
             .spawn()
-            .context("无法使用编辑器打开文件")?;
+            .context(t("Failed to open file in editor", "无法使用编辑器打开文件"))?;
         return Ok(());
     }
     command(Path::new("cmd.exe"))
         .args(["/C", "start", ""])
         .arg(target)
         .spawn()
-        .context("无法打开文件")?;
+        .context(t("Failed to open file", "无法打开文件"))?;
     Ok(())
 }
 

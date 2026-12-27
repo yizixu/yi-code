@@ -1,3 +1,4 @@
+use crate::i18n::t;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -21,13 +22,25 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 pub const TOOL_GROUPS: &[(&str, &str)] = &[
-    ("workspace", "工作台"),
-    ("session", "会话"),
+    ("workspace", "Workbench"),
+    ("session", "Session"),
     ("bot", "Bot"),
-    ("group", "群聊"),
-    ("schedule", "定时任务"),
-    ("memory", "记忆"),
+    ("group", "Group"),
+    ("schedule", "Schedule"),
+    ("memory", "Memory"),
 ];
+
+pub fn tool_group_label(id: &str) -> &'static str {
+    match id {
+        "workspace" => t("Workbench", "工作台"),
+        "session" => t("Session", "会话"),
+        "bot" => t("Bot", "Bot"),
+        "group" => t("Group", "群聊"),
+        "schedule" => t("Schedule", "定时任务"),
+        "memory" => t("Memory", "记忆"),
+        _ => "",
+    }
+}
 
 const SKILL_FILE: &str = "SKILL.md";
 const BUILT_INS: &[(&str, &str)] = &[
@@ -91,21 +104,31 @@ pub fn read(dir: &Path, name: &str) -> Result<String> {
         return Ok(text.to_owned());
     }
     let root = Directory::open(&dir.join("skills"), false)?
-        .with_context(|| format!("未安装技能 {name}"))?;
+        .with_context(|| crate::tf!("Skill not installed: {name}", "未安装技能 {name}"))?;
     load_user_skill(&root, name).map(|(_, text)| text)
 }
 
 pub fn install(dir: &Path, source: &Path) -> Result<Skill> {
     let source = path::absolute(source)?;
     let text = read_source(&source)?;
-    let skill = parse(&text).with_context(|| format!("技能来源无效 {}", source.display()))?;
+    let skill = parse(&text).with_context(|| {
+        crate::tf!(
+            "Invalid skill source: {}",
+            "技能来源无效 {}",
+            source.display()
+        )
+    })?;
     ensure!(
         built_in(&skill.name).is_none(),
-        "内置技能不可被覆盖 {}",
-        skill.name
+        crate::tf!(
+            "Built-in skill cannot be overwritten: {}",
+            "内置技能不可被覆盖 {}",
+            skill.name
+        )
     );
 
-    let root = Directory::open(&dir.join("skills"), true)?.context("无法创建技能目录")?;
+    let root = Directory::open(&dir.join("skills"), true)?
+        .context(t("Failed to create skills directory", "无法创建技能目录"))?;
     let staged = tempfile::Builder::new()
         .prefix(".install-")
         .tempdir_in(&root.path)?;
@@ -120,7 +143,13 @@ pub fn install(dir: &Path, source: &Path) -> Result<Skill> {
         let result = rename_new(&staging_handle, &root.path.join(&skill.name));
         #[cfg(unix)]
         let result = rename_new(staged.path(), &root.path.join(&skill.name));
-        result.with_context(|| format!("无法安装技能 {}，目标须为空缺", skill.name))?;
+        result.with_context(|| {
+            crate::tf!(
+                "Failed to install skill {}; destination must not exist",
+                "无法安装技能 {}，目标须为空缺",
+                skill.name
+            )
+        })?;
     }
     let _ = staged.keep();
     Ok(skill)
@@ -129,21 +158,36 @@ pub fn install(dir: &Path, source: &Path) -> Result<Skill> {
 pub fn export(dir: &Path, name: &str, destination: &Path) -> Result<()> {
     let text = read(dir, name)?;
     let (parent, file_name) = file_location(destination)?;
-    ensure!(ends_in(destination, file_name), "导出路径须以文件名结尾");
+    ensure!(
+        ends_in(destination, file_name),
+        t("Export path must end with a file name", "导出路径须以文件名结尾")
+    );
     let mut staged = tempfile::NamedTempFile::new_in(&parent.path)?;
     staged.write_all(text.as_bytes())?;
     staged.as_file().sync_all()?;
     staged
         .persist_noclobber(parent.path.join(file_name))
-        .with_context(|| format!("无法导出技能至 {}，目标须为空缺", destination.display()))?;
+        .with_context(|| {
+            crate::tf!(
+                "Failed to export skill to {}; destination must not exist",
+                "无法导出技能至 {}，目标须为空缺",
+                destination.display()
+            )
+        })?;
     Ok(())
 }
 
 pub fn remove(dir: &Path, name: &str) -> Result<()> {
     validate_name(name)?;
-    ensure!(built_in(name).is_none(), "不可卸载内置技能 {name}");
+    ensure!(
+        built_in(name).is_none(),
+        crate::tf!(
+            "Built-in skill cannot be removed: {name}",
+            "不可卸载内置技能 {name}"
+        )
+    );
     let root = Directory::open(&dir.join("skills"), false)?
-        .with_context(|| format!("未安装技能 {name}"))?;
+        .with_context(|| crate::tf!("Skill not installed: {name}", "未安装技能 {name}"))?;
     let skill_dir = root.path.join(name);
     let removed = root.path.join(format!(".removed-{}", uuid::Uuid::new_v4()));
     {
@@ -157,7 +201,7 @@ pub fn remove(dir: &Path, name: &str) -> Result<()> {
         let result = rename_new(&skill_handle, &removed);
         #[cfg(unix)]
         let result = rename_new(&skill_dir, &removed);
-        result.with_context(|| format!("无法卸载技能 {name}"))?;
+        result.with_context(|| crate::tf!("Failed to remove skill {name}", "无法卸载技能 {name}"))?;
     }
     let cleanup = || -> Result<()> {
         #[cfg(unix)]
@@ -183,28 +227,58 @@ pub fn remove(dir: &Path, name: &str) -> Result<()> {
         fs::remove_dir(&removed)?;
         Ok(())
     };
-    cleanup().with_context(|| format!("技能已卸载，清理目录失败 {}", removed.display()))
+    cleanup().with_context(|| {
+        crate::tf!(
+            "Skill removed, but failed to clean up directory {}",
+            "技能已卸载，清理目录失败 {}",
+            removed.display()
+        )
+    })
 }
 
 fn read_source(source: &Path) -> Result<String> {
     if source.file_name().is_none() {
-        let source = Directory::open(source, false)?.context("技能来源目录不存在")?;
+        let source = Directory::open(source, false)?.context(t(
+            "Skill source directory does not exist",
+            "技能来源目录不存在",
+        ))?;
         return read_regular_file(&single_skill_file(&source.path)?);
     }
     let (parent, source_name) = file_location(source)?;
     let path = parent.path.join(source_name);
-    let metadata = fs::symlink_metadata(&path)
-        .with_context(|| format!("无法读取技能来源 {}", path.display()))?;
-    ensure!(plain(&metadata), "技能来源是链接 {}", path.display());
+    let metadata = fs::symlink_metadata(&path).with_context(|| {
+        crate::tf!(
+            "Failed to read skill source {}",
+            "无法读取技能来源 {}",
+            path.display()
+        )
+    })?;
+    ensure!(
+        plain(&metadata),
+        crate::tf!(
+            "Skill source cannot be a link: {}",
+            "技能来源是链接 {}",
+            path.display()
+        )
+    );
     if metadata.is_dir() {
         let _source_handle = open_directory(&path, 0)?;
         return read_regular_file(&single_skill_file(&path)?);
     }
-    ensure!(ends_in(source, source_name), "技能文件路径须以文件名结尾");
+    ensure!(
+        ends_in(source, source_name),
+        t(
+            "Skill file path must end with a file name",
+            "技能文件路径须以文件名结尾"
+        )
+    );
     ensure!(
         path.extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("md")),
-        "技能来源须为 .md 文件或仅含 {SKILL_FILE} 的目录"
+        crate::tf!(
+            "Skill source must be a .md file or a directory containing only {SKILL_FILE}",
+            "技能来源须为 .md 文件或仅含 {SKILL_FILE} 的目录"
+        )
     );
     read_regular_file(&path)
 }
@@ -221,7 +295,10 @@ fn parse(text: &str) -> Result<Skill> {
     let yaml = text
         .strip_prefix("---\n")
         .or_else(|| text.strip_prefix("---\r\n"))
-        .context("缺少 YAML frontmatter 起始分隔线")?;
+        .context(t(
+            "Missing YAML frontmatter opening delimiter",
+            "缺少 YAML frontmatter 起始分隔线",
+        ))?;
     let mut end = 0;
     for line in yaml.split_inclusive('\n') {
         if matches!(line, "---\n" | "---\r\n" | "---") {
@@ -229,22 +306,37 @@ fn parse(text: &str) -> Result<Skill> {
             options.no_schema = true;
             options.strict_booleans = true;
             let skill: Skill = serde_saphyr::from_str_with_options(&yaml[..end], options)
-                .context("技能 YAML frontmatter 无效")?;
+                .context(t(
+                    "Invalid skill YAML frontmatter",
+                    "技能 YAML frontmatter 无效",
+                ))?;
             validate_name(&skill.name)?;
             ensure!(
                 !skill.description.trim().is_empty() && skill.description.chars().count() <= 1024,
-                "技能描述需要 1 至 1024 个字符"
+                t(
+                    "Skill description must be 1 to 1024 characters",
+                    "技能描述需要 1 至 1024 个字符"
+                )
             );
             return Ok(skill);
         }
         end += line.len();
     }
-    anyhow::bail!("缺少 YAML frontmatter 结束分隔线")
+    anyhow::bail!(t(
+        "Missing YAML frontmatter closing delimiter",
+        "缺少 YAML frontmatter 结束分隔线"
+    ))
 }
 
 fn parse_named(name: &str, text: &str) -> Result<Skill> {
     let skill = parse(text)?;
-    ensure!(skill.name == name, "技能名称与目录不符，预期为 {name}");
+    ensure!(
+        skill.name == name,
+        crate::tf!(
+            "Skill name does not match directory; expected {name}",
+            "技能名称与目录不符，预期为 {name}"
+        )
+    );
     Ok(skill)
 }
 
@@ -263,7 +355,7 @@ fn validate_name(name: &str) -> Result<()> {
             && !name.ends_with('-')
             && !name.contains("--")
             && !reserved,
-        "无效的技能名称 {name:?}"
+        crate::tf!("Invalid skill name {name:?}", "无效的技能名称 {name:?}")
     );
     Ok(())
 }
@@ -272,7 +364,8 @@ fn load_user_skill(root: &Directory, name: &str) -> Result<(Skill, String)> {
     let path = root.path.join(name);
     let _handle = open_directory(&path, 0)?;
     let text = read_regular_file(&single_skill_file(&path)?)?;
-    let skill = parse_named(name, &text).with_context(|| format!("已安装的技能无效 {name}"))?;
+    let skill = parse_named(name, &text)
+        .with_context(|| crate::tf!("Installed skill is invalid: {name}", "已安装的技能无效 {name}"))?;
     Ok((skill, text))
 }
 
@@ -281,24 +374,35 @@ fn single_skill_file(directory: &Path) -> Result<PathBuf> {
     let first = entries
         .next()
         .transpose()?
-        .context("技能目录缺少 SKILL.md")?;
+        .context(t("Skill directory is missing SKILL.md", "技能目录缺少 SKILL.md"))?;
     ensure!(
         first.file_name() == SKILL_FILE && entries.next().transpose()?.is_none(),
-        "技能目录须只含 {SKILL_FILE}，且不能包含附件或脚本 {}",
-        directory.display()
+        crate::tf!(
+            "Skill directory must contain only {SKILL_FILE} with no attachments or scripts: {}",
+            "技能目录须只含 {SKILL_FILE}，且不能包含附件或脚本 {}",
+            directory.display()
+        )
     );
     Ok(first.path())
 }
 
 fn file_location(path: &Path) -> Result<(Directory, &OsStr)> {
-    let file_name = path.file_name().context("需要指定文件或技能目录名称")?;
+    let file_name = path.file_name().context(t(
+        "A file or skill directory name is required",
+        "需要指定文件或技能目录名称",
+    ))?;
     check_component(file_name)?;
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let directory = Directory::open(parent, false)?
-        .with_context(|| format!("目录不存在 {}", parent.display()))?;
+    let directory = Directory::open(parent, false)?.with_context(|| {
+        crate::tf!(
+            "Directory does not exist: {}",
+            "目录不存在 {}",
+            parent.display()
+        )
+    })?;
     Ok((directory, file_name))
 }
 
@@ -322,7 +426,11 @@ fn open_directory(path: &Path, extra_access: u32) -> io::Result<File> {
         .open(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_dir() || !plain(&metadata) {
-        return Err(io::Error::other(format!("需要普通目录 {}", path.display())));
+        return Err(io::Error::other(crate::tf!(
+            "A regular directory is required: {}",
+            "需要普通目录 {}",
+            path.display()
+        )));
     }
     Ok(file)
 }
@@ -334,22 +442,37 @@ fn open_regular_file(path: &Path, extra_access: u32) -> Result<File> {
         .share_mode(FILE_SHARE_READ)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
-        .with_context(|| format!("无法打开技能文件 {}", path.display()))?;
+        .with_context(|| {
+            crate::tf!(
+                "Failed to open skill file {}",
+                "无法打开技能文件 {}",
+                path.display()
+            )
+        })?;
     let metadata = file.metadata()?;
     ensure!(
         metadata.is_file() && plain(&metadata),
-        "需要普通技能文件 {}",
-        path.display()
+        crate::tf!(
+            "A regular skill file is required: {}",
+            "需要普通技能文件 {}",
+            path.display()
+        )
     );
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // Windows 按已打开的句柄查询硬链接数。
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-        return Err(io::Error::last_os_error()).context("无法检查技能文件的硬链接");
+        return Err(io::Error::last_os_error()).context(t(
+            "Failed to check hard links on skill file",
+            "无法检查技能文件的硬链接",
+        ));
     }
     ensure!(
         info.nNumberOfLinks == 1,
-        "技能文件不能是硬链接 {}",
-        path.display()
+        crate::tf!(
+            "Skill file cannot be a hard link: {}",
+            "技能文件不能是硬链接 {}",
+            path.display()
+        )
     );
     Ok(file)
 }
@@ -378,8 +501,11 @@ fn open_regular_file(path: &Path, _: u32) -> Result<File> {
     let metadata = file.metadata()?;
     ensure!(
         metadata.is_file() && metadata.nlink() == 1,
-        "需要普通技能文件 {}",
-        path.display()
+        crate::tf!(
+            "A regular skill file is required: {}",
+            "需要普通技能文件 {}",
+            path.display()
+        )
     );
     Ok(file)
 }
@@ -399,7 +525,13 @@ fn read_regular_file(path: &Path) -> Result<String> {
     let mut text = String::new();
     open_regular_file(path, 0)?
         .read_to_string(&mut text)
-        .with_context(|| format!("无法读取 UTF-8 技能文件 {}", path.display()))?;
+        .with_context(|| {
+            crate::tf!(
+                "Failed to read UTF-8 skill file {}",
+                "无法读取 UTF-8 技能文件 {}",
+                path.display()
+            )
+        })?;
     Ok(text)
 }
 
@@ -412,7 +544,10 @@ fn check_component(name: &OsStr) -> Result<()> {
                     byte,
                     b':' | b'/' | b'\\' | b'<' | b'>' | b'"' | b'|' | b'?' | b'*'
                 )),
-        "无效的 Windows 路径成分 {name:?}"
+        crate::tf!(
+            "Invalid Windows path component {name:?}",
+            "无效的 Windows 路径成分 {name:?}"
+        )
     );
     Ok(())
 }
@@ -447,14 +582,21 @@ impl Directory {
                                 | Prefix::UNC(..)
                                 | Prefix::VerbatimUNC(..)
                         ),
-                        "需要普通的 Windows 路径 {}",
-                        path.display()
+                        crate::tf!(
+                            "A standard Windows path is required: {}",
+                            "需要普通的 Windows 路径 {}",
+                            path.display()
+                        )
                     );
                     continue;
                 }
                 Component::RootDir => {}
                 Component::Normal(name) => check_component(name)?,
-                _ => anyhow::bail!("无效的目录路径 {}", path.display()),
+                _ => anyhow::bail!(crate::tf!(
+                    "Invalid directory path {}",
+                    "无效的目录路径 {}",
+                    path.display()
+                )),
             }
             let result = match open_directory(&current, 0) {
                 Err(error)
@@ -466,8 +608,13 @@ impl Directory {
                         Ok(()) => {}
                         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                         Err(error) => {
-                            return Err(error)
-                                .with_context(|| format!("无法创建目录 {}", current.display()));
+                            return Err(error).with_context(|| {
+                                crate::tf!(
+                                    "Failed to create directory {}",
+                                    "无法创建目录 {}",
+                                    current.display()
+                                )
+                            });
                         }
                     }
                     open_directory(&current, 0)
@@ -477,7 +624,13 @@ impl Directory {
                 }
                 result => result,
             };
-            handles.push(result.with_context(|| format!("无法打开目录 {}", current.display()))?);
+            handles.push(result.with_context(|| {
+                crate::tf!(
+                    "Failed to open directory {}",
+                    "无法打开目录 {}",
+                    current.display()
+                )
+            })?);
         }
         Ok(Some(Self {
             path: fs::canonicalize(current)?,

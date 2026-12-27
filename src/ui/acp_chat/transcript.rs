@@ -661,17 +661,26 @@ pub(super) enum SteerStatus {
 impl SteerStatus {
     pub(super) fn label(self) -> &'static str {
         match self {
-            Self::Pending => "插话待确认",
-            Self::Confirmed => "已插入当前轮",
-            Self::Unconfirmed => "插话未确认",
+            Self::Pending => t("Steer pending", "插话待确认"),
+            Self::Confirmed => t("Injected into turn", "已插入当前轮"),
+            Self::Unconfirmed => t("Steer unconfirmed", "插话未确认"),
         }
     }
 
     pub(super) fn tooltip(self) -> &'static str {
         match self {
-            Self::Pending => "已发送插话，等待智能体确认",
-            Self::Confirmed => "智能体已接收此条插话并插入当前轮",
-            Self::Unconfirmed => "智能体未确认此条插话",
+            Self::Pending => t(
+                "Steer message sent, awaiting agent confirmation",
+                "已发送插话，等待智能体确认",
+            ),
+            Self::Confirmed => t(
+                "Agent received this steer message and injected it into the current turn",
+                "智能体已接收此条插话并插入当前轮",
+            ),
+            Self::Unconfirmed => t(
+                "Agent did not confirm this steer message",
+                "智能体未确认此条插话",
+            ),
         }
     }
 }
@@ -699,7 +708,7 @@ impl Tool {
                 self.input
                     .as_ref()
                     .and_then(|args| args["description"].as_str())
-                    .unwrap_or("执行任务"),
+                    .unwrap_or_else(|| t("Run task", "执行任务")),
             ),
             "invoke_subagent" => Some(
                 self.input
@@ -712,7 +721,7 @@ impl Tool {
                             .and_then(Value::as_str)
                             .filter(|s| !s.is_empty())
                     })
-                    .unwrap_or("启动子代理"),
+                    .unwrap_or_else(|| t("Launch subagent", "启动子代理")),
             ),
             "define_subagent" => Some(
                 self.input
@@ -723,7 +732,7 @@ impl Tool {
                             .and_then(Value::as_str)
                             .filter(|s| !s.is_empty())
                     })
-                    .unwrap_or("定义子代理"),
+                    .unwrap_or_else(|| t("Define subagent", "定义子代理")),
             ),
             "manage_subagents" => Some(
                 match self.input.as_ref().and_then(|args| {
@@ -731,15 +740,15 @@ impl Tool {
                         .or_else(|| args.get("action"))
                         .and_then(Value::as_str)
                 }) {
-                    Some("kill" | "kill_all") => "关闭子代理",
-                    Some("list") => "查看子代理",
-                    _ => "管理子代理",
+                    Some("kill" | "kill_all") => t("Close subagent", "关闭子代理"),
+                    Some("list") => t("List subagents", "查看子代理"),
+                    _ => t("Manage subagents", "管理子代理"),
                 },
             ),
-            "send_message" => Some("向子代理发消息"),
-            "wait_agent" | "wait_for_agents" => Some("等待结果"),
-            "resume_agent" => Some("恢复"),
-            "close_agent" => Some("关闭"),
+            "send_message" => Some(t("Message subagent", "向子代理发消息")),
+            "wait_agent" | "wait_for_agents" => Some(t("Wait for result", "等待结果")),
+            "resume_agent" => Some(t("Resume", "恢复")),
+            "close_agent" => Some(t("Close", "关闭")),
             _ => None,
         }
     }
@@ -766,7 +775,7 @@ impl Tool {
 
     fn plan_tool_title(&self) -> Option<String> {
         match self.plan_tool_kind()? {
-            PlanToolKind::ReplaceSteps => Some("更新任务计划".to_owned()),
+            PlanToolKind::ReplaceSteps => Some(t("Update task plan", "更新任务计划").to_owned()),
             PlanToolKind::TaskCreate => {
                 let subject = self.input.as_ref().and_then(|input| {
                     let text = input
@@ -779,11 +788,11 @@ impl Tool {
                     text.map(str::to_owned)
                 });
                 Some(match subject {
-                    Some(subject) => format!("创建任务 · {subject}"),
-                    None => "创建任务计划".to_owned(),
+                    Some(subject) => tf!("Create task · {subject}", "创建任务 · {subject}"),
+                    None => t("Create task plan", "创建任务计划").to_owned(),
                 })
             }
-            PlanToolKind::TaskUpdate => Some("更新任务计划".to_owned()),
+            PlanToolKind::TaskUpdate => Some(t("Update task plan", "更新任务计划").to_owned()),
         }
     }
 
@@ -895,27 +904,27 @@ fn plan_tool_kind(label: &str) -> Option<PlanToolKind> {
 
 fn yi_tool_action(name: &str) -> Option<&'static str> {
     Some(match name {
-        "yi_catalog" => "查看工作台目录",
-        "yi_status" => "查看工作台状态",
-        "yi_session_list" => "列出会话",
-        "yi_session_create" => "创建协作会话",
-        "yi_session_send" => "发送会话消息",
-        "yi_session_batch_close" => "结束批次派发",
-        "yi_session_read" => "读取会话消息",
-        "yi_session_wait" => "等待会话回复",
-        "yi_bot_list" => "列出 Bot",
-        "yi_bot_run" => "运行 Bot",
-        "yi_group_list" => "列出群聊",
-        "yi_group_create" => "创建群聊",
-        "yi_group_add" => "添加群成员",
-        "yi_group_show" => "查看群成员",
-        "yi_group_read" => "读取群聊消息",
-        "yi_group_send" => "发送群聊消息",
-        "yi_memory_search" => "搜索记忆",
-        "yi_memory_write" => "写入记忆",
-        "yi_provider_models" => "查看可用模型",
-        "yi_skill_list" => "列出工作台技能",
-        "yi_skill_read" => "读取工作台技能",
+        "yi_catalog" => t("Browse workbench catalog", "查看工作台目录"),
+        "yi_status" => t("Check workbench status", "查看工作台状态"),
+        "yi_session_list" => t("List sessions", "列出会话"),
+        "yi_session_create" => t("Create collaboration session", "创建协作会话"),
+        "yi_session_send" => t("Send session message", "发送会话消息"),
+        "yi_session_batch_close" => t("Close batch dispatch", "结束批次派发"),
+        "yi_session_read" => t("Read session messages", "读取会话消息"),
+        "yi_session_wait" => t("Wait for session reply", "等待会话回复"),
+        "yi_bot_list" => t("List Bots", "列出 Bot"),
+        "yi_bot_run" => t("Run Bot", "运行 Bot"),
+        "yi_group_list" => t("List groups", "列出群聊"),
+        "yi_group_create" => t("Create group", "创建群聊"),
+        "yi_group_add" => t("Add group member", "添加群成员"),
+        "yi_group_show" => t("View group members", "查看群成员"),
+        "yi_group_read" => t("Read group messages", "读取群聊消息"),
+        "yi_group_send" => t("Send group message", "发送群聊消息"),
+        "yi_memory_search" => t("Search memory", "搜索记忆"),
+        "yi_memory_write" => t("Write memory", "写入记忆"),
+        "yi_provider_models" => t("View available models", "查看可用模型"),
+        "yi_skill_list" => t("List workbench skills", "列出工作台技能"),
+        "yi_skill_read" => t("Read workbench skill", "读取工作台技能"),
         _ => return None,
     })
 }
@@ -1552,10 +1561,22 @@ impl Workspace {
                                     .gap_1p5()
                                     .cursor_pointer()
                                     .tooltip({
-                                        let tip = format!(
-                                            "分叉自「{}」· 继承 {} 条历史",
-                                            fork.origin_name, fork.message_count
-                                        );
+                                        let tip = if is_zh() {
+                                            format!(
+                                                "分叉自「{}」· 继承 {} 条历史",
+                                                fork.origin_name, fork.message_count
+                                            )
+                                        } else if fork.message_count == 1 {
+                                            format!(
+                                                "Forked from \"{}\" · 1 inherited message",
+                                                fork.origin_name
+                                            )
+                                        } else {
+                                            format!(
+                                                "Forked from \"{}\" · {} inherited messages",
+                                                fork.origin_name, fork.message_count
+                                            )
+                                        };
                                         move |window, cx| Tooltip::new(tip.clone()).build(window, cx)
                                     })
                                     .on_click(cx.listener({
@@ -1583,7 +1604,11 @@ impl Workspace {
                                             .text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(cx.theme().foreground)
-                                            .child(format!("分叉自「{}」", fork.origin_name)),
+                                            .child(tf!(
+                                                "Forked from \"{}\"",
+                                                "分叉自「{}」",
+                                                fork.origin_name
+                                            )),
                                     )
                                     .child(
                                         div()
@@ -1597,7 +1622,16 @@ impl Workspace {
                                             .text_size(px(10.5))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(cx.theme().ring)
-                                            .child(format!("继承 {} 条历史", fork.message_count)),
+                                            .child(if is_zh() {
+                                                format!("继承 {} 条历史", fork.message_count)
+                                            } else if fork.message_count == 1 {
+                                                "1 inherited message".to_owned()
+                                            } else {
+                                                format!(
+                                                    "{} inherited messages",
+                                                    fork.message_count
+                                                )
+                                            }),
                                     ),
                             )
                             .child(
@@ -1612,14 +1646,20 @@ impl Workspace {
                                                 .h(px(22.))
                                                 .px_1p5()
                                                 .rounded(px(6.))
-                                                .tooltip("跳转到原会话")
-                                                .accessibility_label("跳转到原会话")
+                                                .tooltip(t(
+                                                    "Jump to original session",
+                                                    "跳转到原会话",
+                                                ))
+                                                .accessibility_label(t(
+                                                    "Jump to original session",
+                                                    "跳转到原会话",
+                                                ))
                                                 .child(
                                                     row()
                                                         .gap_0p5()
                                                         .text_size(px(11.))
                                                         .text_color(surfaces.soft)
-                                                        .child("原会话")
+                                                        .child(t("Original", "原会话"))
                                                         .child(
                                                             Icon::new(
                                                                 gpui::assets::IconName::ArrowUpRight,
@@ -1646,14 +1686,20 @@ impl Workspace {
                                             .px_1p5()
                                             .rounded(px(6.))
                                             .tooltip(if expanded {
-                                                "收起继承的历史对话"
+                                                t(
+                                                    "Collapse inherited history",
+                                                    "收起继承的历史对话",
+                                                )
                                             } else {
-                                                "展开查看继承的历史对话"
+                                                t(
+                                                    "Expand inherited history",
+                                                    "展开查看继承的历史对话",
+                                                )
                                             })
                                             .accessibility_label(if expanded {
-                                                "收起分叉历史"
+                                                t("Collapse fork history", "收起分叉历史")
                                             } else {
-                                                "展开分叉历史"
+                                                t("Expand fork history", "展开分叉历史")
                                             })
                                             .child(
                                                 row()
@@ -1661,9 +1707,9 @@ impl Workspace {
                                                     .text_size(px(11.))
                                                     .text_color(cx.theme().ring)
                                                     .child(if expanded {
-                                                        "收起"
+                                                        t("Collapse", "收起")
                                                     } else {
-                                                        "查看历史"
+                                                        t("View history", "查看历史")
                                                     })
                                                     .child(
                                                         Icon::new(if expanded {
@@ -1697,14 +1743,33 @@ impl Workspace {
                                         .px_2()
                                         .text_size(px(11.))
                                         .text_color(surfaces.mut_fg)
-                                        .child(format!(
-                                            "已省略最早 {} 条较早历史（超出上下文预览上限）",
-                                            fork.omitted_count
-                                        )),
+                                        .child(if is_zh() {
+                                            format!(
+                                                "已省略最早 {} 条较早历史（超出上下文预览上限）",
+                                                fork.omitted_count
+                                            )
+                                        } else if fork.omitted_count == 1 {
+                                            "1 earliest message omitted (exceeds context preview limit)".to_owned()
+                                        } else {
+                                            format!(
+                                                "{} earliest messages omitted (exceeds context preview limit)",
+                                                fork.omitted_count
+                                            )
+                                        }),
                                 )
                             })
                             .children(fork.turns.iter().enumerate().map(|(idx, turn)| {
-                                let is_user = turn.speaker == "用户";
+                                let is_user = turn.speaker == "用户"
+                                    || turn.speaker.eq_ignore_ascii_case("user");
+                                let speaker_label = if is_user {
+                                    t("User", "用户").to_owned()
+                                } else if turn.speaker == "助手"
+                                    || turn.speaker.eq_ignore_ascii_case("assistant")
+                                {
+                                    t("Assistant", "助手").to_owned()
+                                } else {
+                                    turn.speaker.clone()
+                                };
                                 col()
                                     .w_full()
                                     .min_w_0()
@@ -1732,7 +1797,7 @@ impl Workspace {
                                                 } else {
                                                     surfaces.sub
                                                 })
-                                                .child(turn.speaker.clone()),
+                                                .child(speaker_label),
                                         ),
                                     )
                                     .child(
@@ -1798,7 +1863,7 @@ impl Workspace {
                             .flex_shrink_0()
                             .text_size(px(11.))
                             .text_color(surfaces.mut_fg)
-                            .child("以下为分叉后的新对话"),
+                            .child(t("New conversation below fork", "以下为分叉后的新对话")),
                     )
                     .child(div().flex_1().h(px(1.)).bg(surfaces.line)),
             )
@@ -1902,7 +1967,7 @@ impl Workspace {
                                         let sz = render.size(0);
                                         ImagePreviewItem::new(
                                             render.clone(),
-                                            format!("图片 {}", i + 1),
+                                            tf!("Image {}", "图片 {}", i + 1),
                                             Some((u32::from(sz.width), u32::from(sz.height))),
                                         )
                                     })
@@ -1926,7 +1991,10 @@ impl Workspace {
                                     .bg(surfaces.card)
                                     .cursor_pointer()
                                     .hover(|s| s.border_color(cx.theme().ring))
-                                    .tooltip(|w, cx| Tooltip::new("点击查看大图").build(w, cx))
+                                    .tooltip(|w, cx| {
+                                        Tooltip::new(t("Click to view full image", "点击查看大图"))
+                                            .build(w, cx)
+                                    })
                                     .on_mouse_down(MouseButton::Left, |_, w, cx| {
                                         gpui::base::TextSelection::end(w, cx);
                                         cx.stop_propagation();
@@ -1956,7 +2024,10 @@ impl Workspace {
                                     .overflow_hidden()
                                     .cursor_pointer()
                                     .hover(|s| s.border_color(cx.theme().ring))
-                                    .tooltip(|w, cx| Tooltip::new("点击查看大图").build(w, cx))
+                                    .tooltip(|w, cx| {
+                                        Tooltip::new(t("Click to view full image", "点击查看大图"))
+                                            .build(w, cx)
+                                    })
                                     .on_mouse_down(MouseButton::Left, |_, w, cx| {
                                         gpui::base::TextSelection::end(w, cx);
                                         cx.stop_propagation();
@@ -2028,9 +2099,9 @@ impl Workspace {
                         .role(Role::Document)
                         .aria_label(text.to_owned())
                         .aria_description(if is_user {
-                            "用户消息"
+                            t("User message", "用户消息")
                         } else {
-                            "助手回复"
+                            t("Assistant reply", "助手回复")
                         })
                         .min_w_0()
                         .child(crate::ui::appearance::markdown_accent(
@@ -2163,8 +2234,8 @@ impl Workspace {
                                 turn_agent_text(&chat.entries, row_end).into()
                             }
                         })
-                        .tooltip("复制消息")
-                        .accessibility_label("复制消息"),
+                        .tooltip(t("Copy message", "复制消息"))
+                        .accessibility_label(t("Copy message", "复制消息")),
                 )
             })
             .when(can_regenerate, |r| {
@@ -2177,11 +2248,14 @@ impl Workspace {
                         .icon(Icon::new(gpui::assets::IconName::RotateCcw).with_size(px(13.)))
                         .disabled(busy)
                         .tooltip(if is_latest_reply {
-                            "重新生成回复"
+                            t("Regenerate reply", "重新生成回复")
                         } else {
-                            "从此条消息分叉并重新生成"
+                            t(
+                                "Fork from this message and regenerate",
+                                "从此条消息分叉并重新生成",
+                            )
                         })
-                        .accessibility_label("重新生成回复")
+                        .accessibility_label(t("Regenerate reply", "重新生成回复"))
                         .on_click(cx.listener(move |s, _, w, cx| {
                             s.click(
                                 Click::Chat(ChatAction::Regenerate(
@@ -2204,11 +2278,11 @@ impl Workspace {
                     .icon(Icon::new(gpui::assets::IconName::GitBranch).with_size(px(13.)))
                     .disabled(busy)
                     .tooltip(if is_user {
-                        "从此条提问分叉出新会话"
+                        t("Fork new session from this prompt", "从此条提问分叉出新会话")
                     } else {
-                        "从这里分叉出新会话"
+                        t("Fork new session from here", "从这里分叉出新会话")
                     })
-                    .accessibility_label("从这里分叉出新会话")
+                    .accessibility_label(t("Fork new session from here", "从这里分叉出新会话"))
                     .on_click(cx.listener(move |s, _, w, cx| {
                         s.click(
                             Click::Chat(ChatAction::ForkFrom(
@@ -2235,11 +2309,11 @@ impl Workspace {
             .when_some(
                 timing.and_then(|timing| {
                     let prefix = if is_user {
-                        "发送于"
+                        t("Sent at", "发送于")
                     } else if turn_interrupted(&chat.entries, &chat.tools, row_end) {
-                        "中断于"
+                        t("Interrupted at", "中断于")
                     } else {
-                        "完成于"
+                        t("Completed at", "完成于")
                     };
                     timing
                         .ended_at
@@ -2251,7 +2325,7 @@ impl Workspace {
         let footer = row()
             .id(("message-footer", anchor_index))
             .role(Role::Group)
-            .aria_label("消息操作")
+            .aria_label(t("Message actions", "消息操作"))
             .h(MESSAGE_FOOTER_HEIGHT)
             .items_center()
             .gap_1p5()
@@ -2344,20 +2418,51 @@ impl Workspace {
         }
         let is_live_tail = in_active_turn && first + entries.len() == chat.entries.len();
         let subagent_actions = subagents.actions;
-        let mut title = match (thoughts, tools - subagent_actions) {
-            (0, 0) => String::new(),
-            (0, tools) if !is_live_tail && active_tools == 0 && failed == 0 && interrupted == 0 => {
-                format!("已完成 {tools} 项操作")
+        let mut title = if is_zh() {
+            match (thoughts, tools - subagent_actions) {
+                (0, 0) => String::new(),
+                (0, tools)
+                    if !is_live_tail && active_tools == 0 && failed == 0 && interrupted == 0 =>
+                {
+                    format!("已完成 {tools} 项操作")
+                }
+                (0, tools) => format!("调用 {tools} 个工具"),
+                (thoughts, 0) => format!("思考 {thoughts} 次"),
+                (thoughts, tools) => format!("思考 {thoughts} 次 · 调用 {tools} 个工具"),
             }
-            (0, tools) => format!("调用 {tools} 个工具"),
-            (thoughts, 0) => format!("思考 {thoughts} 次"),
-            (thoughts, tools) => format!("思考 {thoughts} 次 · 调用 {tools} 个工具"),
+        } else {
+            let plural =
+                |n: usize, one: &'static str, many: &'static str| if n == 1 { one } else { many };
+            match (thoughts, tools - subagent_actions) {
+                (0, 0) => String::new(),
+                (0, tools)
+                    if !is_live_tail && active_tools == 0 && failed == 0 && interrupted == 0 =>
+                {
+                    format!("Completed {tools} {}", plural(tools, "action", "actions"))
+                }
+                (0, tools) => format!("Called {tools} {}", plural(tools, "tool", "tools")),
+                (thoughts, 0) => format!("Thought {thoughts} {}", plural(thoughts, "time", "times")),
+                (thoughts, tools) => format!(
+                    "Thought {thoughts} {} · Called {tools} {}",
+                    plural(thoughts, "time", "times"),
+                    plural(tools, "tool", "tools")
+                ),
+            }
         };
         if subagent_actions > 0 {
             if !title.is_empty() {
                 title.push_str(" · ");
             }
-            title.push_str(&format!("子代理操作 {subagent_actions} 次"));
+            if is_zh() {
+                title.push_str(&format!("子代理操作 {subagent_actions} 次"));
+            } else {
+                let unit = if subagent_actions == 1 {
+                    "action"
+                } else {
+                    "actions"
+                };
+                title.push_str(&format!("{subagent_actions} subagent {unit}"));
+            }
         }
         let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
         let status_badge: AnyElement = if active_tools > 0 || is_live_tail {
@@ -2421,13 +2526,16 @@ impl Workspace {
                     .child(activity_chevron(progress, cx))
                     .when(failed > 0, |d| {
                         d.child(
-                            hint(format!("{failed} 项失败"), cx)
+                            hint(tf!("{failed} failed", "{failed} 项失败"), cx)
                                 .text_color(surfaces.negative)
                                 .flex_shrink_0(),
                         )
                     })
                     .when(interrupted > 0, |d| {
-                        d.child(hint(format!("{interrupted} 项中断"), cx).flex_shrink_0())
+                        d.child(
+                            hint(tf!("{interrupted} interrupted", "{interrupted} 项中断"), cx)
+                                .flex_shrink_0(),
+                        )
                     }),
             )
             .on_click(cx.listener(move |s, _, w, cx| s.click(toggle.clone(), w, cx)));
@@ -2499,8 +2607,11 @@ impl Workspace {
                                     .with_size(ACTIVITY_CHEVRON_SIZE)
                                     .text_color(cx.theme().muted_foreground),
                             )
-                            .label("收起过程")
-                            .tooltip("收起思考与工具调用过程")
+                            .label(t("Collapse steps", "收起过程"))
+                            .tooltip(t(
+                                "Collapse thinking and tool call steps",
+                                "收起思考与工具调用过程",
+                            ))
                             .on_click(
                                 cx.listener(move |s, _, w, cx| s.click(collapse.clone(), w, cx)),
                             ),
@@ -2636,7 +2747,7 @@ impl Workspace {
                 activity_row()
                     .id(("thought-heading", index))
                     .child(activity_icon(gpui::assets::IconName::Brain, cx))
-                    .child(hint("思考过程", cx).text_sm()),
+                    .child(hint(t("Thinking", "思考过程"), cx).text_sm()),
             )
             .child(
                 col()
@@ -2648,9 +2759,9 @@ impl Workspace {
                     .child(thought)
                     .when(show_toggle, |d| {
                         let title = if expanded {
-                            "收起思考"
+                            t("Collapse thinking", "收起思考")
                         } else {
-                            "显示全部思考"
+                            t("Show full thinking", "显示全部思考")
                         };
                         d.child(
                             Button::new(("thought-preview-toggle", index))
@@ -2680,7 +2791,7 @@ impl Workspace {
         let subagent = tool.subagent_action();
         let raw_title = match (tool.yi_action(), subagent, tool.plan_tool_title()) {
             (Some(action), _, _) => action.to_owned(),
-            (_, Some(action), _) => format!("子代理 · {action}"),
+            (_, Some(action), _) => tf!("Subagent · {action}", "子代理 · {action}"),
             (_, _, Some(title)) => title,
             _ if tool.title.is_empty() => tool_kind(tool.kind),
             _ => tool.title.clone(),
@@ -3063,7 +3174,11 @@ impl Transcript {
                 .id(("acp-message", index))
                 .role(Role::Document)
                 .aria_label(text.to_owned())
-                .aria_description(if user { "用户消息" } else { "助手回复" })
+                .aria_description(if user {
+                    t("User message", "用户消息")
+                } else {
+                    t("Assistant reply", "助手回复")
+                })
                 .min_w_0()
                 .child(appearance::markdown_accent(
                     message_view(&state, streaming, surfaces, cx),
@@ -3104,8 +3219,8 @@ fn message_view(
             Clipboard::new("copy-code")
                 .value(block.code())
                 .small()
-                .tooltip("复制代码")
-                .accessibility_label("复制代码")
+                .tooltip(t("Copy code", "复制代码"))
+                .accessibility_label(t("Copy code", "复制代码"))
         })
 }
 
@@ -3250,11 +3365,17 @@ pub(super) fn activity_chevron(progress: f32, cx: &App) -> Icon {
 pub(super) fn elapsed_label(elapsed: Duration) -> String {
     let seconds = elapsed.as_secs();
     if seconds < 60 {
-        format!("用时 {seconds} 秒")
+        tf!("Elapsed {seconds}s", "用时 {seconds} 秒")
     } else if seconds < 3600 {
-        format!("用时 {} 分 {:02} 秒", seconds / 60, seconds % 60)
+        tf!(
+            "Elapsed {}m {:02}s",
+            "用时 {} 分 {:02} 秒",
+            seconds / 60,
+            seconds % 60
+        )
     } else {
-        format!(
+        tf!(
+            "Elapsed {}h {:02}m {:02}s",
             "用时 {} 小时 {:02} 分 {:02} 秒",
             seconds / 3600,
             seconds / 60 % 60,
@@ -3266,11 +3387,12 @@ pub(super) fn elapsed_label(elapsed: Duration) -> String {
 pub(super) fn compact_elapsed_label(elapsed: Duration) -> String {
     let seconds = elapsed.as_secs();
     if seconds < 60 {
-        format!("{seconds}秒")
+        tf!("{seconds}s", "{seconds}秒")
     } else if seconds < 3600 {
-        format!("{}分{:02}秒", seconds / 60, seconds % 60)
+        tf!("{}m {:02}s", "{}分{:02}秒", seconds / 60, seconds % 60)
     } else {
-        format!(
+        tf!(
+            "{}h {:02}m {:02}s",
             "{}小时{:02}分{:02}秒",
             seconds / 3600,
             seconds / 60 % 60,
@@ -3326,7 +3448,9 @@ pub(super) enum ToolResult {
 impl ToolResult {
     fn from_content(item: ToolCallContent) -> Option<Self> {
         Some(match item {
-            ToolCallContent::Content(block) => Self::Text("输出", content(block.content)),
+            ToolCallContent::Content(block) => {
+                Self::Text(t("Output", "输出"), content(block.content))
+            }
             ToolCallContent::Diff(diff) => {
                 let text_diff = similar::TextDiff::configure()
                     .timeout(std::time::Duration::from_millis(100))
@@ -3343,8 +3467,12 @@ impl ToolResult {
                 let patch = text_diff.unified_diff().to_string();
                 Self::Diff(diff.path.display().to_string(), patch, added, removed)
             }
-            ToolCallContent::Terminal(t) => Self::Text("终端", t.terminal_id.0.to_string()),
-            ToolCallContent::Session(s) => Self::Text("关联会话", s.session_id.0.to_string()),
+            ToolCallContent::Terminal(terminal) => {
+                Self::Text(t("Terminal", "终端"), terminal.terminal_id.0.to_string())
+            }
+            ToolCallContent::Session(s) => {
+                Self::Text(t("Linked session", "关联会话"), s.session_id.0.to_string())
+            }
             _ => return None,
         })
     }
@@ -3573,6 +3701,15 @@ fn compute_tool_edit_stats(tool: &Tool) -> Option<(usize, usize)> {
     None
 }
 
+fn tool_result_title(label: &str) -> &str {
+    match label {
+        "输出" | "Output" => t("Output", "输出"),
+        "终端" | "Terminal" => t("Terminal", "终端"),
+        "关联会话" | "Linked session" | "Session" => t("Linked session", "关联会话"),
+        other => other,
+    }
+}
+
 fn tool_details(id: &ToolCallId, tool: &Tool, cx: &App) -> impl IntoElement + use<> {
     let mut body = col().min_w_0().gap_1p5().px_2().py_1();
     let section = |key: (&'static str, usize), title: &str, text: String| {
@@ -3584,23 +3721,25 @@ fn tool_details(id: &ToolCallId, tool: &Tool, cx: &App) -> impl IntoElement + us
             .child(label(key, text).text_sm())
     };
     if let Some(input) = &tool.input {
-        body = body.child(section(("input", 0), "参数", formatted(input)));
+        body = body.child(section(("input", 0), t("Arguments", "参数"), formatted(input)));
     }
     if !tool.locations.is_empty() {
         body = body.child(section(
             ("locations", 0),
-            "文件位置",
+            t("File locations", "文件位置"),
             tool.locations.join("\n"),
         ));
     }
     for (i, item) in tool.content.iter().enumerate() {
         body = body.child(match item {
-            ToolResult::Text(title, text) => section(("content", i), title, text.clone()),
+            ToolResult::Text(title, text) => {
+                section(("content", i), tool_result_title(title), text.clone())
+            }
             ToolResult::Diff(path, patch, ..) => col()
                 .id(("diff", i))
                 .min_w_0()
                 .gap_1()
-                .child(hint(format!("文件差异 · {path}"), cx))
+                .child(hint(tf!("File diff · {path}", "文件差异 · {path}"), cx))
                 .child(
                     col()
                         .id((SharedString::from(format!("patch-{}", id.0)), i))
@@ -3615,7 +3754,7 @@ fn tool_details(id: &ToolCallId, tool: &Tool, cx: &App) -> impl IntoElement + us
     if tool.content.is_empty()
         && let Some(output) = &tool.output
     {
-        body = body.child(section(("output", 0), "输出", formatted(output)));
+        body = body.child(section(("output", 0), t("Output", "输出"), formatted(output)));
     }
     let surfaces = Surfaces::new(cx);
     div()
@@ -3849,7 +3988,10 @@ fn format_replayed_user_prompt(body: &mut String) {
             .last()
             .and_then(|s| s.strip_prefix("本轮发言人："))
     {
-        *body = format!("[群聊 · {name}] {sender}：{text}");
+        *body = tf!(
+            "[Group · {name}] {sender}: {text}",
+            "[群聊 · {name}] {sender}：{text}"
+        );
         return;
     }
     if let Some(prompt) = stripped.strip_prefix(REGENERATE_PROMPT_PREFIX) {
@@ -4828,13 +4970,13 @@ mod tests {
                 .status(ToolCallStatus::Pending)
                 .into(),
         );
-        assert_eq!(chat.tools[&id].yi_action(), Some("等待会话回复"));
-        assert_eq!(super::tool_status(chat.tools[&id].status), "待处理");
+        assert_eq!(chat.tools[&id].yi_action(), Some("Wait for session reply"));
+        assert_eq!(super::tool_status(chat.tools[&id].status), "Pending");
 
         for (status, label) in [
-            (ToolCallStatus::InProgress, "执行中"),
-            (ToolCallStatus::Completed, "已完成"),
-            (ToolCallStatus::Failed, "失败"),
+            (ToolCallStatus::InProgress, "Running"),
+            (ToolCallStatus::Completed, "Completed"),
+            (ToolCallStatus::Failed, "Failed"),
         ] {
             chat.tool_update(ToolCallUpdate::new(
                 id.clone(),
@@ -4842,12 +4984,12 @@ mod tests {
                     .title("Worker reply".to_owned())
                     .status(status),
             ));
-            assert_eq!(chat.tools[&id].yi_action(), Some("等待会话回复"));
+            assert_eq!(chat.tools[&id].yi_action(), Some("Wait for session reply"));
             assert_eq!(super::tool_status(chat.tools[&id].status), label);
         }
 
         chat.transcript.sync(&chat.entries, false);
-        for query in ["等待会话回复", "yi_session_wait"] {
+        for query in ["Wait for session reply", "yi_session_wait"] {
             assert_eq!(
                 chat.transcript
                     .search_rows(&chat.entries, &chat.tools, query),
@@ -4860,12 +5002,12 @@ mod tests {
     fn native_subagent_actions_are_distinct_from_workbench_and_shell_calls() {
         let mut chat = Chat::default();
         for (title, action) in [
-            ("Run spawn_agent", Some("执行任务")),
-            ("Run invoke_subagent", Some("启动子代理")),
-            ("define_subagent", Some("定义子代理")),
-            ("manage_subagents", Some("管理子代理")),
-            ("send_message", Some("向子代理发消息")),
-            ("wait_agent", Some("等待结果")),
+            ("Run spawn_agent", Some("Run task")),
+            ("Run invoke_subagent", Some("Launch subagent")),
+            ("define_subagent", Some("Define subagent")),
+            ("manage_subagents", Some("Manage subagents")),
+            ("send_message", Some("Message subagent")),
+            ("wait_agent", Some("Wait for result")),
             ("yi_session_create", None),
             ("yi_bot_run", None),
         ] {
@@ -4888,10 +5030,10 @@ mod tests {
     fn yi_tool_titles_only_match_known_names() {
         let mut chat = Chat::default();
         for (title, action) in [
-            ("yi_memory_write", Some("写入记忆")),
-            ("mcp__yi-code__yi_status", Some("查看工作台状态")),
-            ("yi-code_yi_session_create", Some("创建协作会话")),
-            ("yi_skill_read", Some("读取工作台技能")),
+            ("yi_memory_write", Some("Write memory")),
+            ("mcp__yi-code__yi_status", Some("Check workbench status")),
+            ("yi-code_yi_session_create", Some("Create collaboration session")),
+            ("yi_skill_read", Some("Read workbench skill")),
             ("yi_unknown", None),
             ("user-mcp / yi_skill_read", None),
         ] {
@@ -5559,9 +5701,9 @@ mod tests {
     fn steer_status_labels_and_reply_keys_handle_confirmed_steers() {
         use super::{MessageDetails, SteerStatus};
 
-        assert_eq!(SteerStatus::Pending.label(), "插话待确认");
-        assert_eq!(SteerStatus::Confirmed.label(), "已插入当前轮");
-        assert_eq!(SteerStatus::Unconfirmed.label(), "插话未确认");
+        assert_eq!(SteerStatus::Pending.label(), "Steer pending");
+        assert_eq!(SteerStatus::Confirmed.label(), "Injected into turn");
+        assert_eq!(SteerStatus::Unconfirmed.label(), "Steer unconfirmed");
 
         let mut keys = ReplyKeys::antigravity();
         let prompt = Entry::Message(RoleInChat::User, None, "原始问题".into(), None);

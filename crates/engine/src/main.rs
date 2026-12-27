@@ -7,6 +7,7 @@ use yi_engine::{
 };
 
 fn main() -> std::process::ExitCode {
+    yi_engine::i18n::init_from_data_dir(&cli::default_data_dir());
     if background::is_mcp_worker() {
         return finish(cli::mcp::run(cli::default_data_dir()));
     }

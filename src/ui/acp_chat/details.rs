@@ -56,9 +56,9 @@ impl DetailsTab {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Overview => "概览",
-            Self::Context => "上下文",
-            Self::Prompts => "提示词",
+            Self::Overview => t("Overview", "概览"),
+            Self::Context => t("Context", "上下文"),
+            Self::Prompts => t("Prompts", "提示词"),
         }
     }
 }
@@ -288,26 +288,29 @@ fn markdown_filename(title: &str, slug: &str) -> String {
 
 fn phase_label(phase: &Phase) -> &'static str {
     match phase {
-        Phase::Offline => "离线",
-        Phase::Connecting => "连接中",
-        Phase::LoadingConfig => "加载配置中",
-        Phase::Saving => "保存会话中",
-        Phase::RestoringMode => "恢复权限模式中",
-        Phase::SwitchingMode => "切换权限模式中",
-        Phase::SwitchingModel => "切换模型中",
-        Phase::Idle => "就绪",
-        Phase::Prompting => "生成中",
-        Phase::Cancelling => "取消中",
+        Phase::Offline => t("Offline", "离线"),
+        Phase::Connecting => t("Connecting", "连接中"),
+        Phase::LoadingConfig => t("Loading config", "加载配置中"),
+        Phase::Saving => t("Saving session", "保存会话中"),
+        Phase::RestoringMode => t("Restoring permission mode", "恢复权限模式中"),
+        Phase::SwitchingMode => t("Switching permission mode", "切换权限模式中"),
+        Phase::SwitchingModel => t("Switching model", "切换模型中"),
+        Phase::Idle => t("Ready", "就绪"),
+        Phase::Prompting => t("Generating", "生成中"),
+        Phase::Cancelling => t("Cancelling", "取消中"),
     }
 }
 
 fn restore_label(restore: Option<acp::Restore>, has_saved: bool) -> &'static str {
     match restore {
-        Some(acp::Restore::Load) => "加载完整历史 (load)",
-        Some(acp::Restore::Resume) => "恢复远端线程 (resume)",
-        Some(acp::Restore::Unavailable) => "仅当前连接（不支持恢复）",
-        None if has_saved => "已持久化（待恢复）",
-        None => "新会话",
+        Some(acp::Restore::Load) => t("Load full history (load)", "加载完整历史 (load)"),
+        Some(acp::Restore::Resume) => t("Resume remote thread (resume)", "恢复远端线程 (resume)"),
+        Some(acp::Restore::Unavailable) => t(
+            "Current connection only (no restore)",
+            "仅当前连接（不支持恢复）",
+        ),
+        None if has_saved => t("Persisted (pending restore)", "已持久化（待恢复）"),
+        None => t("New session", "新会话"),
     }
 }
 
@@ -350,7 +353,13 @@ fn truncate_preview(text: &str, max_chars: usize) -> (String, bool) {
         (text.to_owned(), false)
     } else {
         let truncated: String = text.chars().take(max_chars).collect();
-        (format!("{truncated}\n…（已截断，完整内容请点复制）"), true)
+        (
+            tf!(
+                "{truncated}\n… (truncated; click Copy for full content)",
+                "{truncated}\n…（已截断，完整内容请点复制）"
+            ),
+            true,
+        )
     }
 }
 
@@ -541,7 +550,7 @@ fn kv_row(
                     d.child(copy_icon_button(
                         SharedString::from(format!("details-copy-{id}")),
                         copy,
-                        "复制",
+                        t("Copy", "复制"),
                     ))
                 }),
         )
@@ -565,7 +574,7 @@ fn metric_chip(label: &'static str, value: String, surfaces: &Surfaces, cx: &App
                 .child(label),
         )
         .child({
-            let tip = format!("{label}：{value}");
+            let tip = tf!("{label}: {value}", "{label}：{value}");
             div()
                 .id(SharedString::from(format!("details-metric-{label}")))
                 .text_xs()
@@ -585,10 +594,8 @@ fn token_breakdown_grid(
     cx: &App,
 ) -> Div {
     let cache_rate = (breakdown.input > 0 && breakdown.cached_input > 0).then(|| {
-        format!(
-            "缓存命中 {:.0}%",
-            (breakdown.cached_input as f64 / breakdown.input as f64 * 100.0).min(100.0)
-        )
+        let rate = (breakdown.cached_input as f64 / breakdown.input as f64 * 100.0).min(100.0);
+        tf!("Cache hit {rate:.0}%", "缓存命中 {rate:.0}%")
     });
     col()
         .gap_1p5()
@@ -599,40 +606,40 @@ fn token_breakdown_grid(
                 .flex_wrap()
                 .gap_1p5()
                 .child(metric_chip(
-                    "总计",
+                    t("Total", "总计"),
                     format_tokens(breakdown.total),
                     surfaces,
                     cx,
                 ))
                 .child(metric_chip(
-                    "输入",
+                    t("Input", "输入"),
                     format_tokens(breakdown.input),
                     surfaces,
                     cx,
                 ))
                 .child(metric_chip(
-                    "缓存读",
+                    t("Cache read", "缓存读"),
                     format_tokens(breakdown.cached_input),
                     surfaces,
                     cx,
                 ))
                 .when(breakdown.cache_write > 0, |d| {
                     d.child(metric_chip(
-                        "缓存写",
+                        t("Cache write", "缓存写"),
                         format_tokens(breakdown.cache_write),
                         surfaces,
                         cx,
                     ))
                 })
                 .child(metric_chip(
-                    "输出",
+                    t("Output", "输出"),
                     format_tokens(breakdown.output),
                     surfaces,
                     cx,
                 ))
                 .when(breakdown.reasoning > 0, |d| {
                     d.child(metric_chip(
-                        "思考",
+                        t("Reasoning", "思考"),
                         format_tokens(breakdown.reasoning),
                         surfaces,
                         cx,
@@ -663,13 +670,22 @@ impl Workspace {
         let usage_pct = chat.and_then(|chat| usage_percent(&chat.usage));
         let compact_pending = chat.is_some_and(|chat| chat.usage.pending_compact_refresh);
         let tooltip = match usage_pct {
-            Some((pct, used, size)) => format!(
+            Some((pct, used, size)) => tf!(
+                "Session details · Context {pct:.0}% ({} / {})",
                 "会话详情 · 上下文 {pct:.0}% ({} / {})",
                 format_tokens(used),
                 format_tokens(size),
             ),
-            None if compact_pending => "会话详情 · 上下文已压缩，发送下条消息后更新占用".to_owned(),
-            None => "会话详情 · 上下文、配置与提示词".to_owned(),
+            None if compact_pending => t(
+                "Session details · Context compacted; updates after next message",
+                "会话详情 · 上下文已压缩，发送下条消息后更新占用",
+            )
+            .to_owned(),
+            None => t(
+                "Session details · Context, config & prompts",
+                "会话详情 · 上下文、配置与提示词",
+            )
+            .to_owned(),
         };
         let icon_color = usage_pct.and_then(|(pct, _, _)| {
             if pct >= 90.0 {
@@ -708,7 +724,7 @@ impl Workspace {
                     .flex_shrink_0()
                     .rounded(px(8.))
                     .icon(trigger_icon)
-                    .accessibility_label("会话详情")
+                    .accessibility_label(t("Session details", "会话详情"))
                     .tooltip(tooltip),
             )
             .on_open_change(move |open, _, cx| {
@@ -798,64 +814,99 @@ impl Workspace {
     ) -> String {
         let stats = session_history_is_loaded(task, chat).then(|| TranscriptStats::from_chat(chat));
         let mut lines = Vec::new();
-        lines.push(format!("# 会话详情 · {}", task.name));
-        lines.push(format!("- 供应商：{}", task.agent.name()));
-        lines.push(format!("- 本地会话 ID：`{}`", task.slug));
+        lines.push(tf!("# Session Details · {}", "# 会话详情 · {}", task.name));
+        lines.push(tf!("- Provider: {}", "- 供应商：{}", task.agent.name()));
+        lines.push(tf!(
+            "- Local Session ID: `{}`",
+            "- 本地会话 ID：`{}`",
+            task.slug
+        ));
         let saved = task
             .acp
             .as_ref()
             .or_else(|| chat.and_then(|c| c.session.as_ref()));
         if let Some(saved) = saved {
-            lines.push(format!("- 供应商会话 ID：`{}`", saved.id.0));
+            lines.push(tf!(
+                "- Provider Session ID: `{}`",
+                "- 供应商会话 ID：`{}`",
+                saved.id.0
+            ));
         }
         if let Some(scope) = scope {
-            lines.push(format!("- 工作区：{scope}"));
+            lines.push(tf!("- Workspace: {scope}", "- 工作区：{scope}"));
         }
         if let Some(dir) = work_dir {
-            lines.push(format!("- 工作目录：`{}`", dir.display()));
+            lines.push(tf!(
+                "- Working Directory: `{}`",
+                "- 工作目录：`{}`",
+                dir.display()
+            ));
             if dir.join(".git").exists()
                 && let Ok(branch) = crate::git::branch(dir)
                 && !branch.is_empty()
             {
-                lines.push(format!("- Git 分支：`{branch}`"));
+                lines.push(tf!("- Git Branch: `{branch}`", "- Git 分支：`{branch}`"));
             }
         }
         if let Some((model, detail)) = selected_choice_label(chat.and_then(|c| c.models.as_ref())) {
             let suffix = detail.map_or(String::new(), |d| format!(" ({d})"));
-            lines.push(format!("- 模型：{model}{suffix}"));
+            lines.push(tf!("- Model: {model}{suffix}", "- 模型：{model}{suffix}"));
         }
         if let Some((thought, _)) = selected_choice_label(chat.and_then(|c| c.thoughts.as_ref())) {
-            lines.push(format!("- 思考深度：{thought}"));
+            lines.push(tf!(
+                "- Thinking Effort: {thought}",
+                "- 思考深度：{thought}"
+            ));
         }
         if let Some((mode, _)) = selected_choice_label(chat.and_then(|c| c.modes.as_ref())) {
-            lines.push(format!("- 权限模式：{mode}"));
+            lines.push(tf!("- Permission Mode: {mode}", "- 权限模式：{mode}"));
         }
         if stats.is_some()
             && let Some(usage) = chat.map(|c| &c.usage)
         {
             if let Some((pct, used, size)) = usage_percent(usage) {
-                lines.push(format!("- 上下文窗口：{used} / {size} tokens ({pct:.1}%)"));
+                lines.push(tf!(
+                    "- Context Window: {used} / {size} tokens ({pct:.1}%)",
+                    "- 上下文窗口：{used} / {size} tokens ({pct:.1}%)"
+                ));
             } else if usage.pending_compact_refresh {
                 let limit = usage
                     .context_size
                     .filter(|&size| size > 0)
-                    .map_or(String::new(), |size| format!("（窗口上限 {size} tokens）"));
-                lines.push(format!("- 上下文窗口：已压缩，等待下轮消息刷新{limit}"));
+                    .map_or(String::new(), |size| {
+                        tf!(
+                            " (window limit {size} tokens)",
+                            "（窗口上限 {size} tokens）"
+                        )
+                    });
+                lines.push(tf!(
+                    "- Context Window: compacted, pending next message refresh{limit}",
+                    "- 上下文窗口：已压缩，等待下轮消息刷新{limit}"
+                ));
             }
             if let Some(total) = &usage.total {
-                lines.push(format!(
+                lines.push(tf!(
+                    "- Cumulative Tokens: total {} (input {} / cached {} / output {} / reasoning {})",
                     "- 累计 Token：总计 {}（输入 {} / 缓存 {} / 输出 {} / 思考 {}）",
-                    total.total, total.input, total.cached_input, total.output, total.reasoning
+                    total.total,
+                    total.input,
+                    total.cached_input,
+                    total.output,
+                    total.reasoning
                 ));
             }
         }
         if let Some(stats) = &stats {
             let label = if chat.is_some_and(|chat| chat.restore == Some(acp::Restore::Resume)) {
-                "对话统计（当前本地记录）"
+                t(
+                    "Conversation Stats (local record)",
+                    "对话统计（当前本地记录）",
+                )
             } else {
-                "对话统计"
+                t("Conversation Stats", "对话统计")
             };
-            lines.push(format!(
+            lines.push(tf!(
+                "- {label}: {} prompts · {} replies · {} tool calls · elapsed {}",
                 "- {label}：{} 条提问 · {} 条回复 · {} 次工具调用 · 耗时 {}",
                 stats.user_messages,
                 stats.agent_messages,
@@ -863,18 +914,24 @@ impl Workspace {
                 format_elapsed_short(stats.total_elapsed),
             ));
         } else {
-            lines.push("- 对话统计：会话历史尚未加载".into());
+            lines.push(
+                t(
+                    "- Conversation Stats: session history not loaded",
+                    "- 对话统计：会话历史尚未加载",
+                )
+                .into(),
+            );
         }
         if let Some(injected) = injected {
             lines.push(String::new());
-            lines.push("## 注入提示词".into());
+            lines.push(t("## Injected Prompt", "## 注入提示词").into());
             lines.push(injected.to_owned());
         }
         if let Some(stats) = stats
             && !stats.prompts.is_empty()
         {
             lines.push(String::new());
-            lines.push("## 用户提示词".into());
+            lines.push(t("## User Prompts", "## 用户提示词").into());
             for record in stats.prompts {
                 lines.push(format!("### #{}", record.index));
                 lines.push(record.text);
@@ -889,31 +946,45 @@ impl Workspace {
     ) -> Result<(String, String, Option<PathBuf>), &'static str> {
         let (task, scope, work_dir) = self
             .resolve_session_context(slug)
-            .ok_or("找不到要导出的会话")?;
+            .ok_or_else(|| t("Session to export not found", "找不到要导出的会话"))?;
         let chat = self.chats.tasks.get(&task.slug);
         if !session_history_is_loaded(task, chat) {
             if chat.is_some_and(|chat| chat.core.phase.is_opening()) {
-                return Err("会话历史正在加载，请稍后再导出");
+                return Err(t(
+                    "Session history is still loading; please try exporting later",
+                    "会话历史正在加载，请稍后再导出",
+                ));
             }
             if chat.is_some_and(|chat| {
                 chat.core.phase != Phase::Offline && chat.restore == Some(acp::Restore::Resume)
             }) {
-                return Err("供应商仅支持续接，当前没有可导出的本地会话记录");
+                return Err(t(
+                    "Provider only supports resume; no local session record available to export",
+                    "供应商仅支持续接，当前没有可导出的本地会话记录",
+                ));
             }
-            return Err("会话历史尚未加载，请先打开会话再导出");
+            return Err(t(
+                "Session history is not loaded; open the session before exporting",
+                "会话历史尚未加载，请先打开会话再导出",
+            ));
         }
         let mut lines = Vec::new();
         lines.push(format!("# {}", task.name));
         lines.push(String::new());
-        lines.push(format!("- 供应商：{}", task.agent.name()));
-        lines.push(format!("- 会话 ID：`{}`", task.slug));
+        lines.push(tf!("- Provider: {}", "- 供应商：{}", task.agent.name()));
+        lines.push(tf!("- Session ID: `{}`", "- 会话 ID：`{}`", task.slug));
         if let Some(scope) = scope {
-            lines.push(format!("- 工作区：{scope}"));
+            lines.push(tf!("- Workspace: {scope}", "- 工作区：{scope}"));
         }
         if let Some(dir) = &work_dir {
-            lines.push(format!("- 工作目录：`{}`", dir.display()));
+            lines.push(tf!(
+                "- Working Directory: `{}`",
+                "- 工作目录：`{}`",
+                dir.display()
+            ));
         }
-        lines.push(format!(
+        lines.push(tf!(
+            "- Exported At: {}",
             "- 导出时间：{}",
             chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
         ));
@@ -924,7 +995,7 @@ impl Workspace {
             for entry in &chat.entries {
                 match entry {
                     Entry::Message(RoleInChat::User, _, text, _) => {
-                        lines.push("## 用户".into());
+                        lines.push(t("## User", "## 用户").into());
                         lines.push(String::new());
                         lines.push(text.clone());
                         lines.push(String::new());
@@ -938,7 +1009,13 @@ impl Workspace {
                     Entry::Message(RoleInChat::Thought, _, text, _)
                     | Entry::Thought { text, .. } => {
                         if !text.trim().is_empty() {
-                            lines.push("<details><summary>思考过程</summary>".into());
+                            lines.push(
+                                t(
+                                    "<details><summary>Thinking</summary>",
+                                    "<details><summary>思考过程</summary>",
+                                )
+                                .into(),
+                            );
                             lines.push(String::new());
                             lines.push(text.clone());
                             lines.push(String::new());
@@ -949,7 +1026,8 @@ impl Workspace {
                     Entry::Tools { ids } => {
                         for id in ids {
                             if let Some(tool) = chat.tools.get(id) {
-                                lines.push(format!(
+                                lines.push(tf!(
+                                    "- Tool: `{}`",
                                     "- 工具：`{}`",
                                     transcript::single_line_title(&tool.title)
                                 ));
@@ -993,18 +1071,21 @@ impl Workspace {
                         let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
                         temporary.write_all(content.as_bytes())?;
                         temporary.persist(&path).map_err(|error| error.error)?;
-                        Ok(format!("已导出到 {}", path.display()))
+                        Ok(tf!("Exported to {}", "已导出到 {}", path.display()))
                     })
                     .await
                     .map_err(|error: std::io::Error| error.to_string()),
                 Ok(Ok(None)) => return,
                 Ok(Err(error)) => Err(error.to_string()),
-                Err(_) => Err("保存对话框未返回结果".into()),
+                Err(_) => Err(t("Save dialog returned no result", "保存对话框未返回结果").into()),
             };
             let _ = this.update_in(cx, |workspace, _, cx| {
                 let (level, message) = match result {
                     Ok(message) => (notices::NoticeLevel::Success, message),
-                    Err(error) => (notices::NoticeLevel::Error, format!("导出失败（{error}）")),
+                    Err(error) => (
+                        notices::NoticeLevel::Error,
+                        tf!("Export failed ({error})", "导出失败（{error}）"),
+                    ),
                 };
                 workspace.push_notice(level, message, cx);
             });
@@ -1026,7 +1107,11 @@ impl Workspace {
             injected.as_ref().map(|(text, _)| text.as_str()),
         );
         cx.write_to_clipboard(ClipboardItem::new_string(summary_md));
-        self.push_notice(notices::NoticeLevel::Success, "已复制会话详情", cx);
+        self.push_notice(
+            notices::NoticeLevel::Success,
+            t("Session details copied", "已复制会话详情"),
+            cx,
+        );
     }
 
     fn render_session_details(
@@ -1038,7 +1123,13 @@ impl Workspace {
     ) -> Div {
         let surfaces = Surfaces::new(cx);
         let Some((task, scope, work_dir)) = self.resolve_session_context(slug) else {
-            return col().p_4().child(hint("当前会话不可用或已归档。", cx));
+            return col().p_4().child(hint(
+                t(
+                    "This session is unavailable or archived.",
+                    "当前会话不可用或已归档。",
+                ),
+                cx,
+            ));
         };
         let chat = self.chats.tasks.get(&task.slug);
         let queue = self
@@ -1077,7 +1168,7 @@ impl Workspace {
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(cx.theme().foreground)
-                                    .child("会话详情"),
+                                    .child(t("Session Details", "会话详情")),
                             )
                             .child({
                                 let name = task.name.clone();
@@ -1257,7 +1348,7 @@ impl Workspace {
                 let color = usage_bar_color(pct, surfaces, cx);
                 card = card
                     .child(section_title(
-                        "上下文窗口",
+                        t("Context Window", "上下文窗口"),
                         Some(format!(
                             "{} / {} ({pct:.1}%)",
                             format_tokens(used),
@@ -1273,20 +1364,25 @@ impl Workspace {
                         .small()
                         .value(pct)
                         .color(color)
-                        .accessibility_label(format!("上下文占用 {pct:.1}%")),
+                        .accessibility_label(tf!(
+                            "Context usage {pct:.1}%",
+                            "上下文占用 {pct:.1}%"
+                        )),
                     )
                     .child(
                         row()
                             .justify_between()
                             .text_size(px(11.))
                             .text_color(surfaces.mut_fg)
-                            .child(format!(
+                            .child(tf!(
+                                "Used {} tokens · Remaining {}",
                                 "已用 {} tokens · 剩余 {}",
                                 format_tokens_exact(used),
                                 format_tokens(size.saturating_sub(used)),
                             ))
                             .when_some(usage.cost_amount, |d, amount| {
-                                d.child(format!(
+                                d.child(tf!(
+                                    "Cost {}",
                                     "费用 {}",
                                     format_cost(amount, usage.cost_currency.as_deref())
                                 ))
@@ -1299,26 +1395,26 @@ impl Workspace {
                             .flex_wrap()
                             .gap_1p5()
                             .child(metric_chip(
-                                "累计输入",
+                                t("Total input", "累计输入"),
                                 format_tokens(total.input),
                                 surfaces,
                                 cx,
                             ))
                             .child(metric_chip(
-                                "缓存命中",
+                                t("Cache hits", "缓存命中"),
                                 format_tokens(total.cached_input),
                                 surfaces,
                                 cx,
                             ))
                             .child(metric_chip(
-                                "累计输出",
+                                t("Total output", "累计输出"),
                                 format_tokens(total.output),
                                 surfaces,
                                 cx,
                             ))
                             .when(total.reasoning > 0, |d| {
                                 d.child(metric_chip(
-                                    "思考 Token",
+                                    t("Reasoning tokens", "思考 Token"),
                                     format_tokens(total.reasoning),
                                     surfaces,
                                     cx,
@@ -1328,32 +1424,52 @@ impl Workspace {
                 }
             } else if let Some(usage) = usage.filter(|u| u.pending_compact_refresh) {
                 let subtitle = match usage.context_size.filter(|&size| size > 0) {
-                    Some(size) => format!("已压缩 · 窗口上限 {}", format_tokens(size)),
-                    None => "已压缩 · 待刷新".to_owned(),
+                    Some(size) => tf!(
+                        "Compacted · Limit {}",
+                        "已压缩 · 窗口上限 {}",
+                        format_tokens(size)
+                    ),
+                    None => t("Compacted · Pending refresh", "已压缩 · 待刷新").to_owned(),
                 };
                 card = card
-                    .child(section_title("上下文窗口", Some(subtitle), surfaces))
+                    .child(section_title(
+                        t("Context Window", "上下文窗口"),
+                        Some(subtitle),
+                        surfaces,
+                    ))
                     .child(
                         div()
                             .text_size(px(11.))
                             .text_color(surfaces.mut_fg)
-                            .child("已完成上下文压缩，旧占用已失效；发送下一条消息后将自动刷新压缩后的实际占用。"),
+                            .child(t(
+                                "Context has been compacted; previous usage is stale and will refresh after your next message.",
+                                "已完成上下文压缩，旧占用已失效；发送下一条消息后将自动刷新压缩后的实际占用。",
+                            )),
                     );
                 if let Some(amount) = usage.cost_amount {
                     card = card.child(div().text_size(px(11.)).text_color(surfaces.mut_fg).child(
-                        format!(
+                        tf!(
+                            "Cost {}",
                             "费用 {}",
                             format_cost(amount, usage.cost_currency.as_deref())
                         ),
                     ));
                 }
                 if let Some(total) = usage.total.as_ref() {
-                    card = card.child(token_breakdown_grid("会话累计消耗", total, surfaces, cx));
+                    card = card.child(token_breakdown_grid(
+                        t("Session Cumulative Usage", "会话累计消耗"),
+                        total,
+                        surfaces,
+                        cx,
+                    ));
                 }
             } else if let Some(breakdown) = usage.and_then(|u| u.total.as_ref().or(u.last.as_ref()))
             {
                 card = card.child(token_breakdown_grid(
-                    "Token 用量（未上报窗口上限）",
+                    t(
+                        "Token Usage (window limit unreported)",
+                        "Token 用量（未上报窗口上限）",
+                    ),
                     breakdown,
                     surfaces,
                     cx,
@@ -1362,8 +1478,8 @@ impl Workspace {
                 let est_tokens = estimate_tokens_from_chars(total_chars);
                 card = card
                     .child(section_title(
-                        "上下文窗口",
-                        Some("等待运行时上报".into()),
+                        t("Context Window", "上下文窗口"),
+                        Some(t("Awaiting runtime report", "等待运行时上报").into()),
                         surfaces,
                     ))
                     .child(
@@ -1371,20 +1487,28 @@ impl Workspace {
                             .w_full()
                             .gap_1p5()
                             .child(metric_chip(
-                                "本地估算",
+                                t("Local estimate", "本地估算"),
                                 format!("~{} tok", format_tokens(est_tokens)),
                                 surfaces,
                                 cx,
                             ))
                             .child(metric_chip(
-                                "会话文本",
-                                format!("{} 字", format_tokens_exact(total_chars as u64)),
+                                t("Session text", "会话文本"),
+                                tf!(
+                                    "{} chars",
+                                    "{} 字",
+                                    format_tokens_exact(total_chars as u64)
+                                ),
                                 surfaces,
                                 cx,
                             ))
                             .child(metric_chip(
-                                "注入提示词",
-                                format!("{} 字", format_tokens_exact(injected_chars as u64)),
+                                t("Injected prompt", "注入提示词"),
+                                tf!(
+                                    "{} chars",
+                                    "{} 字",
+                                    format_tokens_exact(injected_chars as u64)
+                                ),
                                 surfaces,
                                 cx,
                             )),
@@ -1393,7 +1517,10 @@ impl Workspace {
                         div()
                             .text_size(px(11.))
                             .text_color(surfaces.mut_fg)
-                            .child("首轮对话产生 Token 事件后将自动显示精确上下文占用与分布。"),
+                            .child(t(
+                                "Exact context usage and breakdown will appear after the first turn reports token events.",
+                                "首轮对话产生 Token 事件后将自动显示精确上下文占用与分布。",
+                            )),
                     );
             }
             card
@@ -1411,13 +1538,13 @@ impl Workspace {
 
         let runtime_card = details_card(surfaces)
             .child(section_title(
-                "运行时与配置",
+                t("Runtime & Config", "运行时与配置"),
                 Some(phase_label(phase).into()),
                 surfaces,
             ))
             .child(kv_row(
                 "provider",
-                "供应商",
+                t("Provider", "供应商"),
                 task.agent.name().to_owned(),
                 false,
                 None,
@@ -1426,7 +1553,7 @@ impl Workspace {
             ))
             .child(kv_row(
                 "model",
-                "当前模型",
+                t("Model", "当前模型"),
                 model_info
                     .as_ref()
                     .map(|(name, detail)| match detail {
@@ -1435,7 +1562,7 @@ impl Workspace {
                         }
                         _ => name.clone(),
                     })
-                    .unwrap_or_else(|| "连接后加载".into()),
+                    .unwrap_or_else(|| t("Loads on connect", "连接后加载").into()),
                 false,
                 model_info.map(|(name, _)| name),
                 surfaces,
@@ -1444,7 +1571,7 @@ impl Workspace {
             .when_some(thought_info, |d, (name, _)| {
                 d.child(kv_row(
                     "thought",
-                    "思考深度",
+                    t("Thinking effort", "思考深度"),
                     name,
                     false,
                     None,
@@ -1453,18 +1580,34 @@ impl Workspace {
                 ))
             })
             .when_some(speed_info, |d, (name, _)| {
-                d.child(kv_row("speed", "响应速度", name, false, None, surfaces, cx))
+                d.child(kv_row(
+                    "speed",
+                    t("Speed", "响应速度"),
+                    name,
+                    false,
+                    None,
+                    surfaces,
+                    cx,
+                ))
             })
             .when_some(mode_info, |d, (name, detail)| {
                 let text = match detail {
                     Some(detail) if !detail.is_empty() => format!("{name} ({detail})"),
                     _ => name,
                 };
-                d.child(kv_row("mode", "权限模式", text, false, None, surfaces, cx))
+                d.child(kv_row(
+                    "mode",
+                    t("Permission mode", "权限模式"),
+                    text,
+                    false,
+                    None,
+                    surfaces,
+                    cx,
+                ))
             })
             .child(kv_row(
                 "restore",
-                "恢复策略",
+                t("Restore policy", "恢复策略"),
                 restore_label(chat.and_then(|c| c.restore), saved.is_some()).to_owned(),
                 false,
                 None,
@@ -1474,7 +1617,7 @@ impl Workspace {
             .when_some(chat.and_then(|c| c.connected_at), |d, time| {
                 d.child(kv_row(
                     "connected",
-                    "本次连接",
+                    t("Connected", "本次连接"),
                     format_time(time),
                     true,
                     None,
@@ -1485,7 +1628,7 @@ impl Workspace {
             .when_some(chat.and_then(|c| c.last_activity_at), |d, time| {
                 d.child(kv_row(
                     "activity",
-                    "最近活动",
+                    t("Last activity", "最近活动"),
                     format_time(time),
                     true,
                     None,
@@ -1498,10 +1641,14 @@ impl Workspace {
         let saved_id = saved.map(|s| s.id.0.to_string());
         let dir_text = work_dir.map(|d| d.display().to_string());
         let identity_card = details_card(surfaces)
-            .child(section_title("标识与工作区", None, surfaces))
+            .child(section_title(
+                t("Identity & Workspace", "标识与工作区"),
+                None,
+                surfaces,
+            ))
             .child(kv_row(
                 "slug",
-                "本地 ID",
+                t("Local ID", "本地 ID"),
                 task.slug.clone(),
                 true,
                 Some(task.slug.clone()),
@@ -1510,8 +1657,10 @@ impl Workspace {
             ))
             .child(kv_row(
                 "provider-id",
-                "远端线程 ID",
-                saved_id.clone().unwrap_or_else(|| "尚未分配".into()),
+                t("Remote thread ID", "远端线程 ID"),
+                saved_id
+                    .clone()
+                    .unwrap_or_else(|| t("Unassigned", "尚未分配").into()),
                 true,
                 saved_id,
                 surfaces,
@@ -1519,8 +1668,8 @@ impl Workspace {
             ))
             .child(kv_row(
                 "scope",
-                "所属工作区",
-                scope.unwrap_or("独立对话").to_owned(),
+                t("Workspace", "所属工作区"),
+                scope.unwrap_or(t("Standalone chat", "独立对话")).to_owned(),
                 false,
                 None,
                 surfaces,
@@ -1529,7 +1678,7 @@ impl Workspace {
             .when_some(dir_text, |d, path| {
                 d.child(kv_row(
                     "work-dir",
-                    "工作目录",
+                    t("Working directory", "工作目录"),
                     path.clone(),
                     true,
                     Some(path),
@@ -1542,8 +1691,13 @@ impl Workspace {
                 |d, fork| {
                     d.child(kv_row(
                         "fork-origin",
-                        "分叉来源",
-                        format!("{}（继承 {} 条历史）", fork.origin_name, fork.message_count),
+                        t("Forked from", "分叉来源"),
+                        tf!(
+                            "{} ({} inherited messages)",
+                            "{}（继承 {} 条历史）",
+                            fork.origin_name,
+                            fork.message_count
+                        ),
                         false,
                         None,
                         surfaces,
@@ -1552,10 +1706,20 @@ impl Workspace {
                 },
             )
             .when(self.view.is_git && !self.view.branch.is_empty(), |d| {
+                let changes = self.view.files.len();
+                let value = if changes == 1 {
+                    tf!("{} (1 change)", "{}（1 处变更）", self.view.branch)
+                } else {
+                    tf!(
+                        "{} ({changes} changes)",
+                        "{}（{changes} 处变更）",
+                        self.view.branch
+                    )
+                };
                 d.child(kv_row(
                     "branch",
-                    "Git 分支",
-                    format!("{}（{} 处变更）", self.view.branch, self.view.files.len()),
+                    t("Git branch", "Git 分支"),
+                    value,
                     true,
                     Some(self.view.branch.clone()),
                     surfaces,
@@ -1568,40 +1732,59 @@ impl Workspace {
         let pending_questions = chat.map_or(0, |c| c.core.questions().len());
         let queued_count = queue.map_or(0, VecDeque::len);
         let tool_value = if stats.tool_failed > 0 {
-            format!("{} ({} 失败)", stats.tool_total, stats.tool_failed)
+            tf!(
+                "{} ({} failed)",
+                "{} ({} 失败)",
+                stats.tool_total,
+                stats.tool_failed
+            )
         } else if stats.tool_running > 0 {
-            format!("{} ({} 运行)", stats.tool_total, stats.tool_running)
+            tf!(
+                "{} ({} running)",
+                "{} ({} 运行)",
+                stats.tool_total,
+                stats.tool_running
+            )
         } else {
             stats.tool_total.to_string()
         };
-        let elapsed_summary = (!stats.total_elapsed.is_zero())
-            .then(|| format!("累计耗时 {}", format_elapsed_short(stats.total_elapsed)));
+        let elapsed_summary = (!stats.total_elapsed.is_zero()).then(|| {
+            tf!(
+                "Elapsed {}",
+                "累计耗时 {}",
+                format_elapsed_short(stats.total_elapsed)
+            )
+        });
         let stats_card = details_card(surfaces)
-            .child(section_title("对话活动统计", elapsed_summary, surfaces))
+            .child(section_title(
+                t("Activity Stats", "对话活动统计"),
+                elapsed_summary,
+                surfaces,
+            ))
             .child(
                 row()
                     .w_full()
                     .flex_wrap()
                     .gap_1p5()
                     .child(metric_chip(
-                        "提问",
+                        t("Prompts", "提问"),
                         stats.user_messages.to_string(),
                         surfaces,
                         cx,
                     ))
                     .child(metric_chip(
-                        "回复",
+                        t("Replies", "回复"),
                         stats.agent_messages.to_string(),
                         surfaces,
                         cx,
                     ))
                     .child(metric_chip(
-                        "思考",
+                        t("Thoughts", "思考"),
                         stats.thought_blocks.to_string(),
                         surfaces,
                         cx,
                     ))
-                    .child(metric_chip("工具", tool_value, surfaces, cx)),
+                    .child(metric_chip(t("Tools", "工具"), tool_value, surfaces, cx)),
             )
             .when(
                 pending_approvals > 0
@@ -1615,27 +1798,37 @@ impl Workspace {
                             .gap_1p5()
                             .when(pending_approvals > 0, |r| {
                                 r.child(status_pill(
-                                    format!("待审批 {pending_approvals}"),
+                                    tf!(
+                                        "Pending approvals {pending_approvals}",
+                                        "待审批 {pending_approvals}"
+                                    ),
                                     surfaces.warning,
                                     surfaces,
                                 ))
                             })
                             .when(pending_questions > 0, |r| {
                                 r.child(status_pill(
-                                    format!("待回答 {pending_questions}"),
+                                    tf!(
+                                        "Pending questions {pending_questions}",
+                                        "待回答 {pending_questions}"
+                                    ),
                                     surfaces.warning,
                                     surfaces,
                                 ))
                             })
                             .when(queued_count > 0, |r| {
                                 r.child(status_pill(
-                                    format!("排队 {queued_count}"),
+                                    tf!("Queued {queued_count}", "排队 {queued_count}"),
                                     cx.theme().ring,
                                     surfaces,
                                 ))
                             })
                             .when(chat.and_then(|c| c.error.as_ref()).is_some(), |r| {
-                                r.child(status_pill("存在错误".into(), surfaces.negative, surfaces))
+                                r.child(status_pill(
+                                    t("Has errors", "存在错误").into(),
+                                    surfaces.negative,
+                                    surfaces,
+                                ))
                             }),
                     )
                 },
@@ -1667,10 +1860,20 @@ impl Workspace {
         {
             let mut card = details_card(surfaces);
             if let Some(last) = &usage.last {
-                card = card.child(token_breakdown_grid("最近一轮上下文", last, surfaces, cx));
+                card = card.child(token_breakdown_grid(
+                    t("Last Turn Context", "最近一轮上下文"),
+                    last,
+                    surfaces,
+                    cx,
+                ));
             }
             if let Some(total) = &usage.total {
-                card = card.child(token_breakdown_grid("会话累计消耗", total, surfaces, cx));
+                card = card.child(token_breakdown_grid(
+                    t("Session Cumulative Usage", "会话累计消耗"),
+                    total,
+                    surfaces,
+                    cx,
+                ));
             }
             container = container.child(card);
         }
@@ -1678,13 +1881,16 @@ impl Workspace {
         // 2. Workspace instruction / rules files
         let instructions_card = {
             let mut card = details_card(surfaces).child(section_title(
-                "工作区规则与指令文件",
-                Some(format!("{} 个", self.chats.instruction_files.len())),
+                t("Workspace Rules & Instructions", "工作区规则与指令文件"),
+                Some(tf!("{}", "{} 个", self.chats.instruction_files.len())),
                 surfaces,
             ));
             if self.chats.instruction_files.is_empty() {
                 card = card.child(div().text_xs().text_color(surfaces.mut_fg).child(
-                    "未在当前工作目录检测到 AGENTS.md / CLAUDE.md / GEMINI.md 等规则文件。",
+                    t(
+                        "No rule files (AGENTS.md / CLAUDE.md / GEMINI.md, etc.) detected in the working directory.",
+                        "未在当前工作目录检测到 AGENTS.md / CLAUDE.md / GEMINI.md 等规则文件。",
+                    ),
                 ));
             } else {
                 for (idx, rel) in self.chats.instruction_files.iter().enumerate() {
@@ -1712,8 +1918,8 @@ impl Workspace {
                 .details_expanded
                 .contains(&DetailsSection::TouchedFiles);
             let mut card = details_card(surfaces).child(section_title(
-                "本会话涉及的文件",
-                Some(format!("{total} 个")),
+                t("Files Touched in Session", "本会话涉及的文件"),
+                Some(tf!("{total}", "{total} 个")),
                 surfaces,
             ));
             if total == 0 {
@@ -1721,7 +1927,10 @@ impl Workspace {
                     div()
                         .text_xs()
                         .text_color(surfaces.mut_fg)
-                        .child("当前会话的工具调用尚未读取或修改文件。"),
+                        .child(t(
+                            "No files have been read or modified by tool calls in this session.",
+                            "当前会话的工具调用尚未读取或修改文件。",
+                        )),
                 );
             } else {
                 let mut rows: Vec<(bool, String, Option<Arc<Path>>)> = stats
@@ -1762,7 +1971,7 @@ impl Workspace {
                     card = card.child(section_expand_button(
                         SharedString::from(format!("details-toggle-touched-{}", task.slug)),
                         expanded,
-                        format!("展开全部 {total} 个文件"),
+                        tf!("Show all {total} files", "展开全部 {total} 个文件"),
                         DetailsSection::TouchedFiles,
                         weak.clone(),
                         surfaces,
@@ -1781,8 +1990,8 @@ impl Workspace {
                 .details_expanded
                 .contains(&DetailsSection::GitChanges);
             let mut git_card = details_card(surfaces).child(section_title(
-                "工作区 Git 变更上下文",
-                Some(format!("{total} 处")),
+                t("Workspace Git Changes", "工作区 Git 变更上下文"),
+                Some(tf!("{total}", "{total} 处")),
                 surfaces,
             ));
             if total == 0 {
@@ -1790,7 +1999,10 @@ impl Workspace {
                     div()
                         .text_xs()
                         .text_color(surfaces.mut_fg)
-                        .child("工作区当前干净，没有未提交修改。"),
+                        .child(t(
+                            "Working tree is clean with no uncommitted changes.",
+                            "工作区当前干净，没有未提交修改。",
+                        )),
                 );
             } else {
                 let limit = if expanded { total } else { PREVIEW_GIT_CHANGES };
@@ -1819,7 +2031,7 @@ impl Workspace {
                     git_card = git_card.child(section_expand_button(
                         SharedString::from(format!("details-toggle-git-{}", task.slug)),
                         expanded,
-                        format!("展开全部 {total} 处变更"),
+                        tf!("Show all {total} changes", "展开全部 {total} 处变更"),
                         DetailsSection::GitChanges,
                         weak.clone(),
                         surfaces,
@@ -1833,8 +2045,9 @@ impl Workspace {
         let drafts = chat.map_or(&[][..], |c| c.draft_attachments.as_slice());
         if !drafts.is_empty() || stats.image_attachments > 0 {
             let mut card = details_card(surfaces).child(section_title(
-                "附件上下文",
-                Some(format!(
+                t("Attachment Context", "附件上下文"),
+                Some(tf!(
+                    "History images {} · Draft {}",
                     "历史图 {} · 待发 {}",
                     stats.image_attachments,
                     drafts.len()
@@ -1851,7 +2064,7 @@ impl Workspace {
                     DraftKind::Context(ctx) => (
                         ctx.label.clone(),
                         if ctx.summary.is_empty() {
-                            "网页上下文".to_owned()
+                            t("Web context", "网页上下文").to_owned()
                         } else {
                             ctx.summary.clone()
                         },
@@ -1895,8 +2108,8 @@ impl Workspace {
             .details_expanded
             .contains(&DetailsSection::Commands);
         let mut cmd_card = details_card(surfaces).child(section_title(
-            "可用命令与技能",
-            Some(format!("{} 个", commands.len())),
+            t("Available Commands & Skills", "可用命令与技能"),
+            Some(tf!("{}", "{} 个", commands.len())),
             surfaces,
         ));
         if commands.is_empty() {
@@ -1904,7 +2117,10 @@ impl Workspace {
                 div()
                     .text_xs()
                     .text_color(surfaces.mut_fg)
-                    .child("当前运行时未上报额外斜杠命令。"),
+                    .child(t(
+                        "Current runtime reported no additional slash commands.",
+                        "当前运行时未上报额外斜杠命令。",
+                    )),
             );
         } else {
             let limit = if commands_expanded {
@@ -1922,7 +2138,7 @@ impl Workspace {
                     let (prefix, kind_badge) = match kind {
                         Some("skill") => ("$", Some("Skill")),
                         Some("prompt") => ("/", Some("Prompt")),
-                        Some("command") => ("/", Some("命令")),
+                        Some("command") => ("/", Some(t("Command", "命令"))),
                         _ => ("/", None),
                     };
                     col()
@@ -1981,7 +2197,11 @@ impl Workspace {
                 cmd_card = cmd_card.child(section_expand_button(
                     SharedString::from(format!("details-toggle-commands-{}", task.slug)),
                     commands_expanded,
-                    format!("展开全部 {} 个命令", commands.len()),
+                    tf!(
+                        "Show all {} commands",
+                        "展开全部 {} 个命令",
+                        commands.len()
+                    ),
                     DetailsSection::Commands,
                     weak.clone(),
                     surfaces,
@@ -2016,7 +2236,11 @@ impl Workspace {
         if let Some((text, active)) = injected {
             let chars = text.chars().count();
             let est_tok = estimate_tokens_from_text(&text);
-            let status_note = if active { "已注入" } else { "注入预览" };
+            let status_note = if active {
+                t("Injected", "已注入")
+            } else {
+                t("Preview", "注入预览")
+            };
             let (collapsed_preview, can_expand) =
                 preview_lines(&text, PREVIEW_HOST_PROMPT_LINES, PREVIEW_HOST_PROMPT_CHARS);
             let display_text = if host_expanded || !can_expand {
@@ -2037,15 +2261,17 @@ impl Workspace {
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(surfaces.sub)
-                                .child("宿主注入提示词"),
+                                .child(t("Host Injected Prompt", "宿主注入提示词")),
                         )
                         .child(
                             row()
                                 .min_w_0()
                                 .gap_1()
                                 .child({
-                                    let summary =
-                                        format!("{status_note} · {chars} 字 · ~{est_tok} tok");
+                                    let summary = tf!(
+                                        "{status_note} · {chars} chars · ~{est_tok} tok",
+                                        "{status_note} · {chars} 字 · ~{est_tok} tok"
+                                    );
                                     let tip = summary.clone();
                                     super::label("details-host-stats", summary)
                                         .min_w_0()
@@ -2059,7 +2285,7 @@ impl Workspace {
                                 .child(copy_icon_button(
                                     SharedString::from(format!("details-copy-host-{}", task.slug)),
                                     text,
-                                    "复制宿主注入提示词",
+                                    t("Copy host injected prompt", "复制宿主注入提示词"),
                                 )),
                         ),
                 )
@@ -2088,7 +2314,7 @@ impl Workspace {
                     d.child(section_expand_button(
                         SharedString::from(format!("details-toggle-host-{}", task.slug)),
                         host_expanded,
-                        "展开完整提示词".to_owned(),
+                        t("Show full prompt", "展开完整提示词").to_owned(),
                         DetailsSection::HostPrompt,
                         weak.clone(),
                         surfaces,
@@ -2097,15 +2323,18 @@ impl Workspace {
         } else {
             system_card = system_card
                 .child(section_title(
-                    "宿主注入提示词",
-                    Some("未启用".into()),
+                    t("Host Injected Prompt", "宿主注入提示词"),
+                    Some(t("Disabled", "未启用").into()),
                     surfaces,
                 ))
                 .child(
                     div()
                         .text_xs()
                         .text_color(surfaces.mut_fg)
-                        .child("未检测到同目录 yi CLI 宿主上下文，本次会话无宿主提示词注入。"),
+                        .child(t(
+                            "No sibling yi CLI host context detected; no host prompt is injected for this session.",
+                            "未检测到同目录 yi CLI 宿主上下文，本次会话无宿主提示词注入。",
+                        )),
                 );
         }
         container = container.child(system_card);
@@ -2124,9 +2353,9 @@ impl Workspace {
             let chars = fork.context_prompt.chars().count();
             let est_tok = estimate_tokens_from_text(&fork.context_prompt);
             let status_note = if already_injected {
-                "已注入"
+                t("Injected", "已注入")
             } else {
-                "待注入"
+                t("Pending", "待注入")
             };
             let (collapsed_preview, can_expand) = preview_lines(
                 &fork.context_prompt,
@@ -2155,10 +2384,14 @@ impl Workspace {
                                         .text_xs()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(surfaces.sub)
-                                        .child("分叉继承上下文"),
+                                        .child(t("Fork Inherited Context", "分叉继承上下文")),
                                 )
                                 .child(status_pill(
-                                    format!("{} 条历史", fork.message_count),
+                                    if fork.message_count == 1 {
+                                        t("1 message", "1 条历史").into()
+                                    } else {
+                                        tf!("{} messages", "{} 条历史", fork.message_count)
+                                    },
                                     cx.theme().ring,
                                     surfaces,
                                 )),
@@ -2168,8 +2401,10 @@ impl Workspace {
                                 .min_w_0()
                                 .gap_1()
                                 .child({
-                                    let summary =
-                                        format!("{status_note} · {chars} 字 · ~{est_tok} tok");
+                                    let summary = tf!(
+                                        "{status_note} · {chars} chars · ~{est_tok} tok",
+                                        "{status_note} · {chars} 字 · ~{est_tok} tok"
+                                    );
                                     let tip = summary.clone();
                                     div()
                                         .id(SharedString::from(format!(
@@ -2188,7 +2423,7 @@ impl Workspace {
                                 .child(copy_icon_button(
                                     SharedString::from(format!("details-copy-fork-{}", task.slug)),
                                     fork.context_prompt.clone(),
-                                    "复制分叉上下文",
+                                    t("Copy fork context", "复制分叉上下文"),
                                 )),
                         ),
                 )
@@ -2214,7 +2449,7 @@ impl Workspace {
                     d.child(section_expand_button(
                         SharedString::from(format!("details-toggle-fork-{}", task.slug)),
                         fork_expanded,
-                        "展开完整分叉上下文".to_owned(),
+                        t("Show full fork context", "展开完整分叉上下文").to_owned(),
                         DetailsSection::ForkContext,
                         weak.clone(),
                         surfaces,
@@ -2225,8 +2460,9 @@ impl Workspace {
 
         // 2. User prompts history
         let mut history_card = details_card(surfaces).child(section_title(
-            "用户提示词记录",
-            Some(format!(
+            t("User Prompt History", "用户提示词记录"),
+            Some(tf!(
+                "{} items · {} chars",
                 "{} 条 · {} 字",
                 stats.prompts.len(),
                 format_tokens_exact(stats.user_chars as u64)
@@ -2238,7 +2474,10 @@ impl Workspace {
                 div()
                     .text_xs()
                     .text_color(surfaces.mut_fg)
-                    .child("当前会话还没有已发送的用户提示词。"),
+                    .child(t(
+                        "No user prompts have been sent in this session yet.",
+                        "当前会话还没有已发送的用户提示词。",
+                    )),
             );
         } else {
             for record in &stats.prompts {
@@ -2293,7 +2532,11 @@ impl Workspace {
                                         })
                                         .when(record.images > 0, |r| {
                                             r.child(status_pill(
-                                                format!("{} 张图", record.images),
+                                                if record.images == 1 {
+                                                    t("1 image", "1 张图").into()
+                                                } else {
+                                                    tf!("{} images", "{} 张图", record.images)
+                                                },
                                                 cx.theme().ring,
                                                 surfaces,
                                             ))
@@ -2306,7 +2549,10 @@ impl Workspace {
                                             div()
                                                 .text_size(px(11.))
                                                 .text_color(surfaces.mut_fg)
-                                                .child(format!("{chars} 字 · ~{est_tok} tok")),
+                                                .child(tf!(
+                                                    "{chars} chars · ~{est_tok} tok",
+                                                    "{chars} 字 · ~{est_tok} tok"
+                                                )),
                                         )
                                         .child(copy_icon_button(
                                             SharedString::from(format!(
@@ -2314,7 +2560,7 @@ impl Workspace {
                                                 task.slug, record.index
                                             )),
                                             record.text.clone(),
-                                            "复制此提示词",
+                                            t("Copy prompt", "复制此提示词"),
                                         )),
                                 ),
                         )
@@ -2337,8 +2583,8 @@ impl Workspace {
             && !queue.is_empty()
         {
             let mut queue_card = details_card(surfaces).child(section_title(
-                "待发送队列",
-                Some(format!("{} 条", queue.len())),
+                t("Send Queue", "待发送队列"),
+                Some(tf!("{}", "{} 条", queue.len())),
                 surfaces,
             ));
             for (idx, item) in queue.iter().enumerate() {
@@ -2360,7 +2606,7 @@ impl Workspace {
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(cx.theme().ring)
-                                        .child(format!("排队 #{}", idx + 1)),
+                                        .child(tf!("Queued #{}", "排队 #{}", idx + 1)),
                                 )
                                 .child(copy_icon_button(
                                     SharedString::from(format!(
@@ -2368,7 +2614,7 @@ impl Workspace {
                                         task.slug, idx
                                     )),
                                     item.text.clone(),
-                                    "复制排队消息",
+                                    t("Copy queued message", "复制排队消息"),
                                 )),
                         )
                         .child(render_prompt_markdown(
@@ -2401,8 +2647,11 @@ impl Workspace {
             container = container.child(
                 details_card(surfaces)
                     .child(section_title(
-                        "当前输入草稿",
-                        Some(format!("{chars} 字 · ~{est_tok} tok")),
+                        t("Current Draft", "当前输入草稿"),
+                        Some(tf!(
+                            "{chars} chars · ~{est_tok} tok",
+                            "{chars} 字 · ~{est_tok} tok"
+                        )),
                         surfaces,
                     ))
                     .child(
@@ -2489,7 +2738,7 @@ fn section_expand_button(
     let hover_bg = surfaces.over;
     let soft_fg = surfaces.soft;
     let label = if expanded {
-        "收起".to_owned()
+        t("Collapse", "收起").to_owned()
     } else {
         expand_label
     };
@@ -2712,28 +2961,28 @@ mod tests {
             Some("模拟注入指令"),
         );
         for text in [
-            "# 会话详情 · 会话验收",
-            "- 供应商：Antigravity",
-            "- 本地会话 ID：`load-export-p2`",
-            "- 供应商会话 ID：`mock-session-id`",
-            "- 工作区：模拟工作区",
-            "- Git 分支：`summary-target`",
-            "- 上下文窗口：10 / 40 tokens (25.0%)",
-            "- 累计 Token：总计 13（输入 8 / 缓存 2 / 输出 4 / 思考 1）",
-            "- 对话统计：2 条提问 · 1 条回复 · 1 次工具调用 · 耗时 12s",
-            "## 注入提示词\n模拟注入指令",
-            "## 用户提示词\n### #1\n第一轮 **Markdown**\n### #2\n",
+            "# Session Details · 会话验收",
+            "- Provider: Antigravity",
+            "- Local Session ID: `load-export-p2`",
+            "- Provider Session ID: `mock-session-id`",
+            "- Workspace: 模拟工作区",
+            "- Git Branch: `summary-target`",
+            "- Context Window: 10 / 40 tokens (25.0%)",
+            "- Cumulative Tokens: total 13 (input 8 / cached 2 / output 4 / reasoning 1)",
+            "- Conversation Stats: 2 prompts · 1 replies · 1 tool calls · elapsed 12s",
+            "## Injected Prompt\n模拟注入指令",
+            "## User Prompts\n### #1\n第一轮 **Markdown**\n### #2\n",
             &long_prompt,
         ] {
-            assert!(markdown.contains(text), "缺少会话详情：{text}");
+            assert!(markdown.contains(text), "missing session detail: {text}");
         }
         assert!(!markdown.contains("模拟回复正文"));
 
         let unloaded =
             Workspace::build_session_summary_markdown(&task, None, Some(&worktree), None, None);
-        assert!(unloaded.contains("- Git 分支：`summary-target`"));
-        assert!(unloaded.contains("- 对话统计：会话历史尚未加载"));
-        assert!(!unloaded.contains("0 条提问"));
+        assert!(unloaded.contains("- Git Branch: `summary-target`"));
+        assert!(unloaded.contains("- Conversation Stats: session history not loaded"));
+        assert!(!unloaded.contains("0 prompts"));
 
         chat.core.phase = Phase::LoadingConfig;
         let loading = Workspace::build_session_summary_markdown(
@@ -2743,10 +2992,10 @@ mod tests {
             Some(&chat),
             None,
         );
-        assert!(loading.contains("- 对话统计：会话历史尚未加载"));
-        assert!(!loading.contains("## 用户提示词"));
-        assert!(!loading.contains("累计 Token"));
-        assert!(!loading.contains("Git 分支"));
+        assert!(loading.contains("- Conversation Stats: session history not loaded"));
+        assert!(!loading.contains("## User Prompts"));
+        assert!(!loading.contains("Cumulative Tokens"));
+        assert!(!loading.contains("Git Branch"));
 
         chat.core.phase = Phase::Idle;
         chat.usage.mark_compacted_pending_refresh();
@@ -2758,7 +3007,9 @@ mod tests {
             None,
         );
         assert!(
-            compacted.contains("- 上下文窗口：已压缩，等待下轮消息刷新（窗口上限 40 tokens）"),
+            compacted.contains(
+                "- Context Window: compacted, pending next message refresh (window limit 40 tokens)"
+            ),
             "compacted markdown should explain pending refresh: {compacted}"
         );
     }

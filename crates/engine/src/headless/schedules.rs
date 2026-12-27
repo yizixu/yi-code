@@ -1,6 +1,7 @@
 use super::Host;
 use crate::cli;
 use crate::{
+    i18n::t,
     schedule::{self, Catalog, Completion, Preparation, Resources, ScheduleHost},
     schedule_commands::{self, Outcome, ScheduleCatalog},
     session_config::DefaultConfigStep,
@@ -30,7 +31,13 @@ impl Host {
         if matches!(&outcome, Outcome::Run { .. })
             && let Err(error) = self.drive_schedules(true)
         {
-            eprintln!("后台定时任务执行失败：{error:#}");
+            eprintln!(
+                "{}",
+                crate::tf!(
+                    "Background scheduled task failed: {error:#}",
+                    "后台定时任务执行失败：{error:#}"
+                )
+            );
         }
         Ok(outcome.response(&self.schedules.store, &self.store.library))
     }
@@ -47,7 +54,10 @@ impl Host {
 
     fn resume_scheduled_session(&mut self, slug: &str, wake: bool, reused: bool) -> Result<()> {
         self.connect(slug)?;
-        let chat = self.chats.get_mut(slug).context("找不到定时会话")?;
+        let chat = self
+            .chats
+            .get_mut(slug)
+            .context(t("Scheduled session not found", "找不到定时会话"))?;
         if reused
             && let Some(run) = self.schedules.store.pending()
             && let Some((_, mut steps)) = self
@@ -116,7 +126,13 @@ impl ScheduleHost for Host {
 
     fn resume(&mut self, slug: &str, wake: bool, reused: bool) {
         if let Err(error) = self.resume_scheduled_session(slug, wake, reused) {
-            eprintln!("唤醒定时会话 {slug} 失败：{error:#}");
+            eprintln!(
+                "{}",
+                crate::tf!(
+                    "Failed to wake scheduled session {slug}: {error:#}",
+                    "唤醒定时会话 {slug} 失败：{error:#}"
+                )
+            );
         }
     }
 
@@ -129,12 +145,16 @@ impl ScheduleHost for Host {
             self.configuring_schedule = None;
         }
         eprintln!(
-            "{} [{} / {}] {}：{}",
-            completion.title(),
-            completion.task_id,
-            completion.run.id,
-            completion.run.status.label(),
-            completion.message(),
+            "{}",
+            crate::tf!(
+                "{} [{} / {}] {}: {}",
+                "{} [{} / {}] {}：{}",
+                completion.title(),
+                completion.task_id,
+                completion.run.id,
+                completion.run.status.label(),
+                completion.message(),
+            )
         );
     }
 
@@ -149,19 +169,28 @@ impl ScheduleHost for Host {
             .is_some_and(|(id, target)| *id == run_id && target == slug)
         {
             // 配置失败会使会话离线。读取原连接的结果，避免重连后重复请求同一模型。
-            let chat = self.chats.get(slug).context("配置中的会话已关闭")?;
+            let chat = self.chats.get(slug).context(t(
+                "Session being configured has been closed",
+                "配置中的会话已关闭",
+            ))?;
             chat.check_connection()?;
             if chat.starting() {
                 return Ok(false);
             }
-            ensure!(chat.config.change(&pair, None)?.is_none(), "指定模型未生效");
+            ensure!(
+                chat.config.change(&pair, None)?.is_none(),
+                t("Specified model did not take effect", "指定模型未生效")
+            );
             return Ok(true);
         }
 
         let chat = self.connect(slug)?;
         ensure!(
             chat.config_job.is_none() && chat.configs.is_empty(),
-            "该会话正在应用另一项配置，请稍候"
+            t(
+                "This session is applying another configuration; please wait",
+                "该会话正在应用另一项配置，请稍候"
+            )
         );
         if chat.core.phase.is_running() {
             return Ok(chat.config.change(&pair, None)?.is_none());

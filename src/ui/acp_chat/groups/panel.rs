@@ -120,18 +120,18 @@ fn summarize_group_sidebar_status(
     if approval {
         GroupSidebarStatus {
             icon: Some(SessionStatus::Approval),
-            badge: Some("待审批".to_owned()),
+            badge: Some(t("Approval", "待审批").to_owned()),
         }
     } else if question {
         GroupSidebarStatus {
             icon: Some(SessionStatus::Question),
-            badge: Some("待回答".to_owned()),
+            badge: Some(t("Question", "待回答").to_owned()),
         }
     } else if running > 0 {
         let label = if running + queued > 1 {
-            format!("{running} 回复中")
+            tf!("{running} replying", "{running} 回复中")
         } else {
-            "回复中".to_owned()
+            t("Replying", "回复中").to_owned()
         };
         GroupSidebarStatus {
             icon: Some(SessionStatus::Running),
@@ -140,12 +140,12 @@ fn summarize_group_sidebar_status(
     } else if queued > 0 {
         GroupSidebarStatus {
             icon: Some(SessionStatus::Queued),
-            badge: Some("排队中".to_owned()),
+            badge: Some(t("Queued", "排队中").to_owned()),
         }
     } else if failed {
         GroupSidebarStatus {
             icon: Some(SessionStatus::Failed),
-            badge: Some("回复异常".to_owned()),
+            badge: Some(t("Error", "回复异常").to_owned()),
         }
     } else if unread_completed {
         GroupSidebarStatus {
@@ -177,11 +177,11 @@ fn reply_status_display(
         State::Queued => {
             if empty_body {
                 let placeholder = if sequential && let Some(prev) = preceding_active_name {
-                    format!("等待 {prev} 发言…")
+                    tf!("Waiting for {prev}…", "等待 {prev} 发言…")
                 } else if activity == MemberLiveActivity::Connecting {
-                    "连接中…".to_owned()
+                    t("Connecting…", "连接中…").to_owned()
                 } else {
-                    "排队中…".to_owned()
+                    t("Queued…", "排队中…").to_owned()
                 };
                 ReplyStatusDisplay {
                     header_badge: None,
@@ -189,7 +189,7 @@ fn reply_status_display(
                 }
             } else {
                 ReplyStatusDisplay {
-                    header_badge: Some("排队中"),
+                    header_badge: Some(t("Queued", "排队中")),
                     placeholder: None,
                 }
             }
@@ -199,13 +199,13 @@ fn reply_status_display(
             // (with animated loading_bars + live activity + elapsed time), so the
             // header row never duplicates the status text.
             let placeholder = match activity {
-                MemberLiveActivity::WaitingApproval => "等待审批",
-                MemberLiveActivity::WaitingQuestion => "等待回答",
-                MemberLiveActivity::RunningTool => "正在处理工具调用…",
-                MemberLiveActivity::Thinking => "思考中",
-                MemberLiveActivity::Connecting => "连接中…",
-                MemberLiveActivity::Idle if text_empty => "思考中",
-                MemberLiveActivity::Idle => "正在回复…",
+                MemberLiveActivity::WaitingApproval => t("Waiting for approval", "等待审批"),
+                MemberLiveActivity::WaitingQuestion => t("Waiting for answer", "等待回答"),
+                MemberLiveActivity::RunningTool => t("Running tool…", "正在处理工具调用…"),
+                MemberLiveActivity::Thinking => t("Thinking", "思考中"),
+                MemberLiveActivity::Connecting => t("Connecting…", "连接中…"),
+                MemberLiveActivity::Idle if text_empty => t("Thinking", "思考中"),
+                MemberLiveActivity::Idle => t("Replying…", "正在回复…"),
             };
             ReplyStatusDisplay {
                 header_badge: None,
@@ -214,9 +214,9 @@ fn reply_status_display(
         }
         State::Failed | State::Cancelled | State::Interrupted => {
             let label = match state {
-                State::Failed => "失败",
-                State::Cancelled => "已停止",
-                State::Interrupted => "已中断",
+                State::Failed => t("Failed", "失败"),
+                State::Cancelled => t("Stopped", "已停止"),
+                State::Interrupted => t("Interrupted", "已中断"),
                 _ => unreachable!(),
             };
             if empty_body {
@@ -292,7 +292,7 @@ impl Workspace {
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(surfaces.sub)
-                    .child("群聊"),
+                    .child(t("Groups", "群聊")),
             )
             .when(can_create, |title| {
                 title.child(
@@ -303,7 +303,7 @@ impl Workspace {
                         .child(
                             self.toolbar_button(
                                 "new-group",
-                                "新建群聊",
+                                t("New group", "新建群聊"),
                                 Asset::Plus,
                                 Click::Form(Form::GroupEditor(None)),
                                 cx,
@@ -396,8 +396,11 @@ impl Workspace {
                 _ => surfaces.sub,
             };
             let a11y_label = match &sidebar_status.badge {
-                Some(badge) => format!("群聊 · {group_name} · {badge}"),
-                None => format!("群聊 · {group_name}"),
+                Some(badge) => tf!(
+                    "Group · {group_name} · {badge}",
+                    "群聊 · {group_name} · {badge}"
+                ),
+                None => tf!("Group · {group_name}", "群聊 · {group_name}"),
             };
             let motion =
                 drag_sort::slot_motion(&drag_sort::SortListId::Groups, group_index, window, cx);
@@ -480,7 +483,7 @@ impl Workspace {
                                 .child(label_el)
                                 .when(has_mention, |d| {
                                     d.child(
-                                        label("group-mention", "@我")
+                                        label("group-mention", t("@me", "@我"))
                                             .flex_shrink_0()
                                             .text_xs()
                                             .font_weight(FontWeight::MEDIUM)
@@ -571,12 +574,16 @@ impl Workspace {
         };
         self.show_menu_at(event.position, window, cx, |menu| {
             menu.item(item(
-                "编辑群聊",
+                t("Edit group", "编辑群聊"),
                 Asset::Pencil,
                 Form::GroupEditor(Some(group_id)),
             ))
             .separator()
-            .item(item("删除群聊", Asset::Trash, Form::DeleteGroup(group_id)))
+            .item(item(
+                t("Delete group", "删除群聊"),
+                Asset::Trash,
+                Form::DeleteGroup(group_id),
+            ))
         });
     }
 
@@ -696,17 +703,21 @@ impl Workspace {
         };
         let current = self.groups.input.read(cx).value().to_string();
         let trimmed = current.trim_start();
-        let stripped = ["全体", "所有人", "讨论"]
+        let stripped = ["全体", "所有人", "讨论", "all", "everyone", "discuss"]
             .into_iter()
             .find_map(|name| {
                 let prefix = format!("@{name}");
-                trimmed.strip_prefix(&prefix).and_then(|rest| {
-                    if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-                        Some(rest.trim_start())
-                    } else {
-                        None
-                    }
-                })
+                trimmed
+                    .get(..prefix.len())
+                    .filter(|head| head.eq_ignore_ascii_case(&prefix))
+                    .and_then(|_| {
+                        let rest = &trimmed[prefix.len()..];
+                        if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                            Some(rest.trim_start())
+                        } else {
+                            None
+                        }
+                    })
             })
             .unwrap_or(trimmed);
         let next = if stripped.is_empty() {
@@ -734,7 +745,10 @@ impl Workspace {
         cx: &Context<Self>,
     ) -> Button {
         let slug = member.map(|m| m.slug.clone());
-        let label = member.map_or_else(|| "全部停止".to_string(), |m| format!("停止 {}", m.name));
+        let label = member.map_or_else(
+            || t("Stop all", "全部停止").to_string(),
+            |m| tf!("Stop {}", "停止 {}", m.name),
+        );
         let button = Button::new(SharedString::from(format!(
             "stop-{}",
             slug.as_deref().unwrap_or("all")
@@ -756,7 +770,7 @@ impl Workspace {
                 .px_2()
                 .rounded(px(8.))
                 .icon(Asset::Pause)
-                .label("全部停止")
+                .label(t("Stop all", "全部停止"))
         }
     }
 
@@ -771,7 +785,10 @@ impl Workspace {
             .members
             .iter()
             .find(|m| Some(&m.slug) == group.host.as_ref());
-        let mode = host.map_or_else(|| "默认全员".to_owned(), |m| format!("主持人 · {}", m.name));
+        let mode = host.map_or_else(
+            || t("All members", "默认全员").to_owned(),
+            |m| tf!("Host · {}", "主持人 · {}", m.name),
+        );
         let title_tip = group.name.clone();
         let top_strip = row()
             .h(STRIP_HEIGHT)
@@ -822,7 +839,7 @@ impl Workspace {
             .child(
                 self.toolbar_button(
                     "edit-group",
-                    "编辑群聊",
+                    t("Edit group", "编辑群聊"),
                     Asset::Settings,
                     Click::Form(Form::GroupEditor(Some(id))),
                     cx,
@@ -834,7 +851,7 @@ impl Workspace {
             .child(
                 self.toolbar_button(
                     "close-group",
-                    "关闭群聊",
+                    t("Close group", "关闭群聊"),
                     Asset::X,
                     Click::Run(Command::SelectGroup(None)),
                     cx,
@@ -859,14 +876,18 @@ impl Workspace {
                 let is_host = group.host.as_deref() == Some(m.slug.as_str());
                 let (member_status, status_text) = match self.chats.tasks.get(&m.slug) {
                     Some(chat) if !chat.core.permissions().is_empty() => {
-                        (Some(SessionStatus::Approval), Some("待审批"))
+                        (Some(SessionStatus::Approval), Some(t("Approval", "待审批")))
                     }
                     Some(chat) if !chat.core.questions().is_empty() => {
-                        (Some(SessionStatus::Question), Some("待回答"))
+                        (Some(SessionStatus::Question), Some(t("Question", "待回答")))
                     }
                     _ => match active.map(|r| r.state) {
-                        Some(State::Queued) => (Some(SessionStatus::Queued), Some("排队中")),
-                        Some(State::Running) => (Some(SessionStatus::Running), Some("回复中")),
+                        Some(State::Queued) => {
+                            (Some(SessionStatus::Queued), Some(t("Queued", "排队中")))
+                        }
+                        Some(State::Running) => {
+                            (Some(SessionStatus::Running), Some(t("Replying", "回复中")))
+                        }
                         _ => (None, None),
                     },
                 };
@@ -902,7 +923,7 @@ impl Workspace {
                 let slug = m.slug.clone();
                 let name = m.name.clone();
                 let disabled = self.is_processing();
-                let tip = format!("打开 {} 的会话", m.name);
+                let tip = tf!("Open {}'s session", "打开 {} 的会话", m.name);
                 row()
                     .items_center()
                     .gap_0p5()
@@ -961,7 +982,7 @@ impl Workspace {
                                     div()
                                         .text_color(surfaces.sub)
                                         .font_weight(FontWeight::NORMAL)
-                                        .child("· 主持"),
+                                        .child(t("· Host", "· 主持")),
                                 )
                             })
                             .when_some(status_text, |d, status| {
@@ -1239,7 +1260,7 @@ impl Workspace {
         col()
             .id(SharedString::from(reply.slug.clone()))
             .role(Role::Group)
-            .aria_label(format!("{} 的回复", reply.name))
+            .aria_label(tf!("{}'s reply", "{} 的回复", reply.name))
             .self_start()
             .max_w(relative(0.88))
             .gap_1p5()
@@ -1257,7 +1278,7 @@ impl Workspace {
                 if start > 0 {
                     body = body.child(
                         Button::new("earlier-rounds")
-                            .label("加载更早的消息")
+                            .label(t("Load earlier messages", "加载更早的消息"))
                             .ghost()
                             .on_click(cx.listener(|s, _, _, cx| {
                                 s.groups.scroll_follow.pause();
@@ -1283,7 +1304,10 @@ impl Workspace {
                                         .child(
                                             member_bubble(
                                                 &surfaces,
-                                                round.mentions.as_deref() == Some("@我"),
+                                                matches!(
+                                                    round.mentions.as_deref(),
+                                                    Some("@我" | "@me")
+                                                ),
                                             )
                                             .child(label("group-message", round.message())),
                                         ),
@@ -1357,8 +1381,8 @@ impl Workspace {
                                 .bg(surface)
                                 .border_1()
                                 .border_color(cx.theme().border)
-                                .accessibility_label("回到底部")
-                                .tooltip("回到底部")
+                                .accessibility_label(t("Scroll to bottom", "回到底部"))
+                                .tooltip(t("Scroll to bottom", "回到底部"))
                                 .on_click(cx.listener(|s, _, _, cx| {
                                     s.groups.scroll_follow.jump_to_bottom(&s.groups.scroll);
                                     cx.notify();
@@ -1383,8 +1407,13 @@ impl Workspace {
             .find(|m| Some(&m.slug) == group.host.as_ref())
             .map(|m| m.name.as_str());
         let route_hint = host_name.map_or_else(
-            || "未点名默认发给全员".to_owned(),
-            |name| format!("未点名默认发给主持人 {name}"),
+            || t("Unmentioned messages go to all members", "未点名默认发给全员").to_owned(),
+            |name| {
+                tf!(
+                    "Unmentioned messages go to host {name}",
+                    "未点名默认发给主持人 {name}"
+                )
+            },
         );
         let action_buttons = if running && !has_text {
             row().gap_1().child(
@@ -1394,8 +1423,8 @@ impl Workspace {
                     .w(px(48.))
                     .h(px(34.))
                     .rounded(px(10.))
-                    .accessibility_label("全部停止")
-                    .tooltip("停止全部正在回复的成员")
+                    .accessibility_label(t("Stop all", "全部停止"))
+                    .tooltip(t("Stop all replying members", "停止全部正在回复的成员"))
                     .on_click(cx.listener(move |s, _, w, cx| {
                         if let Err(error) = s.group_stop(id, None, w, cx) {
                             s.push_notice(notices::NoticeLevel::Error, error.to_string(), cx);
@@ -1412,8 +1441,8 @@ impl Workspace {
                             .icon(Asset::Pause)
                             .size(px(32.))
                             .rounded(px(9.))
-                            .accessibility_label("全部停止")
-                            .tooltip("停止全部正在回复的成员")
+                            .accessibility_label(t("Stop all", "全部停止"))
+                            .tooltip(t("Stop all replying members", "停止全部正在回复的成员"))
                             .on_click(cx.listener(move |s, _, w, cx| {
                                 if let Err(error) = s.group_stop(id, None, w, cx) {
                                     s.push_notice(
@@ -1432,8 +1461,11 @@ impl Workspace {
                         .w(px(48.))
                         .h(px(34.))
                         .rounded(px(10.))
-                        .accessibility_label("发送群消息")
-                        .tooltip(format!("发送群消息（{send_key}）"))
+                        .accessibility_label(t("Send group message", "发送群消息"))
+                        .tooltip(tf!(
+                            "Send group message ({send_key})",
+                            "发送群消息（{send_key}）"
+                        ))
                         .disabled(!has_text)
                         .on_click(cx.listener(|s, _, w, cx| s.send_group_input(w, cx))),
                 )
@@ -1504,7 +1536,7 @@ impl Workspace {
                                 )
                             })
                             .appearance(false)
-                            .aria_label("群聊消息"),
+                            .aria_label(t("Group message", "群聊消息")),
                     ),
             )
             .child(
@@ -1524,8 +1556,11 @@ impl Workspace {
                                     .icon(Asset::AtSign)
                                     .size(px(30.))
                                     .rounded(px(9.))
-                                    .accessibility_label("点名群成员")
-                                    .tooltip("点名成员、@讨论 或 @全体（@）")
+                                    .accessibility_label(t("Mention member", "点名群成员"))
+                                    .tooltip(t(
+                                        "Mention a member, @discuss, or @all (@)",
+                                        "点名成员、@讨论 或 @全体（@）",
+                                    ))
                                     .on_click(cx.listener(|s, _, w, cx| {
                                         s.trigger_group_mention(w, cx);
                                     })),
@@ -1538,10 +1573,13 @@ impl Workspace {
                                     .h(px(28.))
                                     .px_2()
                                     .rounded(px(8.))
-                                    .label("@讨论")
-                                    .tooltip("按成员顺序依次发言，后发言者可看到前面观点")
+                                    .label(t("@discuss", "@讨论"))
+                                    .tooltip(t(
+                                        "Members reply in order, each seeing prior replies",
+                                        "按成员顺序依次发言，后发言者可看到前面观点",
+                                    ))
                                     .on_click(cx.listener(|s, _, w, cx| {
-                                        s.apply_group_broadcast_prefix("讨论", w, cx);
+                                        s.apply_group_broadcast_prefix(t("discuss", "讨论"), w, cx);
                                     })),
                             )
                             .child(
@@ -1551,10 +1589,10 @@ impl Workspace {
                                     .h(px(28.))
                                     .px_2()
                                     .rounded(px(8.))
-                                    .label("@全体")
-                                    .tooltip("所有成员同时并行回复")
+                                    .label(t("@all", "@全体"))
+                                    .tooltip(t("All members reply in parallel", "所有成员同时并行回复"))
                                     .on_click(cx.listener(|s, _, w, cx| {
-                                        s.apply_group_broadcast_prefix("全体", w, cx);
+                                        s.apply_group_broadcast_prefix(t("all", "全体"), w, cx);
                                     })),
                             )
                             .child(
@@ -1605,22 +1643,24 @@ mod tests {
     #[test]
     fn sidebar_status_prioritizes_pending_running_queued_and_unread() {
         let s = summarize_group_sidebar_status(true, true, true, 2, 1, true);
-        assert!(s.icon == Some(SessionStatus::Approval) && s.badge.as_deref() == Some("待审批"));
+        assert!(s.icon == Some(SessionStatus::Approval) && s.badge.as_deref() == Some("Approval"));
 
         let s = summarize_group_sidebar_status(false, true, true, 1, 0, false);
-        assert!(s.icon == Some(SessionStatus::Question) && s.badge.as_deref() == Some("待回答"));
+        assert!(s.icon == Some(SessionStatus::Question) && s.badge.as_deref() == Some("Question"));
 
         let s = summarize_group_sidebar_status(false, false, true, 1, 0, false);
-        assert!(s.icon == Some(SessionStatus::Running) && s.badge.as_deref() == Some("回复中"));
+        assert!(s.icon == Some(SessionStatus::Running) && s.badge.as_deref() == Some("Replying"));
 
         let s = summarize_group_sidebar_status(false, false, false, 1, 1, false);
-        assert!(s.icon == Some(SessionStatus::Running) && s.badge.as_deref() == Some("1 回复中"));
+        assert!(
+            s.icon == Some(SessionStatus::Running) && s.badge.as_deref() == Some("1 replying")
+        );
 
         let s = summarize_group_sidebar_status(false, false, false, 0, 1, false);
-        assert!(s.icon == Some(SessionStatus::Queued) && s.badge.as_deref() == Some("排队中"));
+        assert!(s.icon == Some(SessionStatus::Queued) && s.badge.as_deref() == Some("Queued"));
 
         let s = summarize_group_sidebar_status(false, false, true, 0, 0, true);
-        assert!(s.icon == Some(SessionStatus::Failed) && s.badge.as_deref() == Some("回复异常"));
+        assert!(s.icon == Some(SessionStatus::Failed) && s.badge.as_deref() == Some("Error"));
 
         let s = summarize_group_sidebar_status(false, false, false, 0, 0, true);
         assert!(s.icon == Some(SessionStatus::Unread) && s.badge.is_none());
@@ -1642,7 +1682,7 @@ mod tests {
         assert_eq!(queued_seq.header_badge, None);
         assert_eq!(
             queued_seq.placeholder.as_deref(),
-            Some("等待 Gemini Neon 发言…")
+            Some("Waiting for Gemini Neon…")
         );
 
         let queued_connecting = reply_status_display(
@@ -1654,7 +1694,7 @@ mod tests {
             false,
         );
         assert_eq!(queued_connecting.header_badge, None);
-        assert_eq!(queued_connecting.placeholder.as_deref(), Some("连接中…"));
+        assert_eq!(queued_connecting.placeholder.as_deref(), Some("Connecting…"));
 
         let running_thinking = reply_status_display(
             State::Running,
@@ -1665,7 +1705,7 @@ mod tests {
             false,
         );
         assert_eq!(running_thinking.header_badge, None);
-        assert_eq!(running_thinking.placeholder.as_deref(), Some("思考中"));
+        assert_eq!(running_thinking.placeholder.as_deref(), Some("Thinking"));
 
         let running_tool = reply_status_display(
             State::Running,
@@ -1676,10 +1716,7 @@ mod tests {
             false,
         );
         assert_eq!(running_tool.header_badge, None);
-        assert_eq!(
-            running_tool.placeholder.as_deref(),
-            Some("正在处理工具调用…")
-        );
+        assert_eq!(running_tool.placeholder.as_deref(), Some("Running tool…"));
 
         let running_streaming = reply_status_display(
             State::Running,
@@ -1690,7 +1727,10 @@ mod tests {
             false,
         );
         assert_eq!(running_streaming.header_badge, None);
-        assert_eq!(running_streaming.placeholder.as_deref(), Some("正在回复…"));
+        assert_eq!(
+            running_streaming.placeholder.as_deref(),
+            Some("Replying…")
+        );
 
         let failed_with_error = reply_status_display(
             State::Failed,
@@ -1700,7 +1740,7 @@ mod tests {
             true,
             true,
         );
-        assert_eq!(failed_with_error.header_badge, Some("失败"));
+        assert_eq!(failed_with_error.header_badge, Some("Failed"));
         assert_eq!(failed_with_error.placeholder, None);
 
         let cancelled_empty = reply_status_display(
@@ -1712,7 +1752,7 @@ mod tests {
             false,
         );
         assert_eq!(cancelled_empty.header_badge, None);
-        assert_eq!(cancelled_empty.placeholder.as_deref(), Some("已停止"));
+        assert_eq!(cancelled_empty.placeholder.as_deref(), Some("Stopped"));
     }
 
     #[gpui::test]

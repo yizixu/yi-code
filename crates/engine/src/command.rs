@@ -1,3 +1,4 @@
+use crate::i18n::t;
 use anyhow::{Context, Result, bail, ensure};
 #[cfg(windows)]
 use std::io::Read;
@@ -52,14 +53,18 @@ pub fn run(cmd: &mut Command, input: Option<&[u8]>, accepted: &[i32]) -> Result<
     })
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("无法启动 {}", exe.to_string_lossy()))?;
+    let mut child = cmd.spawn().with_context(|| {
+        crate::tf!(
+            "Failed to launch {}",
+            "无法启动 {}",
+            exe.to_string_lossy()
+        )
+    })?;
     if let Some(data) = input {
         let written = child
             .stdin
             .take()
-            .context("子进程没有标准输入")?
+            .context(t("Child process has no standard input", "子进程没有标准输入"))?
             .write_all(data);
         if let Err(e) = written {
             let _ = child.wait_with_output();
@@ -76,7 +81,7 @@ pub fn run(cmd: &mut Command, input: Option<&[u8]>, accepted: &[i32]) -> Result<
             "{} ({}) {}",
             Path::new(&exe)
                 .file_name()
-                .unwrap_or(OsStr::new("命令"))
+                .unwrap_or(OsStr::new(t("command", "命令")))
                 .to_string_lossy(),
             output.status,
             cause.trim()
@@ -114,6 +119,13 @@ pub type Job = std::os::windows::io::OwnedHandle;
 pub fn npm_global_prefix() -> Result<PathBuf> {
     let bytes = run(npm_command()?.args(["prefix", "--global"]), None, &[0])?;
     let prefix = PathBuf::from(text(bytes));
-    ensure!(prefix.is_absolute(), "npm 返回的全局安装目录无效");
+    ensure!(
+        prefix.is_absolute(),
+        "{}",
+        t(
+            "npm returned an invalid global installation directory",
+            "npm 返回的全局安装目录无效"
+        )
+    );
     Ok(prefix)
 }

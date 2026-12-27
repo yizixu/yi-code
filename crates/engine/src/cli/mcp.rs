@@ -2,6 +2,7 @@ use super::{
     Bot, Command, ConfigOptions, Group, GroupMember, Memory, Provider, ProviderName, Schedule,
     ScheduleSaveArgs, Session, dispatch,
 };
+use crate::i18n::t;
 use crate::skills;
 use anyhow::{Context, Result, ensure};
 use rmcp::{
@@ -281,7 +282,10 @@ impl Workbench {
         ensure!(
             !self.workspace.is_empty()
                 && std::env::var(super::SESSION_ID).is_ok_and(|v| !v.is_empty()),
-            "工作台操作需要 yi-code 托管会话身份"
+            t(
+                "Workbench operations require a yi-code managed session identity",
+                "工作台操作需要 yi-code 托管会话身份"
+            )
         );
         dispatch(&self.dir, command, true).await
     }
@@ -307,10 +311,16 @@ impl Workbench {
         let group_id = created["group_id"]
             .as_str()
             .and_then(|value| Uuid::parse_str(value).ok())
-            .context("群聊返回缺少有效 group_id")?;
+            .context(t(
+                "Group response is missing a valid group_id",
+                "群聊返回缺少有效 group_id",
+            ))?;
         let member_slug = created["member_id"]
             .as_str()
-            .context("群聊返回缺少有效 member_id")?
+            .context(t(
+                "Group response is missing a valid member_id",
+                "群聊返回缺少有效 member_id",
+            ))?
             .to_owned();
         let configured = self
             .request(Command::Group {
@@ -324,7 +334,8 @@ impl Workbench {
             })
             .await
             .with_context(|| {
-                format!(
+                crate::tf!(
+                    "Group member added (group_id={group_id}, member_id={member_slug}), but configuring options failed",
                     "群成员已加入（group_id={group_id}，member_id={member_slug}），但配置选项失败"
                 )
             })?;
@@ -346,7 +357,7 @@ impl Workbench {
     fn read(&self, name: &str) -> Result<String> {
         ensure!(
             self.skills.iter().any(|skill| skill.name == name),
-            "找不到已启用的技能"
+            t("Enabled skill not found", "找不到已启用的技能")
         );
         skills::read(&self.dir, name)
     }
@@ -354,18 +365,18 @@ impl Workbench {
 
 #[tool_router]
 impl Workbench {
-    #[tool(description = "查询项目、工作区 ID 和供应商目录")]
+    #[tool(description = "List projects, workspace IDs, and provider catalog")]
     async fn yi_catalog(&self) -> CallToolResult {
         response(self.request(Command::Catalog { refresh: false }).await)
     }
 
-    #[tool(description = "查看调用者 identity 和窗口当前选中项 status")]
+    #[tool(description = "Show caller identity and currently selected window status")]
     async fn yi_status(&self) -> CallToolResult {
         let result = self.request(Command::Status).await;
         response(result.map(|status| json!({"identity":super::identity(),"status":status})))
     }
 
-    #[tool(description = "查看可用模型 ID、思考程度和速度选项")]
+    #[tool(description = "List available model IDs, reasoning effort, and speed options")]
     async fn yi_provider_models(&self, Parameters(p): Parameters<Models>) -> CallToolResult {
         response(
             self.request(Command::Provider {
@@ -379,7 +390,7 @@ impl Workbench {
     }
 
     #[tool(
-        description = "列出会话及队列、审批、追问、草稿和最近活跃时间 updated_at。parent 精确匹配发起会话 ID，archived 包含归档，side_chat 筛选协作面板会话，since 按活跃时间筛选（如 7d、24h、2026-12-14 或 RFC3339）并倒序排列"
+        description = "List sessions with queue, approvals, questions, drafts, and last active time (updated_at). parent matches exact parent session ID, archived includes archived sessions, side_chat filters collaboration panel sessions, and since filters by activity time (e.g. 7d, 24h, 2026-12-14, or RFC3339) in reverse chronological order"
     )]
     async fn yi_session_list(&self, Parameters(p): Parameters<Sessions>) -> CallToolResult {
         self.session(Session::List {
@@ -393,13 +404,15 @@ impl Workbench {
     }
 
     #[tool(
-        description = "在 yi-code 工作台创建会话。新开独立常规会话（尤其在新建/其他工作区独立工作、无需回传汇总）传 standalone=true 且不传 notify/batch；需要协作回传时单任务传 text 和 notify=true，批量传 batch 并调用 yi_session_batch_close。仅在用户要求多层协作时传 allow_delegation=true。保留 session_id 和 message_id"
+        description = "Create a session in the yi-code workbench. Pass standalone=true (without notify/batch) for a regular independent session tab (especially when working independently in a new/other workspace without reporting back); for delegated work that reports back, pass text and notify=true for a single task or batch plus yi_session_batch_close for a batch. Pass allow_delegation=true only when the user asks for multi-level delegation. Keep session_id and message_id"
     )]
     async fn yi_session_create(&self, Parameters(p): Parameters<Create>) -> CallToolResult {
         self.session(Session::New {
             workspace: p.workspace.unwrap_or_else(|| self.workspace.clone()),
             agent: p.agent,
-            name: p.name.unwrap_or_else(|| "新会话".to_string()),
+            name: p
+                .name
+                .unwrap_or_else(|| t("New Session", "新会话").to_string()),
             model: p.model,
             effort: p.effort,
             speed: p.speed,
@@ -420,7 +433,7 @@ impl Workbench {
     }
 
     #[tool(
-        description = "向独立会话发送消息，忙时排队。notify=true 在任务结束时自动回传。batch 隐含通知，派发完用 yi_session_batch_close 收批"
+        description = "Send a message to an independent session (queued if busy). notify=true reports back when the task finishes. batch implies notification; close the batch with yi_session_batch_close after dispatching"
     )]
     async fn yi_session_send(&self, Parameters(p): Parameters<SendMessage>) -> CallToolResult {
         self.session(Session::Send {
@@ -436,7 +449,7 @@ impl Workbench {
     }
 
     #[tool(
-        description = "关闭调用会话的同名派发批次。全部任务进入终态后统一回传一次（支持插话的运行中轮次自动注入，否则空闲时唤醒）"
+        description = "Close a named dispatch batch for the calling session. Reports back once when all tasks reach a terminal state (injects into a running steerable turn or wakes the session when idle)"
     )]
     async fn yi_session_batch_close(
         &self,
@@ -446,7 +459,7 @@ impl Workbench {
     }
 
     #[tool(
-        description = "读取最近的会话消息（支持已加载会话、离线本地缓存或已归档协助记录），默认 20 条。可用 search 按正文子串搜索，since（如 7d、2026-12-14 或 RFC3339）筛选指定时间之后的消息"
+        description = "Read recent session messages (supports loaded sessions, local disk cache, or archived collaboration records), defaulting to 20. Filter by text substring with search or messages after a time with since (e.g. 7d, 2026-12-14, or RFC3339)"
     )]
     async fn yi_session_read(&self, Parameters(p): Parameters<ReadSession>) -> CallToolResult {
         self.session(Session::Read {
@@ -459,7 +472,7 @@ impl Workbench {
     }
 
     #[tool(
-        description = "按发送回执查询或等待回复。timeout 单位秒，默认 20，0 仅查状态。检查 state、replies 和 timed_out"
+        description = "Query or wait for a reply by message receipt. timeout is in seconds (default 20; 0 checks status once). Inspect state, replies, and timed_out"
     )]
     async fn yi_session_wait(&self, Parameters(p): Parameters<Wait>) -> CallToolResult {
         self.session(Session::Wait {
@@ -470,7 +483,7 @@ impl Workbench {
         .await
     }
 
-    #[tool(description = "列出全局 Bot 的 ID、名称、智能体和默认参数")]
+    #[tool(description = "List global Bots with their ID, name, agent, and default parameters")]
     async fn yi_bot_list(&self) -> CallToolResult {
         let result = self.request(Command::Bot { action: Bot::List }).await;
         response(result.map(|mut bots| {
@@ -486,7 +499,7 @@ impl Workbench {
     }
 
     #[tool(
-        description = "在工作台运行 Bot 预设任务，单任务传 notify=true 或用 batch 分组。仅在用户要求多层协作时传 allow_delegation=true"
+        description = "Run a preset Bot task in the workbench. Pass notify=true for a single task or batch to group tasks. Pass allow_delegation=true only when the user asks for multi-level delegation"
     )]
     async fn yi_bot_run(&self, Parameters(p): Parameters<RunBot>) -> CallToolResult {
         response(
@@ -504,7 +517,9 @@ impl Workbench {
         )
     }
 
-    #[tool(description = "列出群聊（普通会话可见指定或全部工作区群聊，群成员仅见所在群）")]
+    #[tool(
+        description = "List group chats (normal sessions see groups in the specified or all workspaces; group members see only their own group)"
+    )]
     async fn yi_group_list(&self, Parameters(p): Parameters<Groups>) -> CallToolResult {
         self.group(Group::List {
             workspace: p.workspace,
@@ -513,7 +528,7 @@ impl Workbench {
     }
 
     #[tool(
-        description = "创建群聊并添加首位成员。agent 与 bot 二选一，workspace 默认为当前工作区；可传 host=true 设为主持人，也可直接传 model、effort、speed 配置该成员"
+        description = "Create a group chat and add the first member. Specify either agent or bot; workspace defaults to the current workspace. Optionally pass host=true to set as host, and model, effort, speed to configure the member"
     )]
     async fn yi_group_create(&self, Parameters(p): Parameters<CreateGroup>) -> CallToolResult {
         let result = match self
@@ -539,7 +554,7 @@ impl Workbench {
     }
 
     #[tool(
-        description = "向已有群聊添加成员。agent 与 bot 二选一；可传 host=true 设为主持人，也可直接传 model、effort、speed 配置该成员"
+        description = "Add a member to an existing group chat. Specify either agent or bot; optionally pass host=true to set as host, and model, effort, speed to configure the member"
     )]
     async fn yi_group_add(&self, Parameters(p): Parameters<AddGroupMember>) -> CallToolResult {
         let result = match self
@@ -563,7 +578,7 @@ impl Workbench {
         response(result)
     }
 
-    #[tool(description = "查看群成员及其标识")]
+    #[tool(description = "Inspect group members and their identifiers")]
     async fn yi_group_show(&self, Parameters(p): Parameters<ShowGroup>) -> CallToolResult {
         self.group(Group::Show {
             group_id: p.group_id,
@@ -571,7 +586,7 @@ impl Workbench {
         .await
     }
 
-    #[tool(description = "读取群内公开消息，默认最近 20 条")]
+    #[tool(description = "Read public messages in a group chat, defaulting to the latest 20")]
     async fn yi_group_read(&self, Parameters(p): Parameters<ReadGroup>) -> CallToolResult {
         self.group(Group::Read {
             group_id: p.group_id,
@@ -581,7 +596,7 @@ impl Workbench {
     }
 
     #[tool(
-        description = "向群聊发消息。普通会话可发 @讨论、@全体、@成员名 或指定 to/all；群成员在当前轮次用 to 指定其他成员或以 @我 开头提醒用户"
+        description = "Send a message to a group chat. Normal sessions can mention @discuss/@讨论, @all/@全体, @member, or pass to/all; group members in the current round can use to for another member or start with @me/@我 to notify the user"
     )]
     async fn yi_group_send(&self, Parameters(p): Parameters<SendGroup>) -> CallToolResult {
         self.group(Group::Send {
@@ -594,7 +609,7 @@ impl Workbench {
     }
 
     #[tool(
-        description = "按关键词查询记忆，省略 query 列出全部。target 可为 global、project、self、项目键 project:KEY 或 Bot UUID"
+        description = "Search memory by keyword, or omit query to list all. target can be global, project, self, project:KEY, or a Bot UUID"
     )]
     async fn yi_memory_search(&self, Parameters(p): Parameters<SearchMemory>) -> CallToolResult {
         let result = self
@@ -618,7 +633,7 @@ impl Workbench {
     }
 
     #[tool(
-        description = "新增记忆。传入从 1 开始的 index 更新该条。target 为 global、project、self、project:KEY 或 Bot UUID"
+        description = "Add a memory entry, or pass 1-based index to update an existing entry. target can be global, project, self, project:KEY, or a Bot UUID"
     )]
     async fn yi_memory_write(&self, Parameters(p): Parameters<WriteMemory>) -> CallToolResult {
         let action = match p.index {
@@ -635,12 +650,12 @@ impl Workbench {
         response(self.request(Command::Memory { action }).await)
     }
 
-    #[tool(description = "查询当前会话可用的工作台技能名称和适用场景")]
+    #[tool(description = "List workbench skill names and descriptions available in the current session")]
     fn yi_skill_list(&self) -> CallToolResult {
         CallToolResult::structured(json!({"items": self.skills.as_ref()}))
     }
 
-    #[tool(description = "按名称读取一份已启用的 SKILL.md")]
+    #[tool(description = "Read an enabled SKILL.md by name")]
     fn yi_skill_read(&self, Parameters(p): Parameters<ReadSkill>) -> CallToolResult {
         response(
             self.read(&p.name)
@@ -648,12 +663,12 @@ impl Workbench {
         )
     }
 
-    #[tool(description = "列出定时任务（含下次执行时间、目标与上次执行状态）")]
+    #[tool(description = "List scheduled tasks (including next run time, target, and last run status)")]
     async fn yi_schedule_list(&self, Parameters(p): Parameters<ListSchedules>) -> CallToolResult {
         self.schedule(Schedule::List { enabled: p.enabled }).await
     }
 
-    #[tool(description = "查看单个定时任务详情与最近执行记录")]
+    #[tool(description = "Show details and recent run history for a scheduled task")]
     async fn yi_schedule_show(&self, Parameters(p): Parameters<ShowSchedule>) -> CallToolResult {
         self.schedule(Schedule::Show {
             id: p.id,
@@ -663,7 +678,7 @@ impl Workbench {
     }
 
     #[tool(
-        description = "新建或更新定时任务。调度参数五选一：once(YYYY-MM-DD HH:MM)、every(分钟)、daily(HH:MM)、weekly(星期@HH:MM)、cron(5字段)。目标参数四选一：agent(+workspace)、bot(+workspace)、session、group"
+        description = "Create or update a scheduled task. Pick one cadence: once (YYYY-MM-DD HH:MM), every (minutes), daily (HH:MM), weekly (days@HH:MM), or cron (5 fields). Pick one target: agent (+workspace), bot (+workspace), session, or group"
     )]
     async fn yi_schedule_save(&self, Parameters(p): Parameters<SaveSchedule>) -> CallToolResult {
         let workspace = p
@@ -692,7 +707,7 @@ impl Workbench {
         .await
     }
 
-    #[tool(description = "启用或暂停指定定时任务")]
+    #[tool(description = "Enable or pause a scheduled task")]
     async fn yi_schedule_toggle(
         &self,
         Parameters(p): Parameters<ToggleSchedule>,
@@ -705,12 +720,12 @@ impl Workbench {
         self.schedule(action).await
     }
 
-    #[tool(description = "立即手动触发执行一次指定定时任务")]
+    #[tool(description = "Manually trigger a scheduled task immediately")]
     async fn yi_schedule_run(&self, Parameters(p): Parameters<ScheduleId>) -> CallToolResult {
         self.schedule(Schedule::Run { id: p.id }).await
     }
 
-    #[tool(description = "删除指定定时任务")]
+    #[tool(description = "Delete a scheduled task")]
     async fn yi_schedule_delete(&self, Parameters(p): Parameters<ScheduleId>) -> CallToolResult {
         self.schedule(Schedule::Delete {
             id: p.id,
@@ -761,7 +776,9 @@ impl ServerHandler for Workbench {
             .map(manifest)
             .find(|s| s.uri == request.uri)
             .map(GetSkillResult::new)
-            .ok_or_else(|| ErrorData::invalid_params("找不到已启用的技能", None))
+            .ok_or_else(|| {
+                ErrorData::invalid_params(t("Enabled skill not found", "找不到已启用的技能"), None)
+            })
     }
 
     async fn list_resources(
@@ -808,7 +825,7 @@ pub fn run(dir: PathBuf) -> Result<()> {
             server
                 .serve(rmcp::transport::stdio())
                 .await
-                .context("启动 MCP 服务失败")?
+                .context(t("Failed to start MCP server", "启动 MCP 服务失败"))?
                 .waiting()
                 .await?;
             Ok(())

@@ -22,7 +22,6 @@ use webview2_com::{
 use windows::{
     Win32::{
         Foundation::{E_POINTER, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
-        Globalization::{GetUserDefaultUILanguage, LCIDToLocaleName, LOCALE_ALLOW_NEUTRAL_NAMES},
         Graphics::Gdi::{
             ClientToScreen, CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, HBRUSH,
             RGN_DIFF, SetWindowRgn,
@@ -50,8 +49,11 @@ use windows::{
     },
     core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR, w},
 };
+use yi_session::{
+    i18n::{current_language, t},
+    tf,
+};
 
-const MAX_LOCALE_NAME: usize = 85;
 const HOST_CLASS_NAME: PCWSTR = w!("YI_CODE_BROWSER_HOST");
 const OWNER_SUBCLASS_ID: usize = 0x5949_4252; // "YIBR"
 const DEFAULT_BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI";
@@ -278,13 +280,25 @@ fn apply_host_region(
     unsafe {
         if base_clip.is_none() && local_cutout.is_none() {
             if SetWindowRgn(entry.host_hwnd, None, true) == 0 {
-                bail!("重置 WebView2 裁剪区域失败");
+                bail!(
+                    "{}",
+                    t(
+                        "Failed to reset WebView2 clip region",
+                        "重置 WebView2 裁剪区域失败"
+                    )
+                );
             }
         } else {
             let [bl, bt, br, bb] = base_clip.unwrap_or([0, 0, host_rect.width, host_rect.height]);
             let base_rgn = CreateRectRgn(bl, bt, br, bb);
             if base_rgn.is_invalid() {
-                bail!("创建 WebView2 裁剪区域失败");
+                bail!(
+                    "{}",
+                    t(
+                        "Failed to create WebView2 clip region",
+                        "创建 WebView2 裁剪区域失败"
+                    )
+                );
             }
             if let Some(hole) = local_cutout {
                 let hole_rgn = if hole.ellipse > 2 {
@@ -306,7 +320,13 @@ fn apply_host_region(
             }
             if SetWindowRgn(entry.host_hwnd, Some(base_rgn), true) == 0 {
                 let _ = DeleteObject(base_rgn.into());
-                bail!("设置 WebView2 裁剪区域失败");
+                bail!(
+                    "{}",
+                    t(
+                        "Failed to set WebView2 clip region",
+                        "设置 WebView2 裁剪区域失败"
+                    )
+                );
             }
         }
     }
@@ -494,11 +514,21 @@ pub(super) struct PhysicalRect {
 pub(super) type ClipRect = [i32; 4];
 
 pub(super) fn parent_hwnd_from_window(window: &Window) -> Result<HWND> {
-    let handle =
-        HasWindowHandle::window_handle(window).map_err(|err| anyhow!("无法获取窗口句柄：{err}"))?;
+    let handle = HasWindowHandle::window_handle(window).map_err(|err| {
+        anyhow!(
+            "{}",
+            tf!("Failed to get window handle: {err}", "无法获取窗口句柄：{err}")
+        )
+    })?;
     match handle.as_raw() {
         RawWindowHandle::Win32(raw) => Ok(HWND(raw.hwnd.get() as *mut core::ffi::c_void)),
-        _ => bail!("当前窗口不是 Windows 原生窗口"),
+        _ => bail!(
+            "{}",
+            t(
+                "Current window is not a native Windows window",
+                "当前窗口不是 Windows 原生窗口"
+            )
+        ),
     }
 }
 
@@ -521,7 +551,8 @@ pub(super) fn create_environment_async(
 > {
     let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
     std::fs::create_dir_all(user_data_dir).with_context(|| {
-        format!(
+        tf!(
+            "Failed to create browser profile directory: {}",
             "无法创建浏览器配置目录：{}",
             dunce::simplified(user_data_dir).display()
         )
@@ -533,24 +564,22 @@ pub(super) fn create_environment_async(
 
     unsafe {
         options.set_additional_browser_arguments(DEFAULT_BROWSER_ARGS.to_owned());
-        let lcid = GetUserDefaultUILanguage();
-        let mut lang = [0u16; MAX_LOCALE_NAME];
-        let len = LCIDToLocaleName(lcid as u32, Some(&mut lang), LOCALE_ALLOW_NEUTRAL_NAMES);
-        if len > 1 {
-            let locale = String::from_utf16_lossy(&lang[..(len as usize - 1)]);
-            if !locale.trim().is_empty() {
-                options.set_language(locale);
-            }
-        }
+        options.set_language(current_language().webview_locale().to_owned());
         options.set_scroll_bar_style(COREWEBVIEW2_SCROLLBAR_STYLE_FLUENT_OVERLAY);
 
         let env_options: ICoreWebView2EnvironmentOptions = options.into();
         let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
             move |error_code, environment| {
                 let result = (|| {
-                    error_code.map_err(|err| format!("WebView2 环境初始化失败：{err}"))?;
+                    error_code.map_err(|err| {
+                        tf!(
+                            "WebView2 environment initialization failed: {err}",
+                            "WebView2 环境初始化失败：{err}"
+                        )
+                    })?;
                     let env = environment.ok_or_else(|| {
-                        format!(
+                        tf!(
+                            "WebView2 environment handle is null ({})",
                             "WebView2 环境句柄为空（{}）",
                             windows::core::Error::from(E_POINTER)
                         )
@@ -565,9 +594,21 @@ pub(super) fn create_environment_async(
         CreateCoreWebView2EnvironmentWithOptions(PCWSTR::null(), &data_dir, &env_options, &handler)
             .map_err(|err| {
                 if webview2_runtime_version().is_none() {
-                    anyhow!("未检测到 Microsoft Edge WebView2 运行时，请先安装后重试（{err}）")
+                    anyhow!(
+                        "{}",
+                        tf!(
+                            "Microsoft Edge WebView2 Runtime not detected. Please install it and try again ({err})",
+                            "未检测到 Microsoft Edge WebView2 运行时，请先安装后重试（{err}）"
+                        )
+                    )
                 } else {
-                    anyhow!("启动 WebView2 运行时失败：{err}")
+                    anyhow!(
+                        "{}",
+                        tf!(
+                            "Failed to start WebView2 Runtime: {err}",
+                            "启动 WebView2 运行时失败：{err}"
+                        )
+                    )
                 }
             })?;
     }
@@ -603,8 +644,15 @@ pub(super) fn create_webview_async(
             let host = HWND(host_hwnd_raw as *mut core::ffi::c_void);
             let parent = HWND(parent_hwnd_raw as *mut core::ffi::c_void);
             let result = (|| {
-                error_code.map_err(|err| format!("创建 WebView2 控制器失败：{err}"))?;
-                let controller = controller.ok_or_else(|| "WebView2 控制器为空".to_owned())?;
+                error_code.map_err(|err| {
+                    tf!(
+                        "Failed to create WebView2 controller: {err}",
+                        "创建 WebView2 控制器失败：{err}"
+                    )
+                })?;
+                let controller = controller.ok_or_else(|| {
+                    t("WebView2 controller is null", "WebView2 控制器为空").to_owned()
+                })?;
                 NativeWebView::finish_init(
                     params.tab_id,
                     parent,
@@ -633,7 +681,10 @@ pub(super) fn create_webview_async(
             Ok(env10) => {
                 let opts = env10
                     .CreateCoreWebView2ControllerOptions()
-                    .context("创建 WebView2 控制器选项失败")?;
+                    .context(t(
+                        "Failed to create WebView2 controller options",
+                        "创建 WebView2 控制器选项失败",
+                    ))?;
                 if let Ok(opts3) = opts.cast::<ICoreWebView2ControllerOptions3>() {
                     let (r, g, b, _) = params.bg_rgba;
                     let _ = opts3.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR {
@@ -645,11 +696,17 @@ pub(super) fn create_webview_async(
                 }
                 env10
                     .CreateCoreWebView2ControllerWithOptions(host_hwnd, &opts, &handler)
-                    .context("发起 WebView2 控制器创建失败")
+                    .context(t(
+                        "Failed to initiate WebView2 controller creation",
+                        "发起 WebView2 控制器创建失败",
+                    ))
             }
             Err(_) => env
                 .CreateCoreWebView2Controller(host_hwnd, &handler)
-                .context("发起 WebView2 控制器创建失败"),
+                .context(t(
+                    "Failed to initiate WebView2 controller creation",
+                    "发起 WebView2 控制器创建失败",
+                )),
         }
     };
 
@@ -691,7 +748,8 @@ impl NativeWebView {
         initial_zoom: f64,
         event_tx: async_channel::Sender<NativeBrowserEvent>,
     ) -> Result<Self> {
-        let webview = unsafe { controller.CoreWebView2() }.context("获取 CoreWebView2 失败")?;
+        let webview = unsafe { controller.CoreWebView2() }
+            .context(t("Failed to get CoreWebView2", "获取 CoreWebView2 失败"))?;
 
         let nav_guard = Rc::new(NavigationGuard::default());
 
@@ -766,7 +824,8 @@ impl NativeWebView {
             .map_err(|reason| anyhow!("{reason}"))?;
         *self.nav_guard.pending_host_url.borrow_mut() = Some(super::canonical_url_key(url));
         let target = HSTRING::from(url);
-        let result = unsafe { self.webview.Navigate(&target) }.context("导航失败");
+        let result = unsafe { self.webview.Navigate(&target) }
+            .context(t("Navigation failed", "导航失败"));
         if result.is_err() {
             *self.nav_guard.pending_host_url.borrow_mut() = None;
         }
@@ -778,7 +837,8 @@ impl NativeWebView {
             return Ok(());
         }
         self.nav_guard.pending_host_history.set(true);
-        let result = unsafe { self.webview.Reload() }.context("刷新页面失败");
+        let result = unsafe { self.webview.Reload() }
+            .context(t("Failed to reload page", "刷新页面失败"));
         if result.is_err() {
             self.nav_guard.pending_host_history.set(false);
         }
@@ -789,7 +849,7 @@ impl NativeWebView {
         if self.closed.get() {
             return Ok(());
         }
-        unsafe { self.webview.Stop() }.context("停止加载失败")
+        unsafe { self.webview.Stop() }.context(t("Failed to stop loading", "停止加载失败"))
     }
 
     pub(super) fn go_back(&self) -> Result<()> {
@@ -800,7 +860,7 @@ impl NativeWebView {
             return Ok(());
         }
         self.nav_guard.pending_host_history.set(true);
-        let result = unsafe { self.webview.GoBack() }.context("后退失败");
+        let result = unsafe { self.webview.GoBack() }.context(t("Failed to go back", "后退失败"));
         if result.is_err() {
             self.nav_guard.pending_host_history.set(false);
         }
@@ -815,7 +875,8 @@ impl NativeWebView {
             return Ok(());
         }
         self.nav_guard.pending_host_history.set(true);
-        let result = unsafe { self.webview.GoForward() }.context("前进失败");
+        let result =
+            unsafe { self.webview.GoForward() }.context(t("Failed to go forward", "前进失败"));
         if result.is_err() {
             self.nav_guard.pending_host_history.set(false);
         }
@@ -844,19 +905,31 @@ impl NativeWebView {
         &self,
     ) -> Result<async_channel::Receiver<std::result::Result<Vec<u8>, String>>> {
         if self.closed.get() {
-            bail!("浏览器视图已关闭");
+            bail!("{}", t("Browser view is closed", "浏览器视图已关闭"));
         }
-        let stream =
-            unsafe { SHCreateMemStream(None) }.ok_or_else(|| anyhow!("无法创建截图内存流"))?;
+        let stream = unsafe { SHCreateMemStream(None) }.ok_or_else(|| {
+            anyhow!(
+                "{}",
+                t("Failed to create screenshot memory stream", "无法创建截图内存流")
+            )
+        })?;
         let (tx, rx) = async_channel::bounded(1);
         let stream_for_cb = stream.clone();
         let handler = CapturePreviewCompletedHandler::create(Box::new(move |error_code| {
             let result = (|| {
-                error_code.map_err(|err| format!("截取网页预览失败：{err}"))?;
+                error_code.map_err(|err| {
+                    tf!(
+                        "Failed to capture webpage preview: {err}",
+                        "截取网页预览失败：{err}"
+                    )
+                })?;
                 unsafe {
-                    stream_for_cb
-                        .Seek(0, STREAM_SEEK_SET, None)
-                        .map_err(|err| format!("定位截图流失败：{err}"))?;
+                    stream_for_cb.Seek(0, STREAM_SEEK_SET, None).map_err(|err| {
+                        tf!(
+                            "Failed to seek screenshot stream: {err}",
+                            "定位截图流失败：{err}"
+                        )
+                    })?;
                     let mut out = Vec::new();
                     let mut buf = [0u8; 64 * 1024];
                     loop {
@@ -867,7 +940,10 @@ impl NativeWebView {
                             Some(&mut read),
                         );
                         if hr.is_err() {
-                            return Err(format!("读取截图流失败：{hr:?}"));
+                            return Err(tf!(
+                                "Failed to read screenshot stream: {hr:?}",
+                                "读取截图流失败：{hr:?}"
+                            ));
                         }
                         if read == 0 {
                             break;
@@ -875,7 +951,9 @@ impl NativeWebView {
                         out.extend_from_slice(&buf[..read as usize]);
                     }
                     if out.is_empty() {
-                        return Err("网页截图内容为空".to_owned());
+                        return Err(
+                            t("Webpage screenshot is empty", "网页截图内容为空").to_owned()
+                        );
                     }
                     Ok(out)
                 }
@@ -890,7 +968,7 @@ impl NativeWebView {
                     &stream,
                     &handler,
                 )
-                .context("发起网页截图失败")?;
+                .context(t("Failed to initiate webpage capture", "发起网页截图失败"))?;
         }
         Ok(rx)
     }
@@ -900,21 +978,21 @@ impl NativeWebView {
         script: &str,
     ) -> Result<async_channel::Receiver<std::result::Result<String, String>>> {
         if self.closed.get() {
-            bail!("浏览器视图已关闭");
+            bail!("{}", t("Browser view is closed", "浏览器视图已关闭"));
         }
         let (tx, rx) = async_channel::bounded(1);
         let code = HSTRING::from(script);
         let handler = ExecuteScriptCompletedHandler::create(Box::new(move |error_code, result| {
-            let out = error_code
-                .map(|()| result)
-                .map_err(|err| format!("执行页面脚本失败：{err}"));
+            let out = error_code.map(|()| result).map_err(|err| {
+                tf!("Failed to execute page script: {err}", "执行页面脚本失败：{err}")
+            });
             let _ = tx.try_send(out);
             Ok(())
         }));
         unsafe {
             self.webview
                 .ExecuteScript(&code, &handler)
-                .context("调用页面脚本失败")?;
+                .context(t("Failed to invoke page script", "调用页面脚本失败"))?;
         }
         Ok(rx)
     }
@@ -923,7 +1001,8 @@ impl NativeWebView {
         if self.closed.get() {
             return Ok(());
         }
-        unsafe { self.controller.SetZoomFactor(zoom.clamp(0.25, 3.0)) }.context("设置缩放失败")
+        unsafe { self.controller.SetZoomFactor(zoom.clamp(0.25, 3.0)) }
+            .context(t("Failed to set zoom", "设置缩放失败"))
     }
 
     pub(super) fn set_theme(&self, dark: bool, bg_rgba: (u8, u8, u8, u8)) {
@@ -940,20 +1019,23 @@ impl NativeWebView {
             return Ok(());
         }
         unsafe {
-            let webview13 = self
-                .webview
-                .cast::<ICoreWebView2_13>()
-                .context("当前 WebView2 版本不支持 Profile API")?;
+            let webview13 = self.webview.cast::<ICoreWebView2_13>().context(t(
+                "Current WebView2 version does not support the Profile API",
+                "当前 WebView2 版本不支持 Profile API",
+            ))?;
             let profile2 = webview13
                 .Profile()
-                .context("获取浏览器 Profile 失败")?
+                .context(t("Failed to get browser Profile", "获取浏览器 Profile 失败"))?
                 .cast::<ICoreWebView2Profile2>()
-                .context("当前 WebView2 版本不支持清空浏览数据")?;
+                .context(t(
+                    "Current WebView2 version does not support clearing browsing data",
+                    "当前 WebView2 版本不支持清空浏览数据",
+                ))?;
             profile2
                 .ClearBrowsingDataAll(&ClearBrowsingDataCompletedHandler::create(Box::new(|_| {
                     Ok(())
                 })))
-                .context("清空浏览数据失败")?;
+                .context(t("Failed to clear browsing data", "清空浏览数据失败"))?;
         }
         Ok(())
     }
@@ -1276,7 +1358,10 @@ unsafe fn attach_events(
                 &mut token,
             )
         }
-        .context("绑定 NavigationStarting 事件失败")?;
+        .context(t(
+            "Failed to bind NavigationStarting event",
+            "绑定 NavigationStarting 事件失败",
+        ))?;
     }
 
     {
@@ -1297,7 +1382,10 @@ unsafe fn attach_events(
                 &mut token,
             )
         }
-        .context("绑定 SourceChanged 事件失败")?;
+        .context(t(
+            "Failed to bind SourceChanged event",
+            "绑定 SourceChanged 事件失败",
+        ))?;
     }
 
     {
@@ -1318,7 +1406,10 @@ unsafe fn attach_events(
                 &mut token,
             )
         }
-        .context("绑定 HistoryChanged 事件失败")?;
+        .context(t(
+            "Failed to bind HistoryChanged event",
+            "绑定 HistoryChanged 事件失败",
+        ))?;
     }
 
     {
@@ -1351,7 +1442,10 @@ unsafe fn attach_events(
                 &mut token,
             )
         }
-        .context("绑定 NavigationCompleted 事件失败")?;
+        .context(t(
+            "Failed to bind NavigationCompleted event",
+            "绑定 NavigationCompleted 事件失败",
+        ))?;
     }
 
     {
@@ -1373,7 +1467,10 @@ unsafe fn attach_events(
                 &mut token,
             )
         }
-        .context("绑定 DocumentTitleChanged 事件失败")?;
+        .context(t(
+            "Failed to bind DocumentTitleChanged event",
+            "绑定 DocumentTitleChanged 事件失败",
+        ))?;
     }
 
     {
@@ -1425,7 +1522,10 @@ unsafe fn attach_events(
                 &mut token,
             )
         }
-        .context("绑定 NewWindowRequested 事件失败")?;
+        .context(t(
+            "Failed to bind NewWindowRequested event",
+            "绑定 NewWindowRequested 事件失败",
+        ))?;
     }
 
     {
@@ -1439,7 +1539,10 @@ unsafe fn attach_events(
                 &mut token,
             )
         }
-        .context("绑定 WindowCloseRequested 事件失败")?;
+        .context(t(
+            "Failed to bind WindowCloseRequested event",
+            "绑定 WindowCloseRequested 事件失败",
+        ))?;
     }
 
     {
@@ -1463,7 +1566,10 @@ unsafe fn attach_events(
                 &mut token,
             )
         }
-        .context("绑定 ProcessFailed 事件失败")?;
+        .context(t(
+            "Failed to bind ProcessFailed event",
+            "绑定 ProcessFailed 事件失败",
+        ))?;
     }
 
     {
@@ -1482,7 +1588,10 @@ unsafe fn attach_events(
                 &mut token,
             )
         }
-        .context("绑定 ZoomFactorChanged 事件失败")?;
+        .context(t(
+            "Failed to bind ZoomFactorChanged event",
+            "绑定 ZoomFactorChanged 事件失败",
+        ))?;
     }
 
     {
@@ -1502,7 +1611,10 @@ unsafe fn attach_events(
                 &mut token,
             )
         }
-        .context("绑定 WebMessageReceived 事件失败")?;
+        .context(t(
+            "Failed to bind WebMessageReceived event",
+            "绑定 WebMessageReceived 事件失败",
+        ))?;
     }
 
     {
@@ -1546,7 +1658,10 @@ unsafe fn attach_events(
                 &mut token,
             )
         }
-        .context("绑定 AcceleratorKeyPressed 事件失败")?;
+        .context(t(
+            "Failed to bind AcceleratorKeyPressed event",
+            "绑定 AcceleratorKeyPressed 事件失败",
+        ))?;
     }
 
     Ok(())
@@ -1631,8 +1746,9 @@ fn ensure_host_class_registered() -> Result<()> {
             }
         }
 
-        let hinstance =
-            unsafe { GetModuleHandleW(None) }.map_err(|err| format!("获取模块句柄失败：{err}"))?;
+        let hinstance = unsafe { GetModuleHandleW(None) }.map_err(|err| {
+            tf!("Failed to get module handle: {err}", "获取模块句柄失败：{err}")
+        })?;
         let class = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
@@ -1652,7 +1768,10 @@ fn ensure_host_class_registered() -> Result<()> {
             let err = windows::core::Error::from_thread();
             // ERROR_CLASS_ALREADY_EXISTS (1410)
             if err.code().0 != 0x8007_0582u32 as i32 {
-                return Err(format!("注册 WebView2 容器窗口类失败：{err}"));
+                return Err(tf!(
+                    "Failed to register WebView2 host window class: {err}",
+                    "注册 WebView2 容器窗口类失败：{err}"
+                ));
             }
         }
         Ok(())
@@ -1667,7 +1786,8 @@ fn ensure_host_class_registered() -> Result<()> {
 /// owner's DirectComposition tree while staying paired in Z-order and hidden from the taskbar.
 fn create_host_hwnd(owner: HWND) -> Result<HWND> {
     ensure_host_class_registered()?;
-    let hinstance = unsafe { GetModuleHandleW(None) }.context("获取模块句柄失败")?;
+    let hinstance = unsafe { GetModuleHandleW(None) }
+        .context(t("Failed to get module handle", "获取模块句柄失败"))?;
     let hwnd = unsafe {
         CreateWindowExW(
             WS_EX_TOOLWINDOW,
@@ -1684,7 +1804,10 @@ fn create_host_hwnd(owner: HWND) -> Result<HWND> {
             None,
         )
     }
-    .context("创建 WebView2 宿主窗口失败")?;
+    .context(t(
+        "Failed to create WebView2 host window",
+        "创建 WebView2 宿主窗口失败",
+    ))?;
     Ok(hwnd)
 }
 

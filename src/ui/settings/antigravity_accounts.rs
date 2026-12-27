@@ -3,6 +3,10 @@ use crate::antigravity_accounts::{self, AccountPool, AntigravityAccount};
 use crate::providers::{self, Status};
 use gpui::component::spinner::Spinner;
 use std::time::Instant;
+use yi_session::{
+    i18n::{is_zh, t},
+    tf,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum AntigravityAccountOp {
@@ -13,8 +17,14 @@ pub(super) enum AntigravityAccountOp {
 impl AntigravityAccountOp {
     fn label(self) -> &'static str {
         match self {
-            Self::Adding => "等待新账号完成浏览器登录…",
-            Self::Switching(_) => "正在切换 Antigravity 账号…",
+            Self::Adding => t(
+                "Waiting for browser sign-in to complete…",
+                "等待新账号完成浏览器登录…",
+            ),
+            Self::Switching(_) => t(
+                "Switching Antigravity account…",
+                "正在切换 Antigravity 账号…",
+            ),
         }
     }
 }
@@ -37,7 +47,10 @@ impl AntigravityAccountsState {
             },
             Err(error) => Self {
                 loaded: true,
-                feedback: Some(Err(format!("读取账号列表失败 · {error:#}"))),
+                feedback: Some(Err(tf!(
+                    "Failed to load account list · {error:#}",
+                    "读取账号列表失败 · {error:#}"
+                ))),
                 ..Self::default()
             },
         }
@@ -77,8 +90,8 @@ fn format_account_quota_summary(
             };
             group_min = Some(group_min.map_or(remaining, |prev| prev.min(remaining)));
             let short_win = match window.label.as_str() {
-                "5 小时" => "5h",
-                "每周" => "周",
+                "5 小时" | "5 hours" | "5h" => "5h",
+                "每周" | "Weekly" | "weekly" => t("wk", "周"),
                 other => other,
             };
             let pct = if remaining > 0. && remaining < 1. {
@@ -109,8 +122,10 @@ impl Workspace {
                 self.settings.antigravity_accounts.loaded = true;
             }
             Err(error) => {
-                self.settings.antigravity_accounts.feedback =
-                    Some(Err(format!("读取账号列表失败 · {error:#}")));
+                self.settings.antigravity_accounts.feedback = Some(Err(tf!(
+                    "Failed to load account list · {error:#}",
+                    "读取账号列表失败 · {error:#}"
+                )));
                 self.settings.antigravity_accounts.loaded = true;
             }
         }
@@ -162,9 +177,11 @@ impl Workspace {
             .chats
             .provider_busy(&self.view.library, Agent::AntigravityChat)
         {
-            self.settings.antigravity_accounts.feedback = Some(Err(
-                "有 Antigravity 会话正在运行，请等待本轮结束后再添加账号。".into(),
-            ));
+            self.settings.antigravity_accounts.feedback = Some(Err(t(
+                "An Antigravity session is currently running. Please wait for the current turn to finish before adding an account.",
+                "有 Antigravity 会话正在运行，请等待本轮结束后再添加账号。",
+            )
+            .into()));
             cx.notify();
             return;
         }
@@ -189,12 +206,19 @@ impl Workspace {
                     Ok(outcome) => {
                         s.settings.antigravity_accounts.pool = outcome.pool;
                         s.settings.antigravity_accounts.loaded = true;
-                        let verb = if outcome.updated_existing {
-                            "已更新并切换至账号"
+                        let msg = if outcome.updated_existing {
+                            tf!(
+                                "Updated and switched to account {}",
+                                "已更新并切换至账号 {}",
+                                outcome.email
+                            )
                         } else {
-                            "已添加并切换至账号"
+                            tf!(
+                                "Added and switched to account {}",
+                                "已添加并切换至账号 {}",
+                                outcome.email
+                            )
                         };
-                        let msg = format!("{verb} {}", outcome.email);
                         s.settings.antigravity_accounts.feedback = Some(Ok(msg.clone()));
                         s.apply_antigravity_account_status(outcome.status, cx);
                         s.push_notice(
@@ -204,7 +228,10 @@ impl Workspace {
                         );
                     }
                     Err(error) => {
-                        let msg = format!("添加账号失败 · {error:#}");
+                        let msg = tf!(
+                            "Failed to add account · {error:#}",
+                            "添加账号失败 · {error:#}"
+                        );
                         s.settings.antigravity_accounts.feedback = Some(Err(msg.clone()));
                         s.push_notice(
                             notices::NoticeLevel::Error,
@@ -228,7 +255,11 @@ impl Workspace {
             .chats
             .provider_busy(&self.view.library, Agent::AntigravityChat)
         {
-            let msg = "有 Antigravity 会话正在运行，请等待本轮结束后再切换账号。".to_owned();
+            let msg = t(
+                "An Antigravity session is currently running. Please wait for the current turn to finish before switching accounts.",
+                "有 Antigravity 会话正在运行，请等待本轮结束后再切换账号。",
+            )
+            .to_owned();
             self.settings.antigravity_accounts.feedback = Some(Err(msg.clone()));
             self.push_notice(notices::NoticeLevel::Warning, msg, cx);
             cx.notify();
@@ -261,7 +292,11 @@ impl Workspace {
                     Ok(outcome) => {
                         s.settings.antigravity_accounts.pool = outcome.pool;
                         s.settings.antigravity_accounts.loaded = true;
-                        let msg = format!("已切换至账号 {}", outcome.email);
+                        let msg = tf!(
+                            "Switched to account {}",
+                            "已切换至账号 {}",
+                            outcome.email
+                        );
                         s.settings.antigravity_accounts.feedback = Some(Ok(msg.clone()));
                         s.apply_antigravity_account_status(outcome.status, cx);
                         s.push_notice(
@@ -272,7 +307,10 @@ impl Workspace {
                     }
                     Err(error) => {
                         s.reload_antigravity_accounts();
-                        let msg = format!("切换账号失败 · {error:#}");
+                        let msg = tf!(
+                            "Failed to switch account · {error:#}",
+                            "切换账号失败 · {error:#}"
+                        );
                         s.settings.antigravity_accounts.feedback = Some(Err(msg.clone()));
                         s.push_notice(
                             notices::NoticeLevel::Error,
@@ -320,17 +358,21 @@ impl Workspace {
         };
         let is_active = self.settings.antigravity_accounts.pool.active_id == Some(account_id);
         let detail = if is_active {
-            format!(
+            tf!(
+                "Remove {email} from the account list and delete the saved credential copy in the workbench (will not revoke your active AGY sign-in session).",
                 "将从账号列表移除 {email} 并删除工作台保存的凭据副本（不会吊销当前正在使用的 AGY 登录态）。"
             )
         } else {
-            format!("将从账号列表移除 {email} 并删除工作台保存的凭据副本，之后可随时重新登录添加。")
+            tf!(
+                "Remove {email} from the account list and delete the saved credential copy in the workbench. You can sign in again anytime.",
+                "将从账号列表移除 {email} 并删除工作台保存的凭据副本，之后可随时重新登录添加。"
+            )
         };
         let answer = w.prompt(
             PromptLevel::Warning,
-            "移除 Antigravity 账号？",
+            t("Remove Antigravity account?", "移除 Antigravity 账号？"),
             Some(&detail),
-            &["取消", "移除"],
+            &[t("Cancel", "取消"), t("Remove", "移除")],
             cx,
         );
         cx.spawn(async move |this, cx| {
@@ -362,7 +404,7 @@ impl Workspace {
                 match result {
                     Ok(pool) => {
                         s.settings.antigravity_accounts.pool = pool;
-                        let msg = format!("已移除账号 {email}");
+                        let msg = tf!("Removed account {email}", "已移除账号 {email}");
                         s.settings.antigravity_accounts.feedback = Some(Ok(msg.clone()));
                         s.push_notice(
                             notices::NoticeLevel::Success,
@@ -371,7 +413,10 @@ impl Workspace {
                         );
                     }
                     Err(error) => {
-                        let msg = format!("移除账号失败 · {error:#}");
+                        let msg = tf!(
+                            "Failed to remove account · {error:#}",
+                            "移除账号失败 · {error:#}"
+                        );
                         s.settings.antigravity_accounts.feedback = Some(Err(msg));
                     }
                 }
@@ -412,8 +457,15 @@ impl Workspace {
                                 row()
                                     .items_center()
                                     .gap_2()
-                                    .child(heading("多账号切换").text_base())
+                                    .child(heading(t("Multi-Account Switching", "多账号切换")).text_base())
                                     .when(!pool.accounts.is_empty(), |r| {
+                                        let count_label = if is_zh() {
+                                            format!("{} 个账号", pool.accounts.len())
+                                        } else if pool.accounts.len() == 1 {
+                                            "1 account".to_owned()
+                                        } else {
+                                            format!("{} accounts", pool.accounts.len())
+                                        };
                                         r.child(
                                             div()
                                                 .text_xs()
@@ -422,11 +474,20 @@ impl Workspace {
                                                 .rounded(px(6.))
                                                 .px_2()
                                                 .py_0p5()
-                                                .child(format!("{} 个账号", pool.accounts.len())),
+                                                .child(count_label),
                                         )
                                     }),
                             )
-                            .child(hint("隔离保存多个登录态，按需切换", cx).text_xs()),
+                            .child(
+                                hint(
+                                    t(
+                                        "Store multiple isolated sign-in sessions and switch on demand",
+                                        "隔离保存多个登录态，按需切换",
+                                    ),
+                                    cx,
+                                )
+                                .text_xs(),
+                            ),
                     )
                     .child(
                         Button::new("agy-add-account")
@@ -434,10 +495,13 @@ impl Workspace {
                             .primary()
                             .rounded(px(8.))
                             .icon(gpui::assets::IconName::Plus)
-                            .label("添加账号")
+                            .label(t("Add Account", "添加账号"))
                             .loading(state.busy == Some(AntigravityAccountOp::Adding))
                             .disabled(busy)
-                            .tooltip("保留当前账号并在浏览器中登录新的 Google 账号")
+                            .tooltip(t(
+                                "Keep the current account and sign in to a new Google account in the browser",
+                                "保留当前账号并在浏览器中登录新的 Google 账号",
+                            ))
                             .on_click(cx.listener(|s, _, _, cx| {
                                 s.add_antigravity_account(cx);
                             })),
@@ -465,7 +529,16 @@ impl Workspace {
                     .bg(surfaces.content)
                     .border_1()
                     .border_color(surfaces.line)
-                    .child(hint("暂无已保存账号，点击右上角添加", cx).text_xs())
+                    .child(
+                        hint(
+                            t(
+                                "No saved accounts yet. Click Add Account in the top right.",
+                                "暂无已保存账号，点击右上角添加",
+                            ),
+                            cx,
+                        )
+                        .text_xs(),
+                    )
             } else {
                 col()
                     .w_full()
@@ -477,7 +550,8 @@ impl Workspace {
                         let acc_id = acc.id;
                         let quota_parts = format_account_quota_summary(acc, now);
                         let updated_hint = acc.quota_updated_at.map(|time| {
-                            format!(
+                            tf!(
+                                "Last recorded {}",
                                 "上次记录 {}",
                                 super::providers::format_relative_updated_public(time, now)
                             )
@@ -548,7 +622,7 @@ impl Workspace {
                                                         .rounded(px(5.))
                                                         .px_1p5()
                                                         .py(px(1.))
-                                                        .child("当前使用"),
+                                                        .child(t("Active", "当前使用")),
                                                 )
                                             }),
                                     )
@@ -563,8 +637,14 @@ impl Workspace {
                                     .when(acc.last_error.is_none(), |c| {
                                         if quota_parts.is_empty() {
                                             c.child(
-                                                hint("切换至该账号后将自动显示实时额度", cx)
-                                                    .text_xs(),
+                                                hint(
+                                                    t(
+                                                        "Switch to this account to show live quota automatically",
+                                                        "切换至该账号后将自动显示实时额度",
+                                                    ),
+                                                    cx,
+                                                )
+                                                .text_xs(),
                                             )
                                         } else {
                                             c.child(
@@ -614,7 +694,7 @@ impl Workspace {
                                                 .xsmall()
                                                 .outline()
                                                 .rounded(px(7.))
-                                                .label("切换")
+                                                .label(t("Switch", "切换"))
                                                 .loading(is_switching_this)
                                                 .disabled(busy)
                                                 .on_click(cx.listener(move |s, _, _, cx| {
@@ -630,8 +710,12 @@ impl Workspace {
                                             .rounded(px(7.))
                                             .icon(gpui::assets::IconName::Trash)
                                             .disabled(busy)
-                                            .tooltip("从账号列表移除")
-                                            .accessibility_label(format!("移除 {}", acc.email))
+                                            .tooltip(t("Remove from account list", "从账号列表移除"))
+                                            .accessibility_label(tf!(
+                                                "Remove {}",
+                                                "移除 {}",
+                                                acc.email
+                                            ))
                                             .on_click(cx.listener(move |s, _, w, cx| {
                                                 s.confirm_remove_antigravity_account(acc_id, w, cx);
                                             })),
@@ -671,7 +755,17 @@ impl Workspace {
                 .items_center()
                 .gap_2()
                 .pt_0p5()
-                .child(hint(format!("已保存 {} 个账号", accounts.len()), cx).text_xs())
+                .child(
+                    hint(
+                        tf!(
+                            "{} saved accounts",
+                            "已保存 {} 个账号",
+                            accounts.len()
+                        ),
+                        cx,
+                    )
+                    .text_xs(),
+                )
                 .child(
                     row()
                         .gap_1()
@@ -682,7 +776,7 @@ impl Workspace {
                                 .outline()
                                 .rounded(px(7.))
                                 .dropdown_caret(true)
-                                .label("切换账号")
+                                .label(t("Switch Account", "切换账号"))
                                 .disabled(busy)
                                 .dropdown_menu_with_anchor(
                                     Anchor::TopRight,
@@ -709,7 +803,12 @@ impl Workspace {
                                 ),
                         )
                         .when(state.is_busy(), |r| {
-                            r.child(div().text_xs().text_color(surfaces.mut_fg).child("切换中…"))
+                            r.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(surfaces.mut_fg)
+                                    .child(t("Switching…", "切换中…")),
+                            )
                         }),
                 ),
         )

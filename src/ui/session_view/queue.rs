@@ -5,11 +5,16 @@ impl SessionView {
         let snapshot = &self.snapshot;
         let header = row()
             .justify_between()
-            .child(format!("待发 · {}", snapshot.queue.len()))
+            .child(tf!("Queued · {}", "待发 · {}", snapshot.queue.len()))
             .when(!snapshot.running(), |d| {
                 d.child(
-                    self.action("resume", "恢复队列", |id| Session::Resume { id }, cx)
-                        .ghost(),
+                    self.action(
+                        "resume",
+                        t("Resume queue", "恢复队列"),
+                        |id| Session::Resume { id },
+                        cx,
+                    )
+                    .ghost(),
                 )
             });
         col()
@@ -31,7 +36,7 @@ impl SessionView {
                     .filter(|_| editable && snapshot.can_steer);
                 let remove = self.action(
                     message,
-                    "移除",
+                    t("Remove", "移除"),
                     move |id| Session::Dequeue { id, message },
                     cx,
                 );
@@ -45,10 +50,14 @@ impl SessionView {
                             .min_w_0()
                             .text_color(surfaces.soft)
                             .when(item.notification, |d| {
-                                d.child(div().text_xs().child("协作结果"))
+                                d.child(div().text_xs().child(t("Collaboration result", "协作结果")))
                             })
                             .when(count > 0, |d| {
-                                d.child(div().text_xs().child(format!("附件 × {count}")))
+                                d.child(
+                                    div()
+                                        .text_xs()
+                                        .child(tf!("Attachments × {count}", "附件 × {count}")),
+                                )
                             })
                             .child(item.text.clone()),
                     )
@@ -56,19 +65,23 @@ impl SessionView {
                         d.child(
                             self.action(
                                 SharedString::from(format!("queue-front-{message}")),
-                                "移到队首",
+                                t("Move to front", "移到队首"),
                                 move |id| Session::MoveToFront { id, message },
                                 cx,
                             )
                             .ghost()
-                            .accessibility_label(format!("移到队首 · 第 {} 条", index + 1)),
+                            .accessibility_label(tf!(
+                                "Move to front · #{}",
+                                "移到队首 · 第 {} 条",
+                                index + 1
+                            )),
                         )
                     })
                     .when_some(turn, |d, turn| {
                         d.child(
                             self.action(
                                 SharedString::from(format!("queue-steer-{message}")),
-                                "插入当前轮",
+                                t("Steer into current turn", "插入当前轮"),
                                 move |id| Session::Steer {
                                     id,
                                     message,
@@ -77,7 +90,11 @@ impl SessionView {
                                 cx,
                             )
                             .ghost()
-                            .accessibility_label(format!("插入当前轮 · 第 {} 条", index + 1)),
+                            .accessibility_label(tf!(
+                                "Steer into current turn · #{}",
+                                "插入当前轮 · 第 {} 条",
+                                index + 1
+                            )),
                         )
                     })
                     .child(remove.ghost())

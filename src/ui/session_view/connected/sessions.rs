@@ -10,9 +10,9 @@ enum ManagementAction {
 impl ManagementAction {
     fn label(self) -> &'static str {
         match self {
-            Self::Archive => "归档会话",
-            Self::Restore => "恢复会话",
-            Self::Delete => "删除会话",
+            Self::Archive => t("Archive session", "归档会话"),
+            Self::Restore => t("Restore session", "恢复会话"),
+            Self::Delete => t("Delete session", "删除会话"),
         }
     }
 
@@ -42,7 +42,11 @@ impl ManagementAction {
         } else {
             receipt["applied"] == true
         };
-        anyhow::ensure!(applied, "宿主未确认{}", self.label());
+        anyhow::ensure!(
+            applied,
+            "{}",
+            tf!("Host did not confirm {}", "宿主未确认{}", self.label())
+        );
         Ok(receipt["warning"].as_str().map(str::to_owned))
     }
 }
@@ -77,7 +81,13 @@ impl ConnectedWorkspace {
                     .as_ref()
                     .is_some_and(|input| !input.read(cx).value().trim().is_empty())
             {
-                self.error = Some("无法归档，有未发送的草稿或附件".into());
+                self.error = Some(
+                    t(
+                        "Cannot archive while there is an unsent draft or attachment",
+                        "无法归档，有未发送的草稿或附件",
+                    )
+                    .into(),
+                );
                 cx.notify();
                 return;
             }
@@ -118,7 +128,11 @@ impl ConnectedWorkspace {
                         workspace.warning = warning;
                     }
                     Err(error) => {
-                        workspace.error = Some(format!("{}失败：{error:#}", action.label()));
+                        workspace.error = Some(tf!(
+                            "{} failed: {error:#}",
+                            "{}失败：{error:#}",
+                            action.label()
+                        ));
                     }
                 }
                 workspace.refresh(window, cx);
@@ -140,9 +154,12 @@ impl ConnectedWorkspace {
         }
         let answer = window.prompt(
             PromptLevel::Warning,
-            &format!("删除会话「{name}」？"),
-            Some("将删除会话记录和该会话的草稿，并结束关联进程。"),
-            &["取消", "确认删除"],
+            &tf!("Delete session \"{name}\"?", "删除会话「{name}」？"),
+            Some(t(
+                "This will delete the session history and draft, and terminate any associated process.",
+                "将删除会话记录和该会话的草稿，并结束关联进程。",
+            )),
+            &[t("Cancel", "取消"), t("Delete", "确认删除")],
             cx,
         );
         cx.spawn_in(window, async move |this, cx| {
@@ -172,12 +189,12 @@ impl ConnectedWorkspace {
         let toolbar = row().px_3().pb_2().gap_1();
         if self.show_archived {
             toolbar
-                .child(toggle.icon(Asset::ArrowLeft).label("返回会话"))
-                .child(div().text_sm().child("已归档"))
+                .child(toggle.icon(Asset::ArrowLeft).label(t("Back to Sessions", "返回会话")))
+                .child(div().text_sm().child(t("Archived", "已归档")))
         } else {
             toolbar
                 .child(self.new_session_button(cx))
-                .child(toggle.icon(Asset::Archive).label("已归档"))
+                .child(toggle.icon(Asset::Archive).label(t("Archived", "已归档")))
         }
     }
 
@@ -189,9 +206,9 @@ impl ConnectedWorkspace {
                 .px_3()
                 .child(hint(
                     if self.refresh_task.is_some() {
-                        "正在读取归档…"
+                        t("Loading archived sessions…", "正在读取归档…")
                     } else {
-                        "暂无已归档会话"
+                        t("No archived sessions", "暂无已归档会话")
                     },
                     cx,
                 ))
@@ -228,7 +245,11 @@ impl ConnectedWorkspace {
         let unread = snapshot.map_or(item.unread, |snapshot| snapshot.unread);
         let name = snapshot.map_or(&item.name, |snapshot| &snapshot.name);
         let details = if archived && item.helper_for.is_some() {
-            "恢复后转为普通会话".to_owned()
+            t(
+                "Will become a regular session when restored",
+                "恢复后转为普通会话",
+            )
+            .to_owned()
         } else {
             item.agent.clone()
         };
@@ -266,7 +287,7 @@ impl ConnectedWorkspace {
                         .id(SharedString::from(id.clone()))
                         .role(Role::Button)
                         .aria_label(name.clone())
-                        .when(unread, |entry| entry.aria_description("未读"))
+                        .when(unread, |entry| entry.aria_description(t("Unread", "未读")))
                         .cursor_pointer()
                         .on_click(cx.listener(move |workspace, _, window, cx| {
                             if !workspace.loading && !workspace.chat_busy(cx) {
@@ -303,13 +324,13 @@ impl ConnectedWorkspace {
                 }));
             line = line.child(if archived {
                 button
-                    .label("恢复")
-                    .accessibility_label(format!("恢复会话 · {}", item.name))
+                    .label(t("Restore", "恢复"))
+                    .accessibility_label(tf!("Restore session · {}", "恢复会话 · {}", item.name))
             } else {
                 button
                     .icon(Asset::Archive)
-                    .accessibility_label("归档会话")
-                    .tooltip("归档会话")
+                    .accessibility_label(t("Archive session", "归档会话"))
+                    .tooltip(t("Archive session", "归档会话"))
             });
         }
         line
@@ -323,8 +344,8 @@ impl ConnectedWorkspace {
             .small()
             .ghost()
             .icon(Asset::Ellipsis)
-            .accessibility_label(format!("会话管理 · {name}"))
-            .tooltip("会话管理")
+            .accessibility_label(tf!("Manage session · {name}", "会话管理 · {name}"))
+            .tooltip(t("Manage session", "会话管理"))
             .disabled(self.loading || self.chat_busy(cx))
             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
                 let copy = id.clone();
@@ -332,20 +353,22 @@ impl ConnectedWorkspace {
                 let name = name.clone();
                 let weak = weak.clone();
                 menu.item(
-                    PopupMenuItem::new("复制会话 ID")
+                    PopupMenuItem::new(t("Copy Session ID", "复制会话 ID"))
                         .icon(Asset::Copy)
                         .on_click(move |_, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
                         }),
                 )
                 .separator()
-                .item(PopupMenuItem::new("删除会话").icon(Asset::Trash).on_click(
-                    move |_, window, cx| {
-                        let _ = weak.update(cx, |workspace, cx| {
-                            workspace.confirm_delete(delete.clone(), &name, window, cx)
-                        });
-                    },
-                ))
+                .item(
+                    PopupMenuItem::new(t("Delete Session", "删除会话"))
+                        .icon(Asset::Trash)
+                        .on_click(move |_, window, cx| {
+                            let _ = weak.update(cx, |workspace, cx| {
+                                workspace.confirm_delete(delete.clone(), &name, window, cx)
+                            });
+                        }),
+                )
             })
     }
 }

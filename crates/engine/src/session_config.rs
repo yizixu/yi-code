@@ -1,4 +1,5 @@
 use crate::cli::ConfigPair;
+use crate::i18n::t;
 use crate::{
     agent::Agent,
     session_settings as settings,
@@ -290,7 +291,10 @@ impl Config {
         let slot = self.resolve(&pair.key)?;
         let choice = resolve_choice(slot, &pair.value)?;
         if slot.category == SessionConfigOptionCategory::Mode && sender.is_some() {
-            bail!("切换权限模式由用户在应用或普通终端中执行");
+            bail!(t(
+                "Switching permission mode must be performed by the user in the app or a regular terminal",
+                "切换权限模式由用户在应用或普通终端中执行"
+            ));
         }
         Ok((slot.current != choice.value).then(|| Change {
             id: slot.id.clone(),
@@ -344,12 +348,16 @@ impl Config {
             .map(|config| config.id.0.as_ref())
             .collect();
         if available.is_empty() {
-            bail!("当前会话没有可配置的选项");
+            bail!(t(
+                "No configurable options are available for this session",
+                "当前会话没有可配置的选项"
+            ));
         }
-        bail!(
-            "当前会话没有选项 \"{trimmed}\"；可用选项：{}",
-            available.join(", ")
-        );
+        let available = available.join(", ");
+        bail!(crate::tf!(
+            "Option \"{trimmed}\" is not available for this session; available options: {available}",
+            "当前会话没有选项 \"{trimmed}\"；可用选项：{available}"
+        ));
     }
 }
 
@@ -428,19 +436,21 @@ pub fn resolve_choice<'a>(
             return Ok(matched[0]);
         }
         if matched.len() > 1 {
-            bail!(
-                "选项 \"{}\" 的值 \"{trimmed}\" 匹配到多个候选：{}",
-                config.id.0,
-                format_choices(&matched)
-            );
+            let option_id = &config.id.0;
+            let candidates = format_choices(&matched);
+            bail!(crate::tf!(
+                "Value \"{trimmed}\" for option \"{option_id}\" matched multiple candidates: {candidates}",
+                "选项 \"{option_id}\" 的值 \"{trimmed}\" 匹配到多个候选：{candidates}"
+            ));
         }
     }
     let all: Vec<&SessionConfigSelectOption> = config.choices.iter().collect();
-    bail!(
-        "选项 \"{}\" 的值 \"{trimmed}\" 不可用；可选值：{}",
-        config.id.0,
-        format_choices(&all)
-    );
+    let option_id = &config.id.0;
+    let options = format_choices(&all);
+    bail!(crate::tf!(
+        "Value \"{trimmed}\" is not valid for option \"{option_id}\"; valid values: {options}",
+        "选项 \"{option_id}\" 的值 \"{trimmed}\" 不可用；可选值：{options}"
+    ));
 }
 
 pub fn worker_task(

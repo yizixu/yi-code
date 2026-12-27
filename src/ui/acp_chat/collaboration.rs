@@ -108,7 +108,10 @@ impl Workspace {
             self.chats.callback_retry = true;
             self.push_notice(
                 notices::NoticeLevel::Error,
-                format!("保存协作结果失败，稍后重试。{error:#}"),
+                tf!(
+                    "Failed to save collaboration results; retrying shortly. {error:#}",
+                    "保存协作结果失败，稍后重试。{error:#}"
+                ),
                 cx,
             );
             cx.spawn_in(w, async move |this, cx| {

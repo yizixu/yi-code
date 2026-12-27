@@ -2,6 +2,7 @@ use super::WinRtApartment;
 use anyhow::{Context as _, Result, bail, ensure};
 use gpui::RenderImage;
 use image::{Frame, RgbaImage};
+use yi_session::{i18n::t, tf};
 use std::{
     path::Path,
     ptr,
@@ -143,13 +144,23 @@ impl Drop for VideoInner {
 
 pub(super) fn open(path: &Path) -> Result<VideoPreview> {
     let _apartment = WinRtApartment::new()?;
-    let (device, context) = create_d3d11_device().context("无法初始化视频硬件渲染设备")?;
-    let player = MediaPlayer::new().context("无法创建系统媒体播放器")?;
-    player
-        .SetIsVideoFrameServerEnabled(true)
-        .context("无法启用视频帧输出")?;
+    let (device, context) = create_d3d11_device().context(t(
+        "Unable to initialize video hardware renderer",
+        "无法初始化视频硬件渲染设备",
+    ))?;
+    let player = MediaPlayer::new().context(t(
+        "Unable to create system media player",
+        "无法创建系统媒体播放器",
+    ))?;
+    player.SetIsVideoFrameServerEnabled(true).context(t(
+        "Unable to enable video frame output",
+        "无法启用视频帧输出",
+    ))?;
     player.SetAutoPlay(false)?;
-    let session = player.PlaybackSession().context("无法获取媒体播放会话")?;
+    let session = player.PlaybackSession().context(t(
+        "Unable to acquire media playback session",
+        "无法获取媒体播放会话",
+    ))?;
 
     let (wake_tx, wake_rx) = async_channel::bounded(1);
     let shared = Arc::new(VideoShared {
@@ -201,7 +212,11 @@ pub(super) fn open(path: &Path) -> Result<VideoPreview> {
                         state.duration = duration;
                         if width == 0 || height == 0 {
                             state.error = Some(
-                                "此视频不包含可显示的画面轨道，请使用系统默认应用打开。".into(),
+                                t(
+                                    "This video has no displayable video track. Please open it with the default app.",
+                                    "此视频不包含可显示的画面轨道，请使用系统默认应用打开。",
+                                )
+                                .into(),
                             );
                         }
                     }
@@ -282,9 +297,14 @@ pub(super) fn open(path: &Path) -> Result<VideoPreview> {
                     .map(|s| s.to_string())
                     .unwrap_or_default();
                 let message = if detail.trim().is_empty() {
-                    "无法解码此视频格式或编码，请使用系统默认应用打开。".to_owned()
+                    t(
+                        "Unable to decode this video format or codec. Please open it with the default app.",
+                        "无法解码此视频格式或编码，请使用系统默认应用打开。",
+                    )
+                    .to_owned()
                 } else {
-                    format!(
+                    tf!(
+                        "Unable to decode this video ({}). Please open it with the default app.",
                         "无法解码此视频（{}），请使用系统默认应用打开。",
                         detail.trim()
                     )
@@ -339,10 +359,11 @@ pub(super) fn open(path: &Path) -> Result<VideoPreview> {
 
     let win_path = HSTRING::from(dunce::simplified(path).as_os_str());
     let file = StorageFile::GetFileFromPathAsync(&win_path)
-        .context("无法打开视频文件")?
+        .context(t("Unable to open video file", "无法打开视频文件"))?
         .join()
-        .context("无法打开视频文件")?;
-    let source = MediaSource::CreateFromStorageFile(&file).context("无法加载视频媒体源")?;
+        .context(t("Unable to open video file", "无法打开视频文件"))?;
+    let source = MediaSource::CreateFromStorageFile(&file)
+        .context(t("Unable to load video media source", "无法加载视频媒体源"))?;
     let playback_source: IMediaPlaybackSource = source.cast()?;
     inner.player.SetSource(&playback_source)?;
     let _ = inner.player.Pause();
@@ -366,7 +387,14 @@ pub(super) fn open(path: &Path) -> Result<VideoPreview> {
     if let Some(error) = guard.error.clone() {
         bail!("{error}");
     }
-    ensure!(guard.opened, "加载视频超时，请使用系统默认应用打开。");
+    ensure!(
+        guard.opened,
+        "{}",
+        t(
+            "Timed out loading video. Please open it with the default app.",
+            "加载视频超时，请使用系统默认应用打开。",
+        )
+    );
 
     // Briefly wait for the initial poster frame so the user doesn't see a blank box.
     let frame_deadline = Instant::now() + FIRST_FRAME_TIMEOUT;
@@ -594,8 +622,14 @@ impl VideoSurface {
             self.device
                 .CreateTexture2D(&staging_desc, None, Some(&mut staging_tex))?;
         }
-        let render_tex = render_tex.context("创建视频渲染纹理失败")?;
-        let staging_tex = staging_tex.context("创建视频读取纹理失败")?;
+        let render_tex = render_tex.context(t(
+            "Failed to create video render texture",
+            "创建视频渲染纹理失败",
+        ))?;
+        let staging_tex = staging_tex.context(t(
+            "Failed to create video staging texture",
+            "创建视频读取纹理失败",
+        ))?;
         let dxgi_surface: IDXGISurface = render_tex.cast()?;
         let inspectable = unsafe { CreateDirect3D11SurfaceFromDXGISurface(&dxgi_surface)? };
         let winrt_surface: IDirect3DSurface = inspectable.cast()?;
@@ -609,12 +643,25 @@ impl VideoSurface {
     }
 
     fn capture_frame(&self, player: &MediaPlayer) -> Result<Arc<RenderImage>> {
-        let surface = self.winrt_surface.as_ref().context("视频纹理尚未就绪")?;
-        let render_tex = self.render_tex.as_ref().context("视频纹理尚未就绪")?;
-        let staging_tex = self.staging_tex.as_ref().context("视频读取纹理尚未就绪")?;
+        let surface = self
+            .winrt_surface
+            .as_ref()
+            .context(t("Video texture is not ready", "视频纹理尚未就绪"))?;
+        let render_tex = self
+            .render_tex
+            .as_ref()
+            .context(t("Video texture is not ready", "视频纹理尚未就绪"))?;
+        let staging_tex = self.staging_tex.as_ref().context(t(
+            "Video staging texture is not ready",
+            "视频读取纹理尚未就绪",
+        ))?;
         let width = self.width;
         let height = self.height;
-        ensure!(width > 0 && height > 0, "视频尺寸无效");
+        ensure!(
+            width > 0 && height > 0,
+            "{}",
+            t("Invalid video dimensions", "视频尺寸无效")
+        );
 
         player.CopyFrameToVideoSurface(surface)?;
         unsafe {
@@ -638,7 +685,8 @@ impl VideoSurface {
             for pixel in bgra.as_chunks_mut::<4>().0 {
                 pixel[3] = 255;
             }
-            let buffer = RgbaImage::from_raw(width, height, bgra).context("视频帧图像无效")?;
+            let buffer = RgbaImage::from_raw(width, height, bgra)
+                .context(t("Invalid video frame image", "视频帧图像无效"))?;
             Ok(Arc::new(RenderImage::new([Frame::new(buffer)])))
         }
     }
@@ -683,7 +731,15 @@ fn create_d3d11_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
         }
     }
     Err(last_error.map_or_else(
-        || anyhow::anyhow!("创建 Direct3D11 设备失败"),
+        || {
+            anyhow::anyhow!(
+                "{}",
+                t(
+                    "Failed to create Direct3D11 device",
+                    "创建 Direct3D11 设备失败"
+                )
+            )
+        },
         anyhow::Error::from,
     ))
 }
@@ -738,7 +794,7 @@ mod tests {
         let bad = dir.path().join("broken.mp4");
         std::fs::write(&bad, b"not a real mp4 file")?;
         let err = open(&bad).err().expect("corrupt mp4 should fail");
-        assert!(err.to_string().contains("无法解码"), "{err:#}");
+        assert!(err.to_string().contains("Unable to decode"), "{err:#}");
         Ok(())
     }
 

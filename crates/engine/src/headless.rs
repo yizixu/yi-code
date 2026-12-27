@@ -1,5 +1,6 @@
 //! Single writer for the CLI and Worker streams. No window or UI event loop.
 use crate::cli::{self, background::Lease};
+use crate::i18n::t;
 use crate::{
     acp::{ChatHost, worker},
     session_commands as commands,
@@ -65,7 +66,10 @@ struct Host {
 }
 
 pub fn run(dir: PathBuf) -> Result<()> {
-    let lease = Lease::headless(&dir)?.context("此数据目录已有工作台或后台宿主")?;
+    let lease = Lease::headless(&dir)?.context(t(
+        "A workbench or background host is already running for this data directory",
+        "此数据目录已有工作台或后台宿主",
+    ))?;
     let dir = dir.canonicalize()?;
     let store = Store::open(dir.clone())?;
     let path = dir.join(STATE_FILE);
@@ -136,7 +140,13 @@ impl Host {
                 let mut retry = false;
                 let mut report = |result: Result<()>| {
                     if let Err(error) = result {
-                        eprintln!("后台任务执行失败：{error:#}");
+                        eprintln!(
+                            "{}",
+                            crate::tf!(
+                                "Background task failed: {error:#}",
+                                "后台任务执行失败：{error:#}"
+                            )
+                        );
                         retry = true;
                     }
                 };
@@ -171,7 +181,13 @@ impl Host {
                     .and_then(|_| self.save_handoff())
                 {
                     Ok(()) => return self.detach(),
-                    Err(error) => eprintln!("保存交接状态失败：{error:#}"),
+                    Err(error) => eprintln!(
+                        "{}",
+                        crate::tf!(
+                            "Failed to save handoff state: {error:#}",
+                            "保存交接状态失败：{error:#}"
+                        )
+                    ),
                 }
             }
             tokio::select! {
@@ -187,7 +203,7 @@ impl Host {
                 }
                 request = inbox.recv(), if !handing_off && ready => {
                     last_call = Instant::now();
-                    self.dispatch(request.context("CLI 服务已退出")?);
+                    self.dispatch(request.context(t("CLI service has exited", "CLI 服务已退出"))?);
                     dirty = true;
                 }
                 Some((slug, id, delivery)) = self.events.next(), if !self.events.is_empty() => {
@@ -224,14 +240,15 @@ impl Host {
             .store
             .library
             .session_workspace(slug)
-            .context("找不到指定会话")?;
+            .context(t("Session not found", "找不到指定会话"))?;
         ensure!(
             !task.archived,
-            ErrorCode::SessionNotFound.message("会话已归档")
+            ErrorCode::SessionNotFound.message(t("Session is archived", "会话已归档"))
         );
         ensure!(
             self.settings.providers.enabled(task.agent),
-            ErrorCode::ProviderUnavailable.message("供应商当前不可用")
+            ErrorCode::ProviderUnavailable
+                .message(t("Provider is currently unavailable", "供应商当前不可用"))
         );
         Ok(task)
     }
@@ -258,7 +275,10 @@ impl Host {
                 resume,
             )?;
             self.handoff.background_sessions.remove(slug);
-            let id = core.connection().context("会话未连接")?.id;
+            let id = core
+                .connection()
+                .context(t("Session is not connected", "会话未连接"))?
+                .id;
             let key = slug.to_owned();
             let mut chat = Chat::new(
                 core,
@@ -309,8 +329,12 @@ impl Host {
         for (connection, _) in active {
             ensure!(
                 connection.wait_detached(deadline),
-                "Worker {} 未确认交接",
-                connection.id
+                "{}",
+                crate::tf!(
+                    "Worker {} did not confirm handoff",
+                    "Worker {} 未确认交接",
+                    connection.id
+                )
             );
         }
         Ok(())

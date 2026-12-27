@@ -350,7 +350,11 @@ impl FileTree {
     fn load(&mut self, path: Arc<Path>, cx: &mut Context<Self>) {
         let read = cx.background_executor().spawn({
             let path = path.clone();
-            async move { read_entries(&path).map_err(|err| format!("无法读取目录（{err}）")) }
+            async move {
+                read_entries(&path).map_err(|err| {
+                    tf!("Unable to read directory ({err})", "无法读取目录（{err}）")
+                })
+            }
         });
         let directory = self.directories.entry(path.clone()).or_default();
         directory.task = Some(cx.spawn(async move |this, cx| {
@@ -398,9 +402,9 @@ impl FileTree {
                 }
                 return;
             }
-            Some(Ok(_)) => "空目录".into(),
+            Some(Ok(_)) => t("Empty directory", "空目录").into(),
             Some(Err(error)) => SharedString::from(error.clone()),
-            None => "正在读取目录…".into(),
+            None => t("Loading directory...", "正在读取目录…").into(),
         };
         rows.push((depth, FileRow::Status(status)));
     }
@@ -512,8 +516,8 @@ impl FileTree {
                     let all_tree = menu_tree.clone();
                     let menu = menu
                         .item(
-                            PopupMenuItem::new("关闭标签")
-                                .icon(IconName::Close)
+                            PopupMenuItem::new(t("Close Tab", "关闭标签"))
+                                .icon(gpui::assets::IconName::X)
                                 .on_click(move |_, _, cx| {
                                     let _ = close_tree.update(cx, |tree, cx| {
                                         tree.close_preview_tab(id, cx);
@@ -521,7 +525,8 @@ impl FileTree {
                                 }),
                         )
                         .item(
-                            PopupMenuItem::new("关闭其他标签")
+                            PopupMenuItem::new(t("Close Other Tabs", "关闭其他标签"))
+                                .icon(gpui::assets::IconName::CopyX)
                                 .disabled(tab_count <= 1)
                                 .on_click(move |_, _, cx| {
                                     let _ = others_tree.update(cx, |tree, cx| {
@@ -530,11 +535,13 @@ impl FileTree {
                                 }),
                         )
                         .item(
-                            PopupMenuItem::new("关闭全部标签").on_click(move |_, _, cx| {
-                                let _ = all_tree.update(cx, |tree, cx| {
-                                    tree.close_all_preview_tabs(cx);
-                                });
-                            }),
+                            PopupMenuItem::new(t("Close All Tabs", "关闭全部标签"))
+                                .icon(gpui::assets::IconName::SquareX)
+                                .on_click(move |_, _, cx| {
+                                    let _ = all_tree.update(cx, |tree, cx| {
+                                        tree.close_all_preview_tabs(cx);
+                                    });
+                                }),
                         )
                         .separator();
                     file_menu(menu, &menu_path)
@@ -570,8 +577,8 @@ impl FileTree {
                                 .with_size(px(11.))
                                 .text_color(surfaces.mut_fg),
                         )
-                        .tooltip("关闭此预览标签")
-                        .accessibility_label("关闭此预览标签")
+                        .tooltip(t("Close this preview tab", "关闭此预览标签"))
+                        .accessibility_label(t("Close this preview tab", "关闭此预览标签"))
                         .on_click(cx.listener(move |tree, _, _, cx| {
                             cx.stop_propagation();
                             tree.close_preview_tab(id, cx);
@@ -650,11 +657,11 @@ impl FileTree {
                             }),
                     )
                     .tooltip(if viewing_tree {
-                        "文件列表"
+                        t("File List", "文件列表")
                     } else {
-                        "返回文件列表"
+                        t("Back to File List", "返回文件列表")
                     })
-                    .accessibility_label("文件列表")
+                    .accessibility_label(t("File List", "文件列表"))
                     .on_click(cx.listener(|tree, _, _, cx| tree.show_file_tree(cx))),
             )
             .child(
@@ -726,13 +733,13 @@ impl FileTree {
                             .flex_shrink_0()
                             .rounded(px(8.))
                             .icon(gpui::assets::IconName::Ellipsis)
-                            .tooltip("文件操作")
-                            .accessibility_label("文件操作")
+                            .tooltip(t("File Actions", "文件操作"))
+                            .accessibility_label(t("File Actions", "文件操作"))
                             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
                                 let preview = preview.clone();
                                 let menu = menu
                                     .item(
-                                        PopupMenuItem::new("重新加载")
+                                        PopupMenuItem::new(t("Reload", "重新加载"))
                                             .icon(gpui::assets::IconName::RotateCcw)
                                             .on_click(move |_, _, cx| {
                                                 let _ = preview.update(cx, |view, cx| {
@@ -995,9 +1002,9 @@ pub(super) fn folder_menu(
             let toggle_path = path.clone();
             menu = menu.item(
                 PopupMenuItem::new(if expanded {
-                    "折叠文件夹"
+                    t("Collapse Folder", "折叠文件夹")
                 } else {
-                    "展开文件夹"
+                    t("Expand Folder", "展开文件夹")
                 })
                 .icon(if expanded {
                     IconName::ChevronDown
@@ -1014,7 +1021,7 @@ pub(super) fn folder_menu(
         let refresh_path = path.clone();
         menu = menu
             .item(
-                PopupMenuItem::new("刷新目录")
+                PopupMenuItem::new(t("Refresh Directory", "刷新目录"))
                     .icon(gpui::assets::IconName::RotateCcw)
                     .on_click(move |_, _, cx| {
                         let _ = tree.update(cx, |tree, cx| {
@@ -1028,7 +1035,7 @@ pub(super) fn folder_menu(
     let copy_path = dunce::simplified(path).display().to_string();
     let menu = menu
         .item(
-            PopupMenuItem::new("复制文件夹")
+            PopupMenuItem::new(t("Copy Folder", "复制文件夹"))
                 .icon(IconName::Copy)
                 .on_click(move |_, window, cx| {
                     let path = copy_folder_path.clone();
@@ -1043,12 +1050,15 @@ pub(super) fn folder_menu(
                             }) {
                                 Ok(()) => notices::push_global_notice(
                                     notices::NoticeLevel::Success,
-                                    "已复制文件夹到剪贴板",
+                                    t("Folder copied to clipboard", "已复制文件夹到剪贴板"),
                                     cx,
                                 ),
                                 Err(err) => notices::push_global_notice(
                                     notices::NoticeLevel::Error,
-                                    format!("无法复制文件夹（{err:#}）"),
+                                    tf!(
+                                        "Unable to copy folder ({err:#})",
+                                        "无法复制文件夹（{err:#}）"
+                                    ),
                                     cx,
                                 ),
                             }
@@ -1058,14 +1068,14 @@ pub(super) fn folder_menu(
                 }),
         )
         .item(
-            PopupMenuItem::new("复制路径")
+            PopupMenuItem::new(t("Copy Path", "复制路径"))
                 .icon(gpui::assets::IconName::Link)
                 .on_click(move |_, _, cx| {
                     cx.default_global::<PendingFileCopy>().0 = None;
                     cx.write_to_clipboard(ClipboardItem::new_string(copy_path.clone()));
                     notices::push_global_notice(
                         notices::NoticeLevel::Success,
-                        "已复制路径到剪贴板",
+                        t("Path copied to clipboard", "已复制路径到剪贴板"),
                         cx,
                     );
                 }),
@@ -1078,7 +1088,7 @@ pub(super) fn file_menu(menu: PopupMenu, path: &Arc<Path>) -> PopupMenu {
     let menu = if browser_pane::is_html_preview_file(path) {
         let preview_path = path.clone();
         menu.item(
-            PopupMenuItem::new("在侧栏浏览器中预览")
+            PopupMenuItem::new(t("Preview in Sidebar Browser", "在侧栏浏览器中预览"))
                 .icon(gpui::assets::IconName::Globe)
                 .on_click(move |_, window, cx| {
                     browser_pane::open_file_in_global_browser(&preview_path, window, cx);
@@ -1088,10 +1098,11 @@ pub(super) fn file_menu(menu: PopupMenu, path: &Arc<Path>) -> PopupMenu {
     } else {
         menu
     };
-    let copy_label = if file_preview::copies_as_file(path) {
-        "复制文件"
+    let copies_file = file_preview::copies_as_file(path);
+    let copy_label = if copies_file {
+        t("Copy File", "复制文件")
     } else {
-        "复制内容"
+        t("Copy Content", "复制内容")
     };
     let content_path = path.clone();
     let copy_path = dunce::simplified(path).display().to_string();
@@ -1106,6 +1117,16 @@ pub(super) fn file_menu(menu: PopupMenu, path: &Arc<Path>) -> PopupMenu {
                         .spawn(async move { file_preview::clipboard_contents(&path) });
                     let copy = window.spawn(cx, async move |cx| {
                         let result = read.await;
+                        let copy_err = |err: anyhow::Error| {
+                            if copies_file {
+                                tf!("Unable to copy file ({err:#})", "无法复制文件（{err:#}）")
+                            } else {
+                                tf!(
+                                    "Unable to copy content ({err:#})",
+                                    "无法复制内容（{err:#}）"
+                                )
+                            }
+                        };
                         let _ = cx.update(|_, cx| match result {
                             Ok(payload) => {
                                 let copied_file =
@@ -1114,22 +1135,22 @@ pub(super) fn file_menu(menu: PopupMenu, path: &Arc<Path>) -> PopupMenu {
                                     Ok(()) => notices::push_global_notice(
                                         notices::NoticeLevel::Success,
                                         if copied_file {
-                                            "已复制文件到剪贴板"
+                                            t("File copied to clipboard", "已复制文件到剪贴板")
                                         } else {
-                                            "已复制内容到剪贴板"
+                                            t("Content copied to clipboard", "已复制内容到剪贴板")
                                         },
                                         cx,
                                     ),
                                     Err(err) => notices::push_global_notice(
                                         notices::NoticeLevel::Error,
-                                        format!("无法{copy_label}（{err:#}）"),
+                                        copy_err(err),
                                         cx,
                                     ),
                                 }
                             }
                             Err(err) => notices::push_global_notice(
                                 notices::NoticeLevel::Error,
-                                format!("无法{copy_label}（{err:#}）"),
+                                copy_err(err),
                                 cx,
                             ),
                         });
@@ -1138,14 +1159,14 @@ pub(super) fn file_menu(menu: PopupMenu, path: &Arc<Path>) -> PopupMenu {
                 }),
         )
         .item(
-            PopupMenuItem::new("复制路径")
+            PopupMenuItem::new(t("Copy Path", "复制路径"))
                 .icon(gpui::assets::IconName::Link)
                 .on_click(move |_, _, cx| {
                     cx.default_global::<PendingFileCopy>().0 = None;
                     cx.write_to_clipboard(ClipboardItem::new_string(copy_path.clone()));
                     notices::push_global_notice(
                         notices::NoticeLevel::Success,
-                        "已复制路径到剪贴板",
+                        t("Path copied to clipboard", "已复制路径到剪贴板"),
                         cx,
                     );
                 }),
@@ -1155,11 +1176,26 @@ pub(super) fn file_menu(menu: PopupMenu, path: &Arc<Path>) -> PopupMenu {
 }
 
 fn shell_folder_items(menu: PopupMenu, path: &Arc<Path>) -> PopupMenu {
-    shell_items_with_labels(menu, path, "打开文件夹", "在资源管理器中显示")
+    let reveal_label = if cfg!(target_os = "macos") {
+        t("Reveal in Finder", "在资源管理器中显示")
+    } else {
+        t("Reveal in File Explorer", "在资源管理器中显示")
+    };
+    shell_items_with_labels(menu, path, t("Open Folder", "打开文件夹"), reveal_label)
 }
 
 pub(super) fn shell_file_items(menu: PopupMenu, path: &Arc<Path>) -> PopupMenu {
-    shell_items_with_labels(menu, path, "用默认应用打开", "在资源管理器中显示")
+    let reveal_label = if cfg!(target_os = "macos") {
+        t("Reveal in Finder", "在资源管理器中显示")
+    } else {
+        t("Reveal in File Explorer", "在资源管理器中显示")
+    };
+    shell_items_with_labels(
+        menu,
+        path,
+        t("Open with Default App", "用默认应用打开"),
+        reveal_label,
+    )
 }
 
 fn shell_items_with_labels(
@@ -1193,7 +1229,7 @@ fn shell_items_with_labels(
                                 let _ = cx.update(|_, cx| {
                                     notices::push_global_notice(
                                         notices::NoticeLevel::Error,
-                                        format!("{label}失败（{err:#}）"),
+                                        tf!("{label} failed ({err:#})", "{label}失败（{err:#}）"),
                                         cx,
                                     );
                                 });

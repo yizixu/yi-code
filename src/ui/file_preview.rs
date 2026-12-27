@@ -500,7 +500,7 @@ impl FilePreview {
         let file_name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "文件".into());
+            .unwrap_or_else(|| t("file", "文件").into());
         self.saving = true;
         self.save_error = None;
         self.check_task = None;
@@ -529,7 +529,7 @@ impl FilePreview {
                             .is_some_and(|e| e.read(cx).value().as_ref() != view.saved_text);
                         super::notices::push_global_notice(
                             super::notices::NoticeLevel::Success,
-                            format!("已保存 {file_name}"),
+                            tf!("Saved {file_name}", "已保存 {file_name}"),
                             cx,
                         );
                     }
@@ -538,7 +538,10 @@ impl FilePreview {
                         view.save_error = Some(msg.clone());
                         super::notices::push_global_notice(
                             super::notices::NoticeLevel::Error,
-                            format!("保存 {file_name} 失败：{msg}"),
+                            tf!(
+                                "Failed to save {file_name}: {msg}",
+                                "保存 {file_name} 失败：{msg}"
+                            ),
                             cx,
                         );
                     }
@@ -576,8 +579,8 @@ impl FilePreview {
                 .rounded(px(6.))
                 .icon(Asset::RotateCcw)
                 .disabled(saving)
-                .tooltip("放弃修改并重新加载")
-                .accessibility_label("放弃修改并重新加载")
+                .tooltip(t("Discard changes and reload", "放弃修改并重新加载"))
+                .accessibility_label(t("Discard changes and reload", "放弃修改并重新加载"))
                 .on_click(move |_, _, cx| {
                     revert_preview.update(cx, |view, cx| view.revert(cx));
                 }),
@@ -589,9 +592,13 @@ impl FilePreview {
                 .flex_shrink_0()
                 .rounded(px(6.))
                 .disabled(saving)
-                .label(if saving { "保存中…" } else { "保存" })
-                .tooltip("保存文件 (Ctrl+S)")
-                .accessibility_label("保存文件")
+                .label(if saving {
+                    t("Saving...", "保存中…")
+                } else {
+                    t("Save", "保存")
+                })
+                .tooltip(t("Save file (Ctrl+S)", "保存文件 (Ctrl+S)"))
+                .accessibility_label(t("Save file", "保存文件"))
                 .on_click(move |_, _, cx| {
                     save_preview.update(cx, |view, cx| view.save(cx));
                 }),
@@ -602,9 +609,15 @@ impl FilePreview {
         let view = preview.read(cx);
         if view.is_markdown() {
             let (label, tooltip) = if view.show_markdown_source {
-                ("预览", "显示 Markdown 预览")
+                (
+                    t("Preview", "预览"),
+                    t("Show Markdown preview", "显示 Markdown 预览"),
+                )
             } else {
-                ("源码", "编辑 Markdown 源码")
+                (
+                    t("Source", "源码"),
+                    t("Edit Markdown source", "编辑 Markdown 源码"),
+                )
             };
             let preview = preview.clone();
             return Some(
@@ -627,9 +640,15 @@ impl FilePreview {
         }
         if matches!(view.content, Some(Ok(Content::Office(_)))) {
             let (label, tooltip) = if view.show_office_text {
-                ("排版", "切换回原版排版预览")
+                (
+                    t("Layout", "排版"),
+                    t("Switch back to original layout preview", "切换回原版排版预览"),
+                )
             } else {
-                ("文本", "切换到可自由选择的文本视图")
+                (
+                    t("Text", "文本"),
+                    t("Switch to selectable text view", "切换到可自由选择的文本视图"),
+                )
             };
             let preview = preview.clone();
             return Some(
@@ -655,9 +674,12 @@ impl FilePreview {
                     .ghost()
                     .small()
                     .icon(Asset::Globe)
-                    .label("浏览器预览")
-                    .tooltip("在右侧栏浏览器中预览此 HTML 文件")
-                    .accessibility_label("在右侧栏浏览器中预览")
+                    .label(t("Browser Preview", "浏览器预览"))
+                    .tooltip(t(
+                        "Preview this HTML file in the sidebar browser",
+                        "在右侧栏浏览器中预览此 HTML 文件",
+                    ))
+                    .accessibility_label(t("Preview in sidebar browser", "在右侧栏浏览器中预览"))
                     .on_click(move |_, window, cx| {
                         browser_pane::open_file_in_global_browser(&path, window, cx);
                     }),
@@ -680,7 +702,7 @@ impl FilePreview {
         div()
             .id("markdown-preview")
             .role(Role::Document)
-            .aria_label("Markdown 预览")
+            .aria_label(t("Markdown preview", "Markdown 预览"))
             .relative()
             .flex_1()
             .min_h_0()
@@ -704,8 +726,8 @@ impl FilePreview {
                             Clipboard::new("copy-markdown-code")
                                 .value(block.code())
                                 .small()
-                                .tooltip("复制代码")
-                                .accessibility_label("复制代码")
+                                .tooltip(t("Copy code", "复制代码"))
+                                .accessibility_label(t("Copy code", "复制代码"))
                         })
                         .on_link_click(move |target, _, _, cx| {
                             let Ok(url) = Url::options().base_url(base_url.as_ref()).parse(target)
@@ -1200,7 +1222,10 @@ impl FilePreview {
             TextareaState::new(window, cx)
                 .auto_grow(1, 4)
                 .submit_on_enter(true)
-                .placeholder("描述修改意见或标注说明…")
+                .placeholder(t(
+                    "Describe edits or add an annotation note...",
+                    "描述修改意见或标注说明…",
+                ))
         });
         let sub =
             cx.subscribe_in(
@@ -1278,7 +1303,7 @@ impl FilePreview {
             .path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "文档".to_owned());
+            .unwrap_or_else(|| t("Document", "文档").to_owned());
         if self.show_office_text {
             let kind = match office {
                 OfficePreview::Word(_) => "Word",
@@ -1286,31 +1311,41 @@ impl FilePreview {
                 OfficePreview::Presentation(_) => "PPT",
             };
             return Some(OfficeAnnotationLocation {
-                badge: format!("{kind} · 文本视图"),
-                location: "文本视图".to_owned(),
-                summary: format!("{file_name} · 文本视图"),
+                badge: tf!("{kind} · Text View", "{kind} · 文本视图"),
+                location: t("Text View", "文本视图").to_owned(),
+                summary: tf!("{file_name} · Text View", "{file_name} · 文本视图"),
             });
         }
         match office {
             OfficePreview::Word(word) => Some(OfficeAnnotationLocation {
-                badge: format!("Word · 第 {} 页", word.pdf.index + 1),
-                location: format!("第 {} 页 / 共 {} 页", word.pdf.index + 1, word.pdf.count),
-                summary: format!("{file_name} · 第 {} 页", word.pdf.index + 1),
+                badge: tf!("Word · Page {}", "Word · 第 {} 页", word.pdf.index + 1),
+                location: tf!(
+                    "Page {} of {}",
+                    "第 {} 页 / 共 {} 页",
+                    word.pdf.index + 1,
+                    word.pdf.count
+                ),
+                summary: tf!(
+                    "{file_name} · Page {}",
+                    "{file_name} · 第 {} 页",
+                    word.pdf.index + 1
+                ),
             }),
             OfficePreview::Spreadsheet(sheet) => {
                 let sheet_name = sheet
                     .sheets
                     .get(sheet.active)
                     .map(|s| s.name.as_str())
-                    .unwrap_or("工作表");
+                    .unwrap_or_else(|| t("Sheet", "工作表"));
                 let location = if sheet.sheets.len() > 1 {
-                    format!(
+                    tf!(
+                        "Sheet \"{sheet_name}\" ({}/{})",
                         "工作表「{sheet_name}」（第 {}/{} 个）",
                         sheet.active + 1,
                         sheet.sheets.len()
                     )
                 } else {
-                    format!("工作表「{sheet_name}」")
+                    tf!("Sheet \"{sheet_name}\"", "工作表「{sheet_name}」")
                 };
                 Some(OfficeAnnotationLocation {
                     badge: format!("Excel · {sheet_name}"),
@@ -1319,9 +1354,18 @@ impl FilePreview {
                 })
             }
             OfficePreview::Presentation(deck) => Some(OfficeAnnotationLocation {
-                badge: format!("PPT · 第 {} 张", deck.index + 1),
-                location: format!("第 {} 张幻灯片 / 共 {} 张", deck.index + 1, deck.count),
-                summary: format!("{file_name} · 第 {} 张", deck.index + 1),
+                badge: tf!("PPT · Slide {}", "PPT · 第 {} 张", deck.index + 1),
+                location: tf!(
+                    "Slide {} of {}",
+                    "第 {} 张幻灯片 / 共 {} 张",
+                    deck.index + 1,
+                    deck.count
+                ),
+                summary: tf!(
+                    "{file_name} · Slide {}",
+                    "{file_name} · 第 {} 张",
+                    deck.index + 1
+                ),
             }),
         }
     }
@@ -1333,7 +1377,7 @@ impl FilePreview {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         super::notices::push_global_notice(
             super::notices::NoticeLevel::Success,
-            "已复制选中文本",
+            t("Selected text copied", "已复制选中文本"),
             cx,
         );
         true
@@ -1518,9 +1562,15 @@ impl FilePreview {
 
     fn zoom_controls(&self, selectable: bool, cx: &Context<Self>) -> Div {
         let reset_tip = if selectable {
-            "重置缩放 (Ctrl+0) · 放大后按住右键/中键或 Alt+左键拖动"
+            t(
+                "Reset zoom (Ctrl+0) · Hold right/middle button or Alt+left drag to pan when zoomed",
+                "重置缩放 (Ctrl+0) · 放大后按住右键/中键或 Alt+左键拖动",
+            )
         } else {
-            "重置缩放 (Ctrl+0) · 放大后可拖拽平移，双击快速缩放"
+            t(
+                "Reset zoom (Ctrl+0) · Drag to pan when zoomed, double-click to toggle zoom",
+                "重置缩放 (Ctrl+0) · 放大后可拖拽平移，双击快速缩放",
+            )
         };
         row()
             .flex_shrink_0()
@@ -1533,8 +1583,8 @@ impl FilePreview {
                     .size(px(24.))
                     .rounded(px(6.))
                     .icon(Asset::Minus)
-                    .tooltip("缩小 (Ctrl+- / Ctrl+滚轮)")
-                    .accessibility_label("缩小")
+                    .tooltip(t("Zoom out (Ctrl+- / Ctrl+Scroll)", "缩小 (Ctrl+- / Ctrl+滚轮)"))
+                    .accessibility_label(t("Zoom out", "缩小"))
                     .disabled(!self.zoom.can_zoom_out())
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.apply_zoom(1.0 / ZOOM_STEP_FACTOR, None, cx);
@@ -1549,7 +1599,7 @@ impl FilePreview {
                     .rounded(px(6.))
                     .label(format!("{}%", self.zoom.percent()))
                     .tooltip(reset_tip)
-                    .accessibility_label("重置缩放")
+                    .accessibility_label(t("Reset zoom", "重置缩放"))
                     .disabled(!self.zoom.is_zoomed())
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.reset_zoom(cx);
@@ -1562,8 +1612,8 @@ impl FilePreview {
                     .size(px(24.))
                     .rounded(px(6.))
                     .icon(Asset::Plus)
-                    .tooltip("放大 (Ctrl++ / Ctrl+滚轮)")
-                    .accessibility_label("放大")
+                    .tooltip(t("Zoom in (Ctrl++ / Ctrl+Scroll)", "放大 (Ctrl++ / Ctrl+滚轮)"))
+                    .accessibility_label(t("Zoom in", "放大"))
                     .disabled(!self.zoom.can_zoom_in())
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.apply_zoom(ZOOM_STEP_FACTOR, None, cx);
@@ -1603,9 +1653,15 @@ impl FilePreview {
                 b.bg(theme.primary.opacity(0.14)).text_color(theme.ring)
             })
             .icon(Asset::MessageSquare)
-            .label("标注带入")
-            .tooltip("对选中文字添加标注说明并带入会话框")
-            .accessibility_label("标注选中文字并带入会话框")
+            .label(t("Annotate", "标注带入"))
+            .tooltip(t(
+                "Add an annotation note for the selected text and insert into chat",
+                "对选中文字添加标注说明并带入会话框",
+            ))
+            .accessibility_label(t(
+                "Annotate selected text and insert into chat",
+                "标注选中文字并带入会话框",
+            ))
             .on_click(cx.listener(|view, _, window, cx| {
                 view.open_office_annotation(false, window, cx);
             }));
@@ -1616,9 +1672,9 @@ impl FilePreview {
             .px_2()
             .rounded(px(6.))
             .icon(Asset::Copy)
-            .label("复制选中")
-            .tooltip("复制选中文本 (Ctrl+C)")
-            .accessibility_label("复制选中文本")
+            .label(t("Copy Selection", "复制选中"))
+            .tooltip(t("Copy selected text (Ctrl+C)", "复制选中文本 (Ctrl+C)"))
+            .accessibility_label(t("Copy selected text", "复制选中文本"))
             .on_click(cx.listener(|view, _, _, cx| {
                 view.copy_selected_office_text(cx);
             }));
@@ -1643,7 +1699,7 @@ impl FilePreview {
         let card = col()
             .id("office-annotation-popover")
             .role(Role::Dialog)
-            .aria_label("文档文字标注")
+            .aria_label(t("Document text annotation", "文档文字标注"))
             .w_full()
             .rounded(px(12.))
             .border_1()
@@ -1714,7 +1770,7 @@ impl FilePreview {
                                     .truncate()
                                     .text_size(px(11.))
                                     .text_color(theme.muted_foreground)
-                                    .child(format!("「{excerpt}」")),
+                                    .child(tf!("\"{excerpt}\"", "「{excerpt}」")),
                             ),
                     )
                     .child(
@@ -1729,8 +1785,8 @@ impl FilePreview {
                                     .size(px(22.))
                                     .rounded(px(6.))
                                     .icon(Icon::new(Asset::Copy).with_size(px(12.)))
-                                    .tooltip("复制选中文字 (Ctrl+C)")
-                                    .accessibility_label("复制选中文字")
+                                    .tooltip(t("Copy selected text (Ctrl+C)", "复制选中文字 (Ctrl+C)"))
+                                    .accessibility_label(t("Copy selected text", "复制选中文字"))
                                     .on_click(cx.listener(|view, _, _, cx| {
                                         view.copy_selected_office_text(cx);
                                     })),
@@ -1742,8 +1798,8 @@ impl FilePreview {
                                     .size(px(22.))
                                     .rounded(px(6.))
                                     .icon(Icon::new(Asset::X).with_size(px(12.)))
-                                    .tooltip("关闭标注 (Esc)")
-                                    .accessibility_label("关闭标注")
+                                    .tooltip(t("Close annotation (Esc)", "关闭标注 (Esc)"))
+                                    .accessibility_label(t("Close annotation", "关闭标注"))
                                     .on_click(cx.listener(|view, _, window, cx| {
                                         view.dismiss_office_annotation(true, window, cx);
                                     })),
@@ -1769,7 +1825,7 @@ impl FilePreview {
                             .child(
                                 Textarea::new(&input)
                                     .appearance(false)
-                                    .aria_label("标注说明"),
+                                    .aria_label(t("Annotation note", "标注说明")),
                             ),
                     )
                     .child(
@@ -1781,9 +1837,19 @@ impl FilePreview {
                             .flex_shrink_0()
                             .rounded(px(8.))
                             .disabled(submitting)
-                            .label(if submitting { "带入中…" } else { "带入" })
-                            .tooltip("带入会话框 (Enter)，Shift+Enter 换行")
-                            .accessibility_label("将文档标注带入会话框")
+                            .label(if submitting {
+                                t("Inserting...", "带入中…")
+                            } else {
+                                t("Insert", "带入")
+                            })
+                            .tooltip(t(
+                                "Insert into chat (Enter), Shift+Enter for new line",
+                                "带入会话框 (Enter)，Shift+Enter 换行",
+                            ))
+                            .accessibility_label(t(
+                                "Insert document annotation into chat",
+                                "将文档标注带入会话框",
+                            ))
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.submit_office_annotation(window, cx);
                             })),
@@ -2185,8 +2251,8 @@ impl FilePreview {
     fn pdf_pager(&self, pdf: &PdfPreview, cx: &Context<Self>) -> Div {
         self.page_controls(
             "pdf",
-            format!("第 {} 页，共 {} 页", pdf.index + 1, pdf.count),
-            ("上一页", "下一页"),
+            tf!("Page {} of {}", "第 {} 页，共 {} 页", pdf.index + 1, pdf.count),
+            (t("Previous Page", "上一页"), t("Next Page", "下一页")),
             (pdf.index as usize, pdf.count as usize),
             false,
             cx,
@@ -2196,8 +2262,13 @@ impl FilePreview {
     fn word_pager(&self, word: &WordPreview, cx: &Context<Self>) -> Div {
         self.page_controls(
             "word",
-            format!("第 {} 页，共 {} 页", word.pdf.index + 1, word.pdf.count),
-            ("上一页", "下一页"),
+            tf!(
+                "Page {} of {}",
+                "第 {} 页，共 {} 页",
+                word.pdf.index + 1,
+                word.pdf.count
+            ),
+            (t("Previous Page", "上一页"), t("Next Page", "下一页")),
             (word.pdf.index as usize, word.pdf.count as usize),
             true,
             cx,
@@ -2208,8 +2279,8 @@ impl FilePreview {
     fn presentation_pager(&self, deck: &PresentationPreview, cx: &Context<Self>) -> Div {
         self.page_controls(
             "pptx",
-            format!("第 {} 张，共 {} 张", deck.index + 1, deck.count),
-            ("上一张", "下一张"),
+            tf!("Slide {} of {}", "第 {} 张，共 {} 张", deck.index + 1, deck.count),
+            (t("Previous Slide", "上一张"), t("Next Slide", "下一张")),
             (deck.index, deck.count),
             true,
             cx,
@@ -2318,7 +2389,7 @@ impl FilePreview {
         let canvas_el = div()
             .id("file-preview-video")
             .role(Role::Group)
-            .aria_label("视频预览")
+            .aria_label(t("Video preview", "视频预览"))
             .relative()
             .flex_1()
             .min_h_0()
@@ -2338,7 +2409,7 @@ impl FilePreview {
                 d.flex()
                     .items_center()
                     .justify_center()
-                    .child(hint("正在加载画面…", cx))
+                    .child(hint(t("Loading video frame...", "正在加载画面…"), cx))
             })
             .when(!snapshot.playing, |d| {
                 d.child(
@@ -2451,18 +2522,18 @@ impl FilePreview {
                                 Asset::Play
                             })
                             .tooltip(if snapshot.playing {
-                                "暂停"
+                                t("Pause", "暂停")
                             } else if snapshot.ended {
-                                "重播"
+                                t("Replay", "重播")
                             } else {
-                                "播放"
+                                t("Play", "播放")
                             })
                             .accessibility_label(if snapshot.playing {
-                                "暂停"
+                                t("Pause", "暂停")
                             } else if snapshot.ended {
-                                "重播"
+                                t("Replay", "重播")
                             } else {
-                                "播放"
+                                t("Play", "播放")
                             })
                             .on_click(move |_, _, _| video_play.toggle_play()),
                     )
@@ -2493,8 +2564,8 @@ impl FilePreview {
                             .px_1p5()
                             .rounded(px(6.))
                             .label(rate_label)
-                            .tooltip("切换倍速")
-                            .accessibility_label("切换倍速")
+                            .tooltip(t("Playback speed", "切换倍速"))
+                            .accessibility_label(t("Playback speed", "切换倍速"))
                             .on_click(move |_, _, _| video_rate.cycle_rate()),
                     )
                     .child(
@@ -2511,11 +2582,11 @@ impl FilePreview {
                                 },
                             ))
                             .tooltip(if snapshot.looping {
-                                "关闭循环播放"
+                                t("Disable loop", "关闭循环播放")
                             } else {
-                                "开启循环播放"
+                                t("Enable loop", "开启循环播放")
                             })
-                            .accessibility_label("切换循环播放")
+                            .accessibility_label(t("Toggle loop", "切换循环播放"))
                             .on_click(move |_, _, _| video_loop.toggle_loop()),
                     )
                     .child(
@@ -2530,14 +2601,14 @@ impl FilePreview {
                                 Asset::Volume2
                             })
                             .tooltip(if snapshot.muted {
-                                "取消静音"
+                                t("Unmute", "取消静音")
                             } else {
-                                "静音"
+                                t("Mute", "静音")
                             })
                             .accessibility_label(if snapshot.muted {
-                                "取消静音"
+                                t("Unmute", "取消静音")
                             } else {
-                                "静音"
+                                t("Mute", "静音")
                             })
                             .on_click(move |_, _, _| video_mute.toggle_mute()),
                     ),
@@ -2574,7 +2645,7 @@ impl Render for FilePreview {
         }
         let content = col().flex_1().min_h_0().min_w_0().overflow_hidden();
         match &self.content {
-            None => content.child(status("正在读取文件…", cx)),
+            None => content.child(status(t("Loading file...", "正在读取文件…"), cx)),
             Some(Err(error)) => content.child(div().p_3().child(error_message(
                 "file-preview-error",
                 error,
@@ -2582,13 +2653,14 @@ impl Render for FilePreview {
             ))),
             Some(Ok(Content::Info { size, extension })) => {
                 let file_type = if extension.is_empty() {
-                    "无扩展名".to_owned()
+                    t("No extension", "无扩展名").to_owned()
                 } else {
                     format!(".{extension}")
                 };
-                content.child(
-                    status("文件信息", cx).child(hint(format!("{file_type} · {size} 字节"), cx)),
-                )
+                content.child(status(t("File Info", "文件信息"), cx).child(hint(
+                    tf!("{file_type} · {size} bytes", "{file_type} · {size} 字节"),
+                    cx,
+                )))
             }
             Some(Ok(Content::Text {
                 text, truncated, ..
@@ -2603,7 +2675,7 @@ impl Render for FilePreview {
                         .map(|e| e.read(cx).value().to_string())
                         .unwrap_or_else(|| text.clone());
                     if display_text.is_empty() {
-                        content.child(status("空文件", cx))
+                        content.child(status(t("Empty file", "空文件"), cx))
                     } else {
                         let state = self
                             .markdown
@@ -2656,7 +2728,7 @@ impl Render for FilePreview {
                     content.child(
                         div().flex_1().min_h_0().min_w_0().child(
                             Editor::new(&editor)
-                                .aria_label("文件内容")
+                                .aria_label(t("File content", "文件内容"))
                                 .readonly(!editable)
                                 .bordered(false)
                                 .appearance(false)
@@ -2699,7 +2771,13 @@ impl Render for FilePreview {
                                 .border_t_1()
                                 .border_color(cx.theme().border)
                                 .bg(cx.theme().secondary.opacity(0.6))
-                                .child(hint("文件已在外部修改，当前保留未保存改动", cx))
+                                .child(hint(
+                                    t(
+                                        "File changed on disk; keeping unsaved edits",
+                                        "文件已在外部修改，当前保留未保存改动",
+                                    ),
+                                    cx,
+                                ))
                                 .child(
                                     Button::new("preview-external-reload")
                                         .ghost()
@@ -2708,7 +2786,7 @@ impl Render for FilePreview {
                                         .px_2()
                                         .rounded(px(6.))
                                         .icon(Asset::RotateCcw)
-                                        .label("重新加载")
+                                        .label(t("Reload", "重新加载"))
                                         .disabled(self.saving)
                                         .on_click(cx.listener(|view, _, _, cx| {
                                             view.revert(cx);
@@ -2717,30 +2795,40 @@ impl Render for FilePreview {
                         )
                     })
                     .when(is_truncated, |d| {
-                        d.child(
-                            div()
-                                .px_3()
-                                .py_2()
-                                .child(hint("文件超过 1 MiB，仅只读预览前部内容", cx)),
-                        )
+                        d.child(div().px_3().py_2().child(hint(
+                            t(
+                                "File exceeds 1 MiB; showing a read-only preview of the beginning",
+                                "文件超过 1 MiB，仅只读预览前部内容",
+                            ),
+                            cx,
+                        )))
                     })
             }
             Some(Ok(Content::Image(image))) => content
                 .track_focus(&self.focus)
                 .on_key_down(cx.listener(Self::handle_image_key_down))
                 .on_scroll(cx.listener(Self::handle_preview_wheel))
-                .child(self.zoomable_image("图片预览", image, None, false, cx))
+                .child(self.zoomable_image(t("Image preview", "图片预览"), image, None, false, cx))
                 .child(self.image_toolbar(image, cx)),
             Some(Ok(Content::Pdf(pdf))) => content
                 .track_focus(&self.focus)
                 .on_key_down(cx.listener(Self::handle_image_key_down))
                 .on_scroll(cx.listener(Self::handle_preview_wheel))
-                .child(self.zoomable_image("PDF 页面", &pdf.image, None, false, cx))
+                .child(self.zoomable_image(
+                    t("PDF page", "PDF 页面"),
+                    &pdf.image,
+                    None,
+                    false,
+                    cx,
+                ))
                 .child(self.pdf_pager(pdf, cx)),
             Some(Ok(Content::Office(office))) if self.show_office_text => {
                 let md = office.markdown().to_owned();
                 if md.trim().is_empty() {
-                    content.child(status("未提取到可显示的文本内容", cx))
+                    content.child(status(
+                        t("No displayable text extracted", "未提取到可显示的文本内容"),
+                        cx,
+                    ))
                 } else {
                     let state = if let Some(existing) = &self.office_markdown {
                         existing.clone()
@@ -2817,7 +2905,7 @@ impl Render for FilePreview {
                     .min_w_0()
                     .overflow_hidden()
                     .child(self.zoomable_image(
-                        "Word 页面",
+                        t("Word page", "Word 页面"),
                         &word.pdf.image,
                         word.text_layer(),
                         true,
@@ -2839,7 +2927,7 @@ impl Render for FilePreview {
                     .min_w_0()
                     .overflow_hidden()
                     .child(self.zoomable_image(
-                        "幻灯片",
+                        t("Slide", "幻灯片"),
                         &deck.image,
                         Some(&deck.text_layer),
                         true,
@@ -2855,10 +2943,15 @@ impl Render for FilePreview {
             }
             Some(Ok(Content::Office(OfficePreview::Spreadsheet(sheet)))) => {
                 let body = match &sheet.image {
-                    Some(image) => {
-                        self.zoomable_image("工作表", image, Some(&sheet.text_layer), true, cx)
-                    }
-                    None => status("此工作表为空", cx).id("xlsx-empty-sheet"),
+                    Some(image) => self.zoomable_image(
+                        t("Worksheet", "工作表"),
+                        image,
+                        Some(&sheet.text_layer),
+                        true,
+                        cx,
+                    ),
+                    None => status(t("This worksheet is empty", "此工作表为空"), cx)
+                        .id("xlsx-empty-sheet"),
                 }
                 .on_scroll(cx.listener(Self::handle_preview_wheel));
                 let stage = col()
@@ -2875,7 +2968,10 @@ impl Render for FilePreview {
                     .child(stage)
                     .when(sheet.truncated, |d| {
                         d.child(div().px_3().py_1().child(hint(
-                            "表格较大，仅预览前部区域；完整内容请用默认应用打开",
+                            t(
+                                "Sheet is large; previewing the top-left area only. Open with the default app to view all.",
+                                "表格较大，仅预览前部区域；完整内容请用默认应用打开",
+                            ),
                             cx,
                         )))
                     })
@@ -3186,20 +3282,24 @@ fn format_office_annotation_reference(path: &Path, location: &str, selected_text
             .chars()
             .take(MAX_OFFICE_ANNOTATION_QUOTE_CHARS)
             .collect();
-        format!("{truncated}…（共 {total_chars} 字，已截断）")
+        tf!(
+            "{truncated}... ({total_chars} chars total, truncated)",
+            "{truncated}…（共 {total_chars} 字，已截断）"
+        )
     } else {
         trimmed.to_owned()
     };
 
-    let mut lines = vec![format!(
+    let mut lines = vec![tf!(
+        "Document Annotation: \"{file_name}\" ({})",
         "文档标注：「{file_name}」({})",
         display_path.display()
     )];
     if !location.trim().is_empty() {
-        lines.push(format!("位置：{}", location.trim()));
+        lines.push(tf!("Location: {}", "位置：{}", location.trim()));
     }
     if !quote_body.is_empty() {
-        lines.push("选中文字：".to_owned());
+        lines.push(t("Selected text:", "选中文字：").to_owned());
         for line in quote_body.lines() {
             if line.is_empty() {
                 lines.push(">".to_owned());
@@ -3217,7 +3317,7 @@ fn build_office_annotation_context(
     selected_text: &str,
 ) -> ContextAttachment {
     ContextAttachment {
-        label: "文档标注".to_owned(),
+        label: t("Document Annotation", "文档标注").to_owned(),
         summary: loc.summary.clone(),
         content: format_office_annotation_reference(path, &loc.location, selected_text),
     }
@@ -3703,13 +3803,13 @@ mod tests {
             summary: "需求方案.docx · 第 2 页".into(),
         };
         let ctx = build_office_annotation_context(path, &loc, "第一行内容\n\n第二行内容");
-        assert_eq!(ctx.label, "文档标注");
+        assert_eq!(ctx.label, "Document Annotation");
         assert_eq!(ctx.summary, "需求方案.docx · 第 2 页");
-        assert!(ctx.content.contains("文档标注：「需求方案.docx」"));
-        assert!(ctx.content.contains("位置：第 2 页 / 共 5 页"));
+        assert!(ctx.content.contains("Document Annotation: \"需求方案.docx\""));
+        assert!(ctx.content.contains("Location: 第 2 页 / 共 5 页"));
         assert!(
             ctx.content
-                .contains("选中文字：\n> 第一行内容\n>\n> 第二行内容"),
+                .contains("Selected text:\n> 第一行内容\n>\n> 第二行内容"),
             "unexpected content:\n{}",
             ctx.content
         );

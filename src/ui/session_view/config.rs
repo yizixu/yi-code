@@ -50,7 +50,10 @@ impl SessionView {
                     Ok(slots) => view.config.slots = slots,
                     Err(error) => {
                         view.config.slots.clear();
-                        view.config.error = Some(format!("读取会话配置失败：{error:#}"));
+                        view.config.error = Some(tf!(
+                            "Failed to load session config: {error:#}",
+                            "读取会话配置失败：{error:#}"
+                        ));
                     }
                 }
                 cx.notify();
@@ -68,7 +71,7 @@ impl SessionView {
             return vec![
                 Button::new("retry-config")
                     .small()
-                    .label("重新读取配置")
+                    .label(t("Reload config", "重新读取配置"))
                     .tooltip(error.clone())
                     .disabled(!self.connected)
                     .on_click(cx.listener(|view, _, _, cx| view.load_config(cx)))
@@ -84,9 +87,9 @@ impl SessionView {
 
     fn config_menu(&self, slot: &Arc<Slot>, cx: &Context<Self>) -> Option<AnyElement> {
         let (title, icon, width) = match slot.category.as_str() {
-            "model" => ("模型", Asset::Bot, 180.),
-            "thought_level" => ("思考强度", Asset::Brain, 100.),
-            "speed" => ("速度", Asset::Zap, 100.),
+            "model" => (t("Model", "模型"), Asset::Bot, 180.),
+            "thought_level" => (t("Reasoning", "思考强度"), Asset::Brain, 100.),
+            "speed" => (t("Speed", "速度"), Asset::Zap, 100.),
             _ => return None,
         };
         let current = slot
@@ -95,7 +98,7 @@ impl SessionView {
             .find(|c| c.value == slot.current)
             .map_or(slot.current.as_str(), |c| c.label.as_str());
         let current = if current.is_empty() { title } else { current };
-        let label = format!("{title}：{current}");
+        let label = tf!("{title}: {current}", "{title}：{current}");
         let button = Button::new(title)
             .small()
             .ghost()
@@ -152,6 +155,6 @@ impl SessionView {
             id: self.snapshot.session_id.clone(),
             options: cli::ConfigOptions::single(slot.key.clone(), value.to_owned()),
         };
-        self.execute(format!("切换{title}").into(), action, window, cx);
+        self.execute(tf!("Switch {title}", "切换{title}").into(), action, window, cx);
     }
 }

@@ -8,11 +8,12 @@ use std::collections::HashMap;
 const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 
 pub(crate) fn run_connected(dir: PathBuf, id: Option<String>) {
+    yi_session::i18n::init_from_data_dir(&dir);
     crate::run_workbench(dir, move |dir, window, cx| {
         let (mut appearance, send_key) = settings::session_preferences(&dir);
         appearance.frosted_glass = false;
         appearance.apply(window, cx);
-        window.set_window_title("yi-code · 主聊天");
+        window.set_window_title(t("yi-code · Main Chat", "yi-code · 主聊天"));
         let mut workspace = ConnectedWorkspace {
             dir,
             send_key,
@@ -197,7 +198,10 @@ impl ConnectedWorkspace {
                     }
                     Ok(_) => {}
                     Err(error) => {
-                        workspace.refresh_error = Some(format!("读取会话失败：{error:#}"))
+                        workspace.refresh_error = Some(tf!(
+                            "Failed to load sessions: {error:#}",
+                            "读取会话失败：{error:#}"
+                        ))
                     }
                 }
                 cx.notify();
@@ -219,7 +223,11 @@ impl ConnectedWorkspace {
             let action = Session::New {
                 workspace,
                 agent,
-                name: format!("快速会话 {}", chrono::Local::now().format("%m-%d %H:%M:%S")),
+                name: tf!(
+                    "Quick Session {}",
+                    "快速会话 {}",
+                    chrono::Local::now().format("%m-%d %H:%M:%S")
+                ),
                 model: None,
                 effort: None,
                 speed: None,
@@ -238,7 +246,12 @@ impl ConnectedWorkspace {
                 .as_str()
                 .filter(|id| !id.is_empty())
                 .map(str::to_owned)
-                .ok_or_else(|| anyhow::anyhow!("宿主未返回会话 ID"))
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "{}",
+                        t("Host did not return a session ID", "宿主未返回会话 ID")
+                    )
+                })
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
@@ -249,7 +262,12 @@ impl ConnectedWorkspace {
                         workspace.select(Some(id), window, cx);
                         workspace.refresh(window, cx);
                     }
-                    Err(error) => workspace.error = Some(format!("新建会话失败：{error:#}")),
+                    Err(error) => {
+                        workspace.error = Some(tf!(
+                            "Failed to create session: {error:#}",
+                            "新建会话失败：{error:#}"
+                        ))
+                    }
                 }
                 cx.notify();
             });
@@ -284,13 +302,13 @@ impl ConnectedWorkspace {
             .iter()
             .find(|w| Some(&w.id) == self.workspace_id.as_ref())
             .map(WorkArea::label)
-            .unwrap_or_else(|| "工作区".into());
+            .unwrap_or_else(|| t("Workspace", "工作区").into());
         let weak = cx.weak_entity();
         Button::new("workspace-menu")
             .ghost()
             .small()
             .disabled(self.loading || self.workspace_form.is_some())
-            .accessibility_label(format!("切换工作区 · {label}"))
+            .accessibility_label(tf!("Switch workspace · {label}", "切换工作区 · {label}"))
             .tooltip(label.clone())
             .child(div().max_w(px(138.)).truncate().child(label))
             .child(Icon::new(Asset::ChevronDown).with_size(px(13.)))
@@ -322,12 +340,12 @@ impl ConnectedWorkspace {
             .small()
             .w_full()
             .icon(Asset::Plus)
-            .label("新建会话")
+            .label(t("New Session", "新建会话"))
             .disabled(self.loading || self.workspace_id.is_none() || self.chat_busy(cx));
         let button = match self.catalog.providers.as_slice() {
             [] => new
                 .disabled(true)
-                .tooltip("暂无可用智能体")
+                .tooltip(t("No available agents", "暂无可用智能体"))
                 .into_any_element(),
             [provider] => {
                 let agent = provider.agent;
@@ -343,15 +361,18 @@ impl ConnectedWorkspace {
                     .map(|p| (p.name.clone(), p.agent))
                     .collect();
                 let weak = cx.weak_entity();
-                new.dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
+                new.dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, cx| {
                     for (label, agent) in options.iter().cloned() {
                         let weak = weak.clone();
-                        menu =
-                            menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
-                                let _ = weak.update(cx, |workspace, cx| {
-                                    workspace.create(agent, window, cx)
-                                });
-                            }));
+                        menu = menu.item(
+                            PopupMenuItem::new(label)
+                                .icon(agent_icon(agent.into(), cx))
+                                .on_click(move |_, window, cx| {
+                                    let _ = weak.update(cx, |workspace, cx| {
+                                        workspace.create(agent, window, cx)
+                                    });
+                                }),
+                        );
                     }
                     menu
                 })
@@ -385,7 +406,13 @@ impl ConnectedWorkspace {
             if self.catalog.workspaces.iter().any(|area| area.id == id) {
                 Some(id)
             } else {
-                self.warning = Some("已创建工作区，但刷新后找不到该工作区".into());
+                self.warning = Some(
+                    t(
+                        "Workspace created, but it was not found after refresh",
+                        "已创建工作区，但刷新后找不到该工作区",
+                    )
+                    .into(),
+                );
                 None
             }
         });
@@ -476,7 +503,7 @@ impl ConnectedWorkspace {
         let Some(id) = id else {
             self.chat = None;
             #[cfg(feature = "acp-smoke")]
-            window.set_window_title("yi-code · 主聊天");
+            window.set_window_title(t("yi-code · Main Chat", "yi-code · 主聊天"));
             cx.notify();
             return;
         };
@@ -488,7 +515,8 @@ impl ConnectedWorkspace {
                 TextareaState::new(window, cx)
                     .auto_grow(2, 5)
                     .submit_on_enter(send_key == SendKey::Enter)
-                    .placeholder(format!(
+                    .placeholder(tf!(
+                        "Continue conversation ({} to send, {})",
                         "继续对话（{} 发送，{}）",
                         send_key.label(),
                         send_key.newline_hint()
@@ -571,7 +599,7 @@ impl Render for ConnectedWorkspace {
                 d.pl(px(68.))
             })
             .child(brand_logo(cx))
-            .child("yi-code · 主聊天");
+            .child(t("yi-code · Main Chat", "yi-code · 主聊天"));
         let sidebar = col()
             .w(px(LEFT_SIDEBAR_WIDTH))
             .flex_shrink_0()
@@ -586,7 +614,7 @@ impl Render for ConnectedWorkspace {
                         Button::new("refresh-sessions")
                             .ghost()
                             .small()
-                            .label("刷新")
+                            .label(t("Refresh", "刷新"))
                             .disabled(
                                 self.loading || self.refresh_task.is_some() || self.chat_busy(cx),
                             )
@@ -602,7 +630,7 @@ impl Render for ConnectedWorkspace {
                     && self.refresh_task.is_none()
                     && self.refresh_error.is_none()
                     && self.catalog.providers.is_empty(),
-                |d| d.child(hint("暂无可用智能体", cx)),
+                |d| d.child(hint(t("No available agents", "暂无可用智能体"), cx)),
             )
             .when(self.chat.is_some(), |d| {
                 d.child(self.feedback(&surfaces, cx))
@@ -626,9 +654,9 @@ impl Render for ConnectedWorkspace {
                         if self.loading
                             || (self.catalog.workspaces.is_empty() && self.refresh_task.is_some())
                         {
-                            "正在连接引擎…"
+                            t("Connecting to engine…", "正在连接引擎…")
                         } else {
-                            "暂无会话"
+                            t("No sessions yet", "暂无会话")
                         },
                         cx,
                     ))

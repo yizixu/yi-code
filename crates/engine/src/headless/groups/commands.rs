@@ -16,7 +16,10 @@ fn member_index(group: &Group, slug: &str) -> Result<usize> {
         .members
         .iter()
         .position(|m| m.slug == slug)
-        .context("指定会话不是群成员")
+        .context(t(
+            "The specified session is not a group member",
+            "指定会话不是群成员",
+        ))
 }
 
 fn group_sender<'a>(
@@ -24,8 +27,13 @@ fn group_sender<'a>(
     sender: Option<&str>,
 ) -> Result<Option<&'a Conversation>> {
     let Some(slug) = sender else { return Ok(None) };
-    let (_, _, task) = library.session_workspace(slug).context("找不到发起会话")?;
-    ensure!(!task.archived, "发起会话已归档");
+    let (_, _, task) = library
+        .session_workspace(slug)
+        .context(t("Initiating session not found", "找不到发起会话"))?;
+    ensure!(
+        !task.archived,
+        t("Initiating session is archived", "发起会话已归档")
+    );
     Ok(Some(task))
 }
 
@@ -36,14 +44,26 @@ impl Host {
         let own_group = sender.and_then(|slug| library.member_group(slug));
         let member = own_group.is_some() || source.is_some_and(Conversation::is_group_member);
         if matches!(action, G::Create { .. } | G::Add { .. }) {
-            ensure!(!member, "群成员会话不能创建群聊或添加群成员");
+            ensure!(
+                !member,
+                t(
+                    "Group member sessions cannot create group chats or add group members",
+                    "群成员会话不能创建群聊或添加群成员"
+                )
+            );
             ensure!(
                 source.is_none_or(|s| s.helper_for.is_none() || s.allow_delegation),
-                "当前协作会话未获准继续分派"
+                t(
+                    "Current collaboration session is not authorized to delegate further",
+                    "当前协作会话未获准继续分派"
+                )
             );
             ensure!(
                 !self.in_notification_turn(sender),
-                "异步结果汇总轮次不能创建群聊或添加群成员"
+                t(
+                    "Cannot create group chats or add group members during an async result summary turn",
+                    "异步结果汇总轮次不能创建群聊或添加群成员"
+                )
             );
         }
         if member {
@@ -57,21 +77,32 @@ impl Host {
                         | G::Show { .. }
                         | G::Send { .. }
                 ),
-                "此操作由用户在应用或普通终端中执行"
+                t(
+                    "This action must be performed by the user in the app or a regular terminal",
+                    "此操作由用户在应用或普通终端中执行"
+                )
             );
         }
         if matches!(
             action,
             G::Delete { .. } | G::Draft { .. } | G::Mentions { .. }
         ) {
-            ensure!(sender.is_none(), "此操作由用户在应用或普通终端中执行");
+            ensure!(
+                sender.is_none(),
+                t(
+                    "This action must be performed by the user in the app or a regular terminal",
+                    "此操作由用户在应用或普通终端中执行"
+                )
+            );
         }
         let id = match action {
             G::List { workspace } => {
                 if let Some(id) = &workspace
                     && !member
                 {
-                    library.workspace_by_id(id).context("找不到指定工作区")?;
+                    library
+                        .workspace_by_id(id)
+                        .context(t("Workspace not found", "找不到指定工作区"))?;
                 }
                 return Ok(Value::Array(
                     library
@@ -94,7 +125,7 @@ impl Host {
             } => {
                 library
                     .workspace_by_id(&workspace)
-                    .context("找不到指定工作区")?;
+                    .context(t("Workspace not found", "找不到指定工作区"))?;
                 let group = Group {
                     id: Uuid::new_v4(),
                     name,
@@ -105,7 +136,10 @@ impl Host {
             }
             G::Member { action } => return self.group_member(action),
             G::Mentions { group_id, clear } => return self.group_mentions(group_id, clear),
-            G::Open { .. } | G::Close { .. } => bail!("此操作需要打开 yi-code 窗口"),
+            G::Open { .. } | G::Close { .. } => bail!(t(
+                "This action requires opening the yi-code window",
+                "此操作需要打开 yi-code 窗口"
+            )),
             G::Show { group_id }
             | G::Host { group_id, .. }
             | G::Draft { group_id, .. }
@@ -121,9 +155,14 @@ impl Host {
         };
         ensure!(
             !member || own_group.is_some_and(|g| g.id == id),
-            "托管会话只能访问自己所在的群聊"
+            t(
+                "Managed sessions can only access their own group chat",
+                "托管会话只能访问自己所在的群聊"
+            )
         );
-        let (area, group) = library.group(id).context("找不到指定群聊")?;
+        let (area, group) = library
+            .group(id)
+            .context(t("Group chat not found", "找不到指定群聊"))?;
         let log = &self.groups.logs[&id];
         match action {
             G::Show { .. } => {
@@ -159,8 +198,14 @@ impl Host {
                     .map(|chat| chat.core.status(false, false, false))
             })),
             G::Send { text, to, all, .. } => {
-                ensure!(!all || to.is_none(), "--all 和 --to 不能同时使用");
-                ensure!(!text.trim().is_empty(), "消息内容为空");
+                ensure!(
+                    !all || to.is_none(),
+                    t("--all and --to cannot be used together", "--all 和 --to 不能同时使用")
+                );
+                ensure!(
+                    !text.trim().is_empty(),
+                    t("Message content is empty", "消息内容为空")
+                );
                 let target = if let Some(slug) = &to {
                     member_index(group, slug)?;
                     Target::Member(slug)
@@ -190,7 +235,10 @@ impl Host {
             G::Host {
                 member_slug, clear, ..
             } => {
-                ensure!(clear == member_slug.is_none(), "请指定成员或使用 --clear");
+                ensure!(
+                    clear == member_slug.is_none(),
+                    t("Please specify a member or use --clear", "请指定成员或使用 --clear")
+                );
                 if let Some(slug) = &member_slug {
                     member_index(group, slug)?;
                 }
@@ -212,11 +260,20 @@ impl Host {
                 let receipt = self.save_group(area.id.clone(), next, None)?;
                 self.remove_session_data(&[&member_slug])
                     .and(save_json(&self.dir, STATE_FILE, &self.handoff))
-                    .context("群成员已移除，部分数据清理失败")?;
+                    .context(t(
+                        "Group member removed, but some data cleanup failed",
+                        "群成员已移除，部分数据清理失败",
+                    ))?;
                 Ok(receipt)
             }
             G::Delete { confirm, .. } => {
-                ensure!(confirm, "请使用 --confirm 确认删除群聊");
+                ensure!(
+                    confirm,
+                    t(
+                        "Please pass --confirm to confirm deleting the group chat",
+                        "请使用 --confirm 确认删除群聊"
+                    )
+                );
                 self.ensure_group_editable(id, None)?;
                 let members = group.members.clone();
                 let workspace = area.id.clone();
@@ -225,10 +282,13 @@ impl Host {
                 self.remove_session_data(&slugs)
                     .and(self.remove_group_data(id))
                     .and(save_json(&self.dir, STATE_FILE, &self.handoff))
-                    .context("群聊已删除，部分数据清理失败")?;
+                    .context(t(
+                        "Group chat deleted, but some data cleanup failed",
+                        "群聊已删除，部分数据清理失败",
+                    ))?;
                 Ok(json!({"applied":true}))
             }
-            _ => unreachable!("已处理的群聊命令"),
+            _ => unreachable!("{}", t("handled group command", "已处理的群聊命令")),
         }
     }
 
@@ -243,10 +303,23 @@ impl Host {
                 member_slug,
                 ..
             } => (*group_id, member_slug),
-            M::Open { .. } => bail!("此操作需要打开 yi-code 窗口"),
-            M::Config { .. } | M::Approve { .. } => unreachable!("配置与审批由请求入口分发"),
+            M::Open { .. } => bail!(t(
+                "This action requires opening the yi-code window",
+                "此操作需要打开 yi-code 窗口"
+            )),
+            M::Config { .. } | M::Approve { .. } => unreachable!(
+                "{}",
+                t(
+                    "config and approval are dispatched at request entry",
+                    "配置与审批由请求入口分发"
+                )
+            ),
         };
-        let (area, group) = self.store.library.group(id).context("找不到指定群聊")?;
+        let (area, group) = self
+            .store
+            .library
+            .group(id)
+            .context(t("Group chat not found", "找不到指定群聊"))?;
         let index = member_index(group, slug)?;
         if let M::Rename { name, .. } = &action {
             let mut next = group.clone();
@@ -257,7 +330,7 @@ impl Host {
             .sessions
             .iter()
             .find(|s| s.slug == *slug)
-            .context("成员会话已移除")?;
+            .context(t("Member session has been removed", "成员会话已移除"))?;
         let config = self.chats.get(slug).map(|chat| chat.config.snapshot());
         let mut value = self.info(task).value(task, &area.id, config);
         value["group_id"] = json!(id);
@@ -276,16 +349,25 @@ impl Host {
         confirm: bool,
         sender: Option<&str>,
     ) -> Result<Value> {
-        crate::bot_commands::require_terminal_user(sender, "群成员审批")?;
-        ensure!(confirm, "请核对审批内容和选项后使用 --confirm 确认");
+        crate::bot_commands::require_terminal_user(sender, t("Group member approval", "群成员审批"))?;
+        ensure!(
+            confirm,
+            t(
+                "Please review the approval details and options, then pass --confirm to confirm",
+                "请核对审批内容和选项后使用 --confirm 确认"
+            )
+        );
         let (_, group) = self
             .store
             .library
             .group(group_id)
-            .context("找不到指定群聊")?;
+            .context(t("Group chat not found", "找不到指定群聊"))?;
         member_index(group, &member_slug)?;
         self.available(&member_slug)?;
-        let chat = self.chats.get_mut(&member_slug).context("会话尚未连接")?;
+        let chat = self
+            .chats
+            .get_mut(&member_slug)
+            .context(t("Session is not connected yet", "会话尚未连接"))?;
         crate::session_commands::respond(
             &mut chat.core,
             sender,
@@ -309,10 +391,15 @@ impl Host {
         if let Some(task) = group_sender(library, sender)? {
             ensure!(
                 !task.is_group_member() && library.member_group(&task.slug).is_none(),
-                "操作群成员会话由用户在应用或普通终端中执行"
+                t(
+                    "Managing group member sessions must be performed by the user in the app or a regular terminal",
+                    "操作群成员会话由用户在应用或普通终端中执行"
+                )
             );
         }
-        let (_, group) = library.group(id).context("找不到指定群聊")?;
+        let (_, group) = library
+            .group(id)
+            .context(t("Group chat not found", "找不到指定群聊"))?;
         member_index(group, &slug)?;
         self.connect(&slug)?.prepare_config(options, sender)?;
         Ok(slug)
@@ -371,12 +458,16 @@ impl Host {
         self.groups.active.remove(&id);
         self.handoff.group_drafts.remove(&id);
         self.handoff.unread_group_mentions.remove(&id);
-        remove_file(self.groups.dir.join(format!("{id}.json"))).context("清理群聊历史失败")
+        remove_file(self.groups.dir.join(format!("{id}.json")))
+            .context(t("Failed to clean up group chat history", "清理群聊历史失败"))
     }
 
     fn group_draft(&mut self, id: Uuid, text: Option<String>, clear: bool) -> Result<Value> {
         if clear || text.is_some() {
-            ensure!(!clear || text.is_none(), "--text 和 --clear 不能同时使用");
+            ensure!(
+                !clear || text.is_none(),
+                t("--text and --clear cannot be used together", "--text 和 --clear 不能同时使用")
+            );
             let old = if let Some(text) = text.filter(|s| !s.trim().is_empty()) {
                 self.handoff.group_drafts.insert(id, text)
             } else {
@@ -398,10 +489,16 @@ impl Host {
 
     fn group_mentions(&mut self, group_id: Option<Uuid>, clear: bool) -> Result<Value> {
         if let Some(id) = group_id {
-            self.store.library.group(id).context("找不到指定群聊")?;
+            self.store
+                .library
+                .group(id)
+                .context(t("Group chat not found", "找不到指定群聊"))?;
         }
         if clear {
-            let id = group_id.context("请指定要标记已读的群聊")?;
+            let id = group_id.context(t(
+                "Please specify the group chat to mark as read",
+                "请指定要标记已读的群聊",
+            ))?;
             if self.handoff.unread_group_mentions.remove(&id)
                 && let Err(error) = save_json(&self.dir, STATE_FILE, &self.handoff)
             {

@@ -1,3 +1,4 @@
+use crate::i18n::t;
 use anyhow::{Context as _, Result, anyhow, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use image::{DynamicImage, ImageFormat, ImageReader, Limits, imageops::FilterType};
@@ -37,7 +38,11 @@ pub(crate) fn stage_paths(
 pub fn check_count(count: usize) -> Result<()> {
     ensure!(
         count <= MAX_ATTACHMENTS,
-        "每条消息最多添加 {MAX_ATTACHMENTS} 个附件"
+        "{}",
+        crate::tf!(
+            "Up to {MAX_ATTACHMENTS} attachments can be added per message",
+            "每条消息最多添加 {MAX_ATTACHMENTS} 个附件"
+        )
     );
     Ok(())
 }
@@ -54,16 +59,22 @@ pub fn prepare_path(path: &Path, directory: &Path) -> Result<PreparedAttachment>
             .file_name()
             .unwrap_or(path.as_os_str())
             .to_string_lossy();
-        format!("无法添加「{name}」")
+        crate::tf!("Failed to add \"{name}\"", "无法添加「{name}」")
     })
 }
 
 fn prepare_file(path: &Path, directory: &Path) -> Result<PreparedAttachment> {
-    ensure!(path.is_file(), "请选择文件");
-    let filename = path.file_name().context("无法获得文件名")?;
+    ensure!(path.is_file(), "{}", t("Please select a file", "请选择文件"));
+    let filename = path
+        .file_name()
+        .context(t("Failed to get file name", "无法获得文件名"))?;
     let name = filename.to_string_lossy().into_owned();
     let file = File::open(path)?;
-    ensure!(file.metadata()?.len() <= MAX_FILE_BYTES, "文件超过 20 MiB");
+    ensure!(
+        file.metadata()?.len() <= MAX_FILE_BYTES,
+        "{}",
+        t("File exceeds 20 MiB", "文件超过 20 MiB")
+    );
 
     let reader = BufReader::new(file);
     if let Some(format) = ImageFormat::from_path(path).ok().filter(|format| {
@@ -86,10 +97,19 @@ fn prepare_file(path: &Path, directory: &Path) -> Result<PreparedAttachment> {
     let destination = dir.path().join(filename);
     let mut output = File::create_new(&destination)?;
     let size = io::copy(&mut reader.take(MAX_FILE_BYTES + 1), &mut output)?;
-    ensure!(size <= MAX_FILE_BYTES, "文件超过 20 MiB");
+    ensure!(
+        size <= MAX_FILE_BYTES,
+        "{}",
+        t("File exceeds 20 MiB", "文件超过 20 MiB")
+    );
     output.flush()?;
     let path = dunce::canonicalize(destination)?;
-    let uri = Url::from_file_path(path).map_err(|_| anyhow!("无法生成附件链接"))?;
+    let uri = Url::from_file_path(path).map_err(|_| {
+        anyhow!(
+            "{}",
+            t("Failed to generate attachment link", "无法生成附件链接")
+        )
+    })?;
     Ok(PreparedAttachment::File(
         FileAttachment {
             name,
@@ -104,7 +124,7 @@ pub fn prepare_image(name: String, image: DynamicImage) -> Result<PreparedAttach
     let mut png = Cursor::new(Vec::new());
     image
         .write_to(&mut png, ImageFormat::Png)
-        .context("无法编码 PNG 图片")?;
+        .context(t("Failed to encode PNG image", "无法编码 PNG 图片"))?;
     Ok(PreparedAttachment::Image(
         ImageAttachment {
             name,
@@ -205,7 +225,7 @@ mod tests {
         let Err(error) = stage_paths(&paths, root.path()) else {
             panic!("应拒绝超过数量限制的附件");
         };
-        assert_eq!(error.to_string(), "每条消息最多添加 8 个附件");
+        assert_eq!(error.to_string(), "Up to 8 attachments can be added per message");
     }
 
     #[test]
@@ -220,7 +240,7 @@ mod tests {
         let Err(error) = stage_paths(&[file], root.path()) else {
             panic!("应拒绝超过大小限制的文件");
         };
-        assert_eq!(error.root_cause().to_string(), "文件超过 20 MiB");
+        assert_eq!(error.root_cause().to_string(), "File exceeds 20 MiB");
 
         let image = root.path().join("过宽.png");
         DynamicImage::new_rgb8(16_385, 1).save(&image).unwrap();

@@ -417,7 +417,7 @@ pub fn executable(name: &str) -> Result<PathBuf> {
     all_executables(name)
         .into_iter()
         .next()
-        .with_context(|| format!("PATH 中找不到 {name}"))
+        .with_context(|| crate::tf!("{name} not found in PATH", "PATH 中找不到 {name}"))
 }
 
 pub fn external_executable(name: &str) -> Result<PathBuf> {
@@ -431,7 +431,10 @@ pub fn external_executable(name: &str) -> Result<PathBuf> {
             VoltaShimResolution::Broken => continue,
         }
     }
-    bail!("找不到可用的 {name}")
+    bail!(
+        "{}",
+        crate::tf!("No usable {name} found", "找不到可用的 {name}")
+    )
 }
 
 enum ShimTarget {
@@ -662,7 +665,7 @@ pub fn codex_command() -> Result<Command> {
             return res;
         }
     }
-    bail!("未发现 Codex CLI")
+    bail!("{}", t("Codex CLI not found", "未发现 Codex CLI"))
 }
 
 pub fn npm_command() -> Result<Command> {
@@ -692,7 +695,10 @@ pub fn npm_command() -> Result<Command> {
         cmd.args(["/d", "/c"]).arg(shim);
         return Ok(cmd);
     }
-    bail!("请先安装 Node.js 和 npm")
+    bail!(
+        "{}",
+        t("Please install Node.js and npm first", "请先安装 Node.js 和 npm")
+    )
 }
 
 pub fn codex_npm_package_dir(prefix: &Path) -> PathBuf {
@@ -716,7 +722,10 @@ pub fn codex_npm_prefix() -> Result<PathBuf> {
             return Ok(prefix);
         }
     }
-    bail!("找不到 Codex 的 npm 入口")
+    bail!(
+        "{}",
+        t("Codex npm entry point not found", "找不到 Codex 的 npm 入口")
+    )
 }
 
 pub fn opencode_npm_package_dir(prefix: &Path) -> PathBuf {
@@ -830,7 +839,13 @@ pub fn opencode_npm_prefix() -> Result<PathBuf> {
             return Ok(prefix);
         }
     }
-    bail!("找不到 OpenCode 的 npm 入口")
+    bail!(
+        "{}",
+        t(
+            "OpenCode npm entry point not found",
+            "找不到 OpenCode 的 npm 入口"
+        )
+    )
 }
 
 pub fn opencode_command() -> Result<Command> {
@@ -868,7 +883,7 @@ pub fn opencode_command() -> Result<Command> {
         }
         return Ok(cmd);
     }
-    bail!("未发现 OpenCode CLI")
+    bail!("{}", t("OpenCode CLI not found", "未发现 OpenCode CLI"))
 }
 
 pub fn codebuddy_npm_package_dir(prefix: &Path) -> PathBuf {
@@ -901,7 +916,13 @@ pub fn codebuddy_npm_prefix() -> Result<PathBuf> {
             return Ok(prefix);
         }
     }
-    bail!("找不到完整的 CodeBuddy npm 安装")
+    bail!(
+        "{}",
+        t(
+            "Complete CodeBuddy npm installation not found",
+            "找不到完整的 CodeBuddy npm 安装"
+        )
+    )
 }
 
 pub fn codebuddy_command() -> Result<Command> {
@@ -922,7 +943,7 @@ pub fn codebuddy_command() -> Result<Command> {
             }
         }
     }
-    bail!("未发现 CodeBuddy CLI")
+    bail!("{}", t("CodeBuddy CLI not found", "未发现 CodeBuddy CLI"))
 }
 
 pub fn pi_npm_package_dir(prefix: &Path) -> PathBuf {
@@ -978,7 +999,13 @@ pub fn pi_npm_prefix() -> Result<PathBuf> {
             return Ok(prefix);
         }
     }
-    bail!("找不到完整的 Pi npm 安装")
+    bail!(
+        "{}",
+        t(
+            "Complete Pi npm installation not found",
+            "找不到完整的 Pi npm 安装"
+        )
+    )
 }
 
 pub fn pi_command() -> Result<Command> {
@@ -997,7 +1024,7 @@ pub fn pi_command() -> Result<Command> {
             return res;
         }
     }
-    bail!("未发现 Pi CLI")
+    bail!("{}", t("Pi CLI not found", "未发现 Pi CLI"))
 }
 
 /// Runs a command inside a visible Windows console window with UTF-8 output,
@@ -1030,10 +1057,17 @@ pub fn run_interactive_console(
     }
     let safe_title = title.replace(['\r', '\n', '&', '|', '<', '>', '^', '%'], " ");
     let safe_banner = banner.replace(['\r', '\n', '&', '|', '<', '>', '^', '%'], " ");
-    let script = format!(
-        "@echo off\r\nchcp 65001 >nul\r\ntitle {safe_title}\r\necho.\r\necho   {safe_banner}\r\necho.\r\n{invoke}\r\nset \"YI_EXIT=%ERRORLEVEL%\"\r\nif not \"%YI_EXIT%\"==\"0\" (\r\n  echo.\r\n  echo   命令已退出（错误码 %YI_EXIT%），按任意键关闭窗口…\r\n  pause >nul\r\n)\r\nexit /b %YI_EXIT%\r\n"
+    let exit_notice = t(
+        "Command exited (code %YI_EXIT%). Press any key to close window...",
+        "命令已退出（错误码 %YI_EXIT%），按任意键关闭窗口…",
     );
-    std::fs::write(&script_path, script.as_bytes()).context("无法创建终端启动脚本")?;
+    let script = format!(
+        "@echo off\r\nchcp 65001 >nul\r\ntitle {safe_title}\r\necho.\r\necho   {safe_banner}\r\necho.\r\n{invoke}\r\nset \"YI_EXIT=%ERRORLEVEL%\"\r\nif not \"%YI_EXIT%\"==\"0\" (\r\n  echo.\r\n  echo   {exit_notice}\r\n  pause >nul\r\n)\r\nexit /b %YI_EXIT%\r\n"
+    );
+    std::fs::write(&script_path, script.as_bytes()).context(t(
+        "Failed to create terminal launcher script",
+        "无法创建终端启动脚本",
+    ))?;
 
     let mut launcher = Command::new(executable("cmd.exe")?);
     launcher
@@ -1062,7 +1096,7 @@ pub fn run_interactive_console(
         Ok(child) => child,
         Err(error) => {
             let _ = std::fs::remove_file(&script_path);
-            return Err(error).context("无法打开终端窗口");
+            return Err(error).context(t("Failed to open terminal window", "无法打开终端窗口"));
         }
     };
     if let Some(job) = &job {
@@ -1081,7 +1115,12 @@ pub fn run_interactive_console(
                 }
                 std::thread::sleep(std::time::Duration::from_millis(300));
             }
-            Err(error) => break Err(error).context("等待终端窗口退出失败"),
+            Err(error) => {
+                break Err(error).context(t(
+                    "Failed while waiting for terminal window to exit",
+                    "等待终端窗口退出失败",
+                ));
+            }
         }
     };
     let _ = std::fs::remove_file(&script_path);
@@ -1114,7 +1153,7 @@ pub fn process_job() -> io::Result<OwnedHandle> {
 pub(crate) fn assign_child_job(job: &OwnedHandle, child: &tokio::process::Child) -> io::Result<()> {
     let handle = child
         .raw_handle()
-        .ok_or_else(|| io::Error::other("进程已退出"))?;
+        .ok_or_else(|| io::Error::other(t("Process has already exited", "进程已退出")))?;
     // 在调用期间由 child 持有句柄。
     assign_job(job, unsafe { BorrowedHandle::borrow_raw(handle) })
 }

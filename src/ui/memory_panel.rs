@@ -39,8 +39,12 @@ pub(super) struct MemoryPanelState {
 
 impl MemoryPanelState {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
-        let add_input = cx.new(|cx| InputState::new(window, cx).placeholder("记住新的内容…"));
-        let edit_input = cx.new(|cx| TextareaState::new(window, cx).placeholder("修改记忆内容…"));
+        let add_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t("Remember something new…", "记住新的内容…"))
+        });
+        let edit_input = cx.new(|cx| {
+            TextareaState::new(window, cx).placeholder(t("Edit memory…", "修改记忆内容…"))
+        });
         cx.subscribe_in(
             &add_input,
             window,
@@ -95,16 +99,23 @@ impl Workspace {
                 if text.trim().is_empty() {
                     return;
                 }
-                match store.add(&scope, &text, HistorySource::Manual, "手动") {
+                match store.add(&scope, &text, HistorySource::Manual, t("Manual", "手动")) {
                     Ok(_) => {
                         self.memory_panel.add_input.update(cx, |input, cx| {
                             input.set_value("", window, cx);
                         });
                         self.error = None;
-                        self.push_notice(notices::NoticeLevel::Success, "记忆已添加", cx);
+                        self.push_notice(
+                            notices::NoticeLevel::Success,
+                            t("Memory added", "记忆已添加"),
+                            cx,
+                        );
                     }
                     Err(error) => {
-                        self.error = Some(format!("添加记忆失败：{error:#}"));
+                        self.error = Some(tf!(
+                            "Failed to add memory: {error:#}",
+                            "添加记忆失败：{error:#}"
+                        ));
                     }
                 }
             }
@@ -123,14 +134,27 @@ impl Workspace {
                     return;
                 };
                 let text = self.memory_panel.edit_input.read(cx).value().to_string();
-                match store.update(&scope, entry, &text, HistorySource::Manual, "手动") {
+                match store.update(
+                    &scope,
+                    entry,
+                    &text,
+                    HistorySource::Manual,
+                    t("Manual", "手动"),
+                ) {
                     Ok(_) => {
                         self.memory_panel.edit_entry = None;
                         self.error = None;
-                        self.push_notice(notices::NoticeLevel::Success, "记忆已更新", cx);
+                        self.push_notice(
+                            notices::NoticeLevel::Success,
+                            t("Memory updated", "记忆已更新"),
+                            cx,
+                        );
                     }
                     Err(error) => {
-                        self.error = Some(format!("修改记忆失败：{error:#}"));
+                        self.error = Some(tf!(
+                            "Failed to update memory: {error:#}",
+                            "修改记忆失败：{error:#}"
+                        ));
                     }
                 }
             }
@@ -138,29 +162,48 @@ impl Workspace {
                 self.memory_panel.edit_entry = None;
             }
             MemoryAction::Delete(scope, entry) => {
-                match store.delete(&scope, &entry, HistorySource::Manual, "手动") {
+                match store.delete(&scope, &entry, HistorySource::Manual, t("Manual", "手动")) {
                     Ok(_) => {
                         self.error = None;
-                        self.push_notice(notices::NoticeLevel::Success, "记忆已删除", cx);
+                        self.push_notice(
+                            notices::NoticeLevel::Success,
+                            t("Memory deleted", "记忆已删除"),
+                            cx,
+                        );
                     }
                     Err(error) => {
-                        self.error = Some(format!("删除记忆失败：{error:#}"));
+                        self.error = Some(tf!(
+                            "Failed to delete memory: {error:#}",
+                            "删除记忆失败：{error:#}"
+                        ));
                     }
                 }
             }
             MemoryAction::Move(from, entry, to) => {
                 let target_label = self.memory_scope_label(&to);
-                match store.move_entry(&from, &entry, &to, HistorySource::Manual, "手动") {
+                match store.move_entry(
+                    &from,
+                    &entry,
+                    &to,
+                    HistorySource::Manual,
+                    t("Manual", "手动"),
+                ) {
                     Ok(_) => {
                         self.error = None;
                         self.push_notice(
                             notices::NoticeLevel::Success,
-                            format!("记忆已转移至「{target_label}」"),
+                            tf!(
+                                "Memory moved to \"{target_label}\"",
+                                "记忆已转移至「{target_label}」"
+                            ),
                             cx,
                         );
                     }
                     Err(error) => {
-                        self.error = Some(format!("转移记忆失败：{error:#}"));
+                        self.error = Some(tf!(
+                            "Failed to move memory: {error:#}",
+                            "转移记忆失败：{error:#}"
+                        ));
                     }
                 }
             }
@@ -170,30 +213,36 @@ impl Workspace {
                         self.error = None;
                     }
                     Err(error) => {
-                        self.error = Some(format!("调整记忆顺序失败：{error:#}"));
+                        self.error = Some(tf!(
+                            "Failed to reorder memory: {error:#}",
+                            "调整记忆顺序失败：{error:#}"
+                        ));
                     }
                 }
             }
             MemoryAction::Restore(scope, history_id, action) => {
-                match store.restore_from_history(&scope, history_id, "手动") {
+                match store.restore_from_history(&scope, history_id, t("Manual", "手动")) {
                     Ok(_) => {
                         self.memory_panel.tab = MemoryTab::Entries;
                         self.error = None;
                         self.push_notice(
                             notices::NoticeLevel::Success,
                             if action == HistoryAction::Update {
-                                "已撤回这次修改"
+                                t("Reverted this edit", "已撤回这次修改")
                             } else {
-                                "已从历史记录恢复该条记忆"
+                                t("Restored memory from history", "已从历史记录恢复该条记忆")
                             },
                             cx,
                         );
                     }
                     Err(error) => {
                         self.error = Some(if action == HistoryAction::Update {
-                            format!("撤回修改失败：{error:#}")
+                            tf!("Failed to revert edit: {error:#}", "撤回修改失败：{error:#}")
                         } else {
-                            format!("恢复记忆失败：{error:#}")
+                            tf!(
+                                "Failed to restore memory: {error:#}",
+                                "恢复记忆失败：{error:#}"
+                            )
                         });
                     }
                 }
@@ -207,7 +256,10 @@ impl Workspace {
                         self.error = None;
                     }
                     Err(error) => {
-                        self.error = Some(format!("无法打开 MEMORY.md：{error:#}"));
+                        self.error = Some(tf!(
+                            "Unable to open MEMORY.md: {error:#}",
+                            "无法打开 MEMORY.md：{error:#}"
+                        ));
                     }
                 }
             }
@@ -217,14 +269,14 @@ impl Workspace {
 
     pub(super) fn memory_scope_label(&self, scope: &MemoryScope) -> String {
         match scope {
-            MemoryScope::Global => "全局记忆".into(),
+            MemoryScope::Global => t("Global Memory", "全局记忆").into(),
             MemoryScope::Bot(id) => match self.view.library.global_bot(*id) {
-                Some(bot) => format!("{} · 对话记忆", bot.name),
-                None => "Bot 记忆".into(),
+                Some(bot) => tf!("{} · Chat Memory", "{} · 对话记忆", bot.name),
+                None => t("Bot Memory", "Bot 记忆").into(),
             },
             MemoryScope::Project(key) => match self.view.library.project_by_memory_key(key) {
-                Some(project) => format!("项目记忆 · {}", project.name()),
-                None => "项目记忆".into(),
+                Some(project) => tf!("Project Memory · {}", "项目记忆 · {}", project.name()),
+                None => t("Project Memory", "项目记忆").into(),
             },
         }
     }
@@ -232,7 +284,7 @@ impl Workspace {
     fn move_targets(&self, current: &MemoryScope) -> Vec<(MemoryScope, String)> {
         let mut out = Vec::new();
         if *current != MemoryScope::Global {
-            out.push((MemoryScope::Global, "全局记忆".into()));
+            out.push((MemoryScope::Global, t("Global Memory", "全局记忆").into()));
         }
         for bot in &self.view.library.global_bots {
             let scope = MemoryScope::Bot(bot.id);
@@ -243,7 +295,7 @@ impl Workspace {
         for project in self.view.library.projects.iter().filter(|p| !p.scratch) {
             let scope = MemoryScope::Project(project.memory_key());
             if scope != *current {
-                out.push((scope, format!("项目 · {}", project.name())));
+                out.push((scope, tf!("Project · {}", "项目 · {}", project.name())));
             }
         }
         out
@@ -259,31 +311,47 @@ impl Workspace {
         let foreground = cx.theme().foreground;
         let (title, subtitle) = match scope {
             MemoryScope::Global => (
-                "全局记忆".to_owned(),
-                "跨项目共享的用户偏好、本机环境与通用教训，所有会话与 Bot 均可参考。".to_owned(),
+                t("Global Memory", "全局记忆").to_owned(),
+                t(
+                    "User preferences, local environment, and general lessons shared across all projects, sessions, and Bots.",
+                    "跨项目共享的用户偏好、本机环境与通用教训，所有会话与 Bot 均可参考。",
+                )
+                .to_owned(),
             ),
             MemoryScope::Bot(id) => match self.view.library.global_bot(*id) {
                 Some(bot) => (
-                    format!("{} · 专属记忆", bot.name),
-                    "该 Bot 的专属记忆。在「对话」中仅加载全局与本记忆；进入项目时自动附加当前项目记忆。"
-                        .to_owned(),
+                    tf!("{} · Dedicated Memory", "{} · 专属记忆", bot.name),
+                    t(
+                        "Dedicated memory for this Bot. In Chats, only global and Bot memory are loaded; inside a project, project memory is also attached.",
+                        "该 Bot 的专属记忆。在「对话」中仅加载全局与本记忆；进入项目时自动附加当前项目记忆。",
+                    )
+                    .to_owned(),
                 ),
                 None => (
-                    "Bot 记忆".to_owned(),
-                    "管理该 Bot 的长期记忆条目。".to_owned(),
+                    t("Bot Memory", "Bot 记忆").to_owned(),
+                    t(
+                        "Manage long-term memory entries for this Bot.",
+                        "管理该 Bot 的长期记忆条目。",
+                    )
+                    .to_owned(),
                 ),
             },
             MemoryScope::Project(key) => match self.view.library.project_by_memory_key(key) {
                 Some(project) => (
-                    format!("{} · 项目记忆", project.name()),
-                    format!(
+                    tf!("{} · Project Memory", "{} · 项目记忆", project.name()),
+                    tf!(
+                        "Shared memory for project \"{}\". Applies across all worktrees and sessions and persists even if a worktree is deleted.",
                         "属于项目「{}」的共享记忆，该项目下所有工作树与会话自动生效，删除工作树不会丢失。",
                         project.name()
                     ),
                 ),
                 None => (
-                    "项目记忆".to_owned(),
-                    "管理该项目的共享记忆条目。".to_owned(),
+                    t("Project Memory", "项目记忆").to_owned(),
+                    t(
+                        "Manage shared memory entries for this project.",
+                        "管理该项目的共享记忆条目。",
+                    )
+                    .to_owned(),
                 ),
             },
         };
@@ -511,7 +579,7 @@ impl Workspace {
         let mut list = col().w_full().p_3().gap_3p5().child(nav_item(
             "memory-nav-global".into(),
             MemoryScope::Global,
-            "全局记忆".into(),
+            t("Global Memory", "全局记忆").into(),
             global_icon,
             global_count,
             true,
@@ -576,7 +644,11 @@ impl Workspace {
                     cx,
                 ));
             }
-            list = list.child(section_card("项目", project_count, project_items));
+            list = list.child(section_card(
+                t("Projects", "项目"),
+                project_count,
+                project_items,
+            ));
         }
 
         col()
@@ -607,7 +679,7 @@ impl Workspace {
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.foreground)
-                            .child("记忆中心"),
+                            .child(t("Memory Center", "记忆中心")),
                     ),
             )
             .child(
@@ -634,7 +706,7 @@ impl Workspace {
                 row()
                     .id("memory-tab-entries")
                     .role(Role::Button)
-                    .aria_label("它知道的事")
+                    .aria_label(t("What It Knows", "它知道的事"))
                     .flex_1()
                     .h(px(30.))
                     .justify_center()
@@ -664,7 +736,7 @@ impl Workspace {
                             cx,
                         );
                     }))
-                    .child("它知道的事")
+                    .child(t("What It Knows", "它知道的事"))
                     .child(
                         div()
                             .px_1p5()
@@ -689,7 +761,7 @@ impl Workspace {
                 row()
                     .id("memory-tab-history")
                     .role(Role::Button)
-                    .aria_label("历史记录")
+                    .aria_label(t("History", "历史记录"))
                     .flex_1()
                     .h(px(30.))
                     .justify_center()
@@ -719,7 +791,7 @@ impl Workspace {
                             cx,
                         );
                     }))
-                    .child("历史记录")
+                    .child(t("History", "历史记录"))
                     .when(history_count > 0, |d| {
                         d.child(
                             div()
@@ -783,8 +855,11 @@ impl Workspace {
                             .icon(Asset::ExternalLink)
                             .size(px(22.))
                             .rounded(px(6.))
-                            .accessibility_label("打开 MEMORY.md")
-                            .tooltip("在外部编辑器中打开 MEMORY.md")
+                            .accessibility_label(t("Open MEMORY.md", "打开 MEMORY.md"))
+                            .tooltip(t(
+                                "Open MEMORY.md in external editor",
+                                "在外部编辑器中打开 MEMORY.md",
+                            ))
                             .on_click(cx.listener(move |s, _, w, cx| {
                                 s.click(
                                     Click::Memory(MemoryAction::OpenFile(scope_open.clone())),
@@ -806,7 +881,10 @@ impl Workspace {
                             } else {
                                 theme.muted_foreground
                             })
-                            .child(format!("{line_count} / {max_lines} 行")),
+                            .child(tf!(
+                                "{line_count} / {max_lines} lines",
+                                "{line_count} / {max_lines} 行"
+                            )),
                     )
                     .child(
                         div()
@@ -849,7 +927,7 @@ impl Workspace {
                     Input::new(&self.memory_panel.add_input)
                         .appearance(false)
                         .h(px(28.))
-                        .aria_label("记住新的内容"),
+                        .aria_label(t("Remember something new", "记住新的内容")),
                 ),
             )
             .child(
@@ -859,7 +937,7 @@ impl Workspace {
                     .h(px(26.))
                     .px_2p5()
                     .rounded(px(7.))
-                    .label("记住")
+                    .label(t("Remember", "记住"))
                     .on_click(cx.listener(move |s, _, w, cx| {
                         s.click(Click::Memory(MemoryAction::Add(scope_add.clone())), w, cx);
                     })),
@@ -874,14 +952,14 @@ impl Workspace {
     ) -> AnyElement {
         let cancel = Button::new(("memory-cancel-edit", index))
             .small()
-            .label("取消")
+            .label(t("Cancel", "取消"))
             .on_click(cx.listener(|s, _, w, cx| {
                 s.click(Click::Memory(MemoryAction::CancelEdit), w, cx);
             }));
         let save = Button::new(("memory-save-edit", index))
             .primary()
             .small()
-            .label("保存")
+            .label(t("Save", "保存"))
             .on_click(cx.listener(move |s, _, w, cx| {
                 s.click(Click::Memory(MemoryAction::SaveEdit(scope.clone())), w, cx);
             }));
@@ -897,7 +975,7 @@ impl Workspace {
             .child(
                 Textarea::new(&self.memory_panel.edit_input)
                     .h(px(84.))
-                    .aria_label("编辑记忆内容"),
+                    .aria_label(t("Edit memory", "编辑记忆内容")),
             )
             .child(row().justify_end().gap_1p5().child(cancel).child(save))
             .into_any_element()
@@ -914,7 +992,10 @@ impl Workspace {
         let store = MemoryStore::new(&self.ui_state_dir);
         let mut doc_error = None;
         let doc = store.load(scope).unwrap_or_else(|error| {
-            doc_error = Some(format!("无法读取记忆：{error:#}"));
+            doc_error = Some(tf!(
+                "Unable to read memory: {error:#}",
+                "无法读取记忆：{error:#}"
+            ));
             crate::memory::MemoryDoc {
                 scope: scope.clone(),
                 file_path: store.file_path(scope),
@@ -926,7 +1007,10 @@ impl Workspace {
         });
         let mut history_error = None;
         let history = store.load_history(scope).unwrap_or_else(|error| {
-            history_error = Some(format!("无法读取记忆历史：{error:#}"));
+            history_error = Some(tf!(
+                "Unable to read memory history: {error:#}",
+                "无法读取记忆历史：{error:#}"
+            ));
             Vec::new()
         });
         let entry_count = doc.entries.len();
@@ -965,12 +1049,15 @@ impl Workspace {
                             .with_size(px(22.))
                             .text_color(theme.muted_foreground.opacity(0.6)),
                     )
-                    .child(hint("还没有记忆条目", cx))
+                    .child(hint(t("No memory entries yet", "还没有记忆条目"), cx))
                     .child(
                         div()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child("在上方直接输入添加，或在对话中让智能体自主判断并记录。"),
+                            .child(t(
+                                "Add one above, or let agents automatically capture memories during conversations.",
+                                "在上方直接输入添加，或在对话中让智能体自主判断并记录。",
+                            )),
                     )
             } else {
                 let entry_total = doc.entries.len();
@@ -1100,7 +1187,10 @@ impl Workspace {
                     .child(meta_bar)
                     .when(doc_error.is_none() && line_count >= max_lines, |d| {
                         d.child(hint(
-                            "已达行数上限。可删除、移出条目，或打开文件精简正文。",
+                            t(
+                                "Line limit reached. Delete or move entries, or open the file to trim content.",
+                                "已达行数上限。可删除、移出条目，或打开文件精简正文。",
+                            ),
                             cx,
                         ))
                     }),
@@ -1217,7 +1307,7 @@ impl Workspace {
                             })
                             .child(div().text_xs().text_color(theme.muted_foreground).child(
                                 if date_label.is_empty() {
-                                    "手动写入".to_owned()
+                                    t("Manual entry", "手动写入").to_owned()
                                 } else {
                                     date_label
                                 },
@@ -1235,8 +1325,8 @@ impl Workspace {
                                 .small()
                                 .icon(Asset::Pencil)
                                 .rounded(px(6.))
-                                .accessibility_label("编辑记忆")
-                                .tooltip("编辑")
+                                .accessibility_label(t("Edit memory", "编辑记忆"))
+                                .tooltip(t("Edit", "编辑"))
                                 .on_click(cx.listener(
                                     move |s, _, w, cx| {
                                         s.click(
@@ -1258,8 +1348,14 @@ impl Workspace {
                                     .small()
                                     .icon(Asset::ArrowRightLeft)
                                     .rounded(px(6.))
-                                    .accessibility_label("转移记忆归属")
-                                    .tooltip("转移归属到其他记忆库")
+                                    .accessibility_label(t(
+                                        "Move memory to another scope",
+                                        "转移记忆归属",
+                                    ))
+                                    .tooltip(t(
+                                        "Move to another memory scope",
+                                        "转移归属到其他记忆库",
+                                    ))
                                     .dropdown_menu_with_anchor(
                                         Anchor::TopRight,
                                         move |mut menu, _, _| {
@@ -1307,8 +1403,8 @@ impl Workspace {
                                 .small()
                                 .icon(Asset::Trash)
                                 .rounded(px(6.))
-                                .accessibility_label("删除记忆")
-                                .tooltip("删除")
+                                .accessibility_label(t("Delete memory", "删除记忆"))
+                                .tooltip(t("Delete", "删除"))
                                 .on_click(cx.listener(
                                     move |s, _, w, cx| {
                                         s.click(
@@ -1346,7 +1442,7 @@ impl Workspace {
                         .with_size(px(22.))
                         .text_color(theme.muted_foreground.opacity(0.6)),
                 )
-                .child(hint("暂无记忆变更历史", cx))
+                .child(hint(t("No memory change history yet", "暂无记忆变更历史"), cx))
         } else {
             col()
                 .w_full()
@@ -1370,13 +1466,16 @@ impl Workspace {
                     let action = item.action;
                     let source_label = match item.source {
                         HistorySource::Manual => {
-                            if item.actor.is_empty() || item.actor == "手动" {
-                                "手动".into()
+                            if item.actor.is_empty()
+                                || item.actor == "手动"
+                                || item.actor.eq_ignore_ascii_case("manual")
+                            {
+                                t("Manual", "手动").into()
                             } else {
-                                format!("手动 · {}", item.actor)
+                                tf!("Manual · {}", "手动 · {}", item.actor)
                             }
                         }
-                        HistorySource::Agent => format!("智能体 · {}", item.actor),
+                        HistorySource::Agent => tf!("Agent · {}", "智能体 · {}", item.actor),
                     };
                     let time_label = format_history_time(&item.timestamp);
 
@@ -1454,9 +1553,9 @@ impl Workspace {
                                                 .rounded(px(6.))
                                                 .icon(Asset::RotateCcw)
                                                 .label(if action == HistoryAction::Update {
-                                                    "撤回修改"
+                                                    t("Revert Edit", "撤回修改")
                                                 } else {
-                                                    "恢复"
+                                                    t("Restore", "恢复")
                                                 })
                                                 .on_click(cx.listener(move |s, _, w, cx| {
                                                     s.click(

@@ -19,6 +19,7 @@ use windows_sys::Win32::{
         CredReadW, CredWriteW,
     },
 };
+use yi_session::{i18n::t, tf};
 
 const POOL_FILE_NAME: &str = "antigravity_accounts.json";
 const POOL_SCHEMA_VERSION: u32 = 1;
@@ -74,8 +75,10 @@ impl AccountPool {
         if !path.try_exists()? {
             return Ok(Self::default());
         }
-        let mut pool: Self =
-            crate::command::read_json(&path).context("无法读取 Antigravity 账号列表")?;
+        let mut pool: Self = crate::command::read_json(&path).context(t(
+            "Failed to read Antigravity account list",
+            "无法读取 Antigravity 账号列表",
+        ))?;
         if let Some(active) = pool.active_id
             && !pool.accounts.iter().any(|acc| acc.id == active)
         {
@@ -91,8 +94,10 @@ impl AccountPool {
         serde_json::to_writer_pretty(file.as_file_mut(), self)?;
         file.write_all(b"\n")?;
         file.as_file().sync_all()?;
-        file.persist(&path)
-            .context("无法保存 Antigravity 账号列表")?;
+        file.persist(&path).context(t(
+            "Failed to save Antigravity account list",
+            "无法保存 Antigravity 账号列表",
+        ))?;
         Ok(())
     }
 
@@ -170,7 +175,10 @@ impl CredentialVault for WindowsCredentialVault {
             if err == ERROR_NOT_FOUND {
                 return Ok(None);
             }
-            bail!("读取 Windows 凭据失败（{target}，错误码 {err}）");
+            bail!(tf!(
+                "Failed to read Windows credential ({target}, error code {err})",
+                "读取 Windows 凭据失败（{target}，错误码 {err}）"
+            ));
         }
         if raw.is_null() {
             return Ok(None);
@@ -214,7 +222,8 @@ impl CredentialVault for WindowsCredentialVault {
                 dwLowDateTime: 0,
                 dwHighDateTime: 0,
             },
-            CredentialBlobSize: u32::try_from(blob.len()).context("凭据内容过大")?,
+            CredentialBlobSize: u32::try_from(blob.len())
+                .context(t("Credential payload is too large", "凭据内容过大"))?,
             CredentialBlob: if blob.is_empty() {
                 null_mut()
             } else {
@@ -235,7 +244,10 @@ impl CredentialVault for WindowsCredentialVault {
         let ok = unsafe { CredWriteW(&cred, 0) };
         if ok == 0 {
             let err = unsafe { GetLastError() };
-            bail!("写入 Windows 凭据失败（{target}，错误码 {err}）");
+            bail!(tf!(
+                "Failed to write Windows credential ({target}, error code {err})",
+                "写入 Windows 凭据失败（{target}，错误码 {err}）"
+            ));
         }
         let _ = null::<u16>();
         Ok(())
@@ -247,7 +259,10 @@ impl CredentialVault for WindowsCredentialVault {
         if ok == 0 {
             let err = unsafe { GetLastError() };
             if err != ERROR_NOT_FOUND {
-                bail!("删除 Windows 凭据失败（{target}，错误码 {err}）");
+                bail!(tf!(
+                    "Failed to delete Windows credential ({target}, error code {err})",
+                    "删除 Windows 凭据失败（{target}，错误码 {err}）"
+                ));
             }
         }
         Ok(())
@@ -257,7 +272,10 @@ impl CredentialVault for WindowsCredentialVault {
 pub fn default_session_marker_path() -> Result<PathBuf> {
     let home = std::env::var_os("USERPROFILE")
         .map(PathBuf::from)
-        .context("无法定位用户目录 USERPROFILE")?;
+        .context(t(
+            "Unable to locate user directory USERPROFILE",
+            "无法定位用户目录 USERPROFILE",
+        ))?;
     Ok(home.join(".gemini").join("antigravity-unified-session"))
 }
 
@@ -275,7 +293,10 @@ fn remove_session_marker(path: &Path) -> Result<()> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err).context("无法移除 Antigravity 会话标记文件"),
+        Err(err) => Err(err).context(t(
+            "Failed to remove Antigravity session marker file",
+            "无法移除 Antigravity 会话标记文件",
+        )),
     }
 }
 
@@ -444,12 +465,18 @@ pub fn add_account_with(
         .map(str::to_owned)
     else {
         let _ = backup.restore(vault, marker_path);
-        bail!("未检测到新的 Antigravity 登录账号，已恢复原账号会话");
+        bail!(t(
+            "No new Antigravity account detected; previous session restored",
+            "未检测到新的 Antigravity 登录账号，已恢复原账号会话",
+        ));
     };
 
     let Some(new_cred) = vault.read(AGY_CREDENTIAL_TARGET)? else {
         let _ = backup.restore(vault, marker_path);
-        bail!("未在 Windows 凭据管理器中读取到新登录凭据，已恢复原账号会话");
+        bail!(t(
+            "New login credential not found in Windows Credential Manager; previous session restored",
+            "未在 Windows 凭据管理器中读取到新登录凭据，已恢复原账号会话",
+        ));
     };
 
     let updated_existing = pool.find_by_email(&email).is_some();
@@ -508,14 +535,23 @@ pub fn switch_to_account_with(
     let target_email = pool
         .find_by_id(target_id)
         .map(|acc| acc.email.clone())
-        .context("目标账号不存在")?;
+        .context(t("Target account not found", "目标账号不存在"))?;
 
     let Some(target_cred) = vault.read(&vault_target(target_id))? else {
         if let Some(acc) = pool.find_by_id_mut(target_id) {
-            acc.last_error = Some("本地凭据缺失，请重新添加登录".into());
+            acc.last_error = Some(
+                t(
+                    "Local credentials missing; please add and sign in again",
+                    "本地凭据缺失，请重新添加登录",
+                )
+                .into(),
+            );
         }
         let _ = pool.save(data_dir);
-        bail!("账号 {target_email} 的本地凭据已缺失，请点击「添加账号」重新登录");
+        bail!(tf!(
+            "Local credentials for {target_email} are missing. Click \"Add Account\" to sign in again",
+            "账号 {target_email} 的本地凭据已缺失，请点击「添加账号」重新登录"
+        ));
     };
 
     let backup = ActiveSlotBackup::capture(vault, marker_path)?;
@@ -528,10 +564,19 @@ pub fn switch_to_account_with(
     if next_status.signed_in == Some(false) {
         let _ = backup.restore(vault, marker_path);
         if let Some(acc) = pool.find_by_id_mut(target_id) {
-            acc.last_error = Some("登录凭据已失效，请重新登录".into());
+            acc.last_error = Some(
+                t(
+                    "Login credentials expired; please sign in again",
+                    "登录凭据已失效，请重新登录",
+                )
+                .into(),
+            );
         }
         let _ = pool.save(data_dir);
-        bail!("账号 {target_email} 的凭据已失效，已恢复原账号，请重新登录该账号");
+        bail!(tf!(
+            "Credentials for {target_email} have expired; previous account restored. Please sign in again",
+            "账号 {target_email} 的凭据已失效，已恢复原账号，请重新登录该账号"
+        ));
     }
 
     // Re-snapshot credential in case `agy usage` refreshed the access token.
@@ -570,7 +615,10 @@ pub fn remove_account_with(
     let mut pool = AccountPool::load(data_dir)?;
     let before = pool.accounts.len();
     pool.accounts.retain(|acc| acc.id != target_id);
-    ensure!(pool.accounts.len() != before, "未找到要移除的账号");
+    ensure!(
+        pool.accounts.len() != before,
+        t("Account to remove not found", "未找到要移除的账号")
+    );
     if pool.active_id == Some(target_id) {
         pool.active_id = None;
     }
@@ -856,7 +904,7 @@ mod tests {
         )
         .err()
         .unwrap();
-        assert!(format!("{err:#}").contains("已失效"));
+        assert!(format!("{err:#}").contains("have expired"));
         assert_eq!(
             vault.blob(AGY_CREDENTIAL_TARGET).as_deref(),
             Some(&b"token-a-refreshed"[..])

@@ -91,7 +91,7 @@ fn populate_review_branch_menu(
         .max_w(px(BRANCH_MENU_MAX_WIDTH))
         .max_h(px(BRANCH_MENU_MAX_HEIGHT));
     if !sections.local.is_empty() {
-        menu = menu.label("本地分支");
+        menu = menu.label(t("Local Branches", "本地分支"));
         for branch in &sections.local {
             let is_current = branch == current;
             let mut item = PopupMenuItem::new(branch.clone())
@@ -109,7 +109,7 @@ fn populate_review_branch_menu(
         if !sections.local.is_empty() {
             menu = menu.separator();
         }
-        menu = menu.label("远程分支");
+        menu = menu.label(t("Remote Branches", "远程分支"));
         for remote in &sections.remote {
             let target = remote.full_name.clone();
             let on_remote = on_remote.clone();
@@ -124,10 +124,37 @@ fn populate_review_branch_menu(
         menu = menu.separator();
     }
     menu.item(
-        PopupMenuItem::new("新建分支…")
+        PopupMenuItem::new(t("New Branch…", "新建分支…"))
             .icon(Asset::Plus)
             .on_click(move |_, w, cx| on_new(w, cx)),
     )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReviewMenuAction {
+    Fetch,
+    StageAll,
+    UnstageAll,
+    StageCurrentFile,
+    UnstageCurrentFile,
+    DiscardCurrentFile,
+    Commit,
+    UndoLastCommit,
+    Refresh,
+}
+
+fn review_action_icon(action: ReviewMenuAction) -> Asset {
+    match action {
+        ReviewMenuAction::Fetch => Asset::CloudDownload,
+        ReviewMenuAction::StageAll => Asset::ListPlus,
+        ReviewMenuAction::UnstageAll => Asset::ListMinus,
+        ReviewMenuAction::StageCurrentFile => Asset::FilePlus,
+        ReviewMenuAction::UnstageCurrentFile => Asset::FileMinus,
+        ReviewMenuAction::DiscardCurrentFile => Asset::FileX,
+        ReviewMenuAction::Commit => Asset::CircleCheck,
+        ReviewMenuAction::UndoLastCommit => Asset::Undo2,
+        ReviewMenuAction::Refresh => Asset::RotateCw,
+    }
 }
 
 impl Workspace {
@@ -239,7 +266,10 @@ impl Workspace {
         if self.view.files.is_empty() {
             self.push_notice(
                 notices::NoticeLevel::Info,
-                "当前工作区没有可生成提交说明的变更",
+                t(
+                    "No changes in the current workspace to generate a commit message",
+                    "当前工作区没有可生成提交说明的变更",
+                ),
                 cx,
             );
             return;
@@ -248,7 +278,10 @@ impl Workspace {
         if agents.is_empty() {
             self.push_notice(
                 notices::NoticeLevel::Warning,
-                "请先在设置中启用至少一个可用的 AI 供应商",
+                t(
+                    "Enable at least one available AI provider in Settings first",
+                    "请先在设置中启用至少一个可用的 AI 供应商",
+                ),
                 cx,
             );
             return;
@@ -272,13 +305,19 @@ impl Workspace {
                         let text = generated.message;
                         s.review_message
                             .update(cx, |input, cx| input.set_value(text, w, cx));
+                        let scope_label = match generated.scope_label {
+                            "已暂存变更" => t("staged changes", "已暂存变更"),
+                            "工作区变更" => t("working tree changes", "工作区变更"),
+                            other => other,
+                        };
                         s.push_notice_titled(
                             notices::NoticeLevel::Success,
-                            "AI 提交说明",
-                            format!(
+                            t("AI Commit Message", "AI 提交说明"),
+                            tf!(
+                                "Generated commit message with {} from {}",
                                 "已由 {} 基于{}生成提交说明",
                                 generated.agent.name(),
-                                generated.scope_label
+                                scope_label
                             ),
                             cx,
                         );
@@ -286,8 +325,11 @@ impl Workspace {
                     Err(err) => {
                         s.push_notice_titled(
                             notices::NoticeLevel::Error,
-                            "AI 提交说明",
-                            format!("生成提交说明失败（{err:#}）"),
+                            t("AI Commit Message", "AI 提交说明"),
+                            tf!(
+                                "Failed to generate commit message ({err:#})",
+                                "生成提交说明失败（{err:#}）"
+                            ),
                             cx,
                         );
                     }
@@ -306,15 +348,30 @@ impl Workspace {
         let provider_hint = agents
             .first()
             .map(|agent| agent.name())
-            .unwrap_or("未启用供应商");
+            .unwrap_or_else(|| t("No provider enabled", "未启用供应商"));
         let tip = if generating {
-            "正在使用 AI 分析变更并生成提交说明…".to_owned()
+            t(
+                "Analyzing changes and generating commit message with AI…",
+                "正在使用 AI 分析变更并生成提交说明…",
+            )
+            .to_owned()
         } else if self.view.files.is_empty() {
-            "当前工作区没有可分析的变更".to_owned()
+            t(
+                "No changes in the current workspace to analyze",
+                "当前工作区没有可分析的变更",
+            )
+            .to_owned()
         } else if agents.is_empty() {
-            "请先在设置中启用可用的 AI 供应商".to_owned()
+            t(
+                "Enable an available AI provider in Settings first",
+                "请先在设置中启用可用的 AI 供应商",
+            )
+            .to_owned()
         } else {
-            format!("使用 {provider_hint} 根据当前变更自动生成提交说明")
+            tf!(
+                "Generate commit message from current changes using {provider_hint}",
+                "使用 {provider_hint} 根据当前变更自动生成提交说明"
+            )
         };
         Button::new(id)
             .ghost()
@@ -328,9 +385,9 @@ impl Workspace {
             .disabled(disabled)
             .tooltip(tip)
             .accessibility_label(if generating {
-                "正在生成提交说明"
+                t("Generating commit message", "正在生成提交说明")
             } else {
-                "AI 生成提交说明"
+                t("Generate commit message with AI", "AI 生成提交说明")
             })
             .child(
                 row()
@@ -353,9 +410,9 @@ impl Workspace {
                             .into_any_element()
                     })
                     .child(if generating {
-                        "生成中…"
+                        t("Generating…", "生成中…")
                     } else {
-                        "AI 生成"
+                        t("AI Generate", "AI 生成")
                     }),
             )
             .on_click(cx.listener(|s, _, w, cx| s.generate_commit_message(w, cx)))
@@ -374,14 +431,21 @@ impl Workspace {
         if !has_staged {
             self.push_notice(
                 notices::NoticeLevel::Error,
-                "没有已暂存的改动，请先暂存文件",
+                t(
+                    "No staged changes. Stage files first.",
+                    "没有已暂存的改动，请先暂存文件",
+                ),
                 cx,
             );
             return;
         }
         let message = self.review_message.read(cx).value().to_string();
         if message.trim().is_empty() {
-            self.push_notice(notices::NoticeLevel::Error, "请输入提交说明", cx);
+            self.push_notice(
+                notices::NoticeLevel::Error,
+                t("Please enter a commit message", "请输入提交说明"),
+                cx,
+            );
             self.review_message.focus_handle(cx).focus(w, cx);
             return;
         }
@@ -455,7 +519,7 @@ impl Workspace {
                 div()
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("变更"),
+                    .child(t("Changes", "变更")),
             )
             .when(unique_changes > 0, |d| {
                 d.child(
@@ -481,8 +545,14 @@ impl Workspace {
                     .size(px(26.))
                     .rounded(px(7.))
                     .icon(Asset::RefreshCw)
-                    .tooltip("刷新变更并获取远端更新")
-                    .accessibility_label("刷新变更并获取远端更新")
+                    .tooltip(t(
+                        "Refresh changes and fetch remote updates",
+                        "刷新变更并获取远端更新",
+                    ))
+                    .accessibility_label(t(
+                        "Refresh changes and fetch remote updates",
+                        "刷新变更并获取远端更新",
+                    ))
                     .disabled(self.is_processing() || self.tx.is_none())
                     .on_click(cx.listener(|s, _, w, cx| {
                         s.click(Click::Run(Command::RefreshGit), w, cx);
@@ -504,7 +574,7 @@ impl Workspace {
         let sections = branch_menu_sections(&self.view.branches, &self.view.remote_branches);
         let current = self.view.branch.clone();
         let branch_label = if current.is_empty() {
-            "分支".to_owned()
+            t("Branch", "分支").to_owned()
         } else {
             current.clone()
         };
@@ -518,8 +588,11 @@ impl Workspace {
             .border_1()
             .border_color(surfaces.line)
             .disabled(self.is_processing() || self.tx.is_none())
-            .tooltip(format!("切换分支 · 当前 {branch_label}"))
-            .accessibility_label(format!("切换分支 · {branch_label}"))
+            .tooltip(tf!(
+                "Switch branch · Current {branch_label}",
+                "切换分支 · 当前 {branch_label}"
+            ))
+            .accessibility_label(tf!("Switch branch · {branch_label}", "切换分支 · {branch_label}"))
             .child(
                 row()
                     .gap_1()
@@ -589,34 +662,67 @@ impl Workspace {
         let pulling = matches!(self.pending_command, Some(PendingCommand::GitPull));
         let pushing = matches!(self.pending_command, Some(PendingCommand::GitPush));
         let pull_tooltip = if pulling {
-            "正在拉取远端…".into()
+            t("Pulling from remote…", "正在拉取远端…").into()
         } else {
             match (upstream, behind, fetching) {
                 (Some(u), n, _) if n > 0 => {
-                    format!("有 {n} 个远端提交待拉取（{u} · git pull --ff-only）")
+                    if is_zh() {
+                        format!("有 {n} 个远端提交待拉取（{u} · git pull --ff-only）")
+                    } else if n == 1 {
+                        format!("1 remote commit to pull ({u} · git pull --ff-only)")
+                    } else {
+                        format!("{n} remote commits to pull ({u} · git pull --ff-only)")
+                    }
                 }
-                (Some(u), _, true) => {
-                    format!("正在获取远端更新（{u}）…")
-                }
-                (Some(u), _, false) => {
-                    format!("拉取远端（已与 {u} 同步 · git pull --ff-only）")
-                }
-                (None, _, true) => "正在检查远端更新…".into(),
-                (None, _, false) => "拉取远端（当前分支未关联上游 · git pull --ff-only）".into(),
+                (Some(u), _, true) => tf!(
+                    "Fetching remote updates ({u})…",
+                    "正在获取远端更新（{u}）…"
+                ),
+                (Some(u), _, false) => tf!(
+                    "Pull from remote (up to date with {u} · git pull --ff-only)",
+                    "拉取远端（已与 {u} 同步 · git pull --ff-only）"
+                ),
+                (None, _, true) => t("Checking for remote updates…", "正在检查远端更新…").into(),
+                (None, _, false) => t(
+                    "Pull from remote (no upstream configured · git pull --ff-only)",
+                    "拉取远端（当前分支未关联上游 · git pull --ff-only）",
+                )
+                .into(),
             }
         };
         let push_tooltip = if pushing {
-            "正在推送到远端…".into()
+            t("Pushing to remote…", "正在推送到远端…").into()
         } else {
             match (upstream, ahead) {
                 (Some(u), n) if n > 0 => {
-                    format!("有 {n} 个本地提交待推送（{u} · git push）")
+                    if is_zh() {
+                        format!("有 {n} 个本地提交待推送（{u} · git push）")
+                    } else if n == 1 {
+                        format!("1 local commit to push ({u} · git push)")
+                    } else {
+                        format!("{n} local commits to push ({u} · git push)")
+                    }
                 }
                 (None, n) if n > 0 => {
-                    format!("有 {n} 个本地提交尚未推送到远端（当前分支未关联上游 · git push）")
+                    if is_zh() {
+                        format!(
+                            "有 {n} 个本地提交尚未推送到远端（当前分支未关联上游 · git push）"
+                        )
+                    } else if n == 1 {
+                        format!("1 local commit not pushed (no upstream configured · git push)")
+                    } else {
+                        format!("{n} local commits not pushed (no upstream configured · git push)")
+                    }
                 }
-                (Some(u), _) => format!("推送到远端（已与 {u} 同步 · git push）"),
-                (None, _) => "推送到远端（当前分支未关联上游 · git push）".into(),
+                (Some(u), _) => tf!(
+                    "Push to remote (up to date with {u} · git push)",
+                    "推送到远端（已与 {u} 同步 · git push）"
+                ),
+                (None, _) => t(
+                    "Push to remote (no upstream configured · git push)",
+                    "推送到远端（当前分支未关联上游 · git push）",
+                )
+                .into(),
             }
         };
         let busy = self.is_processing() || self.tx.is_none();
@@ -708,28 +814,31 @@ impl Workspace {
             .size(px(26.))
             .rounded(px(7.))
             .icon(Asset::Ellipsis)
-            .tooltip("变更操作")
-            .accessibility_label("变更操作")
+            .tooltip(t("Change actions", "变更操作"))
+            .accessibility_label(t("Change actions", "变更操作"))
             .disabled(self.is_processing() || self.tx.is_none())
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
                 if let Some(wid) = &workspace_id {
                     let wid_fetch = wid.clone();
                     let weak_fetch = weak.clone();
                     menu = menu.item(
-                        PopupMenuItem::new("获取远端更新（git fetch）")
-                            .icon(Asset::CloudDownload)
-                            .on_click(move |_, w, cx| {
-                                let _ = weak_fetch.update(cx, |s, cx| {
-                                    s.click(Click::Run(Command::GitFetch(wid_fetch.clone())), w, cx)
-                                });
-                            }),
+                        PopupMenuItem::new(t(
+                            "Fetch Remote Updates (git fetch)",
+                            "获取远端更新（git fetch）",
+                        ))
+                        .icon(review_action_icon(ReviewMenuAction::Fetch))
+                        .on_click(move |_, w, cx| {
+                            let _ = weak_fetch.update(cx, |s, cx| {
+                                s.click(Click::Run(Command::GitFetch(wid_fetch.clone())), w, cx)
+                            });
+                        }),
                     );
                     if has_unstaged {
                         let wid = wid.clone();
                         let weak = weak.clone();
                         menu = menu.item(
-                            PopupMenuItem::new("暂存全部变更")
-                                .icon(Asset::Plus)
+                            PopupMenuItem::new(t("Stage All Changes", "暂存全部变更"))
+                                .icon(review_action_icon(ReviewMenuAction::StageAll))
                                 .on_click(move |_, w, cx| {
                                     let _ = weak.update(cx, |s, cx| {
                                         s.click(Click::Run(Command::StageAll(wid.clone())), w, cx)
@@ -741,8 +850,8 @@ impl Workspace {
                         let wid = wid.clone();
                         let weak = weak.clone();
                         menu = menu.item(
-                            PopupMenuItem::new("取消全部暂存")
-                                .icon(Asset::Minus)
+                            PopupMenuItem::new(t("Unstage All Changes", "取消全部暂存"))
+                                .icon(review_action_icon(ReviewMenuAction::UnstageAll))
                                 .on_click(move |_, w, cx| {
                                     let _ = weak.update(cx, |s, cx| {
                                         s.click(Click::Run(Command::UnstageAll(wid.clone())), w, cx)
@@ -752,30 +861,41 @@ impl Workspace {
                     }
                 }
                 if let (Some(wid), Some(file)) = (&workspace_id, &selected_file) {
-                    let label = if file.area == Area::Staged {
-                        "取消暂存当前文件"
+                    let (label, icon) = if file.area == Area::Staged {
+                        (
+                            t("Unstage Current File", "取消暂存当前文件"),
+                            review_action_icon(ReviewMenuAction::UnstageCurrentFile),
+                        )
                     } else {
-                        "暂存当前文件"
+                        (
+                            t("Stage Current File", "暂存当前文件"),
+                            review_action_icon(ReviewMenuAction::StageCurrentFile),
+                        )
                     };
                     let wid_stage = wid.clone();
                     let file_stage = file.clone();
                     let weak_stage = weak.clone();
-                    menu = menu.item(PopupMenuItem::new(label).on_click(move |_, w, cx| {
-                        let _ = weak_stage.update(cx, |s, cx| {
-                            s.click(
-                                Click::Run(Command::Stage(wid_stage.clone(), file_stage.clone())),
-                                w,
-                                cx,
-                            )
-                        });
-                    }));
+                    menu = menu.item(PopupMenuItem::new(label).icon(icon).on_click(
+                        move |_, w, cx| {
+                            let _ = weak_stage.update(cx, |s, cx| {
+                                s.click(
+                                    Click::Run(Command::Stage(
+                                        wid_stage.clone(),
+                                        file_stage.clone(),
+                                    )),
+                                    w,
+                                    cx,
+                                )
+                            });
+                        },
+                    ));
                     if file.area != Area::Staged {
                         let wid_discard = wid.clone();
                         let file_discard = file.clone();
                         let weak_discard = weak.clone();
                         menu = menu.item(
-                            PopupMenuItem::new("丢弃当前文件改动")
-                                .icon(Asset::Undo2)
+                            PopupMenuItem::new(t("Discard Current File Changes", "丢弃当前文件改动"))
+                                .icon(review_action_icon(ReviewMenuAction::DiscardCurrentFile))
                                 .on_click(move |_, w, cx| {
                                     let _ = weak_discard.update(cx, |s, cx| {
                                         s.click(
@@ -795,8 +915,8 @@ impl Workspace {
                     let wid_commit = wid.clone();
                     let weak_commit = weak.clone();
                     menu = menu.separator().item(
-                        PopupMenuItem::new("提交")
-                            .icon(Asset::GitCommitHorizontal)
+                        PopupMenuItem::new(t("Commit", "提交"))
+                            .icon(review_action_icon(ReviewMenuAction::Commit))
                             .on_click(move |_, w, cx| {
                                 let _ = weak_commit.update(cx, |s, cx| {
                                     s.submit_review_commit(wid_commit.clone(), w, cx);
@@ -807,8 +927,8 @@ impl Workspace {
                         let wid_undo = wid.clone();
                         let weak_undo = weak.clone();
                         menu = menu.item(
-                            PopupMenuItem::new("撤销最近一次提交")
-                                .icon(Asset::Undo2)
+                            PopupMenuItem::new(t("Undo Last Commit", "撤销最近一次提交"))
+                                .icon(review_action_icon(ReviewMenuAction::UndoLastCommit))
                                 .on_click(move |_, w, cx| {
                                     let _ = weak_undo.update(cx, |s, cx| {
                                         s.click(
@@ -823,8 +943,8 @@ impl Workspace {
                 }
                 let weak_refresh = weak.clone();
                 menu.item(
-                    PopupMenuItem::new("刷新变更")
-                        .icon(Asset::RefreshCw)
+                    PopupMenuItem::new(t("Refresh Changes", "刷新变更"))
+                        .icon(review_action_icon(ReviewMenuAction::Refresh))
                         .on_click(move |_, w, cx| {
                             let _ = weak_refresh.update(cx, |s, cx| {
                                 s.click(Click::Run(Command::RefreshGit), w, cx);
@@ -853,7 +973,7 @@ impl Workspace {
                             .with_size(px(26.))
                             .text_color(surfaces.positive),
                     )
-                    .child(hint("工作树干净", cx))
+                    .child(hint(t("Working tree clean", "工作树干净"), cx))
                 },
             ));
         }
@@ -1089,7 +1209,7 @@ impl Workspace {
                                 .px_2()
                                 .rounded(px(6.))
                                 .disabled(busy)
-                                .label(format!("暂存 ({count})"))
+                                .label(tf!("Stage ({count})", "暂存 ({count})"))
                                 .on_click(cx.listener(move |s, _, w, cx| {
                                     s.click(
                                         Click::Run(Command::StageBatch(
@@ -1109,12 +1229,15 @@ impl Workspace {
                                 .px_2()
                                 .rounded(px(6.))
                                 .disabled(busy)
-                                .tooltip("批量丢弃选中的未暂存改动")
+                                .tooltip(t(
+                                    "Discard selected unstaged changes",
+                                    "批量丢弃选中的未暂存改动",
+                                ))
                                 .child(
                                     div()
                                         .text_xs()
                                         .text_color(surfaces.negative)
-                                        .child(format!("丢弃 ({count})")),
+                                        .child(tf!("Discard ({count})", "丢弃 ({count})")),
                                 )
                                 .on_click(cx.listener(move |s, _, w, cx| {
                                     s.click(
@@ -1146,7 +1269,7 @@ impl Workspace {
                                 .border_1()
                                 .border_color(surfaces.line)
                                 .disabled(busy)
-                                .label(format!("取消暂存 ({count})"))
+                                .label(tf!("Unstage ({count})", "取消暂存 ({count})"))
                                 .on_click(cx.listener(move |s, _, w, cx| {
                                     s.click(
                                         Click::Run(Command::UnstageBatch(
@@ -1167,8 +1290,8 @@ impl Workspace {
                         .size(px(22.))
                         .rounded(px(6.))
                         .icon(IconName::Close)
-                        .tooltip("取消选择")
-                        .accessibility_label("取消选择")
+                        .tooltip(t("Clear selection", "取消选择"))
+                        .accessibility_label(t("Clear selection", "取消选择"))
                         .on_click(cx.listener(|s, _, _, cx| {
                             s.clear_review_selection(cx);
                         })),
@@ -1195,15 +1318,15 @@ impl Workspace {
             if area == Area::Staged {
                 (
                     Asset::Minus,
-                    "全部取消",
-                    "取消暂存本组全部文件",
+                    t("Unstage All", "全部取消"),
+                    t("Unstage all files in this group", "取消暂存本组全部文件"),
                     Command::UnstageBatch(wid.to_owned(), group_paths),
                 )
             } else {
                 (
                     Asset::Plus,
-                    "全部暂存",
-                    "暂存本组全部文件",
+                    t("Stage All", "全部暂存"),
+                    t("Stage all files in this group", "暂存本组全部文件"),
                     Command::StageBatch(wid.to_owned(), group_paths),
                 )
             }
@@ -1229,9 +1352,12 @@ impl Workspace {
                             .cursor_pointer()
                             .when(all_checked, |b| b.bg(surfaces.tint))
                             .tooltip(if all_checked {
-                                "取消全选本组"
+                                t("Deselect all in group", "取消全选本组")
                             } else {
-                                "全选本组（支持 Shift 连选）"
+                                t(
+                                    "Select all in group (Shift+Click for range)",
+                                    "全选本组（支持 Shift 连选）",
+                                )
                             })
                             .child(
                                 row()
@@ -1259,9 +1385,9 @@ impl Workspace {
                                                 surfaces.soft
                                             })
                                             .child(if all_checked {
-                                                "取消全选"
+                                                t("Deselect All", "取消全选")
                                             } else {
-                                                "全选"
+                                                t("Select All", "全选")
                                             }),
                                     ),
                             )
@@ -1279,7 +1405,7 @@ impl Workspace {
                                 .text_size(px(10.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(cx.theme().ring)
-                                .child(format!("已选 {checked_in_group}")),
+                                .child(tf!("{checked_in_group} selected", "已选 {checked_in_group}")),
                         )
                     }),
             )
@@ -1341,11 +1467,11 @@ impl Workspace {
         let has_staged = staged_count > 0;
         let committing = matches!(self.pending_command, Some(PendingCommand::GitCommit));
         let commit_label = if committing {
-            "提交中…".to_owned()
+            t("Committing…", "提交中…").to_owned()
         } else if has_staged {
-            format!("提交 ({staged_count})")
+            tf!("Commit ({staged_count})", "提交 ({staged_count})")
         } else {
-            "提交".to_owned()
+            t("Commit", "提交").to_owned()
         };
         col()
             .flex_shrink_0()
@@ -1385,7 +1511,7 @@ impl Workspace {
                                             .text_xs()
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(surfaces.soft)
-                                            .child("提交说明"),
+                                            .child(t("Commit Message", "提交说明")),
                                     )
                                     .when(has_staged || !v.files.is_empty(), |r| {
                                         r.child(
@@ -1396,9 +1522,9 @@ impl Workspace {
                                                 .text_size(px(11.))
                                                 .text_color(surfaces.mut_fg)
                                                 .child(if has_staged {
-                                                    "· 基于已暂存变更"
+                                                    t("· From staged changes", "· 基于已暂存变更")
                                                 } else {
-                                                    "· 基于工作区变更"
+                                                    t("· From workspace changes", "· 基于工作区变更")
                                                 }),
                                         )
                                     }),
@@ -1407,7 +1533,7 @@ impl Workspace {
                     )
                     .child(
                         Textarea::new(&self.review_message)
-                            .aria_label("审查提交说明")
+                            .aria_label(t("Commit message", "审查提交说明"))
                             .disabled(self.is_processing() || self.review_ai_generating),
                     ),
             )
@@ -1421,11 +1547,15 @@ impl Workspace {
                     .border_1()
                     .border_color(surfaces.accent_edge)
                     .disabled(self.is_processing() || self.tx.is_none())
-                    .accessibility_label(if committing { "正在提交" } else { "提交" })
-                    .tooltip(if committing {
-                        "正在提交更改…"
+                    .accessibility_label(if committing {
+                        t("Committing", "正在提交")
                     } else {
-                        "提交当前已暂存的更改"
+                        t("Commit", "提交")
+                    })
+                    .tooltip(if committing {
+                        t("Committing changes…", "正在提交更改…")
+                    } else {
+                        t("Commit staged changes", "提交当前已暂存的更改")
                     })
                     .child(
                         row()
@@ -1473,14 +1603,17 @@ impl Workspace {
             .border_color(surfaces.line)
             .disabled(disabled)
             .tooltip(if undoing {
-                "正在撤销最近一次提交…"
+                t("Undoing last commit…", "正在撤销最近一次提交…")
             } else {
-                "撤销最近一次未推送的提交（保留改动到暂存区并回填提交说明）"
+                t(
+                    "Undo last unpushed commit (keep changes staged and restore commit message)",
+                    "撤销最近一次未推送的提交（保留改动到暂存区并回填提交说明）",
+                )
             })
             .accessibility_label(if undoing {
-                "正在撤销提交"
+                t("Undoing commit", "正在撤销提交")
             } else {
-                "撤销提交"
+                t("Undo commit", "撤销提交")
             })
             .child(
                 row()
@@ -1503,9 +1636,9 @@ impl Workspace {
                             .into_any_element()
                     })
                     .child(if undoing {
-                        "撤销中…"
+                        t("Undoing…", "撤销中…")
                     } else {
-                        "撤销提交"
+                        t("Undo Commit", "撤销提交")
                     }),
             )
             .on_click(cx.listener(move |s, _, w, cx| {
@@ -1539,7 +1672,11 @@ impl Workspace {
                     .h(px(24.))
                     .px_1()
                     .rounded(px(6.))
-                    .tooltip(format!("{}\n点击查看最近提交记录", v.head))
+                    .tooltip(tf!(
+                        "{}\nClick to view recent commits",
+                        "{}\n点击查看最近提交记录",
+                        v.head
+                    ))
                     .child(
                         row()
                             .w_full()
@@ -1572,17 +1709,17 @@ impl Workspace {
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(surfaces.sub)
-                                .child("最近提交记录"),
+                                .child(t("Recent Commits", "最近提交记录")),
                         )
                         .child(
                             div()
                                 .text_size(px(11.))
                                 .text_color(surfaces.mut_fg)
-                                .child("点击复制哈希"),
+                                .child(t("Click to copy hash", "点击复制哈希")),
                         ),
                 );
                 if commits.is_empty() {
-                    list = list.child(hint("暂无提交记录", cx));
+                    list = list.child(hint(t("No commits yet", "暂无提交记录"), cx));
                 } else {
                     for (idx, commit) in commits.iter().enumerate() {
                         let hash = commit.hash.clone();
@@ -1600,7 +1737,7 @@ impl Workspace {
                                     cx.write_to_clipboard(ClipboardItem::new_string(hash.clone()));
                                     notices::push_global_notice(
                                         notices::NoticeLevel::Success,
-                                        format!("已复制提交哈希 {hash}"),
+                                        tf!("Copied commit hash {hash}", "已复制提交哈希 {hash}"),
                                         cx,
                                     );
                                 })
@@ -1675,7 +1812,7 @@ impl Workspace {
                 let preview_ws = workspace.clone();
                 let preview_path = full_path.clone();
                 menu = menu.item(
-                    PopupMenuItem::new("预览文件")
+                    PopupMenuItem::new(t("Preview File", "预览文件"))
                         .icon(IconName::FileText)
                         .on_click(move |_, window, cx| {
                             let _ = preview_ws.update(cx, |s, cx| {
@@ -1696,9 +1833,9 @@ impl Workspace {
                 let stage_file = file.clone();
                 menu = menu.item(
                     PopupMenuItem::new(if is_staged {
-                        "取消暂存"
+                        t("Unstage", "取消暂存")
                     } else {
-                        "暂存此文件"
+                        t("Stage File", "暂存此文件")
                     })
                     .icon(if is_staged { Asset::Minus } else { Asset::Plus })
                     .disabled(busy)
@@ -1716,7 +1853,7 @@ impl Workspace {
                     let discard_ws = workspace.clone();
                     let discard_file = file.clone();
                     menu = menu.item(
-                        PopupMenuItem::new("丢弃改动")
+                        PopupMenuItem::new(t("Discard Changes", "丢弃改动"))
                             .icon(Asset::Undo2)
                             .disabled(busy)
                             .on_click(move |_, window, cx| {
@@ -1745,24 +1882,25 @@ impl Workspace {
                 file_tree::folder_menu(menu, &full_path, None, None)
             } else {
                 let copy_path = dunce::simplified(&full_path).display().to_string();
-                let mut menu =
-                    menu.item(PopupMenuItem::new("复制路径").icon(Asset::Link).on_click(
-                        move |_, _, cx| {
+                let mut menu = menu.item(
+                    PopupMenuItem::new(t("Copy Path", "复制路径"))
+                        .icon(Asset::Link)
+                        .on_click(move |_, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(copy_path.clone()));
                             notices::push_global_notice(
                                 notices::NoticeLevel::Success,
-                                "已复制路径到剪贴板",
+                                t("Path copied to clipboard", "已复制路径到剪贴板"),
                                 cx,
                             );
-                        },
-                    ));
+                        }),
+                );
                 if let Some(parent) = full_path
                     .parent()
                     .filter(|parent| parent.exists())
                     .map(std::path::Path::to_path_buf)
                 {
                     menu = menu.separator().item(
-                        PopupMenuItem::new("打开所在文件夹")
+                        PopupMenuItem::new(t("Open Containing Folder", "打开所在文件夹"))
                             .icon(Asset::FolderOpen)
                             .on_click(move |_, window, cx| {
                                 let parent = parent.clone();
@@ -1775,7 +1913,10 @@ impl Workspace {
                                             let _ = cx.update(|_, cx| {
                                                 notices::push_global_notice(
                                                     notices::NoticeLevel::Error,
-                                                    format!("打开所在文件夹失败（{err:#}）"),
+                                                    tf!(
+                                                        "Failed to open containing folder ({err:#})",
+                                                        "打开所在文件夹失败（{err:#}）"
+                                                    ),
                                                     cx,
                                                 );
                                             });
@@ -1851,7 +1992,11 @@ impl Workspace {
                     .rounded(px(5.))
                     .cursor_pointer()
                     .tooltip(|w, cx| {
-                        Tooltip::new("勾选以批量操作（按住 Shift 可连选）").build(w, cx)
+                        Tooltip::new(t(
+                            "Check for batch actions (Shift+Click for range)",
+                            "勾选以批量操作（按住 Shift 可连选）",
+                        ))
+                        .build(w, cx)
                     })
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |s, event: &ClickEvent, _, cx| {
@@ -2017,8 +2162,8 @@ impl Workspace {
                                 .with_size(px(12.))
                                 .text_color(surfaces.negative),
                         )
-                        .tooltip("丢弃改动")
-                        .accessibility_label(format!("丢弃 · {}", file.path))
+                        .tooltip(t("Discard changes", "丢弃改动"))
+                        .accessibility_label(tf!("Discard · {}", "丢弃 · {}", file.path))
                         .disabled(busy)
                         .on_click(cx.listener(move |s, _, w, cx| {
                             cx.stop_propagation();
@@ -2051,13 +2196,17 @@ impl Workspace {
                             }),
                     )
                     .tooltip(if is_staged {
-                        "取消暂存"
+                        t("Unstage", "取消暂存")
                     } else {
-                        "暂存此文件"
+                        t("Stage file", "暂存此文件")
                     })
                     .accessibility_label(format!(
                         "{} · {}",
-                        if is_staged { "取消暂存" } else { "暂存" },
+                        if is_staged {
+                            t("Unstage", "取消暂存")
+                        } else {
+                            t("Stage", "暂存")
+                        },
                         file.path
                     ))
                     .disabled(busy)
@@ -2098,7 +2247,7 @@ impl Workspace {
                     .id("patch")
                     .accessibility_id("patch")
                     .role(Role::Document)
-                    .aria_label(format!("{} 的变更内容", file.path))
+                    .aria_label(tf!("Changes in {}", "{} 的变更内容", file.path))
                     .aria_value(v.patch.clone())
                     .flex_1()
                     .min_w_0()
@@ -2113,10 +2262,16 @@ impl Workspace {
                                     .items_center()
                                     .justify_center()
                                     .p_4()
-                                    .child(hint("正在大视图中预览 · 按 Esc 返回", cx)),
+                                    .child(hint(
+                                        t(
+                                            "Previewing in expanded view · Press Esc to return",
+                                            "正在大视图中预览 · 按 Esc 返回",
+                                        ),
+                                        cx,
+                                    )),
                             )
                         } else if self.diff_loading {
-                            body.child(hint("正在读取差异…", cx).p_3())
+                            body.child(hint(t("Loading diff…", "正在读取差异…"), cx).p_3())
                         } else if let Some(preview) = &self.diff_preview {
                             body.child(
                                 Diff::new(preview)
@@ -2142,7 +2297,14 @@ impl Workspace {
                     }),
             )
             .when(truncated, |d| {
-                d.child(hint(crate::git::DIFF_LIMIT_NOTICE, cx).px_3().py_1())
+                d.child(
+                    hint(
+                        t("… Showing first 800 lines", crate::git::DIFF_LIMIT_NOTICE),
+                        cx,
+                    )
+                    .px_3()
+                    .py_1(),
+                )
             })
     }
 
@@ -2210,8 +2372,11 @@ impl Workspace {
                                     .with_size(px(13.))
                                     .text_color(surfaces.negative),
                             )
-                            .tooltip("丢弃此文件的未暂存改动")
-                            .accessibility_label("丢弃文件改动")
+                            .tooltip(t(
+                                "Discard unstaged changes to this file",
+                                "丢弃此文件的未暂存改动",
+                            ))
+                            .accessibility_label(t("Discard file changes", "丢弃文件改动"))
                             .disabled(self.is_processing())
                             .on_click(cx.listener(move |s, _, w, cx| {
                                 s.click(
@@ -2244,9 +2409,9 @@ impl Workspace {
                     };
                     let icon = if is_staged { Asset::Minus } else { Asset::Plus };
                     let label = if is_staged {
-                        "取消暂存"
+                        t("Unstage", "取消暂存")
                     } else {
-                        "暂存文件"
+                        t("Stage File", "暂存文件")
                     };
                     let wid = workspace.id.clone();
                     let target = file.clone();
@@ -2287,8 +2452,8 @@ impl Workspace {
                     .size(px(26.))
                     .rounded(px(7.))
                     .icon(Asset::Maximize2)
-                    .tooltip("放大预览 Diff")
-                    .accessibility_label("放大预览")
+                    .tooltip(t("Expand diff preview", "放大预览 Diff"))
+                    .accessibility_label(t("Expand preview", "放大预览"))
                     .on_click(cx.listener(|s, _, w, cx| s.click(Click::ToggleDiffModal, w, cx))),
             )
     }
@@ -2325,7 +2490,7 @@ impl Workspace {
                     col()
                         .id("diff-modal-card")
                         .role(Role::Dialog)
-                        .aria_label(format!("差异预览 · {}", file.path))
+                        .aria_label(tf!("Diff preview · {}", "差异预览 · {}", file.path))
                         .w(relative(0.92))
                         .h(relative(0.90))
                         .max_w(px(1280.))
@@ -2344,7 +2509,7 @@ impl Workspace {
                                 .id("diff-modal-patch")
                                 .accessibility_id("diff-modal-patch")
                                 .role(Role::Document)
-                                .aria_label(format!("{} 的变更内容", file.path))
+                                .aria_label(tf!("Changes in {}", "{} 的变更内容", file.path))
                                 .aria_value(v.patch.clone())
                                 .flex_1()
                                 .min_w_0()
@@ -2353,7 +2518,7 @@ impl Workspace {
                                 .overflow_hidden()
                                 .map(|body| {
                                     if self.diff_loading {
-                                        body.child(hint("正在读取差异…", cx).p_4())
+                                        body.child(hint(t("Loading diff…", "正在读取差异…"), cx).p_4())
                                     } else if let Some(preview) = &self.diff_preview {
                                         body.child(
                                             Diff::new(preview)
@@ -2378,11 +2543,14 @@ impl Workspace {
                         )
                         .when(truncated, |d| {
                             d.child(
-                                hint(crate::git::DIFF_LIMIT_NOTICE, cx)
-                                    .px_4()
-                                    .py_1p5()
-                                    .border_t_1()
-                                    .border_color(surfaces.line),
+                                hint(
+                                    t("… Showing first 800 lines", crate::git::DIFF_LIMIT_NOTICE),
+                                    cx,
+                                )
+                                .px_4()
+                                .py_1p5()
+                                .border_t_1()
+                                .border_color(surfaces.line),
                             )
                         })
                         .with_animation(
@@ -2502,8 +2670,8 @@ impl Workspace {
                                 .size(px(22.))
                                 .rounded(px(6.))
                                 .icon(IconName::ChevronLeft)
-                                .tooltip("上一个文件")
-                                .accessibility_label("上一个文件")
+                                .tooltip(t("Previous file", "上一个文件"))
+                                .accessibility_label(t("Previous file", "上一个文件"))
                                 .disabled(prev_file.is_none() || busy)
                                 .when_some(prev_file, |b, prev| {
                                     b.on_click(cx.listener(move |s, _, w, cx| {
@@ -2526,8 +2694,8 @@ impl Workspace {
                                 .size(px(22.))
                                 .rounded(px(6.))
                                 .icon(IconName::ChevronRight)
-                                .tooltip("下一个文件")
-                                .accessibility_label("下一个文件")
+                                .tooltip(t("Next file", "下一个文件"))
+                                .accessibility_label(t("Next file", "下一个文件"))
                                 .disabled(next_file.is_none() || busy)
                                 .when_some(next_file, |b, next| {
                                     b.on_click(cx.listener(move |s, _, w, cx| {
@@ -2552,8 +2720,11 @@ impl Workspace {
                                 .h(px(28.))
                                 .px_2()
                                 .rounded(px(7.))
-                                .tooltip("丢弃此文件的未暂存改动")
-                                .accessibility_label("丢弃文件改动")
+                                .tooltip(t(
+                                    "Discard unstaged changes to this file",
+                                    "丢弃此文件的未暂存改动",
+                                ))
+                                .accessibility_label(t("Discard file changes", "丢弃文件改动"))
                                 .disabled(busy)
                                 .child(
                                     row()
@@ -2561,7 +2732,7 @@ impl Workspace {
                                         .text_xs()
                                         .text_color(surfaces.negative)
                                         .child(Icon::new(Asset::Undo2).with_size(px(13.)))
-                                        .child("丢弃"),
+                                        .child(t("Discard", "丢弃")),
                                 )
                                 .on_click(cx.listener(move |s, _, w, cx| {
                                     s.click(
@@ -2593,9 +2764,9 @@ impl Workspace {
                         };
                         let icon = if is_staged { Asset::Minus } else { Asset::Plus };
                         let label = if is_staged {
-                            "取消暂存"
+                            t("Unstage", "取消暂存")
                         } else {
-                            "暂存文件"
+                            t("Stage File", "暂存文件")
                         };
                         Button::new("diff-modal-stage")
                             .ghost()
@@ -2634,8 +2805,8 @@ impl Workspace {
                     .size(px(28.))
                     .rounded(px(7.))
                     .icon(Asset::X)
-                    .tooltip("关闭预览（Esc）")
-                    .accessibility_label("关闭放大预览")
+                    .tooltip(t("Close preview (Esc)", "关闭预览（Esc）"))
+                    .accessibility_label(t("Close expanded preview", "关闭放大预览"))
                     .on_click(cx.listener(|s, _, _, cx| {
                         s.set_diff_modal_open(false, cx);
                     })),
@@ -2811,5 +2982,34 @@ mod tests {
                 assert!(ws.context_menu.is_some());
             });
         }
+    }
+
+    #[test]
+    fn review_action_menu_icons_are_complete_and_unique() {
+        use super::{ReviewMenuAction, review_action_icon};
+        use std::collections::HashSet;
+
+        let actions = [
+            ReviewMenuAction::Fetch,
+            ReviewMenuAction::StageAll,
+            ReviewMenuAction::UnstageAll,
+            ReviewMenuAction::StageCurrentFile,
+            ReviewMenuAction::UnstageCurrentFile,
+            ReviewMenuAction::DiscardCurrentFile,
+            ReviewMenuAction::Commit,
+            ReviewMenuAction::UndoLastCommit,
+            ReviewMenuAction::Refresh,
+        ];
+        let mut seen = HashSet::new();
+        for action in actions {
+            let icon = review_action_icon(action);
+            assert!(
+                seen.insert(icon),
+                "duplicate icon {:?} for review action {:?}",
+                icon,
+                action
+            );
+        }
+        assert_eq!(seen.len(), actions.len());
     }
 }

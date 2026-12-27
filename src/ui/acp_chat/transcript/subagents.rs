@@ -19,11 +19,20 @@ pub(in crate::ui::acp_chat) enum AntigravitySubagentStatus {
 impl AntigravitySubagentStatus {
     pub(super) fn label(self) -> &'static str {
         match self {
-            Self::Dispatched => "已派发",
-            Self::Running => "运行中",
-            Self::Completed => "已完成",
-            Self::Stopped => "已停止",
-            Self::Failed => "失败",
+            Self::Dispatched => t("Dispatched", "已派发"),
+            Self::Running => t("Running", "运行中"),
+            Self::Completed => t("Completed", "已完成"),
+            Self::Stopped => t("Stopped", "已停止"),
+            Self::Failed => t("Failed", "失败"),
+        }
+    }
+
+    fn tone(self) -> StatusTone {
+        match self {
+            Self::Completed => StatusTone::Positive,
+            Self::Failed => StatusTone::Negative,
+            Self::Stopped => StatusTone::Muted,
+            Self::Dispatched | Self::Running => StatusTone::Active,
         }
     }
 
@@ -33,6 +42,26 @@ impl AntigravitySubagentStatus {
 
     fn is_active(self) -> bool {
         matches!(self, Self::Dispatched | Self::Running)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StatusTone {
+    Active,
+    Positive,
+    Negative,
+    Muted,
+}
+
+fn tone_for_tool(tool: &Tool) -> StatusTone {
+    if tool.interrupted.is_some() {
+        StatusTone::Negative
+    } else {
+        match tool.status {
+            ToolCallStatus::Completed => StatusTone::Positive,
+            ToolCallStatus::Failed => StatusTone::Negative,
+            _ => StatusTone::Active,
+        }
     }
 }
 
@@ -70,6 +99,7 @@ struct AgentRow<'a> {
     subtitle: Option<&'a str>,
     model: Option<&'a str>,
     status: &'static str,
+    tone: StatusTone,
     step_hint: Option<&'a str>,
     active: bool,
     result: Option<&'a str>,
@@ -138,7 +168,7 @@ impl Tool {
         let Some(action) = self.subagent_action() else {
             return;
         };
-        fields.push(format!("原生子代理 · {action}"));
+        fields.push(tf!("Native subagent · {action}", "原生子代理 · {action}"));
         for key in [
             "prompt",
             "Prompt",
@@ -214,6 +244,7 @@ impl<'a> Activity<'a> {
                     subtitle: message,
                     model: None,
                     status: tool.interrupted.unwrap_or_else(|| tool_status(tool.status)),
+                    tone: tone_for_tool(tool),
                     step_hint: None,
                     active: tool.interrupted.is_none()
                         && matches!(
@@ -240,7 +271,8 @@ impl<'a> Activity<'a> {
                     let mut updated = false;
                     for agent in &mut self.agents {
                         if act == Some("kill_all") || agent.id.is_some_and(|id| ids.contains(&id)) {
-                            agent.status = "已关闭";
+                            agent.status = t("Closed", "已关闭");
+                            agent.tone = StatusTone::Muted;
                             agent.step_hint = None;
                             agent.active = false;
                             updated = true;
@@ -257,6 +289,7 @@ impl<'a> Activity<'a> {
                     subtitle: None,
                     model: None,
                     status: tool.interrupted.unwrap_or_else(|| tool_status(tool.status)),
+                    tone: tone_for_tool(tool),
                     step_hint: None,
                     active: tool.interrupted.is_none()
                         && matches!(
@@ -273,10 +306,11 @@ impl<'a> Activity<'a> {
                 self.agents.push(AgentRow {
                     id: None,
                     task: name,
-                    badge: Some("定义"),
+                    badge: Some(t("Define", "定义")),
                     subtitle: desc,
                     model: None,
                     status: tool.interrupted.unwrap_or_else(|| tool_status(tool.status)),
+                    tone: tone_for_tool(tool),
                     step_hint: None,
                     active: tool.interrupted.is_none()
                         && matches!(
@@ -316,55 +350,61 @@ impl<'a> Activity<'a> {
         let badge = type_name.filter(|t| *t != task);
         let subtitle = prompt.filter(|p| *p != task);
 
-        let (id, model, status, step_hint, active, result, log_path) = if let Some(state) = tracked
-        {
-            let status_label = if let Some(interrupted) = tool.interrupted {
-                if state.status.is_terminal() {
-                    state.status.label()
+        let (id, model, status, tone, step_hint, active, result, log_path) =
+            if let Some(state) = tracked {
+                let (status_label, tone) = if let Some(interrupted) = tool.interrupted {
+                    if state.status.is_terminal() {
+                        (state.status.label(), state.status.tone())
+                    } else {
+                        (interrupted, StatusTone::Negative)
+                    }
                 } else {
-                    interrupted
-                }
+                    (state.status.label(), state.status.tone())
+                };
+                let active = tool.interrupted.is_none() && state.status.is_active();
+                (
+                    state
+                        .conversation_id
+                        .as_deref()
+                        .or(Some(tool_id.0.as_ref())),
+                    state.model.as_deref().or(input_model),
+                    status_label,
+                    tone,
+                    if active {
+                        state.step_hint.as_deref()
+                    } else {
+                        None
+                    },
+                    active,
+                    state.result.as_deref(),
+                    state.log_path.as_deref(),
+                )
             } else {
-                state.status.label()
-            };
-            let active = tool.interrupted.is_none() && state.status.is_active();
-            (
-                state
-                    .conversation_id
-                    .as_deref()
-                    .or(Some(tool_id.0.as_ref())),
-                state.model.as_deref().or(input_model),
-                status_label,
-                if active {
-                    state.step_hint.as_deref()
+                let (status_label, active, tone) = if let Some(interrupted) = tool.interrupted {
+                    (interrupted, false, StatusTone::Negative)
                 } else {
-                    None
-                },
-                active,
-                state.result.as_deref(),
-                state.log_path.as_deref(),
-            )
-        } else {
-            let (status_label, active) = if let Some(interrupted) = tool.interrupted {
-                (interrupted, false)
-            } else {
-                match tool.status {
-                    ToolCallStatus::Failed => ("失败", false),
-                    ToolCallStatus::Pending | ToolCallStatus::InProgress => ("启动中", true),
-                    ToolCallStatus::Completed => ("已派发", true),
-                    _ => (tool_status(tool.status), false),
-                }
+                    match tool.status {
+                        ToolCallStatus::Failed => (t("Failed", "失败"), false, StatusTone::Negative),
+                        ToolCallStatus::Pending | ToolCallStatus::InProgress => {
+                            (t("Starting", "启动中"), true, StatusTone::Active)
+                        }
+                        ToolCallStatus::Completed => {
+                            (t("Dispatched", "已派发"), true, StatusTone::Active)
+                        }
+                        _ => (tool_status(tool.status), false, tone_for_tool(tool)),
+                    }
+                };
+                (
+                    Some(tool_id.0.as_ref()),
+                    input_model,
+                    status_label,
+                    tone,
+                    None,
+                    active,
+                    None,
+                    None,
+                )
             };
-            (
-                Some(tool_id.0.as_ref()),
-                input_model,
-                status_label,
-                None,
-                active,
-                None,
-                None,
-            )
-        };
 
         self.agents.push(AgentRow {
             id,
@@ -373,6 +413,7 @@ impl<'a> Activity<'a> {
             subtitle,
             model,
             status,
+            tone,
             step_hint,
             active,
             result,
@@ -390,15 +431,20 @@ impl<'a> Activity<'a> {
         let raw_status = state["status"]
             .as_str()
             .or_else(|| tool.subagent_input("kind"));
-        let status = match raw_status {
-            Some("pendingInit") => "已派发",
-            Some("running" | "started" | "interacted") => "运行中",
-            Some("completed") => "已完成",
-            Some("errored") => "失败",
-            Some("interrupted") => "已中断",
-            Some("shutdown") => "已关闭",
-            Some("notFound") => "未找到",
-            _ => tool.interrupted.unwrap_or_else(|| tool_status(tool.status)),
+        let (status, tone) = match raw_status {
+            Some("pendingInit") => (t("Dispatched", "已派发"), StatusTone::Active),
+            Some("running" | "started" | "interacted") => {
+                (t("Running", "运行中"), StatusTone::Active)
+            }
+            Some("completed") => (t("Completed", "已完成"), StatusTone::Positive),
+            Some("errored") => (t("Failed", "失败"), StatusTone::Negative),
+            Some("interrupted") => (t("Interrupted", "已中断"), StatusTone::Negative),
+            Some("shutdown") => (t("Closed", "已关闭"), StatusTone::Muted),
+            Some("notFound") => (t("Not found", "未找到"), StatusTone::Negative),
+            _ => (
+                tool.interrupted.unwrap_or_else(|| tool_status(tool.status)),
+                tone_for_tool(tool),
+            ),
         };
         let active = tool.interrupted.is_none()
             && matches!(
@@ -410,6 +456,7 @@ impl<'a> Activity<'a> {
             && let Some(agent) = self.agents.iter_mut().find(|a| a.id == id)
         {
             agent.status = status;
+            agent.tone = tone;
             agent.active = active;
             agent.result = result.or(agent.result);
         } else {
@@ -423,6 +470,7 @@ impl<'a> Activity<'a> {
                 subtitle: None,
                 model: tool.subagent_input("model"),
                 status,
+                tone,
                 step_hint: None,
                 active,
                 result,
@@ -439,17 +487,17 @@ impl<'a> Activity<'a> {
     ) -> Div {
         let mut card = composer_panel(surfaces, cx).child(
             panel_header(gpui::assets::IconName::GitFork, cx.theme().ring)
-                .child(label("native-agent-title", "原生子代理"))
+                .child(label("native-agent-title", t("Native subagent", "原生子代理")))
                 .when(self.agents.len() > 1, |header| {
                     header.child(format!("× {}", self.agents.len()))
                 }),
         );
         for (index, agent) in self.agents.iter().enumerate() {
-            let color = match agent.status {
-                "已完成" => surfaces.positive,
-                "失败" | "未找到" | "已中断" => surfaces.negative,
-                "已关闭" | "已停止" => surfaces.sub,
-                _ => cx.theme().ring,
+            let color = match agent.tone {
+                StatusTone::Positive => surfaces.positive,
+                StatusTone::Negative => surfaces.negative,
+                StatusTone::Muted => surfaces.sub,
+                StatusTone::Active => cx.theme().ring,
             };
             let status_text = match agent.step_hint {
                 Some(hint) if agent.active => format!("{} · {hint}", agent.status),
@@ -525,8 +573,11 @@ impl<'a> Activity<'a> {
                                     .with_size(px(12.))
                                     .text_color(surfaces.sub),
                             )
-                            .tooltip("在右侧文件面板查看子代理日志")
-                            .accessibility_label("查看子代理日志")
+                            .tooltip(t(
+                                "View subagent log in right file panel",
+                                "在右侧文件面板查看子代理日志",
+                            ))
+                            .accessibility_label(t("View subagent log", "查看子代理日志"))
                             .on_click(cx.listener(move |workspace, _, window, cx| {
                                 workspace.click(Click::SideTab(SideTab::Files), window, cx);
                                 if let Some(tree) = &workspace.panels.files {
@@ -541,7 +592,7 @@ impl<'a> Activity<'a> {
             let detail_line = agent.result.or(agent.subtitle);
             let mut tip_parts = Vec::new();
             if let Some(badge) = agent.badge {
-                tip_parts.push(format!("{}（{badge}）", agent.task));
+                tip_parts.push(tf!("{} ({badge})", "{}（{badge}）", agent.task));
             } else {
                 tip_parts.push(agent.task.to_owned());
             }
@@ -1007,14 +1058,14 @@ fn inspect_subagent_log(path: &Path, parent_session_id: &str) -> SubagentLogSumm
 
 fn friendly_subagent_tool(name: &str) -> &'static str {
     match name {
-        "read_file" => "读取文件",
-        "edit_file" => "编辑文件",
-        "write_file" => "写入文件",
-        "run_command" => "执行命令",
-        "search_web" => "检索网页",
-        "send_message" => "汇报结果",
-        "invoke_subagent" => "派发子代理",
-        _ => "处理中",
+        "read_file" => t("Reading file", "读取文件"),
+        "edit_file" => t("Editing file", "编辑文件"),
+        "write_file" => t("Writing file", "写入文件"),
+        "run_command" => t("Running command", "执行命令"),
+        "search_web" => t("Searching web", "检索网页"),
+        "send_message" => t("Reporting result", "汇报结果"),
+        "invoke_subagent" => t("Dispatching subagent", "派发子代理"),
+        _ => t("Working", "处理中"),
     }
 }
 
@@ -1165,13 +1216,13 @@ mod tests {
         let tracked = HashMap::new();
         let mut activity = Activity::default();
         activity.record(&spawn_id, &spawn, &tracked);
-        assert_eq!(activity.agents[0].status, "已派发");
+        assert_eq!(activity.agents[0].status, "Dispatched");
         activity.record(&wait_id, &wait, &tracked);
         assert_eq!(activity.agents.len(), 2);
         assert_eq!(activity.agents[0].task, "检查依赖");
         assert_eq!(activity.agents[0].model, Some("test-model"));
         assert_eq!(activity.agents[0].result, Some("核对完成"));
-        assert_eq!(activity.agents[1].status, "失败");
+        assert_eq!(activity.agents[1].status, "Failed");
         let mut fields = Vec::new();
         wait.append_subagent_search_fields(None, &mut fields);
         assert!(fields.iter().any(|field| field.contains("核对完成")));
@@ -1240,7 +1291,7 @@ mod tests {
         let st = &states[&call_id];
         assert_eq!(st.status, AntigravitySubagentStatus::Running);
         assert_eq!(st.model.as_deref(), Some("gemini-4-neon-high"));
-        assert_eq!(st.step_hint.as_deref(), Some("读取文件"));
+        assert_eq!(st.step_hint.as_deref(), Some("Reading file"));
         assert_eq!(st.conversation_id.as_deref(), Some(child_id));
 
         // 2. Subagent sends result and parent receives SYSTEM_MESSAGE.
@@ -1268,7 +1319,7 @@ mod tests {
         assert_eq!(activity.agents[0].task, "Quick Manifest Inspector");
         assert_eq!(activity.agents[0].badge, Some("research"));
         assert_eq!(activity.agents[0].model, Some("gemini-4-neon-high"));
-        assert_eq!(activity.agents[0].status, "已完成");
+        assert_eq!(activity.agents[0].status, "Completed");
         assert_eq!(
             activity.agents[0].result,
             Some("Package: yi-code (36 deps)")

@@ -25,7 +25,9 @@ struct HistoryHit {
 
 impl SessionView {
     pub(super) fn open_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("输入关键词"));
+        let input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t("Enter keyword", "输入关键词"))
+        });
         let input_subscription =
             cx.subscribe_in(&input, window, |view, _, event, window, cx| match event {
                 InputEvent::Change => {
@@ -93,7 +95,10 @@ impl SessionView {
                     if let Some(history) = &mut view.history {
                         history.status = match result {
                             Ok(hits) => SearchStatus::Results(hits),
-                            Err(error) => SearchStatus::Error(format!("搜索历史失败：{error:#}")),
+                            Err(error) => SearchStatus::Error(tf!(
+                                "Failed to search history: {error:#}",
+                                "搜索历史失败：{error:#}"
+                            )),
                         };
                         cx.notify();
                     }
@@ -133,12 +138,15 @@ impl HistorySearch {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(Input::new(&self.input).aria_label("历史关键词")),
+                            .child(Input::new(&self.input).aria_label(t(
+                                "History search keyword",
+                                "历史关键词",
+                            ))),
                     )
                     .child(
                         Button::new("submit-history")
                             .small()
-                            .label("搜索")
+                            .label(t("Search", "搜索"))
                             .disabled(
                                 matches!(self.status, SearchStatus::Pending { .. })
                                     || self.input.read(cx).value().trim().is_empty(),
@@ -151,7 +159,7 @@ impl HistorySearch {
                         Button::new("close-history")
                             .small()
                             .ghost()
-                            .label("关闭搜索")
+                            .label(t("Close", "关闭搜索"))
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.close_history(window, cx);
                             })),
@@ -160,19 +168,24 @@ impl HistorySearch {
 
         match &self.status {
             SearchStatus::Idle => panel,
-            SearchStatus::Pending { .. } => panel.child(hint("搜索中…", cx)),
+            SearchStatus::Pending { .. } => panel.child(hint(t("Searching…", "搜索中…"), cx)),
             SearchStatus::Error(error) => panel.child(error_message("history-error", error, cx)),
-            SearchStatus::Results(hits) if hits.is_empty() => {
-                panel.child(hint("未找到匹配的历史消息", cx))
-            }
+            SearchStatus::Results(hits) if hits.is_empty() => panel.child(hint(
+                t("No matching history messages found", "未找到匹配的历史消息"),
+                cx,
+            )),
             SearchStatus::Results(hits) => {
                 let results = col()
                     .id("history-results")
                     .role(Role::Group)
-                    .aria_label("历史搜索结果")
+                    .aria_label(t("History search results", "历史搜索结果"))
                     .gap_1()
                     .children(hits.iter().enumerate().map(|(index, hit)| {
-                        let role = if hit.is_user { "我" } else { "助手" };
+                        let role = if hit.is_user {
+                            t("Me", "我")
+                        } else {
+                            t("Assistant", "助手")
+                        };
                         col()
                             .id(("history-hit", index))
                             .role(Role::Document)
