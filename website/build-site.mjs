@@ -12,10 +12,10 @@ const assets = resolve(site, '../assets');
 const output = resolve(outputArg);
 await mkdir(output, { recursive: true });
 
-for (const file of ['index.html', 'site.css', 'site.js', 'dusk.webp', 'search.webp', 'tests.webp', 'review.webp']) {
+for (const file of ['index.html', 'site.css', 'site.js', 'dusk.webp', 'search.webp', 'tests.webp', 'review.webp', 'quality.webp', 'mobile.webp']) {
   await copyFile(join(site, file), join(output, file));
 }
 await copyFile(join(assets, 'yi-code-logo.svg'), join(output, 'logo.svg'));
-for (const file of ['codex.svg', 'opencode.svg', 'antigravity.svg', 'codebuddy.svg']) {
+for (const file of ['codex.svg', 'opencode.svg', 'antigravity.svg', 'codebuddy.svg', 'pi.svg']) {
   await copyFile(join(assets, 'icons', file), join(output, file));
 }
