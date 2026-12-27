@@ -3,10 +3,12 @@ use crate::collaboration::{self as shared, CallbackSession, Notification, Sessio
 use anyhow::{Result, anyhow};
 
 impl Chat {
-    fn collaboration_state(&self) -> SessionState<'_> {
+    fn collaboration_state(&self, agent: Agent) -> SessionState<'_> {
         SessionState {
             core: Some(&self.core),
             active_turn: self.active_turn.is_some(),
+            can_steer: self.can_steer(agent),
+            active_turn_id: self.core.active_turn_id(),
             configuring: self.cli_job.is_some(),
             has_error: self.error.is_some(),
             helper_finished: self.helper_finished,
@@ -15,7 +17,9 @@ impl Chat {
     }
 
     pub(super) fn can_receive_notification(&self) -> bool {
-        self.collaboration_state().notification() == Some(Notification::Resume)
+        self.collaboration_state(Agent::AntigravityChat)
+            .notification()
+            == Some(Notification::Resume)
     }
 }
 
@@ -29,17 +33,28 @@ impl Chats {
             .get(slug)
             .is_some_and(|chat| chat.notification_turn.is_some() && chat.active_turn.is_some())
     }
+
+    pub(in crate::ui) fn active_turn_id(&self, slug: &str) -> Option<Uuid> {
+        self.tasks
+            .get(slug)
+            .and_then(|chat| chat.core.active_turn_id())
+    }
 }
 
 impl Workspace {
     pub(super) fn collaboration_state(&self, slug: &str) -> SessionState<'_> {
+        let agent = self
+            .view
+            .library
+            .session_workspace(slug)
+            .map_or(Agent::AntigravityChat, |(_, _, task)| task.agent);
         SessionState {
             rejoining: self.ui_state.background_sessions.contains_key(slug),
             ..self
                 .chats
                 .tasks
                 .get(slug)
-                .map(Chat::collaboration_state)
+                .map(|chat| chat.collaboration_state(agent))
                 .unwrap_or_default()
         }
     }
@@ -123,7 +138,41 @@ impl Workspace {
             match action {
                 Notification::Open => self.open_chat(&source, w, cx),
                 Notification::Resume => self.resume_cli_queue(&source, w, cx),
+                Notification::Steer(id) => self.steer_queued_notification(&source, id, cx),
             }
+        }
+    }
+
+    fn steer_queued_notification(&mut self, slug: &str, id: Uuid, cx: &mut Context<Self>) {
+        let Some((_, _, session)) = self.view.library.session_workspace(slug) else {
+            return;
+        };
+        let agent = session.agent;
+        if !session.is_open() || !self.settings.can_use_provider(agent) {
+            return;
+        }
+        let sent = {
+            let (Some(chat), Ok(queues)) = (self.chats.tasks.get_mut(slug), &mut self.chats.queues)
+            else {
+                return;
+            };
+            if !chat.can_steer(agent) {
+                return;
+            }
+            let Ok(index) = queues.position(slug, id) else {
+                return;
+            };
+            chat.send_queued_auto_steer(queues, slug, index)
+        };
+        if sent {
+            self.chats.sync_collaboration_rows(slug);
+            if let Some(chat) = self.chats.tasks.get_mut(slug) {
+                chat.sync_transcript();
+            }
+            if agent == Agent::AntigravityChat {
+                self.sync_antigravity_subagents(slug, cx);
+            }
+            cx.notify();
         }
     }
 }

@@ -1,7 +1,7 @@
 use super::acp_chat::ScheduledSessionConfig;
 use super::*;
 use crate::{
-    schedule::{self, Catalog, Preparation, Resources, ScheduleHost, ScheduleRun},
+    schedule::{self, Catalog, Completion, Preparation, Resources, ScheduleHost},
     schedule_commands::ScheduleCatalog,
     session_config::DefaultConfigStep,
     store::SessionLaunch,
@@ -9,7 +9,7 @@ use crate::{
 use anyhow::ensure;
 use serde_json::json;
 use std::collections::VecDeque;
-use yi_code::cli::ConfigPair;
+use yi_engine::cli::ConfigPair;
 
 #[derive(Default)]
 pub(in crate::ui) struct ScheduleUi {
@@ -113,8 +113,23 @@ impl ScheduleHost for Desktop<'_, '_> {
         }
     }
 
-    fn completed(&mut self, name: String, run: ScheduleRun) {
-        self.workspace.schedule_notice(name, run, self.cx);
+    fn completed(&mut self, completion: Completion) {
+        let level = if completion.failed() {
+            notices::NoticeLevel::Error
+        } else {
+            notices::NoticeLevel::Info
+        };
+        let title = completion.title();
+        let message = completion.message();
+        let target = completion
+            .run
+            .session_id
+            .map(notices::NoticeTarget::Session)
+            .or_else(|| completion.run.group_id.map(notices::NoticeTarget::Group))
+            .unwrap_or(notices::NoticeTarget::Schedules);
+        self.workspace
+            .push_notice_with(level, Some(title), message, Some(target), self.cx);
+        self.cx.notify();
     }
 }
 
@@ -163,7 +178,7 @@ impl Workspace {
         &mut self,
         slug: &str,
         error: Option<&str>,
-        cx: &mut Context<Self>,
+        _cx: &mut Context<Self>,
     ) -> bool {
         let Some((id, expected)) = &self.schedule_ui.backend else {
             return false;
@@ -174,7 +189,7 @@ impl Workspace {
         let id = *id;
         self.schedule_ui.backend = None;
         if let Some(error) = error {
-            self.fail_schedule(id, anyhow::anyhow!("{error}"), cx);
+            self.schedules.failed(id, anyhow::anyhow!("{error}"));
         }
         true
     }
@@ -216,42 +231,12 @@ impl Workspace {
                 s.schedule_ui.configuring = false;
                 match result {
                     Ok(_) => s.schedules.configured(id, slug),
-                    Err(error) => s.fail_schedule(id, error, cx),
+                    Err(error) => s.schedules.failed(id, error),
                 }
                 s.tick_schedules(w, cx);
             });
         })
         .detach();
-    }
-
-    fn fail_schedule(&mut self, id: Uuid, error: anyhow::Error, cx: &mut Context<Self>) {
-        if self.schedules.store.is_pending(id) {
-            match self.schedules.finish(id, Err(error)) {
-                Ok((name, run)) => self.schedule_notice(name, run, cx),
-                Err(err) => self.push_notice(notices::NoticeLevel::Error, format!("{err:#}"), cx),
-            }
-        }
-    }
-
-    fn schedule_notice(&mut self, name: String, run: ScheduleRun, cx: &mut Context<Self>) {
-        let level = if run.status == RunStatus::Failed {
-            notices::NoticeLevel::Error
-        } else {
-            notices::NoticeLevel::Info
-        };
-        let target = run
-            .session_id
-            .map(notices::NoticeTarget::Session)
-            .or_else(|| run.group_id.map(notices::NoticeTarget::Group))
-            .unwrap_or(notices::NoticeTarget::Schedules);
-        self.push_notice_with(
-            level,
-            Some(format!("定时任务 · {name}")),
-            format!("{}：{}", run.source.label(), run.detail),
-            Some(target),
-            cx,
-        );
-        cx.notify();
     }
 }
 

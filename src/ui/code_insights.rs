@@ -404,92 +404,73 @@ impl Workspace {
             .child(self.panel_expand_button("code-insights-expand", 26., 7., &surfaces, cx));
 
         if state.loading && state.data.is_none() {
-            return col()
-                .size_full()
-                .min_h_0()
-                .min_w_0()
-                .child(header)
-                .child(
-                    col()
-                        .flex_1()
-                        .items_center()
-                        .justify_center()
-                        .gap_2p5()
-                        .child(Spinner::new().with_size(px(20.)))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(surfaces.sub)
-                                .child("正在扫描工程复杂度与 Git 演化热度…"),
-                        ),
-                );
+            return col().size_full().min_h_0().min_w_0().child(header).child(
+                col()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .gap_2p5()
+                    .child(Spinner::new().with_size(px(20.)))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(surfaces.sub)
+                            .child("正在扫描工程复杂度与 Git 演化热度…"),
+                    ),
+            );
         }
 
         if let Some(err) = &state.error
             && state.data.is_none()
         {
-            return col()
-                .size_full()
-                .min_h_0()
-                .min_w_0()
-                .child(header)
-                .child(div().px_3p5().py_2().child(error_message(
-                    "code-insights-error",
-                    err,
-                    cx,
-                )));
+            return col().size_full().min_h_0().min_w_0().child(header).child(
+                div()
+                    .px_3p5()
+                    .py_2()
+                    .child(error_message("code-insights-error", err, cx)),
+            );
         }
 
         let Some(data) = state.data.clone() else {
-            return col()
-                .size_full()
-                .min_h_0()
-                .min_w_0()
-                .child(header)
-                .child(
-                    col().flex_1().items_center().justify_center().child(
-                        Button::new("code-insights-start")
-                            .small()
-                            .cursor_pointer()
-                            .label("开始扫描代码质量")
-                            .on_click(cx.listener(|s, _, _, cx| {
-                                s.ensure_code_insights(true, cx);
-                            })),
-                    ),
-                );
+            return col().size_full().min_h_0().min_w_0().child(header).child(
+                col().flex_1().items_center().justify_center().child(
+                    Button::new("code-insights-start")
+                        .small()
+                        .cursor_pointer()
+                        .label("开始扫描代码质量")
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.ensure_code_insights(true, cx);
+                        })),
+                ),
+            );
         };
 
         if data.files.is_empty() {
-            return col()
-                .size_full()
-                .min_h_0()
-                .min_w_0()
-                .child(header)
-                .child(
-                    col()
-                        .flex_1()
-                        .items_center()
-                        .justify_center()
-                        .px_6()
-                        .gap_1p5()
-                        .child(
-                            Icon::new(Asset::FileCode)
-                                .with_size(px(24.))
-                                .text_color(surfaces.mut_fg),
-                        )
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(surfaces.soft)
-                                .child("未检测到可分析的源代码文件"),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(surfaces.mut_fg)
-                                .child("支持 Rust、TS/JS、Python、Go、C/C++、Java、Kotlin、Swift 等"),
-                        ),
-                );
+            return col().size_full().min_h_0().min_w_0().child(header).child(
+                col()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .px_6()
+                    .gap_1p5()
+                    .child(
+                        Icon::new(Asset::FileCode)
+                            .with_size(px(24.))
+                            .text_color(surfaces.mut_fg),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(surfaces.soft)
+                            .child("未检测到可分析的源代码文件"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(surfaces.mut_fg)
+                            .child("支持 Rust、TS/JS、Python、Go、C/C++、Java、Kotlin、Swift 等"),
+                    ),
+            );
         }
 
         let summary_strip = self.render_insights_summary(&data, &surfaces, cx);
@@ -514,12 +495,9 @@ impl Workspace {
                         &surfaces,
                         cx,
                     ))
-                    .when_some(
-                        self.selected_insights_file(&data),
-                        |d, selected_file| {
-                            d.child(self.render_selected_file_card(selected_file, true, &surfaces, cx))
-                        },
-                    ),
+                    .when_some(self.selected_insights_file(&data), |d, selected_file| {
+                        d.child(self.render_selected_file_card(selected_file, true, &surfaces, cx))
+                    }),
             )
             .scrollbar()
             .w(px(left_w))
@@ -572,17 +550,9 @@ impl Workspace {
                         &surfaces,
                         cx,
                     ))
-                    .when_some(
-                        self.selected_insights_file(&data),
-                        |d, selected_file| {
-                            d.child(self.render_selected_file_card(
-                                selected_file,
-                                false,
-                                &surfaces,
-                                cx,
-                            ))
-                        },
-                    )
+                    .when_some(self.selected_insights_file(&data), |d, selected_file| {
+                        d.child(self.render_selected_file_card(selected_file, false, &surfaces, cx))
+                    })
                     .child(self.render_leaderboard_card(&data, &surfaces, cx)),
             )
             .scrollbar()
@@ -709,44 +679,48 @@ impl Workspace {
             .collect();
         let rects = layout_treemap(&items, canvas_w, canvas_h);
 
-        let metric_pills = row().gap_1().children(ColorMetric::ALL.into_iter().map(|m| {
-            let active = m == metric;
-            let disabled = m == ColorMetric::GitChurn && (!data.is_git || data.max_churn == 0);
-            div()
-                .id(("treemap-metric", m as usize))
-                .px_2()
-                .py_0p5()
-                .rounded(px(6.))
-                .text_size(px(11.))
-                .border_1()
-                .when(active, |d| {
-                    d.bg(surfaces.tint)
-                        .border_color(surfaces.accent_edge)
-                        .text_color(cx.theme().ring)
-                        .font_weight(FontWeight::MEDIUM)
-                })
-                .when(!active && !disabled, |d| {
-                    d.border_color(transparent_black())
-                        .text_color(surfaces.sub)
-                        .cursor_pointer()
-                        .hover(|s| s.bg(surfaces.over).text_color(cx.theme().foreground))
-                })
-                .when(disabled, |d| {
-                    d.border_color(transparent_black())
-                        .text_color(surfaces.mut_fg.opacity(0.45))
-                })
-                .when(disabled, |d| {
-                    d.tooltip(|w, cx| Tooltip::new("当前目录暂无近 90 天 Git 提交记录").build(w, cx))
-                })
-                .when(!disabled, |d| {
-                    d.on_click(cx.listener(move |s, _, _, cx| {
-                        s.panels.insights.metric = m;
-                        s.panels.insights.sync_selection();
-                        cx.notify();
-                    }))
-                })
-                .child(m.label())
-        }));
+        let metric_pills = row()
+            .gap_1()
+            .children(ColorMetric::ALL.into_iter().map(|m| {
+                let active = m == metric;
+                let disabled = m == ColorMetric::GitChurn && (!data.is_git || data.max_churn == 0);
+                div()
+                    .id(("treemap-metric", m as usize))
+                    .px_2()
+                    .py_0p5()
+                    .rounded(px(6.))
+                    .text_size(px(11.))
+                    .border_1()
+                    .when(active, |d| {
+                        d.bg(surfaces.tint)
+                            .border_color(surfaces.accent_edge)
+                            .text_color(cx.theme().ring)
+                            .font_weight(FontWeight::MEDIUM)
+                    })
+                    .when(!active && !disabled, |d| {
+                        d.border_color(transparent_black())
+                            .text_color(surfaces.sub)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(surfaces.over).text_color(cx.theme().foreground))
+                    })
+                    .when(disabled, |d| {
+                        d.border_color(transparent_black())
+                            .text_color(surfaces.mut_fg.opacity(0.45))
+                    })
+                    .when(disabled, |d| {
+                        d.tooltip(|w, cx| {
+                            Tooltip::new("当前目录暂无近 90 天 Git 提交记录").build(w, cx)
+                        })
+                    })
+                    .when(!disabled, |d| {
+                        d.on_click(cx.listener(move |s, _, _, cx| {
+                            s.panels.insights.metric = m;
+                            s.panels.insights.sync_selection();
+                            cx.notify();
+                        }))
+                    })
+                    .child(m.label())
+            }));
 
         let breadcrumbs = self.render_scope_breadcrumbs(&state.scope_dir, surfaces, cx);
 
@@ -769,7 +743,9 @@ impl Workspace {
             let meta_text = match metric {
                 ColorMetric::OverallRisk => format!("{}行 · R{}", file.code_lines, file.risk_score),
                 ColorMetric::Complexity => format!("C{} · 嵌{}", file.complexity, file.max_nesting),
-                ColorMetric::GitChurn => format!("{}次提交 · {}行", file.churn_commits, file.code_lines),
+                ColorMetric::GitChurn => {
+                    format!("{}次提交 · {}行", file.churn_commits, file.code_lines)
+                }
             };
 
             Some(
@@ -953,7 +929,9 @@ impl Workspace {
                             .when(!is_last, |d| {
                                 d.text_color(surfaces.sub)
                                     .cursor_pointer()
-                                    .hover(|s| s.bg(surfaces.over).text_color(cx.theme().foreground))
+                                    .hover(|s| {
+                                        s.bg(surfaces.over).text_color(cx.theme().foreground)
+                                    })
                                     .on_click(cx.listener(move |s, _, _, cx| {
                                         s.panels.insights.scope_dir = target_scope.clone();
                                         s.panels.insights.sync_selection();
@@ -990,65 +968,69 @@ impl Workspace {
         );
 
         let fn_limit = if expanded { 5 } else { 3 };
-        let fn_rows = file.functions.iter().take(fn_limit).enumerate().map(|(i, func)| {
-            let fn_abs = file.abs_path.clone();
-            let line = func.start_line;
-            let fn_color = risk_badge_color(func.risk_score, surfaces);
-            row()
-                .id(("selected-file-fn", i))
-                .w_full()
-                .px_2()
-                .py_1()
-                .rounded(px(6.))
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .cursor_pointer()
-                .hover(|s| s.bg(surfaces.over))
-                .on_click(cx.listener(move |s, _, window, cx| {
-                    s.open_insights_source(fn_abs.clone(), Some(line), window, cx);
-                }))
-                .child(
-                    row()
-                        .flex_1()
-                        .min_w_0()
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .font_family(mono_font(cx))
-                                .text_xs()
-                                .text_color(cx.theme().foreground)
-                                .truncate()
-                                .child(format!("{}()", func.name)),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(10.5))
-                                .text_color(surfaces.mut_fg)
-                                .flex_shrink_0()
-                                .child(format!("L{}", func.start_line)),
-                        ),
-                )
-                .child(
-                    row()
-                        .flex_shrink_0()
-                        .items_center()
-                        .gap_2()
-                        .text_size(px(10.5))
-                        .child(
-                            div()
-                                .text_color(surfaces.sub)
-                                .child(format!("{}行 · C{} · 嵌{}", func.code_lines, func.complexity, func.max_nesting)),
-                        )
-                        .child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(fn_color)
-                                .child(format!("R{}", func.risk_score)),
-                        ),
-                )
-        });
+        let fn_rows = file
+            .functions
+            .iter()
+            .take(fn_limit)
+            .enumerate()
+            .map(|(i, func)| {
+                let fn_abs = file.abs_path.clone();
+                let line = func.start_line;
+                let fn_color = risk_badge_color(func.risk_score, surfaces);
+                row()
+                    .id(("selected-file-fn", i))
+                    .w_full()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(6.))
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(surfaces.over))
+                    .on_click(cx.listener(move |s, _, window, cx| {
+                        s.open_insights_source(fn_abs.clone(), Some(line), window, cx);
+                    }))
+                    .child(
+                        row()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .font_family(mono_font(cx))
+                                    .text_xs()
+                                    .text_color(cx.theme().foreground)
+                                    .truncate()
+                                    .child(format!("{}()", func.name)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(surfaces.mut_fg)
+                                    .flex_shrink_0()
+                                    .child(format!("L{}", func.start_line)),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap_2()
+                            .text_size(px(10.5))
+                            .child(div().text_color(surfaces.sub).child(format!(
+                                "{}行 · C{} · 嵌{}",
+                                func.code_lines, func.complexity, func.max_nesting
+                            )))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(fn_color)
+                                    .child(format!("R{}", func.risk_score)),
+                            ),
+                    )
+            });
 
         col()
             .w_full()
@@ -1121,10 +1103,12 @@ impl Workspace {
             )
             .when(!file.tags.is_empty(), |d| {
                 d.child(
-                    row()
-                        .flex_wrap()
-                        .gap_1()
-                        .children(file.tags.iter().copied().map(|tag| render_quality_tag(tag, surfaces))),
+                    row().flex_wrap().gap_1().children(
+                        file.tags
+                            .iter()
+                            .copied()
+                            .map(|tag| render_quality_tag(tag, surfaces)),
+                    ),
                 )
             })
             .when(!file.functions.is_empty(), |d| {
@@ -1184,33 +1168,35 @@ impl Workspace {
         let state = &self.panels.insights;
         let active_tab = state.leaderboard;
 
-        let tabs = row().gap_1().children(LeaderboardTab::ALL.into_iter().map(|tab| {
-            let active = tab == active_tab;
-            div()
-                .id(("insights-leaderboard-tab", tab as usize))
-                .px_2p5()
-                .py_1()
-                .rounded(px(7.))
-                .text_xs()
-                .cursor_pointer()
-                .border_1()
-                .when(active, |d| {
-                    d.bg(surfaces.tint)
-                        .border_color(surfaces.accent_edge)
-                        .text_color(cx.theme().ring)
-                        .font_weight(FontWeight::SEMIBOLD)
-                })
-                .when(!active, |d| {
-                    d.border_color(transparent_black())
-                        .text_color(surfaces.sub)
-                        .hover(|s| s.bg(surfaces.over).text_color(cx.theme().foreground))
-                })
-                .on_click(cx.listener(move |s, _, _, cx| {
-                    s.panels.insights.leaderboard = tab;
-                    cx.notify();
-                }))
-                .child(tab.label())
-        }));
+        let tabs = row()
+            .gap_1()
+            .children(LeaderboardTab::ALL.into_iter().map(|tab| {
+                let active = tab == active_tab;
+                div()
+                    .id(("insights-leaderboard-tab", tab as usize))
+                    .px_2p5()
+                    .py_1()
+                    .rounded(px(7.))
+                    .text_xs()
+                    .cursor_pointer()
+                    .border_1()
+                    .when(active, |d| {
+                        d.bg(surfaces.tint)
+                            .border_color(surfaces.accent_edge)
+                            .text_color(cx.theme().ring)
+                            .font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .when(!active, |d| {
+                        d.border_color(transparent_black())
+                            .text_color(surfaces.sub)
+                            .hover(|s| s.bg(surfaces.over).text_color(cx.theme().foreground))
+                    })
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.panels.insights.leaderboard = tab;
+                        cx.notify();
+                    }))
+                    .child(tab.label())
+            }));
 
         let list_body = match active_tab {
             LeaderboardTab::HotspotFiles => self.render_hotspot_files_list(data, surfaces, cx),
@@ -1244,157 +1230,164 @@ impl Workspace {
         indices.sort_by_key(|&idx| std::cmp::Reverse(data.files[idx].sort_key(metric)));
         indices.truncate(LEADERBOARD_LIMIT);
 
-        col().w_full().gap_1().children(indices.into_iter().enumerate().map(|(rank, idx)| {
-            let file = &data.files[idx];
-            let is_selected = state.selected_file.as_deref() == Some(file.rel_path.as_str());
-            let score_color = risk_badge_color(file.risk_score, surfaces);
+        col()
+            .w_full()
+            .gap_1()
+            .children(indices.into_iter().enumerate().map(|(rank, idx)| {
+                let file = &data.files[idx];
+                let is_selected = state.selected_file.as_deref() == Some(file.rel_path.as_str());
+                let score_color = risk_badge_color(file.risk_score, surfaces);
 
-            let rel_path = file.rel_path.clone();
-            let open_abs = file.abs_path.clone();
-            let jump_line = file.functions.first().map(|f| f.start_line);
+                let rel_path = file.rel_path.clone();
+                let open_abs = file.abs_path.clone();
+                let jump_line = file.functions.first().map(|f| f.start_line);
 
-            let diag_label = format!("代码质量诊断 · {}", file.file_name);
-            let diag_summary = format!(
-                "风险 {}/100 · {} 行 · 分支 {}",
-                file.risk_score, file.code_lines, file.complexity
-            );
-            let diag_report = format_file_diagnosis_report(file);
-            let diag_prompt = format!(
-                "请结合 `{}` 的代码质量指标，指出主要坏味道与耦合风险，并给出拆分重构步骤。",
-                file.rel_path
-            );
+                let diag_label = format!("代码质量诊断 · {}", file.file_name);
+                let diag_summary = format!(
+                    "风险 {}/100 · {} 行 · 分支 {}",
+                    file.risk_score, file.code_lines, file.complexity
+                );
+                let diag_report = format_file_diagnosis_report(file);
+                let diag_prompt = format!(
+                    "请结合 `{}` 的代码质量指标，指出主要坏味道与耦合风险，并给出拆分重构步骤。",
+                    file.rel_path
+                );
 
-            row()
-                .id(("hotspot-file-row", idx))
-                .w_full()
-                .px_2()
-                .py_1p5()
-                .rounded(px(8.))
-                .border_1()
-                .border_color(if is_selected {
-                    surfaces.accent_edge
-                } else {
-                    transparent_black()
-                })
-                .when(is_selected, |d| d.bg(surfaces.tint))
-                .when(!is_selected, |d| d.hover(|s| s.bg(surfaces.over)))
-                .items_center()
-                .gap_2()
-                .cursor_pointer()
-                .on_click(cx.listener(move |s, _, _, cx| {
-                    s.panels.insights.selected_file = Some(rel_path.clone());
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .w(px(18.))
-                        .flex_shrink_0()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(if rank < 3 { score_color } else { surfaces.mut_fg })
-                        .child(format!("{}", rank + 1)),
-                )
-                .child(
-                    col()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_0p5()
-                        .child(
-                            row()
-                                .items_center()
-                                .gap_1p5()
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .truncate()
-                                        .child(file.file_name.clone()),
-                                )
-                                .children(
-                                    file.tags
-                                        .iter()
-                                        .take(2)
-                                        .copied()
-                                        .map(|t| render_quality_tag(t, surfaces)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(10.5))
-                                .text_color(surfaces.mut_fg)
-                                .truncate()
-                                .child(format!(
-                                    "{} · {}行 · C{}{}",
-                                    if file.dir_path.is_empty() {
-                                        "."
-                                    } else {
-                                        &file.dir_path
-                                    },
-                                    file.code_lines,
-                                    file.complexity,
-                                    if file.churn_commits > 0 {
-                                        format!(" · {}次改", file.churn_commits)
-                                    } else {
-                                        String::new()
-                                    }
-                                )),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(score_color)
-                        .flex_shrink_0()
-                        .child(format!("{}", file.risk_score)),
-                )
-                .child(
-                    Button::new(("hotspot-open", idx))
-                        .ghost()
-                        .small()
-                        .size(px(24.))
-                        .px_0()
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .tooltip("打开文件源码")
-                        .icon(
-                            Icon::new(Asset::ArrowUpRight)
-                                .with_size(px(13.))
-                                .text_color(surfaces.soft),
-                        )
-                        .on_click(cx.listener(move |s, _, window, cx| {
-                            cx.stop_propagation();
-                            s.open_insights_source(open_abs.clone(), jump_line, window, cx);
-                        })),
-                )
-                .child(
-                    Button::new(("hotspot-ai", idx))
-                        .ghost()
-                        .small()
-                        .size(px(24.))
-                        .px_0()
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .tooltip("带入会话让 AI 诊断重构")
-                        .icon(
-                            Icon::new(Asset::Sparkles)
-                                .with_size(px(12.5))
-                                .text_color(cx.theme().ring),
-                        )
-                        .on_click(cx.listener(move |s, _, window, cx| {
-                            cx.stop_propagation();
-                            s.send_insights_diagnosis_to_ai(
-                                diag_label.clone(),
-                                diag_summary.clone(),
-                                diag_report.clone(),
-                                diag_prompt.clone(),
-                                window,
-                                cx,
-                            );
-                        })),
-                )
-        }))
+                row()
+                    .id(("hotspot-file-row", idx))
+                    .w_full()
+                    .px_2()
+                    .py_1p5()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(if is_selected {
+                        surfaces.accent_edge
+                    } else {
+                        transparent_black()
+                    })
+                    .when(is_selected, |d| d.bg(surfaces.tint))
+                    .when(!is_selected, |d| d.hover(|s| s.bg(surfaces.over)))
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.panels.insights.selected_file = Some(rel_path.clone());
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .w(px(18.))
+                            .flex_shrink_0()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if rank < 3 {
+                                score_color
+                            } else {
+                                surfaces.mut_fg
+                            })
+                            .child(format!("{}", rank + 1)),
+                    )
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .truncate()
+                                            .child(file.file_name.clone()),
+                                    )
+                                    .children(
+                                        file.tags
+                                            .iter()
+                                            .take(2)
+                                            .copied()
+                                            .map(|t| render_quality_tag(t, surfaces)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(surfaces.mut_fg)
+                                    .truncate()
+                                    .child(format!(
+                                        "{} · {}行 · C{}{}",
+                                        if file.dir_path.is_empty() {
+                                            "."
+                                        } else {
+                                            &file.dir_path
+                                        },
+                                        file.code_lines,
+                                        file.complexity,
+                                        if file.churn_commits > 0 {
+                                            format!(" · {}次改", file.churn_commits)
+                                        } else {
+                                            String::new()
+                                        }
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(score_color)
+                            .flex_shrink_0()
+                            .child(format!("{}", file.risk_score)),
+                    )
+                    .child(
+                        Button::new(("hotspot-open", idx))
+                            .ghost()
+                            .small()
+                            .size(px(24.))
+                            .px_0()
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .tooltip("打开文件源码")
+                            .icon(
+                                Icon::new(Asset::ArrowUpRight)
+                                    .with_size(px(13.))
+                                    .text_color(surfaces.soft),
+                            )
+                            .on_click(cx.listener(move |s, _, window, cx| {
+                                cx.stop_propagation();
+                                s.open_insights_source(open_abs.clone(), jump_line, window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new(("hotspot-ai", idx))
+                            .ghost()
+                            .small()
+                            .size(px(24.))
+                            .px_0()
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .tooltip("带入会话让 AI 诊断重构")
+                            .icon(
+                                Icon::new(Asset::Sparkles)
+                                    .with_size(px(12.5))
+                                    .text_color(cx.theme().ring),
+                            )
+                            .on_click(cx.listener(move |s, _, window, cx| {
+                                cx.stop_propagation();
+                                s.send_insights_diagnosis_to_ai(
+                                    diag_label.clone(),
+                                    diag_summary.clone(),
+                                    diag_report.clone(),
+                                    diag_prompt.clone(),
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    )
+            }))
     }
 
     fn render_complex_functions_list(
@@ -1546,105 +1539,110 @@ impl Workspace {
         col()
             .w_full()
             .gap_1()
-            .children(data.modules.iter().enumerate().map(|(idx, module): (usize, &ModuleSummary)| {
-                let is_active = !module.dir_path.is_empty() && current_scope == &module.dir_path;
-                let target_dir = module.dir_path.clone();
-                let risk_color = risk_badge_color(module.max_risk, surfaces);
+            .children(data.modules.iter().enumerate().map(
+                |(idx, module): (usize, &ModuleSummary)| {
+                    let is_active =
+                        !module.dir_path.is_empty() && current_scope == &module.dir_path;
+                    let target_dir = module.dir_path.clone();
+                    let risk_color = risk_badge_color(module.max_risk, surfaces);
 
-                row()
-                    .id(("insights-module-row", idx))
-                    .w_full()
-                    .px_2()
-                    .py_1p5()
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(if is_active {
-                        surfaces.accent_edge
-                    } else {
-                        transparent_black()
-                    })
-                    .when(is_active, |d| d.bg(surfaces.tint))
-                    .when(!is_active, |d| d.hover(|s| s.bg(surfaces.over)))
-                    .items_center()
-                    .gap_2()
-                    .cursor_pointer()
-                    .tooltip(|w, cx| Tooltip::new("点击将热力图与榜单下钻到该目录").build(w, cx))
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        if s.panels.insights.scope_dir == target_dir {
-                            s.panels.insights.scope_dir.clear();
+                    row()
+                        .id(("insights-module-row", idx))
+                        .w_full()
+                        .px_2()
+                        .py_1p5()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(if is_active {
+                            surfaces.accent_edge
                         } else {
-                            s.panels.insights.scope_dir = target_dir.clone();
-                        }
-                        s.panels.insights.sync_selection();
-                        cx.notify();
-                    }))
-                    .child(
-                        Icon::new(if is_active {
-                            Asset::FolderOpen
-                        } else {
-                            Asset::Folder
+                            transparent_black()
                         })
-                        .with_size(px(14.))
-                        .text_color(if is_active {
-                            cx.theme().ring
-                        } else {
-                            surfaces.soft
+                        .when(is_active, |d| d.bg(surfaces.tint))
+                        .when(!is_active, |d| d.hover(|s| s.bg(surfaces.over)))
+                        .items_center()
+                        .gap_2()
+                        .cursor_pointer()
+                        .tooltip(|w, cx| {
+                            Tooltip::new("点击将热力图与榜单下钻到该目录").build(w, cx)
                         })
-                        .flex_shrink_0(),
-                    )
-                    .child(
-                        col()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .truncate()
-                                    .child(module.display_name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .text_color(surfaces.mut_fg)
-                                    .truncate()
-                                    .child(format!(
-                                        "{} 文件 · {} 行 · 均值风险 {}{}",
-                                        module.file_count,
-                                        module.code_lines,
-                                        module.avg_risk,
-                                        if module.churn_commits > 0 {
-                                            format!(" · {} 次改", module.churn_commits)
-                                        } else {
-                                            String::new()
-                                        }
-                                    )),
-                            ),
-                    )
-                    .when(module.hotspot_files > 0, |r| {
-                        r.child(
-                            div()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded(px(5.))
-                                .bg(surfaces.negative.opacity(0.16))
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(surfaces.negative)
-                                .flex_shrink_0()
-                                .child(format!("{} 热点", module.hotspot_files)),
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            if s.panels.insights.scope_dir == target_dir {
+                                s.panels.insights.scope_dir.clear();
+                            } else {
+                                s.panels.insights.scope_dir = target_dir.clone();
+                            }
+                            s.panels.insights.sync_selection();
+                            cx.notify();
+                        }))
+                        .child(
+                            Icon::new(if is_active {
+                                Asset::FolderOpen
+                            } else {
+                                Asset::Folder
+                            })
+                            .with_size(px(14.))
+                            .text_color(if is_active {
+                                cx.theme().ring
+                            } else {
+                                surfaces.soft
+                            })
+                            .flex_shrink_0(),
                         )
-                    })
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(risk_color)
-                            .flex_shrink_0()
-                            .child(format!("峰 {}", module.max_risk)),
-                    )
-            }))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .truncate()
+                                        .child(module.display_name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(surfaces.mut_fg)
+                                        .truncate()
+                                        .child(format!(
+                                            "{} 文件 · {} 行 · 均值风险 {}{}",
+                                            module.file_count,
+                                            module.code_lines,
+                                            module.avg_risk,
+                                            if module.churn_commits > 0 {
+                                                format!(" · {} 次改", module.churn_commits)
+                                            } else {
+                                                String::new()
+                                            }
+                                        )),
+                                ),
+                        )
+                        .when(module.hotspot_files > 0, |r| {
+                            r.child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded(px(5.))
+                                    .bg(surfaces.negative.opacity(0.16))
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(surfaces.negative)
+                                    .flex_shrink_0()
+                                    .child(format!("{} 热点", module.hotspot_files)),
+                            )
+                        })
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(risk_color)
+                                .flex_shrink_0()
+                                .child(format!("峰 {}", module.max_risk)),
+                        )
+                },
+            ))
     }
 }
 

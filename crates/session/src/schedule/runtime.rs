@@ -1,6 +1,6 @@
-use super::{Action, Catalog, Delivery, Preparation, ScheduleRun, ScheduleStore};
+use super::{Action, Catalog, Completion, Delivery, Preparation, ScheduleStore};
 use crate::MessageQueues;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use chrono::{DateTime, Local};
 use std::{path::Path, time::Duration};
 use uuid::Uuid;
@@ -35,14 +35,13 @@ impl Runtime {
         }
     }
 
-    pub fn finish(&mut self, id: Uuid, result: Result<Delivery>) -> Result<(String, ScheduleRun)> {
-        let name = self
-            .store
-            .pending()
-            .context("没有待执行的定时任务")?
-            .name
-            .clone();
-        Ok((name, self.store.complete(id, result)?))
+    /// 异步准备或配置阶段的失败交给调度循环保存。
+    pub fn failed(&mut self, id: Uuid, error: anyhow::Error) {
+        if self.store.unwritten_run.is_none()
+            && let Some(run) = self.store.pending().filter(|run| run.id == id)
+        {
+            self.store.unwritten_run = Some(run.finish(Err(error)));
+        }
     }
 }
 
@@ -93,11 +92,15 @@ pub trait ScheduleHost {
     fn configure(&mut self, run: Uuid, slug: &str, model: String) -> Result<bool>;
     fn group(&mut self, group: Uuid, run: Uuid, text: String) -> Result<()>;
     fn resume(&mut self, slug: &str, wake: bool, reused: bool);
-    fn completed(&mut self, name: String, run: ScheduleRun);
+    fn completed(&mut self, completion: Completion);
 }
 
 /// 到期轮询可在 Worker 重连期间进行，队列恢复和分发必须等待回放结束。
 pub fn drive(host: &mut impl ScheduleHost, now: DateTime<Local>, ready: bool) -> Result<bool> {
+    let completion = host.resources()?.runtime.store.retry_completion()?;
+    if let Some(completion) = completion {
+        host.completed(completion);
+    }
     let triggered = !host.resources()?.runtime.store.poll(now)?.is_empty();
     if !ready {
         return Ok(triggered);
@@ -136,8 +139,8 @@ pub fn drive(host: &mut impl ScheduleHost, now: DateTime<Local>, ready: bool) ->
             }
             Err(error) => Err(error),
         };
-        let (name, run) = host.resources()?.runtime.finish(id, result)?;
-        host.completed(name, run);
+        let completion = host.resources()?.runtime.store.complete(id, result)?;
+        host.completed(completion);
     }
     let Resources {
         runtime, queues, ..

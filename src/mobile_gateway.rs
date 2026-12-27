@@ -53,7 +53,7 @@ fn launch(dir: &Path) -> Result<(Child, command::Job)> {
         .arg(config.ssh)
         .arg("--yi")
         .arg(yi)
-        .env(yi_code::cli::DATA_DIR, dir)
+        .env(yi_engine::cli::DATA_DIR, dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -67,7 +67,7 @@ fn launch(dir: &Path) -> Result<(Child, command::Job)> {
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     let mut child = cmd.spawn().context("无法启动移动端网关")?;
     #[cfg(windows)]
-    let handle = std::os::windows::io::AsRawHandle::as_raw_handle(&child);
+    let handle = std::os::windows::io::AsHandle::as_handle(&child);
     #[cfg(unix)]
     let handle = child.id();
     if let Err(error) = command::assign_job(&job, handle) {

@@ -7,7 +7,8 @@ pub(in crate::ui) use crate::session_messages::filter_saved_messages;
 use crate::session_messages::{RawMessage, format_recent_messages};
 use anyhow::{Context as _, Result, anyhow, ensure};
 use serde_json::{Value, json};
-use yi_code::cli::ConfigPair;
+use yi_engine::cli::ConfigPair;
+use yi_session::ErrorCode;
 
 pub(in crate::ui) struct FailedCliCreation {
     slug: String,
@@ -34,6 +35,18 @@ fn live_status_str(
 ) -> &'static str {
     chat.status(queues.as_ref().is_ok_and(|q| q.get(slug).is_some()))
         .as_str()
+}
+
+impl Chat {
+    fn watch_session(&self, agent: Agent) -> crate::session_commands::WatchSession<'_> {
+        crate::session_commands::WatchSession {
+            unread: self.unread_completed_at.is_some(),
+            core: &self.core,
+            can_steer: self.can_steer(agent),
+            config_revision: self.config_revision,
+            configuring: self.cli_job.is_some(),
+        }
+    }
 }
 
 impl Chats {
@@ -246,7 +259,7 @@ impl Workspace {
     pub(in crate::ui) fn session_info(&self, task: &Conversation, cx: &App) -> SessionInfo<'_> {
         let chat = self.chats.tasks.get(&task.slug);
         SessionInfo {
-            core: chat.map(|chat| &chat.core),
+            live: chat.map(|chat| chat.watch_session(task.agent)),
             provider_id: self.chats.session_id(task),
             queue_count: self.session_queue_count(&task.slug),
             has_draft: self.session_has_draft(&task.slug, cx),
@@ -293,7 +306,10 @@ impl Chats {
         let Some(chat) = self.tasks.get(id) else {
             return Ok(None);
         };
-        ensure!(!chat.core.phase.is_opening(), "会话正在连接或加载历史");
+        ensure!(
+            !chat.core.phase.is_opening(),
+            ErrorCode::HistoryLoading.message("会话正在连接或加载历史")
+        );
         if chat.entries.is_empty() && !chat.showing_cache && chat.core.phase == Phase::Offline {
             return Ok(None);
         }
@@ -352,7 +368,7 @@ impl Chats {
             .flat_map(Self::messages);
         Ok(crate::session_commands::snapshot(
             task,
-            chat.map(|chat| &chat.core),
+            chat.map(|chat| chat.watch_session(task.agent)),
             self.session_status_str(task),
             chat.and_then(|chat| chat.error.as_deref().or(chat.queue_error.as_deref())),
             queues,
@@ -400,14 +416,22 @@ impl Chats {
         id: &str,
         agent: Agent,
         message: Uuid,
+        turn: Option<Uuid>,
     ) -> Result<Value> {
-        let chat = self.tasks.get_mut(id).context("会话尚未连接")?;
+        let chat = self
+            .tasks
+            .get_mut(id)
+            .context(ErrorCode::Conflict.message("会话尚未连接"))?;
+        crate::session_commands::ensure_steer_turn(&chat.core, turn)?;
         ensure!(
             chat.supports_steer(agent),
             "{} 当前不支持在回复期间直接插话，消息将保留在待发队列中",
             agent.name()
         );
-        ensure!(chat.can_steer(agent), "当前轮无法插话");
+        ensure!(
+            chat.can_steer(agent),
+            ErrorCode::Conflict.message("当前轮无法插话")
+        );
         let queues = self
             .queues
             .as_mut()
@@ -415,9 +439,12 @@ impl Chats {
         let index = queues.position(id, message)?;
         ensure!(
             chat.send_queued(queues, id, index, true),
-            "未能提交插话消息"
+            ErrorCode::Conflict.message("未能提交插话消息")
         );
-        chat.sync_transcript_running(true);
+        self.sync_collaboration_rows(id);
+        if let Some(chat) = self.tasks.get_mut(id) {
+            chat.sync_transcript_running(true);
+        }
         Ok(json!({"message_id": message, "accepted": true}))
     }
 
@@ -425,7 +452,10 @@ impl Chats {
         let Some(chat) = self.tasks.get(slug) else {
             return Ok(false);
         };
-        ensure!(chat.cli_job.is_none(), "该会话正在应用另一项配置，请稍候");
+        ensure!(
+            chat.cli_job.is_none(),
+            ErrorCode::Conflict.message("该会话正在应用另一项配置，请稍候")
+        );
         // 复用会话正在运行时，已选中的模型可以直接排队，避免等本轮结束。
         if !chat.core.phase.is_running() {
             return Ok(false);
@@ -441,12 +471,18 @@ impl Chats {
         pairs: Vec<ConfigPair>,
         sender: Option<&str>,
     ) -> Result<tokio::sync::oneshot::Receiver<Result<Value>>> {
-        let chat = self.tasks.get(id).context("请先连接会话")?;
+        let chat = self
+            .tasks
+            .get(id)
+            .context(ErrorCode::Conflict.message("请先连接会话"))?;
         ensure!(
             chat.core.phase == Phase::Idle || chat.core.phase.is_opening(),
-            "会话当前无法修改选项"
+            ErrorCode::Conflict.message("会话当前无法修改选项")
         );
-        ensure!(chat.cli_job.is_none(), "该会话正在应用另一项配置，请稍候");
+        ensure!(
+            chat.cli_job.is_none(),
+            ErrorCode::Conflict.message("该会话正在应用另一项配置，请稍候")
+        );
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.start_cli_config_job(
             id,
@@ -466,11 +502,14 @@ impl Chats {
         &mut self,
         id: &str,
         sender: Option<&str>,
-        action: yi_code::cli::Session,
+        action: yi_engine::cli::Session,
     ) -> Result<Value> {
-        let chat = self.tasks.get_mut(id).context("会话尚未连接")?;
+        let chat = self
+            .tasks
+            .get_mut(id)
+            .context(ErrorCode::Conflict.message("会话尚未连接"))?;
         let question = match &action {
-            yi_code::cli::Session::Answer { request, .. } => Some(*request),
+            yi_engine::cli::Session::Answer { request, .. } => Some(*request),
             _ => None,
         };
         let receipt = crate::session_commands::respond(&mut chat.core, sender, action)?;
@@ -481,9 +520,15 @@ impl Chats {
     }
 
     pub(in crate::ui) fn cli_cancel(&mut self, id: &str, message: Option<Uuid>) -> Result<Value> {
-        let chat = self.tasks.get_mut(id).context("会话尚未连接")?;
+        let chat = self
+            .tasks
+            .get_mut(id)
+            .context(ErrorCode::Conflict.message("会话尚未连接"))?;
         chat.core.check_cancel(message)?;
-        ensure!(chat.send(acp::Input::Cancel), "会话连接已断开");
+        ensure!(
+            chat.send(acp::Input::Cancel),
+            ErrorCode::Conflict.message("会话连接已断开")
+        );
         Ok(json!({"accepted": true}))
     }
 }
@@ -661,7 +706,11 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<Value> {
-        let chat = self.chats.tasks.get(id).context("会话尚未连接")?;
+        let chat = self
+            .chats
+            .tasks
+            .get(id)
+            .context(ErrorCode::Conflict.message("会话尚未连接"))?;
         let approval = chat
             .core
             .permissions()
@@ -692,15 +741,16 @@ impl Workspace {
         let generation = chat.generation;
         let option = choice.option_id.clone();
         let id = id.to_owned();
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(w, async move |this, cx| {
             if answer.await != Ok(1) {
                 return;
             }
-            let _ = this.update(cx, |s, cx| {
+            let _ = this.update_in(cx, |s, w, cx| {
                 if let Some(chat) = s.chats.tasks.get_mut(&id)
                     && chat.generation == generation
                     && chat.send(acp::Input::Decide(request, option))
                 {
+                    s.drive_notifications(w, cx);
                     cx.notify();
                 }
             });
@@ -811,6 +861,8 @@ mod tests {
                 VecDeque::from([QueuedMessage {
                     id: message_id,
                     notification: false,
+                    origin_turn: None,
+                    steer_attempted: false,
                     text: "重启后待发送".into(),
                     attachments: Attachments::default(),
                 }]),

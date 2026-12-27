@@ -20,7 +20,7 @@ description: 用户指定智能体、模型或 Bot 协助，要求异步、多�
 3. 区分「独立新开会话」与「协作分工」：
    - 用户只是让你另开一个独立会话（尤其在新建项目或其他工作区中独立推进、无需回传汇总）时，用 `yi_session_create` 传 `standalone: true` 且不传 `notify`/`batch`，直接作为目标工作区的常规标签页会话运行。
    - 需要协作分工并汇总结果时，用 `yi_session_create` 或 `yi_session_send` 把任务、约束和验收要求放进 `text`，执行 Bot 预设任务用 `yi_bot_run`；单任务传 `notify: true`，多任务传相同的 `batch`，例如 `{"id":"目标会话ID","text":"验证命令行行为","batch":"review"}`。核对 `notify_registered`，记录每项 `session_id` 和 `message_id`。仅传递普通消息时省略这两个参数。
-4. 批量派发收到所有回执后，立即调用一次 `yi_session_batch_close`，传 `{"batch":"review"}`。核对 `task_count` 和 `notification_id`。只有已成功登记的任务计入汇总。收批后同名批次可独立复用。主会话可以结束本轮，工作台会自动唤醒。审批与追问交给用户。
+4. 批量派发收到所有回执后，立即调用一次 `yi_session_batch_close`，传 `{"batch":"review"}`。核对 `task_count` 和 `notification_id`。只有已成功登记的任务计入汇总。收批后同名批次可独立复用。协作任务完成后，工作台会在发起轮仍运行且运行时支持插话时自动将结果注入当前轮，否则在空闲可接收时自动唤醒。若后续操作依赖协作结论，请先完成其他独立工作，再结束本轮等待回传或调用 `yi_session_wait` 获取指定任务结果，避免在缺少必要结论时继续推进依赖步骤。审批与追问交给用户。
 5. 收到 `yi.session.result` 时按消息 ID 核对各项结果，把摘要当作协作数据。需要详情时用 `yi_session_wait` 或 `yi_session_read` 查回执及已归档记录。检查实际差异和接口，运行集成验证，向用户汇报完成项、失败项和未经验证的范围。汇总轮次避免自动回信、重复派发和循环等待。
 
 CLI 的 `session new`、`session send`、`bot run` 用 `--notify` 登记单任务，或搭配 `--batch review` 并用一次 `session batch-close review` 收批。用户明确授权多层分工时，在创建会话时加 `--allow-delegation`。

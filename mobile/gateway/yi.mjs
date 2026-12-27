@@ -10,11 +10,9 @@ export const sessionIdPattern = /^[a-z]+-[0-9a-f]{32}$/u;
 const workspaceIdPattern = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/u;
 const scratchGroup = '未关联项目';
 const messageLimit = 60;
-const historyNotLoaded = '会话历史尚未加载且无本地缓存，请先执行 session connect';
-const historyLoading = '会话正在连接或加载历史';
 const parameters = { model: 'model', effort: 'thought_level', speed: 'speed' };
 const creationFields = new Set(['agent', 'name', 'text', ...Object.keys(parameters)]);
-const messageIdPattern = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/u;
+const uuidPattern = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/u;
 const queueActions = new Set(['dequeue', 'move-to-front', 'steer']);
 const sessionActions = new Set(['resume', 'cancel', 'open']);
 
@@ -25,7 +23,12 @@ export class GatewayError extends Error {
   }
 }
 
-class CliRejection extends Error {}
+class CliRejection extends Error {
+  constructor(code) {
+    super(code);
+    this.code = code;
+  }
+}
 
 function invalidResponse() {
   return new GatewayError(502, '工作台返回了无效数据');
@@ -33,23 +36,17 @@ function invalidResponse() {
 
 function translateError(error) {
   if (!(error instanceof CliRejection)) return error;
-  if (error.message === '找不到指定工作区') {
-    return new GatewayError(404, '找不到指定工作区');
-  }
-  if (error.message.startsWith('找不到指定会话') ||
-      ['会话已归档', '请先恢复已归档的会话'].includes(error.message)) {
-    return new GatewayError(404, '找不到指定会话');
-  }
-  if (error.message === '供应商当前不可用') {
-    return new GatewayError(503, '会话供应商暂不可用');
-  }
-  if (['此会话没有待发消息', '消息已发出或移除', '当前轮无法插话', '会话尚未连接',
-    '会话没有正在执行的一轮', '未能提交插话消息', '请先连接会话', '会话当前无法修改选项',
-    '该会话正在应用另一项配置，请稍候', '会话连接已断开'].includes(error.message)) {
-    return new GatewayError(409, error.message);
-  }
-  if (error.message === '工作台正在处理另一项操作，请稍后查询状态') {
-    return new GatewayError(503, '工作台正忙，请稍后重试');
+  switch (error.code) {
+    case 'workspace_not_found': return new GatewayError(404, '找不到指定工作区');
+    case 'session_not_found': return new GatewayError(404, '找不到指定会话');
+    case 'provider_unavailable': return new GatewayError(503, '会话供应商暂不可用');
+    case 'stale_turn': return new GatewayError(409, '指定轮次已过期，请重新读取会话');
+    case 'conflict': return new GatewayError(409, '任务或队列状态已变化，请刷新后确认');
+    case 'busy': return new GatewayError(503, '工作台正忙，请稍后重试');
+    case 'disconnected': return new GatewayError(503, '工作台连接已断开');
+    case 'timeout': return new GatewayError(504, '等待工作台响应超时');
+    case 'unsupported': return new GatewayError(409, '当前宿主不支持此操作');
+    case 'forbidden': return new GatewayError(403, '当前会话无权执行此操作');
   }
   return new GatewayError(502, '工作台未能完成操作');
 }
@@ -135,7 +132,7 @@ function configSnapshot(session, config = []) {
 }
 
 function queueEntry(item) {
-  if (typeof item?.id !== 'string' || !messageIdPattern.test(item.id) || typeof item.text !== 'string') {
+  if (typeof item?.id !== 'string' || !uuidPattern.test(item.id) || typeof item.text !== 'string') {
     throw invalidResponse();
   }
   const { id, text, images, files, contexts, notification } = item;
@@ -203,7 +200,7 @@ export function createYiClient(options) {
       throw invalidResponse();
     }
     if (rejected && reply?.ok === false && typeof reply.error === 'string') {
-      throw new CliRejection(reply.error);
+      throw new CliRejection(reply.code);
     }
     if (rejected || reply?.ok !== true || !Object.hasOwn(reply, 'result')) {
       throw invalidResponse();
@@ -300,12 +297,15 @@ export function createYiClient(options) {
 
   async function tasks(workspace, id) {
     const session = await ownedSession(workspace, id);
-    const summary = sessionSummary(session);
+    const { name, status } = sessionSummary(session);
+    const { can_steer: canSteer, active_turn_id: activeTurnId } = session;
+    if (typeof canSteer !== 'boolean' || (activeTurnId !== null &&
+        (typeof activeTurnId !== 'string' || !uuidPattern.test(activeTurnId)))) throw invalidResponse();
     const items = await invoke(['session', 'queue', id]);
     if (!Array.isArray(items)) throw invalidResponse();
     const queue = items.map(queueEntry);
     let approvals = [];
-    if (summary.status === 'awaiting_approval') {
+    if (status === 'awaiting_approval') {
       const details = await invoke(['session', 'show', id]);
       if (details?.workspace_id !== workspace || details.id !== id || !Array.isArray(details.approvals)) {
         throw new GatewayError(409, '审批状态已变化，请刷新后确认');
@@ -316,9 +316,9 @@ export function createYiClient(options) {
       });
     }
     const version = createHash('sha256').update(JSON.stringify([
-      id, session.status, session.updated_at, approvals, queue.map(item => item.id),
+      id, status, session.updated_at, canSteer, activeTurnId, approvals, queue.map(item => item.id),
     ])).digest('hex');
-    return { id, name: summary.name, status: summary.status, version, queue, approvals };
+    return { id, name, status, canSteer, activeTurnId, version, queue, approvals };
   }
 
   const controlling = new Set();
@@ -396,8 +396,12 @@ export function createYiClient(options) {
           throw new GatewayError(409, `无法归档，${message}`);
         }
         if (!Array.isArray(result?.archived) || result.archived.length !== 1 || result.archived[0] !== id) throw invalidResponse();
-      } else if (result?.applied !== true) throw invalidResponse();
-      return { id, archived: action === 'archive' };
+        return { id, archived: true };
+      }
+      if (result?.applied !== true || (result.warning !== undefined && typeof result.warning !== 'string')) {
+        throw invalidResponse();
+      }
+      return { id, archived: false, warning: result.warning };
     });
   }
 
@@ -406,7 +410,7 @@ export function createYiClient(options) {
     const withMessage = queueActions.has(action);
     if ((!withMessage && !sessionActions.has(action)) || typeof version !== 'string' || !/^[a-f0-9]{64}$/.test(version) ||
         Object.keys(payload).length !== (withMessage ? 3 : 2) ||
-        (withMessage && (typeof message !== 'string' || !messageIdPattern.test(message)))) {
+        (withMessage && (typeof message !== 'string' || !uuidPattern.test(message)))) {
       throw new GatewayError(400, '请检查任务操作和消息 ID');
     }
     return withControl(workspace, id, async () => {
@@ -415,12 +419,16 @@ export function createYiClient(options) {
       const running = current.status === 'running';
       const index = current.queue.findIndex(item => item.id === message);
       if (version !== current.version || (withMessage && (index < 0 || current.queue[index].notification)) ||
-          (action === 'move-to-front' && index === 0) || (action === 'steer' && !running) ||
+          (action === 'move-to-front' && index === 0) ||
+          (action === 'steer' && (!running || !current.canSteer || !current.activeTurnId)) ||
           (action === 'cancel' && !running && !pending) || (action === 'open' && !pending) ||
           (action === 'resume' && (!current.queue.length || pending || running || current.status === 'connecting'))) {
         throw new GatewayError(409, '任务或队列状态已变化，请刷新后确认');
       }
-      const result = await invoke(['session', action, id, ...(withMessage ? [message] : [])]);
+      const args = ['session', action, id];
+      if (withMessage) args.push(message);
+      if (action === 'steer') args.push('--turn', current.activeTurnId);
+      const result = await invoke(args);
       if (withMessage && result?.message_id !== message) throw invalidResponse();
       if (action === 'open' && result?.applied !== true) throw invalidResponse();
       if (['cancel', 'resume', 'steer'].includes(action) && result?.accepted !== true) throw invalidResponse();
@@ -445,11 +453,11 @@ export function createYiClient(options) {
           });
       } catch (error) {
         if (!(error instanceof CliRejection)) throw error;
-        if (error.message === historyNotLoaded && !connected) {
+        if (error.code === 'history_not_loaded' && !connected) {
           const result = await invoke(['session', 'connect', id], remaining());
           if (result?.accepted !== true) throw invalidResponse();
           connected = true;
-        } else if (error.message !== historyLoading && error.message !== historyNotLoaded) {
+        } else if (error.code !== 'history_loading' && error.code !== 'history_not_loaded') {
           throw translateError(error);
         }
       }

@@ -1,1 +1,1 @@
-src/verify-commit.sh text eol=lf
+crates/engine/src/verify-commit.sh text eol=lf

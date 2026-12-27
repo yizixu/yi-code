@@ -1425,7 +1425,7 @@ mod tests {
         let project_dir = temp.path().join("demo");
         std::fs::create_dir(&project_dir)?;
         let mut store = crate::store::Store::open(temp.path().join("data"))?;
-        store.add(&project_dir)?;
+        store.add_with_name(&project_dir, None)?;
         let p = store.library.selected.unwrap();
         store.create_workspace(p, "界面".into(), crate::store::Checkout::Project)?;
         let ws = store.library.workspace().unwrap().id.clone();

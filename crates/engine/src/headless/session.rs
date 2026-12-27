@@ -1,0 +1,574 @@
+use super::*;
+use crate::{
+    session_config::{Config, DefaultConfigStep, default_steps},
+    session_messages::{RawMessage, format_recent_messages},
+    session_settings::ChatDefaults,
+    store::{Bot, PermissionMode},
+};
+use agent_client_protocol::v1::schema::{
+    SessionConfigOption, SessionConfigOptionCategory as Category, SessionUpdate,
+};
+use anyhow::bail;
+use chrono::{DateTime, Local};
+use serde_json::json;
+use std::collections::VecDeque;
+use yi_session::ErrorCode;
+use yi_session::{
+    Event, Input, ReplyOutcome, Restore, Session,
+    worker::{
+        Posted,
+        turn::{SteerOutcome, Turn},
+    },
+};
+
+pub(super) struct ConfigJob {
+    pub receipt: Value,
+    pub new_session: bool,
+    pub sender: Option<String>,
+    pub reply: tokio::sync::oneshot::Sender<Result<Value>>,
+}
+
+mod history;
+
+pub(super) struct Chat {
+    pub core: Session,
+    pub rejoining: bool,
+    pub notification_turn: bool,
+    pub config_job: Option<ConfigJob>,
+    pub configs: VecDeque<cli::ConfigPair>,
+    pub config: Config,
+    config_revision: u64,
+    pub provider_id: Option<String>,
+    pub updated_at: Option<chrono::DateTime<chrono::Local>>,
+    pub send_on_connect: bool,
+    pub turn: Turn,
+    pub group_round: Option<Uuid>,
+    pub group_result: Option<(Uuid, ReplyOutcome, String)>,
+    pub helper_finished: bool,
+    pub unread: bool,
+    history: history::History,
+    steering: bool,
+    steer_error: Option<String>,
+    next_entry: usize,
+    pub defaults: VecDeque<DefaultConfigStep>,
+    mode: Option<PermissionMode>,
+    requested_mode: Option<PermissionMode>,
+    restore: Option<Restore>,
+}
+
+pub(super) fn status(task: &Conversation, chat: Option<&Chat>, queued: bool) -> &'static str {
+    if task.archived {
+        "archived"
+    } else if let Some(chat) = chat {
+        chat.status(queued)
+    } else if queued {
+        "queued"
+    } else {
+        "offline"
+    }
+}
+
+pub(super) fn snapshot(task: &Conversation, chat: Option<&Chat>, queues: &MessageQueues) -> Value {
+    let messages = chat
+        .into_iter()
+        .filter(|chat| !chat.core.phase.is_opening())
+        .flat_map(Chat::messages);
+    commands::snapshot(
+        task,
+        chat.map(Chat::watch_session),
+        status(task, chat, queues.get(&task.slug).is_some()),
+        chat.and_then(|chat| {
+            chat.turn
+                .last_error
+                .as_deref()
+                .or(chat.steer_error.as_deref())
+        }),
+        queues,
+        messages,
+    )
+}
+
+impl Chat {
+    pub(super) fn watch_session(&self) -> commands::WatchSession<'_> {
+        commands::WatchSession {
+            unread: self.unread,
+            core: &self.core,
+            can_steer: self.can_steer(),
+            config_revision: self.config_revision,
+            configuring: self.config_job.is_some() || !self.configs.is_empty(),
+        }
+    }
+
+    pub fn new(
+        core: Session,
+        task: &Conversation,
+        defaults: &ChatDefaults,
+        bot: Option<&Bot>,
+        rejoining: bool,
+    ) -> Self {
+        let group_bot = task.is_group_member() && bot.is_some();
+        let mode = if group_bot || rejoining {
+            None
+        } else {
+            task.permission_mode.clone()
+        };
+        let steps = if !rejoining && (task.acp.is_none() || group_bot) {
+            default_steps(task.agent, defaults, bot, mode.is_some())
+        } else {
+            VecDeque::new()
+        };
+        Self {
+            core,
+            rejoining,
+            notification_turn: false,
+            config_job: None,
+            configs: VecDeque::new(),
+            config: Config::default(),
+            config_revision: 0,
+            provider_id: None,
+            updated_at: None,
+            send_on_connect: false,
+            turn: Turn::default(),
+            group_round: None,
+            group_result: None,
+            helper_finished: false,
+            unread: false,
+            history: history::History::default(),
+            steering: task.agent.supports_builtin_steer(),
+            steer_error: None,
+            next_entry: 0,
+            defaults: steps,
+            mode,
+            requested_mode: None,
+            restore: None,
+        }
+    }
+
+    fn apply_config(&mut self, options: &[SessionConfigOption]) {
+        let config = Config::new(options);
+        self.config_revision = config.revision_after(&self.config, self.config_revision);
+        self.config = config;
+    }
+
+    pub fn starting(&self) -> bool {
+        self.core.phase.is_opening()
+            || matches!(
+                self.core.phase,
+                Phase::SwitchingMode | Phase::SwitchingModel
+            )
+    }
+
+    pub fn check_connection(&self) -> Result<()> {
+        ensure!(
+            self.core.phase != Phase::Offline,
+            "{}",
+            self.turn.last_error.as_deref().unwrap_or("会话已断开")
+        );
+        Ok(())
+    }
+
+    pub fn status(&self, queued: bool) -> &'static str {
+        self.core
+            .status(queued, self.turn.last_error.is_some(), self.unread)
+            .as_str()
+    }
+
+    fn messages(&self) -> impl DoubleEndedIterator<Item = RawMessage<'_>> + Clone {
+        let streaming = self.turn.replies().map(|text| RawMessage {
+            is_user: false,
+            text,
+            timestamp: None,
+        });
+        self.history.messages().chain(streaming)
+    }
+
+    pub fn search_messages(
+        &self,
+        limit: usize,
+        cutoff: Option<DateTime<Local>>,
+        search: Option<&str>,
+    ) -> Vec<Value> {
+        format_recent_messages(self.messages(), limit, cutoff, search)
+    }
+
+    fn posted(&mut self, post: Posted) {
+        if post.steer.is_none() || !post.notification {
+            self.steer_error = None;
+        }
+        self.updated_at = Some(post.at.with_timezone(&Local));
+        self.history.push(true, post.display, self.updated_at, None);
+        if let Some(entry) = post.steer {
+            self.next_entry = self.next_entry.max(entry + 1);
+        } else {
+            self.notification_turn = post.notification;
+            self.group_round = post.group;
+            self.helper_finished = false;
+            self.unread = false;
+            self.turn.last_error = None;
+        }
+    }
+
+    pub fn submit(&mut self, input: Input, post: Option<Posted>) -> Result<()> {
+        ensure!(
+            self.core.send(input, post.clone())?,
+            "当前会话状态不允许该操作"
+        );
+        if let Some(post) = post {
+            self.posted(post);
+        }
+        Ok(())
+    }
+
+    pub fn cancel(&mut self) -> Result<()> {
+        self.submit(Input::Cancel, None)
+    }
+
+    pub fn resume(&mut self, slug: &str, queues: &mut MessageQueues) -> Result<()> {
+        self.check_connection()?;
+        self.send_on_connect = self.starting();
+        if self.core.phase != Phase::Idle || queues.get(slug).is_none() {
+            return Ok(());
+        }
+        // 复用的定时会话可能在上一轮运行期间收到新的默认配置。
+        if !self.defaults.is_empty() && self.configure()? {
+            self.send_on_connect = true;
+            return Ok(());
+        }
+        self.send_queued(slug, queues, 0, None)
+    }
+
+    pub fn steer(
+        &mut self,
+        slug: &str,
+        queues: &mut MessageQueues,
+        id: Uuid,
+        turn: Option<Uuid>,
+    ) -> Result<()> {
+        commands::ensure_steer_turn(&self.core, turn)?;
+        ensure!(
+            self.steering,
+            "当前不支持在回复期间直接插话，消息将保留在待发队列中"
+        );
+        ensure!(self.group_round.is_none(), "群聊轮次无法插话");
+        ensure!(
+            self.core.can_steer(),
+            ErrorCode::Conflict.message("当前轮无法插话")
+        );
+        let index = queues.position(slug, id)?;
+        self.send_queued(slug, queues, index, Some(self.next_entry))
+    }
+
+    pub fn can_steer(&self) -> bool {
+        self.steering && self.core.can_steer() && self.group_round.is_none()
+    }
+
+    pub fn steer_notification(
+        &mut self,
+        slug: &str,
+        queues: &mut MessageQueues,
+        id: Uuid,
+    ) -> Result<()> {
+        if !self.can_steer() {
+            return Ok(());
+        }
+        let Ok(index) = queues.position(slug, id) else {
+            return Ok(());
+        };
+        self.send_queued(slug, queues, index, Some(self.next_entry))
+    }
+
+    fn send_queued(
+        &mut self,
+        slug: &str,
+        queues: &mut MessageQueues,
+        index: usize,
+        steer: Option<usize>,
+    ) -> Result<()> {
+        let sent = queues.send_queued(
+            slug,
+            index,
+            steer.is_some(),
+            self.core.can_receive_notification(),
+            |message| {
+                let post = Posted::new(
+                    message.attachments.prompt_text(&message.text).into_owned(),
+                    Some((message.id, message.notification)),
+                    None,
+                    steer,
+                );
+                let text = message.text.clone();
+                let attachments = message.attachments.clone();
+                let input = match steer {
+                    Some(entry) => Input::Steer {
+                        entry,
+                        text,
+                        attachments,
+                    },
+                    None => Input::Prompt(text, attachments),
+                };
+                self.submit(input, Some(post)).is_ok()
+            },
+        )?;
+        ensure!(sent, "发送失败，消息仍在队列中");
+        Ok(())
+    }
+
+    pub fn deliver(
+        &mut self,
+        slug: &str,
+        delivery: Delivery,
+        store: &mut Store,
+        queues: &mut MessageQueues,
+    ) -> Result<()> {
+        let live = !delivery.previous;
+        let mut configuring = false;
+        if live {
+            self.rejoining = false;
+        }
+        match &delivery.record {
+            Record::Posted(post) => self.posted(Posted {
+                display: post.display.clone(),
+                images: Vec::new(),
+                ..*post
+            }),
+            Record::Event(Event::SteeringSupported(supported)) => self.steering = *supported,
+            Record::Finished(_, timing) => {
+                self.updated_at = chrono::DateTime::from_timestamp_millis(timing.completed_at_ms)
+                    .map(|at| at.with_timezone(&chrono::Local));
+            }
+            Record::Event(Event::Ready(session, restore, options)) => {
+                self.provider_id = Some(session.id.0.to_string());
+                self.restore = Some(*restore);
+                if let Some(options) = options {
+                    self.apply_config(options);
+                }
+                if live {
+                    let task = store
+                        .library
+                        .session_workspace(slug)
+                        .context("找不到会话")?
+                        .2;
+                    if *restore != Restore::Unavailable && task.acp.as_ref() != Some(session) {
+                        store.save_acp(slug, session.clone())?;
+                    }
+                    configuring = true;
+                }
+            }
+            Record::Event(Event::HistoryReply {
+                id,
+                completed_at: Some(time),
+                ..
+            }) if self.provider_id.is_none() => {
+                self.history.set_reply_time(id, time.with_timezone(&Local));
+            }
+            Record::Event(Event::Update(update)) => match update.as_ref() {
+                SessionUpdate::ConfigOptionUpdate(update) => {
+                    self.apply_config(&update.config_options);
+                }
+                update if self.provider_id.is_none() => self.history.replay(update),
+                _ => {}
+            },
+            Record::Event(Event::ConfigSet(result)) => {
+                if let Ok(options) = result {
+                    self.apply_config(options);
+                }
+                if live && self.starting() {
+                    if let Err(error) = result {
+                        bail!("设置会话选项失败：{error}");
+                    }
+                    if let Some(mode) = self.requested_mode.take() {
+                        ensure!(
+                            self.config
+                                .modes
+                                .as_ref()
+                                .is_some_and(|m| m.id == mode.id && m.current == mode.value),
+                            "权限模式未生效"
+                        );
+                        let task = store
+                            .library
+                            .session_workspace(slug)
+                            .context("找不到会话")?
+                            .2;
+                        let saved = task.acp.clone();
+                        store.save_permission_mode(slug, task.agent, saved.as_ref(), mode)?;
+                    }
+                    self.core.phase = Phase::Idle;
+                    configuring = true;
+                }
+            }
+            _ => {}
+        }
+        let advance = self.turn.apply(&mut self.core, delivery);
+        let has_turn_reply = !self.turn.reply_text().trim().is_empty();
+        for (id, outcome) in self.turn.steer_results.drain(..) {
+            if let SteerOutcome::Rejected(error) = &outcome
+                && error.to_ascii_lowercase().contains("already has an active")
+            {
+                self.steering = false;
+            }
+            let Some(id) = id else { continue };
+            if !queues.is_in_flight_notification(slug, id) {
+                if live && let SteerOutcome::Rejected(error) = outcome {
+                    self.steer_error = Some(format!("插话未确认 · {error}"));
+                }
+                continue;
+            }
+            let confirmed = matches!(outcome, SteerOutcome::Accepted)
+                || (matches!(outcome, SteerOutcome::Cancelled)
+                    && (has_turn_reply || self.turn.finished.is_some()));
+            if confirmed {
+                queues.confirm_notification(slug, id)?;
+            } else {
+                self.core.discard_steer_attempt(id);
+                queues.reject_notification(slug, id)?;
+                self.history.remove_user_notification(slug, id);
+            }
+        }
+        if let Some((outcome, replies)) = self.turn.finished.take() {
+            if outcome == ReplyOutcome::Completed {
+                for id in queues.in_flight_notification_ids(slug) {
+                    if self.core.replies.contains(id) && !self.core.replies.is_awaiting_steer(id) {
+                        queues.confirm_notification(slug, id)?;
+                    }
+                }
+            }
+            self.notification_turn = false;
+            self.helper_finished = outcome == ReplyOutcome::Completed;
+            self.unread = self.helper_finished;
+            if let Some(round) = self.group_round.take()
+                && live
+            {
+                let text = replies
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|text| !text.trim().is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                self.group_result = Some((round, outcome, text));
+            }
+            for text in replies {
+                self.history.push(false, text, self.updated_at, None);
+            }
+        }
+        if !live {
+            return Ok(());
+        }
+        self.check_connection()?;
+        if configuring {
+            if self.configure()? {
+                return Ok(());
+            }
+            if self.send_on_connect {
+                self.resume(slug, queues)?;
+            }
+            self.finish_configuration(queues.get(slug).is_some());
+        } else if advance && !queues.notification_first(slug) {
+            self.resume(slug, queues)?;
+        }
+        Ok(())
+    }
+
+    pub fn prepare_config(
+        &mut self,
+        options: cli::ConfigOptions,
+        sender: Option<&str>,
+    ) -> Result<()> {
+        let pairs = options.resolve()?;
+        ensure!(
+            sender.is_none()
+                || !pairs
+                    .iter()
+                    .any(|p| crate::session_config::is_permission_key(&p.key)),
+            "切换权限模式由用户在应用或普通终端中执行"
+        );
+        ensure!(
+            self.core.phase == Phase::Idle || self.core.phase.is_opening(),
+            ErrorCode::Conflict.message("会话当前无法修改选项")
+        );
+        ensure!(
+            self.config_job.is_none() && self.configs.is_empty(),
+            ErrorCode::Conflict.message("该会话正在应用另一项配置，请稍候")
+        );
+        self.configs = pairs.into();
+        Ok(())
+    }
+
+    pub fn finish_configuration(&mut self, queued: bool) {
+        if let Some(mut job) = self.config_job.take() {
+            job.receipt["config"] = self.config.snapshot();
+            job.receipt["status"] = json!(self.status(queued));
+            if job.receipt.get("message_id").is_some() && self.core.phase.is_running() {
+                job.receipt["state"] = json!("submitted");
+            }
+            let _ = job.reply.send(Ok(job.receipt));
+        }
+    }
+
+    pub fn reset_configuration(&mut self) {
+        self.configs.clear();
+        self.requested_mode = None;
+        if matches!(
+            self.core.phase,
+            Phase::SwitchingModel | Phase::SwitchingMode
+        ) {
+            self.core.phase = Phase::Idle;
+        }
+    }
+
+    // Wait for each ConfigSet before resolving the next option against the new choices.
+    pub fn configure(&mut self) -> Result<bool> {
+        if let Some(saved) = self.mode.take() {
+            let slot = self
+                .config
+                .modes
+                .as_ref()
+                .filter(|slot| {
+                    slot.id == saved.id
+                        && slot
+                            .choices
+                            .iter()
+                            .any(|choice| choice.value == saved.value)
+                })
+                .context("上次选择的权限模式已不可用")?;
+            if slot.current != saved.value {
+                self.submit(
+                    Input::SetConfig(saved.id, saved.value, Category::Mode),
+                    None,
+                )?;
+                self.core.phase = Phase::SwitchingMode;
+                return Ok(true);
+            }
+        }
+        let model_supported = self.restore != Some(Restore::Unavailable)
+            || self.config.modes.is_some()
+            || self.config.thoughts.is_some()
+            || self.config.speeds.is_some();
+        loop {
+            let change = if let Some(step) =
+                self.config
+                    .next_default(&mut self.defaults, Some(&self.configs), model_supported)
+            {
+                step
+            } else if let Some(pair) = self.configs.pop_front() {
+                let sender = self
+                    .config_job
+                    .as_ref()
+                    .and_then(|job| job.sender.as_deref());
+                let Some(change) = self.config.change(&pair, sender)? else {
+                    continue;
+                };
+                change
+            } else {
+                return Ok(false);
+            };
+            self.requested_mode = change.mode();
+            self.submit(change.input(), None)?;
+            self.core.phase = if self.requested_mode.is_some() {
+                Phase::SwitchingMode
+            } else {
+                Phase::SwitchingModel
+            };
+            return Ok(true);
+        }
+    }
+}

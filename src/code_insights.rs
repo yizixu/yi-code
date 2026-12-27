@@ -371,7 +371,8 @@ pub fn analyze_workspace(root: &Path) -> anyhow::Result<WorkspaceInsights> {
         }
 
         let churn = churn_map.get(&rel).copied().unwrap_or(0);
-        if let Some(metrics) = build_file_metrics(&rel, abs_path, language, &source, churn, max_churn)
+        if let Some(metrics) =
+            build_file_metrics(&rel, abs_path, language, &source, churn, max_churn)
         {
             files.push(metrics);
         }
@@ -695,7 +696,10 @@ pub fn analyze_source(source: &str, language: CodeLanguage) -> SourceAnalysis {
                     hashes += 1;
                     j += 1;
                 }
-                if j < bytes.len() && bytes[j] == b'"' && (hashes > 0 || i == 0 || !is_ident_char(bytes[i - 1])) {
+                if j < bytes.len()
+                    && bytes[j] == b'"'
+                    && (hashes > 0 || i == 0 || !is_ident_char(bytes[i - 1]))
+                {
                     j += 1;
                     while j < bytes.len() {
                         if bytes[j] == b'"'
@@ -1156,11 +1160,7 @@ fn detect_brace_function_name(clean: &str, language: CodeLanguage) -> Option<Str
                 && &trimmed[eq_idx..eq_idx + 2.min(trimmed.len() - eq_idx)] != "=="
                 && &trimmed[eq_idx..eq_idx + 2.min(trimmed.len() - eq_idx)] != "=>"
             {
-                let lhs = trimmed[..eq_idx]
-                    .split(':')
-                    .next()
-                    .unwrap_or("")
-                    .trim_end();
+                let lhs = trimmed[..eq_idx].split(':').next().unwrap_or("").trim_end();
                 if let Some(name) = extract_trailing_identifier(lhs)
                     && !is_non_function_keyword(&name)
                 {
@@ -1291,7 +1291,8 @@ fn is_non_function_keyword(word: &str) -> bool {
 }
 
 fn finalize_function(active: ActiveFn, end_line: u32) -> FunctionMetrics {
-    let risk_score = compute_function_risk(active.code_lines, active.complexity, active.max_nesting);
+    let risk_score =
+        compute_function_risk(active.code_lines, active.complexity, active.max_nesting);
     FunctionMetrics {
         name: active.name,
         start_line: active.start_line,
@@ -1353,7 +1354,8 @@ fn build_file_metrics(
         .max()
         .unwrap_or(analysis.complexity.min(20));
 
-    let branch_density = (analysis.complexity as f32) / ((analysis.code_lines as f32) / 25.0).max(1.0);
+    let branch_density =
+        (analysis.complexity as f32) / ((analysis.code_lines as f32) / 25.0).max(1.0);
     let complexity_raw = ramp(max_fn_complexity as f32, 6.0, 52.0) * 46.0
         + ramp(branch_density, 1.8, 7.5) * 28.0
         + ramp(analysis.max_nesting as f32, 2.0, 7.0) * 26.0;
@@ -1385,7 +1387,9 @@ fn build_file_metrics(
     if analysis.code_lines >= 1200 || analysis.total_lines >= 1800 {
         tags.push(QualityTag::GodFile);
     }
-    if churn_commits >= 8 && (churn_norm >= 0.62 || churn_commits >= 15) && analysis.code_lines >= 200
+    if churn_commits >= 8
+        && (churn_norm >= 0.62 || churn_commits >= 15)
+        && analysis.code_lines >= 200
     {
         tags.push(QualityTag::ChurnHotspot);
     }
@@ -1395,7 +1399,7 @@ fn build_file_metrics(
     if max_fn_lines >= LONG_FUNCTION_LINES {
         tags.push(QualityTag::LongFunction);
     }
-    if analysis.max_nesting >= DEEP_NESTING_LEVEL + 1 {
+    if analysis.max_nesting > DEEP_NESTING_LEVEL {
         tags.push(QualityTag::DeepNesting);
     }
 
@@ -1451,7 +1455,10 @@ pub fn format_file_diagnosis_report(file: &FileMetrics) -> String {
         file.max_nesting,
     ));
     if file.churn_commits > 0 {
-        out.push_str(&format!("\n近 90 天 Git 提交修改：{} 次", file.churn_commits));
+        out.push_str(&format!(
+            "\n近 90 天 Git 提交修改：{} 次",
+            file.churn_commits
+        ));
     }
     if !file.tags.is_empty() {
         let labels: Vec<&str> = file.tags.iter().map(|t| t.label()).collect();
@@ -1492,7 +1499,11 @@ pub fn format_function_diagnosis_report(entry: &FunctionRankEntry) -> String {
 /// 标准 Squarified Treemap 布局算法（Bruls, Huizing, van Wijk）。
 /// `items` 为 `(index, weight)` 列表，返回填满 `(0, 0, width, height)` 的近似正方形矩形列表。
 pub fn layout_treemap(items: &[(usize, f32)], width: f32, height: f32) -> Vec<TreemapRect> {
-    if items.is_empty() || width <= 1.0 || height <= 1.0 || !width.is_finite() || !height.is_finite()
+    if items.is_empty()
+        || width <= 1.0
+        || height <= 1.0
+        || !width.is_finite()
+        || !height.is_finite()
     {
         return Vec::new();
     }
@@ -1646,7 +1657,11 @@ mod tests {
         assert_eq!(res.functions.len(), 1);
         let f = &res.functions[0];
         assert_eq!(f.name, "evaluate");
-        assert!(f.complexity >= 5, "expected branches counted, got {}", f.complexity);
+        assert!(
+            f.complexity >= 5,
+            "expected branches counted, got {}",
+            f.complexity
+        );
         assert_eq!(f.max_nesting, 3);
         assert!(res.comment_lines >= 1);
     }
@@ -1679,7 +1694,14 @@ async def tiny():
 
     #[test]
     fn squarified_treemap_fills_canvas_within_bounds() {
-        let items = vec![(0, 600.0), (1, 600.0), (2, 400.0), (3, 300.0), (4, 200.0), (5, 100.0)];
+        let items = vec![
+            (0, 600.0),
+            (1, 600.0),
+            (2, 400.0),
+            (3, 300.0),
+            (4, 200.0),
+            (5, 100.0),
+        ];
         let rects = layout_treemap(&items, 400.0, 240.0);
         assert_eq!(rects.len(), 6);
         let mut area_sum = 0.0f32;
@@ -1701,7 +1723,11 @@ async def tiny():
         fs::create_dir_all(&ignored_dir).unwrap();
 
         // Ignored file should never appear
-        fs::write(ignored_dir.join("index.js"), "function ignored() { if (a) {} }\n").unwrap();
+        fs::write(
+            ignored_dir.join("index.js"),
+            "function ignored() { if (a) {} }\n",
+        )
+        .unwrap();
 
         // Small clean file
         fs::write(
@@ -1711,7 +1737,8 @@ async def tiny():
         .unwrap();
 
         // Complex file with deep nesting and many branches
-        let mut heavy = String::from("pub fn monster(items: &[i32]) -> i32 {\n    let mut acc = 0;\n");
+        let mut heavy =
+            String::from("pub fn monster(items: &[i32]) -> i32 {\n    let mut acc = 0;\n");
         for i in 0..30 {
             heavy.push_str(&format!(
                 "    if items.len() > {i} && items[{i}] > 0 {{\n        for v in items {{\n            if *v % 2 == 0 || *v > 10 {{\n                if *v > 100 {{\n                    acc += *v;\n                }}\n            }}\n        }}\n    }}\n"

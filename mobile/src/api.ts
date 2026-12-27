@@ -16,7 +16,10 @@ export type WorkspaceStatus = {
 };
 
 export type QueueEntry = { id: string; text: string; attachments: number; notification: boolean };
-export type TaskState = { id: string; name: string; status: string; version: string; queue: QueueEntry[]; approvals: string[] };
+export type TaskState = {
+  id: string; name: string; status: string; canSteer: boolean; activeTurnId: string | null;
+  version: string; queue: QueueEntry[]; approvals: string[];
+};
 export type TaskAction = "cancel" | "resume" | "open" | "dequeue" | "move-to-front" | "steer";
 
 export type Workspace = {
@@ -51,7 +54,7 @@ type ConfigChange = { action: "connect" } | { version: string; field: ConfigFiel
 export type Client = {
   projects(): Promise<Project[]>;
   workspace(wid: string, archived: boolean): Promise<Workspace>;
-  setArchived(wid: string, id: string, archived: boolean): Promise<void>;
+  setArchived(wid: string, id: string, archived: boolean): Promise<string | undefined>;
   markRead(wid: string, id: string): Promise<{ id: string; status: string }>;
   read(wid: string, id: string): Promise<Conversation>;
   config(wid: string, id: string, change?: ConfigChange): Promise<SessionConfig>;
@@ -277,9 +280,11 @@ export function connect(credentials: Credentials, onUnauthorized: () => void): C
     },
     async setArchived(wid, id, archived) {
       const data = await request(`${sessionPath(wid, id)}/archive`, { action: archived ? "archive" : "restore" });
-      if (!isRecord(data) || data.id !== id || data.archived !== archived) {
+      if (!isRecord(data) || data.id !== id || data.archived !== archived
+        || (data.warning !== undefined && typeof data.warning !== "string")) {
         throw new Error("操作结果未知，请刷新会话列表确认。");
       }
+      return data.warning;
     },
     async markRead(wid, id) {
       const data = await request(`${sessionPath(wid, id)}/read`, {});
@@ -316,11 +321,13 @@ export function connect(credentials: Credentials, onUnauthorized: () => void): C
     async tasks(wid, id) {
       const data = await request(`${sessionPath(wid, id)}/tasks`);
       if (!isRecord(data) || data.id !== id || typeof data.name !== "string" || typeof data.status !== "string"
+        || typeof data.canSteer !== "boolean" || (data.activeTurnId !== null && typeof data.activeTurnId !== "string")
         || typeof data.version !== "string" || !Array.isArray(data.queue) || !data.queue.every(isQueueEntry)
         || !Array.isArray(data.approvals) || !data.approvals.every((title) => typeof title === "string")) {
         throw new Error("工作台返回的任务状态无效。");
       }
-      return { id, name: data.name, status: data.status, version: data.version, queue: data.queue, approvals: data.approvals };
+      const { name, status, canSteer, activeTurnId, version, queue, approvals } = data;
+      return { id, name, status, canSteer, activeTurnId, version, queue, approvals };
     },
     async control(wid, id, version, action, message) {
       const data = await request(`${sessionPath(wid, id)}/tasks`, { version, action, message });

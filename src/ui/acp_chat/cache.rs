@@ -86,6 +86,8 @@ struct CachedMessageDetails {
     elapsed: Option<Duration>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     steer: Option<CachedSteerStatus>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    suppressed: bool,
 }
 
 impl From<&MessageDetails> for CachedMessageDetails {
@@ -95,6 +97,7 @@ impl From<&MessageDetails> for CachedMessageDetails {
             ended_at_ms: details.ended_at.map(|t| t.timestamp_millis()),
             elapsed: details.elapsed,
             steer: details.steer.map(Into::into),
+            suppressed: details.suppressed,
         }
     }
 }
@@ -109,6 +112,7 @@ impl From<CachedMessageDetails> for MessageDetails {
                 .map(|time| time.with_timezone(&chrono::Local)),
             elapsed: details.elapsed,
             steer: details.steer.map(Into::into),
+            suppressed: details.suppressed,
             images: Vec::new(),
             image_attachments: Vec::new(),
         }
@@ -1191,16 +1195,23 @@ pub(super) fn preserve_ui_state_parts(
                     *expanded = true;
                 }
             }
-            Entry::Message(RoleInChat::User, _, text, details)
-                if details_steer(details.as_ref()).is_none() =>
-            {
-                if let Some(Entry::Message(RoleInChat::User, _, prev_text, prev_details)) =
+            Entry::Message(RoleInChat::User, _, text, details) => {
+                if let Some(Entry::Message(RoleInChat::User, _, prev_text, Some(prev_details))) =
                     previous.entries.get(index)
                     && prev_text == text
-                    && let Some(steer @ SteerStatus::Confirmed) =
-                        details_steer(prev_details.as_ref())
                 {
-                    details.get_or_insert_with(MessageDetails::default).steer = Some(steer);
+                    if details_steer(details.as_ref()).is_none()
+                        && let Some(steer @ SteerStatus::Confirmed) = prev_details.steer
+                    {
+                        details.get_or_insert_with(MessageDetails::default).steer = Some(steer);
+                    }
+                    if let Some(notification) = prev_details.notification
+                        && details.as_ref().and_then(|d| d.notification).is_none()
+                    {
+                        details
+                            .get_or_insert_with(MessageDetails::default)
+                            .notification = Some(notification);
+                    }
                 }
             }
             _ => {}
@@ -2079,6 +2090,33 @@ mod tests {
             }),
             Some(SteerStatus::Confirmed)
         );
+
+        // Steered collaboration notification preserves both steer status and notification ID across replay.
+        let notif_id = uuid::Uuid::new_v4();
+        let mut live_notif = Chat::default();
+        live_notif.entries.push(Entry::Message(
+            RoleInChat::User,
+            None,
+            "[yi-code 异步协作结果]\n测试".into(),
+            Some(MessageDetails {
+                notification: Some(notif_id),
+                steer: Some(SteerStatus::Confirmed),
+                ..MessageDetails::default()
+            }),
+        ));
+        let mut replayed_notif = Chat::default();
+        replayed_notif.entries.push(Entry::Message(
+            RoleInChat::User,
+            None,
+            "[yi-code 异步协作结果]\n测试".into(),
+            None,
+        ));
+        preserve_ui_state(&live_notif, &mut replayed_notif);
+        let Entry::Message(_, _, _, Some(restored_det)) = &replayed_notif.entries[0] else {
+            panic!("缺少恢复后的通知详情");
+        };
+        assert_eq!(restored_det.steer, Some(SteerStatus::Confirmed));
+        assert_eq!(restored_det.notification, Some(notif_id));
     }
 
     #[test]

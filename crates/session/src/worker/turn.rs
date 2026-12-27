@@ -9,10 +9,11 @@ pub enum Effect {
     None,
     Permission,
     Question(Arc<Question>),
-    Steer(SteerOutcome),
+    Steer(Option<uuid::Uuid>, SteerOutcome),
     Finished(ReplyOutcome),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SteerOutcome {
     Accepted,
     Cancelled,
@@ -76,12 +77,12 @@ impl Session {
                         SteerOutcome::Cancelled
                     }
                     Err(error) => {
-                        self.replies.confirm_steer(*entry, Some(error));
-                        return Effect::Steer(SteerOutcome::Rejected(error.clone()));
+                        let id = self.reject_steer(*entry, error);
+                        return Effect::Steer(id, SteerOutcome::Rejected(error.clone()));
                     }
                 };
-                self.replies.confirm_steer(*entry, None);
-                return Effect::Steer(outcome);
+                let id = self.replies.confirm_steer(*entry, None);
+                return Effect::Steer(id, outcome);
             }
             Record::Event(Event::Permission(token, request)) => {
                 if self.request_permission(*token, request.clone()) {
@@ -119,6 +120,7 @@ impl Session {
 pub struct Turn {
     pub last_error: Option<String>,
     pub finished: Option<(ReplyOutcome, Vec<String>)>,
+    pub steer_results: Vec<(Option<uuid::Uuid>, SteerOutcome)>,
     replies: Vec<(Option<MessageId>, String)>,
     continuing_anonymous: bool,
 }
@@ -138,6 +140,10 @@ impl Turn {
     /// Only a live Ready or a successfully finished live turn can advance the queue.
     pub fn apply(&mut self, core: &mut Session, delivery: Delivery) -> bool {
         let effect = core.apply(&delivery, self.replies());
+        if let Effect::Steer(id, outcome) = effect {
+            self.steer_results.push((id, outcome));
+            return false;
+        }
         if let Effect::Finished(outcome) = effect {
             let advance = !delivery.previous
                 && matches!(delivery.record, Record::Finished(..))
@@ -314,6 +320,33 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn rejected_steer_cannot_cancel_the_original_turn() {
+        let mut core = Session::new(Phase::Idle);
+        let mut turn = Turn::default();
+        let prompt = Uuid::new_v4();
+        let steer = Uuid::new_v4();
+        for record in [
+            posted(prompt, None),
+            posted(steer, Some(1)),
+            Record::Event(Event::SteerResult(1, Err("拒绝".into()))),
+        ] {
+            assert!(!turn.apply(&mut core, live(record)));
+        }
+        assert_eq!(core.active_messages(), &[prompt]);
+        assert!(core.check_cancel(Some(steer)).is_err());
+        assert!(core.check_cancel(Some(prompt)).is_ok());
+        let failed = core.reply_status("s", steer).unwrap();
+        assert_eq!(failed["error"], "拒绝");
+        turn.apply(&mut core, live(chunk("a", "完成")));
+        assert!(turn.apply(&mut core, live(end())));
+        assert_eq!(
+            core.reply_status("s", prompt).unwrap()["replies"],
+            json!(["完成"])
+        );
+        assert_eq!(core.reply_status("s", steer).unwrap(), failed);
     }
 
     #[test]

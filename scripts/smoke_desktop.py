@@ -5,12 +5,6 @@ import sys
 import time
 import uuid
 
-import win32api
-import win32con
-import win32event
-import win32process
-import win32service
-
 
 def release_background_sessions(data, log):
     (data / "ui_state.json").unlink(missing_ok=True)
@@ -26,6 +20,12 @@ def release_background_sessions(data, log):
 
 
 def run_isolated():
+    import win32api
+    import win32con
+    import win32event
+    import win32process
+    import win32service
+
     current = win32service.GetThreadDesktop(win32api.GetCurrentThreadId())
     if win32service.GetUserObjectInformation(current, win32con.UOI_NAME).startswith("yi-smoke-"):
         return

@@ -95,6 +95,7 @@ impl Workspace {
                 return;
             }
             let effect = chat.apply_delivery(&delivery);
+            let previous_revision = chat.config_revision;
             match delivery.record {
                 Record::Event(acp::Event::Ready(session, restore, config)) => {
                     chat.session = Some(session);
@@ -113,7 +114,7 @@ impl Workspace {
                     chat.runtime_steering_supported = Some(supported)
                 }
                 Record::Event(acp::Event::SteerResult(index, _)) => {
-                    if let Effect::Steer(outcome) = effect {
+                    if let Effect::Steer(_, outcome) = effect {
                         let _ = chat.apply_steer_result(index, outcome);
                     }
                 }
@@ -148,6 +149,9 @@ impl Workspace {
                     }
                 }
                 _ => {}
+            }
+            if chat.config_revision != previous_revision {
+                cx.notify();
             }
             return;
         }
@@ -270,6 +274,10 @@ impl Chat {
             .iter()
             .filter_map(attachments::render_image)
             .collect();
+        let entry_index = self.entries.len();
+        if let Some(wire_entry) = post.steer {
+            self.steer_entries.insert(wire_entry, entry_index);
+        }
         self.entries.push(Entry::Message(
             RoleInChat::User,
             None,

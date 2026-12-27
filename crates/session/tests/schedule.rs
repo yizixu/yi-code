@@ -5,8 +5,8 @@ use yi_session::{
     MessageQueues,
     agent::Agent,
     schedule::{
-        Action, Catalog, Delivery, Preparation, Resources, RunSource, RunStatus, Runtime,
-        ScheduleDraft, ScheduleHost, ScheduleRun, ScheduleStore, ScheduleTarget, ScheduleTrigger,
+        Action, Catalog, Completion, Delivery, Preparation, Resources, RunSource, RunStatus,
+        Runtime, ScheduleDraft, ScheduleHost, ScheduleStore, ScheduleTarget, ScheduleTrigger,
         SessionInfo, drive,
     },
 };
@@ -141,7 +141,7 @@ fn restart_after_advancing_and_after_dispatch_preserves_one_delivery() -> Result
         Action::Recorded(slug.clone())
     );
     assert!(queues.get(&slug).is_none());
-    let run = store.complete(id, Ok(Delivery::Session(slug.clone())))?;
+    let run = store.complete(id, Ok(Delivery::Session(slug.clone())))?.run;
     assert_eq!(run.source, RunSource::Scheduled);
     assert_eq!(run.message_id, Some(id.to_string()));
     store.reconcile(&mut queues)?;
@@ -199,7 +199,7 @@ fn manual_queue_keeps_order_and_original_target_across_edits_and_restart() -> Re
         Action::Queued { .. }
     ));
     assert_eq!(queues.get(&slug).unwrap()[0].text, "默认指令");
-    let run = store.complete(first, Ok(Delivery::Session(slug)))?;
+    let run = store.complete(first, Ok(Delivery::Session(slug)))?.run;
     assert_eq!(run.source, RunSource::Manual);
     assert_eq!(store.get(task.id).unwrap().last_session_id, None);
     host.session = Some("draft".into());
@@ -209,7 +209,7 @@ fn manual_queue_keeps_order_and_original_target_across_edits_and_restart() -> Re
         Action::Prepare(Preparation::CommitDraft("draft".into()))
     );
     assert!(queues.get("draft").is_none());
-    let run = store.complete(second, Err(anyhow!("提交失败")))?;
+    let run = store.complete(second, Err(anyhow!("提交失败")))?.run;
     assert_eq!(run.status, RunStatus::Failed);
     assert_eq!(run.message_id, None);
     assert!(store.get(task.id).unwrap().last_failed());
@@ -225,6 +225,7 @@ struct ReconnectingHost {
     slug: Option<String>,
     configuring: Option<Uuid>,
     wakes: Vec<String>,
+    completions: Vec<Completion>,
 }
 
 impl ScheduleHost for ReconnectingHost {
@@ -267,8 +268,8 @@ impl ScheduleHost for ReconnectingHost {
         self.wakes.push(slug.to_owned());
     }
 
-    fn completed(&mut self, _: String, run: ScheduleRun) {
-        assert_eq!(run.status, RunStatus::Launched);
+    fn completed(&mut self, completion: Completion) {
+        self.completions.push(completion);
     }
 }
 
@@ -282,6 +283,7 @@ fn due_during_replay_survives_handoff_and_waits_for_configuration() -> Result<()
             slug,
             configuring: None,
             wakes: Vec::new(),
+            completions: Vec::new(),
         })
     };
     let start = Local::now();
@@ -318,6 +320,8 @@ fn due_during_replay_survives_handoff_and_waits_for_configuration() -> Result<()
     drive(&mut host, due, true)?;
     assert_eq!(host.wakes, [slug.as_str()]);
     assert_eq!(host.queues.scheduled_target(id), None);
+    assert_eq!(host.completions.len(), 1);
+    assert_eq!(host.completions[0].run.status, RunStatus::Launched);
     drop(host);
 
     let mut host = open(Some(slug.clone()))?;
@@ -332,5 +336,76 @@ fn due_during_replay_survives_handoff_and_waits_for_configuration() -> Result<()
     let runs = &host.scheduler.store.get(task.id).unwrap().runs;
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0].id, id);
+    assert!(host.completions.is_empty());
+    Ok(())
+}
+
+#[test]
+fn completion_notices_wait_for_persisted_records_and_do_not_repeat() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    let now = Local::now();
+    let slug = "target";
+    let mut host = ReconnectingHost {
+        scheduler: Runtime::load(dir),
+        queues: MessageQueues::load(dir, |_| true)?,
+        slug: Some(slug.into()),
+        configuring: None,
+        wakes: Vec::new(),
+        completions: Vec::new(),
+    };
+    let task = host.scheduler.store.upsert(
+        draft(ScheduleTarget::Session {
+            session_id: slug.into(),
+        }),
+        now,
+    )?;
+    let sent = host.scheduler.store.enqueue_manual(task.id, now)?;
+    let failed = host.scheduler.store.enqueue_manual(task.id, now)?;
+
+    let path = ScheduleStore::file_path(dir);
+    let backup = dir.join("saved.json");
+    std::fs::rename(&path, &backup)?;
+    std::fs::create_dir(&path)?;
+    assert!(drive(&mut host, now, true).is_err());
+    assert!(host.completions.is_empty());
+    assert!(host.scheduler.store.get(task.id).unwrap().runs.is_empty());
+    assert_eq!(host.scheduler.store.pending().unwrap().id, sent);
+    assert_eq!(host.queues.scheduled_target(sent), Some(slug));
+
+    std::fs::remove_dir(&path)?;
+    std::fs::rename(&backup, &path)?;
+    let paused = host.scheduler.store.set_enabled(task.id, false, now)?;
+    assert!(paused.runs.is_empty());
+    drive(&mut host, now, false)?;
+    assert_eq!(host.completions.len(), 1);
+    assert_eq!(host.completions[0].task_id, task.id);
+    assert_eq!(host.completions[0].run.id, sent);
+    assert_eq!(host.completions[0].run.session_id.as_deref(), Some(slug));
+    assert_eq!(
+        host.completions[0].message(),
+        "手动触发：已向目标会话投递消息"
+    );
+
+    host.scheduler.failed(sent, anyhow!("迟到的配置结果"));
+    host.scheduler.failed(failed, anyhow!("配置失败"));
+    drive(&mut host, now, true)?;
+    drive(&mut host, now, true)?;
+    assert_eq!(host.completions.len(), 2);
+    assert_eq!(host.completions[1].run.id, failed);
+    assert_eq!(host.completions[1].run.status, RunStatus::Failed);
+    assert_eq!(host.completions[1].message(), "手动触发：配置失败");
+    assert_eq!(host.wakes, [slug]);
+    assert_eq!(host.queues.get(slug).unwrap().len(), 1);
+    assert!(host.queues.scheduled_target(sent).is_none());
+    let saved = ScheduleStore::load(dir);
+    let runs = &saved.get(task.id).unwrap().runs;
+    assert_eq!(
+        runs,
+        &[
+            host.completions[1].run.clone(),
+            host.completions[0].run.clone()
+        ]
+    );
     Ok(())
 }

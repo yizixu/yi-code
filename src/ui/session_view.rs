@@ -1,11 +1,20 @@
+mod composer;
+mod config;
+mod connected;
+mod history;
+mod queue;
+mod subscription;
+
 use super::*;
 use crate::question::{Answer, Question};
+use acp_chat::ChatSurface;
 use acp_chat::questions::{QuestionAction, QuestionCard};
 use agent_client_protocol::v1::schema::PermissionOption;
+pub(crate) use connected::run_connected;
 use scroll_edges::VerticalScroll;
 use serde::Deserialize;
 use serde_json::Value;
-use yi_code::cli::{self, Session};
+use yi_engine::cli::{self, Session};
 
 pub(super) fn menu_item(workspace: WeakEntity<Workspace>, slug: String) -> PopupMenuItem {
     PopupMenuItem::new("在独立窗口查看")
@@ -48,23 +57,10 @@ pub fn run(dir: PathBuf, id: String) {
             };
             gpui::open_window(options, cx, |window, cx| {
                 window.set_window_title(&format!("yi-code · 会话 · {id}"));
-                let mut appearance = settings::session_appearance(&dir);
+                let (mut appearance, _) = settings::session_preferences(&dir);
                 appearance.frosted_glass = false;
                 appearance.apply(window, cx);
-                cx.new(|cx| {
-                    let mut view = SessionView {
-                        dir,
-                        id,
-                        snapshot: Snapshot::default(),
-                        question: None,
-                        scroll: ScrollHandle::new(),
-                        connected: false,
-                        busy: false,
-                        error: None,
-                    };
-                    view.subscribe(window, cx);
-                    view
-                })
+                cx.new(|cx| SessionView::new(dir, id, None, window, cx))
             })
             .expect("无法打开会话窗口");
             cx.on_window_closed(|cx, _| cx.quit()).detach();
@@ -79,6 +75,10 @@ struct Snapshot {
     name: String,
     agent: String,
     status: String,
+    unread: bool,
+    config_revision: u64,
+    configurable: bool,
+    can_steer: bool,
     messages: Vec<Message>,
     queue: Vec<PendingMessage>,
     approvals: Vec<Approval>,
@@ -101,7 +101,7 @@ struct PendingQuestion {
     question: Question,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 struct Message {
     role: String,
     text: SharedString,
@@ -121,73 +121,84 @@ struct SessionView {
     id: String,
     snapshot: Snapshot,
     question: Option<QuestionCard>,
-    scroll: ScrollHandle,
+    transcript: acp_chat::Transcript,
+    history: Option<history::HistorySearch>,
+    composer: Option<Entity<TextareaState>>,
+    config: config::SessionConfig,
+    attachments: Vec<PathBuf>,
+    subscription: Option<Task<()>>,
+    watch_error: Option<String>,
+    read_requested: bool,
+    read_pending: bool,
+    read_error: Option<String>,
     connected: bool,
     busy: bool,
     error: Option<String>,
 }
 
 impl SessionView {
-    fn subscribe(&mut self, window: &Window, cx: &mut Context<Self>) {
-        self.error = None;
-        let dir = self.dir.clone();
-        let id = self.id.clone();
-        let (tx, rx) = async_channel::bounded::<Result<Snapshot, String>>(1);
-        std::thread::spawn(move || {
-            let updates = tx.clone();
-            let result = cli::watch(&dir, id, move |snapshot: Value| -> anyhow::Result<()> {
-                let snapshot = serde_json::from_value(snapshot)?;
-                // 完整快照可替换，慢帧只需保留最新一份。
-                updates
-                    .force_send(Ok(snapshot))
-                    .map_err(|_| anyhow::anyhow!("窗口已关闭"))?;
-                Ok(())
-            });
-            let error = match result {
-                Ok(()) => "宿主已结束订阅".to_owned(),
-                Err(error) => format!("{error:#}"),
-            };
-            // 断开通知排在最后一份有效快照之后。
-            let _ = tx.send_blocking(Err(error));
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            while let Ok(event) = rx.recv().await {
-                let updated = this.update_in(cx, |view, window, cx| {
-                    view.connected = event.is_ok();
-                    match event {
-                        Ok(snapshot) => {
-                            if view.scroll.max_offset().y + view.scroll.offset().y <= px(8.) {
-                                view.scroll.scroll_to_bottom();
-                            }
-                            #[cfg(feature = "acp-smoke")]
-                            window.set_window_title(&snapshot.title(&view.id));
-                            let next = snapshot.questions.first();
-                            if view.question.as_ref().map(|card| card.token) != next.map(|q| q.id) {
-                                view.question = next.map(|q| {
-                                    QuestionCard::new(
-                                        q.id,
-                                        Arc::new(q.question.clone()),
-                                        window,
-                                        cx,
-                                    )
-                                });
-                            }
-                            view.snapshot = snapshot;
-                        }
-                        Err(error) => view.error = Some(error),
-                    }
-                    cx.notify();
-                });
-                if updated.is_err() {
-                    break;
-                }
-                cx.background_executor()
-                    .timer(Duration::from_millis(40))
-                    .await;
+    fn new(
+        dir: PathBuf,
+        id: String,
+        composer: Option<Entity<TextareaState>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut view = Self {
+            dir,
+            id,
+            composer,
+            config: config::SessionConfig::default(),
+            attachments: Vec::new(),
+            snapshot: Snapshot::default(),
+            question: None,
+            transcript: acp_chat::Transcript::default(),
+            history: None,
+            subscription: None,
+            watch_error: None,
+            read_requested: false,
+            read_pending: false,
+            read_error: None,
+            connected: false,
+            busy: false,
+            error: None,
+        };
+        cx.observe_window_activation(window, |view, _, cx| {
+            if view.snapshot.unread {
+                cx.notify();
             }
         })
         .detach();
-        cx.notify();
+        cx.observe_window_visibility(window, |view, _, _, cx| {
+            if view.snapshot.unread {
+                cx.notify();
+            }
+        })
+        .detach();
+        view.subscribe(window, cx);
+        view
+    }
+
+    fn session_key(&self) -> &String {
+        if self.snapshot.session_id.is_empty() {
+            &self.id
+        } else {
+            &self.snapshot.session_id
+        }
+    }
+
+    fn sync_messages(&mut self, next: &Snapshot) {
+        let list = &self.transcript.list;
+        let old = &self.snapshot.messages;
+        let new = &next.messages;
+        let common = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+        if old.len() != new.len() {
+            list.splice(common..old.len(), new.len() - common);
+        } else if common < new.len() {
+            list.remeasure_items(common..new.len());
+        } else if self.snapshot.running() != next.running() && !new.is_empty() {
+            list.remeasure_items(new.len() - 1..new.len());
+        }
     }
 
     fn action(
@@ -202,13 +213,19 @@ impl SessionView {
             .small()
             .label(label.clone())
             .disabled(!self.connected || self.busy)
-            .on_click(cx.listener(move |view, _, _, cx| {
+            .on_click(cx.listener(move |view, _, window, cx| {
                 let action = command(view.snapshot.session_id.clone());
-                view.execute(label.clone(), action, cx);
+                view.execute(label.clone(), action, window, cx);
             }))
     }
 
-    fn execute(&mut self, label: SharedString, action: Session, cx: &mut Context<Self>) {
+    fn execute(
+        &mut self,
+        label: SharedString,
+        action: Session,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.connected || self.busy {
             return;
         }
@@ -216,16 +233,48 @@ impl SessionView {
         self.error = None;
         cx.notify();
         let dir = self.dir.clone();
-        let task = cx
-            .background_executor()
-            .spawn(async move { cli::call(Some(&dir), cli::Command::Session { action }) });
-        cx.spawn(async move |this, cx| {
+        let submitted = match &action {
+            Session::Send { message, .. } => Some((
+                message.text.clone().unwrap_or_default(),
+                message.attach.clone(),
+            )),
+            _ => None,
+        };
+        let task = cx.background_executor().spawn(async move {
+            let send_id = match &action {
+                Session::Send { id, .. } => Some(id.clone()),
+                _ => None,
+            };
+            let receipt = cli::call_connected(&dir, cli::Command::Session { action })?;
+            if let Some(id) = send_id {
+                anyhow::ensure!(
+                    receipt["session_id"] == id
+                        && receipt["message_id"]
+                            .as_str()
+                            .is_some_and(|id| Uuid::parse_str(id).is_ok()),
+                    "宿主未返回有效的消息回执"
+                );
+            }
+            Ok::<(), anyhow::Error>(())
+        });
+        cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
-            let _ = this.update(cx, |view, cx| {
+            let _ = this.update_in(cx, |view, window, cx| {
                 view.busy = false;
-                if view.connected
-                    && let Err(error) = result
+                if result.is_ok()
+                    && let (Some((sent, paths)), Some(input)) = (submitted, &view.composer)
                 {
+                    if view.attachments == paths {
+                        view.attachments.clear();
+                    }
+                    if input.read(cx).value().as_str() == sent {
+                        input.update(cx, |input, cx| input.set_value("", window, cx));
+                    }
+                    if window.is_window_active() && window.is_visible() {
+                        input.focus_handle(cx).focus(window, cx);
+                    }
+                }
+                if let Err(error) = result {
                     view.error = Some(format!("{label}失败：{error:#}"));
                 }
                 cx.notify();
@@ -237,15 +286,14 @@ impl SessionView {
     fn header(&self, window: &Window, surfaces: &Surfaces, cx: &Context<Self>) -> Div {
         let snapshot = &self.snapshot;
         let (status, color) = match snapshot.status.as_str() {
-            _ if !self.connected && self.error.is_some() => ("订阅已断开", surfaces.negative),
+            _ if self.watch_error.is_some() => ("订阅已断开", surfaces.negative),
             _ if !self.connected => ("正在订阅", surfaces.sub),
             "running" => ("运行中", cx.theme().ring),
             "awaiting_approval" => ("待审批", surfaces.warning),
             "awaiting_answer" => ("待回答", surfaces.warning),
             "connecting" => ("连接中", surfaces.sub),
             "queued" => ("排队中", cx.theme().ring),
-            "unread" => ("有结果", surfaces.positive),
-            "ready" => ("空闲", surfaces.sub),
+            "ready" | "unread" => ("空闲", surfaces.sub),
             "offline" => ("未连接", surfaces.sub),
             "failed" => ("出错", surfaces.negative),
             status => (status, surfaces.sub),
@@ -260,10 +308,11 @@ impl SessionView {
             .min_w_0()
             .gap_2()
             .pr_2()
-            .when(cfg!(target_os = "macos") && !window.is_fullscreen(), |d| {
-                d.pl(px(68.))
-            })
-            .child(brand_logo(cx))
+            .when(
+                self.composer.is_none() && cfg!(target_os = "macos") && !window.is_fullscreen(),
+                |d| d.pl(px(68.)),
+            )
+            .when(self.composer.is_none(), |d| d.child(brand_logo(cx)))
             .child(
                 div()
                     .min_w_0()
@@ -279,23 +328,58 @@ impl SessionView {
                     .text_color(color)
                     .child(div().size(px(6.)).rounded_full().bg(color))
                     .child(status.to_owned()),
-            );
+            )
+            .when(snapshot.unread, |d| {
+                d.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(surfaces.positive)
+                        .child("未读"),
+                )
+            });
         let actions = row()
             .id("session-actions")
             .occlude()
             .pr_2()
-            .when(!self.connected && self.error.is_some(), |d| {
+            .when(self.composer.is_some() && self.history.is_none(), |d| {
+                d.child(
+                    Button::new("open-history")
+                        .small()
+                        .label("搜索历史")
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.open_history(window, cx);
+                        })),
+                )
+            })
+            .when(self.watch_error.is_some(), |d| {
                 d.child(
                     Button::new("retry")
                         .small()
                         .label("重新连接")
                         .on_click(cx.listener(|view, _, window, cx| {
-                            if !view.connected && view.error.is_some() {
+                            if view.watch_error.is_some() {
                                 view.subscribe(window, cx);
                             }
                         })),
                 )
             })
+            .when(
+                self.read_error.is_some() && self.can_mark_read(window),
+                |d| {
+                    d.child(
+                        Button::new("retry-mark-read")
+                            .small()
+                            .label("重试标记已读")
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                if view.read_error.is_some() {
+                                    view.read_requested = false;
+                                    view.mark_read(window, cx);
+                                }
+                            })),
+                    )
+                },
+            )
             .when_some(
                 snapshot
                     .active_messages
@@ -314,61 +398,20 @@ impl SessionView {
                     ))
                 },
             );
+        if self.composer.is_some() {
+            return row()
+                .h(STRIP_HEIGHT)
+                .px_3()
+                .flex_shrink_0()
+                .child(title)
+                .child(actions);
+        }
         window_title_bar(
             AppTitleBar::new()
                 .controls_divider(true)
                 .child(title)
                 .child(actions),
         )
-    }
-
-    fn queue(&self, surfaces: &Surfaces, cx: &Context<Self>) -> Div {
-        let snapshot = &self.snapshot;
-        let header = row()
-            .justify_between()
-            .child(format!("待发 · {}", snapshot.queue.len()))
-            .when(!snapshot.running(), |d| {
-                d.child(
-                    self.action("resume", "恢复队列", |id| Session::Resume { id }, cx)
-                        .ghost(),
-                )
-            });
-        col()
-            .flex_shrink_0()
-            .px_4()
-            .py_2()
-            .gap_1()
-            .border_t_1()
-            .border_color(surfaces.line)
-            .child(header)
-            .children(snapshot.queue.iter().map(|item| {
-                let message = item.id;
-                let count = item.attachment_count;
-                let remove = self.action(
-                    message,
-                    "移除",
-                    move |id| Session::Dequeue { id, message },
-                    cx,
-                );
-                row()
-                    .gap_2()
-                    .flex_shrink_0()
-                    .items_start()
-                    .child(
-                        col()
-                            .flex_1()
-                            .min_w_0()
-                            .text_color(surfaces.soft)
-                            .when(item.notification, |d| {
-                                d.child(div().text_xs().child("协作结果"))
-                            })
-                            .when(count > 0, |d| {
-                                d.child(div().text_xs().child(format!("附件 × {count}")))
-                            })
-                            .child(item.text.clone()),
-                    )
-                    .child(remove.ghost())
-            }))
     }
 }
 
@@ -432,7 +475,7 @@ impl SessionView {
             cancel: matches!(answer, Answer::Cancel),
             values,
         };
-        self.execute("回答问题".into(), command, cx);
+        self.execute("回答问题".into(), command, window, cx);
     }
 
     fn approvals(&self, surfaces: &Surfaces, cx: &Context<Self>) -> Div {
@@ -497,42 +540,66 @@ impl SessionView {
 
 impl Render for SessionView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.read_requested && self.can_mark_read(window) {
+            cx.defer_in(window, |view, window, cx| view.mark_read(window, cx));
+        }
         let surfaces = Surfaces::for_mode(false, cx);
         let snapshot = &self.snapshot;
-        let error = self.error.as_ref().or(snapshot.error.as_ref());
-        let messages = col()
-            .id("messages")
-            .gap_4()
-            .p_4()
-            .when(snapshot.messages.is_empty() && self.connected, |d| {
-                d.child(hint("暂无消息", cx))
-            })
-            .children(snapshot.messages.iter().map(|message| {
+        let errors = [
+            ("session-error", self.error.as_ref()),
+            ("session-watch-error", self.watch_error.as_ref()),
+            ("session-read-error", self.read_error.as_ref()),
+            ("session-host-error", snapshot.error.as_ref()),
+        ];
+        let mut messages = acp_chat::transcript_area(ChatSurface::Main);
+        if snapshot.messages.is_empty() {
+            if self.connected {
+                messages = messages.justify_center().child(hint("暂无消息", cx));
+                if snapshot.status == "offline" && self.composer.is_some() {
+                    messages = messages.child(self.action(
+                        "load",
+                        "加载会话历史",
+                        |id| Session::Connect { id },
+                        cx,
+                    ));
+                }
+            }
+        } else {
+            let render_row = cx.processor(|view, index: usize, _, cx| {
+                let snapshot = &view.snapshot;
+                let message = &snapshot.messages[index];
                 let user = message.role == "user";
-                let role = if user { "你" } else { "助手" };
-                let label = if message.truncated {
-                    format!("{role} · 仅显示末尾")
-                } else {
-                    role.to_owned()
-                };
-                col()
-                    .flex_shrink_0()
-                    .gap_1()
-                    .min_w_0()
-                    .when(user, |d| d.bg(surfaces.bubble).rounded_lg().px_3().py_2())
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if user { cx.theme().ring } else { surfaces.sub })
-                            .child(label),
-                    )
-                    .child(
-                        div()
-                            .line_height(relative(1.55))
-                            .child(message.text.clone()),
-                    )
-            }));
+                let last = index + 1 == snapshot.messages.len();
+                acp_chat::chat_column()
+                    .pt_2()
+                    .when(last, |d| d.pb_3())
+                    .when(message.truncated, |d| d.child(hint("仅显示消息末尾", cx)))
+                    .child(view.transcript.subscribed_message(
+                        index,
+                        &message.text,
+                        user,
+                        !user && last && snapshot.running(),
+                        &Surfaces::for_mode(false, cx),
+                        cx,
+                    ))
+                    .into_any_element()
+            });
+            let sidebar = if self.composer.is_some() {
+                LEFT_SIDEBAR_WIDTH + 3. * PANEL_GAP + 2.
+            } else {
+                0.
+            };
+            let width =
+                transcript_width_for_center(f32::from(window.viewport_size().width) - sidebar);
+            messages = acp_chat::transcript_list(
+                messages,
+                &self.transcript.list,
+                width,
+                render_row,
+                |_| {},
+                cx,
+            );
+        }
         let notices = col()
             .id("session-notices")
             .when(!snapshot.approvals.is_empty(), |d| {
@@ -558,33 +625,36 @@ impl Render for SessionView {
             .when(!snapshot.queue.is_empty(), |d| {
                 d.child(self.queue(&surfaces, cx))
             });
-        col()
+        acp_chat::chat_surface()
             .size_full()
-            .bg(surfaces.sidebar)
+            .when(self.composer.is_none(), |d| d.bg(surfaces.sidebar))
             .font_family(cx.theme().font_family.clone())
             .text_sm()
             .text_color(cx.theme().foreground)
             .child(self.header(window, &surfaces, cx))
-            .when_some(error, |d, error| {
-                let banner = div()
-                    .id("session-error")
-                    .px_4()
-                    .py_2()
-                    .text_color(surfaces.negative)
-                    .child(error.clone());
+            .when_some(self.history.as_ref(), |d, history| {
+                d.child(history.panel(window, &surfaces, cx))
+            })
+            .when(errors.iter().any(|(_, error)| error.is_some()), |d| {
+                let banner = div().id("session-error-scroll").px_4().py_2().children(
+                    errors
+                        .into_iter()
+                        .filter_map(|(id, error)| error.map(|error| error_message(id, error, cx))),
+                );
                 d.child(VerticalScroll::new(banner).scrollbar().max_h(px(75.)))
             })
             .child(
-                VerticalScroll::new(messages)
-                    .track_scroll(&self.scroll)
-                    .scrollbar()
-                    .flex_1()
-                    .bg(surfaces.content),
+                messages
+                    .overflow_hidden()
+                    .when(self.composer.is_none(), |d| d.bg(surfaces.content)),
             )
             .child(
                 VerticalScroll::new(notices)
                     .scrollbar()
                     .max_h(window.viewport_size().height * 0.45),
             )
+            .when_some(self.composer.as_ref(), |d, input| {
+                d.child(self.composer_panel(input, &surfaces, window, cx))
+            })
     }
 }

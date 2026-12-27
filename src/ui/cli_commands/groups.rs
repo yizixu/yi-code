@@ -145,8 +145,13 @@ impl Workspace {
                     host: None,
                     members: Vec::new(),
                 };
-                let (member, conversation) =
-                    self.new_cli_group_member(&group, agent, bot, member)?;
+                let (member, conversation) = crate::group_history::new_member(
+                    &self.view.library,
+                    &group,
+                    agent,
+                    bot,
+                    member.as_deref(),
+                )?;
                 if host {
                     group.host = Some(member.slug.clone());
                 }
@@ -236,8 +241,13 @@ impl Workspace {
                 ..
             } => {
                 self.ensure_can_create_group_member(sender, "添加群成员")?;
-                let (member, conversation) =
-                    self.new_cli_group_member(group, agent, bot, member)?;
+                let (member, conversation) = crate::group_history::new_member(
+                    &self.view.library,
+                    group,
+                    agent,
+                    bot,
+                    member.as_deref(),
+                )?;
                 let mut group = group.clone();
                 if host {
                     group.host = Some(member.slug.clone());
@@ -398,9 +408,21 @@ impl Workspace {
                 member_slug,
                 request,
                 option,
+                confirm,
                 ..
             } => {
                 require_terminal_user(sender, "群成员审批")?;
+                if confirm {
+                    let action = cli::Session::Approve {
+                        id: member_slug.clone(),
+                        request,
+                        option,
+                        confirm,
+                    };
+                    let receipt = self.chats.cli_respond(&member_slug, sender, action)?;
+                    self.drive_notifications(w, cx);
+                    return Ok(Outcome::Now(receipt));
+                }
                 Ok(Outcome::Now(self.request_cli_approval(
                     &member_slug,
                     request,
@@ -411,45 +433,6 @@ impl Workspace {
             }
             M::Show { .. } => unreachable!(),
         }
-    }
-
-    fn new_cli_group_member(
-        &self,
-        group: &Group,
-        agent: Option<cli::ProviderName>,
-        bot: Option<Uuid>,
-        name: Option<String>,
-    ) -> Result<(GroupMember, Conversation)> {
-        let (agent, default_name) = match (agent, bot) {
-            (Some(agent), None) => {
-                let agent = Agent::from(agent);
-                (agent, agent.name())
-            }
-            (None, Some(id)) => {
-                let bot = self.view.library.global_bot(id).context("找不到指定 Bot")?;
-                (bot.agent, bot.name.as_str())
-            }
-            _ => anyhow::bail!("请指定 --agent 或 --bot，且只能选择其一"),
-        };
-        let name = match name {
-            Some(name) => GroupMember::validate_name(&name)?.to_owned(),
-            None => {
-                let taken: HashSet<_> = group
-                    .members
-                    .iter()
-                    .map(|member| member.name.to_lowercase())
-                    .collect();
-                GroupMember::default_name(default_name, agent, taken)
-            }
-        };
-        let slug = GroupMember::new_slug();
-        let conversation = Conversation::group_member(
-            slug.clone(),
-            format!("{} · {name}", group.name),
-            agent,
-            bot,
-        );
-        Ok((GroupMember { slug, name }, conversation))
     }
 
     fn save_cli_group(

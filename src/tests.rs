@@ -36,7 +36,7 @@ fn bot_config_and_runs_persist_globally_across_workspaces() -> Result<()> {
     let other;
     {
         let mut store = Store::open(data.clone())?;
-        store.add(&project)?;
+        store.add_with_name(&project, None)?;
         let p = store.library.selected.unwrap();
         store.create_workspace(p, "审查".into(), Checkout::Project)?;
         workspace_id = store.library.workspace().unwrap().id.clone();
@@ -155,7 +155,7 @@ fn global_bot_persists_and_attaches_bot_id_to_runs() -> Result<()> {
         // Assigning/unassigning a global Bot on a draft session before first message
         let project = temp.path().join("repo");
         std::fs::create_dir_all(&project)?;
-        store.add(&project)?;
+        store.add_with_name(&project, None)?;
         let p = store.library.selected.unwrap();
         store.create_workspace(p, "主目录".into(), Checkout::Project)?;
         store.new_session(p, 0, Agent::AntigravityChat)?;
@@ -310,10 +310,10 @@ fn plain_project_requires_workspace_and_restores_selected_tabs() -> Result<()> {
     fs::create_dir(&folder)?;
     fs::write(folder.join("note.txt"), "hello")?;
     let mut store = Store::open(data.clone())?;
-    assert!(store.add(&folder.join("missing")).is_err());
-    assert!(store.add(&folder.join("note.txt")).is_err());
-    store.add(&folder)?;
-    store.add(&folder.join("."))?;
+    assert!(store.add_with_name(&folder.join("missing"), None).is_err());
+    assert!(store.add_with_name(&folder.join("note.txt"), None).is_err());
+    store.add_with_name(&folder, None)?;
+    store.add_with_name(&folder.join("."), None)?;
     assert_eq!(store.library.projects.len(), 2);
     let project = store.library.selected.unwrap();
     assert!(store.new_session(project, 0, Agent::CodexChat).is_err());
@@ -365,7 +365,7 @@ fn workspace_edits_preserve_identity_and_deletion_keeps_selection_valid() -> Res
     fs::create_dir(&folder)?;
     fs::write(folder.join("keep.txt"), "keep")?;
     let mut store = Store::open(data.clone())?;
-    store.add(&folder)?;
+    store.add_with_name(&folder, None)?;
     let p = store.library.selected.unwrap();
     for name in ["一", "二", "三"] {
         store.create_workspace(p, name.into(), Checkout::Project)?;
@@ -490,7 +490,7 @@ fn git_project_supports_workspace_worktree_bindings() -> Result<()> {
             .any(|w| w.dir == linked.canonicalize().unwrap() && w.branch == "yi/existing")
     );
     let mut store = Store::open(temp.path().join("data"))?;
-    store.add(&repo)?;
+    store.add_with_name(&repo, None)?;
     let p = store.library.selected.unwrap();
     store.create_workspace(p, "主目录".into(), Checkout::Project)?;
     assert_eq!(
@@ -867,7 +867,7 @@ fn removing_conversations_preserves_the_workspace_directory() -> Result<()> {
     let folder = root.join("project");
     fs::create_dir(&folder)?;
     let mut store = Store::open(root.join("data"))?;
-    store.add(&folder)?;
+    store.add_with_name(&folder, None)?;
     let p = store.library.selected.unwrap();
     store.create_workspace(p, "临时工作区".into(), Checkout::Project)?;
     let slug = new_named_session(&mut store, p, 0, "临时会话")?;
@@ -963,7 +963,7 @@ fn closing_active_tab_skips_unread_sessions_and_preserves_workspace_last_session
     let project_dir = temp.path().join("demo");
     fs::create_dir(&project_dir)?;
     let mut store = Store::open(temp.path().join("data"))?;
-    store.add(&project_dir)?;
+    store.add_with_name(&project_dir, None)?;
     let p = store.library.selected.unwrap();
     store.create_workspace(p, "界面优化".into(), Checkout::Project)?;
     let read_a = new_named_session(&mut store, p, 0, "会话间通信")?;
@@ -996,7 +996,7 @@ fn batch_closing_tabs_supports_close_others_and_close_all() -> Result<()> {
     let project_dir = temp.path().join("demo");
     fs::create_dir(&project_dir)?;
     let mut store = Store::open(temp.path().join("data"))?;
-    store.add(&project_dir)?;
+    store.add_with_name(&project_dir, None)?;
     let p = store.library.selected.unwrap();
     store.create_workspace(p, "批量关闭".into(), Checkout::Project)?;
     let a = new_named_session(&mut store, p, 0, "会话 A")?;
@@ -1188,7 +1188,7 @@ fn renames_sessions_and_persists_name() -> Result<()> {
     let project = temp.path().join("proj");
     fs::create_dir(&project)?;
     let mut store = Store::open(data.clone())?;
-    store.add(&project)?;
+    store.add_with_name(&project, None)?;
     let p = store.library.selected.unwrap();
     store.create_workspace(p, "默认".into(), Checkout::Project)?;
     let slug = new_named_session(&mut store, p, 0, "旧标题")?;
@@ -1275,7 +1275,7 @@ fn batch_archive_and_delete_sessions_preserve_open_selection() -> Result<()> {
     let project = temp.path().join("proj");
     fs::create_dir(&project)?;
     let mut store = Store::open(data)?;
-    store.add(&project)?;
+    store.add_with_name(&project, None)?;
     let p = store.library.selected.unwrap();
     store.create_workspace(p, "默认".into(), Checkout::Project)?;
 
@@ -1322,7 +1322,7 @@ fn project_custom_name_and_rename_persist() -> Result<()> {
     assert_eq!(store.library.projects[a_idx].name(), "核心服务");
 
     // Re-adding without a name keeps the existing custom name.
-    store.add(&project_a)?;
+    store.add_with_name(&project_a, None)?;
     assert_eq!(store.library.projects[a_idx].name(), "核心服务");
 
     // Adding with blank name falls back to the directory name.
@@ -1357,9 +1357,9 @@ fn reorder_projects_workspaces_sessions_and_bots_persist() -> Result<()> {
     fs::create_dir(&p3)?;
 
     let mut store = Store::open(data.clone())?;
-    store.add(&p1)?;
-    store.add(&p2)?;
-    store.add(&p3)?;
+    store.add_with_name(&p1, None)?;
+    store.add_with_name(&p2, None)?;
+    store.add_with_name(&p3, None)?;
     // projects[0] is scratch; selected is 3 (proj-three)
     assert_eq!(store.library.selected, Some(3));
     assert!(store.reorder_project(0, 1).is_err());
@@ -1503,7 +1503,7 @@ fn backend_lists_and_checks_out_remote_branch() -> Result<()> {
     git_cmd(&local, &["remote", "set-head", "origin", "-a"])?;
 
     let mut store = Store::open(data)?;
-    store.add(&local)?;
+    store.add_with_name(&local, None)?;
     let p = store.library.selected.unwrap();
     store.create_workspace(p, "默认".into(), Checkout::Project)?;
     let wid = store.library.workspace().unwrap().id.clone();
@@ -1565,7 +1565,7 @@ fn backend_cleans_merged_worktree_and_skips_dirty_or_primary() -> Result<()> {
     git_cmd(&repo, &["commit", "-m", "initial"])?;
 
     let mut store = Store::open(data)?;
-    store.add(&repo)?;
+    store.add_with_name(&repo, None)?;
     let p = store.library.selected.unwrap();
     store.create_workspace(p, "主目录".into(), Checkout::Project)?;
     store.create_workspace(p, "特性树".into(), Checkout::NewWorktree)?;
@@ -1667,7 +1667,7 @@ fn backend_undo_commit_restores_message_and_blocks_after_push() -> Result<()> {
     git_cmd(&local, &["push", "-u", "origin", "main"])?;
 
     let mut store = Store::open(data)?;
-    store.add(&local)?;
+    store.add_with_name(&local, None)?;
     let p = store.library.selected.unwrap();
     store.create_workspace(p, "主目录".into(), Checkout::Project)?;
     let wid = store.library.projects[p].workspaces[0].id.clone();
@@ -1737,7 +1737,7 @@ fn switching_workspaces_in_same_directory_preserves_git_state_and_persists_selec
     git_cmd(&repo, &["commit", "-q", "-m", "initial"])?;
 
     let mut store = Store::open(data.clone())?;
-    store.add(&repo)?;
+    store.add_with_name(&repo, None)?;
     let p = store.library.selected.unwrap();
     store.create_workspace(p, "111".into(), Checkout::Project)?;
     store.create_workspace(p, "开发".into(), Checkout::Project)?;
@@ -1793,7 +1793,7 @@ fn load_git_snapshot_and_file_diff_validate_worktrees_and_populate_state() -> Re
     git_cmd(&repo, &["commit", "-q", "-m", "initial"])?;
 
     let mut store = Store::open(data)?;
-    store.add(&repo)?;
+    store.add_with_name(&repo, None)?;
     let p = store.library.selected.unwrap();
     store.create_workspace(p, "主目录".into(), Checkout::Project)?;
     store.create_workspace(p, "隔离".into(), Checkout::NewWorktree)?;

@@ -988,7 +988,7 @@ mod tests {
         let unavailable = root.path().join("no-backend");
         std::fs::write(&unavailable, []).unwrap();
         let mut store = Store::open(root.path().join("library")).unwrap();
-        store.add(root.path()).unwrap();
+        store.add_with_name(root.path(), None).unwrap();
         store
             .create_workspace(1, "移动端".into(), Checkout::Project)
             .unwrap();
@@ -1132,7 +1132,7 @@ mod tests {
         let unavailable = root.path().join("no-backend");
         std::fs::write(&unavailable, []).unwrap();
         let mut store = Store::open(root.path().join("library")).unwrap();
-        store.add(root.path()).unwrap();
+        store.add_with_name(root.path(), None).unwrap();
         store
             .create_workspace(1, "主工作区".into(), Checkout::Project)
             .unwrap();

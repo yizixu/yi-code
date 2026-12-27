@@ -163,6 +163,7 @@ impl ScheduleStore {
         queues: &mut MessageQueues,
         configured: Option<&str>,
     ) -> Result<Action> {
+        ensure!(self.unwritten_run.is_none(), "定时任务已有待保存的执行结果");
         let run = self.pending().context("没有待执行的定时任务")?;
         if let Some(slug) = queues.scheduled_target(run.id) {
             return Ok(Action::Recorded(slug.to_owned()));

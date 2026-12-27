@@ -18,7 +18,7 @@ Windows x64 本地开发工作台，使用 Rust 2024 和 GPUI/gpui-kit。每个�
 
 ## 命令行控制
 
-先启动 `yi-code.exe`。同目录的 `yi.exe` 通过本机 Windows 命名管道连接正在运行的应用，命令和窗口共享同一份工作区及会话状态。若应用使用了自定义数据目录，可以传入 `--data-dir` 或设置 `YI_CODE_DATA_DIR`。直接执行 `yi.exe --help` 可查看所有命令，`--json` 输出结构化回执。
+先启动桌面工作台或运行 `yi serve`。在 Windows 上，`yi.exe` 通过本机命名管道连接同一数据目录的宿主。若应用使用了自定义数据目录，可以传入 `--data-dir` 或设置 `YI_CODE_DATA_DIR`。直接执行 `yi.exe --help` 可查看所有命令，`--json` 输出结构化回执。
 
 ```powershell
 .\yi.exe workspace list --json
@@ -46,11 +46,11 @@ $botId = (.\yi.exe bot save --name '摘要' --agent codex --text '整理项目�
 
 后台协助会话在最后一轮成功且队列清空后自动归档。正在查看时会等你切走，有草稿、待审批、待回答或本轮失败、取消时会保留会话。界面、普通终端和 `--activate` 创建的会话均由你手动归档。执行 `yi session archive <ID1> [ID2 ...]` 可一次归档多个会话。回执 `archived` 列出实际归档的会话 ID，`skipped` 逐项给出跳过的 `id` 和 `reason`，包括运行中、有待办、重复或找不到的会话。
 
-自动或手动归档有结果的协助会话时，工作台会保留 `helper_for`，把消息回执和最近 100 条文本消息保存到 `data\library\helper-results`。自动保存失败后会延时重试。重启后仍可使用原 ID 执行 `session wait` 和 `session read`。使用 `session restore <ID>` 恢复后，该会话转为普通会话。恢复或删除时会清理这份协助结果。
+自动或手动归档有结果的协助会话时，工作台会保留 `helper_for`，把消息回执和最近 100 条文本消息保存到 `data\library\helper-results`。自动保存失败后会延时重试。重启后仍可使用原 ID 执行 `session wait` 和 `session read`。使用 `session restore <ID>` 恢复后，该会话转为普通会话。恢复或删除时会清理这份协助结果。若恢复已成功但清理失败，恢复回执会同时返回 `applied: true` 和 `warning`。
 
-`session wait` 等待指定消息所在的一轮回复，默认最多等待 300 秒。`--timeout 0` 只查询一次。完成时返回 `state: "completed"` 和按顺序排列的 `replies`，回复总长超过 25,000 个字符时标记 `truncated`。失败或取消分别返回 `failed` 或 `cancelled`，也会附上本轮已生成的回复。消息进入审批或回答环节时立即返回 `awaiting_approval` 或 `awaiting_answer`，处理后可用同一 ID 继续等待。到达等待时限时会返回最近的状态和 `timed_out: true`，目标会话照常执行。显式插话的回执含 `steered: true`，返回的是共享轮次的回复。重启后可用原来的消息 ID 查询关窗时正在执行的轮次和待发队列。
+`session wait` 等待指定消息所在的一轮回复，默认最多等待 300 秒。`--timeout 0` 只查询一次。完成时返回 `state: "completed"` 和按顺序排列的 `replies`，回复总长超过 25,000 个字符时标记 `truncated`。失败或取消分别返回 `failed` 或 `cancelled`，也会附上本轮已生成的回复。消息进入审批或回答环节时立即返回 `awaiting_approval` 或 `awaiting_answer`，处理后可用同一 ID 继续等待。到达等待时限时会返回最近的状态和 `timed_out: true`，目标会话照常执行。显式插话的回执含 `steered: true`，插话成功时共享原轮回复，运行时拒绝时该消息单独返回 `failed`。重启后可用原来的消息 ID 查询关窗时正在执行的轮次和待发队列。
 
-`session new --text` 返回首条消息的 `message_id` 和 `state`，可直接用于 `session wait`。`--wait` 等待会话连接与配置完成。`--agent` 可选 `codex`、`antigravity`、`opencode` 或 `codebuddy`。`catalog` 返回工作区、供应商和全局 Bot 总数 `global_bot_count`。`bot list`、`bot show`、`bot save`、`bot delete` 操作全局配置，`bot run` 的第一个参数指定运行工作区。
+`session new --text` 返回首条消息的 `message_id` 和 `state`，可直接用于 `session wait`。`--wait` 等待会话连接与配置完成。`--agent` 可选 `codex`、`antigravity`、`opencode`、`codebuddy` 或 `pi`。`catalog` 返回工作区、供应商和全局 Bot 总数 `global_bot_count`。`bot list`、`bot show`、`bot save`、`bot delete` 操作全局配置，`bot run` 的第一个参数指定运行工作区。
 
 在托管会话的 PowerShell 中通过 `& $env:YI_CODE_CLI --help` 查看命令，通过 `& $env:YI_CODE_CLI whoami --json` 查看当前会话及工作区 ID。从会话发出的交接消息会附上来源会话。待审批操作由用户确认。普通终端可管理供应商、设置新会话默认权限、删除记录和确认 Git 提交。
 
@@ -83,13 +83,20 @@ MCP 单条派发可调用 `yi_session_send` 并传入 `{"id":"目标会话ID","t
 
 ## 无窗口运行会话与定时任务
 
-启动 `yi-code.exe --headless` 后，Tokio 直接处理本机命令和 Worker 事件。宿主独占指定的数据目录，首次运行可直接创建项目和工作区。使用同一目录启动完整工作台时，宿主交出运行中和空闲的会话并退出。单独运行时宿主常驻。
+`yi serve` 使用 Tokio 处理本机命令和 Worker 事件。Windows 上只需部署 `yi.exe`，会话、定时任务、CLI 和 MCP 都由这个程序提供。宿主独占指定的数据目录，首次运行可直接创建项目和工作区。直接启动完整工作台时，同一目录的宿主交出运行中和空闲的会话并退出。要让引擎持续运行，请用 `yi-code --connect` 打开主聊天区。
 
-在包含 `yi.exe` 和 `yi-code.exe` 的目录中执行以下命令。示例使用内置的 `scratch` 工作区和已登录的 Codex。
+从源码单独构建引擎时，在仓库根目录运行以下命令。`yi-engine` 的依赖树独立于 GPUI 和桌面渲染库。
+
+```powershell
+cargo build --locked --release -p yi-engine --bin yi
+cargo tree --locked -p yi-engine
+```
+
+在 `yi.exe` 所在目录执行以下示例。示例使用内置的 `scratch` 工作区和已登录的 Codex。
 
 ```powershell
 $env:YI_CODE_DATA_DIR = Join-Path $env:LOCALAPPDATA 'yi-code-headless'
-$process = Start-Process .\yi-code.exe -ArgumentList '--headless' -PassThru
+$process = Start-Process .\yi.exe -ArgumentList 'serve' -WindowStyle Hidden -PassThru
 $deadline = (Get-Date).AddSeconds(15)
 do {
     if ($process.HasExited -or (Get-Date) -gt $deadline) { throw '无窗口宿主启动失败' }
@@ -100,21 +107,34 @@ $first = (.\yi.exe session new scratch --agent codex --text '回复收到' --jso
 .\yi.exe session wait $first.session_id $first.message_id --timeout 120 --json
 $next = (.\yi.exe session send $first.session_id --text '上一条消息是什么' --json | ConvertFrom-Json).result
 .\yi.exe session wait $next.session_id $next.message_id --timeout 120 --json
-Start-Process .\yi-code.exe
 ```
 
 其他前端可调用 `yi --json`，通过 `session_id` 和 `message_id` 查询消息进度，通过 `group_id` 和 `round_id` 查询群聊轮次。托管 MCP 和 CLI 共用会话、协助回传、批次汇总、Bot、记忆、群聊和定时任务。协助会话自动归档后仍可用原 ID 执行 `session wait` 和 `session read`。普通会话的审批和提问可在工作台、独立窗口或普通终端中处理。
 
-`--headless` 和按需唤醒的 `--cli-host` 均在 GPUI 初始化前进入同一服务循环。当前可执行文件仍链接 GPUI。需要持续按时触发任务时，保持桌面或 `--headless` 宿主运行。
+桌面退出后，CLI 可以按需唤醒引擎接回后台会话。需要按时触发定时任务时，请保持桌面或 `yi serve` 运行。使用同一数据目录的桌面接管后，可在原终端通过 `yi status --json` 查看 `background` 变为 `false`。
 
 ### 在多个前端查看同一会话
 
 右键会话标签或打开协作会话的更多操作，选择 **在独立窗口查看**。独立窗口通过本地 IPC 订阅当前宿主，可查看流式回复、确认或拒绝审批、填写或跳过表单、取消当前轮、移除待发消息或恢复队列。关闭独立窗口后，宿主继续执行当前轮并处理队列。
 
-两个入口都可连接同一数据目录中正在运行的完整工作台或无窗口宿主。使用 `session list` 返回的会话 ID。离线会话可先执行 `session connect` 加载历史。
+用 `yi-code --connect` 打开主聊天区，默认选中最近活跃的会话。也可以指定 `yi session list` 返回的会话 ID。侧栏按工作区显示未归档会话，最近活动的排在前面。点击 **刷新** 更新工作区、智能体和会话列表。
+
+- **工作区** 打开侧栏顶部的工作区菜单，选择目录添加项目，在已有项目下创建工作区，或重命名当前工作区。工作区提交成功后从宿主重新读取列表。
+- **未读与重连** 前台窗口每 5 秒刷新侧栏，当前会话可见时自动标记已读。宿主切换时客户端按 1、2、4、8 秒的间隔重连，随后每 8 秒重试。重连后重新读取配置和当前快照。
+- **新建会话** 在侧栏顶部选择项目和工作区。首次使用可直接在“对话”工作区新建。只有一个可用智能体时直接创建，有多个时从菜单选择。创建后客户端自动订阅新会话。
+- **归档与恢复** 点击选中会话右侧的归档图标，归档后自动选中当前工作区最近活跃的另一条会话。点击 **已归档** 查看当前工作区的归档列表，点击 **恢复** 会打开原会话。审批、排队等状态阻止归档时，侧栏显示原因。
+- **跨端草稿** 当前窗口有文字草稿或附件时，先发送或清空再归档。其他前端归档了正在编辑的会话时，点击 **刷新** 会将文字和附件路径暂存在本窗口。恢复并选中原会话后可以继续编辑。
+- **模型、思考强度和速度** 在输入框下方显示智能体提供的选项。会话空闲时可切换。其他前端或 CLI 改动后，菜单会自动更新。切换失败时显示错误和实际生效的选项。
+- **添加附件** 可多选文件和图片，单独发送或配上正文。切换工作区或会话时，窗口按会话分别保存文字和附件路径。发送时读取源文件，失败后可移除附件或恢复文件再重试。关窗后丢弃未发送的草稿。
+- **搜索历史** 输入关键词后按回车或点击 **搜索**，查看当前会话最近 20 条匹配的消息片段。搜索范围覆盖宿主可读取的历史，包括已移出实时快照的消息。离线会话可点击 **加载会话历史**。
+
+主聊天区也支持查看流式回复、审批、回答问题、取消当前轮和管理队列。普通待发消息可 **移到队首**。智能体支持插话且当前轮允许时，点击 **插入当前轮** 即可把选中消息发给正在回复的智能体。轮次已切换或提交失败时，消息仍在队列中。若智能体收到请求后拒绝插话，界面显示“插话未确认”，原轮继续，系统不会自动重发这条消息。
+
+主聊天区、独立窗口和 `session watch` 都连接同一数据目录中正在运行的宿主。使用自定义目录时，在启动桌面客户端的终端中设置 `$env:YI_CODE_DATA_DIR`。关闭客户端后，`yi serve` 继续处理会话和队列。
 
 ```powershell
 $id = 'chat-实际会话ID'
+Start-Process .\yi-code.exe -ArgumentList '--connect', $id
 Start-Process .\yi-code.exe -ArgumentList '--watch-session', $id
 .\yi.exe session watch $id --json
 ```
@@ -122,9 +142,36 @@ Start-Process .\yi-code.exe -ArgumentList '--watch-session', $id
 其他前端可逐行解析标准输出的 UTF-8 JSON。首行立即返回当前快照，后续每次用 `result` 替换旧快照。宿主按 50 毫秒合并更新，慢客户端收到最新状态。`ok` 为 `false` 时读取 `error`。宿主退出或交接后，连接会断开，可在新宿主就绪后重新订阅。
 
 - `session_id`、`name`、`agent`、`status` 和 `error` 描述会话。`active_messages` 是当前轮的消息 ID 列表。使用 `yi session cancel <会话ID> --message <消息ID>` 可避免误取消已经开始的下一轮。
+- `config_revision` 标识当前模型、思考强度和速度的选项与取值。首次订阅、重新连接或版本变化时，若版本为零就清空选项，否则从 `yi session show <会话ID> --json` 的 `result.config` 读取。
+- 按 `category` 区分 `model`、`thought_level` 和 `speed`，按 `current` 匹配 `options` 中的 `value` 并显示 `label`。仅在 `configurable` 为真时允许提交 `yi session config <会话ID> <key>=<value>`。
 - `messages` 包含最近 20 条已加载的用户与助手消息。每条保留末尾最多 24 KiB 的完整 UTF-8 字符，`truncated` 表示前文已截去。
 - `approvals` 提供审批请求 ID、工具调用和选项。`queue` 按待发顺序提供消息 ID、文本预览、通知标记和附件数。完整队列可用 `session queue` 读取。
+- 用 `yi session move-to-front <会话ID> <消息ID>` 移到队首。仅在 `can_steer` 为真时显示插话操作。用同一快照中的 `queue` 消息 ID 和 `active_turn_id` 调用 `yi session steer <会话ID> <消息ID> --turn <首条消息ID>`。宿主在出队前核对轮次。`accepted` 表示宿主已提交请求，最终结果用原消息 ID 查询 `session wait`。
 - `questions` 按提问顺序提供 `id`、`source`、`message` 和 `fields`。每个字段有标识、标签、说明、必填标记和类型。标为 `secret` 的文本及自定义选项会清空默认值。连接中的客户端可在 `session show` 读取相同的审批和提问列表。
+
+### 独立客户端和宿主能力
+
+先启动 `yi serve`。其他本地前端可调用 `yi --json`，或在 Rust 中使用 `yi_engine::cli::call_connected` 和 `watch_connected`。外部客户端使用自己的数据目录参数连接宿主，宿主统一写入会话、工作区和队列。以下示例在仓库根目录运行，使用与宿主相同的 `$dataDir` 和已有会话 ID。
+
+```powershell
+$catalog = (.\target\release\yi.exe --data-dir $dataDir --json catalog | ConvertFrom-Json).result
+$catalog.capabilities
+python -B scripts/session-client.py --yi .\target\release\yi.exe --data-dir $dataDir $id
+```
+
+[Python 客户端](scripts/session-client.py)只使用标准库。它在断线后重新订阅，跳过相同快照，按 Ctrl+C 退出。用 `session list`、`session show` 或 `session watch` 读取 `unread`、`can_steer` 和 `active_turn_id`。当前会话展示给用户后可调用 `session mark-read <会话ID>`，其他订阅者会收到更新。
+
+| 操作 | 独立宿主接口 |
+| --- | --- |
+| 项目、工作区 | `project list/add` 和 `workspace list/show/create/select/edit/delete`。删除要加 `--confirm` |
+| Git 与脚本 | `git status/diff/stage/unstage/review/commit`，`script list/show/add/update/delete` |
+| 群成员审批 | 先通过 `group member show` 查看请求。终端用户核对后用 `group member approve <群ID> <成员> <请求ID> <选项ID> --confirm` |
+| 供应商 | `provider list` 查询本地安装和版本。用 `provider models` 查询已连接会话的选项，`--refresh` 可重新探测 Codex。终端用户可执行 `provider enable/disable` |
+| 会话默认值 | `settings get` 返回 `chat_defaults`，`settings set` 支持 `default_models`、`default_thought_level`、`default_full_access`。默认权限由终端用户设置 |
+
+`catalog.capabilities` 中的 `session_open`、`terminal`、`provider_manage`、`appearance_settings` 随当前宿主变化。打开窗口、运行终端脚本、安装或登录供应商、调整外观需要桌面宿主。接管后重新读取目录。
+
+命令失败时，CLI 的 JSON 和 MCP 工具错误提供 `code` 与 `error`。遇到 `stale_turn` 或 `conflict` 重新读取会话和队列。遇到 `history_not_loaded` 先连接会话，`history_loading` 等待历史回放。遇到 `session_not_found` 或 `workspace_not_found` 刷新列表。权限、宿主能力及供应商错误分别为 `forbidden`、`unsupported` 和 `provider_unavailable`。连接中断或超时后先查回执，再决定是否重新提交。已生效操作可能附带 `warning`，应展示警告并刷新状态。
 
 ### 从本地前端发送附件、处理请求和搜索历史
 
@@ -152,7 +199,7 @@ Start-Process .\yi-code.exe -ArgumentList '--watch-session', $id
 
 关闭窗口后，普通会话、Bot 和群聊成员已开始的轮次由独立进程继续执行。下次启动时使用同一个数据目录，工作台会自动接回这些会话，包括已生成的内容、工具调用、待审批操作和提问。修改界面时可以关窗、重新构建 `yi-code.exe` 和 `yi.exe`，然后启动新版本。
 
-关窗后，只要该数据目录中还有后台会话，执行 `yi status`、`session`、`group`、`bot`、`memory`、`schedule` 或 `catalog` 命令就会按需启动后台控制器。将 `yi.exe` 和 `yi-code.exe` 放在同一目录，使用原来的 `YI_CODE_DATA_DIR` 或 `--data-dir`。`status` 的 `background` 为 `true` 表示由后台控制器响应。可以继续查询、发消息、管理队列、等待结果和取消任务。打开界面后，工作台自动接管。全部会话空闲且最近 60 秒没有 CLI 调用时，控制器会退出。
+关窗后，只要该数据目录中还有后台会话，执行 `yi status`、`session`、`group`、`bot`、`memory`、`schedule` 或 `catalog` 命令就会按需启动后台控制器。`yi.exe` 会使用原来的 `YI_CODE_DATA_DIR` 或 `--data-dir` 接回会话。`status` 的 `background` 为 `true` 表示由后台控制器响应。可以继续查询、发消息、管理队列、等待结果和取消任务。直接启动完整工作台后，工作台自动接管。全部会话空闲且最近 60 秒没有 CLI 调用时，控制器会退出。
 
 关窗时已经开始的轮次会继续运行。待发队列和群聊后续轮次在后台控制器或界面接回后继续调度。打开面板、切换界面、`--activate` 和群成员审批需要打开工作台窗口。强制结束后台进程、注销或重启系统会中断后台会话。
 
@@ -279,7 +326,7 @@ $groupId = (.\yi.exe group create $workspaceId --name '复核组' --agent codex 
 | `group host <群ID> <成员>`、`group host <群ID> --clear` | 更换主持人或恢复默认发给全员 |
 | `group member show <群ID> <成员>`、`group member open <群ID> <成员>` | 查询成员状态、已加载的模型选项和待审批请求，或在界面打开该成员会话 |
 | `group member config <群ID> <成员> --model <模型> --effort <思考程度>` | 自动连接成员并修改运行时选项，也支持 `--speed`、`--permission` 和 `--config KEY=VALUE` |
-| `group member approve <群ID> <成员> <请求ID> <选项ID>` | 在工作台窗口请求用户确认审批选项 |
+| `group member approve <群ID> <成员> <请求ID> <选项ID>` | 在工作台窗口请求用户确认审批选项，或由终端用户加 `--confirm` 提交 |
 | `group mentions [群ID]`、`group mentions <群ID> --clear` | 列出有未读 `@我` 的群，查询指定群的标记或将该群标记已读 |
 | `group draft <群ID>` | 读取草稿，加 `--text '正文'` 保存或加 `--clear` 清空。正在打开的群聊会同步更新输入框 |
 
@@ -361,15 +408,15 @@ cargo test --locked -p yi-session
 
 Rust 宿主通过 `Session::connected` 为每个 Worker 建立一个会话，将返回的命令接收端和交接确认端传给 `worker::relay`。使用 `Session::send` 投递命令，发送新消息和插话时同时传入 `Posted`，记录消息 ID、显示内容和插话位置。返回 `Ok(true)` 后再更新本地消息列表。`MessageQueues` 持久化待发消息和协作结果。[连接与接管示例](crates/session/tests/worker.rs)
 
-有完整聊天记录的前端按顺序调用 `Session::apply`，传入当前投递和本轮助手回复的迭代器，按返回的 `Effect` 更新审批、问题卡片、插话状态和轮次结果。只需要文本的宿主可以直接调用 `worker::turn::Turn::apply`，由它收集流式回复并调用同一个状态处理入口。每条投递只处理一次。历史回放期间暂停队列，实时就绪或成功结束后再检查配置和队列。[桌面接入](src/ui/acp_chat/background.rs) · [无窗口接入](src/headless/session.rs)
+有完整聊天记录的前端按顺序调用 `Session::apply`，传入当前投递和本轮助手回复的迭代器，按返回的 `Effect` 更新审批、问题卡片、插话状态和轮次结果。只需要文本的宿主可以直接调用 `worker::turn::Turn::apply`，由它收集流式回复并调用同一个状态处理入口。每条投递只处理一次。历史回放期间暂停队列，实时就绪或成功结束后再检查配置和队列。[桌面接入](src/ui/acp_chat/background.rs) · [无窗口接入](crates/engine/src/headless/session.rs)
 
 调度宿主实现 `schedule::Catalog`，提供工作区、会话、Bot 和供应商信息。启动时调用 `ScheduleStore::poll`，根据 `wake_after` 安排下一次唤醒，修改计划后重置计时器。用 `dispatch_next` 驱动队首，创建或配置完成后更新宿主状态并继续。投递成功或失败时调用 `complete`，再调用 `reconcile` 清理已记账的回执。宿主重启时根据 `MessageQueues::scheduled_heads` 恢复自动发送。[无窗口调度与中断恢复示例](crates/session/tests/schedule.rs)
 
-跨进程宿主可在 Tokio 双向流上使用 `worker::relay` 和 `Worker::attached`。连接建立后，Worker 先发送一个小端 u64 表示历史记录条数，随后双方用小端 u32 长度和 UTF-8 JSON 传输 `Request` 与 `Record`。前端按顺序还原历史，再处理当前轮次。工作台负责启动供应商进程、配置工作区和建立本地连接。Web 与移动端通过宿主调用业务命令。[前端接管示例](crates/session/tests/worker.rs) · [传输实现](crates/session/src/worker.rs)
+跨进程宿主可在 Tokio 双向流上使用 `worker::relay` 和 `Worker::attached`。连接建立后，Worker 先发送一个小端 u64 表示历史记录条数，随后双方用小端 u32 长度和 UTF-8 JSON 传输 `Request` 与 `Record`。前端按顺序还原历史，再处理当前轮次。`yi-engine` 负责启动供应商进程、配置工作区和建立本地连接。Web 与移动端通过宿主调用业务命令。[前端接管示例](crates/session/tests/worker.rs) · [传输实现](crates/session/src/worker.rs)
 
 ## 构建和复验
 
-构建需要 Rust MSVC、Visual Studio C++ Build Tools、Windows SDK 的 `fxc.exe`。本机使用 `rustc 1.98.1` 和 `cargo 1.98.1`。在本目录执行：
+Windows 桌面构建需要 Rust MSVC、Visual Studio C++ Build Tools、Windows SDK 的 `fxc.exe`。本机使用 `rustc 1.98.1` 和 `cargo 1.98.1`。在本目录执行：
 
 ```powershell
 cargo fmt --all --check
@@ -379,16 +426,16 @@ cargo build --release --locked --bins
 python .\scripts\desktop-smoke.py
 ```
 
-本项目用 `rust-lld` 在 Windows MSVC 目标静态链接 Ghostty VT。首次构建需要获取通过 SHA-256 校验的 Ghostty 官方预编译库。发布时将 `yi-code.exe` 和 `yi.exe` 放在同一目录。
+本项目用 `rust-lld` 在 Windows MSVC 目标静态链接 Ghostty VT。首次构建需要获取通过 SHA-256 校验的 Ghostty 官方预编译库。桌面工作台从同目录的 `yi.exe` 启动会话 Worker。发布和本地更新都使用上述 `--bins` 命令同时构建这两个程序。
 
 桌面烟测需要 Python 3.11 或更新版、pywinauto、pywin32 和 Pillow。脚本在独立 Windows 桌面和临时数据目录中运行。`desktop-smoke.py` 默认使用普通 Release，验证本地 PowerShell、Git 审查、工作树侧栏共享和退出时的进程清理。
 
-以下命令用 Debug 构建连接本地模拟 ACP，依次验证 CLI、文件输入与长回复截断、跨项目记忆与 Bot、群聊、定时任务恢复、MCP 和完整聊天交互。`acp-smoke.py` 会在系统临时目录保存截图和验收报告。发布时使用普通 Release 构建。
+`--headless` 验收只需 Python 3.11 或更新版和启用 `acp-smoke` 的 `yi.exe`。以下命令用 Debug 构建连接本地模拟 ACP，依次验证 CLI、文件输入与长回复截断、跨项目记忆与 Bot、群聊、定时任务恢复、MCP 和完整聊天交互。`acp-smoke.py` 会在系统临时目录保存截图和验收报告。发布时使用普通 Release 构建。
 
 ```powershell
 cargo build --locked --features acp-smoke --bins
 python .\scripts\cli-smoke.py --app .\target\debug\yi-code.exe
-python .\scripts\cli-smoke.py --app .\target\debug\yi-code.exe --headless
+python .\scripts\cli-smoke.py --app .\target\debug\yi.exe --headless
 python .\scripts\cli-smoke.py --app .\target\debug\yi-code.exe --handoff
 python .\scripts\cli-smoke.py --app .\target\debug\yi-code.exe --watch
 python .\scripts\cli-smoke.py --app .\target\debug\yi-code.exe --notify
@@ -397,7 +444,7 @@ python .\scripts\cli-smoke.py --app .\target\debug\yi-code.exe --memory-bot
 python .\scripts\cli-smoke.py --app .\target\debug\yi-code.exe --group
 python .\scripts\cli-smoke.py --app .\target\debug\yi-code.exe --schedule
 python .\scripts\mcp-smoke.py --app .\target\debug\yi-code.exe
-python .\scripts\mcp-smoke.py --app .\target\debug\yi-code.exe --headless
+python .\scripts\mcp-smoke.py --app .\target\debug\yi.exe --headless
 $env:YI_CODE_TEST_EXE = (Resolve-Path .\target\debug\yi-code.exe).Path
 python .\scripts\acp-smoke.py
 Remove-Item Env:YI_CODE_TEST_EXE

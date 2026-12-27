@@ -386,7 +386,7 @@ test("复制会话 ID，手机草稿阻止归档，取消、失败重试和恢�
         actions.push(action);
         if (actions.length === 1) return { status: 409, body: { error: "无法归档，会话运行中" } };
         archived = action === "archive";
-        return { body: { id: session.id, archived } };
+        return { body: { id: session.id, archived, warning: archived ? undefined : "会话已恢复，清理协助结果失败" } };
       },
     },
   });
@@ -421,6 +421,7 @@ test("复制会话 ID，手机草稿阻止归档，取消、失败重试和恢�
   await app.waitFor("此协助会话恢复后将变为普通会话。");
   await app.press("label:恢复会话");
   await app.waitFor("暂无已归档会话");
+  await app.waitFor("会话已恢复，清理协助结果失败");
   await app.press("label:当前会话");
   await app.waitFor(session.name);
   expect(actions).toEqual(["archive", "archive", "restore"]);
@@ -559,11 +560,12 @@ test("上翻后区分补全时间与新回复，点击提示返回底部", async
   await app.waitUntil(() => !app.shows("label:有新消息"));
 });
 
-test("任务面板按消息 ID 操作，确认中断前暂停刷新，返回后保留草稿", async () => {
+test("任务面板按能力显示插话，处理过期轮次和队列操作，返回后保留草稿", async () => {
   const url = `${workspaceUrl}/sessions/${session.id}`;
   const running = { ...session, status: "running", queued: 1 };
   const item = { id: "message-1", text: "稍后执行", attachments: 0, notification: false };
-  const state = { ...running, version: "first", queue: [item], approvals: [] };
+  const state = { ...running, version: "unsupported", canSteer: false,
+    activeTurnId: "2054ec62-84f4-4fdc-9f3e-1892de57f512", queue: [item], approvals: [] };
   let reads = 0;
   const app = await open("./main.tsx", {
     width: 320, height: 640, clock: {},
@@ -578,8 +580,14 @@ test("任务面板按消息 ID 操作，确认中断前暂停刷新，返回后�
       },
       [`POST ${url}/tasks`]: (request) => {
         const body = JSON.parse(request.body!);
+        if (body.action === "steer") {
+          expect(body).toEqual({ action: "steer", message: item.id, version: "first" });
+          state.activeTurnId = "2054ec62-84f4-4fdc-9f3e-1892de57f513";
+          state.version = "next-turn";
+          return { status: 409, body: { error: "指定轮次已过期，请重新读取会话" } };
+        }
         if (body.action === "cancel") {
-          expect(body).toEqual({ action: "cancel", version: "first" });
+          expect(body).toEqual({ action: "cancel", version: "next-turn" });
           state.status = "queued";
           state.version = "second";
         } else {
@@ -597,12 +605,26 @@ test("任务面板按消息 ID 操作，确认中断前暂停刷新，返回后�
   await app.type("id:message-input", "还未提交");
   await app.press("label:待发 1");
   await app.waitFor("稍后执行");
+  expect(app.shows("label:插入当前轮")).toBe(false);
+  state.canSteer = true;
+  for (const status of ["awaiting_approval", "awaiting_answer", "running"]) {
+    state.status = status;
+    state.version = status === "running" ? "first" : status;
+    await app.press("label:刷新任务");
+    await app.wait(100);
+    expect(app.shows("label:插入当前轮")).toBe(status === "running");
+  }
   await app.press("label:插入当前轮");
   await app.press("label:取消");
   expect(app.requests().some((req) => req.method === "POST")).toBe(false);
+  await app.press("label:插入当前轮");
+  await app.press("label:确认");
+  await app.waitFor("指定轮次已过期，请重新读取会话");
+  expect(app.shows("稍后执行")).toBe(true);
+  await app.waitUntil(() => reads === 5);
   await app.press("label:中断当前轮");
   await app.wait(6000);
-  expect(reads).toBe(1);
+  expect(reads).toBe(5);
   await app.press("label:确认");
   await app.waitFor("继续发送");
   await app.press("label:移除");

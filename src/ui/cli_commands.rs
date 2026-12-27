@@ -9,7 +9,8 @@ use crate::{
 use anyhow::{Context as _, Result, ensure};
 use serde_json::{Value, json};
 use std::{collections::VecDeque, path::Path};
-use yi_code::cli::{self, Command as Request, ConfigPair};
+use yi_engine::cli::{self, Command as Request, ConfigPair};
+use yi_session::ErrorCode;
 
 mod groups;
 mod workspace_ops;
@@ -31,6 +32,12 @@ pub(super) struct Pending {
 impl Pending {
     pub(super) fn defers_open(&self) -> bool {
         self.setup.is_some()
+    }
+
+    pub(super) fn warn(&mut self, warning: String) {
+        if let Ok(value) = &mut self.result {
+            value["warning"] = json!(warning);
+        }
     }
 
     pub(super) fn failed_creation(reply: Reply, error: anyhow::Error) -> Self {
@@ -326,28 +333,17 @@ impl Workspace {
             } => return Ok(self.handle_cli_provider_models(agent, refresh, cx)),
             Request::Project {
                 action: Project::List,
-            } => Outcome::Now(json!(
-                library
-                    .projects
-                    .iter()
-                    .filter(|p| !p.scratch)
-                    .map(project_value)
-                    .collect::<Vec<_>>()
-            )),
-            Request::Workspace { action: Work::List } => Outcome::Now(json!(
-                library
-                    .workspaces()
-                    .map(|(p, w)| workspace_value(p, w))
-                    .collect::<Vec<_>>()
-            )),
+            } => Outcome::Now(session_commands::projects(library)),
+            Request::Workspace { action: Work::List } => {
+                Outcome::Now(session_commands::workspaces(library))
+            }
             Request::Workspace {
                 action: Work::Show { id },
-            } => {
-                let (p, workspace) = self.cli_workspace(&id)?;
-                Outcome::Now(workspace_value(p, workspace))
-            }
+            } => Outcome::Now(session_commands::workspace(library, &id)?),
             Request::Whoami => Outcome::Now(cli::identity()),
-            Request::Mcp | Request::Skill { .. } => anyhow::bail!("请在本地 yi 进程中执行此操作"),
+            Request::Serve | Request::Mcp | Request::Skill { .. } => {
+                anyhow::bail!("请在本地 yi 进程中执行此操作")
+            }
             Request::Session { action } => return self.handle_cli_session(action, sender, w, cx),
             Request::Group { action } => return self.handle_cli_group(action, sender, w, cx),
             Request::Bot { action } => return self.handle_cli_bot(action, sender),
@@ -368,7 +364,9 @@ impl Workspace {
                     Request::Project {
                         action: Project::Add { path, name },
                     } => backend(Command::Add(path, name)),
-                    Request::Workspace { action } => self.handle_cli_workspace(action, sender)?,
+                    Request::Workspace { action } => {
+                        backend(crate::workspace::mutation(library, action, sender)?)
+                    }
                     Request::Terminal { action } => {
                         Outcome::Now(self.cli_terminal(action, sender, cx)?)
                     }
@@ -390,7 +388,7 @@ impl Workspace {
     fn cli_available(&self) -> Result<()> {
         ensure!(
             self.tx.is_some() && self.pending_command.is_none(),
-            "工作台正在处理另一项操作，请稍后查询状态"
+            ErrorCode::Busy.message("工作台正在处理另一项操作，请稍后查询状态")
         );
         Ok(())
     }
@@ -400,65 +398,7 @@ impl Workspace {
             .library
             .workspaces()
             .find(|(_, w)| w.id == id)
-            .context("找不到指定工作区")
-    }
-
-    fn handle_cli_workspace(
-        &self,
-        action: cli::Workspace,
-        sender: Option<&str>,
-    ) -> Result<Outcome> {
-        use cli::Workspace as Work;
-        let library = &self.view.library;
-        Ok(match action {
-            Work::Select { id } => {
-                let (p, w) = library.workspace_index(&id).context("找不到项目工作区")?;
-                backend(Command::SelectWorkspace(p, w))
-            }
-            Work::Create {
-                project,
-                name,
-                new_worktree,
-                worktree,
-            } => {
-                if new_worktree {
-                    require_terminal_user(sender, "创建 Git 工作树")?;
-                }
-                let (index, checkout) =
-                    session_commands::workspace_target(library, &project, new_worktree, worktree)?;
-                backend(Command::NewWorkspace(index, name, checkout))
-            }
-            Work::Edit {
-                id,
-                name,
-                new_worktree,
-                worktree,
-                project_dir,
-            } => {
-                if new_worktree {
-                    require_terminal_user(sender, "创建 Git 工作树")?;
-                }
-                let (_, workspace) = self.cli_workspace(&id)?;
-                let checkout = if new_worktree {
-                    Checkout::NewWorktree
-                } else if project_dir {
-                    Checkout::Project
-                } else {
-                    worktree.map_or_else(|| workspace.checkout(), Checkout::ExistingWorktree)
-                };
-                backend(Command::EditWorkspace(
-                    id,
-                    name.unwrap_or_else(|| workspace.name.clone()),
-                    checkout,
-                ))
-            }
-            Work::Delete { id, confirm } => {
-                require_terminal_user(sender, "删除工作区")?;
-                ensure!(confirm, "请使用 --confirm 确认删除工作区");
-                backend(Command::DeleteWorkspace(id))
-            }
-            _ => unreachable!("已处理的工作区查询"),
-        })
+            .context(ErrorCode::WorkspaceNotFound.message("找不到指定工作区"))
     }
 
     fn resolve_cli_session(&self, id: &str) -> Result<String> {
@@ -491,12 +431,14 @@ impl Workspace {
         notify: bool,
         batch: Option<String>,
     ) -> Result<Option<CallbackRequest>> {
+        let origin_turn = sender.and_then(|source| self.chats.active_turn_id(source));
         session_commands::callback_request(
             &self.view.library,
             sender,
             notify,
             batch,
             sender.is_some_and(|source| self.chats.notification_turn(source)),
+            origin_turn,
         )
     }
 
@@ -546,7 +488,10 @@ impl Workspace {
                 self.cli_available()?;
                 self.cli_workspace(&workspace)?;
                 let agent = Agent::from(agent);
-                ensure!(self.settings.can_use_provider(agent), "供应商当前不可用");
+                ensure!(
+                    self.settings.can_use_provider(agent),
+                    ErrorCode::ProviderUnavailable.message("供应商当前不可用")
+                );
                 let pairs = cli::collect_configs(model, effort, speed, permission, configs);
                 if pairs
                     .iter()
@@ -619,7 +564,10 @@ impl Workspace {
         if session.archived && matches!(action, S::Read { .. } | S::Wait { .. }) {
             match action {
                 S::Wait { message, .. } => {
-                    ensure!(session.helper_for.is_some(), "会话已归档");
+                    ensure!(
+                        session.helper_for.is_some(),
+                        ErrorCode::SessionNotFound.message("会话已归档")
+                    );
                     let root = self.ui_state_dir.clone();
                     return Ok(Outcome::Background(cx.background_executor().spawn(
                         async move {
@@ -675,7 +623,7 @@ impl Workspace {
                             {
                                 return Ok(messages);
                             }
-                            anyhow::bail!("会话已归档")
+                            anyhow::bail!(ErrorCode::SessionNotFound.message("会话已归档"))
                         },
                     )));
                 }
@@ -728,7 +676,10 @@ impl Workspace {
                         {
                             return Ok(messages);
                         }
-                        anyhow::bail!("会话历史尚未加载且无本地缓存，请先执行 session connect")
+                        anyhow::bail!(
+                            ErrorCode::HistoryNotLoaded
+                                .message("会话历史尚未加载且无本地缓存，请先执行 session connect")
+                        )
                     },
                 )));
             }
@@ -738,7 +689,10 @@ impl Workspace {
             S::Queue { .. } => return Ok(Outcome::Now(self.chats.cli_queue(&id)?)),
             S::MarkRead { .. } => {
                 require_terminal_user(sender, "标记会话已读")?;
-                ensure!(!session.archived, "会话已归档");
+                ensure!(
+                    !session.archived,
+                    ErrorCode::SessionNotFound.message("会话已归档")
+                );
                 let cleared = self.chats.clear_unread(&id);
                 self.notices.mark_read_for_session(&id);
                 crate::notify::clear_session_toasts(&id);
@@ -760,10 +714,13 @@ impl Workspace {
         }
         self.cli_available()?;
         let ensure_ready = || -> Result<()> {
-            ensure!(!session.archived, "请先恢复已归档的会话");
+            ensure!(
+                !session.archived,
+                ErrorCode::SessionNotFound.message("请先恢复已归档的会话")
+            );
             ensure!(
                 self.settings.can_use_provider(session.agent),
-                "供应商当前不可用"
+                ErrorCode::ProviderUnavailable.message("供应商当前不可用")
             );
             Ok(())
         };
@@ -819,7 +776,7 @@ impl Workspace {
             S::MoveToFront { message, .. } => {
                 Outcome::Now(self.chats.cli_move_message(&id, message)?)
             }
-            S::Steer { message, .. } => {
+            S::Steer { message, turn, .. } => {
                 ensure_ready()?;
                 let agent = self
                     .view
@@ -828,7 +785,7 @@ impl Workspace {
                     .find(|s| s.slug == id)
                     .map(|s| s.agent)
                     .context("找不到指定会话")?;
-                let receipt = self.chats.cli_steer(&id, agent, message)?;
+                let receipt = self.chats.cli_steer(&id, agent, message, turn)?;
                 self.sync_antigravity_subagents(&id, cx);
                 Outcome::Now(receipt)
             }
@@ -850,52 +807,18 @@ impl Workspace {
                 Outcome::Deferred(self.chats.cli_config_batch(&id, pairs, sender)?)
             }
             S::Approve { .. } | S::Answer { .. } => {
-                ensure!(!session.archived, "会话已归档");
-                Outcome::Now(self.chats.cli_respond(&id, sender, action)?)
+                ensure!(
+                    !session.archived,
+                    ErrorCode::SessionNotFound.message("会话已归档")
+                );
+                let receipt = self.chats.cli_respond(&id, sender, action)?;
+                self.drive_notifications(window, cx);
+                Outcome::Now(receipt)
             }
             _ => unreachable!("已处理的会话查询"),
         };
         cx.notify();
         Ok(result)
-    }
-
-    fn resolve_cli_script_project(
-        &self,
-        workspace: Option<&str>,
-        sender: Option<&str>,
-    ) -> Result<(usize, String, PathBuf)> {
-        let library = &self.view.library;
-        let pair = if let Some(id) = workspace {
-            library
-                .workspace_index(id)
-                .context("找不到指定项目工作区（脚本仅支持项目工作区）")?
-        } else if let Some(slug) = sender
-            && let Some((p, w)) = library
-                .projects
-                .iter()
-                .enumerate()
-                .filter(|(_, p)| !p.scratch)
-                .find_map(|(pi, p)| {
-                    p.workspaces
-                        .iter()
-                        .enumerate()
-                        .find(|(_, w)| w.sessions.iter().any(|s| s.slug == slug))
-                        .map(|(wi, _)| (pi, wi))
-                })
-        {
-            (p, w)
-        } else if let Some(p) = library.selected
-            && let Some(project) = library.projects.get(p)
-            && !project.scratch
-            && let Some(w) = project.selected
-        {
-            (p, w)
-        } else {
-            anyhow::bail!("请先选中项目工作区或通过 --workspace 指定项目工作区 ID");
-        };
-        let project = &library.projects[pair.0];
-        let ws = &project.workspaces[pair.1];
-        Ok((pair.0, ws.id.clone(), ws.directory(project).to_path_buf()))
     }
 
     fn handle_cli_script(
@@ -905,202 +828,39 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<Outcome> {
-        use crate::store::ProjectScript;
-        use cli::Script as S;
-
-        let script_json = |script: &ProjectScript| {
-            json!({
-                "id": script.id,
-                "name": script.name,
-                "command": script.command,
-                "description": script.description,
-            })
-        };
-
-        match action {
-            S::List { workspace } => {
-                let (project_idx, workspace_id, _) =
-                    self.resolve_cli_script_project(workspace.as_deref(), sender)?;
-                let project = &self.view.library.projects[project_idx];
-                Ok(Outcome::Now(json!({
-                    "project": project.name(),
-                    "workspace_id": workspace_id,
-                    "scripts": project.scripts.iter().map(script_json).collect::<Vec<_>>(),
-                })))
+        use crate::workspace::ScriptCommand;
+        if !matches!(action, cli::Script::List { .. } | cli::Script::Show { .. }) {
+            self.cli_available()?;
+        }
+        let command = crate::workspace::script(&self.view.library, action, sender)?;
+        Ok(match command {
+            ScriptCommand::Reply(value) => Outcome::Now(value),
+            ScriptCommand::Save(index, script, value) => {
+                Outcome::Backend(Command::SaveProjectScript(index, script), value, None)
             }
-            S::Show { script, workspace } => {
-                let (project_idx, workspace_id, _) =
-                    self.resolve_cli_script_project(workspace.as_deref(), sender)?;
-                let project = &self.view.library.projects[project_idx];
-                let found = project
-                    .find_script(&script)
-                    .with_context(|| format!("找不到脚本「{script}」"))?;
-                Ok(Outcome::Now(json!({
-                    "project": project.name(),
-                    "workspace_id": workspace_id,
-                    "script": script_json(found),
-                })))
+            ScriptCommand::Delete(index, id, value) => {
+                Outcome::Backend(Command::DeleteProjectScript(index, id), value, None)
             }
-            S::Add {
-                name,
-                command,
-                description,
-                workspace,
-            } => {
-                self.cli_available()?;
-                let (project_idx, workspace_id, _) =
-                    self.resolve_cli_script_project(workspace.as_deref(), sender)?;
-                let name = name.trim().to_owned();
-                let command = command.trim().to_owned();
-                let description = description.trim().to_owned();
-                ensure!(
-                    !name.is_empty() && name.chars().count() <= 60,
-                    "脚本名称需要 1 至 60 个字符"
-                );
-                ensure!(
-                    !command.is_empty() && command.chars().count() <= 4000,
-                    "脚本命令不能为空且不超过 4000 个字符"
-                );
-                ensure!(
-                    description.chars().count() <= 200,
-                    "脚本说明不能超过 200 个字符"
-                );
-                let project = &self.view.library.projects[project_idx];
-                ensure!(
-                    !project
-                        .scripts
-                        .iter()
-                        .any(|s| s.name.eq_ignore_ascii_case(&name)),
-                    "该项目下已存在同名脚本「{name}」"
-                );
-                let item = ProjectScript {
-                    id: Uuid::new_v4(),
-                    name,
-                    command,
-                    description,
-                };
-                let value = json!({
-                    "project": project.name(),
-                    "workspace_id": workspace_id,
-                    "script": script_json(&item),
-                });
-                Ok(Outcome::Backend(
-                    Command::SaveProjectScript(project_idx, item),
-                    value,
-                    None,
-                ))
-            }
-            S::Update {
+            ScriptCommand::Run {
+                dir,
                 script,
-                name,
-                command,
-                description,
-                workspace,
-            } => {
-                self.cli_available()?;
-                let (project_idx, workspace_id, _) =
-                    self.resolve_cli_script_project(workspace.as_deref(), sender)?;
-                let project = &self.view.library.projects[project_idx];
-                let existing = project
-                    .find_script(&script)
-                    .with_context(|| format!("找不到脚本「{script}」"))?
-                    .clone();
-                let updated = ProjectScript {
-                    id: existing.id,
-                    name: name.map(|s| s.trim().to_owned()).unwrap_or(existing.name),
-                    command: command
-                        .map(|s| s.trim().to_owned())
-                        .unwrap_or(existing.command),
-                    description: description
-                        .map(|s| s.trim().to_owned())
-                        .unwrap_or(existing.description),
-                };
-                ensure!(
-                    !updated.name.is_empty() && updated.name.chars().count() <= 60,
-                    "脚本名称需要 1 至 60 个字符"
-                );
-                ensure!(
-                    !updated.command.is_empty() && updated.command.chars().count() <= 4000,
-                    "脚本命令不能为空且不超过 4000 个字符"
-                );
-                ensure!(
-                    updated.description.chars().count() <= 200,
-                    "脚本说明不能超过 200 个字符"
-                );
-                ensure!(
-                    !project
-                        .scripts
-                        .iter()
-                        .any(|s| s.id != updated.id && s.name.eq_ignore_ascii_case(&updated.name)),
-                    "该项目下已存在同名脚本「{}」",
-                    updated.name
-                );
-                let value = json!({
-                    "project": project.name(),
-                    "workspace_id": workspace_id,
-                    "script": script_json(&updated),
-                });
-                Ok(Outcome::Backend(
-                    Command::SaveProjectScript(project_idx, updated),
-                    value,
-                    None,
-                ))
-            }
-            S::Delete { script, workspace } => {
-                self.cli_available()?;
-                let (project_idx, workspace_id, _) =
-                    self.resolve_cli_script_project(workspace.as_deref(), sender)?;
-                let project = &self.view.library.projects[project_idx];
-                let existing = project
-                    .find_script(&script)
-                    .with_context(|| format!("找不到脚本「{script}」"))?;
-                let id = existing.id;
-                let name = existing.name.clone();
-                Ok(Outcome::Backend(
-                    Command::DeleteProjectScript(project_idx, id),
-                    json!({
-                        "project": project.name(),
-                        "workspace_id": workspace_id,
-                        "deleted_id": id,
-                        "name": name,
-                    }),
-                    None,
-                ))
-            }
-            S::Run {
-                script,
-                workspace,
                 activate,
+                mut value,
             } => {
-                self.cli_available()?;
-                let (project_idx, workspace_id, dir) =
-                    self.resolve_cli_script_project(workspace.as_deref(), sender)?;
-                let project = &self.view.library.projects[project_idx];
-                let project_name = project.name();
-                let found = project
-                    .find_script(&script)
-                    .with_context(|| format!("找不到脚本「{script}」"))?
-                    .clone();
-                let canonical = dir.canonicalize().unwrap_or(dir);
-                let should_activate = activate || sender.is_none();
-                let tab_id = self.run_script_in_terminal(
-                    canonical,
-                    Some(found.id),
-                    found.name.clone(),
-                    found.command.clone(),
-                    should_activate,
+                let tab = self.run_script_in_terminal(
+                    dir.canonicalize().unwrap_or(dir),
+                    Some(script.id),
+                    script.name,
+                    script.command,
+                    activate,
                     w,
                     cx,
                 );
-                Ok(Outcome::Now(json!({
-                    "project": project_name,
-                    "workspace_id": workspace_id,
-                    "script": script_json(&found),
-                    "terminal_tab_id": tab_id,
-                    "started": true,
-                })))
+                value["terminal_tab_id"] = json!(tab);
+                value["started"] = json!(true);
+                Outcome::Now(value)
             }
-        }
+        })
     }
 
     fn handle_cli_bot(&mut self, action: cli::Bot, sender: Option<&str>) -> Result<Outcome> {
@@ -1183,7 +943,7 @@ impl Workspace {
 
     fn handle_cli_catalog(&self, refresh: bool, cx: &mut Context<Self>) -> Outcome {
         let library = &self.view.library;
-        let mut catalog = session_commands::catalog(library);
+        let mut catalog = session_commands::catalog(library, true);
         let codex_cached = if refresh {
             None
         } else {

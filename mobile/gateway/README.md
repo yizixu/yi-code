@@ -46,14 +46,14 @@ node gateway/bridge.mjs --yi $yi --all-workspaces --ssh gcp --origin https://dev
 | `GET /v1/workspaces` | 无 | `200` `{projects:[{name,workspaces:[{id,name,status?}]}]}`，`status` 仅含非零的 `pending`/`running`/`unread` 计数 |
 | `GET /v1/workspaces/:wid` | 无 | `200` `{id,name,project,sessions:[{id,name,agent,status,queued?,updatedAt?,error?}]}` |
 | `GET /v1/workspaces/:wid/archived` | 无 | `200` 同工作区结构，列表仅含已归档会话，协助会话标记 `helper: true` |
-| `POST /v1/workspaces/:wid/sessions/:id/archive` | `{action}`，取 `archive` 或 `restore` | `200` `{id,archived}`，工作台跳过归档时返回 `409` |
+| `POST /v1/workspaces/:wid/sessions/:id/archive` | `{action}`，取 `archive` 或 `restore` | `200` `{id,archived,warning?}`，恢复成功时可附带清理提示，工作台跳过归档时返回 `409` |
 | `POST /v1/workspaces/:wid/sessions/:id/read` | `{}` | `200` `{id,status}`，清除该会话的未读回复状态并同步桌面端 |
 | `GET /v1/workspaces/:wid/sessions/:id` | 无 | `200` `{id,name,agent,status,messages:[{role,text,truncated,timestamp?}]}` |
 | `GET /v1/workspaces/:wid/sessions/:id/config` | 无 | `200` `{id,name,agent,status,version,editable,fields:[{field,current,options:[{value,title}]}]}` |
 | `POST /v1/workspaces/:wid/sessions/:id/config` | `{version,field,value}` 或 `{action:"connect"}` | `200` 最新会话配置，配置冲突返回 `409` |
 | `POST /v1/workspaces/:wid/sessions` | `{agent,name?,model?,effort?,speed?,text?}` | `201` `{id}` |
 | `POST /v1/workspaces/:wid/sessions/:id/messages` | `{text}` | `200` `{state}` |
-| `GET /v1/workspaces/:wid/sessions/:id/tasks` | 无 | `200` `{id,name,status,version,queue,approvals}` |
+| `GET /v1/workspaces/:wid/sessions/:id/tasks` | 无 | `200` `{id,name,status,canSteer,activeTurnId,version,queue,approvals}` |
 | `POST /v1/workspaces/:wid/sessions/:id/tasks` | `{version,action,message?}` | `200` `{accepted:true}`，状态变化或操作冲突返回 `409` |
 
 目录使用工作台的项目显示名和工作区顺序，独立对话单列在「未关联项目」。`:wid` 取自目录中的工作区 ID。普通会话列表、详情和发送仅访问活动会话。归档和恢复按指定工作区的最新列表核验会话 ID 和状态，恢复协助会话会将其转为普通会话。`status`、`agent` 和发送回执的 `state` 沿用 CLI 的字符串。`timestamp` 为工作台提供的 RFC 3339 消息时间。
@@ -65,6 +65,8 @@ node gateway/bridge.mjs --yi $yi --all-workspaces --ssh gcp --origin https://dev
 详情按时间顺序返回最近 60 条用户与助手消息，`role` 为 `user` 或 `assistant`。`truncated` 标记 CLI 是否截断了该条消息。历史尚未加载时，网关会后台连接会话并短暂等待。详情中的 `status` 取自本次请求核验归属时的列表，后续请求会重新获取。
 
 会话有待发消息时带 `queued` 数量。任务面板的 `queue` 返回消息 ID、文本预览、附件数和协作通知标记，`approvals` 只包含待审批操作标题。操作须携带最近一次读取的 `version`。中断、继续发送、在电脑打开待处理会话分别用 `cancel`、`resume`、`open`。移除、移到队首、插入当前轮分别用 `dequeue`、`move-to-front`、`steer`，并通过 `message` 指定队列消息 UUID。工作台接收操作后重新读取任务状态确认结果。
+
+插话要求 `status` 为 `running`、`canSteer` 为真且 `activeTurnId` 为轮次 UUID。任务版本包含能力与轮次，网关把核验过的 UUID 通过 `--turn` 交给工作台，换轮后提交会被拒绝。
 
 ## 测试
 

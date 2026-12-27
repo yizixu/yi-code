@@ -1,8 +1,9 @@
 use super::acp_chat::{segment_group, segment_pill_item};
 use super::*;
 use crate::store::{Bot, BotDefaults, DefaultThoughtLevel};
+use clap::ValueEnum;
 use gpui::component::{checkbox::Checkbox, popover::Popover};
-use yi_code::skills::{self, Skill};
+use yi_engine::skills::{self, Skill};
 
 pub(super) struct BotEditor {
     name: Entity<InputState>,
@@ -433,11 +434,11 @@ impl Workspace {
     }
 
     fn bot_preferences(&self, cx: &Context<Self>) -> Div {
-        let levels = DefaultThoughtLevel::ALL.map(|level| {
+        let levels = DefaultThoughtLevel::value_variants().iter().map(|&level| {
             let label = if level == DefaultThoughtLevel::Auto {
                 "跟随全局"
             } else {
-                level.label()
+                settings::thought_label(level)
             };
             (level, label)
         });

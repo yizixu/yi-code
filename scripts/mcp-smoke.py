@@ -1,7 +1,7 @@
 """用临时数据目录和模拟 ACP 验收 yi.exe MCP 的桌面或无窗口宿主。"""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import json
 import os
 from pathlib import Path
@@ -158,38 +158,68 @@ def log_tail(path):
 
 
 @contextmanager
-def headless_host(app_path, root, env):
+def engine_host(cli, root, env, *, handoff=False):
+    from smoke_desktop import release_background_sessions
+
     log_path = root / "app.log"
-    with log_path.open("wb") as log:
-        host = subprocess.Popen([app_path, "--headless"], cwd=root, env=env, stdout=log, stderr=log,
-                                creationflags=subprocess.CREATE_NO_WINDOW)
+    with log_path.open("ab") as log:
+        engine = subprocess.Popen([cli, "serve"], cwd=root, env=env, stdin=subprocess.DEVNULL,
+                                  stdout=log, stderr=log, creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
 
     def ready():
-        assert host.poll() is None, ("无窗口宿主提前退出", host.returncode)
-        # workspace list 只连接已有宿主，启动期间用 status 探测可能唤醒另一个控制器。
-        probe = subprocess.run([app_path.with_name("yi.exe"), "--json", "workspace", "list"],
-                               cwd=root, env=env, capture_output=True, encoding="utf-8", timeout=10,
-                               creationflags=subprocess.CREATE_NO_WINDOW)
-        return probe.returncode == 0 and any(row["scratch"] for row in json.loads(probe.stdout)["result"])
+        assert engine.poll() is None, ("yi serve 提前退出", engine.returncode)
+        probe = subprocess.run([cli, "--json", "workspace", "list"], cwd=root, env=env,
+                               capture_output=True, encoding="utf-8", timeout=10,
+                               creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+        if probe.returncode != 0:
+            return False
+        body = json.loads(probe.stdout)
+        assert body["ok"] is True, body
+        return any(row["scratch"] for row in body["result"])
 
     try:
-        wait_for(ready, "无窗口宿主 CLI 未就绪")
-        yield
-        assert host.poll() is None, ("无窗口宿主提前退出", host.returncode)
+        wait_for(ready, "yi serve CLI 未就绪")
+        assert engine.poll() is None, ("yi serve 提前退出", engine.returncode)
+        yield engine
+        if handoff:
+            code = engine.wait(timeout=8)
+            assert code == 0, ("桌面接管时 yi serve 异常退出", code)
+        else:
+            assert engine.poll() is None, ("yi serve 提前退出", engine.returncode)
     except Exception:
         print(log_tail(log_path), flush=True)
         raise
     finally:
-        if host.poll() is None:
-            host.terminate()
-        host.wait(timeout=8)
+        if engine.poll() is None:
+            engine.terminate()
+        engine.wait(timeout=8)
+        if not handoff:
+            release_background_sessions(Path(env["YI_CODE_DATA_DIR"]), log_path)
+
+
+def stop_app(app, handle, log_path):
+    import win32con
+    import win32gui
+
+    if not handle:
+        if app.poll() is None:
+            app.terminate()
+        app.wait(timeout=8)
+        return
+    if win32gui.IsWindow(handle):
+        win32gui.PostMessage(handle, win32con.WM_CLOSE, 0, 0)
+    try:
+        code = app.wait(timeout=12)
+    except subprocess.TimeoutExpired:
+        app.kill()
+        app.wait(timeout=8)
+        raise
+    assert code == 0, ("工作台未正常退出", code, log_tail(log_path))
 
 
 @contextmanager
 def desktop_host(app_path, root, env):
     from pywinauto import Application
-    import win32con
-    import win32gui
     from smoke_desktop import release_background_sessions
 
     app_log = root / "app.log"
@@ -206,18 +236,10 @@ def desktop_host(app_path, root, env):
         print(log_tail(app_log), flush=True)
         raise
     finally:
-        if handle and win32gui.IsWindow(handle):
-            win32gui.PostMessage(handle, win32con.WM_CLOSE, 0, 0)
-        if handle is None and app.poll() is None:
-            app.terminate()
         try:
-            app.wait(timeout=12)
-        except subprocess.TimeoutExpired:
-            app.kill()
-            app.wait(timeout=5)
-            raise
-        assert app.returncode == 0, (app.returncode, log_tail(app_log))
-        release_background_sessions(root / "数据", app_log)
+            stop_app(app, handle, app_log)
+        finally:
+            release_background_sessions(root / "数据", app_log)
 
 
 @contextmanager
@@ -233,7 +255,7 @@ def open_mcp(cli, root, env, workspace, session, server=None):
     with stderr_path.open("wb") as stderr:
         process = subprocess.Popen(args, cwd=root, env=mcp_env,
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr,
-                                   creationflags=subprocess.CREATE_NO_WINDOW)
+                                   creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
         client = Mcp(process, stderr_path)
         try:
             client.initialize()
@@ -243,13 +265,15 @@ def open_mcp(cli, root, env, workspace, session, server=None):
                 print(diagnostics, flush=True)
             raise
         finally:
-            process.stdin.close()
+            with suppress(BrokenPipeError):
+                process.stdin.close()
             try:
                 process.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait(timeout=5)
             client.reader.join(timeout=2)
+            assert not client.reader.is_alive(), "MCP 读取线程未退出"
             process.stdout.close()
         assert process.returncode == 0, (process.returncode, log_tail(stderr_path))
 
@@ -279,6 +303,8 @@ def check_bot_selection(yi, cli, root, env, workspace, fixture):
     trace = [json.loads(line) for line in (fixture / f"{slug}.jsonl").read_text(encoding="utf-8").splitlines()]
     server, = next(event["request"]["params"]["mcpServers"] for event in trace
                    if event.get("request", {}).get("method") == "session/new")
+    server_env = {pair["name"]: pair["value"] for pair in server["env"]}
+    assert Path(server_env["YI_CODE_CLI"]).resolve() == cli, server
     with open_mcp(cli, root, env, workspace, slug, server) as mcp:
         tools = mcp.request("tools/list", {})["result"]["tools"]
         assert {tool["name"] for tool in tools} == {"yi_skill_list", "yi_skill_read", "yi_memory_search", "yi_memory_write"}
@@ -537,16 +563,19 @@ def check_group(mcp, yi, fixture, workspace, scratch, group_id, first, second, o
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--app", type=Path, default=APP, help="启用 acp-smoke 且同目录有 yi.exe 的工作台")
-    parser.add_argument("--headless", action="store_true", help="使用无窗口宿主运行 MCP 验收")
+    parser.add_argument("--app", type=Path, default=APP,
+                        help="启用 acp-smoke 的工作台路径。--headless 也可以直接指定 yi.exe")
+    parser.add_argument("--headless", action="store_true", help="使用 yi serve 运行无窗口 MCP 验收")
     options = parser.parse_args()
 
-    if not options.headless:
+    if options.headless:
+        cli = options.app.with_name("yi.exe" if os.name == "nt" else "yi").resolve(strict=True)
+    else:
         from smoke_desktop import run_isolated
 
+        app_path = options.app.resolve(strict=True)
+        cli = app_path.with_name("yi.exe" if os.name == "nt" else "yi").resolve(strict=True)
         run_isolated()
-    app_path = options.app.resolve(strict=True)
-    cli = app_path.with_name("yi.exe").resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="yi-mcp-smoke-") as directory:
         root = Path(directory).resolve()
         data, fixture, project = (root / name for name in ("数据", "fixture", "示例 项目"))
@@ -567,7 +596,7 @@ def main():
 
         def run(*args):
             return subprocess.run([cli, "--json", *args], cwd=root, env=env, capture_output=True,
-                                  encoding="utf-8", timeout=15, creationflags=subprocess.CREATE_NO_WINDOW)
+                                  encoding="utf-8", timeout=15, creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
 
         def yi(*args):
             process = run(*args)
@@ -576,11 +605,12 @@ def main():
             assert body["ok"] is True, (args, body)
             return body["result"]
 
-        host = headless_host if options.headless else desktop_host
-        with host(app_path, root, env):
+        host = engine_host(cli, root, env) if options.headless else desktop_host(app_path, root, env)
+        with host:
             wait_for(lambda: (process := run("status")).returncode == 0 and
-                     not json.loads(process.stdout)["result"]["busy"], "工作台 CLI 未就绪")
-            assert yi("status")["background"] is options.headless
+                     not json.loads(process.stdout)["result"]["busy"], "MCP 宿主 CLI 未就绪")
+            status = yi("status")
+            assert status["background"] is options.headless, status
             catalog = yi("catalog")
             assert [row["agent"] for row in catalog["providers"] if row["enabled"]] == ["antigravity"], catalog
             scratch = next(row["id"] for row in catalog["workspaces"] if row["scratch"])

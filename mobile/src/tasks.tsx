@@ -29,6 +29,7 @@ export function TaskScreen(props: {
   const notice = signal("");
   const pending = () => state()?.status === "awaiting_approval" || state()?.status === "awaiting_answer";
   const running = () => state()?.status === "running";
+  const canSteer = () => running() && state()?.canSteer && !!state()?.activeTurnId;
   const disabled = () => loading() || submitting() || !!error() || !!confirm();
   let disposed = false;
   cleanup(() => { disposed = true; });
@@ -129,7 +130,7 @@ export function TaskScreen(props: {
               {!item().notification ? <View style={{ ...layout.row, justifyContent: "flex-end", flexWrap: "wrap", gap: 4, borderTopWidth: 1, borderColor: color.line }}>
                 {index() > 0 ? <Action label="移到队首" style={{ paddingHorizontal: 6 }} disabled={disabled()}
                   onPress={() => { void submit("move-to-front", item()); }} /> : null}
-                {running() ? <Action label="插入当前轮" style={{ paddingHorizontal: 6 }} disabled={disabled()}
+                {canSteer() ? <Action label="插入当前轮" style={{ paddingHorizontal: 6 }} disabled={disabled()}
                   onPress={() => confirm.set({ action: "steer", item: item() })} /> : null}
                 <Action label="移除" danger style={{ paddingHorizontal: 6 }} disabled={disabled()}
                   onPress={() => confirm.set({ action: "dequeue", item: item() })} />

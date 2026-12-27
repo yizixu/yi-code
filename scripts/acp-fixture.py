@@ -112,7 +112,7 @@ def rich_reply():
         message(chunk)
 
 
-record(start=str(cwd))
+record(start=str(cwd), worker_pid=os.getppid())
 for line in sys.stdin:
     request = json.loads(line)
     method = request.get("method")
@@ -228,6 +228,21 @@ for line in sys.stdin:
             assert permission is None
             if text == "拒绝这条插话":
                 frame(id=request_id, error={"code": -32603, "message": "模拟插话未接受"})
+                continue
+            if text.startswith("[yi-code 异步协作结果]\n"):
+                if (root / "no-steering-support").exists():
+                    frame(id=request_id, error={"code": -32603, "message": "Session already has an active prompt"})
+                    continue
+                if (root / "reject-notification-steer").exists():
+                    frame(id=request_id, error={"code": -32603, "message": "模拟通知插话拒绝"})
+                    continue
+                finish()
+                prompt = request_id
+                history(text)
+                wait_for_gate("hold-notification", present=False)
+                message("已汇总协作结果")
+                if not (root / "hold-steered-turn").exists():
+                    finish()
                 continue
             assert text in {"插话内容", "插话后完成"}
             finish()

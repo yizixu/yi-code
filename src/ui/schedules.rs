@@ -18,7 +18,7 @@ use chrono::{Duration as ChronoDuration, Local};
 use gpui::{assets::IconName as Asset, component::checkbox::Checkbox};
 use serde_json::Value;
 use std::collections::HashSet;
-use yi_code::cli;
+use yi_engine::cli;
 
 mod runtime;
 pub(super) use runtime::ScheduleUi;
@@ -158,7 +158,7 @@ impl ScheduleEditor {
     }
 
     fn build_trigger(&self, cx: &App) -> Result<ScheduleTrigger> {
-        let raw = match self.trigger_kind {
+        Ok(match self.trigger_kind {
             TriggerKind::Once => ScheduleTrigger::Once {
                 at: self.once_at.read(cx).value().to_string(),
             },
@@ -185,8 +185,7 @@ impl ScheduleEditor {
             TriggerKind::Cron => ScheduleTrigger::Cron {
                 expression: self.cron_expr.read(cx).value().to_string(),
             },
-        };
-        raw.normalize()
+        })
     }
 }
 
@@ -198,6 +197,17 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<Value> {
+        let outcome = self.execute_schedule(action, sender, window, cx)?;
+        Ok(outcome.response(&self.schedules.store, &self.view.library))
+    }
+
+    fn execute_schedule(
+        &mut self,
+        action: cli::Schedule,
+        sender: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Outcome> {
         let outcome = schedule_commands::execute(
             &mut self.schedules.store,
             &self.view.library,
@@ -208,18 +218,20 @@ impl Workspace {
         match &outcome {
             Outcome::Read(_) => {}
             Outcome::Run { .. } => self.tick_schedules(window, cx),
-            Outcome::Updated(_) | Outcome::Deleted(..) => {
-                if let Outcome::Deleted(id, _) = &outcome {
-                    if self.schedule_view.selected == Some(*id) {
-                        self.schedule_view.selected = None;
-                    }
-                    self.collapsed_schedules.remove(id);
+            Outcome::Deleted(task) => {
+                if self.schedule_view.selected == Some(task.id) {
+                    self.schedule_view.selected = None;
                 }
+                self.collapsed_schedules.remove(&task.id);
+                self.tick_schedules(window, cx);
+                cx.notify();
+            }
+            Outcome::Saved(_) | Outcome::Toggled(_) => {
                 self.arm_schedule_timer(window, cx);
                 cx.notify();
             }
         }
-        Ok(outcome.response(&self.schedules.store))
+        Ok(outcome)
     }
 
     fn trigger_schedule_now(
@@ -227,8 +239,9 @@ impl Workspace {
         id: Uuid,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Result<Value> {
-        self.handle_cli_schedule_action(cli::Schedule::Run { id }, None, window, cx)
+    ) -> Result<()> {
+        self.execute_schedule(cli::Schedule::Run { id }, None, window, cx)?;
+        Ok(())
     }
 
     // ─── Editor State & Actions ──────────────────────────────────────────────
@@ -493,15 +506,6 @@ impl Workspace {
                 ScheduleTarget::Group { group_id }
             }
         };
-        if let Err(err) = self
-            .view
-            .library
-            .validate_schedule_target(&target, None, |agent| self.settings.provider_enabled(agent))
-        {
-            self.error = Some(format!("{err:#}"));
-            cx.notify();
-            return;
-        }
         let draft = ScheduleDraft {
             id,
             name: self.schedule_editor.name.read(cx).value().to_string(),
@@ -511,7 +515,13 @@ impl Workspace {
             prompt: self.schedule_editor.prompt.read(cx).value().to_string(),
             catch_up: self.schedule_editor.catch_up,
         };
-        match self.schedules.store.upsert(draft, Local::now()) {
+        match schedule_commands::save(
+            &mut self.schedules.store,
+            &self.view.library,
+            |agent| self.settings.provider_enabled(agent),
+            draft,
+            None,
+        ) {
             Ok(saved) => {
                 self.arm_schedule_timer(window, cx);
                 self.schedule_view.selected = Some(saved.id);
@@ -537,21 +547,21 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match self.schedules.store.delete(id) {
-            Ok(removed) => {
-                self.arm_schedule_timer(window, cx);
-                if self.schedule_view.selected == Some(id) {
-                    self.schedule_view.selected = None;
-                }
-                self.collapsed_schedules.remove(&id);
+        match self.execute_schedule(
+            cli::Schedule::Delete { id, confirm: true },
+            None,
+            window,
+            cx,
+        ) {
+            Ok(Outcome::Deleted(removed)) => {
                 self.close_form(window, cx);
                 self.push_notice(
                     notices::NoticeLevel::Success,
                     format!("已删除定时任务「{}」", removed.name),
                     cx,
                 );
-                cx.notify();
             }
+            Ok(_) => unreachable!(),
             Err(err) => {
                 self.error = Some(format!("{err:#}"));
                 cx.notify();
@@ -563,9 +573,13 @@ impl Workspace {
         let Some(current) = self.schedules.store.get(id).map(|t| t.enabled) else {
             return;
         };
-        match self.schedules.store.set_enabled(id, !current, Local::now()) {
-            Ok(saved) => {
-                self.arm_schedule_timer(window, cx);
+        let action = if current {
+            cli::Schedule::Disable { id }
+        } else {
+            cli::Schedule::Enable { id }
+        };
+        match self.execute_schedule(action, None, window, cx) {
+            Ok(Outcome::Toggled(saved)) => {
                 let verb = if saved.enabled {
                     "已启用"
                 } else {
@@ -576,8 +590,8 @@ impl Workspace {
                     format!("{verb}定时任务「{}」", saved.name),
                     cx,
                 );
-                cx.notify();
             }
+            Ok(_) => unreachable!(),
             Err(err) => {
                 self.push_notice(notices::NoticeLevel::Error, format!("{err:#}"), cx);
             }
@@ -1822,7 +1836,11 @@ impl Workspace {
         let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
         let editor = &self.schedule_editor;
 
-        let trigger_preview = match editor.build_trigger(cx) {
+        let trigger_preview = match editor
+            .build_trigger(cx)
+            .and_then(ScheduleTrigger::normalize)
+        {
+            Ok(_) if !editor.enabled => (true, "已暂停".into()),
             Ok(trigger) => match trigger.next_after(Local::now()) {
                 Ok(Some(dt)) => (
                     true,

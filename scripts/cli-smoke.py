@@ -10,7 +10,7 @@ from pathlib import Path
 from queue import Empty, Queue
 import subprocess
 import tempfile
-from threading import Thread
+from threading import Barrier, Thread
 import time
 import uuid
 
@@ -18,6 +18,7 @@ import uuid
 ROOT = Path(__file__).resolve().parents[1]
 RELEASE = ROOT / "target" / "release"
 APP = RELEASE / "yi-code-acp-smoke.exe"
+MCP_SMOKE = import_module("mcp-smoke")
 
 
 def wait_for(read, label):
@@ -30,25 +31,10 @@ def wait_for(read, label):
     raise AssertionError(label)
 
 
-def stop_app(app, handle, log):
-    import win32con
-    import win32gui
-
-    if handle and win32gui.IsWindow(handle):
-        win32gui.PostMessage(handle, win32con.WM_CLOSE, 0, 0)
-    try:
-        code = app.wait(timeout=12)
-    except subprocess.TimeoutExpired:
-        app.terminate()
-        app.wait(timeout=8)
-        raise
-    assert code == 0, ("工作台未正常退出", code, log.read_text(encoding="utf-8", errors="replace")[-8000:])
-
-
 @contextmanager
 def watch_session(cli, env, slug):
     process = subprocess.Popen([cli, "session", "watch", slug, "--json"], env=env,
-                               stdout=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW)
+                               stdout=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
     lines = Queue()
 
     def read_stdout():
@@ -74,6 +60,8 @@ def watch_session(cli, env, slug):
             snapshot = body["result"]
             assert snapshot["session_id"] == slug and isinstance(snapshot["name"], str), snapshot
             assert isinstance(snapshot["status"], str), snapshot
+            assert isinstance(snapshot["can_steer"], bool) and isinstance(snapshot["unread"], bool), snapshot
+            assert snapshot["active_turn_id"] == next(iter(snapshot["active_messages"]), None), snapshot
             for key in ("messages", "queue", "approvals", "questions", "active_messages"):
                 assert isinstance(snapshot[key], list), snapshot
             assert snapshot != last, (label, "重复推送相同快照", snapshot)
@@ -97,17 +85,13 @@ def watch_session(cli, env, slug):
 
 
 @contextmanager
-def watch_window(start_app, slug, log):
-    if start_app is None:
-        yield (lambda snapshot: None), None, None
-        return
-
+def session_window(start_app, log, prefix, *args):
     import win32gui
     import win32process
+    import winerror
     from pywinauto import Application
 
-    app = start_app("--watch-session", slug)
-    prefix = f"yi-code · 会话 · {slug}"
+    app = start_app(*args)
     handle = None
 
     def find_window():
@@ -118,20 +102,16 @@ def watch_window(start_app, slug, log):
             if (win32process.GetWindowThreadProcessId(hwnd)[1] == app.pid and win32gui.IsWindowVisible(hwnd)
                     and win32gui.GetWindowText(hwnd).startswith(prefix)):
                 windows.append(hwnd)
+            return True
 
-        win32gui.EnumWindows(inspect, None)
+        try:
+            win32gui.EnumWindows(inspect, None)
+        except win32gui.error as error:
+            # 快照到达时窗口标题长度可能在两次系统读取之间变化。
+            if error.winerror != winerror.ERROR_INSUFFICIENT_BUFFER:
+                raise
+            return None
         return next(iter(windows), None)
-
-    def check_title(snapshot):
-        tail = snapshot["messages"][-1]["text"][-16:] if snapshot["messages"] else ""
-        title = (f"{prefix} · {snapshot['status']} · {len(snapshot['queue'])} · "
-                 f"{len(snapshot['approvals'])} · {tail}")
-
-        def matches():
-            assert app.poll() is None, ("订阅窗口提前退出", app.returncode, title)
-            return win32gui.GetWindowText(handle) == title
-
-        wait_for(matches, f"等待订阅窗口标题 {title!r}")
 
     try:
         handle = wait_for(find_window, f"未找到订阅窗口 {prefix}")
@@ -142,16 +122,40 @@ def watch_window(start_app, slug, log):
             item.wait("exists enabled", timeout=8)
             return item
 
+        yield app, window, control
+    finally:
+        MCP_SMOKE.stop_app(app, handle, log)
+
+
+@contextmanager
+def watch_window(start_app, slug, log, *, main_chat=False, latest=False):
+    if start_app is None:
+        yield (lambda snapshot: None), None, None
+        return
+
+    import win32gui
+
+    args = () if latest else (slug,)
+    prefix = ("主聊天 · " if main_chat else "") + f"yi-code · 会话 · {slug}"
+    mode = "--connect" if main_chat else "--watch-session"
+    with session_window(start_app, log, prefix, mode, *args) as (app, window, control):
+        handle = window.handle
+
+        def check_title(snapshot):
+            tail = snapshot["messages"][-1]["text"][-16:] if snapshot["messages"] else ""
+            title = (f"{prefix} · {snapshot['status']} · {len(snapshot['queue'])} · "
+                     f"{len(snapshot['approvals'])} · {tail}")
+
+            def matches():
+                assert app.poll() is None, ("订阅窗口提前退出", app.returncode, title)
+                return win32gui.GetWindowText(handle) == title
+
+            wait_for(matches, f"等待订阅窗口标题 {title!r}")
+
         def click(label):
             control(label).invoke()
 
         yield check_title, click, control
-    finally:
-        if handle:
-            stop_app(app, handle, log)
-        elif app.poll() is None:
-            app.terminate()
-            app.wait(timeout=5)
 
 
 def check_search(yi, slug, keyword, expected, *options):
@@ -162,7 +166,11 @@ def check_search(yi, slug, keyword, expected, *options):
 
 def check_watch(fixture, run, yi, prompts, cli, env, start_app=None):
     headless = start_app is not None
-    assert yi("status")["background"] is headless
+    status = yi("status")
+    assert status["background"] is headless, status
+    capabilities = yi("catalog")["capabilities"]
+    assert capabilities["session_watch"] and capabilities["session_steer_turn"], capabilities
+    assert capabilities["session_open"] is not headless, capabilities
     code, error = run("session", "watch", "missing-session-id")
     assert code != 0 and error["ok"] is False and "找不到指定会话" in error["error"], error
     slug = yi("session", "new", "scratch", "--agent", "antigravity", "--name", "订阅验收", "--wait")["session_id"]
@@ -287,6 +295,680 @@ def check_watch(fixture, run, yi, prompts, cli, env, start_app=None):
         stream_gate.touch()
         queue_gate.touch()
     print(("无窗口宿主和订阅窗口" if headless else "桌面宿主") + "的会话订阅验收通过。", flush=True)
+
+
+def check_watch_main_chat(fixture, yi, history, prompts, cli, env, start_app, engine):
+    import win32api
+    import win32con
+    import win32event
+
+    new = ("session", "new", "scratch", "--agent", "antigravity", "--wait", "--name")
+    other = yi(*new, "主聊天切换验收")["session_id"]
+    slug = yi(*new, "主聊天订阅验收")["session_id"]
+    log = fixture.parent / "app.log"
+    stream_gate = fixture / "continue-stream"
+    queue_gate = fixture / "continue-queue"
+    stream_gate.unlink(missing_ok=True)
+    queue_gate.unlink(missing_ok=True)
+    front = "流式前段 · "
+    back = "流式后段 · "
+    approval_text = "拒绝写入"
+    first_text = "合成流式回复"
+    queued_text = "队列等待"
+
+    def send(text):
+        return yi("session", "send", slug, "--text", text)["message_id"]
+
+    def reply(message, state, timeout="8"):
+        result = yi("session", "wait", slug, message, "--timeout", timeout)
+        assert result["state"] == state and result["message_id"] == message, result
+        return result
+
+    def check_continuity():
+        assert engine.poll() is None, ("yi serve 提前退出", engine.pid, engine.returncode)
+        for handle, process_id in ((worker, worker_pid), (acp, pid)):
+            assert win32event.WaitForSingleObject(handle, 0) == win32event.WAIT_TIMEOUT, ("会话进程提前退出", process_id)
+        status = yi("status")
+        assert status["background"] is True, status
+
+    def streaming(snapshot, message):
+        return (snapshot["status"] == "running" and snapshot["active_messages"] == [message]
+                and snapshot["messages"] and snapshot["messages"][-1]["text"] == front)
+
+    pid, = {event["pid"] for event in history(slug)}
+    worker_pid, = [event["worker_pid"] for event in history(slug) if "start" in event]
+    assert worker_pid != engine.pid
+    worker = win32api.OpenProcess(win32con.SYNCHRONIZE, False, worker_pid)
+    acp = win32api.OpenProcess(win32con.SYNCHRONIZE, False, pid)
+    try:
+        check_continuity()
+        with watch_session(cli, env, slug) as read:
+            with watch_window(start_app, slug, log, main_chat=True) as (check_title, click, control):
+                initial = read("主聊天首次订阅")
+                assert initial["status"] == "ready", initial
+                assert not initial["messages"] and not initial["approvals"] and not initial["queue"], initial
+                check_title(initial)
+                check_continuity()
+
+                def enter(text):
+                    field = control("聊天消息", "Edit")
+                    field.set_edit_text(text)
+                    wait_for(lambda: field.get_value() == text, "主聊天输入")
+
+                enter("切换时保留此草稿")
+                click("主聊天切换验收")
+                wait_for(lambda: control("聊天消息", "Edit").get_value() == "", "会话草稿隔离")
+                click("主聊天订阅验收")
+                wait_for(lambda: control("聊天消息", "Edit").get_value() == "切换时保留此草稿", "切回后恢复草稿")
+                check_title(initial)
+                assert not prompts(other)
+                approval = send(approval_text)
+                pending = read("主聊天待审批", lambda s: s["status"] == "awaiting_approval"
+                               and s["active_messages"] == [approval] and s["approvals"])
+                request, = pending["approvals"]
+                assert request["tool_call"]["title"] == "写入合成文件", request
+                check_title(pending)
+                click("拒绝一次")
+                assert reply(approval, "completed")["replies"] == ["模拟拒绝完成"]
+
+                first = send(first_text)
+                partial = read("主聊天流式前段", lambda s: streaming(s, first))
+                assert not partial["queue"] and not partial["approvals"], partial
+                check_title(partial)
+                control(front, "Document")
+                enter(queued_text)
+                click("加入队列")
+                queued = read("主聊天消息入队", lambda s: s["queue"])
+                item, = queued["queue"]
+                second = item["id"]
+                wait_for(lambda: control("聊天消息", "Edit").get_value() == "", "发送成功后清除草稿")
+                assert item["text"] == queued_text and second != first, queued
+                assert streaming(queued, first), queued
+                check_title(queued)
+
+            check_continuity()
+            reply(first, "running", "0")
+            reply(second, "queued", "0")
+            # 首次关窗后才放行当前轮，让排队轮次在重开前启动。
+            stream_gate.touch()
+            assert reply(first, "completed")["replies"] == [front, back + first_text]
+            resumed = read("主聊天关窗后队列推进", lambda s: streaming(s, second))
+            assert not resumed["queue"] and not resumed["approvals"], resumed
+            check_continuity()
+
+            with watch_window(start_app, slug, log, main_chat=True, latest=True) as (check_title, _, _):
+                check_title(resumed)
+                check_continuity()
+
+            check_continuity()
+            queue_gate.touch()
+            assert reply(second, "completed")["replies"] == [front, back + queued_text]
+            done = read("主聊天再次关窗后排队轮次完成", lambda s: s["status"] in ("ready", "unread")
+                        and s["messages"] and s["messages"][-1]["text"] == back + queued_text)
+            assert not done["queue"] and not done["approvals"] and not done["active_messages"], done
+
+        check_continuity()
+        events = history(slug)
+        assert {event["pid"] for event in events} == {pid}, events
+        trace = prompts(slug)
+        assert trace == [approval_text, first_text, queued_text], trace
+    finally:
+        acp.Close()
+        worker.Close()
+        stream_gate.touch()
+        queue_gate.touch()
+    print("主聊天切换、草稿、审批、入队、关窗后宿主与 Worker 及模拟 ACP 连续运行、队列推进及重开验收通过。", flush=True)
+
+
+def check_watch_queue(root, run, yi, prompts, cli, env, start_app, *, headless):
+    assert yi("status")["background"] is headless
+    slug = yi("session", "new", "scratch", "--agent", "antigravity", "--name", "主聊天队列验收", "--wait")["session_id"]
+    prefix = f"主聊天 · yi-code · 会话 · {slug}"
+    approval_text, original_text = "拒绝写入", "插话验收"
+    rejected_text, race_text, finish_text = "拒绝这条插话", "插话内容", "插话后完成"
+    first_text, second_text = "剩余队列甲", "剩余队列乙"
+
+    def send(text):
+        return yi("session", "send", slug, "--text", text)["message_id"]
+
+    def reply(message, state, timeout="8"):
+        result = yi("session", "wait", slug, message, "--timeout", timeout)
+        assert result["message_id"] == message and result["state"] == state, result
+        return result
+
+    def queue_ids(snapshot):
+        return [item["id"] for item in snapshot["queue"]]
+
+    def check_state(snapshot):
+        detail = yi("session", "show", slug)
+        row = next(item for item in yi("session", "list") if item["id"] == slug)
+        for field in ("active_turn_id", "can_steer", "unread"):
+            assert detail[field] == row[field] == snapshot[field], (field, detail, row, snapshot)
+
+    def check_buttons(window, snapshot):
+        check_state(snapshot)
+        count = len(snapshot["queue"])
+        expected = ["移除"] * count
+        expected.extend(f"移到队首 · 第 {index} 条" for index in range(2, count + 1))
+        if snapshot["can_steer"]:
+            expected.extend(f"插入当前轮 · 第 {index} 条" for index in range(1, count + 1))
+
+        def buttons_match():
+            names = [item.window_text() for item in window.descendants(control_type="Button")]
+            queue_buttons = [name for name in names if name.startswith(("移除", "移到队首", "插入当前轮"))]
+            return sorted(queue_buttons) == sorted(expected)
+
+        wait_for(buttons_match, f"主聊天队列按钮应为 {expected}")
+
+    with watch_session(cli, env, slug) as read:
+        with session_window(start_app, root / "app.log", prefix, "--connect", slug) as (_, window, control):
+            assert read("队列验收初始快照")["can_steer"] is False
+            approval = send(approval_text)
+            read("等待审批轮", lambda s: s["status"] == "awaiting_approval")
+            original = send(original_text)
+            first = send(first_text)
+            pending = read("审批期间入队", lambda s: queue_ids(s) == [original, first])
+            assert pending["active_messages"] == [approval] and pending["can_steer"] is False, pending
+            check_buttons(window, pending)
+            control("拒绝一次").invoke()
+            reply(approval, "completed")
+            active = read("原轮开始", lambda s: s["active_messages"] == [original])
+            assert active["can_steer"] is True, active
+
+            second = send(second_text)
+            rejected = send(rejected_text)
+            read("三条消息入队", lambda s: queue_ids(s) == [first, second, rejected])
+            moved = yi("session", "move-to-front", slug, second)
+            assert moved["message_id"] == second, moved
+            reordered = read("CLI 置顶", lambda s: queue_ids(s) == [second, first, rejected])
+            check_buttons(window, reordered)
+            control("移到队首 · 第 3 条").invoke()
+            read("主聊天置顶", lambda s: queue_ids(s) == [rejected, second, first])
+
+            queue = yi("session", "queue", slug)
+            assert [item["id"] for item in queue] == [rejected, second, first], queue
+            code, stale = run("session", "steer", slug, first, "--turn", approval)
+            assert code != 0 and stale["ok"] is False and stale["code"] == "stale_turn", stale
+            unchanged = yi("session", "queue", slug)
+            assert unchanged == queue, (queue, unchanged)
+            reply(first, "queued", "0")
+
+            submitted = yi("session", "steer", slug, rejected, "--turn", original)
+            assert submitted["accepted"] and submitted["message_id"] == rejected, submitted
+            failed = reply(rejected, "failed")
+            assert failed["steered"] and not failed["replies"] and "模拟插话未接受" in failed["error"], failed
+            declined = read("拒绝插话并出队", lambda s: queue_ids(s) == [second, first]
+                            and "插话未确认" in (s["error"] or ""))
+            assert declined["active_messages"] == [original] and declined["can_steer"] is True, declined
+            code, result = run("session", "cancel", slug, "--message", rejected)
+            assert code != 0 and "已离开当前轮" in result["error"], result
+            window.child_window(title_re=".*插话未确认.*", found_index=0).wait("visible", timeout=8)
+
+        # 主聊天关窗后再入队，重开时从宿主恢复队列和原轮。
+        finisher = send(finish_text)
+        remaining = [second, first, finisher]
+        queued = read("关窗后继续入队", lambda s: queue_ids(s) == remaining)
+        assert queued["active_messages"] == [original] and queued["can_steer"] is True, queued
+        with session_window(start_app, root / "app.log", prefix, "--connect", slug) as (_, window, control):
+            check_buttons(window, queued)
+            raced = send(race_text)
+            read("并发插话前入队", lambda s: queue_ids(s) == [*remaining, raced])
+            barrier = Barrier(2, timeout=8)
+
+            def claim():
+                barrier.wait()
+                return run("session", "steer", slug, raced, "--turn", original)
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                claims = [pool.submit(claim) for _ in range(2)]
+                outcomes = [claim.result() for claim in claims]
+            accepted, = [body for code, body in outcomes if code == 0]
+            denied, = [body for code, body in outcomes if code != 0]
+            assert accepted["ok"] and accepted["result"]["accepted"] and accepted["result"]["message_id"] == raced, outcomes
+            assert denied["ok"] is False and "消息已发出或移除" in denied["error"], outcomes
+            shared_turn = read("并发 CLI 插话只出队一次", lambda s: queue_ids(s) == remaining
+                               and s["active_messages"] == [original, raced])
+            assert shared_turn["can_steer"] is True, shared_turn
+
+            check_buttons(window, shared_turn)
+            control("插入当前轮 · 第 3 条").invoke()
+            shared = reply(finisher, "completed")
+            assert shared["steered"] and "模拟收到插话" in "".join(shared["replies"]), shared
+            for message in (original, raced):
+                result = reply(message, "completed", "0")
+                assert result["steered"] is (message == raced) and result["replies"] == shared["replies"], result
+            assert reply(rejected, "failed", "0") == failed
+
+        for message, text in ((second, second_text), (first, first_text)):
+            result = reply(message, "completed")
+            assert result["steered"] is False and result["replies"][-1] == "流式后段 · " + text, result
+        done = read("剩余队列发送完成", lambda s: not s["queue"] and not s["active_messages"]
+                    and s["messages"][-1]["text"] == "流式后段 · " + first_text)
+        assert done["can_steer"] is False and not yi("session", "queue", slug), done
+
+    trace = prompts(slug)
+    assert trace == [approval_text, original_text, rejected_text, race_text, finish_text, second_text, first_text], trace
+    assert yi("status")["background"] is headless
+    print(("无窗口宿主" if headless else "桌面宿主") + "的 CLI 与主聊天队列置顶、插话、并发及重开验收通过。", flush=True)
+
+
+def check_watch_archive(root, run, yi, cli, env, start_app, *, headless):
+    import win32gui
+
+    assert yi("status")["background"] is headless
+    host = "无窗口宿主" if headless else "桌面宿主"
+    name = f"归档验收 · {host}"
+    remaining_name = f"归档验收备用会话 · {host}"
+
+    def create(label):
+        created = yi("session", "new", "scratch", "--agent", "antigravity", "--name", label,
+                     "--standalone", "--wait", "--text", "归档验收首轮")
+        slug = created["session_id"]
+        reply = yi("session", "wait", slug, created["message_id"], "--timeout", "8")
+        assert reply["state"] == "completed", reply
+        return slug
+
+    remaining = create(remaining_name)
+    slug = create(name)
+    attachment = root / f"归档验收附件 · {host}.txt"
+    attachment.write_text("归档验收附件", encoding="utf-8")
+    draft = "外部归档并刷新后保留此草稿"
+    prefix = "主聊天 · yi-code · 会话 · "
+    with session_window(start_app, root / "app.log", prefix + slug, "--connect", slug) as (app, window, control):
+        handle = window.handle
+        archive = window.child_window(title="归档会话", control_type="Button")
+        active_row = window.child_window(title=name, control_type="Button")
+        remaining_row = window.child_window(title=remaining_name, control_type="Button")
+        restore_label = f"恢复会话 · {name}"
+        restore_row = window.child_window(title=restore_label, control_type="Button")
+        draft_error = "有未发送的草稿或附件"
+
+        def selected(session):
+            title = f"{prefix}{session} · "
+            wait_for(lambda: win32gui.GetWindowText(handle).startswith(title), f"主聊天未选中会话 {session}")
+
+        def composer():
+            return control("聊天消息", "Edit")
+
+        def archive_button():
+            wait_for(lambda: sum(item.window_text() == "归档会话" for item in
+                                 window.descendants(control_type="Button")) == 1,
+                     "普通会话列表应只有选中行提供归档按钮")
+            return control("归档会话")
+
+        def rejected(reason):
+            notice = window.child_window(title_re=f".*{reason}.*", found_index=0)
+            notice.wait_not("exists", timeout=8)
+            archive_button().invoke()
+            notice.wait("visible", timeout=8)
+            selected(slug)
+            session = yi("session", "show", slug)
+            assert session["status"] != "archived", session
+
+        def open_archived():
+            control("已归档").invoke()
+            control("返回会话")
+            archive.wait_not("exists", timeout=8)
+            remaining_row.wait_not("exists", timeout=8)
+            return control(restore_label)
+
+        def restore():
+            open_archived().invoke()
+            selected(slug)
+            control("已归档")
+            restore_row.wait_not("exists", timeout=8)
+            control(name)
+            session = yi("session", "show", slug)
+            assert session["status"] != "archived", session
+
+        control(name)
+        control(remaining_name)
+        with watch_session(cli, env, slug) as read:
+            message = yi("session", "send", slug, "--text", "拒绝写入")["message_id"]
+            read("归档验收等待审批", lambda s: s["status"] == "awaiting_approval"
+                 and s["active_messages"] == [message])
+            rejected("有待审批操作")
+            control("拒绝一次").invoke()
+            reply = yi("session", "wait", slug, message, "--timeout", "8")
+            assert reply["state"] == "completed", reply
+            read("归档验收审批结束", lambda s: s["status"] in ("ready", "unread")
+                 and not s["active_messages"] and not s["approvals"])
+
+        assert composer().get_value() == ""
+        pick_watch_attachments(app.pid, control("添加附件"), [attachment])
+        remove = control(f"移除附件 {attachment.name}")
+        rejected(draft_error)
+        remove.invoke()
+        remove.wait_not("exists", timeout=8)
+
+        archive_button().invoke()
+        selected(remaining)
+        active_row.wait_not("exists", timeout=8)
+        archive_button()
+        session = yi("session", "show", slug)
+        assert session["status"] == "archived", session
+        open_archived()
+        selected(remaining)
+        control("返回会话").invoke()
+        restore_row.wait_not("exists", timeout=8)
+        control(remaining_name)
+        selected(remaining)
+        restore()
+
+        composer().set_edit_text(draft)
+        wait_for(lambda: composer().get_value() == draft, "归档验收草稿未填入")
+        rejected(draft_error)
+        pick_watch_attachments(app.pid, control("添加附件"), [attachment])
+        remove.wait("exists enabled", timeout=8)
+        assert composer().get_value() == draft
+
+        code, body = run("session", "archive", slug)
+        assert code == 0 and body["ok"] and body["result"] == {"archived": [slug], "skipped": []}, body
+        control("刷新").invoke()
+        selected(remaining)
+        active_row.wait_not("exists", timeout=8)
+        wait_for(lambda: composer().get_value() == "", "外部归档刷新后草稿进入了其他会话")
+        window.child_window(title_re="^移除附件 ", control_type="Button", found_index=0).wait_not("exists", timeout=8)
+        restore()
+        wait_for(lambda: composer().get_value() == draft, "恢复后未找回原会话草稿")
+        remove.wait("exists enabled", timeout=8)
+
+        helper_name = f"恢复清理验收 · {host}"
+        helper = yi("session", "new", "scratch", "--agent", "antigravity", "--name", helper_name,
+                    "--text", "生成协助结果", sender=slug)["session_id"]
+        wait_for(lambda: yi("session", "show", helper)["status"] == "archived", "助手未自动归档")
+        control("已归档").invoke()
+        # Windows 打开的文件会阻止删除。恢复成功后应提示清理失败，避免客户端重复恢复。
+        result_file = Path(env["YI_CODE_DATA_DIR"]) / "library" / "helper-results" / f"{helper}.json"
+        with result_file.open("rb"):
+            control(f"恢复会话 · {helper_name}").invoke()
+            selected(helper)
+            window.child_window(title_re=".*会话已恢复，清理协助结果失败.*", found_index=0).wait("visible", timeout=8)
+        restored = yi("session", "show", helper)
+        assert restored["status"] != "archived" and restored["helper_for"] is None, restored
+        assert run("session", "restore", helper)[0] != 0
+
+    assert yi("status")["background"] is headless
+    print(f"{host}的主聊天归档、恢复、忙碌和草稿附件阻止及外部刷新验收通过。", flush=True)
+
+
+def menu_click(handle, item):
+    import win32api
+    import win32con
+    import win32gui
+
+    # 使用 UIA 定位菜单元素，直接向隔离桌面的窗口投递鼠标消息。
+    time.sleep(.25)
+    center = item.rectangle().mid_point()
+    pos = win32api.MAKELONG(*win32gui.ScreenToClient(handle, (center.x, center.y)))
+    win32gui.SendMessage(handle, win32con.WM_MOUSEMOVE, 0, pos)
+    win32gui.SendMessage(handle, win32con.WM_LBUTTONDOWN, win32con.MK_LBUTTON, pos)
+    win32gui.SendMessage(handle, win32con.WM_LBUTTONUP, 0, pos)
+
+
+def check_watch_workspaces(root, yi, start_app):
+    project = root / "客户端项目"
+    project.mkdir()
+    yi("project", "add", str(project))
+    with session_window(start_app, root / "app.log", "yi-code · 主聊天", "--connect") as (_, window, control):
+        def edit(current, action, name, submit):
+            menu_click(window.handle, control("切换工作区 · " + current))
+            menu_click(window.handle, control(action, "MenuItem"))
+            field = control("工作区名称", "Edit")
+            field.set_edit_text(name)
+            wait_for(lambda: field.get_value() == name, "工作区名称未写入")
+            control(submit).invoke()
+            control("切换工作区 · 客户端项目 / " + name)
+            entry, = [row for row in yi("workspace", "list") if row["name"] == name]
+            return entry["id"]
+
+        wid = edit("对话", "在已有项目新建工作区…", "测试工作区", "创建工作区")
+        assert edit("客户端项目 / 测试工作区", "重命名当前工作区…", "测试改名", "保存修改") == wid
+        assert yi("status")["workspace_id"] == wid
+    yi("workspace", "delete", wid, "--confirm")
+    print("主聊天客户端通过独立引擎新建、切换、重命名工作区通过。", flush=True)
+
+
+def check_watch_main_chat_config(fixture, yi, cli, env, start_app, open_app):
+
+    defaults = fixture / "bot-defaults"
+    defaults.touch()
+    try:
+        created = yi("session", "new", "scratch", "--agent", "antigravity", "--name", "主聊天配置验收", "--wait")
+    finally:
+        defaults.unlink()
+    slug = created["session_id"]
+
+    initial = {"test-provider": "fast", "thought_level": "low", "speed": "default", "mode": "ask"}
+
+    def current_config():
+        return {slot["key"]: slot["current"] for slot in yi("session", "show", slug)["config"]}
+
+    def check_initial():
+        actual = current_config()
+        assert actual == initial, actual
+
+    changes = (
+        ("模型", "模拟快速", "模拟深度", "test-provider", "deep"),
+        ("思考强度", "low", "high", "thought_level", "high"),
+        ("速度", "default", "priority", "speed", "priority"),
+    )
+    labels = [f"{name}：{before}" for name, before, *_ in changes]
+    prefix = f"主聊天 · yi-code · 会话 · {slug}"
+    with session_window(start_app, fixture.parent / "app.log", prefix, "--connect", slug) as (_, window, control):
+        handle = window.handle
+
+        def choose(label, choice):
+            menu_click(handle, control(label))
+            menu_click(handle, control(choice, "MenuItem"))
+
+        check_initial()
+        expected = initial.copy()
+        for name, before, choice, key, value in changes:
+            choose(f"{name}：{before}", choice)
+            expected[key] = value
+            wait_for(lambda: current_config() == expected, f"session show 未更新 {key}={value}")
+            control(f"{name}：{choice}")
+
+        updated = yi("session", "config", slug, "--model", "fast", "--effort", "low", "--speed", "default")
+        assert updated["accepted"] and updated["session_id"] == slug, updated
+        for label in labels:
+            control(label)
+        check_initial()
+
+        choose(labels[0], "模拟受限")
+        window.child_window(title_re=".*切换模型失败（错误码 -32602）.*", found_index=0).wait("visible", timeout=8)
+        for label in labels:
+            control(label)
+        check_initial()
+
+        # 模拟 ACP 在流式回复中主动切换模型，客户端应显示新值并保持禁用。
+        stream_gate = fixture / "hold-scroll"
+        stream_gate.touch()
+        try:
+            with watch_session(cli, env, slug) as read:
+                before = read("初始配置")
+                assert before["configurable"] and before["config_revision"] > 0, before
+                message = yi("session", "send", slug, "--text", "滚动验收")["message_id"]
+                busy = read("运行时切换模型", lambda s: s["config_revision"] != before["config_revision"])
+                assert busy["active_messages"] == [message] and not busy["configurable"], busy
+                assert "config" not in busy, busy
+                labels[0] = "模型：模拟深度"
+                for label in labels:
+                    button = window.child_window(title=label, control_type="Button")
+                    button.wait("visible", timeout=8)
+                    button.wait_not("enabled", timeout=8)
+                    assert button.is_visible(), label
+        finally:
+            stream_gate.unlink()
+        reply = yi("session", "wait", slug, message, "--timeout", "8")
+        assert reply["state"] == "completed", reply
+        for label in labels:
+            control(label)
+
+        # 完整工作台接管时保留客户端，通过新宿主修改配置并等待客户端自动重连。
+        open_app()
+        updated = yi("session", "config", slug, "--model", "fast", "--speed", "priority")
+        assert updated["accepted"], updated
+        control("模型：模拟快速")
+        control("速度：priority")
+        choose("思考强度：low", "high")
+        control("思考强度：high")
+        assert current_config() == {**expected, "test-provider": "fast"}
+
+    print("主聊天配置双向同步、拒绝后保留实际配置、忙碌禁用及桌面接管后重连验收通过。", flush=True)
+
+
+def pick_watch_attachments(pid, open_picker, paths):
+    import win32con
+    import win32gui
+    import win32process
+
+    def find_dialog():
+        dialogs = []
+
+        def inspect(hwnd, _):
+            if (win32process.GetWindowThreadProcessId(hwnd)[1] == pid and win32gui.IsWindowVisible(hwnd)
+                    and win32gui.GetClassName(hwnd) == "#32770"):
+                dialogs.append(hwnd)
+            return True
+
+        win32gui.EnumWindows(inspect, None)
+        assert len(dialogs) <= 1, ("附件选择框不唯一", dialogs)
+        return next(iter(dialogs), None)
+
+    assert not find_dialog(), "添加附件前已有原生对话框"
+    open_picker.invoke()
+    dialog = wait_for(find_dialog, "未打开原生附件选择框")
+
+    def filename_edit():
+        fields = []
+
+        def inspect(hwnd, _):
+            if win32gui.GetClassName(hwnd) == "Edit":
+                parent = win32gui.GetParent(hwnd)
+                while parent and parent != dialog:
+                    # 通用文件对话框的文件名组合框为 cmb13。
+                    if win32gui.GetDlgCtrlID(parent) == 1148:
+                        fields.append(hwnd)
+                        break
+                    parent = win32gui.GetParent(parent)
+            return True
+
+        win32gui.EnumChildWindows(dialog, inspect, None)
+        return next(iter(fields), None)
+
+    try:
+        edit = wait_for(filename_edit, "未找到文件名输入框")
+        names = " ".join(f'"{path}"' for path in paths)
+        _, written = win32gui.SendMessageTimeout(edit, win32con.WM_SETTEXT, 0, names, win32con.SMTO_ABORTIFHUNG, 3000)
+        assert written, "无法填入原生附件选择框的文件名"
+        confirm = win32gui.GetDlgItem(dialog, win32con.IDOK)
+        # 向对话框发送 IDOK 的 BN_CLICKED，避免依赖桌面激活状态。
+        win32gui.PostMessage(dialog, win32con.WM_COMMAND, win32con.IDOK, confirm)
+        wait_for(lambda: not win32gui.IsWindow(dialog), "原生附件选择框未确认")
+    finally:
+        if win32gui.IsWindow(dialog):
+            win32gui.PostMessage(dialog, win32con.WM_CLOSE, 0, 0)
+
+
+def check_watch_main_chat_actions(root, yi, history, cli, env, start_app):
+    from urllib.parse import urlsplit
+    from urllib.request import url2pathname
+
+    import win32gui
+
+    catalog = yi("catalog")
+    scratch, = [item["id"] for item in catalog["workspaces"] if item["scratch"]]
+    assert [item["agent"] for item in catalog["providers"] if item["enabled"]] == ["antigravity"], catalog
+    assert not yi("session", "list", "--archived"), "启动主聊天前应无任何会话"
+    assert yi("status")["background"] is True
+
+    attachments = {
+        "验收 说明.txt": "模拟附件一".encode("utf-8"),
+        "验收 指南.md": "模拟附件二".encode("utf-8"),
+    }
+    for name, content in attachments.items():
+        (root / name).write_bytes(content)
+    sent_text = "验收附件 · 主聊天多选"
+    hit = "已收到附件消息"
+    keyword = "收到附件"
+    fillers = [f"主聊天历史填充 {index}" for index in range(1, 11)]
+
+    with session_window(start_app, root / "app.log", "yi-code · 主聊天", "--connect") as (app, window, control):
+        control("新建会话").invoke()
+        session, = wait_for(lambda: yi("session", "list", "--archived"), "主聊天未直接创建会话")
+        slug = session["id"]
+        assert session["workspace_id"] == scratch and session["agent"] == "Antigravity", session
+        prefix = f"主聊天 · yi-code · 会话 · {slug} · "
+        handle = window.handle
+        wait_for(lambda: win32gui.GetWindowText(handle).startswith(prefix), "主聊天未选中新会话")
+        control(session["name"])
+
+        with watch_session(cli, env, slug) as read:
+            ready = read("新会话就绪", lambda s: s["status"] == "ready")
+            assert not ready["messages"] and not ready["queue"], ready
+            pick_watch_attachments(app.pid, control("添加附件"), [root / name for name in attachments])
+            remove_buttons = [control(f"移除附件 {name}") for name in attachments]
+            composer = control("聊天消息", "Edit")
+            composer.set_edit_text(sent_text)
+            wait_for(lambda: composer.get_value() == sent_text, "主聊天附件消息未填入")
+            control("发送消息").invoke()
+            sent = read("主聊天附件消息发送完成", lambda s: s["status"] in ("ready", "unread")
+                        and s["messages"] and s["messages"][-1]["text"] == hit)
+            assert not sent["queue"] and not sent["active_messages"], sent
+            wait_for(lambda: composer.get_value() == "", "主聊天附件消息发送后未清除草稿")
+            for button in remove_buttons:
+                button.wait_not("exists", timeout=8)
+
+            # 十轮至少产生二十条新消息，将附件回复移出订阅快照。
+            for text in fillers:
+                receipt = yi("session", "send", slug, "--text", text)
+                result = yi("session", "wait", slug, receipt["message_id"], "--timeout", "8")
+                assert result["state"] == "completed", result
+            recent = read("主聊天历史填充完成", lambda s: s["status"] in ("ready", "unread")
+                          and s["messages"] and s["messages"][-1]["text"] == "流式后段 · " + fillers[-1])
+            assert all(keyword not in row["text"] for row in recent["messages"]), recent
+            check_search(yi, slug, keyword, [("assistant", hit)])
+
+            hit_document = window.child_window(title=hit, control_type="Document")
+            hit_document.wait_not("exists", timeout=8)
+            control("搜索历史").invoke()
+            search = control("历史关键词", "Edit")
+            search.set_edit_text(keyword)
+            wait_for(lambda: search.get_value() == keyword, "历史关键词未填入")
+            control("搜索").invoke()
+            hit_document.wait("exists enabled", timeout=8)
+            control("关闭搜索").invoke()
+            search.wait_not("exists", timeout=8)
+            hit_document.wait_not("exists", timeout=8)
+            control("搜索历史")
+
+        prompts = [event["request"]["params"]["prompt"] for event in history(slug)
+                   if event.get("request", {}).get("method") == "session/prompt"]
+        assert len(prompts) == len(fillers) + 1, ("主聊天投递次数不符", prompts)
+        sent_blocks, *filler_blocks = prompts
+        assert [blocks[0]["text"] for blocks in filler_blocks] == fillers, prompts
+        block, = sent_blocks
+        assert block["type"] == "text", block
+        body, separator, links = block["text"].partition("\n\n附件：\n")
+        assert body == sent_text and separator, block
+        directory = Path(env["YI_CODE_DATA_DIR"]) / "attachments"
+        copies = {}
+        for line in links.splitlines():
+            label, separator, uri = line.partition("](<")
+            assert label.startswith("- [") and separator and uri.endswith(">)"), line
+            name = label[3:]
+            assert name in attachments and name not in copies, line
+            url = urlsplit(uri[:-2])
+            assert url.scheme == "file", url
+            copy = Path(url2pathname(url.path))
+            assert copy.name == name and copy.is_relative_to(directory), copy
+            copies[name] = copy.read_bytes()
+        assert copies == attachments, copies
+        assert [item["id"] for item in yi("session", "list", "--archived")] == [slug]
+        assert yi("status")["background"] is True
+    print("主聊天从空工作区新建并选中会话、原生多选附件单次投递、搜索快照之外的历史验收通过。", flush=True)
 
 
 def check_watch_attachments(root, run, yi, history, env):
@@ -493,6 +1175,53 @@ def check_watch_inputs(root, run, yi, history, cli, env, start_app=None):
     print("附件与正文、人工审批、表单回答、跳过和取消提问验收通过。", flush=True)
 
 
+def check_engine_management(project, data, run, yi):
+    catalog = yi("catalog")
+    assert catalog["capabilities"]["group_member_approve"] and not catalog["capabilities"]["terminal"]
+    refreshed = yi("catalog", "--refresh")
+    assert [row["agent"] for row in refreshed["providers"]] == [row["agent"] for row in catalog["providers"]]
+    assert run("session", "watch", "missing")[1]["code"] == "session_not_found"
+    assert run("workspace", "show", "missing")[1]["code"] == "workspace_not_found"
+    assert yi("project", "add", str(project))["git"]
+    area = yi("workspace", "create", str(project), "--name", "独立管理")
+    wid = area["id"]
+    assert yi("workspace", "edit", wid, "--name", "改名")["applied"]
+    assert yi("workspace", "show", wid)["name"] == "改名"
+    assert yi("workspace", "select", wid)["applied"]
+    assert yi("git", "status", wid)["branch"] == "main"
+    script = yi("script", "add", "--name", "版本", "--command", "git --version")["script"]
+    assert yi("script", "update", script["id"], "--name", "更新")["script"]["name"] == "更新"
+    assert yi("script", "show", "更新")["script"]["id"] == script["id"]
+    assert yi("script", "delete", "更新")["deleted_id"] == script["id"]
+    assert not yi("script", "list")["scripts"]
+    defaults = yi("settings", "get")["chat_defaults"]
+    assert yi("settings", "set", "default_thought_level", "high")["chat_defaults"]["default_thought_level"] == "high"
+    yi("settings", "set", "default_thought_level", defaults["default_thought_level"])
+    assert yi("provider", "enable", "pi")["enabled"]
+    assert not yi("provider", "disable", "pi")["enabled"]
+    saved = json.loads((data / "settings.json").read_text(encoding="utf-8"))
+    assert saved["updates"]["channel"] == "local" and saved["chat_defaults"] == defaults
+    assert saved["providers"]["antigravity"] and not saved["providers"]["pi"]
+    group = yi("group", "create", wid, "--name", "审批验收", "--agent", "antigravity", "--member", "核对")
+    gid, member = group["group_id"], group["member_id"]
+    assert run("provider", "enable", "pi", sender=member)[1]["code"] == "forbidden"
+    assert run("settings", "set", "default_full_access", "true", sender=member)[1]["code"] == "forbidden"
+    sent = yi("group", "send", gid, "--text", "取消审批", "--to", member)
+    wait = ("group", "wait", gid, sent["round_id"], "--timeout", "8")
+    assert yi(*wait)["state"] == "awaiting_approval"
+    request = yi("group", "member", "show", gid, member)["approvals"][0]["id"]
+    approve = ("group", "member", "approve", gid, member, request, "fixture-reject")
+    assert run(*approve)[0] != 0
+    assert run(*approve, "--confirm", sender=member)[0] != 0
+    assert run("workspace", "delete", wid, "--confirm")[0] != 0
+    assert yi(*approve, "--confirm")["accepted"]
+    assert yi(*wait)["state"] == "completed"
+    assert run("workspace", "delete", wid)[0] != 0
+    assert yi("workspace", "delete", wid, "--confirm") == {"applied": True}
+    assert run("workspace", "show", wid)[0] != 0 and run("group", "show", gid)[0] != 0
+    print("无窗口工作区、Git、脚本、供应商、设置、群成员审批和清理通过。", flush=True)
+
+
 def check_headless_config(run, yi, history):
     new = ("session", "new", "scratch", "--agent", "antigravity")
     created = yi(*new, "--wait", "--model", "deep", "--effort", "high", "--speed", "priority")
@@ -510,6 +1239,10 @@ def check_headless_config(run, yi, history):
     sent = yi("session", "send", slug, "--text", "切换配置后发送")
     reply = yi("session", "wait", slug, sent["message_id"], "--timeout", "8")
     assert reply["state"] == "completed" and reply["replies"][-1].endswith("切换配置后发送"), reply
+    assert yi("session", "show", slug)["unread"]
+    assert yi("session", "mark-read", slug)["cleared"]
+    assert not yi("session", "mark-read", slug)["cleared"]
+    assert not next(row for row in yi("session", "list") if row["id"] == slug)["unread"]
     frame, = [entry for entry in history(slug) if "prompt_model" in entry]
     assert [frame[key] for key in ("prompt_model", "thought_level", "speed", "mode")] == [
         "fast", "low", "default", "ask",
@@ -541,32 +1274,25 @@ def check_busy_schedule(yi, fixture, history, prompts):
     print("复用忙碌的 Bot 会话时，下一轮使用更新后的默认模型。", flush=True)
 
 
-def headless_ready(run, host):
-    assert host.poll() is None, ("无窗口宿主提前退出", host.returncode)
-    # workspace list 只连接已有宿主，避免启动中的竞态唤醒自动控制器。
-    code, body = run("workspace", "list")
-    return code == 0 and any(row["scratch"] for row in body["result"])
-
-
-def check_handoff(project, data, fixture, run, yi, history, prompts, start_app, open_app, restart_app, cli, env):
+def check_handoff(project, data, fixture, run, yi, history, prompts, open_app, close_app, cli, env):
     import win32gui
     import win32process
 
-    host = pending = approval = None
+    root = data.parent
 
-    def check_windows():
+    def check_windows(engine):
         windows = []
 
         def inspect(hwnd, _):
-            if win32process.GetWindowThreadProcessId(hwnd)[1] == host.pid:
+            if win32process.GetWindowThreadProcessId(hwnd)[1] == engine.pid:
                 name = win32gui.GetClassName(hwnd)
                 if name in ("Zed::Window", "Zed::PlatformWindow"):
                     windows.append((name, win32gui.GetWindowText(hwnd)))
 
         # GPUI 的平台窗口和隐藏的工作台窗口也在顶层窗口列表中。
         win32gui.EnumWindows(inspect, None)
-        assert not windows, ("无窗口宿主创建了 GPUI 窗口", host.pid, windows)
-        assert host.poll() is None, ("无窗口宿主提前退出", host.returncode)
+        assert not windows, ("yi serve 创建了 GPUI 窗口", engine.pid, windows)
+        assert engine.poll() is None, ("yi serve 提前退出", engine.returncode)
 
     def reply(receipt, timeout="8"):
         return yi("session", "wait", receipt["session_id"], receipt["message_id"], "--timeout", timeout)
@@ -578,18 +1304,14 @@ def check_handoff(project, data, fixture, run, yi, history, prompts, start_app, 
                  and s["messages"] and s["messages"][-1]["text"] == "流式前段 · ")
         check_search(yi, slug, "流式前段", [("assistant", "流式前段 · ")] * (previous_turns + 1))
 
-    def host_ready():
-        check_windows()
-        return headless_ready(run, host)
-
-    def run_headless():
-        nonlocal host, pending, approval
-        host = start_app("--headless")
-        wait_for(host_ready, "无窗口宿主 CLI 未就绪")
+    def check_engine_session(engine):
         status = yi("status")
-        check_windows()
-        assert status["background"], status
-        assert start_app("--headless").wait(timeout=5) != 0
+        assert status["background"] is True, status
+        check_windows(engine)
+        duplicate = subprocess.run([cli, "serve"], cwd=root, env=env, stdin=subprocess.DEVNULL,
+                                   capture_output=True, encoding="utf-8", timeout=5,
+                                   creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+        assert duplicate.returncode != 0 and "此数据目录已有" in duplicate.stderr, duplicate
         assert reply(in_flight, "0")["state"] == "running"
         check_stream(in_flight, 0)
         check_search(yi, original, "原回复", [("assistant", "原回复正在进行")])
@@ -635,47 +1357,47 @@ def check_handoff(project, data, fixture, run, yi, history, prompts, start_app, 
         pending = yi("session", "send", session, "--text", "队列等待")
         wait_for(lambda: prompts(session)[-1:] == ["队列等待"], "模拟端未收到接管消息")
         assert reply(pending, "0")["state"] == "running"
-        check_windows()
+        check_windows(engine)
+        return pending, approval
 
     try:
         assert not (data / "workspace.lock").exists()
-        host = start_app("--headless")
-        wait_for(host_ready, "无窗口宿主冷启动失败")
-        yi("project", "add", str(project))
-        workspace = yi("workspace", "create", str(project), "--name", "审查")["id"]
-        assert yi("workspace", "show", workspace)["name"] == "审查"
-        new = ("session", "new", workspace, "--agent", "antigravity")
-        cold = yi(*new, "--text", "冷启动")
-        assert reply(cold)["state"] == "completed"
-        source = cold["session_id"]
-        with import_module("mcp-smoke").open_mcp(cli, data.parent, env, workspace, source) as mcp:
-            assert mcp.call("yi_status")["status"]["background"]
-            assert mcp.call("yi_catalog") == yi("catalog")
-            mcp.rejected("yi_session_send", id=source, text="自发自收", reason="另一个会话")
-            created = mcp.call("yi_session_create", agent="antigravity", standalone=True,
-                               model="deep", text="MCP 首轮")
-            target = created["session_id"]
-            assert target in {row["id"] for row in mcp.items("yi_session_list", workspace=workspace)}
-            assert reply(created)["replies"][-1] == "流式后段 · MCP 首轮"
-            sent = mcp.call("yi_session_send", id=target, text="跨端续聊")
-            result = mcp.call("yi_session_wait", id=target, message_id=sent["message_id"], timeout=8)
-            assert result == reply(sent, "0"), result
-            assert result["state"] == "completed" and source in result["replies"][-1], result
-            assert result["replies"][-1].endswith("跨端续聊"), result
-        failed = yi("session", "send", target, "--text", "模拟错误")
-        failure = reply(failed)
-        assert failure["state"] == "failed" and failure["error"] == yi("session", "show", target)["error"]
-        lost = yi("session", "send", target, "--text", "模拟断开")
-        assert reply(lost)["state"] == "failed"
-        yi("session", "connect", target)
-        resumed = yi("session", "send", target, "--text", "断线后重连")
-        assert reply(resumed)["state"] == "completed"
-        assert reply(lost, "0")["state"] == "failed"
-        check_search(yi, target, "模拟断开", [("user", "模拟断开"), ("assistant", "历史回放 · 模拟断开")])
-        check_search(yi, target, "断线后重连", [("user", "断线后重连"), ("assistant", "流式后段 · 断线后重连")])
-        check_windows()
-        window = open_app()
-        assert host.wait(timeout=8) == 0
+        with MCP_SMOKE.engine_host(cli, root, env, handoff=True) as engine:
+            check_windows(engine)
+            yi("project", "add", str(project))
+            workspace = yi("workspace", "create", str(project), "--name", "审查")["id"]
+            assert yi("workspace", "show", workspace)["name"] == "审查"
+            new = ("session", "new", workspace, "--agent", "antigravity")
+            cold = yi(*new, "--text", "冷启动")
+            assert reply(cold)["state"] == "completed"
+            source = cold["session_id"]
+            with MCP_SMOKE.open_mcp(cli, root, env, workspace, source) as mcp:
+                assert mcp.call("yi_status")["status"]["background"] is True
+                assert mcp.call("yi_catalog") == yi("catalog")
+                mcp.rejected("yi_session_send", id=source, text="自发自收", reason="另一个会话")
+                created = mcp.call("yi_session_create", agent="antigravity", standalone=True,
+                                   model="deep", text="MCP 首轮")
+                target = created["session_id"]
+                assert target in {row["id"] for row in mcp.items("yi_session_list", workspace=workspace)}
+                assert reply(created)["replies"][-1] == "流式后段 · MCP 首轮"
+                sent = mcp.call("yi_session_send", id=target, text="跨端续聊")
+                result = mcp.call("yi_session_wait", id=target, message_id=sent["message_id"], timeout=8)
+                assert result == reply(sent, "0"), result
+                assert result["state"] == "completed" and source in result["replies"][-1], result
+                assert result["replies"][-1].endswith("跨端续聊"), result
+            failed = yi("session", "send", target, "--text", "模拟错误")
+            failure = reply(failed)
+            assert failure["state"] == "failed" and failure["error"] == yi("session", "show", target)["error"]
+            lost = yi("session", "send", target, "--text", "模拟断开")
+            assert reply(lost)["state"] == "failed"
+            yi("session", "connect", target)
+            resumed = yi("session", "send", target, "--text", "断线后重连")
+            assert reply(resumed)["state"] == "completed"
+            assert reply(lost, "0")["state"] == "failed"
+            check_search(yi, target, "模拟断开", [("user", "模拟断开"), ("assistant", "历史回放 · 模拟断开")])
+            check_search(yi, target, "断线后重连", [("user", "断线后重连"), ("assistant", "流式后段 · 断线后重连")])
+            check_windows(engine)
+            window = open_app()
         assert reply(cold, "0")["state"] == "completed"
 
         # 从订阅取得桌面输入框生成的消息 ID，在已有部分回复时取消，再直接发送下一轮。
@@ -699,10 +1421,11 @@ def check_handoff(project, data, fixture, run, yi, history, prompts, start_app, 
             assert in_flight["message_id"] != first_id, in_flight
             streaming = read("取消后续发", lambda s: s["messages"] and s["messages"][-1]["text"] == "流式前段 · ")
             assert streaming["active_messages"] == [in_flight["message_id"]], streaming
-        restart_app(run_headless)
-        code = host.wait(timeout=8)
-        assert code == 0, ("桌面接管时无窗口宿主异常退出", code)
-        assert not yi("status")["background"]
+        close_app()
+        with MCP_SMOKE.engine_host(cli, root, env, handoff=True) as engine:
+            pending, approval = check_engine_session(engine)
+            open_app()
+        assert yi("status")["background"] is False
         assert reply(pending, "0")["state"] == "running"
         check_stream(pending, 2)
         check_search(yi, pending["session_id"], "无窗口首轮", [
@@ -712,9 +1435,6 @@ def check_handoff(project, data, fixture, run, yi, history, prompts, start_app, 
     finally:
         (fixture / "continue-stream").touch()
         (fixture / "continue-queue").touch()
-        if host and host.poll() is None:
-            host.terminate()
-            host.wait(timeout=8)
 
     result = reply(pending)
     assert result["state"] == "completed" and result["message_id"] == pending["message_id"], result
@@ -1109,7 +1829,75 @@ def check_notifications(data, fixture, run, yi, prompts, restart_app=None):
         assert [task["message_id"] for task in summary["tasks"]] == [helper["message_id"], bot_job["message_id"]]
         for job, text in ((helper, "检查接口"), (bot_job, "队列等待")):
             check_archived_helper(yi, source, job, text)
-        print("普通助手先完成、Bot 收批后完成、单次汇总及归档 wait/read 通过。", flush=True)
+
+        # Headless 同样验收：支持 Steer 的会话运行中自动插话注入、拒绝后单次回退以及无插话智能体排队唤醒。
+        hold_steered = fixture / "hold-steered-turn"
+        hold_steered.touch()
+        try:
+            live_turn = yi("session", "send", source, "--text", "插话验收")
+            wait_for(lambda: prompts(source)[-1] == "插话验收", "无窗口未开始可插话轮次")
+            user = yi("session", "send", source, "--text", "无窗口继续提问")
+            auto_steered = yi(*new, "--text", "无窗口实时回传", "--notify", sender=source)
+            wait_for(
+                lambda: any(e["event_id"] == auto_steered["notification_id"] for e in events()),
+                "无窗口异步结果未自动插话注入",
+            )
+            assert [q["id"] for q in yi("session", "queue", source)] == [user["message_id"]]
+            finisher = yi("session", "send", source, "--text", "插话后完成")
+            yi("session", "steer", source, finisher["message_id"])
+        finally:
+            hold_steered.unlink(missing_ok=True)
+        wait(live_turn)
+        wait(user)
+
+        reject_steer = fixture / "reject-notification-steer"
+        reject_steer.touch()
+        try:
+            reject_turn = yi("session", "send", source, "--text", "插话验收")
+            wait_for(lambda: prompts(source)[-1] == "插话验收", "无窗口未开始拒绝插话轮次")
+            fallback_job = yi(*new, "--text", "无窗口插话被拒", "--notify", sender=source)
+            wait_for(
+                lambda: [q["id"] for q in yi("session", "queue", source)] == [fallback_job["notification_id"]],
+                "无窗口插话被拒后未回退队列",
+            )
+            assert yi("session", "wait", source, fallback_job["notification_id"], "--timeout", "0")["state"] == "queued"
+            finisher = yi("session", "send", source, "--text", "插话后完成")
+            yi("session", "steer", source, finisher["message_id"])
+        finally:
+            reject_steer.unlink(missing_ok=True)
+        wait(reject_turn)
+        wait_for(
+            lambda: yi("session", "wait", source, fallback_job["notification_id"], "--timeout", "0")["state"]
+            == "completed",
+            "无窗口插话回退后未完成常规汇总",
+        )
+        wait_for(lambda: show(source)["status"] in ("ready", "unread"), "无窗口回退汇总后未空闲")
+
+        no_steer_gate = fixture / "no-steering-support"
+        no_steer_gate.touch()
+        try:
+            downgraded = yi(*new, "--wait", "--name", "无窗口降级无插话")["session_id"]
+            busy = yi("session", "send", downgraded, "--text", "插话验收")
+            wait_for(
+                lambda: prompts(downgraded) and prompts(downgraded)[-1] == "插话验收",
+                "无窗口降级会话未开始",
+            )
+            first_q = yi(*new, "--text", "触发能力降级", "--notify", sender=downgraded)
+            wait_for(lambda: show(downgraded)["queue_count"] == 1, "能力降级后首条通知未回退队列")
+            second_q = yi(*new, "--text", "降级后直接排队", "--notify", sender=downgraded)
+            wait_for(lambda: show(downgraded)["queue_count"] == 2, "能力降级后第二条通知未直接排队")
+            assert run("session", "steer", downgraded, second_q["notification_id"])[0] != 0
+            yi("session", "cancel", downgraded)
+        finally:
+            no_steer_gate.unlink(missing_ok=True)
+        wait_for(
+            lambda: yi("session", "wait", downgraded, first_q["notification_id"], "--timeout", "0")["state"]
+            == "completed",
+            "能力降级后首条回退通知未完成汇总",
+        )
+        assert sum(e["event_id"] == first_q["notification_id"] for e in events(downgraded)) == 2
+        verify(second_q, owner=downgraded)
+        print("普通助手先完成、Bot 收批后完成、无窗口自动插话与降级回退及归档 wait/read 通过。", flush=True)
         return
 
     hold = fixture / "hold-notification"
@@ -1133,26 +1921,92 @@ def check_notifications(data, fixture, run, yi, prompts, restart_app=None):
     verify(cancelled, "cancelled")
     print("失败、取消、审批边界及汇总轮次重启防循环通过。", flush=True)
 
+    # 1) 支持 Steer 的智能体（Antigravity）：同轮派发的协作结果越过普通排队消息自动插话注入当前轮；拒绝时仅尝试一次并无损回退队列。
+    hold_steered = fixture / "hold-steered-turn"
+    hold_steered.touch()
+    try:
+        live_turn = yi("session", "send", source, "--text", "插话验收")
+        wait_for(lambda: prompts(source)[-1] == "插话验收", "未开始可插话轮次")
+        user = yi("session", "send", source, "--text", "用户继续提问")
+        auto_steered = yi(*new, "--text", "运行中实时回传", "--notify", sender=source)
+        wait_for(
+            lambda: any(e["event_id"] == auto_steered["notification_id"] for e in events()),
+            "同轮异步结果未在运行中自动插话注入",
+        )
+        queue = yi("session", "queue", source)
+        assert [q["id"] for q in queue] == [user["message_id"]], queue
+        in_turn = yi("session", "wait", source, auto_steered["notification_id"], "--timeout", "0")
+        assert in_turn["state"] == "running" and in_turn["steered"] is True, in_turn
+        finisher = yi("session", "send", source, "--text", "插话后完成")
+        yi("session", "steer", source, finisher["message_id"])
+    finally:
+        hold_steered.unlink(missing_ok=True)
+    wait(live_turn)
+    steered_done = yi("session", "wait", source, auto_steered["notification_id"], "--timeout", "8")
+    assert steered_done["state"] == "completed" and steered_done["steered"] is True, steered_done
+    assert "已汇总协作结果" in "".join(steered_done["replies"]), steered_done
+    wait(user)
+    assert prompts(source)[-1] == "用户继续提问", prompts(source)
+
+    reject_steer = fixture / "reject-notification-steer"
+    reject_steer.touch()
+    try:
+        reject_turn = yi("session", "send", source, "--text", "插话验收")
+        wait_for(lambda: prompts(source)[-1] == "插话验收", "未开始拒绝插话轮次")
+        fallback_job = yi(*new, "--text", "插话被拒回退", "--notify", sender=source)
+        wait_for(
+            lambda: [q["id"] for q in yi("session", "queue", source)] == [fallback_job["notification_id"]],
+            "插话被拒后通知未回退队列",
+        )
+        queued_back = yi("session", "wait", source, fallback_job["notification_id"], "--timeout", "0")
+        assert queued_back["state"] == "queued", queued_back
+        rejected_attempts = sum(e["event_id"] == fallback_job["notification_id"] for e in events())
+        assert rejected_attempts == 1, rejected_attempts
+        finisher = yi("session", "send", source, "--text", "插话后完成")
+        yi("session", "steer", source, finisher["message_id"])
+    finally:
+        reject_steer.unlink(missing_ok=True)
+    wait(reject_turn)
+    wait_for(
+        lambda: yi("session", "wait", source, fallback_job["notification_id"], "--timeout", "0")["state"]
+        == "completed",
+        "插话被拒回退后未在空闲时完成常规汇总",
+    )
+    wait_for(lambda: show(source)["status"] in ("ready", "unread"), "回退汇总后未恢复空闲")
+    assert sum(e["event_id"] == fallback_job["notification_id"] for e in events()) == 2
+
+    # 2) 不支持 Steer 的智能体（OpenCode 未声明 steering 扩展）：通知与用户消息依序排队，轮末自动唤醒。
+    yi("provider", "enable", "opencode")
     gate = fixture / "continue-queue"
     gate.unlink(missing_ok=True)
     try:
-        busy = yi("session", "send", source, "--text", "队列等待")
-        wait_for(lambda: prompts(source)[-1] == "队列等待", "未开始忙碌轮次")
-        user = yi("session", "send", source, "--text", "用户继续提问")
-        queued = yi(*new, "--text", "异步完成", "--notify", sender=source)
-        wait_for(lambda: show(source)["queue_count"] == 2, "用户消息与通知没有依序排队")
-        queue = yi("session", "queue", source)
-        assert [q["id"] for q in queue] == [user["message_id"], queued["notification_id"]], queue
-        assert queue[1]["notification"] and not queue[0].get("notification")
-        assert run("session", "steer", source, queued["notification_id"])[0] != 0
-        restart_app()
-        assert show(source)["queue_count"] == 2
+        no_steer = yi("session", "new", "scratch", "--agent", "opencode", "--wait", "--name", "无插话发起人")[
+            "session_id"
+        ]
+        try:
+            busy = yi("session", "send", no_steer, "--text", "队列等待")
+            wait_for(
+                lambda: prompts(no_steer) and prompts(no_steer)[-1] == "队列等待",
+                "无插话会话未开始忙碌轮次",
+            )
+            user = yi("session", "send", no_steer, "--text", "用户继续提问")
+            queued = yi(*new, "--text", "异步完成", "--notify", sender=no_steer)
+            wait_for(lambda: show(no_steer)["queue_count"] == 2, "无插话会话用户消息与通知没有依序排队")
+            queue = yi("session", "queue", no_steer)
+            assert [q["id"] for q in queue] == [user["message_id"], queued["notification_id"]], queue
+            assert queue[1]["notification"] and not queue[0].get("notification")
+            assert run("session", "steer", no_steer, queued["notification_id"])[0] != 0
+            restart_app()
+            assert show(no_steer)["queue_count"] == 2
+        finally:
+            gate.touch()
+        verify(queued, owner=no_steer)
+        assert prompts(no_steer)[-2] == "用户继续提问"
+        wait(busy)
+        yi("session", "archive", no_steer)
     finally:
-        gate.touch()
-    verify(queued)
-    assert prompts(source)[-2] == "用户继续提问"
-    wait(busy)
-    print("用户消息优先、忙碌通知排队、重启接回和去重通过。", flush=True)
+        yi("provider", "disable", "opencode")
+    print("自动插话注入、拒绝单次回退、无插话智能体排队及重启接回通过。", flush=True)
 
     gate.unlink(missing_ok=True)
     try:
@@ -2011,12 +2865,11 @@ def check_schedule(yi, prompts, data, restart_app=None):
     print("模型配置失败阻止投递、Bot 和群聊定时分发通过。", flush=True)
 
 
-def check_schedule_handoff(fixture, run, yi, history, prompts, start_app, restart_app):
+def check_schedule_handoff(fixture, yi, history, prompts, open_app, close_app, cli, env):
     # 定时会话和首位群成员共用流式闸门，只有批次 Bot 在无窗口宿主上放行。
     stream_gate = fixture / "continue-stream"
     bot_gate = fixture / "continue-queue"
     (fixture / "bot-defaults").touch()
-    host = discussion = None
     batch = "定时复核"
     text = "合成流式回复"
     group = yi("group", "create", "scratch", "--name", "交接讨论", "--agent", "antigravity", "--member", "甲")
@@ -2041,8 +2894,9 @@ def check_schedule_handoff(fixture, run, yi, history, prompts, start_app, restar
         check_once(fired)
         check_once(discussion)
         check_running(record)
-        pending, = yi("session", "queue", source)
-        assert pending["notification"] and pending["id"] == notification, pending
+        assert not yi("session", "queue", source), yi("session", "queue", source)
+        steered = yi("session", "wait", source, notification, "--timeout", "0")
+        assert steered["state"] == "running" and steered["steered"] is True, steered
         assert prompts(source) == [text], prompts(source)
         round_id = discussion["runs"][0]["id"]
 
@@ -2056,16 +2910,17 @@ def check_schedule_handoff(fixture, run, yi, history, prompts, start_app, restar
         assert states == [(first, "running"), (second, "queued")], progress
         assert prompts(first) == [text] and not prompts(second)
 
-    def run_headless():
-        nonlocal host, discussion
-        host = start_app("--headless")
-        wait_for(lambda: headless_ready(run, host), "无窗口宿主接管失败")
-        assert yi("status")["background"]
+    def check_engine_schedule():
+        status = yi("status")
+        assert status["background"] is True, status
         check_running(record)
         check_running(bot_job)
         assert not yi("session", "queue", source), "Bot 完成前已回传"
         bot_gate.touch()
-        wait_for(lambda: yi("session", "queue", source), "批次结果未排入定时会话")
+        wait_for(
+            lambda: yi("session", "wait", source, notification, "--timeout", "0").get("steered") is True,
+            "批次结果未自动插入定时会话",
+        )
         for job, prompt in jobs:
             check_archived_helper(yi, source, job, prompt)
 
@@ -2073,8 +2928,7 @@ def check_schedule_handoff(fixture, run, yi, history, prompts, start_app, restar
         discussion = wait_schedule_run(yi, task, "scheduled")
         launched, = discussion["runs"]
         assert launched["group_id"] == group_id and launched["round_id"] == launched["id"], launched
-        check_pending()
-        print("无窗口宿主接管定时会话，批次回传已排队，定时讨论首位成员正在回复。", flush=True)
+        return discussion
 
     try:
         assert not yi("status")["background"]
@@ -2093,21 +2947,30 @@ def check_schedule_handoff(fixture, run, yi, history, prompts, start_app, restar
         assert notification == helper["notification_id"] == bot_job["notification_id"], closed
         check_running(record)
         check_running(bot_job)
-        restart_app(run_headless)
-        assert host.wait(timeout=8) == 0
-        assert not yi("status")["background"]
+        close_app()
+        with MCP_SMOKE.engine_host(cli, fixture.parent, env, handoff=True) as engine:
+            discussion = check_engine_schedule()
+            check_pending()
+            print("无窗口宿主接管定时会话，批次回传已排队，定时讨论首位成员正在回复。", flush=True)
+            assert engine.poll() is None, ("yi serve 提前退出", engine.returncode)
+            open_app()
+        assert yi("status")["background"] is False
         check_pending()
     finally:
         bot_gate.touch()
         stream_gate.touch()
-        if host and host.poll() is None:
-            host.terminate()
-            host.wait(timeout=8)
 
     reply = yi("session", "wait", source, record["id"], "--timeout", "8")
-    assert reply["state"] == "completed" and reply["replies"] == ["流式前段 · ", "流式后段 · " + text], reply
+    assert reply["state"] == "completed" and reply["replies"] == [
+        "流式前段 · ",
+        "流式后段 · " + text + "已汇总协作结果",
+    ], reply
     summary = yi("session", "wait", source, notification, "--timeout", "8")
-    assert summary["state"] == "completed" and summary["replies"] == ["已汇总协作结果"], summary
+    assert (
+        summary["state"] == "completed"
+        and summary["steered"] is True
+        and summary["replies"] == reply["replies"]
+    ), summary
     round_id = discussion["runs"][0]["id"]
     result = yi("group", "wait", group_id, round_id, "--timeout", "8")
     assert result["state"] == "completed", result
@@ -2168,11 +3031,12 @@ def check_schedule_recovery(yi, prompts, data, restart_app, task, fired, session
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--app", type=Path, default=APP, help="启用 acp-smoke 的程序")
+    parser.add_argument("--app", type=Path, default=APP,
+                        help="启用 acp-smoke 的工作台路径。--headless 也可以直接指定 yi.exe")
     scope = parser.add_mutually_exclusive_group()
-    scope.add_argument("--headless", action="store_true", help="使用无窗口宿主验收配置、协作、通知、归档和调度")
+    scope.add_argument("--headless", action="store_true", help="用 yi serve 验收配置、协作、通知、归档和调度")
     scope.add_argument("--handoff", action="store_true", help="验收无窗口宿主和桌面的双向接管")
-    scope.add_argument("--watch", action="store_true", help="验收无窗口和桌面宿主的会话订阅及独立观察窗口")
+    scope.add_argument("--watch", action="store_true", help="验收两种宿主的会话订阅、独立观察窗口及主聊天连接、配置、队列和归档")
     scope.add_argument("--group", action="store_true", help="只验收群聊 CLI")
     scope.add_argument("--schedule", action="store_true", help="只验收定时任务 CLI")
     scope.add_argument("--schedule-handoff", action="store_true", help="验收定时会话、群聊与批次协作执行中的双向交接")
@@ -2180,13 +3044,15 @@ def main():
     scope.add_argument("--memory-bot", action="store_true", help="只验收记忆与 Bot")
     scope.add_argument("--session-file", action="store_true", help="只验收会话文件输入、回复截断和等待")
     options = parser.parse_args()
-    if not options.headless:
+    if options.headless:
+        cli = options.app.with_name("yi.exe" if os.name == "nt" else "yi").resolve(strict=True)
+    else:
         from pywinauto import Application
         from smoke_desktop import release_background_sessions, run_isolated
 
+        exe = options.app.resolve(strict=True)
+        cli = exe.with_name("yi.exe" if os.name == "nt" else "yi").resolve(strict=True)
         run_isolated()
-    exe = options.app.resolve(strict=True)
-    cli = exe.with_name("yi.exe").resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="yi-cli-smoke-") as directory:
         root = Path(directory).resolve()
         assert root.parent == Path(tempfile.gettempdir()).resolve()
@@ -2208,13 +3074,13 @@ def main():
             settings["chat_defaults"] = {"default_full_access": False}
         (data / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
         (project / "guide.md").write_text("# 验收\n", encoding="utf-8", newline="\n")
-        env = {key: value for key, value in os.environ.items() if not key.startswith("YI_CODE_")}
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("YI_CODE_")}
         env.update(YI_CODE_DATA_DIR=str(data), YI_CODE_ACP_FIXTURE=str(fixture),
                    GIT_CONFIG_GLOBAL=str(root / "gitconfig"), GIT_CONFIG_NOSYSTEM="1")
         def git(*args):
-            subprocess.run(["git.exe", "-C", project, *args], env=env, check=True, capture_output=True,
-                           creationflags=subprocess.CREATE_NO_WINDOW, timeout=10)
-        if not (options.headless or options.handoff or options.watch or options.group or options.memory_bot
+            subprocess.run(["git", "-C", project, *args], env=env, check=True, capture_output=True,
+                           creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0, timeout=10)
+        if not (options.handoff or options.watch or options.group or options.memory_bot
                 or options.session_file or options.notify or options.schedule or options.schedule_handoff):
             git("init", "-b", "main")
             git("config", "user.name", "yi-cli smoke")
@@ -2223,12 +3089,12 @@ def main():
             git("commit", "-m", "test: seed isolated CLI project")
         app = handle = None
 
-        def run(*args, sender=None, cwd=None, stdin=None):
+        def run(*args, sender=None, cwd=root, stdin=None):
             child_env = env.copy()
             if sender:
                 child_env["YI_CODE_SESSION_ID"] = sender
             process = subprocess.run([cli, "--json", *args], cwd=cwd, env=child_env, input=stdin, capture_output=True,
-                                     encoding="utf-8", timeout=12, creationflags=subprocess.CREATE_NO_WINDOW)
+                                     encoding="utf-8", timeout=12, creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
             return process.returncode, json.loads(process.stdout) if process.stdout else {"error": process.stderr}
 
         def yi(*args, **kwargs):
@@ -2255,15 +3121,21 @@ def main():
             window = client.window(title="yi-code · 本地开发工作台")
             window.wait("exists enabled", timeout=12)
             handle = window.handle
-            wait_for(lambda: (result := run("status"))[0] == 0 and not result[1]["result"]["busy"], "CLI 未就绪")
+            wait_for(lambda: (result := run("status"))[0] == 0 and result[1]["result"]["busy"] is False
+                     and result[1]["result"]["background"] is False, "桌面 CLI 未就绪")
             assert [item["agent"] for item in yi("catalog")["providers"] if item["enabled"]] == ["antigravity"]
             return window
 
-        def restart_app(after_close=None):
+        def close_app():
             nonlocal app, handle
-            previous, app = app, None
-            stop_app(previous, handle, root / "app.log")
-            handle = None
+            if app is not None:
+                try:
+                    MCP_SMOKE.stop_app(app, handle, root / "app.log")
+                finally:
+                    app = handle = None
+
+        def restart_app(after_close=None):
+            close_app()
             try:
                 if after_close:
                     after_close()
@@ -2273,8 +3145,9 @@ def main():
 
         if options.headless:
             (fixture / "bot-defaults").touch()
-            with import_module("mcp-smoke").headless_host(exe, root, env):
+            with MCP_SMOKE.engine_host(cli, root, env):
                 assert yi("status")["background"] is True
+                check_engine_management(project, data, run, yi)
                 check_headless_config(run, yi, history)
                 check_notifications(data, fixture, run, yi, prompt_texts)
                 check_schedule(yi, prompt_texts, data)
@@ -2285,20 +3158,28 @@ def main():
 
         try:
             if options.watch:
-                with import_module("mcp-smoke").headless_host(exe, root, env):
+                with MCP_SMOKE.engine_host(cli, root, env, handoff=True) as engine:
+                    check_watch_workspaces(root, yi, start_app)
+                    check_watch_main_chat_actions(root, yi, history, cli, env, start_app)
+                    check_watch_main_chat(fixture, yi, history, prompt_texts, cli, env, start_app, engine)
                     check_watch(fixture, run, yi, prompt_texts, cli, env, start_app)
                     check_watch_inputs(root, run, yi, history, cli, env, start_app)
-                open_app()
+                    check_watch_queue(root, run, yi, prompt_texts, cli, env, start_app, headless=True)
+                    check_watch_archive(root, run, yi, cli, env, start_app, headless=True)
+                    assert engine.poll() is None, ("yi serve 提前退出", engine.returncode)
+                    check_watch_main_chat_config(fixture, yi, cli, env, start_app, open_app)
                 check_watch(fixture, run, yi, prompt_texts, cli, env)
                 check_watch_inputs(root, run, yi, history, cli, env)
+                check_watch_queue(root, run, yi, prompt_texts, cli, env, start_app, headless=False)
+                check_watch_archive(root, run, yi, cli, env, start_app, headless=False)
                 return
             if options.handoff:
                 check_handoff(project, data, fixture, run, yi, history, prompt_texts,
-                              start_app, open_app, restart_app, cli, env)
+                              open_app, close_app, cli, env)
                 return
             open_app()
             if options.schedule_handoff:
-                check_schedule_handoff(fixture, run, yi, history, prompt_texts, start_app, restart_app)
+                check_schedule_handoff(fixture, yi, history, prompt_texts, open_app, close_app, cli, env)
                 return
             if options.schedule:
                 check_schedule(yi, prompt_texts, data, restart_app)
@@ -2545,9 +3426,10 @@ def main():
             assert run("workspace", "delete", workspace)[0] != 0
             print("CLI commands, Git review and commit, message-specific replies, ACP injection, Bot, terminal and settings passed.")
         finally:
-            if app:
-                stop_app(app, handle, root / "app.log")
-            release_background_sessions(data, root / "app.log")
+            try:
+                close_app()
+            finally:
+                release_background_sessions(data, root / "app.log")
 
 
 if __name__ == "__main__":

@@ -143,7 +143,7 @@ impl Groups {
     }
 }
 
-fn public_text(entries: &[Entry]) -> String {
+pub(super) fn public_text(entries: &[Entry]) -> String {
     entries
         .iter()
         .filter_map(|entry| match entry {
@@ -154,12 +154,6 @@ fn public_text(entries: &[Entry]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n\n")
-}
-
-impl GroupResult {
-    pub(super) fn new(id: Uuid, entries: &[Entry], outcome: &ReplyOutcome) -> Self {
-        Self::from_outcome(id, public_text(entries), outcome)
-    }
 }
 
 impl Workspace {
@@ -180,27 +174,25 @@ impl Workspace {
     }
 
     pub(in crate::ui) fn validate_bot_change(&self, bot: &crate::store::Bot) -> Result<()> {
-        for task in self
-            .view
-            .library
-            .sessions()
-            .filter(|s| s.is_group_member() && s.bot_id == Some(bot.id))
-        {
-            let pending = self
-                .view
-                .library
-                .member_group(&task.slug)
-                .is_some_and(|g| self.groups.pending(g.id, &task.slug).is_some());
-            let busy = self.chats.tasks.get(&task.slug).is_some_and(|chat| {
+        let library = &self.view.library;
+        yi_engine::bot_commands::validate_member_updates(library, bot.id, |task| {
+            self.group_member_busy(&task.slug)
+                || library
+                    .member_group(&task.slug)
+                    .is_some_and(|group| self.groups.pending(group.id, &task.slug).is_some())
+        })
+    }
+
+    fn group_member_busy(&self, slug: &str) -> bool {
+        self.ui_state.background_sessions.contains_key(slug)
+            || self.chats.tasks.get(slug).is_some_and(|chat| {
                 chat.cli_job.is_some() || !matches!(chat.core.phase, Phase::Offline | Phase::Idle)
-            });
-            ensure!(
-                !pending && !busy && !self.ui_state.background_sessions.contains_key(&task.slug),
-                "群成员「{}」正在工作，请在任务完成后保存 Bot。",
-                task.name
-            );
-        }
-        Ok(())
+            })
+            || self
+                .chats
+                .queues
+                .as_ref()
+                .is_ok_and(|q| q.get(slug).is_some())
     }
 
     pub(in crate::ui) fn validate_group_change(
@@ -208,30 +200,13 @@ impl Workspace {
         id: Uuid,
         next: Option<&Group>,
     ) -> Result<()> {
-        if let Some((ws, group)) = self.view.library.group(id) {
-            for member in &group.members {
-                let retained =
-                    next.is_some_and(|group| group.members.iter().any(|m| m.slug == member.slug));
-                let busy = ws
-                    .sessions
-                    .iter()
-                    .find(|s| s.slug == member.slug)
-                    .is_some_and(|task| {
-                        matches!(
-                            self.chats.session_status(task),
-                            SessionStatus::Running
-                                | SessionStatus::Approval
-                                | SessionStatus::Question
-                                | SessionStatus::Connecting
-                                | SessionStatus::Queued
-                        )
-                    });
-                ensure!(
-                    self.groups.pending(id, &member.slug).is_none() && (retained || !busy),
-                    "群成员「{}」正在运行，请先停止或等待任务完成",
-                    member.name
-                );
-            }
+        if let Some((_, group)) = self.view.library.group(id) {
+            history::validate_change(
+                group,
+                next,
+                |slug| self.groups.pending(id, slug).is_some(),
+                |slug| self.group_member_busy(slug),
+            )?;
         }
         Ok(())
     }

@@ -1,7 +1,5 @@
 use super::*;
-use crate::{file_preview, git};
-use git::Area;
-use sha2::{Digest, Sha256};
+use crate::file_preview;
 
 impl Workspace {
     fn cli_directory(&self, id: &str) -> Result<PathBuf> {
@@ -127,60 +125,12 @@ impl Workspace {
         sender: Option<&str>,
         cx: &mut Context<Self>,
     ) -> Result<Outcome> {
-        use cli::Git as G;
-        let workspace = match &action {
-            G::Status { workspace }
-            | G::Diff { workspace, .. }
-            | G::Stage { workspace, .. }
-            | G::Unstage { workspace, .. }
-            | G::Review { workspace }
-            | G::Commit { workspace, .. } => workspace,
-        };
-        let (project, area) = self.cli_workspace(workspace)?;
-        ensure!(project.is_git(), "指定工作区不属于 Git 项目");
-        let project_dir = project.dir.clone();
-        let dir = area.directory(project).to_owned();
-        let worktree = area.worktree.is_some();
         let refresh = matches!(
             action,
-            G::Stage { .. } | G::Unstage { .. } | G::Commit { .. }
+            cli::Git::Stage { .. } | cli::Git::Unstage { .. } | cli::Git::Commit { .. }
         );
-        let refresh_stage = matches!(action, G::Stage { .. });
-        if matches!(action, G::Commit { .. }) {
-            require_terminal_user(sender, "提交 Git 变更")?;
-        }
-        let task = cx.background_executor().spawn(async move {
-            let dir = dir.canonicalize()?;
-            if worktree {
-                ensure!(git::worktrees(&project_dir)?.iter().any(|w| w.dir == dir), "工作树已脱离当前项目");
-            }
-            git::check_worktree(&dir)?;
-            match action {
-                G::Status { .. } => Ok(json!({"branch": git::branch(&dir)?, "changes": git::changes(&dir)?.iter().map(|f| {
-                    json!({"path": f.path, "status": f.status, "area": match f.area { Area::Staged => "staged", Area::Working => "working", Area::Untracked => "untracked" }})
-                }).collect::<Vec<_>>()})),
-                G::Diff { path, area, .. } => {
-                    let area = match area { cli::GitArea::Staged => Area::Staged, cli::GitArea::Working => Area::Working, cli::GitArea::Untracked => Area::Untracked };
-                    let change = git::changes(&dir)?.into_iter().find(|f| f.path == path && f.area == area).context("没有找到该文件的变更")?;
-                    Ok(json!({"diff": git::diff(&dir, &change)?}))
-                }
-                G::Stage { path, .. } | G::Unstage { path, .. } => {
-                    let change = git::changes(&dir)?.into_iter().find(|f| f.path == path && (f.area != Area::Staged) == refresh_stage).context("没有找到需要操作的文件变更")?;
-                    git::toggle_stage(&dir, &change)?;
-                    Ok(json!({"applied": true}))
-                }
-                G::Review { .. } => {
-                    let review = git::review(&dir)?;
-                    Ok(json!({"branch": review.branch, "head": review.head, "tree": review.tree, "files": review.files, "reviewed": review_id(&review)}))
-                }
-                G::Commit { message, reviewed, .. } => {
-                    ensure!(!message.trim().is_empty(), "请输入提交说明");
-                    let review = git::review(&dir)?;
-                    ensure!(review_id(&review) == reviewed, "暂存内容已变化，请重新执行 git review");
-                    Ok(json!({"commit": git::commit(&review, &message)?}))
-                }
-            }
-        });
+        let work = crate::workspace::git_operation(&self.view.library, action, sender)?;
+        let task = cx.background_executor().spawn(async move { work() });
         if refresh {
             Ok(Outcome::Background(cx.spawn(async move |this, cx| {
                 let result = task.await;
@@ -280,9 +230,4 @@ fn file_in_workspace(dir: &Path, path: &Path) -> Result<PathBuf> {
     let path = dir.join(path).canonicalize()?;
     ensure!(path.starts_with(&dir), "文件不在指定工作区内");
     Ok(path)
-}
-
-fn review_id(review: &git::Review) -> String {
-    let content = json!([review.dir, review.branch, review.head, review.tree]);
-    format!("{:x}", Sha256::digest(content.to_string()))
 }

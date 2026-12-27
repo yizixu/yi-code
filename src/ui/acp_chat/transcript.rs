@@ -115,8 +115,8 @@ enum TranscriptRow {
     Plan,
 }
 
-pub(super) struct Transcript {
-    pub(super) list: ListState,
+pub(in crate::ui) struct Transcript {
+    pub(in crate::ui) list: ListState,
     rows: Vec<TranscriptRow>,
     pending_cards: HashMap<Uuid, usize>,
     plan_row: Option<usize>,
@@ -260,6 +260,20 @@ impl Transcript {
         }
     }
 
+    pub(super) fn revert_notification_entry(&mut self, entry_index: usize, id: Uuid) {
+        if let Some(row) = self.rows.iter().position(|row| {
+            matches!(row, TranscriptRow::Entries(range) if *range == (entry_index..entry_index + 1))
+        }) {
+            self.rows[row] = TranscriptRow::Collaboration {
+                id,
+                collapsed: false,
+            };
+            self.pending_cards.insert(id, row);
+            self.invalidate_search(row);
+            self.list.remeasure_items(row..row + 1);
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn sync(&mut self, entries: &[Entry], running: bool) {
         self.sync_with_plan(entries, running, false, None, 0);
@@ -281,6 +295,12 @@ impl Transcript {
         let old_rows = self.rows.len();
         let mut remeasure_rows: Vec<usize> = Vec::new();
         for index in self.indexed_entries..entries.len() {
+            if matches!(
+                &entries[index],
+                Entry::Message(_, _, _, Some(details)) if details.suppressed
+            ) {
+                continue;
+            }
             if let Entry::Message(RoleInChat::User, _, _, Some(details)) = &entries[index]
                 && let Some(id) = details.notification
                 && let Some(row) = self.pending_cards.remove(&id)
@@ -564,6 +584,7 @@ pub(super) struct MessageDetails {
     pub(super) ended_at: Option<chrono::DateTime<chrono::Local>>,
     pub(super) elapsed: Option<Duration>,
     pub(super) steer: Option<SteerStatus>,
+    pub(super) suppressed: bool,
     pub(super) images: Vec<Arc<RenderImage>>,
     pub(super) image_attachments: Vec<ImageAttachment>,
 }
@@ -2017,38 +2038,7 @@ impl Workspace {
                         .min_w_0()
                         .child(crate::ui::appearance::markdown_accent(
                             crate::ui::markdown_image::attach_text_view(
-                                TextView::new(&md_state)
-                                    .markdown_extensions(crate::ui::math::extensions())
-                                    .style(
-                                        TextViewStyle::default()
-                                            .code_block(
-                                                StyleRefinement::default()
-                                                    .pl_3()
-                                                    .pr_10()
-                                                    .py_2p5()
-                                                    .rounded(px(12.))
-                                                    .bg(surfaces.inset)
-                                                    .border_1()
-                                                    .border_color(surfaces.line)
-                                                    .line_height(rems(1.55)),
-                                            )
-                                            .table(StyleRefinement::default().bg(surfaces.over))
-                                            .table_head(
-                                                crate::ui::appearance::markdown_table_head_style(
-                                                    cx,
-                                                ),
-                                            ),
-                                    )
-                                    .scrollable(false)
-                                    .selectable(true)
-                                    .stream_fade(streaming)
-                                    .code_block_actions(|block, _, _| {
-                                        Clipboard::new("copy-code")
-                                            .value(block.code())
-                                            .small()
-                                            .tooltip("复制代码")
-                                            .accessibility_label("复制代码")
-                                    })
+                                message_view(&md_state, streaming, &surfaces, cx)
                                     .on_link_click(Self::chat_link_handler(cx))
                                     .min_w_0()
                                     .max_w_full(),
@@ -2877,94 +2867,7 @@ impl Workspace {
         search_match: Option<bool>,
         cx: &mut Context<Self>,
     ) -> Entity<TextViewState> {
-        let existing = transcript
-            .markdown
-            .borrow_mut()
-            .entries
-            .get_mut(&key)
-            .map(|entry| {
-                entry.row_index = row_index;
-                // Animations redraw visible rows even when their source is unchanged.
-                if entry.format == format && entry.raw.as_ref() == text {
-                    return (entry.state.clone(), None);
-                }
-                entry.raw = text.to_owned().into();
-                entry.format = format;
-                entry.expected_source = format.prepare(&entry.raw);
-                (entry.state.clone(), Some(entry.expected_source.clone()))
-            });
-
-        let state = if let Some((state, source)) = existing {
-            if let Some(source) = source {
-                state.update(cx, |s, cx| s.set_text(&source, cx));
-                let rendered = state.read(cx).rendered_text();
-                if let Some(entry) = transcript.markdown.borrow_mut().entries.get_mut(&key) {
-                    if entry.last_committed_source.as_ref() != rendered.source() {
-                        entry.last_committed_source = rendered.source().to_owned().into();
-                    }
-                    entry.last_rendered_len = rendered.len();
-                }
-            }
-            state
-        } else {
-            let raw = SharedString::from(text.to_owned());
-            let expected_source = format.prepare(&raw);
-            let state = cx.new(|cx| TextViewState::markdown(&expected_source, cx));
-            let initial_rendered = state.read(cx).rendered_text();
-            let initial_committed = SharedString::from(initial_rendered.source().to_owned());
-            let initial_rendered_len = initial_rendered.len();
-            let cache = Rc::clone(&transcript.markdown);
-            let list = transcript.list.clone();
-            let subscription = cx.observe(&state, move |_ws, state, cx| {
-                let update = {
-                    let Ok(mut guard) = cache.try_borrow_mut() else {
-                        return;
-                    };
-                    let Some(entry) = guard.entries.get_mut(&key) else {
-                        return;
-                    };
-                    let rendered = state.read(cx).rendered_text();
-                    let source = rendered.source();
-                    let rendered_len = rendered.len();
-                    if entry.last_committed_source.as_ref() == source
-                        && entry.last_rendered_len == rendered_len
-                    {
-                        None
-                    } else {
-                        entry.last_committed_source = SharedString::from(source.to_owned());
-                        entry.last_rendered_len = rendered_len;
-                        Some(entry.row_index)
-                    }
-                };
-                if let Some(row_index) = update {
-                    if row_index < list.item_count() {
-                        list.remeasure_items(row_index..row_index + 1);
-                    }
-                    cx.notify();
-                }
-            });
-            let mut guard = transcript.markdown.borrow_mut();
-            guard.entries.insert(
-                key,
-                CachedMarkdown {
-                    row_index,
-                    state: state.clone(),
-                    raw,
-                    format,
-                    expected_source,
-                    last_committed_source: initial_committed,
-                    last_rendered_len: initial_rendered_len,
-                    applied_search: None,
-                    _subscription: subscription,
-                },
-            );
-            let row_keys = guard.row_keys.entry(row_index).or_default();
-            if !row_keys.contains(&key) {
-                row_keys.push(key);
-            }
-            state
-        };
-
+        let state = transcript.markdown_state(row_index, key, text, format, cx);
         let rendered = state.read(cx).rendered_text();
 
         let query = self.chats.search.pattern.as_ref();
@@ -3029,6 +2932,184 @@ impl Workspace {
         }
         state
     }
+}
+
+impl Transcript {
+    fn markdown_state<V: 'static>(
+        &self,
+        row_index: usize,
+        key: MarkdownKey,
+        text: &str,
+        format: MarkdownFormat,
+        cx: &mut Context<V>,
+    ) -> Entity<TextViewState> {
+        let existing = self
+            .markdown
+            .borrow_mut()
+            .entries
+            .get_mut(&key)
+            .map(|entry| {
+                entry.row_index = row_index;
+                // Animations redraw visible rows even when their source is unchanged.
+                if entry.format == format && entry.raw.as_ref() == text {
+                    return (entry.state.clone(), None);
+                }
+                entry.raw = text.to_owned().into();
+                entry.format = format;
+                entry.expected_source = format.prepare(&entry.raw);
+                (entry.state.clone(), Some(entry.expected_source.clone()))
+            });
+
+        if let Some((state, source)) = existing {
+            if let Some(source) = source {
+                state.update(cx, |s, cx| s.set_text(&source, cx));
+                let rendered = state.read(cx).rendered_text();
+                if let Some(entry) = self.markdown.borrow_mut().entries.get_mut(&key) {
+                    if entry.last_committed_source.as_ref() != rendered.source() {
+                        entry.last_committed_source = rendered.source().to_owned().into();
+                    }
+                    entry.last_rendered_len = rendered.len();
+                }
+            }
+            state
+        } else {
+            let raw = SharedString::from(text.to_owned());
+            let expected_source = format.prepare(&raw);
+            let state = cx.new(|cx| TextViewState::markdown(&expected_source, cx));
+            let initial_rendered = state.read(cx).rendered_text();
+            let initial_committed = SharedString::from(initial_rendered.source().to_owned());
+            let initial_rendered_len = initial_rendered.len();
+            let cache = Rc::clone(&self.markdown);
+            let list = self.list.clone();
+            let subscription = cx.observe(&state, move |_ws, state, cx| {
+                let update = {
+                    let Ok(mut guard) = cache.try_borrow_mut() else {
+                        return;
+                    };
+                    let Some(entry) = guard.entries.get_mut(&key) else {
+                        return;
+                    };
+                    let rendered = state.read(cx).rendered_text();
+                    let source = rendered.source();
+                    let rendered_len = rendered.len();
+                    if entry.last_committed_source.as_ref() == source
+                        && entry.last_rendered_len == rendered_len
+                    {
+                        None
+                    } else {
+                        entry.last_committed_source = SharedString::from(source.to_owned());
+                        entry.last_rendered_len = rendered_len;
+                        Some(entry.row_index)
+                    }
+                };
+                if let Some(row_index) = update {
+                    if row_index < list.item_count() {
+                        list.remeasure_items(row_index..row_index + 1);
+                    }
+                    cx.notify();
+                }
+            });
+            let mut guard = self.markdown.borrow_mut();
+            guard.entries.insert(
+                key,
+                CachedMarkdown {
+                    row_index,
+                    state: state.clone(),
+                    raw,
+                    format,
+                    expected_source,
+                    last_committed_source: initial_committed,
+                    last_rendered_len: initial_rendered_len,
+                    applied_search: None,
+                    _subscription: subscription,
+                },
+            );
+            let row_keys = guard.row_keys.entry(row_index).or_default();
+            if !row_keys.contains(&key) {
+                row_keys.push(key);
+            }
+            state
+        }
+    }
+
+    pub(in crate::ui) fn subscribed_message<V: 'static>(
+        &self,
+        index: usize,
+        text: &str,
+        user: bool,
+        streaming: bool,
+        surfaces: &Surfaces,
+        cx: &mut Context<V>,
+    ) -> Div {
+        let format = if streaming {
+            MarkdownFormat::Streaming
+        } else {
+            MarkdownFormat::Message
+        };
+        let state = self.markdown_state(
+            index,
+            MarkdownKey {
+                entry_index: index,
+                slot: MarkdownSlot::Message,
+            },
+            text,
+            format,
+            cx,
+        );
+        let bubble = if user {
+            user_message_column(user_message_bubble(surfaces))
+        } else {
+            col().min_w_0().w_full().py_2()
+        };
+        bubble.child(
+            div()
+                .id(("acp-message", index))
+                .role(Role::Document)
+                .aria_label(text.to_owned())
+                .aria_description(if user { "用户消息" } else { "助手回复" })
+                .min_w_0()
+                .child(appearance::markdown_accent(
+                    message_view(&state, streaming, surfaces, cx),
+                    cx,
+                )),
+        )
+    }
+}
+
+fn message_view(
+    state: &Entity<TextViewState>,
+    streaming: bool,
+    surfaces: &Surfaces,
+    cx: &App,
+) -> TextView {
+    TextView::new(state)
+        .markdown_extensions(crate::ui::math::extensions())
+        .style(
+            TextViewStyle::default()
+                .code_block(
+                    StyleRefinement::default()
+                        .pl_3()
+                        .pr_10()
+                        .py_2p5()
+                        .rounded(px(12.))
+                        .bg(surfaces.inset)
+                        .border_1()
+                        .border_color(surfaces.line)
+                        .line_height(rems(1.55)),
+                )
+                .table(StyleRefinement::default().bg(surfaces.over))
+                .table_head(crate::ui::appearance::markdown_table_head_style(cx)),
+        )
+        .scrollable(false)
+        .selectable(true)
+        .stream_fade(streaming)
+        .code_block_actions(|block, _, _| {
+            Clipboard::new("copy-code")
+                .value(block.code())
+                .small()
+                .tooltip("复制代码")
+                .accessibility_label("复制代码")
+        })
 }
 
 #[derive(Clone, PartialEq)]
@@ -3761,7 +3842,7 @@ pub(super) fn user_image_key(text: &str, occurrences: &mut HashMap<[u8; 32], usi
 }
 
 fn format_replayed_user_prompt(body: &mut String) {
-    let stripped = yi_code::cli::user_text(body);
+    let stripped = yi_engine::cli::user_text(body);
     if let Some((header, text)) = stripped
         .strip_prefix("[yi-code 群聊]\n群名：")
         .and_then(|s| s.split_once("\n[/yi-code 群聊]\n\n"))
@@ -5003,6 +5084,48 @@ mod tests {
             chat.transcript
                 .search_rows(&chat.entries, &chat.tools, "写入文件"),
             vec![0]
+        );
+    }
+
+    #[test]
+    fn rejected_steered_notification_reverts_to_live_card_without_shifting_entries() {
+        let mut chat = Chat::default();
+        let notif = uuid::Uuid::new_v4();
+        chat.message(RoleInChat::User, None, "原问题".into());
+        chat.transcript.sync(&chat.entries, true);
+        chat.transcript.sync_cards([notif].into_iter());
+        assert_eq!(chat.transcript.pending_cards.get(&notif), Some(&1));
+
+        // Auto-steer notification at entries[1] replaces live card in-place.
+        let steered_idx = chat.entries.len();
+        chat.steer_entries.insert(0, steered_idx);
+        chat.add_user_message_with_notification(
+            "实时回传".into(),
+            Vec::new(),
+            Vec::new(),
+            Some(super::SteerStatus::Pending),
+            Some(notif),
+        );
+        chat.transcript.sync(&chat.entries, true);
+        assert!(!chat.transcript.pending_cards.contains_key(&notif));
+
+        // Subsequent tool update sits at entries[2]; rejecting steer at wire entry 0 must NOT shift entries[2].
+        chat.tool_update(ToolCall::new("check", "继续构建").into());
+        chat.transcript.sync(&chat.entries, true);
+        chat.revert_rejected_notification(0, notif);
+        assert_eq!(chat.entries.len(), 3);
+        assert_eq!(chat.transcript.pending_cards.get(&notif), Some(&1));
+
+        // Later idle Resume delivery replaces that exact card row once without duplicate rows.
+        chat.notification_turn = Some(notif);
+        chat.add_user_message("空闲汇总回传".into(), Vec::new(), Vec::new(), None);
+        chat.transcript.sync(&chat.entries, false);
+        assert!(!chat.transcript.pending_cards.contains_key(&notif));
+        assert_eq!(chat.transcript.rows.len(), 3);
+        assert_eq!(
+            chat.transcript
+                .search_rows(&chat.entries, &chat.tools, "空闲汇总回传"),
+            vec![1]
         );
     }
 

@@ -1,3 +1,4 @@
+use crate::ErrorCode;
 use crate::{
     Input, MessageReplies, ReplyOutcome,
     question::{Answer, Question},
@@ -94,10 +95,13 @@ impl Session {
     }
 
     pub fn check_cancel(&self, message: Option<Uuid>) -> Result<()> {
-        anyhow::ensure!(self.phase == Phase::Prompting, "会话没有正在执行的一轮");
+        anyhow::ensure!(
+            self.phase == Phase::Prompting,
+            ErrorCode::Conflict.message("会话没有正在执行的一轮")
+        );
         anyhow::ensure!(
             message.is_none_or(|id| self.active_messages.contains(&id)),
-            "消息已离开当前轮，请刷新会话"
+            ErrorCode::StaleTurn.message("消息已离开当前轮，请刷新会话")
         );
         Ok(())
     }
@@ -108,6 +112,10 @@ impl Session {
 
     pub fn active_messages(&self) -> &[Uuid] {
         &self.active_messages
+    }
+
+    pub fn active_turn_id(&self) -> Option<Uuid> {
+        self.active_messages.first().copied()
     }
 
     pub fn questions(&self) -> &VecDeque<(Uuid, Arc<Question>)> {
@@ -161,7 +169,10 @@ impl Session {
     }
 
     pub fn can_receive_notification(&self) -> bool {
-        self.phase == Phase::Idle && self.active_messages.is_empty() && self.waiting().is_none()
+        self.phase == Phase::Idle
+            && self.active_messages.is_empty()
+            && self.waiting().is_none()
+            && !self.replies.has_pending_steers()
     }
 
     pub fn status(&self, queued: bool, unread_error: bool, unread_reply: bool) -> SessionStatus {
@@ -244,6 +255,18 @@ impl Session {
     pub fn record_message(&mut self, id: Uuid, steer_entry: Option<usize>) {
         self.active_messages.push(id);
         self.replies.start(id, steer_entry);
+    }
+
+    pub(crate) fn reject_steer(&mut self, entry: usize, error: &str) -> Option<Uuid> {
+        let id = self.replies.confirm_steer(entry, Some(error))?;
+        // Keep the failure receipt, but the rejected message no longer owns this turn.
+        self.active_messages.retain(|&active| active != id);
+        Some(id)
+    }
+
+    pub fn discard_steer_attempt(&mut self, id: Uuid) {
+        self.active_messages.retain(|&active| active != id);
+        self.replies.discard_steer_attempt(id);
     }
 
     pub fn cancelling(&mut self) {

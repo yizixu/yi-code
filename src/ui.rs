@@ -865,9 +865,6 @@ impl Workspace {
                         } else {
                             None
                         };
-                        if let Some(err) = &error {
-                            s.push_notice(notices::NoticeLevel::Error, err.clone(), cx);
-                        }
                         let scheduled = match &cmd {
                             Command::RunGlobalBot(_, _, slug, _)
                             | Command::CreateSession(_, slug, ..)
@@ -885,6 +882,9 @@ impl Workspace {
                             }
                             _ => false,
                         };
+                        if !scheduled && let Some(err) = &error {
+                            s.push_notice(notices::NoticeLevel::Error, err.clone(), cx);
+                        }
                         if error.is_none() {
                             match &cmd {
                                 Command::Commit(..) | Command::QuickCommit(..) => {
@@ -1120,7 +1120,13 @@ impl Workspace {
                                 if s.view.library.session_workspace(slug).is_some_and(|(_, _, t)| t.helper_for.is_some())
                                     && let Err(error) = HelperResult::remove(&s.ui_state_dir, slug)
                                 {
-                                    cleanup_errors.push(format!("清理协助结果失败：{error:#}"));
+                                    let warning = format!("清理协助结果失败：{error:#}");
+                                    if matches!(&cmd, Command::Archive(_, false))
+                                        && let Some(pending) = &mut s.pending_cli
+                                    {
+                                        pending.warn(format!("会话已恢复，{warning}"));
+                                    }
+                                    cleanup_errors.push(warning);
                                 }
                             }
                             if let Command::DeleteProject(project_index) = &cmd
@@ -5064,6 +5070,17 @@ fn local_view<T: 'static>(
     })
 }
 
+fn center_pane(surfaces: &Surfaces, window: &mut Window, cx: &mut App) -> Div {
+    effects::glass_pane(
+        col().flex_1().min_w_0().min_h_0(),
+        "pane-frost-center",
+        surfaces.content,
+        surfaces,
+        window,
+        cx,
+    )
+}
+
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.settings.open {
@@ -5442,37 +5459,30 @@ impl Render for Workspace {
                             .min_h_0()
                             .when(!right_expanded, |d| {
                                 d.child(
-                                    effects::glass_pane(
-                                        col().flex_1().min_w_0().min_h_0(),
-                                        "pane-frost-center",
-                                        surfaces.content,
-                                        &surfaces,
-                                        window,
-                                        cx,
-                                    )
-                                    .when(project_workspace.is_some(), |d| {
-                                        d.child(navigation::NavigationView::tabs(
-                                            center_width,
-                                            window,
-                                            cx,
-                                        ))
-                                    })
-                                    .when(show_standalone_strip, |d| {
-                                        d.child(self.standalone_session_strip(center_width, cx))
-                                    })
-                                    .child(
-                                        col()
-                                            .relative()
-                                            .flex_1()
-                                            .min_h_0()
-                                            .when_some(
-                                                self.form
-                                                    .as_ref()
-                                                    .filter(|f| !f.is_modal())
-                                                    .or(self.form_backdrop.as_ref()),
-                                                |d, form| {
-                                                    if matches!(form, Form::Schedules) {
-                                                        d.child(
+                                    center_pane(&surfaces, window, cx)
+                                        .when(project_workspace.is_some(), |d| {
+                                            d.child(navigation::NavigationView::tabs(
+                                                center_width,
+                                                window,
+                                                cx,
+                                            ))
+                                        })
+                                        .when(show_standalone_strip, |d| {
+                                            d.child(self.standalone_session_strip(center_width, cx))
+                                        })
+                                        .child(
+                                            col()
+                                                .relative()
+                                                .flex_1()
+                                                .min_h_0()
+                                                .when_some(
+                                                    self.form
+                                                        .as_ref()
+                                                        .filter(|f| !f.is_modal())
+                                                        .or(self.form_backdrop.as_ref()),
+                                                    |d, form| {
+                                                        if matches!(form, Form::Schedules) {
+                                                            d.child(
                                                             col()
                                                                 .flex_1()
                                                                 .min_h_0()
@@ -5492,8 +5502,8 @@ impl Render for Workspace {
                                                                         ),
                                                                 ),
                                                         )
-                                                    } else {
-                                                        d.child(
+                                                        } else {
+                                                            d.child(
                                                             scroll_edges::VerticalScroll::new(
                                                                 col()
                                                                     .id("form-scroll")
@@ -5513,33 +5523,33 @@ impl Render for Workspace {
                                                             )
                                                             .flex_1(),
                                                         )
-                                                    }
-                                                },
-                                            )
-                                            .when(
-                                                self.form
-                                                    .as_ref()
-                                                    .filter(|f| !f.is_modal())
-                                                    .or(self.form_backdrop.as_ref())
-                                                    .is_none(),
-                                                |d| {
-                                                    let main = if let Some(group) = group {
-                                                        self.render_group(group, window, cx)
-                                                    } else if let Some(chat) = chat {
-                                                        self.render_chat(
-                                                            chat,
-                                                            transcript_width,
-                                                            window,
-                                                            cx,
-                                                        )
-                                                    } else {
-                                                        self.empty_workspace(cx)
-                                                    };
-                                                    d.child(main)
-                                                },
-                                            ),
-                                    )
-                                    .child(effects::pane_glass_rim(cx)),
+                                                        }
+                                                    },
+                                                )
+                                                .when(
+                                                    self.form
+                                                        .as_ref()
+                                                        .filter(|f| !f.is_modal())
+                                                        .or(self.form_backdrop.as_ref())
+                                                        .is_none(),
+                                                    |d| {
+                                                        let main = if let Some(group) = group {
+                                                            self.render_group(group, window, cx)
+                                                        } else if let Some(chat) = chat {
+                                                            self.render_chat(
+                                                                chat,
+                                                                transcript_width,
+                                                                window,
+                                                                cx,
+                                                            )
+                                                        } else {
+                                                            self.empty_workspace(cx)
+                                                        };
+                                                        d.child(main)
+                                                    },
+                                                ),
+                                        )
+                                        .child(effects::pane_glass_rim(cx)),
                                 )
                             })
                             .when(right_expanded, |d| {
@@ -5880,7 +5890,7 @@ mod tooltip_tests {
         }
 
         let mut store = Store::open(data).unwrap();
-        store.add(&repo).unwrap();
+        store.add_with_name(&repo, None).unwrap();
         let p = store.library.selected.unwrap();
         store
             .create_workspace(p, "主目录".into(), Checkout::Project)

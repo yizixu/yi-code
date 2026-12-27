@@ -49,6 +49,32 @@ impl MessageReplies {
             .any(|message| message.awaiting_steer || message.result.is_none())
     }
 
+    pub fn has_pending_steers(&self) -> bool {
+        !self.pending_steers.is_empty()
+    }
+
+    pub fn is_awaiting_steer(&self, id: Uuid) -> bool {
+        self.messages
+            .get(&id)
+            .is_some_and(|message| message.awaiting_steer)
+    }
+
+    pub fn is_failed_steer(&self, id: Uuid) -> bool {
+        self.messages.get(&id).is_some_and(|message| {
+            message.steered
+                && !message.awaiting_steer
+                && message
+                    .result
+                    .as_ref()
+                    .is_some_and(|r| matches!(r.outcome, ReplyOutcome::Failed(_)))
+        })
+    }
+
+    pub fn discard_steer_attempt(&mut self, id: Uuid) {
+        self.messages.remove(&id);
+        self.pending_steers.retain(|_, pending| *pending != id);
+    }
+
     pub fn completed_results(&self, slug: &str) -> Option<HashMap<Uuid, Value>> {
         if self.has_pending() {
             return None;
@@ -112,10 +138,9 @@ impl MessageReplies {
         }
     }
 
-    pub fn confirm_steer(&mut self, entry: usize, error: Option<&str>) {
-        if let Some(id) = self.pending_steers.remove(&entry)
-            && let Some(message) = self.messages.get_mut(&id)
-        {
+    pub fn confirm_steer(&mut self, entry: usize, error: Option<&str>) -> Option<Uuid> {
+        let id = self.pending_steers.remove(&entry)?;
+        if let Some(message) = self.messages.get_mut(&id) {
             message.awaiting_steer = false;
             if let Some(error) = error {
                 message.result = Some(Arc::new(TurnReply {
@@ -125,11 +150,22 @@ impl MessageReplies {
                 }));
             }
         }
+        Some(id)
+    }
+
+    pub fn confirm_steer_by_id(&mut self, id: Uuid) -> bool {
+        self.pending_steers.retain(|_, pending| *pending != id);
+        if let Some(message) = self.messages.get_mut(&id) {
+            message.awaiting_steer = false;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn disconnect(&mut self, error: &str) {
         for entry in self.pending_steers.keys().copied().collect::<Vec<_>>() {
-            self.confirm_steer(entry, Some(error));
+            let _ = self.confirm_steer(entry, Some(error));
         }
     }
 

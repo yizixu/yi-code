@@ -607,13 +607,13 @@ impl InputHandler for GridIme {
 impl Workspace {
     pub(super) fn cli_terminal(
         &mut self,
-        action: yi_code::cli::Terminal,
+        action: yi_engine::cli::Terminal,
         sender: Option<&str>,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<serde_json::Value> {
         use anyhow::{Context as _, ensure};
         use serde_json::json;
-        use yi_code::cli::Terminal as T;
+        use yi_engine::cli::Terminal as T;
         if let T::List { workspace } = action {
             let mut items = Vec::new();
             for (project, area) in self.view.library.workspaces() {

@@ -9,13 +9,30 @@
 | 3（本地通过，待远端验证） | 清理格式和 Clippy 存量问题，接入 Windows 持续集成 | 合入主分支前，GitHub Actions 的 Rust 与移动网关及 Web 宿主两项检查均通过 |
 | 4（本地通过，待 Linux CI 验证） | 将会话状态、队列、协作回执和 Worker 传输提取为独立的 `yi-session` 包 | 无 GPUI 验证发送、审批、取消、断线恢复、重试与前端接管。桌面、CLI、MCP 共用会话规则 |
 | 5（本地通过，待 Linux CI 验证） | 将触发时间计算、轮询、持久队列和四种目标的分发提取到 `yi-session` | 重启恢复已推进计划的任务，按执行 ID 补写已投递记录。验证模型配置失败、会话复用、群聊轮次去重及 CLI、MCP 入口 |
-| 6.1（普通会话本地通过） | 通过 `--headless` 在 Tokio 中直接驱动会话引擎 | 空目录启动、CLI 和 MCP 跨端收发、断线后重连、桌面双向接管，核对消息 ID 和投递次数 |
+| 6.1（普通会话本地通过） | 通过 `yi serve` 在 Tokio 中直接驱动会话引擎 | 空目录启动、CLI 和 MCP 跨端收发、断线后重连、桌面双向接管，核对消息 ID 和投递次数 |
 | 6.2（本地通过） | 将协助回传、群聊、Bot 与定时任务接入无窗口宿主 | 使用同一组 CLI 和 MCP 用例验证各类目标，统一后台自动唤醒入口 |
 | 6.3（单会话窗口本地通过） | 独立桌面窗口和外部前端通过命令和事件接入宿主 | 桌面与外部前端查看同一轮流式回复、审批和队列，客户端退出后任务继续执行 |
 | 6.4（主聊天区本地通过） | 桌面和无窗口宿主通过同一个 `Session` 收发命令和处理轮次 | 主聊天区首轮收到部分回复后取消，立即续发并双向交接，验证消息 ID、取消回执、队列和发送次数 |
 | 6.5（普通会话本地通过） | 统一附件、提问、人工审批及历史恢复的前端接口 | 新前端能查看完整待处理项，按会话与请求 ID 答复，恢复后验证历史搜索和流式增量衔接 |
 | 6.6（本地通过） | 将桌面调度和协作执行逻辑移入宿主 | 定时任务执行中切换宿主，核对触发次数、群聊轮次、批次回传和归档结果 |
-| 7.0（下一步） | 独立构建引擎程序，解除宿主对 GPUI 的编译依赖 | 单独构建并启动宿主，检查依赖树，验证 CLI、MCP 与桌面客户端接入 |
+| 7.0（本地通过） | 独立构建引擎程序，解除宿主对 GPUI 的编译依赖 | 单独构建并启动宿主，检查依赖树，验证 CLI、MCP 与桌面客户端接入 |
+| 7.1（Windows 本地通过） | 让桌面主聊天区通过引擎订阅查看独立宿主中的会话 | 在引擎常驻时打开和关闭主聊天区，核对流式消息、审批和队列，确认宿主和 Worker 持续运行 |
+| 7.2（Windows 本地通过） | 让连接常驻引擎的主聊天区通过宿主创建会话、发送附件和搜索历史 | 从空工作区开始，核对附件和消息的投递次数、搜索结果、切换会话后的订阅与关窗后队列推进 |
+| 7.3（Windows 本地通过） | 主聊天区通过宿主读取并修改会话模型、思考强度和速度 | 核对客户端和 CLI 双向同步、忙碌禁用、拒绝后保留实际值，以及桌面接管后客户端重连 |
+| 7.4（Windows 本地通过） | 主聊天区通过宿主将待发消息移到队首或插入当前轮 | 两种宿主按消息 ID 验证队列顺序、过期轮次、拒绝后的独立回执与取消权限，以及并发插话只投递一次 |
+| 7.5（Windows 本地通过） | 主聊天区通过宿主归档和恢复会话 | 两种宿主验证归档与恢复后的侧栏、选中项、草稿及附件归属，核对跨端刷新、审批阻止和恢复后的清理警告 |
+| 7.6（Windows 本地通过） | 移动网关和移动端按引擎返回的插话能力和轮次操作队列 | 运行时不支持插话或等待审批、回答时隐藏入口。跨轮提交被拒后保留原队列，并发操作只投递一次 |
+| 7.7（Windows 本地通过） | 跨端未读同步 | list、show 和 watch 同步 unread，前台可见的主聊天区标记已读，多个订阅者收到同一结果 |
+| 7.8（Windows 本地通过） | 会话管理和回执 | 主聊天区可复制 ID、确认删除，归档失败显示原因，恢复成功后的清理警告送达移动端 |
+| 8.1（Windows 本地通过） | 工作区和项目 | 连接客户端添加项目、新建工作区和改名。独立宿主支持工作区管理、Git 和项目脚本管理 |
+| 8.2（Windows 本地通过） | 群聊、Bot 和回传 | 两种宿主共用成员创建与变更检查，终端用户可确认成员审批。待发通知失败后可重试 |
+| 8.3（Windows 本地通过） | 调度管理和通知 | 任务保存、启停、手动触发和执行回执由引擎处理，记录补写成功后只通知一次 |
+| 8.4（Windows 本地通过） | 会话默认值和供应商 | 独立宿主查询本地安装、模型，启停供应商，保存新会话默认值并保留桌面设置 |
+| 9.1（Windows 本地通过） | 命令、快照和错误 | catalog 声明宿主能力，CLI 与 MCP 提供错误码，移动网关按错误码处理 |
+| 9.2（Windows 本地通过） | 订阅与重连 | 交接后连接客户端自动重订阅，恢复会话和配置，重复写入由调用方核对回执 |
+| 9.3（Windows 本地通过） | 独立客户端示例 | Python 只读客户端可显示完整快照，断线重连，归档后退出 |
+| 10.1（Windows 本地通过） | 依赖边界与去重 | 工作区后端、脚本与 Git 操作移入 yi-engine，单独构建引擎并验证依赖树 |
+| 10.2（本地通过，跨平台由 CI 验证） | 集成验收 | Windows 双宿主、双程序发行构建和本地更新，Linux 会话测试，macOS 引擎测试与 CLI、MCP 冒烟，多读端持续验收 |
 
 ## 前端与引擎边界
 
@@ -23,23 +40,29 @@
 
 [调度引擎](crates/session/src/schedule.rs) 决定下次唤醒时间，按触发顺序保存待执行项。[目标分发](crates/session/src/schedule/dispatch.rs) 根据宿主提供的工作区和会话信息，决定创建、复用、配置或投递。消息队列在写入消息时保存回执，群聊用执行 ID 标记轮次。调度记录写入成功后再清理消息回执。
 
-[无窗口宿主](src/headless.rs) 在 Tokio 中串行处理 CLI、MCP 和 Worker 事件，与桌面共用[命令规则](src/session_commands.rs)和[配置解析](src/session_config.rs)。同一数据目录由一个宿主持有。切换宿主时通过 Worker 历史恢复回执和进行中的轮次。[运行示例](README.md#无窗口运行会话与定时任务)
+[无窗口宿主](crates/engine/src/headless.rs) 在 Tokio 中串行处理 CLI、MCP 和 Worker 事件，与桌面共用[命令规则](crates/engine/src/session_commands.rs)和[配置解析](crates/engine/src/session_config.rs)。同一数据目录由一个宿主持有。切换宿主时通过 Worker 历史恢复回执和进行中的轮次。[运行示例](README.md#无窗口运行会话与定时任务)
 
-手动常驻和 CLI 自动唤醒共用同一套无窗口宿主。宿主通过持久化队列完成协助回传、批次汇总和归档。两端共用 [Bot 与记忆命令](src/bot_commands.rs)、[消息读取](src/session_messages.rs)、[群聊历史](src/group_history.rs)和[调度命令](src/schedule_commands.rs)。
+手动常驻和 CLI 自动唤醒共用同一套无窗口宿主。宿主通过持久化队列完成协助回传、批次汇总和归档。两端共用 [Bot 与记忆命令](crates/engine/src/bot_commands.rs)、[消息读取](crates/engine/src/session_messages.rs)、[群聊历史](crates/engine/src/group_history.rs)和[调度命令](crates/engine/src/schedule_commands.rs)。
 
-[单会话窗口](src/ui/session_view.rs) 和外部前端通过同一个 [IPC 订阅接口](src/cli.rs) 连接桌面或无窗口宿主。宿主读取当前轮次、审批、最近消息与待发队列，由 [yi-session](crates/session/src/watch.rs) 合并同一会话的更新。客户端关闭后宿主持有 Worker 并继续推进队列。
+[主聊天客户端](src/ui/session_view/connected.rs)、[单会话窗口](src/ui/session_view.rs) 和外部前端通过同一个 [IPC 订阅接口](crates/engine/src/cli.rs) 连接桌面或无窗口宿主。宿主读取当前轮次、审批、最近消息与待发队列，由 [yi-session](crates/session/src/watch.rs) 合并同一会话的更新。客户端关闭后宿主持有 Worker 并继续推进队列。
 
 [主聊天区](src/ui/acp_chat.rs) 和无窗口宿主都把 Worker 连接交给 `yi-session` 管理。两端使用 `Session::send` 投递命令，通过 [Session::apply](crates/session/src/worker/turn.rs) 恢复消息 ID、处理审批和提问、结算插话与轮次回执。桌面直接借用当前轮的聊天记录，无窗口宿主用 `Turn` 收集文本。回放已完成的轮次时，外部仍看到连接中，历史审批和问题不会重新弹出。
 
-[附件导入](src/attachment.rs)供桌面草稿和 CLI 共用。命令在调用端读取源文件，宿主将附件和消息一起写入队列。[表单校验](crates/session/src/question/submit.rs)由引擎执行，独立窗口与主工作台复用问题卡片。无窗口宿主在连接就绪前[合并历史分片](src/headless/session/history.rs)，就绪后将当前回复接入[消息搜索](src/session_messages.rs)。[本地前端接入示例](README.md#从本地前端发送附件处理请求和搜索历史)
+[附件导入](crates/engine/src/attachment.rs)供桌面草稿和 CLI 共用。命令在调用端读取源文件，宿主将附件和消息一起写入队列。[表单校验](crates/session/src/question/submit.rs)由引擎执行，独立窗口与主工作台复用问题卡片。无窗口宿主在连接就绪前[合并历史分片](crates/engine/src/headless/session/history.rs)，就绪后将当前回复接入[消息搜索](crates/engine/src/session_messages.rs)。[本地前端接入示例](README.md#从本地前端发送附件处理请求和搜索历史)
 
-[调度运行时](crates/session/src/schedule/runtime.rs)在 Worker 回放期间先保存到期项，接管完成后恢复队首、分发任务、写入执行记录并清理回执。桌面通过 [GPUI 适配器](src/ui/schedules/runtime.rs)唤醒计时器、提交工作区命令和显示通知，[无窗口宿主](src/headless/schedules.rs)直接调用存储和会话连接。两端都实现 `ScheduleHost`。
+[调度运行时](crates/session/src/schedule/runtime.rs)在 Worker 回放期间先保存到期项，接管完成后恢复队首、分发任务、写入执行记录并清理回执。桌面通过 [GPUI 适配器](src/ui/schedules/runtime.rs)唤醒计时器、提交工作区命令和显示通知，[无窗口宿主](crates/engine/src/headless/schedules.rs)直接调用存储和会话连接。两端都实现 `ScheduleHost`。
 
-[群聊执行](src/group_history/execution.rs)按轮次 ID 核对成员状态，先写入历史再派发或确认结果。[协作回传](src/collaboration.rs)在接回 Worker 后核对消息回执，[助手归档](src/session_archive.rs)统一检查未完成任务、待发队列和草稿，并保存可供查询的消息与回复。
+[群聊执行](crates/engine/src/group_history/execution.rs)按轮次 ID 核对成员状态，先写入历史再派发或确认结果。[协作回传](crates/engine/src/collaboration.rs)在接回 Worker 后核对消息回执，[助手归档](crates/engine/src/session_archive.rs)统一检查未完成任务、待发队列和草稿，并保存可供查询的消息与回复。
 
 双向交接验收使用 `--schedule-handoff`。桌面自动触发会话并派发普通助手和 Bot，无窗口宿主接回后收齐批次并自动触发群聊，再交回桌面完成顺序讨论。脚本检查 Worker 对应的模拟 ACP 进程、执行 ID、成员发言顺序、汇总次数和助手归档结果。
 
-当前桌面和无窗口宿主仍在同一可执行文件中。下一步独立构建宿主，验证无 GPUI 依赖的命令、订阅和 Worker 连接。
+[yi-engine](crates/engine/Cargo.toml) 独立生成 `yi`，提供 `serve`、CLI、MCP 和会话 Worker。[桌面程序](src/main.rs) 负责 GPUI、终端 Worker 和独立观察窗口。Windows 按源程序分别保留会话与终端的 Worker 副本。`yi-code --connect [会话ID]` 复用桌面主窗口、聊天记录虚拟列表、Markdown 渲染缓存和输入框样式。客户端用 `call_connected` 发命令，用 `watch_connected` 接收快照，切换会话时释放旧订阅。客户端通过 `catalog` 获取工作区和智能体，按 `workspace_id` 展示会话。新建、[发送附件](src/ui/session_view/composer.rs)和[检索历史](src/ui/session_view/history.rs)分别调用 `session new`、`session send` 和 `session read`。常驻引擎持有 Store、队列及 Worker。直接启动完整工作台时由桌面接管数据目录。
+
+[配置菜单](src/ui/session_view/config.rs) 根据 `session watch` 的 `config_revision` 按需调用 `session show`，只在宿主允许修改时通过 `session config` 回写。版本号在宿主进程内有效。重连时重新读取当前会话的选项，流式消息共用已读取的目录。
+
+[主聊天侧栏](src/ui/session_view/connected/sessions.rs) 通过 `session archive` 和 `session restore` 操作选中的会话。打开归档列表时才请求 `session list --archived`，按工作区和 `status` 分组。客户端检查本地草稿，宿主核对待办和队列。归档成功以回执中的会话 ID 为准。
+
+[工作区后端](crates/engine/src/workspace.rs)在引擎包中管理工作目录和 Git 快照。桌面和独立宿主共用[工作区命令](crates/engine/src/workspace/commands.rs)、[脚本管理](crates/engine/src/workspace/scripts.rs)、[群成员规则](crates/engine/src/group_history/management.rs)及[调度管理](crates/engine/src/schedule_commands.rs)。桌面负责窗口、剪贴板、终端交互、供应商登录与安装确认。前端可通过 [catalog 和订阅协议](README.md#独立客户端和宿主能力)识别当前宿主支持的操作。
 
 ## 本地复验
 
@@ -48,18 +71,22 @@
 ```powershell
 cargo test --locked -p yi-session
 cargo test --locked -p yi-code --bin yi-code -- schedule replay_cancellation failed_or_cancelled_turn network_interrupted_end_turn
-cargo build --locked -p yi-code --features acp-smoke --bins
+cargo tree --locked -p yi-engine
+cargo build --locked -p yi-engine --bin yi --features acp-smoke
+python .\scripts\cli-smoke.py --app .\target\debug\yi.exe --headless
+python .\scripts\mcp-smoke.py --app .\target\debug\yi.exe --headless
+python -B -X utf8 scripts/engine-soak.py --yi target/debug/yi.exe --seconds 90 --clients 4
+cargo build --locked --features acp-smoke --bins
 python .\scripts\cli-smoke.py --app .\target\debug\yi-code.exe --schedule
 python .\scripts\cli-smoke.py --app .\target\debug\yi-code.exe --schedule-handoff
-python .\scripts\cli-smoke.py --app .\target\debug\yi-code.exe --headless
 python .\scripts\cli-smoke.py --app .\target\debug\yi-code.exe --handoff
 python .\scripts\cli-smoke.py --app .\target\debug\yi-code.exe --watch
 python .\scripts\mcp-smoke.py --app .\target\debug\yi-code.exe
-python .\scripts\mcp-smoke.py --app .\target\debug\yi-code.exe --headless
-cargo build --locked -p yi-code --bins
+cargo build --locked --bins
+cargo build --locked --release --bins
 ```
 
-[持续集成](.github/workflows/ci.yml) 在面向 `main` 的拉取请求和推送到 `main` 时运行。Linux 单独测试会话引擎，Windows 验证整个 Rust 工作区和移动网关、Web 宿主。Rust 1.98.1 和 Node.js 24 分别使用 `Cargo.lock` 和 `mobile/gateway/package-lock.json` 锁定依赖。
+[持续集成](.github/workflows/ci.yml) 在面向 `main` 的拉取请求和推送到 `main` 时运行。Linux 单独测试会话引擎，macOS 测试独立引擎及 CLI、MCP，Windows 先核对独立引擎依赖并单独验收 CLI 和 MCP，再验证整个 Rust 工作区。移动网关和 Web 宿主单独测试。Rust 1.98.1 和 Node.js 24 分别使用 `Cargo.lock` 和 `mobile/gateway/package-lock.json` 锁定依赖。
 
 ```powershell
 cargo fmt --all --check

@@ -1,0 +1,86 @@
+use super::*;
+
+impl SessionView {
+    pub(super) fn queue(&self, surfaces: &Surfaces, cx: &Context<Self>) -> Div {
+        let snapshot = &self.snapshot;
+        let header = row()
+            .justify_between()
+            .child(format!("待发 · {}", snapshot.queue.len()))
+            .when(!snapshot.running(), |d| {
+                d.child(
+                    self.action("resume", "恢复队列", |id| Session::Resume { id }, cx)
+                        .ghost(),
+                )
+            });
+        col()
+            .flex_shrink_0()
+            .px_4()
+            .py_2()
+            .gap_1()
+            .border_t_1()
+            .border_color(surfaces.line)
+            .child(header)
+            .children(snapshot.queue.iter().enumerate().map(|(index, item)| {
+                let message = item.id;
+                let count = item.attachment_count;
+                let editable = self.composer.is_some() && !item.notification;
+                let turn = snapshot
+                    .active_messages
+                    .first()
+                    .copied()
+                    .filter(|_| editable && snapshot.can_steer);
+                let remove = self.action(
+                    message,
+                    "移除",
+                    move |id| Session::Dequeue { id, message },
+                    cx,
+                );
+                row()
+                    .gap_2()
+                    .flex_shrink_0()
+                    .items_start()
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .text_color(surfaces.soft)
+                            .when(item.notification, |d| {
+                                d.child(div().text_xs().child("协作结果"))
+                            })
+                            .when(count > 0, |d| {
+                                d.child(div().text_xs().child(format!("附件 × {count}")))
+                            })
+                            .child(item.text.clone()),
+                    )
+                    .when(editable && index > 0, |d| {
+                        d.child(
+                            self.action(
+                                SharedString::from(format!("queue-front-{message}")),
+                                "移到队首",
+                                move |id| Session::MoveToFront { id, message },
+                                cx,
+                            )
+                            .ghost()
+                            .accessibility_label(format!("移到队首 · 第 {} 条", index + 1)),
+                        )
+                    })
+                    .when_some(turn, |d, turn| {
+                        d.child(
+                            self.action(
+                                SharedString::from(format!("queue-steer-{message}")),
+                                "插入当前轮",
+                                move |id| Session::Steer {
+                                    id,
+                                    message,
+                                    turn: Some(turn),
+                                },
+                                cx,
+                            )
+                            .ghost()
+                            .accessibility_label(format!("插入当前轮 · 第 {} 条", index + 1)),
+                        )
+                    })
+                    .child(remove.ghost())
+            }))
+    }
+}

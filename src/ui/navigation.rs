@@ -4853,7 +4853,7 @@ mod tests {
         let project_dir = temp.path().join("demo");
         std::fs::create_dir(&project_dir)?;
         let mut store = Store::open(temp.path().join("data"))?;
-        store.add(&project_dir)?;
+        store.add_with_name(&project_dir, None)?;
         let p = store.library.selected.unwrap();
         store.create_workspace(p, "开发".into(), Checkout::Project)?;
         let ws_id = store.library.workspace().unwrap().id.clone();

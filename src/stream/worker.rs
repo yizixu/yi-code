@@ -24,7 +24,8 @@ use tokio::{
 };
 use url::Url;
 use uuid::Uuid;
-use yi_code::cli::ipc::{self, ClientStream, ServerStream};
+use yi_engine::cli::background::worker_executable;
+use yi_engine::cli::ipc::{self, ClientStream, ServerStream};
 
 const WORKER_FLAG: &str = "--terminal-worker";
 const START_TIMEOUT: Duration = Duration::from_secs(10);
@@ -70,14 +71,6 @@ pub fn pipe(id: Uuid) -> String {
 
 pub fn is_alive(id: Uuid) -> bool {
     Path::new(&pipe(id)).exists()
-}
-
-fn executable() -> Result<PathBuf> {
-    let exe = std::env::current_exe()?;
-    if yi_code::cli::background::is_host() {
-        return Ok(exe);
-    }
-    yi_code::cli::background::worker_executable(&exe)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -235,7 +228,8 @@ async fn read_tagged(reader: &mut (impl AsyncReadExt + Unpin)) -> Result<(u8, Ve
 }
 
 pub(super) async fn connect_new(id: Uuid, open: Open) -> Result<ClientStream> {
-    let mut child = crate::command::worker_command(&executable()?)
+    let executable = worker_executable(&std::env::current_exe()?)?;
+    let mut child = crate::command::worker_command(&executable)
         .arg(WORKER_FLAG)
         .arg(id.to_string())
         .stdin(Stdio::null())
@@ -661,7 +655,10 @@ async fn run_async(id: Uuid) -> Result<()> {
         .with_context(|| format!("无法启动 {}", open.shell_name))?;
     drop(pair.slave);
     #[cfg(windows)]
-    let process = child.as_raw_handle();
+    let process = child.as_raw_handle().map(|handle| {
+        // 终端子进程在绑定作业期间持有句柄。
+        unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(handle) }
+    });
     #[cfg(unix)]
     let process = child.process_id();
     if let Err(error) = process

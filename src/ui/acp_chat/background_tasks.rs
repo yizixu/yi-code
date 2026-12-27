@@ -512,7 +512,7 @@ impl Chat {
 }
 
 fn normalize_user_prompt_text(raw: &str) -> String {
-    yi_code::cli::user_text(raw.trim()).trim().to_owned()
+    yi_engine::cli::user_text(raw.trim()).trim().to_owned()
 }
 
 fn extract_transcript_user_request(content: &str) -> String {

@@ -251,6 +251,26 @@ pub struct ScheduleRun {
     pub detail: String,
 }
 
+pub struct Completion {
+    pub task_id: Uuid,
+    pub name: String,
+    pub run: ScheduleRun,
+}
+
+impl Completion {
+    pub fn title(&self) -> String {
+        format!("定时任务 · {}", self.name)
+    }
+
+    pub fn message(&self) -> String {
+        format!("{}：{}", self.run.source.label(), self.run.detail)
+    }
+
+    pub fn failed(&self) -> bool {
+        self.run.status == RunStatus::Failed
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScheduledTask {
     pub id: Uuid,
@@ -332,7 +352,7 @@ pub struct ScheduleStore {
     file: ScheduleFile,
     load_error: Option<String>,
     first_poll: Option<DateTime<Local>>,
-    pending_run_save: bool,
+    unwritten_run: Option<ScheduleRun>,
     next_due: Option<DateTime<Local>>,
 }
 
@@ -361,7 +381,7 @@ impl ScheduleStore {
             file,
             load_error,
             first_poll: None,
-            pending_run_save: false,
+            unwritten_run: None,
         }
     }
 
@@ -384,7 +404,6 @@ impl ScheduleStore {
         self.save(&next)?;
         self.next_due = next.next_due();
         self.file = next;
-        self.pending_run_save = false;
         Ok(())
     }
 
@@ -499,8 +518,12 @@ impl ScheduleStore {
             .with_context(|| format!("找不到定时任务 {id}"))?;
         let mut next = self.file.clone();
         let removed = next.tasks.remove(index);
+        let removed_current = self.pending().is_some_and(|run| run.task_id == id);
         next.pending.retain(|run| run.task_id != id);
         self.commit(next)?;
+        if removed_current {
+            self.unwritten_run = None;
+        }
         Ok(removed)
     }
 
@@ -526,7 +549,7 @@ impl ScheduleStore {
 
     /// 宿主在计划变更后重置计时器，长时间等待时定期校正系统时钟。
     pub fn wake_after(&self, now: DateTime<Local>) -> Option<std::time::Duration> {
-        if self.pending_run_save || self.pending().is_some() {
+        if self.pending().is_some() {
             return Some(std::time::Duration::from_secs(1));
         }
         self.next_due.map(|due| {
@@ -543,9 +566,6 @@ impl ScheduleStore {
         self.ensure_loaded()?;
         let startup = self.first_poll.is_none();
         let first_poll = *self.first_poll.get_or_insert(now);
-        if self.pending_run_save {
-            self.flush_runs()?;
-        }
         if !startup && self.next_due.is_none_or(|at| at > now) {
             return Ok(Vec::new());
         }
@@ -582,33 +602,33 @@ impl ScheduleStore {
         Ok(due_ids)
     }
 
-    fn flush_runs(&mut self) -> Result<()> {
-        self.save(&self.file)?;
-        self.pending_run_save = false;
-        Ok(())
-    }
-
     /// 先成功保存执行记录，再允许清除消息队列中的分发回执。
     pub fn reconcile(&self, queues: &mut crate::MessageQueues) -> Result<()> {
         self.ensure_loaded()?;
-        if !self.pending_run_save {
-            queues.retain_scheduled(|id| self.is_pending(id))?;
-        }
-        Ok(())
+        queues.retain_scheduled(|id| self.is_pending(id))
     }
 
-    pub fn complete(&mut self, run_id: Uuid, outcome: Result<Delivery>) -> Result<ScheduleRun> {
+    pub fn complete(&mut self, run_id: Uuid, outcome: Result<Delivery>) -> Result<Completion> {
         let pending = self.pending().context("没有待执行的定时任务")?;
         ensure!(pending.id == run_id, "定时任务执行顺序不匹配");
+        // 分发已经发生。保留结果和队首，写入成功后一起提交执行记录。
+        ensure!(self.unwritten_run.is_none(), "定时任务已有待保存的执行结果");
+        self.unwritten_run = Some(pending.finish(outcome));
+        self.retry_completion()?.context("缺少定时任务执行结果")
+    }
+
+    fn retry_completion(&mut self) -> Result<Option<Completion>> {
+        let Some(run) = &self.unwritten_run else {
+            return Ok(None);
+        };
+        let mut next = self.file.clone();
+        let pending = next.pending.pop_front().context("没有待执行的定时任务")?;
         let task_id = pending.task_id;
-        let run = pending.finish(outcome);
-        let task = self
-            .file
+        let task = next
             .tasks
             .iter_mut()
             .find(|t| t.id == task_id)
             .with_context(|| format!("找不到定时任务 {task_id}"))?;
-        let pending = self.file.pending.pop_front().expect("checked front");
         task.last_run_at = Some(run.started_at.clone());
         if task.target == pending.target
             && matches!(
@@ -620,13 +640,13 @@ impl ScheduleStore {
             task.last_session_id = Some(slug.clone());
         }
         task.runs.insert(0, run.clone());
-        if task.runs.len() > MAX_RUN_HISTORY {
-            task.runs.truncate(MAX_RUN_HISTORY);
-        }
-        // 分发已经发生，落盘失败时保留执行记录，下一次轮询只补写记录。
-        self.pending_run_save = true;
-        self.flush_runs().context("执行记录写入失败，将自动补写")?;
-        Ok(run)
+        task.runs.truncate(MAX_RUN_HISTORY);
+        self.commit(next).context("执行记录写入失败，将自动补写")?;
+        Ok(self.unwritten_run.take().map(|run| Completion {
+            task_id,
+            name: pending.name,
+            run,
+        }))
     }
 }
 
@@ -1152,14 +1172,16 @@ mod tests {
                 .complete(run_id, Ok(Delivery::Session("test".into())))
                 .is_err()
         );
-        let run = store.get(id).unwrap().last_run().unwrap().clone();
-        assert_eq!(run.id, run_id);
-        assert!(store.pending().is_none());
+        assert!(store.get(id).unwrap().runs.is_empty());
+        assert_eq!(store.pending().unwrap().id, run_id);
         std::fs::remove_dir(&path)?;
         std::fs::rename(&backup, &path)?;
-        assert!(store.poll(due)?.is_empty());
+        let completion = store.retry_completion()?.unwrap();
+        assert_eq!(completion.run.id, run_id);
+        assert!(store.retry_completion()?.is_none());
+        assert!(store.pending().is_none());
         let loaded = ScheduleStore::load(&data);
-        assert_eq!(loaded.get(id).unwrap().runs, vec![run]);
+        assert_eq!(loaded.get(id).unwrap().runs, [completion.run]);
         Ok(())
     }
 

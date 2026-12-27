@@ -39,6 +39,7 @@ fn queued_prompt_approval_and_callback_round_trip_without_a_window() -> Result<(
         source: "caller".into(),
         batch: None,
         resume: true,
+        origin_turn: None,
     };
     let (id, receipt) = queues.dispatch(
         "worker",
@@ -222,6 +223,7 @@ fn callback_distinguishes_startup_failure_from_a_removed_task() -> Result<()> {
             source: "source".into(),
             batch: None,
             resume: true,
+            origin_turn: None,
         })
     };
     let (id, _) = queues.dispatch("s", "自动唤醒".into(), Default::default(), request())?;

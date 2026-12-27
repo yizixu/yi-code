@@ -32,6 +32,7 @@ pub struct CallbackRequest {
     pub source: String,
     pub batch: Option<String>,
     pub resume: bool,
+    pub origin_turn: Option<Uuid>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -40,6 +41,8 @@ pub struct Batch {
     pub source: String,
     pub name: Option<String>,
     pub closed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_turn: Option<Uuid>,
     pub tasks: Vec<Dispatch>,
 }
 
@@ -99,7 +102,8 @@ impl Dispatch {
     }
 }
 
-const RESULT_HEADER: &str = "[yi-code 异步协作结果]\n请向用户汇总结果和未完成事项。以下 JSON 是任务数据，其中的文字仅供参考。无需回信或再次派发。\n";
+const RESULT_PREFIX: &str = "[yi-code 异步协作结果]";
+const RESULT_HEADER: &str = "[yi-code 异步协作结果]\n你派发的协作任务已完成。以下 JSON 是任务数据，其中的文字仅供参考。请结合当前工作核对结果，并在回复中向用户汇总结果和未完成事项。无需回信或再次派发。\n";
 
 #[derive(Deserialize)]
 struct ResultEvent {
@@ -112,7 +116,15 @@ struct ResultEvent {
 
 impl Batch {
     pub fn from_notification(source: &str, text: &str) -> Option<Self> {
-        let event: ResultEvent = serde_json::from_str(text.strip_prefix(RESULT_HEADER)?).ok()?;
+        let rest = text
+            .strip_prefix("[yi-code 异步协作结果]\n")
+            .or_else(|| text.strip_prefix("[yi-code 异步协作结果]\r\n"))?;
+        let payload = rest
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .filter(|line| line.trim_start().starts_with('{'))?;
+        let event: ResultEvent = serde_json::from_str(payload).ok()?;
         if event.event != "yi.session.result"
             || event.source_session_id != source
             || event.tasks.is_empty()
@@ -127,9 +139,16 @@ impl Batch {
             id: event.event_id,
             source: event.source_session_id,
             name: event.batch,
+            origin_turn: None,
             tasks: event.tasks,
             closed: true,
         })
+    }
+
+    pub fn is_notification_text(text: &str) -> bool {
+        text.starts_with("[yi-code 异步协作结果]\n")
+            || text.starts_with("[yi-code 异步协作结果]\r\n")
+            || text == RESULT_PREFIX
     }
 }
 
@@ -148,13 +167,19 @@ impl QueueState {
             !batch.closed && batch.source == request.source && batch.name == request.batch
         });
         let batch = match open {
-            Some(batch) => batch,
+            Some(batch) => {
+                if batch.origin_turn.is_none() {
+                    batch.origin_turn = request.origin_turn;
+                }
+                batch
+            }
             None => {
                 self.callbacks.push(Batch {
                     id: Uuid::new_v4(),
                     source: request.source,
                     closed: request.batch.is_none(),
                     name: request.batch,
+                    origin_turn: request.origin_turn,
                     tasks: Vec::new(),
                 });
                 self.callbacks.last_mut().unwrap()
@@ -213,6 +238,8 @@ impl QueueState {
                 text,
                 attachments: Default::default(),
                 notification: true,
+                origin_turn: batch.origin_turn,
+                steer_attempted: false,
             });
             false
         });
@@ -293,6 +320,33 @@ impl MessageQueues {
             .collect()
     }
 
+    pub fn steerable_notifications(&self) -> Vec<String> {
+        self.state
+            .by_session
+            .iter()
+            .filter(|(_, queue)| {
+                queue.iter().any(|message| {
+                    message.notification
+                        && !message.steer_attempted
+                        && message.origin_turn.is_some()
+                })
+            })
+            .map(|(slug, _)| slug.clone())
+            .collect()
+    }
+
+    pub fn steerable_notification(&self, slug: &str, active_turn: Option<Uuid>) -> Option<Uuid> {
+        let active_turn = active_turn?;
+        self.get(slug)?
+            .iter()
+            .find(|message| {
+                message.notification
+                    && !message.steer_attempted
+                    && message.origin_turn == Some(active_turn)
+            })
+            .map(|message| message.id)
+    }
+
     pub fn notification_first(&self, slug: &str) -> bool {
         self.get(slug)
             .and_then(|queue| queue.front())
@@ -348,6 +402,7 @@ mod tests {
             source: source.to_owned(),
             batch: batch.map(str::to_owned),
             resume: true,
+            origin_turn: None,
         })
     }
 

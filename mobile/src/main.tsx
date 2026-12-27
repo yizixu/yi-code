@@ -335,7 +335,7 @@ function App() {
     }
     if (archived && hasDraft(current, wid, id)) throw new Error("请先处理手机上的草稿或等待发送完成。");
     try {
-      await current.client.setArchived(wid, id, archived);
+      const warning = await current.client.setArchived(wid, id, archived);
       if (connection === current && route.archived() !== archived) {
         let nextSessions: Session[] | null = null;
         route.data.update((data) => {
@@ -345,6 +345,7 @@ function App() {
         });
         if (archived && nextSessions) syncWorkspaceStatus(wid, nextSessions);
       }
+      return warning;
     } finally {
       if (connection === current) refreshVisibleWorkspace(wid);
     }

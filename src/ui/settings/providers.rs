@@ -793,14 +793,15 @@ impl Settings {
 impl Workspace {
     pub(in crate::ui) fn cli_provider(
         &mut self,
-        action: yi_code::cli::Provider,
+        action: yi_engine::cli::Provider,
         sender: Option<&str>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<serde_json::Value> {
         use anyhow::{bail, ensure};
         use serde_json::json;
-        use yi_code::cli::{Provider as P, ProviderOperation as Op};
+        use yi_engine::cli::{Provider as P, ProviderOperation as Op};
+        use yi_engine::provider_commands::{self, ProviderListEntry};
         match action {
             P::Models { .. } => unreachable!("已处理的供应商模型查询"),
             P::Refresh => {
@@ -810,31 +811,52 @@ impl Workspace {
             }
             P::List => Ok(json!(Agent::ALL.map(|agent| {
                 let card = &self.settings.provider_cards[agent as usize];
-                json!({"agent": agent.name(), "enabled": self.settings.provider_enabled(agent),
-                    "installation": card.status.as_ref().map(|status| match status.installation { Installation::Missing => "missing", Installation::Managed => "managed", Installation::External => "external" }),
-                    "version": card.current_version(),
-                    "latest_version": card.latest_version.as_deref(),
-                    "has_update": card.has_update(),
-                    "version_checking": card.version_checking,
-                    "version_error": card.version_error.as_deref(),
-                    "signed_in": card.status.as_ref().and_then(|status| status.signed_in),
-                    "busy": card.checking || card.action.is_some(),
-                    "error": card.feedback.as_ref().and_then(|result| result.as_ref().err()),
-                })
+                ProviderListEntry {
+                    agent: agent.name(),
+                    enabled: self.settings.provider_enabled(agent),
+                    installation: card
+                        .status
+                        .as_ref()
+                        .map(|status| match status.installation {
+                            Installation::Missing => "missing",
+                            Installation::Managed => "managed",
+                            Installation::External => "external",
+                        }),
+                    version: card.current_version(),
+                    latest_version: card.latest_version.as_deref(),
+                    has_update: Some(card.has_update()),
+                    version_checking: card.version_checking,
+                    version_error: card.version_error.as_deref(),
+                    signed_in: card.status.as_ref().and_then(|status| status.signed_in),
+                    busy: card.checking || card.action.is_some(),
+                    error: card
+                        .feedback
+                        .as_ref()
+                        .and_then(|result| result.as_ref().err())
+                        .map(String::as_str),
+                }
             }))),
-            P::Enable { agent } | P::Disable { agent } => {
-                super::super::cli_commands::require_terminal_user(sender, "修改供应商状态")?;
-                let enabled = matches!(action, P::Enable { .. });
-                self.toggle_provider(agent.into(), enabled, cx);
-                if let Some(error) = &self.settings.error { bail!("{error}"); }
-                Ok(json!({"enabled": enabled}))
-            }
+            P::Enable { agent } | P::Disable { agent } => provider_commands::set_enabled(
+                sender,
+                agent,
+                matches!(action, P::Enable { .. }),
+                |agent, enabled| {
+                    self.toggle_provider(agent, enabled, cx);
+                    if let Some(error) = &self.settings.error {
+                        bail!("{error}");
+                    }
+                    Ok(())
+                },
+            ),
             P::Manage { agent, operation } => {
                 super::super::cli_commands::require_terminal_user(sender, "管理供应商")?;
                 let agent = agent.into();
                 let card = &self.settings.provider_cards[agent as usize];
                 ensure!(!card.checking && card.action.is_none(), "供应商正在处理中");
-                ensure!(!self.chats.provider_busy(&self.view.library, agent), "有会话正在使用此供应商");
+                ensure!(
+                    !self.chats.provider_busy(&self.view.library, agent),
+                    "有会话正在使用此供应商"
+                );
                 let operation = match operation {
                     Op::Install => Action::Install,
                     Op::Update => Action::Update,

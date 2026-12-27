@@ -165,7 +165,7 @@ struct GitHubAsset {
 }
 
 pub fn current_version() -> &'static str {
-    yi_code::VERSION
+    yi_engine::VERSION
 }
 
 pub fn acknowledge_update_startup() -> Result<()> {

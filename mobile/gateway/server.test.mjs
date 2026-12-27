@@ -19,15 +19,16 @@ const botId = `bot-${'6'.repeat(32)}`;
 const token = 'A'.repeat(43);
 const authorization = `Bearer ${token}`;
 const info = { id: workspace, name: '移动端', project: 'D:\\code\\yi-code', directory: '不返回此字段' };
-const own = { id, name: '本区会话', agent: 'Codex', status: 'awaiting_answer', workspace_id: workspace };
+const own = { id, name: '本区会话', agent: 'Codex', status: 'awaiting_answer', workspace_id: workspace,
+  can_steer: false, active_turn_id: null };
 const bot = { ...own, id: botId, name: '本区 Bot', agent: 'OpenCode', status: 'ready' };
 const foreign = { ...own, id: foreignId, name: '外区会话', workspace_id: 'other-workspace' };
 const archived = { ...own, id: archivedId, status: 'archived', helper_for: id };
 
-function rejectCli(error) {
+function rejectCli(error, code = 'rejected') {
   throw Object.assign(new Error('应忽略的子进程错误详情'), {
     code: 1,
-    stdout: JSON.stringify({ ok: false, error }),
+    stdout: JSON.stringify({ ok: false, error, code }),
   });
 }
 
@@ -309,8 +310,8 @@ test('已有历史直接读取，保留最近 60 条用户和助手消息及 CLI
 
 test('未加载历史时只连接一次，每次详情请求重新获取状态', async (t) => {
   const { api, calls } = await setup(t, ([, operation], count) => {
-    if (operation === 'read' && count === 2) rejectCli('会话历史尚未加载且无本地缓存，请先执行 session connect');
-    if (operation === 'read' && count === 4) rejectCli('会话正在连接或加载历史');
+    if (operation === 'read' && count === 2) rejectCli('会话历史尚未加载且无本地缓存，请先执行 session connect', 'history_not_loaded');
+    if (operation === 'read' && count === 4) rejectCli('会话正在连接或加载历史', 'history_loading');
     if (operation === 'list' && count > 1) return [{ ...own, status: 'ready' }];
   });
   const response = await api(`${sessionsPath}/${id}`);
@@ -420,7 +421,7 @@ test('离线会话显式连接，运行时只读，配置提交互斥并核验�
 test('归档列表按工作区隔离，归档和恢复分别核实状态、归属及 CLI 回执', async t => {
   const { api, calls, base } = await setup(t, ([, action, target]) => {
     if (action === 'archive') return { archived: [target], skipped: [] };
-    if (action === 'restore') return { applied: true };
+    if (action === 'restore') return { applied: true, warning: '会话已恢复，清理协助结果失败' };
   });
   const path = `${sessionsPath}/${botId}/archive`;
   const change = action => taskPost({ action });
@@ -437,7 +438,9 @@ test('归档列表按工作区隔离，归档和恢复分别核实状态、归�
   await expectError(await api(path.replace(botId, archivedId), change('archive')), 404);
   await expectError(await api(path.replace(botId, foreignId), change('archive')), 404);
   assert.deepEqual(await (await api(path, change('archive'))).json(), { id: botId, archived: true });
-  assert.deepEqual(await (await api(path.replace(botId, archivedId), change('restore'))).json(), { id: archivedId, archived: false });
+  assert.deepEqual(await (await api(path.replace(botId, archivedId), change('restore'))).json(), {
+    id: archivedId, archived: false, warning: '会话已恢复，清理协助结果失败',
+  });
   assert.deepEqual(calls.filter(([, action]) => ['archive', 'restore'].includes(action)), [
     ['session', 'archive', botId], ['session', 'restore', archivedId],
   ]);
@@ -473,7 +476,8 @@ test('归档跳过不报成功，隐藏内部错误，拒绝错误回执和重�
 });
 
 test('任务面板只返回队列摘要，按 ID 执行操作并核验回执', async t => {
-  const session = { ...own, status: 'running', queue_count: 2 };
+  const turn = '2054ec62-84f4-4fdc-9f3e-1892de57f512';
+  const session = { ...own, status: 'running', queue_count: 2, can_steer: true, active_turn_id: turn };
   const { api, calls } = await setup(t, ([group, action, , message]) => {
     if (group !== 'session') return;
     if (action === 'list') return [session];
@@ -491,7 +495,7 @@ test('任务面板只返回队列摘要，按 ID 执行操作并核验回执', a
   for (const action of ['move-to-front', 'steer', 'dequeue']) {
     const response = await api(tasksPath, taskPost({ action, version: state.version, message: secondMessage }));
     assert.deepEqual(await response.json(), { accepted: true });
-    assert.deepEqual(calls.at(-1), ['session', action, id, secondMessage]);
+    assert.deepEqual(calls.at(-1), ['session', action, id, secondMessage, ...(action === 'steer' ? ['--turn', turn] : [])]);
   }
   for (const [status, action] of [['running', 'cancel'], ['awaiting_answer', 'open'], ['queued', 'resume']]) {
     session.status = status;
@@ -499,6 +503,61 @@ test('任务面板只返回队列摘要，按 ID 执行操作并核验回执', a
     assert.equal((await api(tasksPath, taskPost({ action, version }))).status, 200);
     assert.deepEqual(calls.at(-1), ['session', action, id]);
   }
+});
+
+test('插话绑定能力和轮次，拒绝过期、待处理和并发请求，保留原队列', async t => {
+  const firstTurn = '2054ec62-84f4-4fdc-9f3e-1892de57f512';
+  const secondTurn = '2054ec62-84f4-4fdc-9f3e-1892de57f513';
+  const session = { ...own, status: 'running', can_steer: true, active_turn_id: firstTurn };
+  const started = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const { api, calls } = await setup(t, async ([, action, , message, , turn]) => {
+    if (action === 'list') return [session];
+    if (action === 'show') return { ...session, approvals: [] };
+    if (action === 'queue') return [{ id: secondMessage, text: '保留消息' }];
+    if (action === 'steer') {
+      started.resolve();
+      await finish.promise;
+      if (turn !== session.active_turn_id) rejectCli('指定轮次已过期，请重新读取会话', 'stale_turn');
+      return { message_id: message, accepted: true };
+    }
+  });
+  const read = async () => (await api(tasksPath)).json();
+  const steer = state => api(tasksPath, taskPost({ action: 'steer', version: state.version, message: secondMessage }));
+  const original = await read();
+  assert.equal(original.canSteer, true);
+  assert.equal(original.activeTurnId, firstTurn);
+  session.can_steer = false;
+  const unsupported = await read();
+  assert.notEqual(unsupported.version, original.version);
+  await expectError(await steer(unsupported), 409);
+  session.can_steer = true;
+  session.active_turn_id = null;
+  await expectError(await steer(await read()), 409);
+  session.active_turn_id = secondTurn;
+  await expectError(await steer(original), 409);
+  for (const status of ['awaiting_approval', 'awaiting_answer']) {
+    session.status = status;
+    await expectError(await steer(await read()), 409);
+  }
+  session.status = 'running';
+  assert.ok(calls.every(([, action]) => ['list', 'show', 'queue'].includes(action)));
+  const current = await read();
+  const first = steer(current);
+  await started.promise;
+  try {
+    await expectError(await steer(current), 409);
+    await expectError(await api(tasksPath, taskPost({ action: 'cancel', version: current.version })), 409);
+    await expectError(await api(`${sessionsPath}/${id}/archive`, taskPost({ action: 'archive' })), 409);
+  } finally {
+    session.active_turn_id = firstTurn;
+    finish.resolve();
+  }
+  await expectError(await first, 409, '指定轮次已过期，请重新读取会话');
+  assert.deepEqual((await read()).queue, original.queue);
+  assert.deepEqual(calls.filter(([, action]) => action === 'steer'), [
+    ['session', 'steer', id, secondMessage, '--turn', secondTurn],
+  ]);
 });
 
 test('拒绝越区、无授权、任意命令、过期任务以及操作协作通知', async t => {
@@ -597,7 +656,7 @@ test('创建固定工作区的 Codex 会话和发送只通过临时文件传文�
 
 test('CLI 出错时会清理文件，返回中文错误且隐藏底层详情', async (t) => {
   const { api, files } = await setup(t, ([, operation]) => {
-    if (operation === 'new') rejectCli('供应商当前不可用');
+    if (operation === 'new') rejectCli('供应商当前不可用', 'provider_unavailable');
     if (operation === 'send') rejectCli('含有内部路径和消息内容的工作台错误');
   });
   await expectError(await api(sessionsPath, post('测试', { agent: 'codex' })), 503, '会话供应商暂不可用');

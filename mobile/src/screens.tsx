@@ -851,7 +851,7 @@ export function WorkspaceScreen(props: {
   error: string;
   archived: boolean;
   onArchivedChange: (value: boolean) => void;
-  onArchive: (id: string, archived: boolean) => Promise<void>;
+  onArchive: (id: string, archived: boolean) => Promise<string | undefined>;
   hasDraft: (id: string) => boolean;
   onRefresh: () => void;
   onBack: () => void;
@@ -865,6 +865,7 @@ export function WorkspaceScreen(props: {
   const confirmingArchive = signal(false);
   const archiving = signal(false);
   const actionError = signal("");
+  const restoreWarning = signal("");
   const copyFeedback = signal("");
   let copyTimer: ReturnType<typeof setTimeout> | undefined;
   let disposed = false;
@@ -920,9 +921,13 @@ export function WorkspaceScreen(props: {
     if (targetArchived && props.hasDraft(id)) return;
     archiving.set(true);
     actionError.set("");
+    restoreWarning.set("");
     try {
-      await props.onArchive(id, targetArchived);
-      if (!disposed) closePanel();
+      const warning = await props.onArchive(id, targetArchived);
+      if (!disposed) {
+        closePanel();
+        restoreWarning.set(warning ?? "");
+      }
     } catch (reason) {
       if (!disposed) {
         actionError.set(
@@ -1043,6 +1048,9 @@ export function WorkspaceScreen(props: {
             </View>
           ) : null}
         </View>
+        {restoreWarning() ? <View style={{ ...layout.column, paddingBottom: 8 }}>
+          <Notice message={restoreWarning()} />
+        </View> : null}
         {props.error ? <View style={{ ...layout.column, paddingBottom: 8 }}>
           <Notice message={`${props.workspace ? "刷新失败" : "加载失败"} · ${props.error}`} />
         </View> : null}

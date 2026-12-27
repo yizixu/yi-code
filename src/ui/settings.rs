@@ -9,6 +9,7 @@ use agent_client_protocol::v1::schema::{
     SessionConfigSelectOptions, SessionConfigValueId,
 };
 use anyhow::{Context as _, Result};
+use clap::ValueEnum;
 use gpui::component::{
     menu::DropdownMenu,
     select::{SearchableVec, Select, SelectEvent, SelectState},
@@ -138,27 +139,15 @@ impl Default for SidebarWidths {
     }
 }
 
-impl DefaultThoughtLevel {
-    pub(super) const ALL: [Self; 7] = [
-        Self::Auto,
-        Self::None,
-        Self::Minimal,
-        Self::Low,
-        Self::Medium,
-        Self::High,
-        Self::XHigh,
-    ];
-
-    pub(super) fn label(self) -> &'static str {
-        match self {
-            Self::Auto => "跟随供应商默认",
-            Self::None => "关闭",
-            Self::Minimal => "极低",
-            Self::Low => "低",
-            Self::Medium => "中",
-            Self::High => "高",
-            Self::XHigh => "极高",
-        }
+pub(super) fn thought_label(level: DefaultThoughtLevel) -> &'static str {
+    match level {
+        DefaultThoughtLevel::Auto => "跟随供应商默认",
+        DefaultThoughtLevel::None => "关闭",
+        DefaultThoughtLevel::Minimal => "极低",
+        DefaultThoughtLevel::Low => "低",
+        DefaultThoughtLevel::Medium => "中",
+        DefaultThoughtLevel::High => "高",
+        DefaultThoughtLevel::XHigh => "极高",
     }
 }
 
@@ -183,7 +172,17 @@ impl Preferences {
         if !path.try_exists()? {
             return Ok(Self::default());
         }
-        let mut preferences: Self = crate::command::read_json(path).context("无法读取设置")?;
+        let mut fields: serde_json::Map<String, serde_json::Value> =
+            crate::command::read_json(path).context("无法读取设置")?;
+        // 独立引擎首次创建设置时，只写入会话和供应商字段。
+        if !fields.contains_key("theme") {
+            let appearance = serde_json::to_value(Appearance::default())?;
+            for (key, value) in appearance.as_object().context("无法读取默认外观")? {
+                fields.entry(key.clone()).or_insert_with(|| value.clone());
+            }
+        }
+        let mut preferences: Self =
+            serde_json::from_value(fields.into()).context("无法读取设置")?;
         preferences.appearance.size = preferences.appearance.size.clamp(12, 18);
         Ok(preferences)
     }
@@ -200,10 +199,9 @@ impl Preferences {
     }
 }
 
-pub(super) fn session_appearance(dir: &Path) -> Appearance {
-    Preferences::load(&dir.join("settings.json"))
-        .unwrap_or_default()
-        .appearance
+pub(super) fn session_preferences(dir: &Path) -> (Appearance, SendKey) {
+    let preferences = Preferences::load(&dir.join("settings.json")).unwrap_or_default();
+    (preferences.appearance, preferences.general.send_key)
 }
 
 pub(super) struct Settings {
@@ -420,14 +418,14 @@ impl Settings {
 impl Workspace {
     pub(super) fn cli_settings(
         &mut self,
-        action: yi_code::cli::Settings,
+        action: yi_engine::cli::Settings,
         sender: Option<&str>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<serde_json::Value> {
         use anyhow::{bail, ensure};
         use serde_json::{Value, from_value, json};
-        if let yi_code::cli::Settings::Set { key, value } = action {
+        if let yi_engine::cli::Settings::Set { key, value } = action {
             let value = serde_json::from_str(&value).unwrap_or(Value::String(value));
             let mut appearance = self.settings.appearance.clone();
             let mut general = self.settings.general;
@@ -462,12 +460,9 @@ impl Workspace {
                 "notify_on_complete" => general.notify_on_complete = from_value(value)?,
                 "notify_on_approval" => general.notify_on_approval = from_value(value)?,
                 "notify_on_question" => general.notify_on_question = from_value(value)?,
-                "default_full_access" => {
-                    super::cli_commands::require_terminal_user(sender, "修改新会话默认权限")?;
-                    chat_defaults.default_full_access = from_value(value)?;
+                "default_full_access" | "default_thought_level" | "default_models" => {
+                    chat_defaults.update(&key, value, sender)?;
                 }
-                "default_thought_level" => chat_defaults.default_thought_level = from_value(value)?,
-                "default_models" => chat_defaults.default_models = from_value(value)?,
                 "left_sidebar_width" | "right_sidebar_width" => {
                     let width = from_value::<Option<f32>>(value)?;
                     let viewport = f32::from(w.viewport_size().width);
@@ -1098,19 +1093,20 @@ impl Workspace {
 
         let weak_thought = cx.weak_entity();
         let current_thought = defaults.default_thought_level;
+        let current_label = thought_label(current_thought);
         let thought_dropdown = Button::new("settings-default-thought")
             .min_w(px(156.))
             .h(px(32.))
             .bg(cx.theme().secondary)
             .border_color(cx.theme().input)
             .dropdown_caret(true)
-            .label(current_thought.label())
-            .accessibility_label(format!("默认思考程度 · {}", current_thought.label()))
+            .label(current_label)
+            .accessibility_label(format!("默认思考程度 · {current_label}"))
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
-                for level in DefaultThoughtLevel::ALL {
+                for &level in DefaultThoughtLevel::value_variants() {
                     let weak = weak_thought.clone();
                     menu = menu.item(
-                        PopupMenuItem::new(level.label())
+                        PopupMenuItem::new(thought_label(level))
                             .checked(current_thought == level)
                             .on_click(move |_, _, cx| {
                                 let _ = weak.update(cx, |s, cx| {
@@ -1526,7 +1522,7 @@ impl Workspace {
 
     fn about(&self, cx: &Context<Self>) -> Div {
         let surfaces = Surfaces::new(cx);
-        let version = yi_code::VERSION;
+        let version = yi_engine::VERSION;
         let platform = if cfg!(target_os = "macos") {
             "macOS"
         } else {
@@ -1638,6 +1634,21 @@ mod tests {
         Agent, ChatDefaults, DefaultThoughtLevel, SessionConfigSelectOption,
         match_full_access_choice,
     };
+
+    #[test]
+    fn desktop_loads_settings_created_by_the_engine() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{"providers":{"pi":false},"chat_defaults":{"default_full_access":true}}"#,
+        )?;
+        let preferences = super::Preferences::load(&path)?;
+        assert!(!preferences.providers.enabled(Agent::PiChat));
+        assert!(preferences.chat_defaults.default_full_access);
+        assert!(preferences.appearance == super::Appearance::default());
+        Ok(())
+    }
 
     fn opt(value: &str, name: &str) -> SessionConfigSelectOption {
         SessionConfigSelectOption::new(value.to_owned(), name.to_owned())

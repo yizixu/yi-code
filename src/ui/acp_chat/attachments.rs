@@ -12,7 +12,7 @@ use std::{
 };
 use tempfile::TempDir;
 use uuid::Uuid;
-use yi_code::attachment::{
+use yi_engine::attachment::{
     MAX_FILE_BYTES, PreparedAttachment, check_count, decode, image_limits, prepare_image,
     prepare_path, resize_image,
 };

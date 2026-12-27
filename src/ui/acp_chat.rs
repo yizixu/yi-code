@@ -52,7 +52,8 @@ mod transcript;
 use attachments::{AttachmentSource, DraftAttachment};
 pub(super) use attachments::{ImagePreview, ImagePreviewItem};
 use composer::{LocalCommand, PopupAction, PopupItem, PopupState, WorkspaceEntry};
-use transcript::{Entry, MessageDetails, ReplyKeys, RoleInChat, SteerStatus, Tool, Transcript};
+pub(super) use transcript::Transcript;
+use transcript::{Entry, MessageDetails, ReplyKeys, RoleInChat, SteerStatus, Tool};
 pub(super) use yi_session::SessionStatus;
 use yi_session::{
     Permission, Phase, ReplyOutcome, Session,
@@ -626,6 +627,7 @@ struct Chat {
     generation: Uuid,
     session: Option<acp::SavedSession>,
     restore: Option<acp::Restore>,
+    config_revision: u64,
     models: Option<Arc<SelectConfig>>,
     fallback_model: Option<SessionConfigValueId>,
     thoughts: Option<Arc<SelectConfig>>,
@@ -637,6 +639,7 @@ struct Chat {
     defaults_enqueued: bool,
     core: Session,
     entries: Vec<Entry>,
+    steer_entries: HashMap<usize, usize>,
     activity_expanded: HashMap<usize, bool>,
     turn_timings: HashMap<usize, MessageDetails>,
     active_turn: Option<ActiveTurn>,
@@ -743,25 +746,65 @@ impl Chat {
             })
     }
 
-    pub(super) fn confirm_steer_early(&mut self, entry: usize) -> bool {
+    pub(super) fn confirm_steer_early(&mut self, entry: usize) -> Option<Option<Uuid>> {
         let Some(Entry::Message(RoleInChat::User, _, _, Some(timing))) =
             self.entries.get_mut(entry)
         else {
-            return false;
+            return None;
         };
         if timing.steer != Some(SteerStatus::Pending) {
-            return false;
+            return None;
         }
         timing.steer = Some(SteerStatus::Confirmed);
-        self.core.replies.confirm_steer(entry, None);
-        true
+        let notification = timing.notification;
+        let wire_entry = self
+            .steer_entries
+            .iter()
+            .find_map(|(&wire, &actual)| (actual == entry).then_some(wire))
+            .unwrap_or(entry);
+        let _ = self.core.replies.confirm_steer(wire_entry, None);
+        Some(notification)
+    }
+
+    fn resolve_steer_entry(&self, wire_entry: usize) -> usize {
+        self.steer_entries
+            .get(&wire_entry)
+            .copied()
+            .unwrap_or(wire_entry)
+    }
+
+    fn is_steer_confirmed(&self, wire_entry: usize, outcome: &SteerOutcome) -> bool {
+        let actual = self.resolve_steer_entry(wire_entry);
+        let already_confirmed = matches!(
+            self.entries.get(actual),
+            Some(Entry::Message(RoleInChat::User, _, _, Some(timing)))
+                if timing.steer == Some(SteerStatus::Confirmed)
+        );
+        already_confirmed
+            || matches!(outcome, SteerOutcome::Accepted)
+            || (matches!(outcome, SteerOutcome::Cancelled) && self.has_agent_reply_after(actual))
+    }
+
+    fn revert_rejected_notification(&mut self, wire_entry: usize, id: Uuid) {
+        let actual = self.resolve_steer_entry(wire_entry);
+        if let Some(Entry::Message(RoleInChat::User, _, text, Some(timing))) =
+            self.entries.get_mut(actual)
+            && timing.notification == Some(id)
+        {
+            text.clear();
+            timing.notification = None;
+            timing.steer = None;
+            timing.suppressed = true;
+            self.transcript.revert_notification_entry(actual, id);
+        }
     }
 
     fn apply_steer_result(&mut self, entry: usize, outcome: SteerOutcome) -> Option<String> {
+        let actual = self.resolve_steer_entry(entry);
         let confirmed = matches!(outcome, SteerOutcome::Accepted)
-            || (matches!(outcome, SteerOutcome::Cancelled) && self.has_agent_reply_after(entry));
+            || (matches!(outcome, SteerOutcome::Cancelled) && self.has_agent_reply_after(actual));
         if let Some(Entry::Message(RoleInChat::User, _, _, Some(timing))) =
-            self.entries.get_mut(entry)
+            self.entries.get_mut(actual)
         {
             if timing.steer == Some(SteerStatus::Confirmed) {
                 return None;
@@ -935,6 +978,24 @@ impl Chat {
         image_attachments: Vec<ImageAttachment>,
         steer: Option<SteerStatus>,
     ) {
+        let notification = self.notification_turn.filter(|_| steer.is_none());
+        self.add_user_message_with_notification(
+            text,
+            images,
+            image_attachments,
+            steer,
+            notification,
+        );
+    }
+
+    fn add_user_message_with_notification(
+        &mut self,
+        text: String,
+        images: Vec<Arc<RenderImage>>,
+        image_attachments: Vec<ImageAttachment>,
+        steer: Option<SteerStatus>,
+        notification: Option<Uuid>,
+    ) {
         let now = chrono::Local::now();
         self.last_activity_at = Some(now);
         self.entries.push(Entry::Message(
@@ -942,10 +1003,11 @@ impl Chat {
             None,
             text,
             Some(MessageDetails {
-                notification: self.notification_turn.filter(|_| steer.is_none()),
+                notification,
                 ended_at: Some(now),
                 elapsed: None,
                 steer,
+                suppressed: false,
                 images,
                 image_attachments,
             }),
@@ -1059,10 +1121,22 @@ impl Chat {
         attachments: Attachments,
         previews: Vec<Arc<RenderImage>>,
     ) -> bool {
+        self.send_steer_with_options(id, text, attachments, previews, false, false)
+    }
+
+    fn send_steer_with_options(
+        &mut self,
+        id: Uuid,
+        text: String,
+        attachments: Attachments,
+        previews: Vec<Arc<RenderImage>>,
+        notification: bool,
+        auto: bool,
+    ) -> bool {
         let entry = self.entries.len();
         let display = attachments.prompt_text(&text).into_owned();
         let images = attachments.images.clone();
-        let posted = Posted::new(display.clone(), Some((id, false)), None, Some(entry));
+        let posted = Posted::new(display.clone(), Some((id, notification)), None, Some(entry));
         let sent = self.send_recorded(
             acp::Input::Steer {
                 entry,
@@ -1072,9 +1146,18 @@ impl Chat {
             Some(posted),
         );
         if sent {
-            self.add_user_message(display, previews, images, Some(SteerStatus::Pending));
-            self.clear_error();
-            self.follow_reply();
+            self.steer_entries.insert(entry, entry);
+            self.add_user_message_with_notification(
+                display,
+                previews,
+                images,
+                Some(SteerStatus::Pending),
+                notification.then_some(id),
+            );
+            if !auto {
+                self.clear_error();
+                self.follow_reply();
+            }
         }
         sent
     }
@@ -1085,6 +1168,26 @@ impl Chat {
         slug: &str,
         index: usize,
         steer: bool,
+    ) -> bool {
+        self.send_queued_internal(queues, slug, index, steer, false)
+    }
+
+    fn send_queued_auto_steer(
+        &mut self,
+        queues: &mut MessageQueues,
+        slug: &str,
+        index: usize,
+    ) -> bool {
+        self.send_queued_internal(queues, slug, index, true, true)
+    }
+
+    fn send_queued_internal(
+        &mut self,
+        queues: &mut MessageQueues,
+        slug: &str,
+        index: usize,
+        steer: bool,
+        auto: bool,
     ) -> bool {
         let result = queues.send_queued(
             slug,
@@ -1099,11 +1202,13 @@ impl Chat {
                     .filter_map(attachments::render_image)
                     .collect();
                 if steer {
-                    self.send_steer(
+                    self.send_steer_with_options(
                         message.id,
                         message.text.clone(),
                         message.attachments.clone(),
                         previews,
+                        message.notification,
+                        auto,
                     )
                 } else {
                     self.start_prompt(
@@ -1223,9 +1328,9 @@ impl Chat {
         self.last_activity_at = chrono::DateTime::from_timestamp_millis(timing.completed_at_ms)
             .map(|time| time.with_timezone(&chrono::Local));
         if let Some(id) = self.group_turn.take() {
-            self.group_result = Some(groups::GroupResult::new(
+            self.group_result = Some(groups::GroupResult::from_outcome(
                 id,
-                &self.entries[turn.first_entry..],
+                groups::public_text(&self.entries[turn.first_entry..]),
                 &outcome,
             ));
         }
@@ -1281,6 +1386,7 @@ impl Chat {
 
     fn apply_config(&mut self, config: Vec<SessionConfigOption>) {
         let slots = Config::new(&config);
+        self.config_revision = slots.revision_after(&self.config(), self.config_revision);
         if slots.models.is_some() {
             self.fallback_model = None;
         }
@@ -1294,6 +1400,16 @@ impl Chat {
         self.generation = Uuid::new_v4();
         self.attachment_import = None;
         self.core.release();
+        self.clear_config();
+    }
+
+    fn clear_config(&mut self) {
+        self.config_revision = 0;
+        self.models = None;
+        self.fallback_model = None;
+        self.thoughts = None;
+        self.speeds = None;
+        self.modes = None;
     }
 
     fn disconnect(&mut self, error: String) {
@@ -1319,6 +1435,7 @@ impl Chat {
         self.mark_running_background_tasks_cancelled();
         if was_opening && !self.showing_cache {
             self.entries.clear();
+            self.steer_entries.clear();
             self.transcript = Transcript::default();
             self.activity_expanded.clear();
             self.tools.clear();
@@ -1329,11 +1446,7 @@ impl Chat {
             self.background_tasks.clear();
         }
         self.interrupt_tools("连接已断开，结果待核对");
-        self.models = None;
-        self.fallback_model = None;
-        self.thoughts = None;
-        self.speeds = None;
-        self.modes = None;
+        self.clear_config();
         self.requested_mode = None;
         self.runtime_steering_supported = None;
         self.pending_defaults.clear();
@@ -1475,6 +1588,7 @@ impl Chat {
                 };
             }
             self.entries.clear();
+            self.steer_entries.clear();
             self.tools.clear();
             self.subagent_states.clear();
             self.subagent_poll = None;
@@ -2048,6 +2162,8 @@ impl Chats {
                 id,
                 text,
                 notification: false,
+                origin_turn: None,
+                steer_attempted: false,
                 attachments,
             }]),
         )?;
@@ -3613,12 +3729,23 @@ impl Workspace {
                                 ui_changed = true;
                             }
                         }
+                        let mut confirmed_notifications = Vec::new();
                         for entry in live_sync.confirmed_steers {
-                            if chat.confirm_steer_early(entry) {
+                            if let Some(notification) = chat.confirm_steer_early(entry) {
+                                if let Some(id) = notification {
+                                    confirmed_notifications.push(id);
+                                }
                                 if let Some(row) = chat.transcript.row_for_entry(entry) {
                                     chat.transcript.list.remeasure_items(row..row + 1);
                                 }
                                 ui_changed = true;
+                            }
+                        }
+                        if !confirmed_notifications.is_empty()
+                            && let Ok(queues) = &mut s.chats.queues
+                        {
+                            for id in confirmed_notifications {
+                                let _ = queues.confirm_notification(&slug_owned, id);
                             }
                         }
                         if ui_changed || !chat.visible_background_tasks().is_empty() {
@@ -3744,6 +3871,7 @@ impl Workspace {
             chat.cache_session = None;
             chat.usage = acp::ContextUsage::default();
             chat.entries.clear();
+            chat.steer_entries.clear();
             chat.activity_expanded.clear();
             chat.turn_timings.clear();
             chat.tools.clear();
@@ -4240,6 +4368,8 @@ impl Workspace {
                         id: Uuid::new_v4(),
                         text,
                         notification: false,
+                        origin_turn: None,
+                        steer_attempted: false,
                         attachments,
                     });
                     match &mut self.chats.queues {
@@ -4460,7 +4590,14 @@ impl Workspace {
             ChatAction::Decide(target, generation, token, option)
                 if target == slug && generation == chat.generation =>
             {
-                chat.send(acp::Input::Decide(token, option));
+                if chat.send(acp::Input::Decide(token, option)) {
+                    self.drive_notifications(w, cx);
+                    if let Some(chat) = self.chats.tasks.get_mut(&target_slug) {
+                        chat.sync_transcript();
+                    }
+                    cx.notify();
+                    return;
+                }
             }
             ChatAction::Question(target, generation, token, action)
                 if target == slug
@@ -4472,6 +4609,12 @@ impl Workspace {
                     && chat.send(acp::Input::Answer(token, answer))
                 {
                     chat.question_cards.remove(&token);
+                    self.drive_notifications(w, cx);
+                    if let Some(chat) = self.chats.tasks.get_mut(&target_slug) {
+                        chat.sync_transcript();
+                    }
+                    cx.notify();
+                    return;
                 }
             }
             ChatAction::ToggleActivity(target, generation, first, open)
@@ -4502,8 +4645,11 @@ impl Workspace {
             chat.mark_error_read();
         }
         chat.sync_transcript();
-        if is_steer_action && task_agent == Agent::AntigravityChat {
-            self.sync_antigravity_subagents(&target_slug, cx);
+        if is_steer_action {
+            self.chats.sync_collaboration_rows(&target_slug);
+            if task_agent == Agent::AntigravityChat {
+                self.sync_antigravity_subagents(&target_slug, cx);
+            }
         }
     }
 
@@ -4553,6 +4699,8 @@ impl Workspace {
                 | acp::Event::PromptError(_)
                 | acp::Event::Disconnected(_)
                 | acp::Event::SteerResult(..)
+                | acp::Event::PermissionClosed(_)
+                | acp::Event::QuestionClosed(_)
                 | acp::Event::Ready(..)
                 | acp::Event::ConfigSet(_)
         );
@@ -4579,6 +4727,9 @@ impl Workspace {
             }
             acp::Event::SteeringSupported(supported) => {
                 chat.runtime_steering_supported = Some(supported);
+                if supported {
+                    self.drive_notifications(w, cx);
+                }
                 cx.notify();
                 return;
             }
@@ -4739,21 +4890,13 @@ impl Workspace {
             }
             acp::Event::HistoryReply { .. } => {}
             acp::Event::Update(update) if chat.core.phase != Phase::Offline => {
-                if matches!(update.as_ref(), SessionUpdate::ConfigOptionUpdate(_)) {
-                    config_updated = true;
-                }
+                config_updated = matches!(update.as_ref(), SessionUpdate::ConfigOptionUpdate(_));
                 if chat.core.phase.is_opening()
+                    && !config_updated
+                    && !matches!(update.as_ref(), SessionUpdate::AvailableCommandsUpdate(_))
                     && let Some(staging) = chat.replay_staging.as_deref_mut()
                 {
-                    match update.as_ref() {
-                        SessionUpdate::ConfigOptionUpdate(_)
-                        | SessionUpdate::AvailableCommandsUpdate(_) => chat.update(*update),
-                        _ => staging.update(*update),
-                    }
-                    if config_updated && let Some(agent) = agent {
-                        let snapshot = cli::chat_config_json(chat);
-                        self.chats.cache_provider_config(agent, snapshot);
-                    }
+                    staging.update(*update);
                     return;
                 }
                 let updated_tool_id = (agent == Some(Agent::AntigravityChat))
@@ -4774,9 +4917,12 @@ impl Workspace {
                     }
                 }
                 if chat.core.phase.is_opening() {
-                    if config_updated && let Some(agent) = agent {
-                        let snapshot = cli::chat_config_json(chat);
-                        self.chats.cache_provider_config(agent, snapshot);
+                    if config_updated {
+                        if let Some(agent) = agent {
+                            let snapshot = cli::chat_config_json(chat);
+                            self.chats.cache_provider_config(agent, snapshot);
+                        }
+                        cx.notify();
                     }
                     return;
                 }
@@ -4799,10 +4945,29 @@ impl Workspace {
                 {
                     chat.runtime_steering_supported = Some(false);
                 }
-                if let Effect::Steer(outcome) = effect
-                    && let Some(error) = chat.apply_steer_result(entry, outcome)
-                {
-                    chat.set_error(error);
+                if let Effect::Steer(msg_id, outcome) = effect {
+                    let is_in_flight_notification = msg_id.is_some_and(|id| {
+                        self.chats
+                            .queues
+                            .as_ref()
+                            .is_ok_and(|queues| queues.is_in_flight_notification(slug, id))
+                    });
+                    if is_in_flight_notification && let Some(id) = msg_id {
+                        if chat.is_steer_confirmed(entry, &outcome) {
+                            let _ = chat.apply_steer_result(entry, outcome);
+                            if let Ok(queues) = &mut self.chats.queues {
+                                let _ = queues.confirm_notification(slug, id);
+                            }
+                        } else {
+                            chat.core.discard_steer_attempt(id);
+                            chat.revert_rejected_notification(entry, id);
+                            if let Ok(queues) = &mut self.chats.queues {
+                                let _ = queues.reject_notification(slug, id);
+                            }
+                        }
+                    } else if let Some(error) = chat.apply_steer_result(entry, outcome) {
+                        chat.set_error(error);
+                    }
                 }
             }
             acp::Event::ConfigSet(result) => {
@@ -5243,25 +5408,10 @@ impl Workspace {
                     .filter(|_| chat.restore != Some(acp::Restore::Unavailable))
             })
         });
-        let transcript_selector = surface.id("acp-transcript").to_string();
-        let mut transcript = col()
-            .id(surface.id("acp-transcript"))
-            .debug_selector(move || transcript_selector.clone())
-            .role(Role::Log)
-            .aria_label(if compact {
-                "协作聊天记录"
-            } else {
-                "聊天记录"
-            })
-            .relative()
-            .flex_1()
-            .min_h_0()
-            .gap_2()
-            .items_center()
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|s, event, w, cx| s.show_chat_selection_menu(event, w, cx)),
-            );
+        let mut transcript = transcript_area(surface).on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|s, event, w, cx| s.show_chat_selection_menu(event, w, cx)),
+        );
         let visible_chat = chat.filter(|chat| {
             !phase.is_opening()
                 || matches!(phase, Phase::LoadingConfig | Phase::Saving)
@@ -5270,8 +5420,7 @@ impl Workspace {
         let empty_entries = visible_chat.is_none_or(|chat| chat.transcript.list.item_count() == 0);
         if let Some(chat) = visible_chat.filter(|_| !empty_entries) {
             let slug = task.slug.clone();
-            let list_state = chat.transcript.list.clone();
-            let item_count = list_state.item_count();
+            let item_count = chat.transcript.list.item_count();
             let scroll_slug = slug.clone();
             let render_row = cx.processor(move |s, index, window, cx| {
                 s.transcript_row_for(
@@ -5285,36 +5434,20 @@ impl Workspace {
                 )
                 .into_any_element()
             });
-            transcript = transcript
-                .on_scroll(cx.listener(move |s, event: &ScrollEvent, _, cx| {
-                    let viewport = list_state.viewport_bounds();
-                    if viewport.size.width > px(0.) && viewport.contains(&event.position) {
-                        return;
-                    }
-                    let dy = event.delta.pixel_delta(px(20.)).y;
-                    if dy == px(0.) {
-                        return;
-                    }
-                    list_state.scroll_by(-dy);
-                    if dy > px(0.)
-                        && let Some(chat) = s.chats.tasks.get_mut(&scroll_slug)
+            transcript = transcript_list(
+                transcript,
+                &chat.transcript.list,
+                transcript_width,
+                render_row,
+                move |s| {
+                    if let Some(chat) = s.chats.tasks.get_mut(&scroll_slug)
                         && chat.reading == ReadingState::Following
                     {
                         chat.reading = ReadingState::History;
                     }
-                    cx.notify();
-                }))
-                .child(
-                    // Keep padding on the first/last rows instead of on `list(...)`:
-                    // gpui's `ListState::max_scroll_offset()` omits list padding while
-                    // `set_offset_from_scrollbar()` includes it, leaving a dead zone at the bottom.
-                    list(chat.transcript.list.clone(), render_row)
-                        .w(px(transcript_width))
-                        .flex_shrink_0()
-                        .flex_1()
-                        .min_h_0(),
-                )
-                .vertical_scrollbar(&chat.transcript.list);
+                },
+                cx,
+            );
         }
         let landing_latched = chat.is_some_and(|chat| chat.landing_latched.get());
         let restoring = !landing_latched
@@ -5541,31 +5674,7 @@ impl Workspace {
         let composer_ring = cx.theme().ring;
         let composer_dark = cx.theme().is_dark();
         let composer_radius = px(18.);
-        let composer_border =
-            composer_glass_border(&surfaces, composer_ring, composer_focus, composer_dark);
-        let composer_selector = surface.id("chat-composer").to_string();
-        let composer = col()
-            .id(surface.id("chat-composer"))
-            .debug_selector(move || composer_selector.clone())
-            .flex_shrink_0()
-            .px_3p5()
-            .pt_3()
-            .pb_2p5()
-            .gap_2()
-            .rounded(composer_radius)
-            .bg(effects::frosted_glass_fill(
-                &surfaces,
-                composer_ring,
-                composer_dark,
-                false,
-            ))
-            .border_1()
-            .border_color(composer_border)
-            .shadow(effects::composer_glass_shadows(
-                effects::glass_card_shadow(composer_dark),
-                composer_focus,
-                composer_dark,
-            ))
+        let composer = composer_frame(surface, &surfaces, composer_focus, cx)
             .when(can_type, |d| {
                 d.on_drop(cx.listener(move |s, paths: &ExternalPaths, _, cx| {
                     if let Some((slug, generation)) = s.attachment_target_for(surface) {
@@ -6209,13 +6318,7 @@ impl Workspace {
                     },
                 ))
             });
-        col()
-            .key_context("YiChat")
-            .relative()
-            .flex_1()
-            .min_h_0()
-            .min_w_0()
-            .overflow_hidden()
+        chat_surface()
             .when(!compact, |d| {
                 d.when_some(self.view.library.member_group(&task.slug), |d, group| {
                     d.child(
@@ -7666,6 +7769,107 @@ fn mode_presentation<'a>(id: &str, name: Option<&'a str>, warning: Hsla) -> (&'a
         label,
         Icon::new(icon).when(id == "full-access", |icon| icon.text_color(warning)),
     )
+}
+
+pub(super) fn transcript_area(surface: ChatSurface) -> Stateful<Div> {
+    let transcript_selector = surface.id("acp-transcript").to_string();
+    col()
+        .id(surface.id("acp-transcript"))
+        .debug_selector(move || transcript_selector.clone())
+        .role(Role::Log)
+        .aria_label(if surface.is_compact() {
+            "协作聊天记录"
+        } else {
+            "聊天记录"
+        })
+        .relative()
+        .flex_1()
+        .min_h_0()
+        .gap_2()
+        .items_center()
+}
+
+pub(super) fn transcript_list<V: 'static>(
+    transcript: Stateful<Div>,
+    state: &ListState,
+    width: f32,
+    render_row: impl FnMut(usize, &mut Window, &mut App) -> AnyElement + 'static,
+    scroll_up: impl Fn(&mut V) + 'static,
+    cx: &Context<V>,
+) -> Stateful<Div> {
+    let list_state = state.clone();
+    transcript
+        .on_scroll(cx.listener(move |view, event: &ScrollEvent, _, cx| {
+            let viewport = list_state.viewport_bounds();
+            if viewport.size.width > px(0.) && viewport.contains(&event.position) {
+                return;
+            }
+            let dy = event.delta.pixel_delta(px(20.)).y;
+            if dy != px(0.) {
+                list_state.scroll_by(-dy);
+                if dy > px(0.) {
+                    scroll_up(view);
+                }
+                cx.notify();
+            }
+        }))
+        .child(
+            // Keep padding on the first/last rows instead of on `list(...)`:
+            // gpui's `ListState::max_scroll_offset()` omits list padding while
+            // `set_offset_from_scrollbar()` includes it, leaving a dead zone at the bottom.
+            list(state.clone(), render_row)
+                .w(px(width))
+                .flex_shrink_0()
+                .flex_1()
+                .min_h_0(),
+        )
+        .vertical_scrollbar(state)
+}
+
+pub(super) fn composer_frame(
+    surface: ChatSurface,
+    surfaces: &Surfaces,
+    composer_focus: f32,
+    cx: &App,
+) -> Stateful<Div> {
+    let composer_ring = cx.theme().ring;
+    let composer_dark = cx.theme().is_dark();
+    let composer_radius = px(18.);
+    let composer_border =
+        composer_glass_border(surfaces, composer_ring, composer_focus, composer_dark);
+    let composer_selector = surface.id("chat-composer").to_string();
+    col()
+        .id(surface.id("chat-composer"))
+        .debug_selector(move || composer_selector.clone())
+        .flex_shrink_0()
+        .px_3p5()
+        .pt_3()
+        .pb_2p5()
+        .gap_2()
+        .rounded(composer_radius)
+        .bg(effects::frosted_glass_fill(
+            surfaces,
+            composer_ring,
+            composer_dark,
+            false,
+        ))
+        .border_1()
+        .border_color(composer_border)
+        .shadow(effects::composer_glass_shadows(
+            effects::glass_card_shadow(composer_dark),
+            composer_focus,
+            composer_dark,
+        ))
+}
+
+pub(super) fn chat_surface() -> Div {
+    col()
+        .key_context("YiChat")
+        .relative()
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .overflow_hidden()
 }
 
 fn user_message_column(column: Div) -> Div {
@@ -9148,6 +9352,25 @@ mod unread_tests {
     use agent_client_protocol::v1::schema::StopReason;
     use std::collections::{BTreeSet, HashMap};
     use uuid::Uuid;
+    use yi_session::{Input, Session, worker::Request};
+
+    fn test_session() -> (Session, TestInbox) {
+        let (session, inbox, _) = Session::connected(Uuid::new_v4());
+        (session, TestInbox(inbox))
+    }
+
+    struct TestInbox(async_channel::Receiver<Request>);
+
+    impl TestInbox {
+        fn try_recv_input(&self) -> Option<Input> {
+            while let Ok(request) = self.0.try_recv() {
+                if let Request::Send(input, _) = request {
+                    return Some(input);
+                }
+            }
+            None
+        }
+    }
 
     #[test]
     fn pending_queue_prefers_earliest_unread_in_current_workspace_then_cross_workspace()
@@ -9156,7 +9379,7 @@ mod unread_tests {
         let project_dir = temp.path().join("demo");
         std::fs::create_dir(&project_dir)?;
         let mut store = Store::open(temp.path().join("data"))?;
-        store.add(&project_dir)?;
+        store.add_with_name(&project_dir, None)?;
         let p = store.library.selected.unwrap();
         store.create_workspace(p, "界面优化".into(), Checkout::Project)?;
         let ws0 = store.library.workspace().unwrap().id.clone();
@@ -9259,7 +9482,7 @@ mod unread_tests {
         let project_dir = temp.path().join("demo");
         std::fs::create_dir(&project_dir)?;
         let mut store = Store::open(temp.path().join("data"))?;
-        store.add(&project_dir)?;
+        store.add_with_name(&project_dir, None)?;
         let p = store.library.selected.unwrap();
 
         store.create_workspace(p, "开发".into(), Checkout::Project)?;
@@ -9757,7 +9980,7 @@ mod unread_tests {
     #[test]
     fn new_cli_job_keeps_defaults_for_categories_without_explicit_values() {
         use super::*;
-        use yi_code::cli::ConfigPair;
+        use yi_engine::cli::ConfigPair;
 
         let mut defaults = settings::ChatDefaults {
             default_thought_level: settings::DefaultThoughtLevel::High,
@@ -10133,7 +10356,7 @@ mod unread_tests {
         let project_dir = root.path().join("demo");
         std::fs::create_dir(&project_dir).unwrap();
         let mut store = Store::open(root.path().join("library")).unwrap();
-        store.add(&project_dir).unwrap();
+        store.add_with_name(&project_dir, None).unwrap();
         let project_idx = store.library.selected.unwrap();
         store
             .create_workspace(project_idx, "111".into(), crate::store::Checkout::Project)
@@ -10306,7 +10529,7 @@ mod unread_tests {
 
         fn deliver(chat: &mut Chat, entry: usize, error: &str) -> Option<String> {
             let event = acp::Event::SteerResult(entry, Err(error.into()));
-            let Effect::Steer(outcome) = chat.apply_delivery(&event.into()) else {
+            let Effect::Steer(_, outcome) = chat.apply_delivery(&event.into()) else {
                 panic!("缺少插话结果")
             };
             chat.apply_steer_result(entry, outcome)
@@ -10352,7 +10575,7 @@ mod unread_tests {
             )],
             ..Chat::default()
         };
-        assert!(early.confirm_steer_early(0));
+        assert!(early.confirm_steer_early(0).is_some());
         assert!(deliver(&mut early, 0, "本轮已取消").is_none());
         assert!(matches!(
             &early.entries[0],
@@ -10428,7 +10651,7 @@ mod unread_tests {
         let unavailable_dir = root.path().join("no-backend");
         std::fs::write(&unavailable_dir, []).unwrap();
 
-        let (core, inbox) = acp::worker::test_session();
+        let (core, inbox) = test_session();
         let queues = store.open_message_queues().unwrap();
         let (workspace, cx) = cx.add_window_view(|w, cx| {
             let mut workspace = Workspace::new(unavailable_dir, w, cx);
@@ -10793,7 +11016,7 @@ mod unread_tests {
         let unavailable_dir = root.path().join("no-backend");
         std::fs::write(&unavailable_dir, []).unwrap();
 
-        let (core, inbox) = acp::worker::test_session();
+        let (core, inbox) = test_session();
         let mut compact_meta = serde_json::Map::new();
         compact_meta.insert("kind".into(), serde_json::Value::String("command".into()));
         let mut skill_meta = serde_json::Map::new();
@@ -11227,7 +11450,7 @@ mod unread_tests {
         let unavailable_dir = root.path().join("no-backend");
         std::fs::write(&unavailable_dir, []).unwrap();
 
-        let (core, inbox) = acp::worker::test_session();
+        let (core, inbox) = test_session();
         let queues = store.open_message_queues().unwrap();
         let (workspace, cx) = cx.add_window_view(|w, cx| {
             let mut workspace = Workspace::new(unavailable_dir, w, cx);

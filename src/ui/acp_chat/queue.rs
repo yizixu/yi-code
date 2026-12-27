@@ -245,7 +245,7 @@ impl Workspace {
                 "插入当前轮",
                 IconName::CornerDownLeft,
                 QueuedAction::Steer,
-                provider_available && chat.can_steer(agent) && !message.notification,
+                provider_available && chat.can_steer(agent),
                 false,
             ),
             (
