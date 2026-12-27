@@ -1,42 +1,24 @@
+mod cards;
+
 use super::{scroll_edges::VerticalScroll, *};
 use crate::{
     attachment::ContextAttachment,
     code_insights::{
-        self, ColorMetric, FileMetrics, FunctionRankEntry, ModuleSummary, QualityTag,
-        WorkspaceInsights, format_file_diagnosis_report, format_function_diagnosis_report,
-        layout_treemap,
+        self, ColorMetric, FileMetrics, TagSeverity, VerificationLevel, WorkspaceInsights,
+        format_tokens_short, format_tokens_u64, layout_treemap,
     },
 };
+use cards::LeaderboardTab;
 use gpui::{
     assets::IconName as Asset,
-    component::{spinner::Spinner, tooltip::Tooltip},
+    component::{popover::Popover, spinner::Spinner, tooltip::Tooltip},
 };
 use std::{path::PathBuf, sync::Arc};
 
-const COMPACT_TREEMAP_HEIGHT: f32 = 208.0;
-const COMPACT_TREEMAP_MAX_TILES: usize = 36;
-const EXPANDED_TREEMAP_MAX_TILES: usize = 64;
-const LEADERBOARD_LIMIT: usize = 40;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum LeaderboardTab {
-    #[default]
-    HotspotFiles,
-    ComplexFunctions,
-    Modules,
-}
-
-impl LeaderboardTab {
-    const ALL: [Self; 3] = [Self::HotspotFiles, Self::ComplexFunctions, Self::Modules];
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::HotspotFiles => "高危文件",
-            Self::ComplexFunctions => "复杂函数",
-            Self::Modules => "模块分布",
-        }
-    }
-}
+const COMPACT_TREEMAP_HEIGHT: f32 = 212.0;
+const COMPACT_TREEMAP_TOP_FILES: usize = 35;
+const EXPANDED_TREEMAP_TOP_FILES: usize = 63;
+const AGGREGATE_TILE_SENTINEL: usize = usize::MAX;
 
 #[derive(Default)]
 pub(super) struct CodeInsightsState {
@@ -45,7 +27,7 @@ pub(super) struct CodeInsightsState {
     pub(super) scan_seq: u64,
     pub(super) error: Option<String>,
     pub(super) metric: ColorMetric,
-    pub(super) leaderboard: LeaderboardTab,
+    leaderboard: LeaderboardTab,
     pub(super) scope_dir: String,
     pub(super) selected_file: Option<String>,
 }
@@ -81,7 +63,6 @@ fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
 
 fn lerp_hsla(a: Hsla, b: Hsla, t: f32) -> Hsla {
     let t = t.clamp(0.0, 1.0);
-    // Interpolate in RGB space via Rgba to avoid hue wrap-around artifacts between green and red.
     let ra = gpui::Rgba::from(a);
     let rb = gpui::Rgba::from(b);
     Hsla::from(gpui::Rgba {
@@ -93,13 +74,35 @@ fn lerp_hsla(a: Hsla, b: Hsla, t: f32) -> Hsla {
 }
 
 fn treemap_palette(
-    intensity: f32,
+    intensity: Option<f32>,
     selected: bool,
     dark: bool,
-    surfaces: &Surfaces,
     cx: &App,
 ) -> (Hsla, Hsla, Hsla, Hsla) {
-    let t = intensity.clamp(0.0, 1.0);
+    let border = if selected {
+        cx.theme().ring
+    } else if dark {
+        Hsla::from(rgba(0xffffff22))
+    } else {
+        Hsla::from(rgba(0x1f29371f))
+    };
+
+    let Some(raw_t) = intensity else {
+        // 数据不足或不适用：中性灰玻璃底，不伪造低风险绿灯
+        let bg = if dark {
+            Hsla::from(rgba(0x333b52c8))
+        } else {
+            Hsla::from(rgba(0xe2e7f2eb))
+        };
+        let fg = if dark {
+            Hsla::from(rgba(0xd6dceeff))
+        } else {
+            Hsla::from(rgba(0x3a445cff))
+        };
+        return (bg, border, fg, fg.opacity(0.74));
+    };
+
+    let t = raw_t.clamp(0.0, 1.0);
     let low = if dark {
         Hsla::from(rgba(0x135d4bd6))
     } else {
@@ -121,13 +124,6 @@ fn treemap_palette(
     } else {
         lerp_hsla(mid, high, (t - 0.5) * 2.0)
     };
-    let border = if selected {
-        cx.theme().ring
-    } else if dark {
-        Hsla::from(rgba(0xffffff22))
-    } else {
-        Hsla::from(rgba(0x1f29371f))
-    };
     let fg = if dark {
         Hsla::from(rgba(0xf8fafcff))
     } else if t >= 0.65 {
@@ -137,40 +133,32 @@ fn treemap_palette(
     } else {
         Hsla::from(rgba(0x0b4636ff))
     };
-    let sub_fg = fg.opacity(if dark { 0.78 } else { 0.76 });
-    let _ = surfaces;
-    (bg, border, fg, sub_fg)
+    (bg, border, fg, fg.opacity(if dark { 0.78 } else { 0.76 }))
 }
 
-fn risk_badge_color(score: u8, surfaces: &Surfaces) -> Hsla {
-    if score >= 65 {
+pub(super) fn difficulty_color(score: u8, surfaces: &Surfaces) -> Hsla {
+    if score >= 60 {
         surfaces.negative
-    } else if score >= 38 {
+    } else if score >= 30 {
         surfaces.warning
     } else {
         surfaces.positive
     }
 }
 
-fn health_score_color(score: u8, surfaces: &Surfaces) -> Hsla {
-    if score >= 75 {
-        surfaces.positive
-    } else if score >= 55 {
-        surfaces.warning
-    } else {
-        surfaces.negative
+pub(super) fn tag_severity_color(severity: TagSeverity, surfaces: &Surfaces) -> Hsla {
+    match severity {
+        TagSeverity::Severe | TagSeverity::High => surfaces.negative,
+        TagSeverity::Medium => surfaces.warning,
     }
 }
 
-fn format_compact_lines(lines: u64) -> String {
-    if lines >= 1_000_000 {
-        format!("{:.1}M", lines as f64 / 1_000_000.0)
-    } else if lines >= 10_000 {
-        format!("{:.1}k", lines as f64 / 1_000.0)
-    } else if lines >= 1_000 {
-        format!("{:.2}k", lines as f64 / 1_000.0)
-    } else {
-        lines.to_string()
+pub(super) fn verification_color(level: VerificationLevel, surfaces: &Surfaces) -> Hsla {
+    match level {
+        VerificationLevel::Direct | VerificationLevel::StrongRelated => surfaces.positive,
+        VerificationLevel::Nearby => surfaces.warning,
+        VerificationLevel::NotFound => surfaces.negative,
+        VerificationLevel::Unknown => surfaces.mut_fg,
     }
 }
 
@@ -178,25 +166,35 @@ fn file_tooltip_text(file: &FileMetrics) -> String {
     let mut lines = vec![
         file.rel_path.clone(),
         format!(
-            "{} · 有效 {} 行（总 {} 行）· 函数 {} 个",
+            "{} · 全文约 {} Token（{} 切片 / {} 行）",
             file.language.label(),
-            file.code_lines,
-            file.total_lines,
-            file.function_count
+            format_tokens_short(file.total_tokens),
+            file.read_slices,
+            file.total_lines
         ),
         format!(
-            "综合风险 {}/100 · 分支复杂度 {} · 最大嵌套 {} 层",
-            file.risk_score, file.complexity, file.max_nesting
+            "AI 接手难度：{}（可用度 {}%）· 最大编辑窗口 {} T",
+            file.difficulty_score
+                .map(|s| format!("{s}/100 {}", file.difficulty_grade()))
+                .unwrap_or_else(|| "数据不足/不适用".into()),
+            file.evidence_coverage,
+            format_tokens_short(file.max_fn_tokens)
         ),
+        format!("验证入口：{}", file.verification_level.label()),
     ];
-    if file.churn_commits > 0 {
-        lines.push(format!("近 90 天 Git 提交修改：{} 次", file.churn_commits));
+    if let Some(top_link) = file.coupling_links.first() {
+        lines.push(format!(
+            "最强联动：[{}] {} ({}/{} 次)",
+            top_link.kind.label(),
+            top_link.peer_file_name,
+            top_link.co_commits,
+            top_link.source_commits
+        ));
     }
-    if !file.tags.is_empty() {
-        let tags: Vec<&str> = file.tags.iter().map(|t| t.label()).collect();
-        lines.push(format!("风险标签：{}", tags.join(" / ")));
+    if let Some(tag) = file.evidence_tags.first() {
+        lines.push(format!("主要证据：{} · {}", tag.title, tag.detail));
     }
-    lines.push("单击查看解剖 · 再次点击打开源码".into());
+    lines.push("单击查看 AI 接手体检卡 · 再次点击打开源码".into());
     lines.join("\n")
 }
 
@@ -298,7 +296,7 @@ impl Workspace {
         Some(files.clone())
     }
 
-    fn open_insights_source(
+    pub(super) fn open_insights_source(
         &mut self,
         abs_path: PathBuf,
         line_1_based: Option<u32>,
@@ -314,7 +312,7 @@ impl Workspace {
         }
     }
 
-    fn send_insights_diagnosis_to_ai(
+    pub(super) fn send_insights_diagnosis_to_ai(
         &mut self,
         label: String,
         summary: String,
@@ -370,7 +368,7 @@ impl Workspace {
                     .truncate()
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("代码工程质量"),
+                    .child("AI 可维护性"),
             )
             .when_some(state.data.as_ref(), |r, data| {
                 r.child(
@@ -378,7 +376,16 @@ impl Workspace {
                         .text_xs()
                         .text_color(surfaces.mut_fg)
                         .flex_shrink_0()
-                        .child(format!("{}ms", data.scan_ms)),
+                        .child(if expanded {
+                            format!(
+                                "{} 文件 · 有效提交 {} · {}ms",
+                                data.files.len(),
+                                data.valid_commit_count,
+                                data.scan_ms
+                            )
+                        } else {
+                            format!("{}ms", data.scan_ms)
+                        }),
                 )
             })
             .child(
@@ -390,8 +397,8 @@ impl Workspace {
                     .rounded(px(7.))
                     .disabled(state.loading)
                     .when(!state.loading, |b| b.cursor_pointer())
-                    .tooltip("重新扫描代码质量")
-                    .accessibility_label("重新扫描代码质量")
+                    .tooltip("重新扫描 AI 可维护性")
+                    .accessibility_label("重新扫描 AI 可维护性")
                     .icon(
                         Icon::new(Asset::RotateCw)
                             .with_size(px(13.5))
@@ -420,7 +427,7 @@ impl Workspace {
                             div()
                                 .text_xs()
                                 .text_color(surfaces.sub)
-                                .child("正在扫描工程复杂度与 Git 演化热度…"),
+                                .child("正在分析编辑窗口、Git 共变、重复锚点与验证入口…"),
                         ),
                 );
         }
@@ -451,7 +458,7 @@ impl Workspace {
                         Button::new("code-insights-start")
                             .small()
                             .cursor_pointer()
-                            .label("开始扫描代码质量")
+                            .label("开始扫描 AI 可维护性")
                             .on_click(cx.listener(|s, _, _, cx| {
                                 s.ensure_code_insights(true, cx);
                             })),
@@ -487,7 +494,7 @@ impl Workspace {
                             div()
                                 .text_xs()
                                 .text_color(surfaces.mut_fg)
-                                .child("支持 Rust、TS/JS、Python、Go、C/C++、Java、Kotlin、Swift 等"),
+                                .child("支持 Rust、TS/JS、Python、Go 及常见文本源码"),
                         ),
                 );
         }
@@ -510,14 +517,20 @@ impl Workspace {
                         &data,
                         treemap_w,
                         treemap_h,
-                        EXPANDED_TREEMAP_MAX_TILES,
+                        EXPANDED_TREEMAP_TOP_FILES,
                         &surfaces,
                         cx,
                     ))
                     .when_some(
                         self.selected_insights_file(&data),
                         |d, selected_file| {
-                            d.child(self.render_selected_file_card(selected_file, true, &surfaces, cx))
+                            d.child(self.render_selected_file_card(
+                                &data,
+                                selected_file,
+                                true,
+                                &surfaces,
+                                cx,
+                            ))
                         },
                     ),
             )
@@ -568,7 +581,7 @@ impl Workspace {
                         &data,
                         treemap_w,
                         COMPACT_TREEMAP_HEIGHT,
-                        COMPACT_TREEMAP_MAX_TILES,
+                        COMPACT_TREEMAP_TOP_FILES,
                         &surfaces,
                         cx,
                     ))
@@ -576,6 +589,7 @@ impl Workspace {
                         self.selected_insights_file(&data),
                         |d, selected_file| {
                             d.child(self.render_selected_file_card(
+                                &data,
                                 selected_file,
                                 false,
                                 &surfaces,
@@ -608,13 +622,17 @@ impl Workspace {
         surfaces: &Surfaces,
         cx: &App,
     ) -> Div {
-        let health_color = health_score_color(data.health_score, surfaces);
-        let hotspot_color = if data.hotspot_file_count > 0 {
+        let high_color = if data.high_difficulty_files > 0 {
             surfaces.negative
         } else {
             surfaces.positive
         };
-        let fn_color = if data.issue_function_count > 0 {
+        let win_color = if data.huge_window_functions > 0 {
+            surfaces.warning
+        } else {
+            surfaces.positive
+        };
+        let ver_color = if data.verification_pending_functions > 0 {
             surfaces.warning
         } else {
             surfaces.positive
@@ -659,28 +677,28 @@ impl Workspace {
             .w_full()
             .gap_1p5()
             .child(metric_cell(
-                "健康指数",
-                format!("{} 分", data.health_score),
-                data.health_grade().into(),
-                health_color,
-            ))
-            .child(metric_cell(
-                "代码规模",
-                format_compact_lines(data.total_code_lines),
-                format!("{} 个文件", data.files.len()),
+                "阅读总量",
+                format!("{} T", format_tokens_u64(data.total_tokens)),
+                format!("{} 文件 · 可用 {}%", data.files.len(), data.avg_evidence_coverage),
                 cx.theme().foreground,
             ))
             .child(metric_cell(
-                "高危热点",
-                format!("{}", data.hotspot_file_count),
-                "重点关注文件".into(),
-                hotspot_color,
+                "高难度文件",
+                format!("{}", data.high_difficulty_files),
+                format!("占 {}% Token", data.high_difficulty_token_percent()),
+                high_color,
             ))
             .child(metric_cell(
-                "超标函数",
-                format!("{}", data.issue_function_count),
-                "超长或高复杂".into(),
-                fn_color,
+                "超大窗口",
+                format!("{}", data.huge_window_functions),
+                ">3k T 生产函数".into(),
+                win_color,
+            ))
+            .child(metric_cell(
+                "验证待补",
+                format!("{}", data.verification_pending_functions),
+                "缺直接验证函数".into(),
+                ver_color,
             ))
     }
 
@@ -689,7 +707,7 @@ impl Workspace {
         data: &WorkspaceInsights,
         canvas_w: f32,
         canvas_h: f32,
-        max_tiles: usize,
+        top_limit: usize,
         surfaces: &Surfaces,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -698,66 +716,137 @@ impl Workspace {
         let dark = cx.theme().is_dark();
 
         let scoped_indices = data.files_in_scope(&state.scope_dir);
-        let mut by_size = scoped_indices.clone();
-        by_size.sort_by(|&a, &b| data.files[b].code_lines.cmp(&data.files[a].code_lines));
-        let hidden_tail = by_size.len().saturating_sub(max_tiles);
-        by_size.truncate(max_tiles);
+        let mut by_tokens = scoped_indices;
+        by_tokens.sort_by(|&a, &b| data.files[b].total_tokens.cmp(&data.files[a].total_tokens));
 
-        let items: Vec<(usize, f32)> = by_size
+        // 保留 Top N 个最大 Token 文件，其余全部合并为最后一个真实的“聚合块”以保持面积严格等比例
+        let tail_indices: Vec<usize> = if by_tokens.len() > top_limit {
+            by_tokens.split_off(top_limit)
+        } else {
+            Vec::new()
+        };
+        let tail_tokens: u64 = tail_indices
             .iter()
-            .map(|&idx| (idx, (data.files[idx].code_lines.max(12)) as f32))
+            .map(|&idx| data.files[idx].total_tokens as u64)
+            .sum();
+        let tail_high_count: usize = tail_indices
+            .iter()
+            .filter(|&&idx| data.files[idx].is_high_difficulty())
+            .count();
+
+        let mut items: Vec<(usize, f32)> = by_tokens
+            .iter()
+            .map(|&idx| (idx, (data.files[idx].total_tokens.max(16)) as f32))
             .collect();
+        if !tail_indices.is_empty() && tail_tokens > 0 {
+            items.push((AGGREGATE_TILE_SENTINEL, tail_tokens as f32));
+        }
         let rects = layout_treemap(&items, canvas_w, canvas_h);
 
-        let metric_pills = row().gap_1().children(ColorMetric::ALL.into_iter().map(|m| {
-            let active = m == metric;
-            let disabled = m == ColorMetric::GitChurn && (!data.is_git || data.max_churn == 0);
-            div()
-                .id(("treemap-metric", m as usize))
-                .px_2()
-                .py_0p5()
-                .rounded(px(6.))
-                .text_size(px(11.))
-                .border_1()
-                .when(active, |d| {
-                    d.bg(surfaces.tint)
-                        .border_color(surfaces.accent_edge)
-                        .text_color(cx.theme().ring)
-                        .font_weight(FontWeight::MEDIUM)
-                })
-                .when(!active && !disabled, |d| {
-                    d.border_color(transparent_black())
-                        .text_color(surfaces.sub)
-                        .cursor_pointer()
-                        .hover(|s| s.bg(surfaces.over).text_color(cx.theme().foreground))
-                })
-                .when(disabled, |d| {
-                    d.border_color(transparent_black())
-                        .text_color(surfaces.mut_fg.opacity(0.45))
-                })
-                .when(disabled, |d| {
-                    d.tooltip(|w, cx| Tooltip::new("当前目录暂无近 90 天 Git 提交记录").build(w, cx))
-                })
-                .when(!disabled, |d| {
-                    d.on_click(cx.listener(move |s, _, _, cx| {
+        let metric_pills = row()
+            .gap_1()
+            .flex_wrap()
+            .children(ColorMetric::ALL.into_iter().map(|m| {
+                let active = m == metric;
+                div()
+                    .id(("treemap-metric", m as usize))
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded(px(6.))
+                    .text_size(px(11.))
+                    .border_1()
+                    .cursor_pointer()
+                    .when(active, |d| {
+                        d.bg(surfaces.tint)
+                            .border_color(surfaces.accent_edge)
+                            .text_color(cx.theme().ring)
+                            .font_weight(FontWeight::MEDIUM)
+                    })
+                    .when(!active, |d| {
+                        d.border_color(transparent_black())
+                            .text_color(surfaces.sub)
+                            .hover(|s| s.bg(surfaces.over).text_color(cx.theme().foreground))
+                    })
+                    .on_click(cx.listener(move |s, _, _, cx| {
                         s.panels.insights.metric = m;
                         s.panels.insights.sync_selection();
                         cx.notify();
                     }))
-                })
-                .child(m.label())
-        }));
+                    .child(m.label())
+            }));
 
-        let breadcrumbs = self.render_scope_breadcrumbs(&state.scope_dir, surfaces, cx);
+        let breadcrumbs = self.render_scope_breadcrumbs(data, &state.scope_dir, surfaces, cx);
+        let tail_count = tail_indices.len();
 
         let tiles = rects.into_iter().filter_map(|r| {
             if r.w < 4.0 || r.h < 4.0 {
                 return None;
             }
+            if r.index == AGGREGATE_TILE_SENTINEL {
+                let (bg, border, fg, sub_fg) = treemap_palette(None, false, dark, cx);
+                let show_name = r.w >= 48.0 && r.h >= 20.0;
+                let show_meta = r.w >= 70.0 && r.h >= 38.0;
+                let tip = format!(
+                    "其余 {tail_count} 个较小文件聚合块\n累计阅读成本：约 {} Token\n其中高难度文件：{tail_high_count} 个\n点击切换至接手难度榜单查看明细",
+                    format_tokens_u64(tail_tokens)
+                );
+                return Some(
+                    div()
+                        .id("treemap-tile-aggregate")
+                        .absolute()
+                        .left(px(r.x))
+                        .top(px(r.y))
+                        .w(px(r.w))
+                        .h(px(r.h))
+                        .p(px(1.25))
+                        .cursor_pointer()
+                        .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.panels.insights.leaderboard = LeaderboardTab::Difficulty;
+                            cx.notify();
+                        }))
+                        .child(
+                            col()
+                                .size_full()
+                                .rounded(px(5.5))
+                                .bg(bg)
+                                .border_1()
+                                .border_color(border)
+                                .px_1p5()
+                                .py_1()
+                                .overflow_hidden()
+                                .justify_between()
+                                .when(show_name, |d| {
+                                    d.child(
+                                        div()
+                                            .w_full()
+                                            .truncate()
+                                            .text_size(px(11.))
+                                            .line_height(px(14.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(fg)
+                                            .child(format!("其余 {tail_count} 文件")),
+                                    )
+                                })
+                                .when(show_meta, |d| {
+                                    d.child(
+                                        div()
+                                            .w_full()
+                                            .truncate()
+                                            .text_size(px(10.))
+                                            .line_height(px(12.5))
+                                            .text_color(sub_fg)
+                                            .child(format!("{} T", format_tokens_u64(tail_tokens))),
+                                    )
+                                }),
+                        ),
+                );
+            }
+
             let file = data.files.get(r.index)?;
             let selected = state.selected_file.as_deref() == Some(file.rel_path.as_str());
-            let intensity = file.intensity(metric, data.max_churn);
-            let (bg, border, fg, sub_fg) = treemap_palette(intensity, selected, dark, surfaces, cx);
+            let intensity = file.color_intensity(metric);
+            let (bg, border, fg, sub_fg) = treemap_palette(intensity, selected, dark, cx);
 
             let rel_path = file.rel_path.clone();
             let abs_path = file.abs_path.clone();
@@ -767,9 +856,36 @@ impl Workspace {
             let show_name = r.w >= 44.0 && r.h >= 20.0;
             let show_meta = r.w >= 68.0 && r.h >= 38.0;
             let meta_text = match metric {
-                ColorMetric::OverallRisk => format!("{}行 · R{}", file.code_lines, file.risk_score),
-                ColorMetric::Complexity => format!("C{} · 嵌{}", file.complexity, file.max_nesting),
-                ColorMetric::GitChurn => format!("{}次提交 · {}行", file.churn_commits, file.code_lines),
+                ColorMetric::Difficulty => format!(
+                    "{} T · {}",
+                    format_tokens_short(file.total_tokens),
+                    file.difficulty_score
+                        .map(|s| format!("D{s}"))
+                        .unwrap_or_else(|| "灰".into())
+                ),
+                ColorMetric::EditWindow => {
+                    format!("窗 {} T", format_tokens_short(file.max_fn_tokens))
+                }
+                ColorMetric::ChangeCoupling => {
+                    if let Some(link) = file.coupling_links.first() {
+                        format!(
+                            "{} {}/{}",
+                            link.kind.label(),
+                            link.co_commits,
+                            link.source_commits
+                        )
+                    } else if file.coupling_score.is_some() {
+                        format!("扇入 {}", file.fan_in_files.len())
+                    } else {
+                        "历史不足".into()
+                    }
+                }
+                ColorMetric::Patchability => format!(
+                    "重{}% · 锚{}%",
+                    (file.duplicate_ratio * 100.0).round() as u32,
+                    (file.ambiguous_anchor_ratio * 100.0).round() as u32
+                ),
+                ColorMetric::Verifiability => file.verification_level.label().into(),
             };
 
             Some(
@@ -839,12 +955,9 @@ impl Workspace {
             .border_color(surfaces.line)
             .gap_2()
             .child(
-                row()
+                col()
                     .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .flex_wrap()
+                    .gap_1p5()
                     .child(breadcrumbs)
                     .child(metric_pills),
             )
@@ -863,41 +976,44 @@ impl Workspace {
                     .w_full()
                     .items_center()
                     .justify_between()
+                    .flex_wrap()
+                    .gap_1()
                     .text_size(px(10.5))
                     .text_color(surfaces.mut_fg)
                     .child(
                         row()
                             .items_center()
                             .gap_1p5()
-                            .child("面积 = 代码行数")
+                            .child("面积 = 全文 Token")
                             .child("·")
                             .child(
                                 row()
                                     .items_center()
                                     .gap_1()
                                     .child(div().size(px(7.)).rounded_full().bg(surfaces.positive))
-                                    .child("健康")
+                                    .child("易")
                                     .child(div().size(px(7.)).rounded_full().bg(surfaces.warning))
-                                    .child("关注")
+                                    .child("注")
                                     .child(div().size(px(7.)).rounded_full().bg(surfaces.negative))
-                                    .child("高危"),
+                                    .child("难")
+                                    .child(div().size(px(7.)).rounded_full().bg(surfaces.mut_fg))
+                                    .child("未知"),
                             ),
-                    )
-                    .when(hidden_tail > 0, |r| {
-                        r.child(format!("已聚合其余 {hidden_tail} 个小文件"))
-                    }),
+                    ),
             )
     }
 
     fn render_scope_breadcrumbs(
         &self,
+        data: &WorkspaceInsights,
         scope_dir: &str,
         surfaces: &Surfaces,
         cx: &mut Context<Self>,
     ) -> Div {
-        let mut row_el = row().items_center().gap_1().min_w_0();
         let is_root = scope_dir.is_empty();
-        row_el = row_el.child(
+        let mut crumbs = row().items_center().gap_1().flex_1().min_w_0();
+
+        crumbs = crumbs.child(
             div()
                 .id("insights-scope-root")
                 .px_1p5()
@@ -931,7 +1047,7 @@ impl Workspace {
                 acc.push_str(seg);
                 let target_scope = acc.clone();
                 let is_last = i + 1 == segments.len();
-                row_el = row_el
+                crumbs = crumbs
                     .child(
                         Icon::new(Asset::ChevronRight)
                             .with_size(px(11.))
@@ -964,718 +1080,155 @@ impl Workspace {
                     );
             }
         }
-        row_el
-    }
 
-    fn render_selected_file_card(
-        &self,
-        file: &FileMetrics,
-        expanded: bool,
-        surfaces: &Surfaces,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let score_color = risk_badge_color(file.risk_score, surfaces);
-        let open_path = file.abs_path.clone();
-        let top_line = file.functions.first().map(|f| f.start_line);
-
-        let diag_label = format!("代码质量诊断 · {}", file.file_name);
-        let diag_summary = format!(
-            "风险 {}/100 · {} 行 · 分支 {}",
-            file.risk_score, file.code_lines, file.complexity
-        );
-        let diag_report = format_file_diagnosis_report(file);
-        let diag_prompt = format!(
-            "请结合 `{}` 的代码质量指标审查该文件的主要复杂度与耦合来源，并给出安全、渐进式的拆分重构方案。",
-            file.rel_path
-        );
-
-        let fn_limit = if expanded { 5 } else { 3 };
-        let fn_rows = file.functions.iter().take(fn_limit).enumerate().map(|(i, func)| {
-            let fn_abs = file.abs_path.clone();
-            let line = func.start_line;
-            let fn_color = risk_badge_color(func.risk_score, surfaces);
-            row()
-                .id(("selected-file-fn", i))
-                .w_full()
-                .px_2()
-                .py_1()
-                .rounded(px(6.))
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .cursor_pointer()
-                .hover(|s| s.bg(surfaces.over))
-                .on_click(cx.listener(move |s, _, window, cx| {
-                    s.open_insights_source(fn_abs.clone(), Some(line), window, cx);
-                }))
-                .child(
-                    row()
-                        .flex_1()
-                        .min_w_0()
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .font_family(mono_font(cx))
-                                .text_xs()
-                                .text_color(cx.theme().foreground)
-                                .truncate()
-                                .child(format!("{}()", func.name)),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(10.5))
-                                .text_color(surfaces.mut_fg)
-                                .flex_shrink_0()
-                                .child(format!("L{}", func.start_line)),
-                        ),
-                )
-                .child(
-                    row()
-                        .flex_shrink_0()
-                        .items_center()
-                        .gap_2()
-                        .text_size(px(10.5))
-                        .child(
-                            div()
-                                .text_color(surfaces.sub)
-                                .child(format!("{}行 · C{} · 嵌{}", func.code_lines, func.complexity, func.max_nesting)),
-                        )
-                        .child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(fn_color)
-                                .child(format!("R{}", func.risk_score)),
-                        ),
-                )
-        });
-
-        col()
-            .w_full()
-            .p_2p5()
+        // 模块下钻选择器（将原“模块分布”榜融合到面包屑筛选入口中）
+        let weak = cx.weak_entity();
+        let modules = data.modules.clone();
+        let active_scope = scope_dir.to_owned();
+        let module_picker = Popover::new("insights-module-picker")
+            .anchor(Anchor::BottomRight)
+            .p_1p5()
+            .w(px(268.))
+            .bg(cx.theme().popover)
             .rounded(px(12.))
-            .bg(surfaces.card)
-            .border_1()
-            .border_color(surfaces.accent_edge)
-            .gap_2()
-            .child(
-                row()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        col()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_0p5()
-                            .child(
-                                row()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(
-                                        Icon::new(Asset::FileCode)
-                                            .with_size(px(13.5))
-                                            .text_color(cx.theme().ring)
-                                            .flex_shrink_0(),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .truncate()
-                                            .child(file.rel_path.clone()),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(surfaces.sub)
-                                    .truncate()
-                                    .child(format!(
-                                        "有效 {} 行 · 函数 {} 个 · 分支 {} · 最大嵌套 {} 层{}",
-                                        file.code_lines,
-                                        file.function_count,
-                                        file.complexity,
-                                        file.max_nesting,
-                                        if file.churn_commits > 0 {
-                                            format!(" · 90天改 {} 次", file.churn_commits)
-                                        } else {
-                                            String::new()
-                                        }
-                                    )),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .px_2()
-                            .py_0p5()
-                            .rounded(px(6.))
-                            .bg(score_color.opacity(0.16))
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(score_color)
-                            .flex_shrink_0()
-                            .child(format!("风险 {}", file.risk_score)),
-                    ),
-            )
-            .when(!file.tags.is_empty(), |d| {
-                d.child(
-                    row()
-                        .flex_wrap()
-                        .gap_1()
-                        .children(file.tags.iter().copied().map(|tag| render_quality_tag(tag, surfaces))),
-                )
-            })
-            .when(!file.functions.is_empty(), |d| {
-                d.child(
-                    col()
-                        .w_full()
-                        .p_1()
-                        .rounded(px(8.))
-                        .bg(surfaces.inset)
-                        .gap_0p5()
-                        .children(fn_rows),
-                )
-            })
-            .child(
-                row()
-                    .w_full()
-                    .items_center()
-                    .justify_end()
-                    .gap_1p5()
-                    .child(
-                        Button::new("insights-open-selected-file")
-                            .ghost()
-                            .small()
-                            .cursor_pointer()
-                            .icon(Icon::new(Asset::FileText).with_size(px(13.)))
-                            .label("打开源码")
-                            .on_click(cx.listener(move |s, _, window, cx| {
-                                s.open_insights_source(open_path.clone(), top_line, window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("insights-diagnose-selected-file")
-                            .small()
-                            .cursor_pointer()
-                            .icon(Icon::new(Asset::Sparkles).with_size(px(13.)))
-                            .label("AI 诊断重构")
-                            .on_click(cx.listener(move |s, _, window, cx| {
-                                s.send_insights_diagnosis_to_ai(
-                                    diag_label.clone(),
-                                    diag_summary.clone(),
-                                    diag_report.clone(),
-                                    diag_prompt.clone(),
-                                    window,
-                                    cx,
-                                );
-                            })),
-                    ),
-            )
-    }
-
-    fn render_leaderboard_card(
-        &self,
-        data: &WorkspaceInsights,
-        surfaces: &Surfaces,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let state = &self.panels.insights;
-        let active_tab = state.leaderboard;
-
-        let tabs = row().gap_1().children(LeaderboardTab::ALL.into_iter().map(|tab| {
-            let active = tab == active_tab;
-            div()
-                .id(("insights-leaderboard-tab", tab as usize))
-                .px_2p5()
-                .py_1()
-                .rounded(px(7.))
-                .text_xs()
-                .cursor_pointer()
-                .border_1()
-                .when(active, |d| {
-                    d.bg(surfaces.tint)
-                        .border_color(surfaces.accent_edge)
-                        .text_color(cx.theme().ring)
-                        .font_weight(FontWeight::SEMIBOLD)
-                })
-                .when(!active, |d| {
-                    d.border_color(transparent_black())
-                        .text_color(surfaces.sub)
-                        .hover(|s| s.bg(surfaces.over).text_color(cx.theme().foreground))
-                })
-                .on_click(cx.listener(move |s, _, _, cx| {
-                    s.panels.insights.leaderboard = tab;
-                    cx.notify();
-                }))
-                .child(tab.label())
-        }));
-
-        let list_body = match active_tab {
-            LeaderboardTab::HotspotFiles => self.render_hotspot_files_list(data, surfaces, cx),
-            LeaderboardTab::ComplexFunctions => {
-                self.render_complex_functions_list(data, surfaces, cx)
-            }
-            LeaderboardTab::Modules => self.render_modules_list(data, surfaces, cx),
-        };
-
-        col()
-            .w_full()
-            .p_2p5()
-            .rounded(px(12.))
-            .bg(surfaces.card)
             .border_1()
             .border_color(surfaces.line)
-            .gap_2()
-            .child(row().w_full().items_center().justify_between().child(tabs))
-            .child(list_body)
-    }
-
-    fn render_hotspot_files_list(
-        &self,
-        data: &WorkspaceInsights,
-        surfaces: &Surfaces,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let state = &self.panels.insights;
-        let metric = state.metric;
-        let mut indices = data.files_in_scope(&state.scope_dir);
-        indices.sort_by_key(|&idx| std::cmp::Reverse(data.files[idx].sort_key(metric)));
-        indices.truncate(LEADERBOARD_LIMIT);
-
-        col().w_full().gap_1().children(indices.into_iter().enumerate().map(|(rank, idx)| {
-            let file = &data.files[idx];
-            let is_selected = state.selected_file.as_deref() == Some(file.rel_path.as_str());
-            let score_color = risk_badge_color(file.risk_score, surfaces);
-
-            let rel_path = file.rel_path.clone();
-            let open_abs = file.abs_path.clone();
-            let jump_line = file.functions.first().map(|f| f.start_line);
-
-            let diag_label = format!("代码质量诊断 · {}", file.file_name);
-            let diag_summary = format!(
-                "风险 {}/100 · {} 行 · 分支 {}",
-                file.risk_score, file.code_lines, file.complexity
-            );
-            let diag_report = format_file_diagnosis_report(file);
-            let diag_prompt = format!(
-                "请结合 `{}` 的代码质量指标，指出主要坏味道与耦合风险，并给出拆分重构步骤。",
-                file.rel_path
-            );
-
-            row()
-                .id(("hotspot-file-row", idx))
-                .w_full()
-                .px_2()
-                .py_1p5()
-                .rounded(px(8.))
-                .border_1()
-                .border_color(if is_selected {
-                    surfaces.accent_edge
-                } else {
-                    transparent_black()
-                })
-                .when(is_selected, |d| d.bg(surfaces.tint))
-                .when(!is_selected, |d| d.hover(|s| s.bg(surfaces.over)))
-                .items_center()
-                .gap_2()
-                .cursor_pointer()
-                .on_click(cx.listener(move |s, _, _, cx| {
-                    s.panels.insights.selected_file = Some(rel_path.clone());
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .w(px(18.))
-                        .flex_shrink_0()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(if rank < 3 { score_color } else { surfaces.mut_fg })
-                        .child(format!("{}", rank + 1)),
-                )
-                .child(
-                    col()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_0p5()
-                        .child(
-                            row()
-                                .items_center()
-                                .gap_1p5()
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .truncate()
-                                        .child(file.file_name.clone()),
-                                )
-                                .children(
-                                    file.tags
-                                        .iter()
-                                        .take(2)
-                                        .copied()
-                                        .map(|t| render_quality_tag(t, surfaces)),
-                                ),
-                        )
+            .shadow(Surfaces::pane_shadow(cx))
+            .trigger(
+                Button::new("insights-module-picker-trigger")
+                    .ghost()
+                    .small()
+                    .h(px(22.))
+                    .px_1p5()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .tooltip("按子目录筛选并下钻热力图与榜单")
+                    .child(
+                        row()
+                            .items_center()
+                            .gap_1()
+                            .text_size(px(11.))
+                            .text_color(surfaces.sub)
+                            .child(Icon::new(Asset::Folder).with_size(px(12.)))
+                            .child("下钻目录")
+                            .child(Icon::new(Asset::ChevronDown).with_size(px(11.))),
+                    ),
+            )
+            .content(move |_, _, cx| {
+                let surfaces = Surfaces::new(cx);
+                let weak_all = weak.clone();
+                let mut list = col().w_full().gap_0p5().max_h(px(300.)).overflow_hidden();
+                list = list.child(
+                    row()
+                        .id("module-pick-all")
+                        .w_full()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .when(active_scope.is_empty(), |r| r.bg(surfaces.tint))
+                        .hover(|s| s.bg(surfaces.over))
+                        .items_center()
+                        .justify_between()
+                        .on_click(move |_, _, cx| {
+                            let _ = weak_all.update(cx, |s, cx| {
+                                s.panels.insights.scope_dir.clear();
+                                s.panels.insights.sync_selection();
+                                cx.notify();
+                            });
+                        })
+                        .child(div().text_xs().font_weight(FontWeight::MEDIUM).child("全部模块"))
                         .child(
                             div()
                                 .text_size(px(10.5))
                                 .text_color(surfaces.mut_fg)
-                                .truncate()
-                                .child(format!(
-                                    "{} · {}行 · C{}{}",
-                                    if file.dir_path.is_empty() {
-                                        "."
-                                    } else {
-                                        &file.dir_path
-                                    },
-                                    file.code_lines,
-                                    file.complexity,
-                                    if file.churn_commits > 0 {
-                                        format!(" · {}次改", file.churn_commits)
-                                    } else {
-                                        String::new()
-                                    }
-                                )),
+                                .child(format!("{} 个模块", modules.len())),
                         ),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(score_color)
-                        .flex_shrink_0()
-                        .child(format!("{}", file.risk_score)),
-                )
-                .child(
-                    Button::new(("hotspot-open", idx))
-                        .ghost()
-                        .small()
-                        .size(px(24.))
-                        .px_0()
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .tooltip("打开文件源码")
-                        .icon(
-                            Icon::new(Asset::ArrowUpRight)
-                                .with_size(px(13.))
-                                .text_color(surfaces.soft),
-                        )
-                        .on_click(cx.listener(move |s, _, window, cx| {
-                            cx.stop_propagation();
-                            s.open_insights_source(open_abs.clone(), jump_line, window, cx);
-                        })),
-                )
-                .child(
-                    Button::new(("hotspot-ai", idx))
-                        .ghost()
-                        .small()
-                        .size(px(24.))
-                        .px_0()
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .tooltip("带入会话让 AI 诊断重构")
-                        .icon(
-                            Icon::new(Asset::Sparkles)
-                                .with_size(px(12.5))
-                                .text_color(cx.theme().ring),
-                        )
-                        .on_click(cx.listener(move |s, _, window, cx| {
-                            cx.stop_propagation();
-                            s.send_insights_diagnosis_to_ai(
-                                diag_label.clone(),
-                                diag_summary.clone(),
-                                diag_report.clone(),
-                                diag_prompt.clone(),
-                                window,
-                                cx,
-                            );
-                        })),
-                )
-        }))
-    }
-
-    fn render_complex_functions_list(
-        &self,
-        data: &WorkspaceInsights,
-        surfaces: &Surfaces,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let scope = self.panels.insights.scope_dir.trim_matches('/');
-        let filtered: Vec<&FunctionRankEntry> = data
-            .top_functions
-            .iter()
-            .filter(|entry| {
-                scope.is_empty()
-                    || entry.rel_path.starts_with(scope)
-                        && entry
-                            .rel_path
-                            .as_bytes()
-                            .get(scope.len())
-                            .is_some_and(|&b| b == b'/')
-            })
-            .take(LEADERBOARD_LIMIT)
-            .collect();
-
-        if filtered.is_empty() {
-            return div()
-                .py_6()
-                .w_full()
-                .text_center()
-                .text_xs()
-                .text_color(surfaces.mut_fg)
-                .child("当前范围内未发现高复杂度函数");
-        }
-
-        col()
-            .w_full()
-            .gap_1()
-            .children(filtered.into_iter().enumerate().map(|(rank, entry)| {
-                let score_color = risk_badge_color(entry.func.risk_score, surfaces);
-                let abs_path = entry.abs_path.clone();
-                let line = entry.func.start_line;
-
-                let diag_label = format!("函数诊断 · {}()", entry.func.name);
-                let diag_summary = format!(
-                    "L{} · {} 行 · 分支 {}",
-                    entry.func.start_line, entry.func.code_lines, entry.func.complexity
                 );
-                let diag_report = format_function_diagnosis_report(entry);
-                let diag_prompt = format!(
-                    "请审查函数 `{}` ({}:L{}) 的高复杂度与嵌套来源，给出职责清晰、行为等价的拆分重构方案。",
-                    entry.func.name, entry.rel_path, entry.func.start_line
-                );
-
-                row()
-                    .id(("complex-fn-row", rank))
-                    .w_full()
-                    .px_2()
-                    .py_1p5()
-                    .rounded(px(8.))
-                    .hover(|s| s.bg(surfaces.over))
-                    .items_center()
-                    .gap_2()
-                    .cursor_pointer()
-                    .tooltip(|w, cx| Tooltip::new("点击直接跳转到该函数源码行").build(w, cx))
-                    .on_click(cx.listener(move |s, _, window, cx| {
-                        s.open_insights_source(abs_path.clone(), Some(line), window, cx);
-                    }))
-                    .child(
-                        div()
-                            .w(px(18.))
-                            .flex_shrink_0()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(if rank < 3 { score_color } else { surfaces.mut_fg })
-                            .child(format!("{}", rank + 1)),
-                    )
-                    .child(
-                        col()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .font_family(mono_font(cx))
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .truncate()
-                                    .child(format!("{}()", entry.func.name)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .text_color(surfaces.mut_fg)
-                                    .truncate()
-                                    .child(format!(
-                                        "{}:L{} · {}行 · 分支 {} · 嵌套 {} 层",
-                                        entry.rel_path,
-                                        entry.func.start_line,
-                                        entry.func.code_lines,
-                                        entry.func.complexity,
-                                        entry.func.max_nesting
-                                    )),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(score_color)
-                            .flex_shrink_0()
-                            .child(format!("R{}", entry.func.risk_score)),
-                    )
-                    .child(
-                        Button::new(("complex-fn-ai", rank))
-                            .ghost()
-                            .small()
-                            .size(px(24.))
-                            .px_0()
+                for (i, m) in modules.iter().take(18).enumerate() {
+                    let weak_m = weak.clone();
+                    let dir = m.dir_path.clone();
+                    let is_cur = !dir.is_empty() && active_scope == dir;
+                    let high_cnt = m.high_difficulty_files;
+                    list = list.child(
+                        row()
+                            .id(("module-pick-item", i))
+                            .w_full()
+                            .px_2()
+                            .py_1()
                             .rounded(px(6.))
                             .cursor_pointer()
-                            .tooltip("带入会话让 AI 重构该函数")
-                            .icon(
-                                Icon::new(Asset::Sparkles)
-                                    .with_size(px(12.5))
-                                    .text_color(cx.theme().ring),
-                            )
-                            .on_click(cx.listener(move |s, _, window, cx| {
-                                cx.stop_propagation();
-                                s.send_insights_diagnosis_to_ai(
-                                    diag_label.clone(),
-                                    diag_summary.clone(),
-                                    diag_report.clone(),
-                                    diag_prompt.clone(),
-                                    window,
-                                    cx,
-                                );
-                            })),
-                    )
-            }))
-    }
-
-    fn render_modules_list(
-        &self,
-        data: &WorkspaceInsights,
-        surfaces: &Surfaces,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let current_scope = &self.panels.insights.scope_dir;
-        col()
-            .w_full()
-            .gap_1()
-            .children(data.modules.iter().enumerate().map(|(idx, module): (usize, &ModuleSummary)| {
-                let is_active = !module.dir_path.is_empty() && current_scope == &module.dir_path;
-                let target_dir = module.dir_path.clone();
-                let risk_color = risk_badge_color(module.max_risk, surfaces);
-
-                row()
-                    .id(("insights-module-row", idx))
-                    .w_full()
-                    .px_2()
-                    .py_1p5()
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(if is_active {
-                        surfaces.accent_edge
-                    } else {
-                        transparent_black()
-                    })
-                    .when(is_active, |d| d.bg(surfaces.tint))
-                    .when(!is_active, |d| d.hover(|s| s.bg(surfaces.over)))
-                    .items_center()
-                    .gap_2()
-                    .cursor_pointer()
-                    .tooltip(|w, cx| Tooltip::new("点击将热力图与榜单下钻到该目录").build(w, cx))
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        if s.panels.insights.scope_dir == target_dir {
-                            s.panels.insights.scope_dir.clear();
-                        } else {
-                            s.panels.insights.scope_dir = target_dir.clone();
-                        }
-                        s.panels.insights.sync_selection();
-                        cx.notify();
-                    }))
-                    .child(
-                        Icon::new(if is_active {
-                            Asset::FolderOpen
-                        } else {
-                            Asset::Folder
-                        })
-                        .with_size(px(14.))
-                        .text_color(if is_active {
-                            cx.theme().ring
-                        } else {
-                            surfaces.soft
-                        })
-                        .flex_shrink_0(),
-                    )
-                    .child(
-                        col()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_0p5()
+                            .when(is_cur, |r| r.bg(surfaces.tint))
+                            .hover(|s| s.bg(surfaces.over))
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .on_click(move |_, _, cx| {
+                                let target = dir.clone();
+                                let _ = weak_m.update(cx, |s, cx| {
+                                    s.panels.insights.scope_dir = target;
+                                    s.panels.insights.sync_selection();
+                                    cx.notify();
+                                });
+                            })
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
                                     .truncate()
-                                    .child(module.display_name.clone()),
+                                    .child(m.display_name.clone()),
                             )
                             .child(
-                                div()
+                                row()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .gap_1p5()
                                     .text_size(px(10.5))
-                                    .text_color(surfaces.mut_fg)
-                                    .truncate()
-                                    .child(format!(
-                                        "{} 文件 · {} 行 · 均值风险 {}{}",
-                                        module.file_count,
-                                        module.code_lines,
-                                        module.avg_risk,
-                                        if module.churn_commits > 0 {
-                                            format!(" · {} 次改", module.churn_commits)
-                                        } else {
-                                            String::new()
-                                        }
-                                    )),
+                                    .when(high_cnt > 0, |r| {
+                                        r.child(
+                                            div()
+                                                .text_color(surfaces.negative)
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .child(format!("{high_cnt}高难")),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .text_color(surfaces.mut_fg)
+                                            .child(format!(
+                                                "{} 文件 · {} T",
+                                                m.file_count,
+                                                format_tokens_u64(m.total_tokens)
+                                            )),
+                                    ),
                             ),
-                    )
-                    .when(module.hotspot_files > 0, |r| {
-                        r.child(
-                            div()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded(px(5.))
-                                .bg(surfaces.negative.opacity(0.16))
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(surfaces.negative)
-                                .flex_shrink_0()
-                                .child(format!("{} 热点", module.hotspot_files)),
-                        )
-                    })
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(risk_color)
-                            .flex_shrink_0()
-                            .child(format!("峰 {}", module.max_risk)),
-                    )
-            }))
-    }
-}
+                    );
+                }
+                list
+            });
 
-fn render_quality_tag(tag: QualityTag, surfaces: &Surfaces) -> Div {
-    let color = if tag.is_severe() {
-        surfaces.negative
-    } else {
-        surfaces.warning
-    };
-    div()
-        .px_1p5()
-        .py(px(1.))
-        .rounded(px(4.))
-        .bg(color.opacity(0.15))
-        .text_size(px(10.))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(color)
-        .flex_shrink_0()
-        .child(tag.label())
+        row()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(crumbs)
+            .child(module_picker)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use crate::{
         agent::Agent,
+        code_insights::ColorMetric,
         store::Store,
         ui::{SideTab, Workspace},
     };
 
     #[gpui::test]
-    fn insights_shortcut_opens_panel_and_scans_workspace(cx: &mut gpui::TestAppContext) {
+    fn insights_shortcut_opens_panel_and_scans_ai_maintainability(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             gpui::init(cx);
             crate::ui::init(cx);
@@ -1685,7 +1238,7 @@ mod tests {
         std::fs::create_dir_all(&src_dir).unwrap();
         std::fs::write(
             src_dir.join("core.rs"),
-            "pub fn process(v: i32) -> i32 {\n    if v > 10 {\n        for i in 0..v {\n            if i % 2 == 0 {\n                return i;\n            }\n        }\n    }\n    0\n}\n",
+            "pub fn process_payload(v: i32) -> i32 {\n    if v > 10 {\n        for i in 0..v {\n            if i % 2 == 0 {\n                return i;\n            }\n        }\n    }\n    0\n}\n\n#[cfg(test)]\nmod core_tests {\n    #[test]\n    fn checks_process_payload() { assert_eq!(super::process_payload(12), 0); }\n}\n",
         )
         .unwrap();
 
@@ -1712,9 +1265,12 @@ mod tests {
         workspace.read_with(cx, |ws, _| {
             assert!(ws.panels.open);
             assert_eq!(ws.active_side_tab(), Some(SideTab::Insights));
+            assert_eq!(ws.panels.insights.metric, ColorMetric::Difficulty);
             let data = ws.panels.insights.data.as_ref().expect("insights scanned");
             assert_eq!(data.files.len(), 1);
             assert_eq!(data.files[0].file_name, "core.rs");
+            assert!(data.files[0].total_tokens > 0);
+            assert!(data.files[0].inline_test_count >= 1);
             assert_eq!(
                 ws.panels.insights.selected_file.as_deref(),
                 Some("src/core.rs")
