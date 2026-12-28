@@ -61,7 +61,7 @@ jobs:
           workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
           service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
       - name: 上传打包产物到私有中转桶
-        run: python website/stage.py upload --bucket "${{ vars.YI_CODE_STAGING_BUCKET }}" --prefix "runs/${{ github.run_id }}" --attempt "${{ github.run_attempt }}" packages
+        run: python -X utf8 website/stage.py upload --bucket "${{ vars.YI_CODE_STAGING_BUCKET }}" --prefix "runs/${{ github.run_id }}" --attempt "${{ github.run_attempt }}" packages
 
   publish:
     needs: [test, package]
@@ -89,7 +89,7 @@ jobs:
           workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
           service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
       - name: 从私有中转桶下载打包产物
-        run: python website/stage.py download --bucket "${{ vars.YI_CODE_STAGING_BUCKET }}" --prefix "runs/${{ github.run_id }}" packages
+        run: python -X utf8 website/stage.py download --bucket "${{ vars.YI_CODE_STAGING_BUCKET }}" --prefix "runs/${{ github.run_id }}" packages
       - name: 准备静态官网和更新说明
         run: |
           node website/build-site.mjs site
@@ -123,4 +123,4 @@ jobs:
             gh release edit "$GITHUB_REF_NAME" --draft=false
           fi
       - name: 清理私有中转桶本次产物
-        run: python website/stage.py cleanup --bucket "${{ vars.YI_CODE_STAGING_BUCKET }}" --prefix "runs/${{ github.run_id }}"
+        run: python -X utf8 website/stage.py cleanup --bucket "${{ vars.YI_CODE_STAGING_BUCKET }}" --prefix "runs/${{ github.run_id }}"

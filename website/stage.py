@@ -3,29 +3,30 @@
 import argparse
 from pathlib import Path
 import re
+import sys
 from google.cloud import storage
 
 
 def normalize_prefix(prefix):
     cleaned = prefix.strip("/")
     if not cleaned or ".." in cleaned.split("/"):
-        raise ValueError("无效的中转路径前缀")
+        raise ValueError("invalid staging prefix")
     return cleaned
 
 
 def upload(bucket_name, prefix, attempt, directory):
     if attempt < 1:
-        raise ValueError("attempt 必须为正整数")
+        raise ValueError("attempt must be positive")
     root = normalize_prefix(prefix)
     files = sorted(p for p in directory.iterdir() if p.is_file())
     if not files:
-        raise ValueError(f"目录中没有可上传的产物：{directory}")
+        raise ValueError(f"no package files found in: {directory}")
     bucket = storage.Client().bucket(bucket_name)
     for path in files:
         blob_name = f"{root}/{attempt}/{path.name}"
         blob = bucket.blob(blob_name)
         blob.upload_from_filename(str(path), if_generation_match=0)
-        print(f"已上传 gs://{bucket_name}/{blob_name} ({path.stat().st_size} bytes)")
+        print(f"Uploaded gs://{bucket_name}/{blob_name} ({path.stat().st_size} bytes)")
 
 
 def download(bucket_name, prefix, directory):
@@ -42,12 +43,12 @@ def download(bucket_name, prefix, directory):
         if filename not in latest or attempt > latest[filename][0]:
             latest[filename] = (attempt, blob)
     if not latest:
-        raise ValueError(f"中转桶中未找到产物：gs://{bucket_name}/{root}/")
+        raise ValueError(f"no staged packages found under gs://{bucket_name}/{root}/")
     directory.mkdir(parents=True, exist_ok=True)
     for filename, (attempt, blob) in sorted(latest.items()):
         dest = directory / filename
         blob.download_to_filename(str(dest))
-        print(f"已下载 {filename} (attempt {attempt}, {dest.stat().st_size} bytes)")
+        print(f"Downloaded {filename} (attempt {attempt}, {dest.stat().st_size} bytes)")
 
 
 def cleanup(bucket_name, prefix):
@@ -57,10 +58,14 @@ def cleanup(bucket_name, prefix):
     for blob in client.list_blobs(bucket_name, prefix=f"{root}/"):
         blob.delete()
         removed += 1
-    print(f"已清理 gs://{bucket_name}/{root}/ 共 {removed} 个中转对象")
+    print(f"Cleaned gs://{bucket_name}/{root}/ ({removed} objects)")
 
 
 def main():
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
 
