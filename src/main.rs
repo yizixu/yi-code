@@ -2,7 +2,6 @@
 extern crate gpui_kit as gpui;
 #[cfg(windows)]
 mod antigravity_accounts;
-mod code_insights;
 mod commit_message;
 mod editors;
 mod file_preview;

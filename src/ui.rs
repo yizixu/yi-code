@@ -36,7 +36,6 @@ mod appearance;
 mod bots;
 mod browser_pane;
 mod cli_commands;
-mod code_insights;
 mod diagram;
 mod drag_sort;
 mod effects;
@@ -57,6 +56,7 @@ mod settings;
 mod side_chat;
 mod side_panels;
 mod state_store;
+mod system_flow;
 mod terminal_pane;
 use acp_chat::{ChatAction, Chats};
 use appearance::{
@@ -137,7 +137,7 @@ gpui::actions!(
         OpenFilesPanel,
         OpenSideChat,
         OpenBrowserPanel,
-        OpenInsightsPanel,
+        OpenSystemFlowPanel,
         BrowserNewTab,
         BrowserCloseTab,
         BrowserFocusAddress,
@@ -179,7 +179,7 @@ pub fn init(cx: &mut App) {
             KeyBinding::new("cmd-3", OpenTerminalPanel, Some("YiWorkspace")),
             KeyBinding::new("cmd-4", OpenSideChat, Some("YiWorkspace")),
             KeyBinding::new("cmd-5", OpenBrowserPanel, Some("YiWorkspace")),
-            KeyBinding::new("cmd-6", OpenInsightsPanel, Some("YiWorkspace")),
+            KeyBinding::new("cmd-6", OpenSystemFlowPanel, Some("YiWorkspace")),
             KeyBinding::new("cmd-enter", SendChat, Some("YiChatInput > Input")),
         ]);
         cx.set_menus([
@@ -216,7 +216,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-3", OpenTerminalPanel, Some("YiWorkspace")),
         KeyBinding::new("ctrl-4", OpenSideChat, Some("YiWorkspace")),
         KeyBinding::new("ctrl-5", OpenBrowserPanel, Some("YiWorkspace")),
-        KeyBinding::new("ctrl-6", OpenInsightsPanel, Some("YiWorkspace")),
+        KeyBinding::new("ctrl-6", OpenSystemFlowPanel, Some("YiWorkspace")),
         KeyBinding::new("f6", FocusTerminal, Some("YiWorkspace")),
         KeyBinding::new(
             "ctrl-l",
@@ -1462,21 +1462,6 @@ impl Workspace {
                         } else {
                             s.maybe_auto_clean_merged_workspace(cx);
                         }
-                        if matches!(
-                            cmd,
-                            Command::CheckoutBranch(..)
-                                | Command::CheckoutRemoteBranch(..)
-                                | Command::GitPull(_)
-                                | Command::Commit(..)
-                                | Command::QuickCommit(..)
-                                | Command::UndoCommit(_)
-                        ) {
-                            if s.panels.open && s.active_side_tab() == Some(SideTab::Insights) {
-                                s.ensure_code_insights(true, cx);
-                            } else {
-                                s.panels.insights.data = None;
-                            }
-                        }
                         if directory_changed
                             && let Some(files) = &s.panels.files
                         {
@@ -2509,9 +2494,9 @@ impl Workspace {
                     });
                 }
             }
-            Some(SideTab::Insights) => {
+            Some(SideTab::SystemFlow) => {
                 self.focus.focus(w, cx);
-                self.ensure_code_insights(false, cx);
+                self.ensure_flow_panel(w, cx);
             }
         }
     }
@@ -5530,14 +5515,14 @@ impl Render for Workspace {
                     s.click(Click::SideTab(SideTab::Browser), w, cx);
                 }
             }))
-            .on_action(cx.listener(|s, _: &OpenInsightsPanel, w, cx| {
-                if !SideTab::Insights.can_open(&s.view) {
+            .on_action(cx.listener(|s, _: &OpenSystemFlowPanel, w, cx| {
+                if !SideTab::SystemFlow.can_open(&s.view) {
                     return;
                 }
-                if s.panels.open && s.active_side_tab() == Some(SideTab::Insights) {
+                if s.panels.open && s.active_side_tab() == Some(SideTab::SystemFlow) {
                     s.click(Click::ToggleSidebar, w, cx);
                 } else {
-                    s.click(Click::SideTab(SideTab::Insights), w, cx);
+                    s.click(Click::SideTab(SideTab::SystemFlow), w, cx);
                 }
             }))
             .on_action(cx.listener(|s, _: &CancelForm, w, cx| {

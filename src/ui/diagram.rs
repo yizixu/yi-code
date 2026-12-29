@@ -50,7 +50,13 @@ pub(super) fn attach_text_view(view: TextView, on_preview: Option<PreviewCallbac
 /// Renders from the last block backwards so bottom-most visible diagrams warm up first.
 pub(super) fn prewarm_markdown(text: &str, dark: bool) {
     LAST_DARK_THEME.store(dark, Ordering::Relaxed);
-    let mut blocks: Vec<String> = Vec::new();
+    for mermaid in mermaid_blocks(text).into_iter().rev().flatten() {
+        let _ = render_mermaid_image(&mermaid, dark);
+    }
+}
+
+pub(super) fn mermaid_blocks(text: &str) -> Vec<anyhow::Result<String>> {
+    let mut blocks = Vec::new();
     let mut lines = text.lines();
     while let Some(line) = lines.next() {
         let trimmed = line.trim_start();
@@ -84,13 +90,26 @@ pub(super) fn prewarm_markdown(text: &str, dark: bool) {
             body.push_str(body_line);
             body.push('\n');
         }
-        if closed && let Some(mermaid) = normalize_diagram_source(lang_token, &body) {
-            blocks.push(mermaid);
+        if matches!(
+            lang_token.to_ascii_lowercase().as_str(),
+            "mermaid" | "flowchart" | "flow"
+        ) {
+            blocks.push(if closed {
+                normalize_diagram_source(lang_token, &body).ok_or_else(|| {
+                    anyhow::anyhow!(t(
+                        "Empty flowchart or larger than 32 KB. Generate one module at a time.",
+                        "流程图为空或超过 32 KB，请按模块生成"
+                    ))
+                })
+            } else {
+                Err(anyhow::anyhow!(t(
+                    "Incomplete flowchart. Regenerate by module.",
+                    "流程图被截断，请按模块重新生成"
+                )))
+            });
         }
     }
-    for mermaid in blocks.into_iter().rev() {
-        let _ = render_mermaid_image(&mermaid, dark);
-    }
+    blocks
 }
 
 struct DiagramSource {

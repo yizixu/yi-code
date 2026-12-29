@@ -10,7 +10,7 @@ pub(super) enum SideTab {
     Terminal,
     SideChat,
     Browser,
-    Insights,
+    SystemFlow,
 }
 
 impl SideTab {
@@ -20,7 +20,7 @@ impl SideTab {
         Self::Terminal,
         Self::SideChat,
         Self::Browser,
-        Self::Insights,
+        Self::SystemFlow,
     ];
 
     pub(super) fn available(self, is_git: bool) -> bool {
@@ -47,7 +47,7 @@ impl SideTab {
             Self::Files => t("Files", "文件"),
             Self::SideChat => t("Collaboration", "协作"),
             Self::Browser => t("Browser", "浏览器"),
-            Self::Insights => t("Insights", "质量"),
+            Self::SystemFlow => t("System Flow", "系统流程图"),
         }
     }
 
@@ -58,7 +58,7 @@ impl SideTab {
             Self::Terminal => "Ctrl+3",
             Self::SideChat => "Ctrl+4",
             Self::Browser => "Ctrl+5",
-            Self::Insights => "Ctrl+6",
+            Self::SystemFlow => "Ctrl+6",
         }
     }
 
@@ -69,7 +69,7 @@ impl SideTab {
             Self::Files => Asset::Files,
             Self::SideChat => Asset::Network,
             Self::Browser => Asset::Globe,
-            Self::Insights => Asset::Layers,
+            Self::SystemFlow => Asset::Workflow,
         }
     }
 }
@@ -85,7 +85,7 @@ pub(super) struct SidePanels {
     pub(super) collaboration_view: side_chat::CollaborationView,
     pub(super) active_side_chat: Option<String>,
     pub(super) pending_focus_side_chat: Option<String>,
-    pub(super) insights: code_insights::CodeInsightsState,
+    pub(super) flow: Option<Entity<system_flow::FlowPanel>>,
 }
 
 impl SidePanels {
@@ -437,9 +437,7 @@ impl Workspace {
                 Some(SideTab::Browser) => {
                     panel.child(self.side_browser(browser_surface_allowed, window, cx))
                 }
-                Some(SideTab::Insights) => {
-                    panel.child(self.code_insights_panel(width, viewport_h, window, cx))
-                }
+                Some(SideTab::SystemFlow) => panel.children(self.flow_panel(width, cx)),
             })
     }
 }
@@ -594,7 +592,7 @@ mod tests {
             ("ctrl-2", SideTab::Review),
             ("ctrl-3", SideTab::Terminal),
             ("ctrl-4", SideTab::SideChat),
-            ("ctrl-6", SideTab::Insights),
+            ("ctrl-6", SideTab::SystemFlow),
             ("ctrl-5", SideTab::Browser),
         ] {
             cx.simulate_keystrokes(shortcut);
