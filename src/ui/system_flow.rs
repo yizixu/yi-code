@@ -1,6 +1,7 @@
 mod canvas;
 mod editor;
 mod model;
+mod routing;
 
 use super::*;
 use crate::attachment::ContextAttachment;
@@ -523,6 +524,7 @@ impl FlowPanel {
                                     node.offset = (0., 0.);
                                 }
                                 s.save();
+                                s.arrange(cx);
                             }
                             s.reset_view();
                             cx.notify();

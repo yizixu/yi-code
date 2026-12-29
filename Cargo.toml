@@ -64,6 +64,7 @@ image.workspace = true
 latex-rust = "2.1.1"
 mermaid-rs-renderer = { version = "0.3.1", default-features = false }
 mermaid-svg = "0.8.0"
+ortho-router = "0.1.1"
 percent-encoding = "2"
 raw-window-handle = "0.6"
 resvg = { version = "0.46", default-features = false, features = ["text", "system-fonts"] }

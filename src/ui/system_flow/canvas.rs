@@ -1,13 +1,14 @@
 use super::*;
 use crate::ui::file_preview::{ZOOM_STEP_FACTOR, ZoomPan, wheel_zoom_factor};
 use mermaid_rs_renderer::{Layout, LayoutConfig, NodeLayout, NodeShape, Theme, compute_layout};
-use std::{cell::Cell, collections::HashMap, rc::Rc};
+use std::{cell::Cell, rc::Rc};
 
 const PADDING: f32 = 18.;
 
 #[derive(Default)]
 pub(super) struct FlowCanvas {
     layout: Option<Arc<Layout>>,
+    frame: Bounds<f32>,
     task: Option<Task<()>>,
     view: Rc<Cell<Option<Transform>>>,
     zoom: ZoomPan,
@@ -17,6 +18,7 @@ pub(super) struct FlowCanvas {
 #[derive(Clone, Copy)]
 struct Drag {
     start: Point<Pixels>,
+    frame: Bounds<f32>,
     node: Option<usize>,
     pan: (f32, f32),
     delta: (f32, f32),
@@ -35,22 +37,18 @@ impl Transform {
         self.origin + point(px(x * self.scale), px(y * self.scale))
     }
 
-    fn bounds(&self, node: &NodeLayout, offset: (f32, f32)) -> Bounds<Pixels> {
+    fn bounds(&self, node: &NodeLayout) -> Bounds<Pixels> {
         Bounds::new(
-            self.point(node.x + offset.0, node.y + offset.1),
+            self.point(node.x, node.y),
             size(px(node.width * self.scale), px(node.height * self.scale)),
         )
     }
 }
 
-fn transform(
-    viewport: Bounds<Pixels>,
-    center: (f32, f32),
-    extent: (f32, f32),
-    zoom: ZoomPan,
-) -> Option<Transform> {
-    let w = 2. * (extent.0 + PADDING);
-    let h = 2. * (extent.1 + PADDING);
+fn transform(viewport: Bounds<Pixels>, frame: Bounds<f32>, zoom: ZoomPan) -> Option<Transform> {
+    let center = frame.center();
+    let w = frame.size.width + 2. * PADDING;
+    let h = frame.size.height + 2. * PADDING;
     let fit = (f32::from(viewport.size.width) / w)
         .min(f32::from(viewport.size.height) / h)
         .clamp(0.32, 1.25);
@@ -60,31 +58,45 @@ fn transform(
     Some(Transform {
         viewport,
         base,
-        origin: rect.center() - point(px(center.0 * scale), px(center.1 * scale)),
+        origin: rect.center() - point(px(center.x * scale), px(center.y * scale)),
         scale,
     })
 }
 
 impl FlowPanel {
     pub(super) fn arrange(&mut self, cx: &mut Context<Self>) {
-        let graph = self.visible().page().graph();
+        let page = self.visible().page();
+        let graph = page.graph();
+        let offsets: Vec<_> = page
+            .nodes
+            .iter()
+            .map(|n| (n.id.clone(), n.offset))
+            .collect();
         let layout = cx.background_executor().spawn(async move {
             let mut theme = Theme::modern();
             theme.font_family =
                 r#""Microsoft YaHei", "PingFang SC", "Segoe UI", sans-serif"#.into();
             theme.font_size = 14.;
-            let config = LayoutConfig {
+            let mut config = LayoutConfig {
                 node_padding_x: 20.,
                 node_padding_y: 11.,
-                rank_spacing: 52.,
-                node_spacing: 36.,
+                rank_spacing: 62.,
+                node_spacing: 54.,
                 max_label_width_chars: 20,
                 ..Default::default()
             };
+            config.flowchart.routing.enable_grid_router = false;
             std::panic::catch_unwind(|| {
                 let mut layout = compute_layout(&graph, &theme, &config);
-                route_decisions(&mut layout);
-                layout
+                routing::align_columns(&mut layout);
+                for (id, (dx, dy)) in offsets {
+                    if let Some(node) = layout.nodes.get_mut(&id) {
+                        node.x += dx;
+                        node.y += dy;
+                    }
+                }
+                let frame = routing::route(&mut layout);
+                (layout, frame)
             })
             .ok()
         });
@@ -94,8 +106,10 @@ impl FlowPanel {
         self.canvas.task = Some(cx.spawn(async move |this, cx| {
             let next = layout.await;
             let _ = this.update(cx, |panel, cx| {
-                panel.canvas.layout = next.map(Arc::new);
-                if panel.canvas.layout.is_none() {
+                if let Some((layout, frame)) = next {
+                    panel.canvas.layout = Some(Arc::new(layout));
+                    panel.canvas.frame = frame;
+                } else {
                     panel.error = Some(
                         t(
                             "Layout failed. Undo the change or regenerate.",
@@ -171,10 +185,11 @@ impl FlowPanel {
             layout
                 .nodes
                 .get(&step.id)
-                .is_some_and(|n| view.bounds(n, step.offset).contains(&position))
+                .is_some_and(|n| view.bounds(n).contains(&position))
         });
         self.canvas.drag = Some(Drag {
             start: position,
+            frame: self.canvas.frame,
             node,
             pan: self.canvas.zoom.pan,
             delta: (0., 0.),
@@ -188,6 +203,9 @@ impl FlowPanel {
         };
         if event.pressed_button != Some(MouseButton::Left) {
             self.canvas.drag = None;
+            if drag.node.is_some() && drag.delta != (0., 0.) && self.editable() {
+                self.arrange(cx);
+            }
             cx.notify();
             return;
         }
@@ -199,8 +217,23 @@ impl FlowPanel {
         if dx.hypot(dy) < 3. && drag.delta == (0., 0.) {
             return;
         }
-        if drag.node.is_some() && self.editable() {
-            drag.delta = (dx / view.scale, dy / view.scale);
+        if let Some(index) = drag.node
+            && self.editable()
+        {
+            let next = (dx / view.scale, dy / view.scale);
+            if next == drag.delta {
+                return;
+            }
+            let Some(layout) = self.canvas.layout.as_mut().map(Arc::make_mut) else {
+                return;
+            };
+            let Some(node) = layout.nodes.get_mut(&self.doc.page().nodes[index].id) else {
+                return;
+            };
+            node.x += next.0 - drag.delta.0;
+            node.y += next.1 - drag.delta.1;
+            drag.delta = next;
+            self.canvas.frame = routing::route(layout);
         } else {
             drag.delta = (dx, dy);
             let (w, h) = view.base;
@@ -241,38 +274,16 @@ impl FlowPanel {
     pub(super) fn chart(&self, surfaces: &Surfaces, cx: &Context<Self>) -> Stateful<Div> {
         let view = self.canvas.view.clone();
         let layout = self.canvas.layout.clone();
-        let center = layout
-            .as_ref()
-            .map(|l| (l.width * 0.5, l.height * 0.5))
-            .unwrap_or_default();
-        let mut extent = center;
+        // Hold the viewport steady until the drag ends, even if a return path moves outside it.
+        let frame = self.canvas.drag.map_or(self.canvas.frame, |d| d.frame);
         let zoom = self.canvas.zoom;
         let selected = self
             .edit
             .as_ref()
             .map(|edit| self.doc.page().nodes[edit.index].id.clone());
-        let mut offsets = HashMap::new();
-        for (i, node) in self.visible().page().nodes.iter().enumerate() {
-            let mut offset = node.offset;
-            // Keep the scale steady while dragging. Fit the new position on release.
-            if let Some(n) = layout.as_ref().and_then(|l| l.nodes.get(&node.id)) {
-                let x = n.x + n.width * 0.5 + offset.0;
-                let y = n.y + n.height * 0.5 + offset.1;
-                extent.0 = extent.0.max((x - center.0).abs() + n.width * 0.5);
-                extent.1 = extent.1.max((y - center.1).abs() + n.height * 0.5);
-            }
-            if self.editable()
-                && let Some(drag) = self.canvas.drag
-                && drag.node == Some(i)
-            {
-                offset.0 += drag.delta.0;
-                offset.1 += drag.delta.1;
-            }
-            offsets.insert(node.id.clone(), offset);
-        }
         let chart = gpui::canvas(
             move |bounds, _, _| {
-                let next = transform(bounds, center, extent, zoom);
+                let next = transform(bounds, frame, zoom);
                 view.set(next);
                 next
             },
@@ -280,7 +291,7 @@ impl FlowPanel {
                 let (Some(layout), Some(view)) = (layout, view) else {
                     return;
                 };
-                paint_chart(&layout, view, &offsets, selected.as_deref(), window, cx);
+                paint_chart(&layout, view, selected.as_deref(), window, cx);
             },
         )
         .absolute()
@@ -324,48 +335,55 @@ impl FlowPanel {
     }
 }
 
-// A pair of exits on the next row shares the bottom tip of the diamond.
-fn route_decisions(layout: &mut Layout) {
-    for node in layout
-        .nodes
-        .values()
-        .filter(|n| n.shape == NodeShape::Diamond)
-    {
-        let mut exits = layout.edges.iter_mut().filter(|e| e.from == node.id);
-        let (Some(a), Some(b), None) = (exits.next(), exits.next(), exits.next()) else {
-            continue;
-        };
-        let x = node.x + node.width * 0.5;
-        let y = node.y + node.height;
-        let first = &layout.nodes[&a.to];
-        let second = &layout.nodes[&b.to];
-        let ax = first.x + first.width * 0.5;
-        let bx = second.x + second.width * 0.5;
-        let gap = first.y.min(second.y) - y;
-        if !(36.0..=100.0).contains(&gap)
-            || (first.y + first.height * 0.5 - second.y - second.height * 0.5).abs() > 1.
-            || (ax - x) * (bx - x) >= 0.
-        {
-            continue;
+fn paint_connector(
+    points: &[(f32, f32)],
+    view: Transform,
+    color: Hsla,
+    active: bool,
+    window: &mut Window,
+) {
+    let [.., before, end] = points else { return };
+    let scale = view.scale;
+    let width = if active { 2. } else { 1.4 };
+    let mut path = PathBuilder::stroke(px((width * scale).max(1.)));
+    let screen = |p: (f32, f32)| view.point(p.0, p.1);
+    path.move_to(screen(points[0]));
+    for triple in points.windows(3) {
+        let corner = screen(triple[1]);
+        let incoming = screen(triple[0]) - corner;
+        let outgoing = screen(triple[2]) - corner;
+        let in_len = incoming.magnitude() as f32;
+        let out_len = outgoing.magnitude() as f32;
+        let radius = (9. * scale).min(in_len * 0.5).min(out_len * 0.5);
+        if radius > 0. {
+            path.line_to(corner + incoming * (radius / in_len));
+            path.curve_to(corner + outgoing * (radius / out_len), corner);
         }
-        let mid = y + gap * 0.5;
-        for (edge, end_x, end_y) in [(a, ax, first.y), (b, bx, second.y)] {
-            edge.points = vec![(x, y), (x, mid), (end_x, mid), (end_x, end_y)];
-            let width = edge.label.as_ref().map_or(0., |label| label.width + 14.);
-            let label_x = if (end_x - x).abs() < width + 10. {
-                end_x
-            } else {
-                (x + end_x) * 0.5
-            };
-            edge.label_anchor = Some((label_x, mid));
-        }
+    }
+    let last = screen(*end) - screen(*before);
+    let length = last.magnitude() as f32;
+    if length == 0. {
+        return;
+    }
+    let dir = last / length;
+    let tip = screen(*end) - dir * scale;
+    let head = (7.5 * scale).min(length * 0.5);
+    let base = tip - dir * head;
+    let wing = point(-dir.y, dir.x) * (head * 0.51);
+    path.line_to(tip - dir * (head * 0.65));
+    if let Ok(path) = path.build() {
+        window.paint_path(path, color);
+    }
+    let mut arrow = PathBuilder::fill();
+    arrow.add_polygon(&[tip, base - wing, base + wing], true);
+    if let Ok(arrow) = arrow.build() {
+        window.paint_path(arrow, color);
     }
 }
 
 fn paint_chart(
     layout: &Layout,
     view: Transform,
-    offsets: &HashMap<String, (f32, f32)>,
     selected: Option<&str>,
     window: &mut Window,
     cx: &mut App,
@@ -377,51 +395,18 @@ fn paint_chart(
     let scale = view.scale;
     let mut labels = Vec::new();
     for edge in &layout.edges {
-        let from = offsets[&edge.from];
-        let to = offsets[&edge.to];
         let active = selected == Some(&edge.from) || selected == Some(&edge.to);
         let color = if active { ring } else { surfaces.sub };
-        let mut path = PathBuilder::stroke(px((if active { 2.2 } else { 1.5 } * scale).max(1.)));
-        // Preserve the router's bends and move both endpoints with their nodes.
-        let segments = edge.points.len().saturating_sub(1).max(1);
-        let mut last = Point::default();
-        for (i, &(x, y)) in edge.points.iter().enumerate() {
-            let t = i as f32 / segments as f32;
-            let p = view.point(
-                x + from.0 * (1. - t) + to.0 * t,
-                y + from.1 * (1. - t) + to.1 * t,
-            );
-            if i == 0 {
-                path.move_to(p);
-            } else {
-                path.line_to(p);
-            }
-            if i == segments {
-                let angle = f32::from(p.y - last.y).atan2(f32::from(p.x - last.x));
-                let wing = |a: f32| p - point(px(a.cos() * 8. * scale), px(a.sin() * 8. * scale));
-                let mut arrow = PathBuilder::fill();
-                arrow.add_polygon(&[p, wing(angle - 0.47), wing(angle + 0.47)], true);
-                if let Ok(arrow) = arrow.build() {
-                    window.paint_path(arrow, color);
-                }
-            }
-            last = p;
-        }
-        if let Ok(path) = path.build() {
-            window.paint_path(path, color);
-        }
+        paint_connector(&edge.points, view, color, active, window);
         if let (Some(label), Some((x, y))) = (&edge.label, edge.label_anchor) {
-            let center = view.point(x + (from.0 + to.0) * 0.5, y + (from.1 + to.1) * 0.5);
-            labels.push((label, center, color));
+            labels.push((label, view.point(x, y), color));
         }
     }
     for (label, center, color) in labels {
+        let dimensions = routing::label_size(label);
         let rect = Bounds::centered_at(
             center,
-            size(
-                px((label.width + 14.) * scale),
-                px((label.height + 2.) * scale),
-            ),
+            size(px(dimensions.width * scale), px(dimensions.height * scale)),
         );
         window.paint_quad(quad(
             rect,
@@ -434,7 +419,7 @@ fn paint_chart(
         paint_text(&label.lines, center, 12. * scale, color, window, cx);
     }
     for node in layout.nodes.values().filter(|node| !node.hidden) {
-        let rect = view.bounds(node, offsets[&node.id]);
+        let rect = view.bounds(node);
         let center = rect.center();
         let active = selected == Some(&node.id);
         let color = if active {

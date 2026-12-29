@@ -5647,6 +5647,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "ortho-router"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "49b1ed46e70b98c43477251d1bad39863082d10dd375dd264a96cbe97294ca5d"
+
+[[package]]
 name = "parking"
 version = "2.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9915,6 +9921,7 @@ dependencies = [
  "libc",
  "mermaid-rs-renderer",
  "mermaid-svg",
+ "ortho-router",
  "percent-encoding",
  "portable-pty",
  "raw-window-handle",
