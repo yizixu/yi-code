@@ -637,6 +637,7 @@ struct Chat {
     activity_expanded: HashMap<usize, bool>,
     turn_timings: HashMap<usize, MessageDetails>,
     active_turn: Option<ActiveTurn>,
+    flow_reply: Option<tokio::sync::oneshot::Sender<Result<String, String>>>,
     group_turn: Option<Uuid>,
     group_result: Option<groups::GroupResult>,
     notification_turn: Option<Uuid>,
@@ -1251,6 +1252,17 @@ impl Chat {
     fn finish_turn(&mut self, outcome: ReplyOutcome) {
         self.question_cards.clear();
         self.notification_turn = None;
+        if let Some(reply) = self.flow_reply.take() {
+            let result = match (&outcome, &self.active_turn) {
+                (ReplyOutcome::Completed, Some(turn)) => {
+                    replies::last_agent_reply(&self.entries[turn.first_entry..])
+                        .map(str::to_owned)
+                        .ok_or_else(|| "会话未返回流程图".to_owned())
+                }
+                _ => Err(outcome.status().1.unwrap_or("流程图生成已取消").to_owned()),
+            };
+            let _ = reply.send(result);
+        }
         let Some(turn) = self.active_turn.take() else {
             self.core.finish([], outcome);
             return;
@@ -2685,6 +2697,57 @@ async fn drain_chat_events(
 }
 
 impl Workspace {
+    pub(super) fn request_flow(
+        &mut self,
+        prompt: String,
+        title: String,
+        cx: &mut Context<Self>,
+    ) -> Result<tokio::sync::oneshot::Receiver<Result<String, String>>, &'static str> {
+        let task = task(&self.view)
+            .filter(|t| t.is_open() && t.is_regular())
+            .ok_or("请先打开或新建一个普通会话")?;
+        if self.form.is_some()
+            || self.is_processing()
+            || !self.settings.can_use_provider(task.agent)
+        {
+            return Err("当前会话暂不可用，请检查供应商和工作区状态");
+        }
+        let chat = self.chats.tasks.get_mut(&task.slug).ok_or("请先连接会话")?;
+        if chat.core.phase != Phase::Idle
+            || chat.cli_job.is_some()
+            || chat.pending_fork.is_some()
+            || self
+                .chats
+                .queues
+                .as_ref()
+                .is_ok_and(|queues| queues.get(&task.slug).is_some())
+        {
+            return Err("请在空闲会话中生成流程图");
+        }
+        if !chat.start_prompt_with_display(
+            prompt,
+            title.clone(),
+            Attachments::default(),
+            Vec::new(),
+            None,
+            None,
+        ) {
+            return Err("流程图请求发送失败，请检查会话连接");
+        }
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        chat.flow_reply = Some(sender);
+        chat.follow_reply();
+        chat.sync_transcript();
+        if task.can_configure()
+            && let Some(tx) = &self.tx
+        {
+            let name = (task.name == "新会话").then(|| derive_title(&title));
+            let _ = tx.send(Command::CommitDraft(task.slug.clone(), name));
+        }
+        cx.notify();
+        Ok(receiver)
+    }
+
     pub(super) fn active_side_chat_session(&self) -> Option<&Conversation> {
         let slug = self.panels.active_side_chat.as_deref()?;
         self.view
@@ -3782,6 +3845,7 @@ impl Workspace {
         chat.injected_prompt = None;
         chat.connected_at = Some(chrono::Local::now());
         chat.active_turn = None;
+        chat.flow_reply = None;
         chat.reply_keys = ReplyKeys::default();
         chat.reply_timings = None;
         chat.timing_error = None;

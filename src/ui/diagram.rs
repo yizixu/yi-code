@@ -34,7 +34,13 @@ pub(super) fn register(extensions: MarkdownExtensions) -> MarkdownExtensions {
 /// Renders from the last block backwards so bottom-most visible diagrams warm up first.
 pub(super) fn prewarm_markdown(text: &str, dark: bool) {
     LAST_DARK_THEME.store(dark, Ordering::Relaxed);
-    let mut blocks: Vec<String> = Vec::new();
+    for mermaid in mermaid_blocks(text).into_iter().rev().flatten() {
+        let _ = render_mermaid_image(&mermaid, dark);
+    }
+}
+
+pub(super) fn mermaid_blocks(text: &str) -> Vec<anyhow::Result<String>> {
+    let mut blocks = Vec::new();
     let mut lines = text.lines();
     while let Some(line) = lines.next() {
         let trimmed = line.trim_start();
@@ -68,13 +74,19 @@ pub(super) fn prewarm_markdown(text: &str, dark: bool) {
             body.push_str(body_line);
             body.push('\n');
         }
-        if closed && let Some(mermaid) = normalize_diagram_source(lang_token, &body) {
-            blocks.push(mermaid);
+        if matches!(
+            lang_token.to_ascii_lowercase().as_str(),
+            "mermaid" | "flowchart" | "flow"
+        ) {
+            blocks.push(if closed {
+                normalize_diagram_source(lang_token, &body)
+                    .ok_or_else(|| anyhow::anyhow!("流程图为空或超过 32 KB，请按模块生成"))
+            } else {
+                Err(anyhow::anyhow!("流程图被截断，请按模块重新生成"))
+            });
         }
     }
-    for mermaid in blocks.into_iter().rev() {
-        let _ = render_mermaid_image(&mermaid, dark);
-    }
+    blocks
 }
 
 struct DiagramSource {
@@ -357,7 +369,7 @@ fn escape_mermaid_label(raw: &str) -> String {
     raw.replace('"', "&quot;")
 }
 
-fn diagram_theme(dark: bool) -> Theme {
+pub(super) fn diagram_theme(dark: bool) -> Theme {
     let mut theme = Theme::modern();
     theme.font_family = "\"Microsoft YaHei\", \"Segoe UI\", sans-serif".to_owned();
     theme.font_size = 14.0;

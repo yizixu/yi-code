@@ -495,6 +495,42 @@ impl Workspace {
         self.insert_context_annotation_into_composer(context, comment, screenshot_png, window, cx)
     }
 
+    pub(in crate::ui) fn insert_flow_into_composer(
+        &mut self,
+        context: &ContextAttachment,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<String, &'static str> {
+        let (slug, _) = self.attachment_target().ok_or("请先打开可用的会话")?;
+        let chat = self.chats.tasks.get_mut(&slug).ok_or("请先连接会话")?;
+        if chat.attachment_import.is_some() {
+            return Err("正在添加其他附件，请稍后重试");
+        }
+        let drafts = &mut chat.draft_attachments;
+        let previous = drafts.iter_mut().find(|item| {
+            matches!(&item.kind, DraftKind::Context(c) if c.label.starts_with(system_flow::LABEL_PREFIX))
+        });
+        if let Some(draft) = previous {
+            draft.kind = DraftKind::Context(context.clone());
+        } else {
+            if drafts.len() >= MAX_ATTACHMENTS {
+                return Err("附件已满，请移除一个附件后再带入流程");
+            }
+            drafts.push(DraftAttachment::new(DraftKind::Context(context.clone())));
+        }
+        chat.attachment_error = None;
+        self.chats.input.update(cx, |input, cx| {
+            let existing = input.value();
+            if !existing.contains(system_flow::INSTRUCTION) {
+                let merged = browser_pane::merge_composer_text(&existing, system_flow::INSTRUCTION);
+                input.set_value(merged, window, cx);
+            }
+            input.focus(window, cx);
+        });
+        self.persist_active_draft(cx);
+        Ok(format!("已将{}带入会话框", context.label))
+    }
+
     pub(in crate::ui) fn insert_context_annotation_into_composer(
         &mut self,
         context: ContextAttachment,

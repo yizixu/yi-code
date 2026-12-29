@@ -59,6 +59,52 @@ pub(super) enum FileTreeEvent {
 
 impl EventEmitter<FileTreeEvent> for FileTree {}
 
+impl Workspace {
+    pub(super) fn ensure_files_tree(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<FileTree>> {
+        let root = self.view.work_dir.clone()?;
+        let expanded = self.is_right_sidebar_expanded();
+        let files = self.panels.files.get_or_insert_with(|| {
+            let tree = cx.new(|cx| {
+                let mut tree = FileTree::new(root, cx);
+                tree.panel_expanded = expanded;
+                tree
+            });
+            cx.subscribe_in(&tree, window, |s, _, event, w, cx| match event {
+                FileTreeEvent::ToggleExpand => {
+                    s.click(Click::ToggleRightSidebarExpand, w, cx);
+                }
+                FileTreeEvent::AnnotateSelection {
+                    preview,
+                    context,
+                    comment,
+                    screenshot_png,
+                } => match s.insert_context_annotation_into_composer(
+                    context.clone(),
+                    comment.clone(),
+                    screenshot_png.clone(),
+                    w,
+                    cx,
+                ) {
+                    Ok(message) => {
+                        let _ = preview.update(cx, |p, cx| p.finish_annotation(w, cx));
+                        s.push_notice(notices::NoticeLevel::Success, message, cx);
+                    }
+                    Err(reason) => {
+                        s.push_notice(notices::NoticeLevel::Warning, reason, cx);
+                    }
+                },
+            })
+            .detach();
+            tree
+        });
+        Some(files.clone())
+    }
+}
+
 pub(super) struct FileTree {
     root: Arc<Path>,
     directories: HashMap<Arc<Path>, Directory>,
