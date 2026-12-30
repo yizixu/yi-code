@@ -325,7 +325,7 @@ impl FlowPanel {
                         .ghost()
                         .xsmall()
                         .label(t("Open flow", "查看子图"))
-                        .on_click(cx.listener(move |s, _, _, cx| s.switch_page(i, cx))),
+                        .on_click(cx.listener(move |s, _, w, cx| s.switch_page(i, w, cx))),
                 )
             }))
             .child(

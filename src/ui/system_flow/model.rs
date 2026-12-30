@@ -95,6 +95,10 @@ pub(super) struct Page {
 }
 
 impl Page {
+    pub(super) fn is_overview(&self) -> bool {
+        matches!(self.name.as_str(), "System Overview" | "系统总览")
+    }
+
     pub(super) fn example() -> Self {
         Self::parse(t(LOGIN_EN, LOGIN), None).expect("valid sign-in example")
     }
@@ -174,9 +178,13 @@ impl Page {
             });
         }
         nodes.sort_by_key(|node| graph.node_order.get(&node.id));
+        Self::generated(name, comments.collect::<Vec<_>>().join(" · "), nodes)
+    }
+
+    pub(super) fn generated(name: String, source: String, nodes: Vec<Step>) -> Result<Self> {
         let mut page = Self {
             name,
-            source: comments.collect::<Vec<_>>().join(" · "),
+            source,
             nodes,
             original: String::new(),
         };
@@ -277,7 +285,7 @@ impl Page {
         graph
     }
 
-    fn description(&self) -> String {
+    pub(super) fn description(&self) -> String {
         let mut out = String::new();
         for node in &self.nodes {
             let _ = writeln!(out, "{} [{:?}] {}", node.id, node.kind, node.label);
@@ -363,7 +371,7 @@ pub(super) fn parse_reply(text: &str, scope: &str) -> Result<Vec<Page>> {
         pages.push(page);
     }
     ensure!(
-        single || matches!(pages[0].name.as_str(), "System Overview" | "系统总览"),
+        single || pages[0].is_overview(),
         t(
             "Expected System Overview as the first chart",
             "生成结果缺少首张「系统总览」图"

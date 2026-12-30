@@ -167,7 +167,12 @@ pub(super) fn route(layout: &mut Layout) -> Bounds<f32> {
                 &nodes,
             );
             if wire.from.side == Side::Bottom {
-                *outlets.entry(edge.from.clone()).or_insert(0) += 1;
+                let (count, long_label) = outlets.entry(edge.from.clone()).or_insert((0, false));
+                *count += 1;
+                if let Some(label) = &edge.label {
+                    let span = (wire.to.at.x - wire.from.at.x).abs();
+                    *long_label |= label_size(label).width + 2. * MARGIN > span;
+                }
             }
             wire
         })
@@ -184,7 +189,8 @@ pub(super) fn route(layout: &mut Layout) -> Bounds<f32> {
     let mut occupied = nodes.clone();
     let routes = router.route_all(&connectors);
     for ((edge, route), connector) in layout.edges.iter_mut().zip(routes).zip(connectors) {
-        let wide_fork = connector.from.side == Side::Bottom && outlets[&edge.from] > 2;
+        let wide_fork = connector.from.side == Side::Bottom
+            && matches!(outlets[&edge.from], (3.., _) | (2, true));
         edge.points = route.points.into_iter().map(|p| (p.x, p.y)).collect();
         center_elbow(&mut edge.points, &nodes, wide_fork);
         for &(x, y) in &edge.points {
@@ -249,6 +255,29 @@ mod tests {
             }
         }
         assert_eq!(labels.len(), 3);
+    }
+
+    #[test]
+    fn long_condition_leaves_the_arrowhead_clear() {
+        let graph = parse_mermaid_strict(
+            "flowchart TD\nA{Valid?} -->|Yes| B[OK]\nA -->|Invalid credentials| C[Retry]",
+        )
+        .unwrap()
+        .graph;
+        let mut layout = compute_layout(
+            &graph,
+            &Theme::modern(),
+            &LayoutConfig {
+                rank_spacing: 62.,
+                ..Default::default()
+            },
+        );
+        route(&mut layout);
+        for edge in &layout.edges {
+            let (_, y) = edge.label_anchor.unwrap();
+            let bottom = y + label_size(edge.label.as_ref().unwrap()).height * 0.5;
+            assert!(layout.nodes[&edge.to].y - bottom >= MARGIN - GRID_EPSILON);
+        }
     }
 
     #[test]
