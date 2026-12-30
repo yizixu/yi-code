@@ -293,6 +293,7 @@ impl Workspace {
             .tooltip(label)
             .disabled(pending);
 
+        let weak_open = cx.weak_entity();
         let popover = Popover::new("workspace-scripts-popover")
             .anchor(Anchor::TopRight)
             .offset(px(6.))
@@ -303,6 +304,12 @@ impl Workspace {
             .border_1()
             .border_color(line)
             .shadow(shadow)
+            .on_open_change(move |open, window, cx| {
+                let open = *open;
+                let _ = weak_open.update(cx, |s, cx| {
+                    s.set_browser_overlay_open("workspace-scripts", open, window, cx);
+                });
+            })
             .trigger(trigger)
             .content(move |_, window, cx| {
                 let popover = cx.weak_entity();

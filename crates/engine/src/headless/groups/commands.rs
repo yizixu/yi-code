@@ -713,6 +713,7 @@ mod tests {
             effort: None,
             fast: None,
             skills: None,
+            mcp_servers: None,
             tools: None,
             text: Some(text.into()),
             file: None,

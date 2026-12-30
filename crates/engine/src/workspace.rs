@@ -53,7 +53,14 @@ pub enum Command {
     SaveGroup(String, Group, Vec<Conversation>),
     DeleteGroup(String, uuid::Uuid),
     RunGlobalBot(String, uuid::Uuid, String, SessionLaunch),
-    CreateSession(String, String, String, Agent, SessionLaunch),
+    CreateSession(
+        String,
+        String,
+        String,
+        Agent,
+        SessionLaunch,
+        Option<crate::extensions::ExtensionSelection>,
+    ),
     ForkSession(String, String, String, Agent, Option<uuid::Uuid>),
     CommitCliDraft(String),
     #[allow(dead_code)]
@@ -98,6 +105,7 @@ pub enum Command {
     CommitDraft(String, Option<String>),
     ConfigureSession(String, Agent),
     AssignSessionBot(String, Option<uuid::Uuid>),
+    SetSessionExtensions(String, Option<crate::extensions::ExtensionSelection>),
 }
 impl Command {
     pub fn refreshes_git_in_backend(&self) -> bool {
@@ -409,10 +417,11 @@ impl Backend {
                     self.local();
                 }
             }
-            Command::CreateSession(workspace, slug, name, agent, launch) => {
+            Command::CreateSession(workspace, slug, name, agent, launch, selection) => {
                 let active = launch.activates();
-                self.store
-                    .create_session(&workspace, slug, name, agent, launch)?;
+                self.store.create_session_with_extensions(
+                    &workspace, slug, name, agent, launch, selection,
+                )?;
                 if active {
                     self.local();
                 }
@@ -669,6 +678,9 @@ impl Backend {
             Command::ConfigureSession(slug, agent) => self.store.configure_session(&slug, agent)?,
             Command::AssignSessionBot(slug, bot_id) => {
                 self.store.assign_session_bot(&slug, bot_id)?
+            }
+            Command::SetSessionExtensions(slug, selection) => {
+                self.store.set_session_extensions(&slug, selection)?
             }
         }
         Ok(())

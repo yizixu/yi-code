@@ -13,6 +13,7 @@ use gpui::{
     component::{
         clipboard::Clipboard,
         input::{Editor, EditorState, InputEvent, Position},
+        menu::{ContextMenuExt, DropdownMenu},
         text::{TextView, TextViewState, TextViewStyle},
     },
 };
@@ -1636,6 +1637,63 @@ impl FilePreview {
     fn image_toolbar(&self, image: &Arc<RenderImage>, cx: &Context<Self>) -> Div {
         let sz = image.size(0);
         let dims = format!("{} × {}", sz.width.0.max(0), sz.height.0.max(0));
+        let save_source = acp_chat::ImageSaveSource::FilePath(self.path.to_path_buf());
+        let save_title = self
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("image")
+            .to_owned();
+        let save_dir = self.path.parent().map(Path::to_path_buf);
+        let save_btn: AnyElement = if save_source.supports_svg_export() {
+            Button::new("file-preview-image-save")
+                .ghost()
+                .xsmall()
+                .h(px(24.))
+                .px_2()
+                .rounded(px(6.))
+                .tooltip(t("Save As", "另存为"))
+                .accessibility_label(t("Save As", "另存为"))
+                .child(
+                    row()
+                        .items_center()
+                        .gap_1()
+                        .child(Icon::new(Asset::Download).with_size(px(12.)))
+                        .child(t("Save As", "另存为"))
+                        .child(Icon::new(IconName::ChevronDown).with_size(px(10.))),
+                )
+                .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
+                    acp_chat::append_save_menu_items(
+                        menu,
+                        save_source.clone(),
+                        save_title.clone(),
+                        save_dir.clone(),
+                    )
+                })
+                .into_any_element()
+        } else {
+            let format = save_source.default_format();
+            Button::new("file-preview-image-save")
+                .ghost()
+                .xsmall()
+                .h(px(24.))
+                .px_2()
+                .rounded(px(6.))
+                .icon(Icon::new(Asset::Download).with_size(px(12.)))
+                .label(t("Save As", "另存为"))
+                .tooltip(t("Save As", "另存为"))
+                .accessibility_label(t("Save As", "另存为"))
+                .on_click(move |_, _, cx| {
+                    acp_chat::prompt_save_image(
+                        save_source.clone(),
+                        save_title.clone(),
+                        format,
+                        save_dir.clone(),
+                        cx,
+                    );
+                })
+                .into_any_element()
+        };
         row()
             .justify_center()
             .items_center()
@@ -1647,6 +1705,7 @@ impl FilePreview {
             .border_color(cx.theme().border)
             .child(hint(dims, cx))
             .child(self.zoom_controls(false, cx))
+            .child(save_btn)
     }
 
     fn office_selection_buttons(&self, cx: &Context<Self>) -> Vec<Button> {
@@ -2428,7 +2487,13 @@ impl FilePreview {
             .cursor_pointer()
             .on_click(move |_, _, _| video_canvas_click.toggle_play())
             .when_some(self.video_frame.as_ref(), |d, frame| {
-                d.child(img(frame.clone()).absolute().inset_0().size_full())
+                d.child(
+                    img(frame.clone())
+                        .absolute()
+                        .inset_0()
+                        .size_full()
+                        .rounded(px(9.)),
+                )
             })
             .when(self.video_frame.is_none(), |d| {
                 d.flex()
@@ -2441,6 +2506,7 @@ impl FilePreview {
                     div()
                         .absolute()
                         .inset_0()
+                        .rounded(px(9.))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -2829,12 +2895,32 @@ impl Render for FilePreview {
                         )))
                     })
             }
-            Some(Ok(Content::Image(image))) => content
-                .track_focus(&self.focus)
-                .on_key_down(cx.listener(Self::handle_image_key_down))
-                .on_scroll(cx.listener(Self::handle_preview_wheel))
-                .child(self.zoomable_image(t("Image preview", "图片预览"), image, None, false, cx))
-                .child(self.image_toolbar(image, cx)),
+            Some(Ok(Content::Image(image))) => {
+                let menu_source = acp_chat::ImageSaveSource::FilePath(self.path.to_path_buf());
+                let menu_title = self
+                    .path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("image")
+                    .to_owned();
+                let menu_dir = self.path.parent().map(Path::to_path_buf);
+                content
+                    .track_focus(&self.focus)
+                    .on_key_down(cx.listener(Self::handle_image_key_down))
+                    .on_scroll(cx.listener(Self::handle_preview_wheel))
+                    .child(
+                        self.zoomable_image(t("Image preview", "图片预览"), image, None, false, cx)
+                            .context_menu(move |menu, _, _| {
+                                acp_chat::append_save_menu_items(
+                                    menu,
+                                    menu_source.clone(),
+                                    menu_title.clone(),
+                                    menu_dir.clone(),
+                                )
+                            }),
+                    )
+                    .child(self.image_toolbar(image, cx))
+            }
             Some(Ok(Content::Pdf(pdf))) => content
                 .track_focus(&self.focus)
                 .on_key_down(cx.listener(Self::handle_image_key_down))
@@ -3156,8 +3242,11 @@ fn selection_rects(layer: &PageTextLayer, sel: PageTextSelection) -> Vec<(f32, f
     }
     let last_span = end.span.min(layer.spans.len() - 1);
     let mut rects = Vec::new();
-    for span_idx in start.span..=last_span {
-        let span = &layer.spans[span_idx];
+    for (span_idx, span) in layer.spans[..=last_span]
+        .iter()
+        .enumerate()
+        .skip(start.span)
+    {
         let (offsets, total) = span_char_offsets(span);
         let n = offsets.len() - 1;
         if n == 0 || total <= 0.0 {
@@ -3194,8 +3283,11 @@ fn extract_selected_text(layer: &PageTextLayer, sel: PageTextSelection) -> Strin
     let last_span = end.span.min(layer.spans.len() - 1);
     let mut out = String::new();
     let mut pending_sep = "";
-    for span_idx in start.span..=last_span {
-        let span = &layer.spans[span_idx];
+    for (span_idx, span) in layer.spans[..=last_span]
+        .iter()
+        .enumerate()
+        .skip(start.span)
+    {
         let chars: Vec<char> = span.text.chars().collect();
         let n = chars.len();
         let c0 = if span_idx == start.span {
@@ -3568,6 +3660,47 @@ mod tests {
     use crate::file_preview::{PageTextLayer, TextSpan};
     use gpui::{Bounds, ScrollDelta, TouchPhase, point, px, size};
     use std::time::{Duration, Instant};
+
+    #[gpui::test]
+    fn markdown_preview_centers_html_heading_and_image_link(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui::init);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("README.md");
+        std::fs::write(
+            dir.path().join("logo.svg"),
+            include_bytes!("../../assets/readme/logo.svg"),
+        )
+        .unwrap();
+        std::fs::write(
+            &path,
+            r#"<h1 align="center"><u>yi-code</u></h1>
+
+<p align="center"><a href="https://yicode.dev"><img src="logo.svg" width="20" height="20">Docs</a></p>
+
+<p><u>Body</u></p>"#,
+        )
+        .unwrap();
+        let (_, cx) = cx.add_window_view(|_, cx| super::FilePreview::new(path.into(), None, cx));
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let scale = window.scale_factor();
+            let center = f32::from(window.viewport_size().width) / 2.;
+            let mut lines = window.painted_underlines();
+            lines.sort_by_key(|line| line.bounds.origin.y.0 as i32);
+            assert_eq!(lines.len(), 3, "{lines:?}");
+            // Only the link text is underlined. Its center is half an icon to the right.
+            let line_center = |i: usize| {
+                let bounds = lines[i].bounds;
+                (bounds.origin.x.0 + bounds.size.width.0 / 2.) / scale
+            };
+            assert!((line_center(0) - center).abs() < 1., "{lines:?}");
+            assert!((line_center(1) - center - 10.).abs() < 1., "{lines:?}");
+            assert!(line_center(2) < center / 2.);
+        });
+    }
 
     #[test]
     fn zoom_pan_anchors_cursor_clamps_bounds_and_maps_wheel() {

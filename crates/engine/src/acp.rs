@@ -14,13 +14,14 @@ use agent_client_protocol::{
         CancelNotification, ClientCapabilities, ConfigOptionUpdate, ContentBlock,
         CreateElicitationRequest, CreateElicitationResponse, ElicitationAcceptAction,
         ElicitationAction, ElicitationCapabilities, ElicitationFormCapabilities, ElicitationMode,
-        ElicitationScope, EnvVariable, ImageContent, Implementation, InitializeRequest,
-        LoadSessionRequest, McpServer, McpServerStdio, Meta, NewSessionRequest, PermissionOptionId,
-        PlanCapabilities, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
-        RequestPermissionResponse, ResumeSessionRequest, SelectedPermissionOutcome,
-        SessionConfigId, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
-        SessionConfigSelectOption, SessionConfigSelectOptions, SessionConfigValueId, SessionId,
-        SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, StopReason, TextContent,
+        ElicitationScope, EnvVariable, HttpHeader, ImageContent, Implementation, InitializeRequest,
+        LoadSessionRequest, McpServer, McpServerHttp, McpServerStdio, Meta, NewSessionRequest,
+        PermissionOptionId, PlanCapabilities, PromptRequest, RequestPermissionOutcome,
+        RequestPermissionRequest, RequestPermissionResponse, ResumeSessionRequest,
+        SelectedPermissionOutcome, SessionConfigId, SessionConfigKind, SessionConfigOption,
+        SessionConfigOptionCategory, SessionConfigSelectOption, SessionConfigSelectOptions,
+        SessionConfigValueId, SessionId, SessionNotification, SessionUpdate,
+        SetSessionConfigOptionRequest, StopReason, TextContent,
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -45,10 +46,11 @@ use yi_session::attachment::Attachments;
 
 #[cfg(test)]
 mod completion_tests;
+mod mounts;
 pub mod worker;
 pub use yi_session::{ContextUsage, Event, Input, Restore, SavedSession, TokenBreakdown};
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ChatHost {
     pub cli: HostContext,
     pub memory: crate::memory::SessionMemory,
@@ -58,9 +60,9 @@ impl ChatHost {
     pub fn new(library: &crate::store::Library, dir: &std::path::Path, slug: &str) -> Option<Self> {
         let (project, workspace, task) = library.session_workspace(slug)?;
         let mut cli = crate::cli::HostContext::new(dir, &workspace.id, slug)?;
+        cli.extensions = library.session_extensions(slug);
         let bot = task.bot_id.and_then(|id| library.global_bot(id));
         if let Some(bot) = bot {
-            cli.set_capabilities(bot.defaults.skills.clone(), bot.defaults.tools.clone());
             let prompt = bot.prompt.trim();
             if !prompt.is_empty() {
                 cli = cli.with_persona_section(crate::tf!(
@@ -126,19 +128,7 @@ impl Connection {
                             tokio::select! {
                                 biased;
                                 _ = closed => Ok(()),
-                                result = async {
-                                    match task.agent {
-                                        crate::agent::Agent::CodexChat => {
-                                            crate::codex_chat::connect(task, directory, commands, &events, host.as_ref()).await
-                                        }
-                                        crate::agent::Agent::PiChat => {
-                                            crate::pi_chat::connect(task, directory, commands, &events, host.as_ref()).await
-                                        }
-                                        _ => {
-                                            connect(task, directory, commands, &events, host.as_ref()).await
-                                        }
-                                    }
-                                } => result,
+                                result = mounts::run(task, directory, host, commands, &events) => result,
                             }
                         })
                     });
@@ -297,7 +287,7 @@ fn has_model_config(options: &[SessionConfigOption]) -> bool {
 struct Route {
     id: Option<SessionId>,
     turn: Option<Uuid>,
-    saw_cli_prefix: bool,
+    cli_prefix: Option<String>,
     suppress_notifications: bool,
     pending: HashMap<Uuid, PendingPermission>,
     questions: HashMap<Uuid, oneshot::Sender<Answer>>,
@@ -326,6 +316,39 @@ pub fn resolve_cwd(task: &Conversation, directory: &std::path::Path) -> Result<(
         );
     }
     Ok((dunce::simplified(&canonical).to_owned(), canonical))
+}
+
+fn mcp_servers(host: Option<&ChatHost>, http: bool) -> Vec<McpServer> {
+    let mut servers = Vec::new();
+    if let Some(host) = host {
+        for (name, server) in &host.cli.servers {
+            use crate::extensions::Transport;
+            match server {
+                Transport::Stdio { command, args, env } => {
+                    let env = env
+                        .iter()
+                        .map(|(key, value)| EnvVariable::new(key, value))
+                        .collect();
+                    servers.push(McpServer::Stdio(
+                        McpServerStdio::new(name, command)
+                            .args(args.clone())
+                            .env(env),
+                    ));
+                }
+                Transport::Http { url, headers } if http => {
+                    let headers = headers
+                        .iter()
+                        .map(|(key, value)| HttpHeader::new(key, value))
+                        .collect();
+                    servers.push(McpServer::Http(
+                        McpServerHttp::new(name, url).headers(headers),
+                    ));
+                }
+                Transport::Http { .. } => {}
+            }
+        }
+    }
+    servers
 }
 
 async fn connect(
@@ -526,10 +549,10 @@ async fn connect(
                             && let ContentBlock::Text(text) = &chunk.content
                             && text.text.contains("[yi-code CLI]")
                         {
-                            route.saw_cli_prefix = true;
                             let user_text = crate::cli::user_text(&text.text);
                             if user_text.len() < text.text.len() {
                                 let prefix = &text.text[..text.text.len() - user_text.len()];
+                                route.cli_prefix = Some(prefix.to_owned());
                                 let _ = update_events.try_send(Event::InjectedPrompt(prefix.to_owned()));
                             }
                         }
@@ -690,13 +713,7 @@ async fn connect(
                     (t("session creation", "创建会话"), Duration::from_secs(30))
                 };
                 let opened = timeout(deadline, async {
-                    let mut servers = Vec::new();
-                    if let Some(host) = host {
-                        let (command, args, env) = host.cli.mcp_command()?;
-                        servers.push(McpServer::Stdio(McpServerStdio::new("yi-code", command).args(args).env(
-                            env.into_iter().map(|(key, value)| EnvVariable::new(key, value)).collect(),
-                        )));
-                    }
+                    let servers = mcp_servers(host, caps.mcp_capabilities.http);
                     let (id, config) = if let Some(saved_id) = load_id {
                         route.lock().unwrap().id = Some(saved_id.clone());
                         let config = match restore {
@@ -868,9 +885,14 @@ async fn connect(
                 let mut pending_host = match restart_pending_host {
                     Some(carried) => carried,
                     None => {
-                        let already_injected = route.lock().unwrap().saw_cli_prefix
-                            || (restored && restore == Restore::Resume);
-                        host.filter(|_| !already_injected)
+                        let prefix = route.lock().unwrap().cli_prefix.take();
+                        host.filter(|host| {
+                            if restored && restore == Restore::Resume {
+                                host.cli.refresh_prompt || !host.cli.skill_summaries.is_empty()
+                            } else {
+                                host.cli.prompt_needed(prefix.as_deref())
+                            }
+                        })
                     }
                 };
                 loop {

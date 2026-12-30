@@ -4,10 +4,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; object-src 'none'; base-uri 'none'">
-  <title>yi-code · 本地多智能体开发工作台</title>
-  <meta name="description" content="在本地项目中并行调度 Codex、Antigravity、OpenCode、CodeBuddy 与 Pi：隔离 Git 工作树、异步协作回传、多模型群聊会诊、四维 AI 代码体检、网页标注与手机扫码接力。">
+  <title>yi-code · 本地多智能体工程工作台</title>
+  <meta name="description" content="基于 Rust 与 GPUI 构建的本地多智能体开发工作台。在同一工程中并行调度 Codex、Antigravity、OpenCode、CodeBuddy 与 Pi，支持 Git 工作树隔离、异步批次汇总、多模型群聊会诊与多端实时接管。">
   <link rel="icon" href="./logo.svg">
-  <link rel="preload" href="./dusk.webp" as="image">
+  <link rel="preload" href="./workbench-review.webp" as="image">
   <link rel="stylesheet" href="./site.css">
   <script src="./site.js" defer></script>
 </head>
@@ -18,50 +18,67 @@
     <symbol id="download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></symbol>
     <symbol id="windows" viewBox="0 0 20 20" stroke="none" fill="currentColor"><path d="M0 0h9.2v9.2H0zm10.8 0H20v9.2h-9.2zM0 10.8h9.2V20H0zm10.8 0H20V20h-9.2z"/></symbol>
     <symbol id="mac" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M1 20h22"/></symbol>
-    <symbol id="play" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M6.5 4.8a1 1 0 0 1 1.52-.85l11.6 7.2a1 1 0 0 1 0 1.7l-11.6 7.2A1 1 0 0 1 6.5 19.2Z"/></symbol>
-    <symbol id="pause" viewBox="0 0 24 24"><rect x="6" y="5" width="4" height="14" rx="1" fill="currentColor" stroke="none"/><rect x="14" y="5" width="4" height="14" rx="1" fill="currentColor" stroke="none"/></symbol>
     <symbol id="arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
     <symbol id="branch" viewBox="0 0 24 24"><circle cx="6" cy="18" r="2.8"/><circle cx="18" cy="6" r="2.8"/><circle cx="6" cy="6" r="2.8"/><path d="M6 8.8v6.4M18 8.8c0 5-3.5 6.4-12 6.4"/></symbol>
     <symbol id="network" viewBox="0 0 24 24"><circle cx="6" cy="12" r="2.6"/><circle cx="18" cy="6" r="2.6"/><circle cx="18" cy="18" r="2.6"/><path d="m8.4 10.8 7.2-3.6m-7.2 6 7.2 3.6"/></symbol>
     <symbol id="users" viewBox="0 0 24 24"><circle cx="9" cy="8.5" r="3.2"/><path d="M3.5 19c0-3 2.5-5.2 5.5-5.2s5.5 2.2 5.5 5.2"/><circle cx="17" cy="9.5" r="2.4"/><path d="M16 14.3c2.4.3 4.5 2 4.5 4.7"/></symbol>
-    <symbol id="code" viewBox="0 0 24 24"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></symbol>
-    <symbol id="browser" viewBox="0 0 24 24"><rect x="2.5" y="3.5" width="19" height="17" rx="3"/><path d="M2.5 9h19M6.5 6.3h.1M9.5 6.3h.1"/></symbol>
+    <symbol id="bot" viewBox="0 0 24 24"><path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2m16 0h2m-7-1v2m-6-2v2"/></symbol>
+    <symbol id="globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><path d="M2.5 12h19M12 2.5c2.7 2.6 4.2 6 4.2 9.5s-1.5 6.9-4.2 9.5c-2.7-2.6-4.2-6-4.2-9.5s1.5-6.9 4.2-9.5Z"/></symbol>
     <symbol id="layers" viewBox="0 0 24 24"><path d="m12 3 9.5 5-9.5 5L2.5 8 12 3Zm-9.5 9 9.5 5 9.5-5M2.5 16.5l9.5 5 9.5-5"/></symbol>
     <symbol id="clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5.2l3.6 2"/></symbol>
     <symbol id="phone" viewBox="0 0 24 24"><rect x="6" y="2.5" width="12" height="19" rx="2.6"/><path d="M10.8 18.2h2.4"/></symbol>
     <symbol id="terminal" viewBox="0 0 24 24"><rect x="2.5" y="3.5" width="19" height="17" rx="3"/><path d="m7 9 3.5 3L7 15m5.5 0H17"/></symbol>
     <symbol id="shield" viewBox="0 0 24 24"><path d="M12 2.8 4.5 6v5.6c0 5 3.2 8.7 7.5 10.1 4.3-1.4 7.5-5.1 7.5-10.1V6L12 2.8Z"/><path d="m8.8 12.2 2.2 2.2 4.4-4.6"/></symbol>
-    <symbol id="spark" viewBox="0 0 24 24"><path d="m12 3 1.9 5.3L19.2 10l-5.3 1.9L12 17.2l-1.9-5.3L4.8 10l5.3-1.7L12 3Zm6.5 12 .9 2.3 2.3.9-2.3.9-.9 2.3-.9-2.3-2.3-.9 2.3-.9.9-2.3Z"/></symbol>
-    <symbol id="search-icon" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.8-3.8"/></symbol>
     <symbol id="copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></symbol>
     <symbol id="check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></symbol>
-    <symbol id="zoom-icon" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.8-3.8M11 8v6m-3-3h6"/></symbol>
     <symbol id="memory" viewBox="0 0 24 24"><path d="M9.5 3.5a3.5 3.5 0 0 0-3.4 4.3A3.5 3.5 0 0 0 4.5 11a3.5 3.5 0 0 0 1.7 3A3.5 3.5 0 0 0 9.5 19.5h1V3.5h-1Zm5 0h-1v16h1a3.5 3.5 0 0 0 3.3-5.5 3.5 3.5 0 0 0 1.7-3 3.5 3.5 0 0 0-1.6-3.2 3.5 3.5 0 0 0-3.4-4.3Z"/></symbol>
+    <symbol id="at" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8"/></symbol>
+    <symbol id="zoom" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.8-3.8M11 8v6m-3-3h6"/></symbol>
+    <symbol id="close" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></symbol>
+
+    <!-- 官方智能体运行时矢量标识 -->
+    <symbol id="ag-codex" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" fill-rule="evenodd" clip-rule="evenodd" d="M8.086.457a6.105 6.105 0 013.046-.415c1.333.153 2.521.72 3.564 1.7a.117.117 0 00.107.029c1.408-.346 2.762-.224 4.061.366l.063.03.154.076c1.357.703 2.33 1.77 2.918 3.198.278.679.418 1.388.421 2.126a5.655 5.655 0 01-.18 1.631.167.167 0 00.04.155 5.982 5.982 0 011.578 2.891c.385 1.901-.01 3.615-1.183 5.14l-.182.22a6.063 6.063 0 01-2.934 1.851.162.162 0 00-.108.102c-.255.736-.511 1.364-.987 1.992-1.199 1.582-2.962 2.462-4.948 2.451-1.583-.008-2.986-.587-4.21-1.736a.145.145 0 00-.14-.032c-.518.167-1.04.191-1.604.185a5.924 5.924 0 01-2.595-.622 6.058 6.058 0 01-2.146-1.781c-.203-.269-.404-.522-.551-.821a7.74 7.74 0 01-.495-1.283 6.11 6.11 0 01-.017-3.064.166.166 0 00.008-.074.115.115 0 00-.037-.064 5.958 5.958 0 01-1.38-2.202 5.196 5.196 0 01-.333-1.589 6.915 6.915 0 01.188-2.132c.45-1.484 1.309-2.648 2.577-3.493.282-.188.55-.334.802-.438.286-.12.573-.22.861-.304a.129.129 0 00.087-.087A6.016 6.016 0 015.635 2.31C6.315 1.464 7.132.846 8.086.457zm-.804 7.85a.848.848 0 00-1.473.842l1.694 2.965-1.688 2.848a.849.849 0 001.46.864l1.94-3.272a.849.849 0 00.007-.854l-1.94-3.393zm5.446 6.24a.849.849 0 000 1.695h4.848a.849.849 0 000-1.696h-4.848z"/></symbol>
+    <symbol id="ag-antigravity" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M19.94 20.59c1.09.82 2.73.27 1.23-1.23C16.67 15 17.62 3 12.03 3S7.39 15 2.89 19.36c-1.64 1.64.14 2.05 1.23 1.23c4.23-2.86 3.95-7.91 7.91-7.91s3.68 5.05 7.91 7.91"/></symbol>
+    <symbol id="ag-opencode" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" fill-rule="evenodd" clip-rule="evenodd" d="M4 3.5A1.5 1.5 0 0 1 5.5 2h13A1.5 1.5 0 0 1 20 3.5v17a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 20.5v-17ZM7.5 6v12h9V6h-9Z"/><rect x="9.5" y="10.5" width="5" height="5.5" rx="0.6" fill="currentColor" stroke="none" opacity="0.55"/></symbol>
+    <symbol id="ag-codebuddy" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M12 2.25c5.385 0 9.75 4.365 9.75 9.75s-4.365 9.75-9.75 9.75S2.25 17.385 2.25 12 6.615 2.25 12 2.25Zm0 2.1a7.65 7.65 0 1 0 0 15.3 7.65 7.65 0 0 0 0-15.3Zm-2.66 4.46a.95.95 0 0 1 .04 1.34L7.72 12l1.66 1.85a.95.95 0 0 1-1.42 1.26l-2.22-2.48a.95.95 0 0 1 0-1.26l2.22-2.48a.95.95 0 0 1 1.38-.08Zm5.32 0a.95.95 0 0 1 1.38.08l2.22 2.48a.95.95 0 0 1 0 1.26l-2.22 2.48a.95.95 0 1 1-1.42-1.26L16.28 12l-1.66-1.85a.95.95 0 0 1 .04-1.34ZM12 9.45a1.3 1.3 0 1 1 0 2.6 1.3 1.3 0 0 1 0-2.6Zm0 3.7a1.1 1.1 0 1 1 0 2.2 1.1 1.1 0 0 1 0-2.2Z"/></symbol>
+    <symbol id="ag-pi" viewBox="0 0 24 24"><path stroke-width="2.2" d="M4 6.5h16M9 6.5v11c0 1.4-.6 2.3-1.8 2.8M15 6.5v10.5c0 1.7.9 2.6 2.4 2.6.7 0 1.3-.2 1.8-.5"/></symbol>
+
+    <!-- 常用编辑器标识 -->
+    <symbol id="ide-zed" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M2.25 1.5a.75.75 0 0 0-.75.75v16.5H0V2.25A2.25 2.25 0 0 1 2.25 0h20.095c1.002 0 1.504 1.212.795 1.92L10.764 14.298h3.486V12.75h1.5v1.922a1.125 1.125 0 0 1-1.125 1.125H9.264l-2.578 2.578h11.689V9h1.5v9.375a1.5 1.5 0 0 1-1.5 1.5H5.185L2.562 22.5H21.75a.75.75 0 0 0 .75-.75V5.25H24v16.5A2.25 2.25 0 0 1 21.75 24H1.655C.653 24 .151 22.788.86 22.08L13.19 9.75H9.75v1.5h-1.5V9.375A1.125 1.125 0 0 1 9.375 8.25h5.314l2.625-2.625H5.625V15h-1.5V5.625a1.5 1.5 0 0 1 1.5-1.5h13.19L21.438 1.5z"/></symbol>
+    <symbol id="ide-vscode" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M23.15 2.587L18.21.21a1.49 1.49 0 0 0-1.705.29l-9.46 8.63l-4.12-3.128a1 1 0 0 0-1.276.057L.327 7.261A1 1 0 0 0 .326 8.74L3.899 12L.326 15.26a1 1 0 0 0 .001 1.479L1.65 17.94a1 1 0 0 0 1.276.057l4.12-3.128l9.46 8.63a1.49 1.49 0 0 0 1.704.29l4.942-2.377A1.5 1.5 0 0 0 24 20.06V3.939a1.5 1.5 0 0 0-.85-1.352m-5.146 14.861L10.826 12l7.178-5.448z"/></symbol>
+    <symbol id="ide-cursor" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M11.503.131L1.891 5.678a.84.84 0 0 0-.42.726v11.188c0 .3.162.575.42.724l9.609 5.55a1 1 0 0 0 .998 0l9.61-5.55a.84.84 0 0 0 .42-.724V6.404a.84.84 0 0 0-.42-.726L12.497.131a1.01 1.01 0 0 0-.996 0M2.657 6.338h18.55c.263 0 .43.287.297.515L12.23 22.918c-.062.107-.229.064-.229-.06V12.335a.59.59 0 0 0-.295-.51l-9.11-5.257c-.109-.063-.064-.23.061-.23"/></symbol>
   </svg>
 
-  <div class="sky" aria-hidden="true"></div>
+  <div class="ambient-canvas" aria-hidden="true">
+    <div class="ambient-grid"></div>
+    <div class="ambient-beam"></div>
+  </div>
 
   <header class="site-header">
     <div class="wrap header-inner">
       <a class="brand" href="#top" aria-label="yi-code 回到页面顶部">
-        <img src="./logo.svg" width="34" height="34" alt="">
+        <img src="./logo.svg" width="32" height="32" alt="">
         <span>yi-code</span>
+        <small class="brand-tag">Rust · GPUI</small>
       </a>
       <button id="menu" type="button" aria-label="导航菜单" aria-expanded="false" aria-controls="nav">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 8h18M3 16h18"/></svg>
       </button>
       <nav id="nav" aria-label="主导航">
-        <a href="#demo">工作台演示</a>
-        <a href="#workflows">协作流程</a>
-        <a href="#insights">代码质量</a>
-        <a href="#continuity">多端接力</a>
+        <a href="#demo">实机界面</a>
+        <a href="#architecture">工程机制</a>
+        <a href="#continuity">引擎与多端</a>
         <a href="#start">快速上手</a>
       </nav>
-      <a class="compact button" href="#release"><svg aria-hidden="true"><use href="#download"/></svg><span>下载与更新</span></a>
+      <a class="compact button" href="#release">
+        <svg aria-hidden="true"><use href="#download"/></svg>
+        <span>获取安装包</span>
+      </a>
     </div>
   </header>
 
   <main id="main">
+    <!-- 首屏 Hero -->
     <section class="hero">
       <div class="wrap hero-inner">
         <a class="version" href="#release">
@@ -69,565 +86,202 @@
           <span id="announcement">Windows x64</span>
           <span class="dot" aria-hidden="true">·</span>
           <span id="mac-announcement">macOS Intel</span>
+          <span class="dot" aria-hidden="true">·</span>
+          <span class="version-arch">本地原生构建</span>
           <svg aria-hidden="true"><use href="#arrow"/></svg>
         </a>
 
-        <h1>让多个智能体<wbr>一起写代码<span class="caret" aria-hidden="true"></span></h1>
+        <h1>并行调度多个智能体，<br>推进真实本地工程</h1>
         <p class="hero-lead">
-          分头写功能、补测试、审查代码。
-          <span>结果汇回原会话，手机上也能接着聊。</span>
+          在同一代码库中同时驱动 Codex、Antigravity、OpenCode、CodeBuddy 与 Pi。
+          <span>按需求隔离 Git 工作树，后台异步派单、多模型群聊会诊，提交前逐行核对差异。</span>
         </p>
+
         <div class="actions">
-          <a class="primary button" href="#demo" id="watch">
-            <svg aria-hidden="true"><use href="#play"/></svg>观看工作台演示
+          <a class="primary button" href="#release" data-hero-download>
+            <svg aria-hidden="true"><use href="#windows"/></svg>
+            <span class="btn-label">下载 Windows 版</span>
           </a>
-          <a class="ghost-cta button" href="#workflows">体验协作流程<svg aria-hidden="true"><use href="#arrow"/></svg></a>
+          <a class="ghost-cta button" href="#demo">
+            <svg aria-hidden="true"><use href="#terminal"/></svg>
+            <span>查看实机界面</span>
+          </a>
         </div>
 
-        <div class="providers-dock" aria-label="支持的本地智能体运行时">
-          <span class="dock-label">支持的智能体</span>
+        <p class="hero-footnote">
+          免管理员权限安装 · 本机子进程直连官方 CLI / ACP · 复用自有账号配额与审批规则
+        </p>
+
+        <div class="providers-dock" aria-label="直连的本机智能体运行时">
+          <span class="dock-label">原生接入运行时</span>
           <div class="providers">
-            <span><img src="./codex.svg" width="22" height="22" alt="">Codex</span>
-            <span><img src="./antigravity.svg" width="22" height="22" alt="">Antigravity</span>
-            <span><img src="./opencode.svg" width="22" height="22" alt="">OpenCode</span>
-            <span><img src="./codebuddy.svg" width="22" height="22" alt="">CodeBuddy</span>
-            <span><img src="./pi.svg" width="22" height="22" alt="">Pi</span>
+            <span><svg aria-hidden="true"><use href="#ag-codex"/></svg>Codex</span>
+            <span><svg aria-hidden="true"><use href="#ag-antigravity"/></svg>Antigravity</span>
+            <span><svg aria-hidden="true"><use href="#ag-opencode"/></svg>OpenCode</span>
+            <span><svg aria-hidden="true"><use href="#ag-codebuddy"/></svg>CodeBuddy</span>
+            <span><svg aria-hidden="true"><use href="#ag-pi"/></svg>Pi</span>
           </div>
         </div>
       </div>
     </section>
 
-    <section class="wrap demo-section" id="demo" aria-labelledby="demo-heading">
-      <h2 id="demo-heading" class="sr-only">工作台实机截图切换展示</h2>
-      <div class="frame" id="demo-frame" data-playing="false">
-        <div class="screens">
-          <button id="zoom" type="button" aria-label="放大查看当前工作台实机截图" aria-haspopup="dialog">
-            <img src="./search.webp" width="1384" height="772" alt="实时搜索会话：左侧为项目与独立工作区，中间为操作记录，右侧同步对照未暂存的 Git 差异">
-            <img src="./tests.webp" width="1384" height="772" alt="单元测试会话：并行补充连续输入、清空与组件卸载三个边界用例，右侧同屏预览测试源码" hidden>
-            <img src="./review.webp" width="1384" height="772" alt="代码审查会话：核对暂存区两处文件改动、由智能体起草提交说明" hidden>
-            <img src="./quality.webp" width="1384" height="772" alt="AI 可维护性面板：扫描示例项目后，热力图显示各文件的接手难度和待补测试" hidden>
-            <span class="zoom-badge" aria-hidden="true"><svg><use href="#zoom-icon"/></svg>放大查看</span>
+    <!-- 暗色客户端真实实机截图展示 (#demo) -->
+    <section class="wrap-wide demo-section" id="demo" aria-labelledby="demo-heading">
+      <h2 id="demo-heading" class="sr-only">yi-code 暗色工作台实机截图</h2>
+
+      <div class="director-bar">
+        <div class="scenes" role="tablist" aria-label="切换暗色工作台实机截图">
+          <button type="button" role="tab" aria-selected="true" data-shot="0">
+            <span class="step-num">01</span>差异审查与提交
           </button>
-          <div class="hotspots" aria-hidden="true">
-            <button type="button" class="hs-tab" tabindex="-1" title="切换到：实时搜索"></button>
-            <button type="button" class="hs-tab" tabindex="-1" title="切换到：单元测试"></button>
-            <button type="button" class="hs-tab" tabindex="-1" title="切换到：代码审查"></button>
-          </div>
-          <button type="button" class="hotspot-quality" tabindex="-1" aria-hidden="true" title="切换到：AI 可维护性"></button>
+          <button type="button" role="tab" aria-selected="false" data-shot="1">
+            <span class="step-num">02</span>多模型群聊会诊
+          </button>
+          <button type="button" role="tab" aria-selected="false" data-shot="2">
+            <span class="step-num">03</span>异步协作回传
+          </button>
+          <button type="button" role="tab" aria-selected="false" data-shot="3">
+            <span class="step-num">04</span>源码与测试预览
+          </button>
         </div>
-        <div class="demo-caption-bar">
-          <p id="scene-caption" aria-live="polite">
-            <strong>01 · 实时搜索</strong>
-            <span>给搜索框加上防抖，在右侧对照 Git 差异，检查旧的计时器是否已清除。</span>
+
+        <button id="zoom-btn" type="button" class="ctrl-btn" aria-label="放大查看当前暗色实机截图">
+          <svg aria-hidden="true"><use href="#zoom"/></svg>
+          <span>查看原图</span>
+        </button>
+      </div>
+
+      <figure class="shot-bezel">
+        <button type="button" class="shot-stage" id="shot-trigger" aria-label="点击放大查看实机截图">
+          <img id="shot-img" src="./workbench-review.webp" width="1792" height="1151" alt="yi-code 暗色工作台实机截图：左侧多项目与 Git 工作树，中间智能体工程对话，右侧 Git 差异审查与提交面板">
+        </button>
+        <figcaption class="demo-caption-bar">
+          <p id="shot-caption" aria-live="polite">
+            <strong>01 · 差异审查与提交</strong>
+            <span>左侧按项目与 Git 工作树组织多路任务，中间保留完整操作记录，右侧逐行对照已暂存与未暂存差异并直接提交。</span>
           </p>
-          <div class="demo-progress" aria-hidden="true"><span></span></div>
-        </div>
-      </div>
-
-      <div class="controls">
-        <button id="playback" type="button" class="ctrl-btn">
-          <svg aria-hidden="true"><use id="playback-icon" href="#play"/></svg>
-          <span id="playback-label">播放演示</span>
-        </button>
-        <div class="scenes" role="group" aria-label="切换实机演示场景">
-          <button type="button" aria-pressed="true"><span class="step-num">01</span>实时搜索</button>
-          <button type="button" aria-pressed="false"><span class="step-num">02</span>单元测试</button>
-          <button type="button" aria-pressed="false"><span class="step-num">03</span>代码审查</button>
-          <button type="button" aria-pressed="false"><span class="step-num">04</span>代码质量</button>
-        </div>
-        <button id="next" type="button" class="ctrl-btn">
-          <span>下一幕</span>
-          <svg aria-hidden="true"><use href="#arrow"/></svg>
-        </button>
-      </div>
-
-      <dialog id="viewer" aria-label="工作台高清大图">
-        <div class="viewer-bar">
-          <span id="viewer-title">工作台实机预览</span>
-          <form method="dialog"><button type="submit" aria-label="关闭大图" autofocus>×</button></form>
-        </div>
-        <div class="enlarged"></div>
-      </dialog>
+          <span class="caption-hint">实机渲染 · 暗色主题 · 点击画面可放大查看</span>
+        </figcaption>
+      </figure>
     </section>
 
-    <section class="wrap section" id="workflows" aria-labelledby="workflows-title">
+    <!-- 核心工程机制 (#architecture) -->
+    <section class="wrap section" id="architecture" aria-labelledby="arch-title">
       <div class="section-head">
-        <span class="eyebrow">协作示例</span>
-        <h2 id="workflows-title">一个需求，分给多个智能体</h2>
-        <p>试着切换下面的示例，看看智能体怎样分工、讨论方案，以及你能在哪一步介入。</p>
+        <span class="eyebrow">多智能体工程架构</span>
+        <h2 id="arch-title">把分散的单兵终端工具，<br>编排成本地工程流水线</h2>
+        <p>不劫持 API 密钥、不重造代码编辑器。yi-code 专注于多会话进程托管、Git 工作树隔离、跨模型交叉核验与人类关键节点把关。</p>
       </div>
 
-      <div class="workflow-theatre">
-        <div class="wf-tabs" role="tablist" aria-label="核心工程工作流">
-          <button type="button" role="tab" id="wf-tab-0" aria-selected="true" aria-controls="wf-panel-0" tabindex="0" class="wf-tab">
-            <span class="wf-tab-top">
-              <svg aria-hidden="true"><use href="#network"/></svg>
-              <strong>并行分工，自动汇总</strong>
-              <kbd>Ctrl+4</kbd>
-            </span>
-            <span class="wf-tab-desc">派出多个任务，收齐结果后一次回传。打开协作面板，优先处理审批和提问。</span>
-          </button>
-
-          <button type="button" role="tab" id="wf-tab-1" aria-selected="false" aria-controls="wf-panel-1" tabindex="-1" class="wf-tab">
-            <span class="wf-tab-top">
-              <svg aria-hidden="true"><use href="#users"/></svg>
-              <strong>让不同模型交叉审查</strong>
-              <kbd>@讨论</kbd>
-            </span>
-            <span class="wf-tab-desc">让 Bot 各自审查，或按顺序讨论。指定主持人汇总分歧，需要你决定时再提醒。</span>
-          </button>
-
-          <button type="button" role="tab" id="wf-tab-2" aria-selected="false" aria-controls="wf-panel-2" tabindex="-1" class="wf-tab">
-            <span class="wf-tab-top">
-              <svg aria-hidden="true"><use href="#branch"/></svg>
-              <strong>搜索记录，分叉或插话</strong>
-              <kbd>Ctrl+Enter</kbd>
-            </span>
-            <span class="wf-tab-desc">从一条回复另开会话尝试新方案。智能体支持插话时，可以在它工作中途补充要求。</span>
-          </button>
-
-          <button type="button" role="tab" id="wf-tab-3" aria-selected="false" aria-controls="wf-panel-3" tabindex="-1" class="wf-tab">
-            <span class="wf-tab-top">
-              <svg aria-hidden="true"><use href="#code"/></svg>
-              <strong>网页标注与 Git 审查</strong>
-              <kbd>Ctrl+2 / 5</kbd>
-            </span>
-            <span class="wf-tab-desc">用独立工作树隔开不同需求。圈出网页上要改的地方，改完直接看差异、暂存和提交。</span>
-          </button>
-        </div>
-
-        <div class="wf-stage">
-          <!-- 工作流 1：并行协作与回传 -->
-          <div role="tabpanel" id="wf-panel-0" aria-labelledby="wf-tab-0" class="wf-panel">
-            <div class="mock-window">
-              <div class="mock-bar">
-                <div class="mock-crumbs">
-                  <span class="badge-violet">主会话 · Antigravity</span>
-                  <span>atlas-web / 搜索优化</span>
-                </div>
-                <div class="sub-switch" role="group" aria-label="切换协作视图">
-                  <button type="button" data-subview="collab-card" aria-pressed="true">查看汇总</button>
-                  <button type="button" data-subview="collab-pane" aria-pressed="false">Ctrl+4 协作面板</button>
-                </div>
-              </div>
-
-              <div class="mock-body" data-pane="collab-card">
-                <div class="chat-bubble user-msg">让 Codex 补搜索测试，OpenCode 查一下旧请求会不会覆盖新结果。都完成后告诉我。</div>
-                <div class="helper-card">
-                  <div class="helper-head">
-                    <span class="status-dot ok"></span>
-                    <strong>协助批次 · review</strong>
-                    <span class="mono-tag">已完成 2 / 2 · 自动回传</span>
-                  </div>
-                  <ul class="helper-list">
-                    <li>
-                      <span class="agent-pill">Codex</span>
-                      <span class="helper-task">补充连续输入与卸载计时器测试</span>
-                      <span class="state-pill done">通过 · 已自动归档</span>
-                    </li>
-                    <li>
-                      <span class="agent-pill">OpenCode</span>
-                      <span class="helper-task">核查 AbortController 旧请求丢弃顺序</span>
-                      <span class="state-pill done">无竞态残留 · 已自动归档</span>
-                    </li>
-                  </ul>
-                  <div class="helper-summary">
-                    <span>两项检查都已完成。你可以在协作面板的「已归档」中查看完整记录。</span>
-                  </div>
-                </div>
-              </div>
-
-              <div class="mock-body" data-pane="collab-pane" hidden>
-                <div class="side-collab-header">
-                  <span>协作面板 · 当前工作区 (3)</span>
-                  <span class="mono-tag">按 <kbd>Ctrl+J</kbd> 查看下一项</span>
-                </div>
-                <div class="collab-item urgent">
-                  <div class="collab-row">
-                    <span class="state-pill warn">待审批 · 优先置顶</span>
-                    <span class="agent-pill">Codex</span>
-                  </div>
-                  <p>请求执行 <code>npx vitest run src/hooks/useSearch.test.ts</code></p>
-                  <span class="collab-hint">打开协作会话查看详情，确认或拒绝这次操作。</span>
-                </div>
-                <div class="collab-item">
-                  <div class="collab-row">
-                    <span class="state-pill run">生成中</span>
-                    <span class="agent-pill">CodeBuddy</span>
-                  </div>
-                  <p>检索跨模块调用点并核对列表空状态回退…</p>
-                </div>
-                <div class="collab-item muted">
-                  <div class="collab-row">
-                    <span class="state-pill done">已归档回执</span>
-                    <span class="agent-pill">OpenCode</span>
-                  </div>
-                  <p>竞态复核已完成并回传父会话，点击「恢复」可转为普通会话继续追问。</p>
-                </div>
-              </div>
-
-              <div class="mock-foot">
-                <span>支持单任务 <code>--notify</code> 与多任务 <code>--batch</code> / <code>batch-close</code></span>
-                <span>结果自动回到发起会话</span>
-              </div>
-            </div>
+      <div class="bento-grid">
+        <article class="bento-card span-7">
+          <div class="bento-top">
+            <span class="bento-kicker"><svg aria-hidden="true"><use href="#network"/></svg>异步派发与收批回传</span>
+            <kbd>Ctrl+4</kbd>
           </div>
+          <h3>主会话派单后立即脱手，多路结果到齐再汇总</h3>
+          <p>通过 <code>--notify</code> 或同名 <code>--batch</code> 将实现、边界排查与测试任务分发给不同智能体。协助会话在后台并行执行、完成后自动归档落盘；仅当遇到工具权限审批或追问表单时，才在右侧协作面板置顶提请你介入。</p>
+          <dl class="spec-row">
+            <div><dt>派发模式</dt><dd>单路回传或按批次收敛汇总</dd></div>
+            <div><dt>权限边界</dt><dd>审批与追问集中置顶，后台不静默越权</dd></div>
+            <div><dt>结果归档</dt><dd>自动落盘至本地记录，不污染主标签栏</dd></div>
+          </dl>
+        </article>
 
-          <!-- 工作流 2：多模型群聊与会诊 -->
-          <div role="tabpanel" id="wf-panel-1" aria-labelledby="wf-tab-1" class="wf-panel" hidden>
-            <div class="mock-window">
-              <div class="mock-bar">
-                <div class="mock-crumbs">
-                  <span class="badge-violet">群聊 · 搜索架构组</span>
-                  <span>主持人：架构主持 (Antigravity)</span>
-                </div>
-                <div class="sub-switch" role="group" aria-label="切换群聊发言路由">
-                  <button type="button" data-groupmode="discuss" aria-pressed="true">@讨论 顺序圆桌</button>
-                  <button type="button" data-groupmode="all" aria-pressed="false">@全体 并行盲审</button>
-                  <button type="button" data-groupmode="me" aria-pressed="false">@我 关键拍板</button>
-                </div>
-              </div>
-
-              <div class="mock-body" data-group="discuss">
-                <div class="chat-bubble user-msg"><span class="mention">@讨论</span> 本地缓存索引该放在内存 Map 还是 IndexedDB？比较冷启动与大列表表现。</div>
-                <div class="group-reply">
-                  <div class="reply-meta"><span class="agent-pill">小甲 · Codex</span><span>第 1 顺位发言</span></div>
-                  <p>建议先在内存中建前缀索引。输入时可以直接匹配，省去反复读盘。</p>
-                </div>
-                <div class="group-reply">
-                  <div class="reply-meta"><span class="agent-pill">小乙 · OpenCode</span><span>读取前序回复后补充</span></div>
-                  <p>还要考虑离线重开。我建议空闲时把索引保存到本地，下次启动时复用。</p>
-                </div>
-                <div class="group-reply host">
-                  <div class="reply-meta"><span class="badge-violet">主持人自动汇总</span><span>全员发言完毕后收尾</span></div>
-                  <p>结论一致：采用内存前缀索引保障即时响应，后台按工作区增量写入本地缓存。是否按此改动？</p>
-                </div>
-              </div>
-
-              <div class="mock-body" data-group="all" hidden>
-                <div class="chat-bubble user-msg"><span class="mention">@全体</span> 独立审查这次状态机迁移，不要看彼此结论，各自列出最高危的边界条件。</div>
-                <div class="parallel-grid">
-                  <div class="group-reply">
-                    <div class="reply-meta"><span class="agent-pill">Codex</span><span>并行队列 · 独立上下文</span></div>
-                    <p>指出轮次切换瞬间的过期插话需校验 <code>active_turn_id</code>，防止误入下一轮。</p>
-                  </div>
-                  <div class="group-reply">
-                    <div class="reply-meta"><span class="agent-pill">CodeBuddy</span><span>并行队列 · 独立上下文</span></div>
-                    <p>指出断线重连回放历史时，已结算的旧审批不应再次弹窗打断当前操作。</p>
-                  </div>
-                </div>
-                <p class="inline-note">配合内置技能 <code>yi-committee</code>（双智能体独立根因会诊）与 <code>yi-advisor</code>（异构模型第二意见），交叉检验盲区。</p>
-              </div>
-
-              <div class="mock-body" data-group="me" hidden>
-                <div class="group-reply">
-                  <div class="reply-meta"><span class="agent-pill">小甲 · Codex</span><span>群内接力点名 → <code>@小乙</code></span></div>
-                  <p><span class="mention">@小乙</span> 我已补齐接口契约，请核对一下索引何时刷新。</p>
-                </div>
-                <div class="group-reply highlight-me">
-                  <div class="reply-meta"><span class="state-pill warn">左栏亮起 @我 未读提醒</span><span>小乙 · OpenCode</span></div>
-                  <p><span class="mention-me">@我</span> 工作区切换时，是立即重建索引，还是等用户第一次搜索再建？</p>
-                </div>
-                <p class="inline-note">群成员用昵称点名交接。需要你做决定时，用 <code>@我</code> 提醒你。</p>
-              </div>
-
-              <div class="mock-foot">
-                <span>每位群成员共享工作区目录、拥有独立模型上下文与专属 Bot 记忆</span>
-                <span>点击成员昵称可钻取工具调用与审批细节</span>
-              </div>
-            </div>
+        <article class="bento-card span-5">
+          <div class="bento-top">
+            <span class="bento-kicker"><svg aria-hidden="true"><use href="#users"/></svg>异构多模型群聊会诊</span>
+            <kbd>@讨论 / @全体</kbd>
           </div>
+          <h3>让不同底座模型互相挑刺，而非一言堂</h3>
+          <p>群成员共享同一工作区目录，各自保有独立模型上下文与专属 Bot 记忆。内置 <code>yi-committee</code> 双模型盲审与 <code>yi-advisor</code> 独立顾问技能。</p>
+          <ul class="route-list">
+            <li><code>@讨论</code><span>按顺位依次发言，后序模型基于前序论点补充反例，最后由主持人收敛方案。</span></li>
+            <li><code>@全体</code><span>隔离彼此输出并行盲审同一改动，交叉暴露单模型思维盲区。</span></li>
+            <li><code>@我</code><span>成员间可互相点名接力；仅在需要人类拍板时亮起提醒。</span></li>
+          </ul>
+        </article>
 
-          <!-- 工作流 3：搜索、分叉与消息插话 -->
-          <div role="tabpanel" id="wf-panel-2" aria-labelledby="wf-tab-2" class="wf-panel" hidden>
-            <div class="mock-window">
-              <div class="mock-bar">
-                <div class="mock-crumbs">
-                  <span class="badge-violet">会话控制</span>
-                  <span>搜索优化</span>
-                </div>
-                <div class="sub-switch" role="group" aria-label="切换会话控制能力">
-                  <button type="button" data-chatctrl="steer" aria-pressed="true">队列与实时插话</button>
-                  <button type="button" data-chatctrl="fork" aria-pressed="false">从回复分叉</button>
-                  <button type="button" data-chatctrl="ref" aria-pressed="false">搜索与 13 类 @ 引用</button>
-                </div>
-              </div>
-
-              <div class="mock-body" data-ctrl="steer">
-                <div class="stream-box">
-                  <div class="reply-meta"><span class="state-pill run">正在生成回复…</span><span>Codex · 第 2 步工具调用</span></div>
-                  <p>正在重构 <code>useSearch.ts</code> 的请求调度与参数序列化逻辑…</p>
-                </div>
-                <div class="queue-card">
-                  <div class="queue-head">
-                    <strong>待发队列 (2)</strong>
-                    <span class="mono-tag">支持插话时按 <kbd>Ctrl+Enter</kbd> 补充要求</span>
-                  </div>
-                  <div class="queue-item steered">
-                    <span>1 · 顺便确保空字符串直接清空结果，不发请求</span>
-                    <span class="state-pill done">已插入当前轮 (steered)</span>
-                  </div>
-                  <div class="queue-item">
-                    <span>2 · 改完后跑一遍 vitest 并更新快照</span>
-                    <span class="queue-actions-tag">移到队首 · 取回编辑 · 移除</span>
-                  </div>
-                </div>
-              </div>
-
-              <div class="mock-body" data-ctrl="fork" hidden>
-                <div class="chat-bubble">方案 A（增量补丁）已完成评估。若你想尝试方案 B（状态机重写），可直接从本条回复分叉。</div>
-                <div class="fork-banner">
-                  <svg aria-hidden="true"><use href="#branch"/></svg>
-                  <div>
-                    <strong>已从「搜索优化」分叉 → 搜索优化 · 分叉</strong>
-                    <p>新会话可以带上分叉点之前的对话，也可以移除上下文再发送。</p>
-                  </div>
-                </div>
-                <p class="inline-note">切回原会话，仍然可以沿着方案 A 继续。</p>
-              </div>
-
-              <div class="mock-body" data-ctrl="ref" hidden>
-                <div class="search-demo-bar">
-                  <svg aria-hidden="true"><use href="#search-icon"/></svg>
-                  <span><code>Ctrl+K</code> 跨项目检索工作区与归档会话 · <code>Ctrl+F</code> 会话内上下定位匹配片段（含离线缓存）</span>
-                </div>
-                <div class="ref-cloud" aria-label="13 类 @ 结构化引用示例">
-                  <span class="ref-token">@会话:复核</span>
-                  <span class="ref-token">@智能体:Codex</span>
-                  <span class="ref-token">@模型:claude-opus</span>
-                  <span class="ref-token">@Bot:代码审查员</span>
-                  <span class="ref-token">@群聊:搜索架构组</span>
-                  <span class="ref-token">@项目:atlas-web</span>
-                  <span class="ref-token">@工作区:搜索优化</span>
-                  <span class="ref-token">@文件:useSearch.ts</span>
-                  <span class="ref-token">@Git:feat/search</span>
-                  <span class="ref-token">@消息:防抖阈值</span>
-                  <span class="ref-token">@记忆:工程规范</span>
-                  <span class="ref-token">@计划:重构步骤</span>
-                  <span class="ref-token">@技能:yi-handoff</span>
-                </div>
-                <p class="inline-note">输入 <code>@</code> 选择要引用的内容，发送时会带上文件路径、会话编号或消息摘录。</p>
-              </div>
-
-              <div class="mock-foot">
-                <span>待发队列与输入草稿按会话持久化落盘，断线或关窗重开不丢失</span>
-                <span>支持多文件与长图自动缩放内嵌附件</span>
-              </div>
-            </div>
+        <article class="bento-card span-4">
+          <div class="bento-top">
+            <span class="bento-kicker"><svg aria-hidden="true"><use href="#branch"/></svg>工作树隔离与事务级提交</span>
+            <kbd>Ctrl+2</kbd>
           </div>
-
-          <!-- 工作流 4：Git 工作树、浏览器标注与审查 -->
-          <div role="tabpanel" id="wf-panel-3" aria-labelledby="wf-tab-3" class="wf-panel" hidden>
-            <div class="mock-window">
-              <div class="mock-bar">
-                <div class="mock-crumbs">
-                  <span class="badge-violet">worktree · feat/search</span>
-                  <span>独立工作树 · feat/search</span>
-                </div>
-                <div class="sub-switch" role="group" aria-label="切换审查与浏览器面板">
-                  <button type="button" data-gitview="review" aria-pressed="true">Ctrl+2 审查与提交</button>
-                  <button type="button" data-gitview="browser" aria-pressed="false">Ctrl+Shift+X 网页标注</button>
-                </div>
-              </div>
-
-              <div class="mock-body" data-git="review">
-                <div class="diff-split">
-                  <div class="diff-files">
-                    <div class="diff-group-label">已暂存 (2) · 将进入本次提交</div>
-                    <div class="diff-file-row"><span>src/hooks/useSearch.ts</span><span class="diff-stat">+18 -3</span></div>
-                    <div class="diff-file-row"><span>tests/search.test.ts</span><span class="diff-stat">+29 -0</span></div>
-                    <div class="diff-group-label">未暂存 (1) · 保留在磁盘继续编辑</div>
-                    <div class="diff-file-row"><span>src/hooks/useSearch.ts</span><span class="diff-stat">+4 -1</span></div>
-                  </div>
-                  <div class="commit-box">
-                    <div class="commit-head">
-                      <span>提交说明</span>
-                      <span class="badge-violet"><svg aria-hidden="true"><use href="#spark"/></svg>AI 生成</span>
-                    </div>
-                    <code>feat(search): 添加输入防抖、空查询快速还原与卸载清理</code>
-                    <div class="tx-guard">
-                      <svg aria-hidden="true"><use href="#shield"/></svg>
-                      <span>提交时会再次核对分支和暂存内容，避免误交其他终端刚刚暂存的改动。</span>
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              <div class="mock-body" data-git="browser" hidden>
-                <div class="browser-mock">
-                  <div class="browser-url">
-                    <span class="dot-group" aria-hidden="true"><i></i><i></i><i></i></span>
-                    <code>http://localhost:5173/projects</code>
-                    <span class="mono-tag">吸附 V · 框选 R · 涂鸦 D · 擦除 E</span>
-                  </div>
-                  <div class="browser-canvas">
-                    <div class="annot-target">
-                      <span class="annot-tag">已吸附 &lt;SearchInput /&gt; · 间距偏窄 6px</span>
-                      <p>在 Windows 内置浏览器中按 <kbd>Ctrl+Shift+X</kbd>，圈出要调整的区域，把标注和截图带回会话。</p>
-                    </div>
-                  </div>
-                </div>
-                <p class="inline-note">在右侧面板运行终端、预览文件，或放大查看会话中的 Mermaid 图和图片。</p>
-              </div>
-
-              <div class="mock-foot">
-                <span>支持一键在 VS Code、Cursor、Zed、Windsurf、IntelliJ 或 PyCharm 中打开当前工作树</span>
-                <span>分支已合并且干净时精准提示可清理</span>
-              </div>
-            </div>
+          <h3>多需求零冲突并行，防串改提交校验</h3>
+          <p>每个工作区可绑定独立 Git Worktree，记住各自的终端进程、审查焦点与提交草稿。同一文件支持同时对比<strong>已暂存</strong>与<strong>未暂存</strong>两份差异。</p>
+          <div class="mini-guard">
+            <svg aria-hidden="true"><use href="#shield"/></svg>
+            <span>通过 Git <code>reference-transaction</code> 钩子在锁引用瞬间复核暂存树哈希，杜绝其他终端并发暂存导致误提交。</span>
           </div>
-        </div>
+        </article>
+
+        <article class="bento-card span-4">
+          <div class="bento-top">
+            <span class="bento-kicker"><svg aria-hidden="true"><use href="#at"/></svg>结构化上下文与队列插话</span>
+            <kbd>Ctrl+Enter</kbd>
+          </div>
+          <h3>13 类精准引用，生成中途随时修正航向</h3>
+          <p>键入 <code>@</code> 直接挂载文件、Git 分支、跨项目会话、历史消息片段、记忆或计划。智能体执行期间新消息持久化入队，支持核对当前轮次后安全<strong>插入当前轮</strong>，或从任意回复一键分叉新方案。</p>
+          <div class="token-strip" aria-hidden="true">
+            <span>@文件</span><span>@Git</span><span>@会话</span><span>@模型</span><span>@群聊</span><span>@记忆</span><span>@消息</span><span>@技能</span>
+          </div>
+        </article>
+
+        <article class="bento-card span-4">
+          <div class="bento-top">
+            <span class="bento-kicker"><svg aria-hidden="true"><use href="#globe"/></svg>页内吸附标注与原生终端</span>
+            <kbd>Ctrl+3 / 5</kbd>
+          </div>
+          <h3>视觉偏差框选直达会话，Ghostty 驱动终端</h3>
+          <p>内置 WebView2 浏览器支持按 <kbd>Ctrl+Shift+X</kbd> 吸附 DOM 节点、框选或涂鸦，连同截图与元素信息一键带回输入框。侧栏终端采用 Windows ConPTY 与静态链接 Ghostty VT 渲染核心，切走标签仍持续运行。</p>
+          <div class="ide-strip" aria-label="支持一键在主流编辑器打开当前工作树">
+            <span>一键跳转编辑器：</span>
+            <svg aria-hidden="true" title="VS Code"><use href="#ide-vscode"/></svg>
+            <svg aria-hidden="true" title="Cursor"><use href="#ide-cursor"/></svg>
+            <svg aria-hidden="true" title="Zed"><use href="#ide-zed"/></svg>
+          </div>
+        </article>
       </div>
     </section>
 
-    <section class="wrap section" id="insights" aria-labelledby="insights-title">
-      <div class="section-head">
-        <span class="eyebrow">Ctrl+6 · AI 可维护性</span>
-        <h2 id="insights-title">改一处代码，还要检查哪里？</h2>
-        <p>切换下方示例的四个维度，点选文件，查看大函数、经常一起改动的文件、容易混淆的代码片段和相关测试。工作台里可以从这里跳到源码，或把诊断带进会话。<button type="button" id="open-quality-shot" class="text-link" aria-haspopup="dialog">查看实机扫描大图 ↗</button></p>
-      </div>
-
-      <div class="insights-metric-bar" role="group" aria-label="选择热力图着色维度">
-        <button type="button" class="metric-btn" data-metric="difficulty" aria-pressed="true">
-          <strong>综合接手难度</strong><span>四维加权评分</span>
-        </button>
-        <button type="button" class="metric-btn" data-metric="window" aria-pressed="false">
-          <strong>A · 编辑窗口</strong><span>40% · 单函数 Token 局部性</span>
-        </button>
-        <button type="button" class="metric-btn" data-metric="coupling" aria-pressed="false">
-          <strong>B · 修改联动</strong><span>25% · 90 天 Git 共变与扇入</span>
-        </button>
-        <button type="button" class="metric-btn" data-metric="patch" aria-pressed="false">
-          <strong>C · 补丁歧义</strong><span>20% · 重复块与同文件锚点</span>
-        </button>
-        <button type="button" class="metric-btn" data-metric="verify" aria-pressed="false">
-          <strong>D · 验证入口</strong><span>15% · 直接与关联测试追踪</span>
-        </button>
-      </div>
-
-      <div class="insights-board">
-        <div class="treemap-panel">
-          <div class="kpi-strip" aria-label="示例工程体检概览">
-            <div><span>阅读总量</span><strong>148.6k T</strong><small>64 文件 · 可用度 92%</small></div>
-            <div><span>高难度文件</span><strong class="tone-high-fg">3</strong><small>占 28% Token</small></div>
-            <div><span>超大窗口</span><strong class="tone-mid-fg">4</strong><small>&gt;3k T 生产函数</small></div>
-            <div><span>验证待补</span><strong class="tone-mid-fg">5</strong><small>缺直接验证函数</small></div>
-          </div>
-
-          <div class="treemap-grid" role="group" aria-label="按 Token 面积等比例缩放的代码模块热力图（点击查看右侧 AI 接手体检卡）">
-            <button type="button" class="tile tile-a" data-file="router" data-tone="high" aria-pressed="true">
-              <span class="tile-name">turn_router.rs</span>
-              <span class="tile-meta">18.4k T · <em data-tile-val="router">难度 78</em></span>
-            </button>
-            <button type="button" class="tile tile-b" data-file="sync" data-tone="mid" aria-pressed="false">
-              <span class="tile-name">worktree_sync.rs</span>
-              <span class="tile-meta">14.2k T · <em data-tile-val="sync">难度 64</em></span>
-            </button>
-            <button type="button" class="tile tile-c" data-file="canvas" data-tone="mid" aria-pressed="false">
-              <span class="tile-name">diff_canvas.rs</span>
-              <span class="tile-meta">12.6k T · <em data-tile-val="canvas">难度 52</em></span>
-            </button>
-            <button type="button" class="tile tile-d" data-file="indexer" data-tone="low" aria-pressed="false">
-              <span class="tile-name">indexer.rs</span>
-              <span class="tile-meta">9.8k T · <em data-tile-val="indexer">难度 21</em></span>
-            </button>
-            <button type="button" class="tile tile-e" data-file="wal" data-tone="mid" aria-pressed="false">
-              <span class="tile-name">queue_wal.rs</span>
-              <span class="tile-meta">8.4k T · <em data-tile-val="wal">难度 46</em></span>
-            </button>
-            <button type="button" class="tile tile-f" data-file="guard" data-tone="na" aria-pressed="false">
-              <span class="tile-name">legacy_schema.sql</span>
-              <span class="tile-meta">6.1k T · <em data-tile-val="guard">历史不足</em></span>
-            </button>
-          </div>
-
-          <div class="treemap-legend">
-            <span><i class="swatch low"></i>易接手 (0–29)</span>
-            <span><i class="swatch mid"></i>需关注 (30–59)</span>
-            <span><i class="swatch high"></i>高难度 (60+)</span>
-            <span><i class="swatch na"></i>样本不足 / 不伪造绿灯</span>
-          </div>
-        </div>
-
-        <aside class="diagnosis-card" aria-live="polite" aria-labelledby="diag-file-path">
-          <div class="diag-header">
-            <div>
-              <h3 id="diag-file-path">src/session/turn_router.rs</h3>
-              <p id="diag-file-sub">全文 18.4k T · 7 切片 · 最大窗口 3.8k T · 证据可用度 95%</p>
-            </div>
-            <span id="diag-score-badge" class="score-badge" data-tone="high">难度 78 · 较难接手</span>
-          </div>
-
-          <div id="diag-tags" class="diag-tags">
-            <span class="etag high">超大编辑窗口 · 3.8k T</span>
-            <span class="etag high">跨层历史联动 · 7/9 次</span>
-            <span class="etag mid">缺直接验证入口</span>
-          </div>
-
-          <div class="diag-block">
-            <span class="diag-label">最大局部编辑窗口（工作台内点击直达源码行）</span>
-            <ul id="diag-fns" class="diag-list">
-              <li><code>reconcile_turn_queue() <small>L142</small></code><span>3.8k T · <em class="v-warn">邻近测试</em></span></li>
-              <li><code>dispatch_steer_request() <small>L418</small></code><span>1.9k T · <em class="v-ok">直接验证</em></span></li>
-            </ul>
-          </div>
-
-          <div class="diag-block">
-            <span class="diag-label">历史修改联动 &amp; 补丁定位提示</span>
-            <p id="diag-coupling" class="diag-text">[跨层联动] <code>src/store/queue_wal.rs</code> — 近 90 天共变 7/9 次 (78% · Lift 4.2)，修改前请核实持久化回执字段同步变更。</p>
-          </div>
-
-          <div class="diag-block">
-            <span class="diag-label">验证入口可发现性</span>
-            <p id="diag-verify" class="diag-text">关联测试：<code>tests/turn_replay.rs</code>（缺少针对 <code>reconcile_turn_queue</code> 的符号级直接单测）。</p>
-          </div>
-
-          <div class="diag-actions">
-            <button type="button" id="toggle-payload" class="payload-btn" aria-expanded="false" aria-controls="diag-payload">
-              <svg aria-hidden="true"><use href="#spark"/></svg>
-              <span>查看带入会话的诊断示例</span>
-            </button>
-          </div>
-          <pre id="diag-payload" class="diag-payload" hidden></pre>
-        </aside>
-      </div>
-    </section>
-
+    <!-- 独立引擎、CLI/MCP 协议、移动端接力与定时巡检 (#continuity) -->
     <section class="wrap section" id="continuity" aria-labelledby="continuity-title">
       <div class="section-head">
-        <span class="eyebrow">独立引擎 · 自动化 · 移动接力</span>
-        <h2 id="continuity-title">换个窗口，接着刚才的工作</h2>
-        <p>桌面和命令行连接同一个会话引擎。离开电脑前，还可以用手机扫码配对。</p>
+        <span class="eyebrow">独立引擎 · CLI / MCP · 跨端同步</span>
+        <h2 id="continuity-title">界面随时关，后台引擎与多端订阅不断线</h2>
+        <p>会话状态机、待发队列与调度器沉淀在零 GUI 依赖的 <code>yi-engine</code> 独立进程中。关闭桌面窗口后正在执行的轮次照常推进；无论通过桌面端、PowerShell 脚本、MCP 工具还是手机扫码接入，读写的都是同一份实时状态源。</p>
       </div>
 
       <div class="engine-showcase">
         <div class="engine-copy">
-          <div class="pill-tag"><svg aria-hidden="true"><use href="#terminal"/></svg>yi-engine 独立宿主</div>
-          <h3>关掉窗口，当前任务继续运行</h3>
-          <p>重新打开工作台，就能看到关窗期间的回复、工具调用和待审批操作。需要在后台持续处理队列、群聊和定时任务时，可用 <code>yi serve</code> 运行独立引擎。</p>
+          <div class="pill-tag"><svg aria-hidden="true"><use href="#terminal"/></svg>yi-engine · 零渲染依赖宿主</div>
+          <h3>用命令行与结构化 JSON 驱动一切工作台能力</h3>
+          <p>桌面端启动时平滑接管同一数据目录的后台宿主；也可直接运行 <code>yi serve</code> 作为无窗口常驻守护进程，对外提供完整的会话控制、群聊编排与 Cron 调度接口。</p>
           <ul class="clean-checks">
-            <li><svg aria-hidden="true"><use href="#check"/></svg><span>运行 <code>yi-code --connect</code>，在独立窗口接回会话。</span></li>
-            <li><svg aria-hidden="true"><use href="#check"/></svg><span>用 <code>yi session watch</code> 订阅 JSON 消息，接入自己的前端。</span></li>
-            <li><svg aria-hidden="true"><use href="#check"/></svg><span>为每个 Bot 选择技能和 MCP 工具，分别负责审查、测试或任务调度。</span></li>
+            <li><svg aria-hidden="true"><use href="#check"/></svg><span><code>yi-code --connect</code> 或右键「在独立窗口查看」，多窗口同屏盯防关键任务。</span></li>
+            <li><svg aria-hidden="true"><use href="#check"/></svg><span><code>yi session watch &lt;ID&gt; --json</code> 按 50ms 合并推送 NDJSON 状态快照，便于接入自定义脚本。</span></li>
+            <li><svg aria-hidden="true"><use href="#check"/></svg><span>按 Bot 角色精细分配工作台工具组、自定义 <code>SKILL.md</code> 技能包与 stdio / HTTP MCP 服务。</span></li>
           </ul>
         </div>
 
         <div class="code-workbench">
-          <div class="code-tabs" role="group" aria-label="切换命令行与协议示例">
-            <button type="button" data-snippet="batch" aria-pressed="true">批量派发</button>
-            <button type="button" data-snippet="headless" aria-pressed="false">启动引擎</button>
-            <button type="button" data-snippet="skill" aria-pressed="false">定时巡检</button>
+          <div class="code-tabs" role="group" aria-label="切换命令行与自动化协议示例">
+            <button type="button" data-snippet="batch" aria-pressed="true">并行批次派发</button>
+            <button type="button" data-snippet="headless" aria-pressed="false">无窗口引擎与订阅</button>
+            <button type="button" data-snippet="schedule" aria-pressed="false">Cron 定时巡检</button>
+            <button type="button" data-snippet="mcp" aria-pressed="false">MCP 与技能装配</button>
           </div>
           <div class="code-box">
             <button type="button" id="copy-snippet" class="copy-btn" aria-label="复制当前示例命令">
               <svg aria-hidden="true"><use href="#copy"/></svg>
               <span id="copy-label">复制</span>
             </button>
-            <pre><code id="snippet-code"># 在 yi-code 托管会话中用 PowerShell 运行
+            <pre><code id="snippet-code"># 在托管会话或自动化脚本中并行派发多智能体批次
 $ws = $env:YI_CODE_WORKSPACE_ID
-yi session new $ws --agent codex --text '检查搜索逻辑' --batch review --json
-yi session new $ws --agent opencode --text '复核测试用例' --batch review --json
-yi session batch-close review --json</code></pre>
+yi session new $ws --agent codex --text '改造 50ms 快照合并' --batch ipc --json
+yi session new $ws --agent opencode --text '核查重连帧头边界' --batch ipc --json
+yi session new $ws --agent codebuddy --text '运行并发浸泡压测' --batch ipc --json
+yi session batch-close ipc --json</code></pre>
           </div>
         </div>
       </div>
@@ -637,109 +291,110 @@ yi session batch-close review --json</code></pre>
           <div class="surface-head">
             <span class="surface-icon"><svg aria-hidden="true"><use href="#phone"/></svg></span>
             <div>
-              <h3>在手机上继续对话</h3>
-              <span class="surface-meta">Android · iOS · 鸿蒙 · HTTPS 网页端</span>
+              <h3>手机扫码配对，离席也能掌控进度</h3>
+              <span class="surface-meta">手机网页版 · 端到端加密</span>
             </div>
           </div>
-          <div class="mobile-preview">
-            <div>
-              <p>在 Windows 工作台配置好网关后，打开「设置 → 移动端」，选择授权范围，扫码配对。</p>
-              <p>手机上可以新建会话、切换模型、追问进度，也能把排队的消息移到最前面。</p>
-              <p>遇到审批或提问，点「在电脑打开」，回到对应会话确认或填写。</p>
-            </div>
-            <img src="./mobile.webp" width="780" height="1420" loading="lazy"
-                 alt="手机上的实时搜索会话，接着电脑上的讨论追问清空输入后的行为">
-          </div>
+          <p>在主机的「设置 → 多机同步」共享本机，生成 120 秒有效的一次性二维码。用手机相机扫码打开 <a href="https://mobile.yicode.dev">mobile.yicode.dev</a>，通过中继与在线主机建立端到端加密连接。自托管时扫码打开对应域名的同源网页。</p>
+          <ul class="clean-checks compact-list">
+            <li><svg aria-hidden="true"><use href="#check"/></svg><span>主机可将手机设为有限操作或只读，也可限制到一个工作区。</span></li>
+            <li><svg aria-hidden="true"><use href="#check"/></svg><span>有限操作权限可用于新建会话、发送消息或调整待发队列，审批在电脑上处理。</span></li>
+          </ul>
         </article>
 
         <article class="surface-card">
           <div class="surface-head">
             <span class="surface-icon"><svg aria-hidden="true"><use href="#clock"/></svg></span>
             <div>
-              <h3>让例行检查按时执行</h3>
-              <span class="surface-meta">定时任务与长期记忆</span>
+              <h3>无人值守定时巡检与三层持久记忆</h3>
+              <span class="surface-meta">5 类触发周期 · 独立边栏隔离 · 200 行确定性注入</span>
             </div>
           </div>
-          <p>让审查 Bot 每个工作日早上汇总昨天的提交，把需要补测试的文件发到群聊。也可以设定单次、固定间隔、每天、每周或 Cron 计划。</p>
+          <p>支持单次、固定间隔、每日、每周及标准 5 字段 Cron 表达式。定时触发的会话归拢在独立时钟边栏，不污染日常开发标签；默认跳过休眠期间的积压槽位，防止唤醒瞬间并发风暴。</p>
           <div class="memory-tiers">
-            <div><svg aria-hidden="true"><use href="#memory"/></svg><strong>全局记忆</strong><span>跨项目个人偏好与环境约定</span></div>
-            <div><svg aria-hidden="true"><use href="#layers"/></svg><strong>项目记忆</strong><span>同项目多工作区共享架构规范</span></div>
-            <div><svg aria-hidden="true"><use href="#spark"/></svg><strong>Bot 专属记忆</strong><span>保留该角色的工作习惯</span></div>
+            <div><svg aria-hidden="true"><use href="#memory"/></svg><strong>全局记忆</strong><span>跨项目个人工程偏好与环境契约</span></div>
+            <div><svg aria-hidden="true"><use href="#layers"/></svg><strong>项目记忆</strong><span>同仓库多工作树共享架构与规范</span></div>
+            <div><svg aria-hidden="true"><use href="#bot"/></svg><strong>Bot 专属记忆</strong><span>沉淀审查员或测试员的跨群经验</span></div>
           </div>
-          <p class="tier-note">新会话会带上相关记忆。每份最多 200 行，可在工作台中查看和修改。</p>
         </article>
       </div>
     </section>
 
+    <!-- 快速上手 & 快捷键 (#start) -->
     <section class="wrap section split" id="start" aria-labelledby="start-title">
       <div class="start-aside">
-        <span class="eyebrow">上手指南</span>
-        <h2 id="start-title">快速上手</h2>
-        <p>免管理员权限安装到本机用户目录，沿用各智能体官方登录态与权限体系。</p>
+        <span class="eyebrow">上手与操控</span>
+        <h2 id="start-title">三分钟接入现有本地开发流</h2>
+        <p>安装过程无需管理员提权，不改动系统全局环境，直接复用本机已配置好的 Git 与各智能体官方 CLI。</p>
 
-        <div class="keymap" aria-label="高频快捷键速查">
-          <h3>常用快捷键</h3>
+        <div class="keymap" aria-label="高频键盘快捷键速查">
+          <h3>键盘优先操控速查</h3>
           <dl>
-            <div><dt><kbd>Ctrl+K</kbd> / <kbd>Ctrl+F</kbd></dt><dd>侧栏全局搜索 / 当前会话内检索</dd></div>
-            <div><dt><kbd>Ctrl+Enter</kbd></dt><dd>在支持插话时补充要求</dd></div>
-            <div><dt><kbd>Ctrl+1</kbd> … <kbd>Ctrl+6</kbd></dt><dd>文件 / 审查 / 终端 / 协作 / 浏览器 / 质量</dd></div>
-            <div><dt><kbd>Ctrl+Shift+X</kbd></dt><dd>内置浏览器页内实时吸附与框选标注</dd></div>
-            <div><dt><kbd>Ctrl+J</kbd> / <kbd>F6</kbd></dt><dd>跳至下一待处理会话 / 聚焦终端</dd></div>
+            <div><dt><kbd>Ctrl+K</kbd> / <kbd>Ctrl+F</kbd></dt><dd>跨项目检索工作区与归档 / 会话内全文定位</dd></div>
+            <div><dt><kbd>Ctrl+1</kbd> … <kbd>Ctrl+5</kbd></dt><dd>文件 / 审查 / 终端 / 协作 / 内置浏览器</dd></div>
+            <div><dt><kbd>Ctrl+Enter</kbd></dt><dd>在智能体生成中途安全插入补充指令</dd></div>
+            <div><dt><kbd>Ctrl+Shift+X</kbd></dt><dd>内置浏览器开启 DOM 元素吸附与框选标注</dd></div>
+            <div><dt><kbd>Ctrl+J</kbd> / <kbd>F6</kbd></dt><dd>跳至下一待审批或未读会话 / 聚焦侧栏终端</dd></div>
           </dl>
         </div>
       </div>
 
       <div class="accordion">
         <details open>
-          <summary>安装 Windows 版</summary>
-          <p>支持 Windows 10 1809 及更高版本 x64 系统。运行安装包无需管理员权限，默认安装至用户目录并可选配命令行集成，完成后在任意终端均可直接执行 <code>yi</code> 命令。</p>
+          <summary>1. 安装客户端与命令行工具</summary>
+          <p>Windows 版支持 Windows 10 (1809+) 与 Windows 11 x64，默认安装至 <code>%LOCALAPPDATA%\Programs\yi-code</code> 并自动注册 <code>yi</code> 命令行工具。macOS Intel 预览版支持 macOS 14 及更高版本，拖入「应用程序」即可启动。</p>
         </details>
         <details>
-          <summary>在 Intel Mac 上使用预览版</summary>
-          <p>需要 macOS 14 或更高版本。打开 DMG 将 yi-code 拖入「应用程序」，按 <kbd>⌘O</kbd> 添加本地项目，创建工作区后按 <kbd>⌘N</kbd> 新建智能体会话，<kbd>⌘2</kbd> 查看 Git 变更，<kbd>⌘3</kbd> 打开终端。</p>
+          <summary>2. 启用本机智能体供应商</summary>
+          <p>打开「设置 → 供应商」检查安装状态并启用所需运行时。Codex、OpenCode 与 CodeBuddy 支持一键安装并沿用官方登录流程；Antigravity 自动校验 Google LLC 官方签名二进制并协商本地 ACP v1 协议。</p>
         </details>
         <details>
-          <summary>配置智能体和模型</summary>
-          <p>在「设置 → 供应商」中启用智能体并完成登录。新建会话时选择模型。可用的思考强度、速度和权限选项取决于当前智能体。</p>
+          <summary>3. 绑定 Git 工作树并行开发</summary>
+          <p>添加本地仓库后，点击项目旁「＋」为每个独立需求创建专属工作树。切换工作区时完整保留各自的终端会话、差异审查焦点与提交草稿；分支合并清理后自动提示回收。</p>
         </details>
         <details>
-          <summary>用独立工作树与群聊推进复杂需求</summary>
-          <p>添加本地 Git 仓库后，可为每项需求创建独立工作树。单会话内可通过 <code>@</code> 引用文件、Git 或其他会话，也可在左栏新建多 Bot 群聊，用 <code>@讨论</code> 或 <code>@全体</code> 组织多模型协同复核。</p>
+          <summary>4. 发起多智能体异步协作与群聊会诊</summary>
+          <p>在对话中直接点名智能体分工（如「让 Codex 改实现、OpenCode 跑边界核查，完成后汇总」），内置协作技能会自动调用批次接口并在 <code>Ctrl+4</code> 面板追踪进度；遇到复杂架构取舍时，可在左栏创建多 Bot 群聊并用 <code>@讨论</code> 或 <code>@全体</code> 组织交叉评审。</p>
         </details>
         <details>
-          <summary>配置定时任务、记忆与技能</summary>
-          <p>在左栏用时钟图标新建定时任务，用记忆面板记录约定。打开 Bot 的「人设与配置」，为不同角色选择技能和 MCP 工具。</p>
+          <summary>5. 装配自定义技能包与 MCP 服务</summary>
+          <p>在「设置 → 技能 / MCP 服务」或通过 <code>yi skill install</code>、<code>yi mcp create</code> 导入团队内部规范与工具服务，支持一键握手测试，并按 Bot 角色开启最小所需权限集。</p>
         </details>
         <details>
-          <summary>切换更新渠道</summary>
-          <p>在软件更新设置中选择稳定版或测试版。客户端会核验更新清单的 Ed25519 签名和安装包的 SHA-256 摘要。</p>
+          <summary>6. 签名校验与平滑自动更新</summary>
+          <p>内置稳定版与测试版双更新渠道。每次更新均先使用编译期内置公钥验证清单的 Ed25519 数字签名，再核对安装包字节数与 SHA-256 摘要；关窗重启更新后自动接回后台进行中的会话。</p>
         </details>
       </div>
     </section>
 
+    <!-- 官方签名发行包下载 (#release) -->
     <section class="wrap section split" id="release" aria-labelledby="release-title">
       <div class="release-aside">
-        <span class="eyebrow">官方发行包</span>
-        <h2 id="release-title">下载与更新</h2>
-        <p>这里提供稳定版安装包。发布后，可展开 SHA-256 查看文件校验值。</p>
+        <span class="eyebrow">官方签名发行版</span>
+        <h2 id="release-title">下载与校验</h2>
+        <p>所有公开发行包均通过工作流构建并由 Ed25519 私钥签名清单。下载后可展开核对 SHA-256 摘要。</p>
+        <div class="trust-badges">
+          <span><svg aria-hidden="true"><use href="#shield"/></svg>Ed25519 清单签名核验</span>
+          <span><svg aria-hidden="true"><use href="#check"/></svg>桌面工作台 + yi 独立引擎双二进制内置</span>
+        </div>
       </div>
 
       <div class="release-cards">
         <article class="release-card">
           <div class="rc-head">
-            <h3>Windows · <span id="version">x64 桌面与引擎</span></h3>
+            <h3>Windows · <span id="version">x64 桌面与独立引擎</span></h3>
             <time id="win-date"></time>
           </div>
-          <p id="notes" class="release-notes" role="status">正在读取发布信息…</p>
+          <p id="notes" class="release-notes" role="status">正在连接更新服务器获取发行清单…</p>
           <div class="rc-actions">
             <a class="primary button" data-download>
               <svg aria-hidden="true"><use href="#windows"/></svg>
               <span class="btn-label">下载 Windows 版</span>
             </a>
-            <span id="size" class="rc-size"></span>
+            <span id="size" class="rc-size">Windows 10 1809+ / 11 x64</span>
           </div>
           <details id="checksum" hidden>
-            <summary>SHA-256 校验摘要</summary>
+            <summary>SHA-256 完整性校验值</summary>
             <div class="hash-row">
               <code id="hash"></code>
               <button type="button" class="hash-copy" data-copy-target="hash">复制</button>
@@ -752,17 +407,17 @@ yi session batch-close review --json</code></pre>
             <h3 class="mac-title">macOS · <span id="mac-version">Intel 预览版</span></h3>
             <time id="mac-date"></time>
           </div>
-          <p id="mac-notes" class="release-notes" role="status">正在读取发布信息…</p>
-          <p class="rc-caveat">需要 macOS 14 或更高版本，采用本地签名，尚未通过 Apple 公证。</p>
+          <p id="mac-notes" class="release-notes" role="status">正在连接更新服务器获取发行清单…</p>
+          <p class="rc-caveat">适用于 macOS 14+ (x86_64)，当前采用本地签名构建，首次打开请在系统设置中放行。</p>
           <div class="rc-actions">
             <a class="ghost-cta button" data-mac>
               <svg aria-hidden="true"><use href="#mac"/></svg>
               <span class="btn-label">下载 Mac 版</span>
             </a>
-            <span id="mac-size" class="rc-size"></span>
+            <span id="mac-size" class="rc-size">macOS 14+ Intel · DMG</span>
           </div>
           <details id="mac-checksum" hidden>
-            <summary>SHA-256 校验摘要</summary>
+            <summary>SHA-256 完整性校验值</summary>
             <div class="hash-row">
               <code id="mac-hash"></code>
               <button type="button" class="hash-copy" data-copy-target="mac-hash">复制</button>
@@ -774,9 +429,24 @@ yi session batch-close review --json</code></pre>
   </main>
 
   <footer class="wrap site-footer">
-    <a class="brand" href="#top"><img src="./logo.svg" width="28" height="28" alt=""><span>yi-code</span></a>
-    <p class="footer-note">本地多智能体开发工作台 · 简体中文 / English</p>
+    <a class="brand" href="#top">
+      <img src="./logo.svg" width="26" height="26" alt="">
+      <span>yi-code</span>
+    </a>
+    <p class="footer-note">本地多智能体开发工作台 · Rust 2024 &amp; GPUI · 简体中文 / English</p>
     <a class="back-top" href="#top">回到顶部 ↑</a>
   </footer>
+
+  <!-- 实机原图放大灯箱 -->
+  <dialog id="lightbox" class="lightbox" aria-label="暗色工作台实机截图原图">
+    <div class="lightbox-bar">
+      <strong id="lightbox-title">01 · 差异审查与提交</strong>
+      <button type="button" id="lightbox-close" class="ctrl-btn" aria-label="关闭大图预览">
+        <svg aria-hidden="true"><use href="#close"/></svg>
+        <span>关闭</span>
+      </button>
+    </div>
+    <img id="lightbox-img" src="./workbench-review.webp" width="1792" height="1151" alt="">
+  </dialog>
 </body>
 </html>

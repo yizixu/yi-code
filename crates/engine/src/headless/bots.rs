@@ -6,6 +6,23 @@ use crate::{
 use serde_json::json;
 
 impl Host {
+    fn sync_bot_extensions(&self, id: Uuid) {
+        for task in self
+            .store
+            .library
+            .sessions()
+            .filter(|task| task.bot_id == Some(id) && task.extensions.is_none())
+        {
+            if let Some(connection) = self
+                .chats
+                .get(&task.slug)
+                .and_then(|chat| chat.core.connection())
+            {
+                connection.set_extensions(self.store.library.session_extensions(&task.slug));
+            }
+        }
+    }
+
     pub(super) fn bot(&mut self, action: cli::Bot, sender: Option<&str>) -> Result<Value> {
         ensure!(
             !matches!(action, cli::Bot::Run { activate: true, .. }),
@@ -28,6 +45,7 @@ impl Host {
                 })?;
                 let previous = library.global_bot(id).cloned();
                 self.store.save_global_bot(bot)?;
+                self.sync_bot_extensions(id);
                 if previous.as_ref() != self.store.library.global_bot(id) {
                     for task in self
                         .store
@@ -42,6 +60,7 @@ impl Host {
             }
             BotCommand::Delete(id) => {
                 self.store.delete_global_bot(id)?;
+                self.sync_bot_extensions(id);
                 MemoryStore::new(&self.dir).delete_scope_files(&MemoryScope::Bot(id));
                 Ok(json!({"applied": true}))
             }

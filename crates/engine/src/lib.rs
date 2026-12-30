@@ -10,6 +10,7 @@ pub mod cli;
 pub mod codex_chat;
 pub mod collaboration;
 pub mod command;
+pub mod extensions;
 pub mod git;
 pub mod group_history;
 pub mod headless;

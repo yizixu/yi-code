@@ -68,6 +68,7 @@ pub fn prepare_bot(
             effort,
             fast,
             skills,
+            mcp_servers,
             tools,
             text,
             ..
@@ -89,16 +90,15 @@ pub fn prepare_bot(
                     clap::ValueEnum::from_str(&effort, false).map_err(anyhow::Error::msg)?;
             }
             defaults.fast = fast.or(defaults.fast);
-            if let Some(skills) = skills {
-                let available = crate::skills::list(dir)?;
-                defaults.skills =
-                    bot_selection(&skills, |key| available.iter().any(|s| s.name == key))?;
-            }
-            if let Some(tools) = tools {
-                defaults.tools = bot_selection(&tools, |key| {
-                    crate::skills::TOOL_GROUPS.iter().any(|(id, _)| *id == key)
-                })?;
-            }
+            let linked = session_commands::update_selection(
+                dir,
+                &mut defaults.extensions,
+                skills.as_deref(),
+                mcp_servers.as_deref(),
+                tools.as_deref(),
+            )?;
+            let mut receipt = json!({"bot_id": id, "scope": "global"});
+            session_commands::add_extensions_receipt(&mut receipt, &defaults.extensions, &linked);
             let bot = Bot {
                 id,
                 name,
@@ -106,7 +106,7 @@ pub fn prepare_bot(
                 prompt: text.context(t("Task content is empty", "任务内容为空"))?,
                 defaults,
             };
-            BotCommand::Save(bot, json!({"bot_id": id, "scope": "global"}))
+            BotCommand::Save(bot, receipt)
         }
         B::Delete { id, confirm } => {
             require_terminal_user(sender, t("Deleting a Bot", "删除 Bot"))?;
@@ -172,29 +172,6 @@ pub fn dispatch_bot(
     receipt["scope"] = json!("global");
     receipt["workspace_id"] = json!(workspace);
     Ok((slug, message, receipt))
-}
-
-fn bot_selection(value: &str, known: impl Fn(&str) -> bool) -> Result<Option<Vec<String>>> {
-    match value.trim() {
-        "all" => Ok(None),
-        "none" => Ok(Some(Vec::new())),
-        value => {
-            let mut selected = Vec::new();
-            for key in value.split(',').map(str::trim) {
-                ensure!(
-                    known(key),
-                    crate::tf!(
-                        "Unknown skill or tool group: {key}",
-                        "未知技能或工具组：{key}"
-                    )
-                );
-                if !selected.iter().any(|s| s == key) {
-                    selected.push(key.to_owned());
-                }
-            }
-            Ok(Some(selected))
-        }
-    }
 }
 
 pub fn require_terminal_user(sender: Option<&str>, action: &str) -> Result<()> {

@@ -555,12 +555,7 @@ impl<'a> Activity<'a> {
                         .text_xs()
                         .text_color(color)
                         .when(agent.active, |r| {
-                            r.child(
-                                gpui::component::spinner::Spinner::new()
-                                    .icon(Icon::new(gpui::assets::IconName::LoaderCircle))
-                                    .with_size(px(12.))
-                                    .color(color),
-                            )
+                            r.child(effects::running_icon(px(12.), color))
                         })
                         .child(status_text),
                 )

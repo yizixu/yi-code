@@ -4,6 +4,7 @@ use gpui::{
     base::motion::Easing,
     component::{
         clipboard::Clipboard,
+        menu::ContextMenuExt,
         text::{RangeHighlight, RenderedText, TextView, TextViewState, TextViewStyle},
     },
 };
@@ -1431,6 +1432,7 @@ impl Workspace {
         row_index: usize,
         item_count: usize,
         surface: ChatSurface,
+        transcript_width: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
@@ -1469,6 +1471,7 @@ impl Workspace {
                     timing.as_ref(),
                     chat,
                     search_match,
+                    transcript_width,
                     window,
                     cx,
                 ))
@@ -1880,6 +1883,7 @@ impl Workspace {
         timing: Option<&MessageDetails>,
         chat: &Chat,
         search_match: Option<bool>,
+        transcript_width: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -1959,25 +1963,36 @@ impl Workspace {
                             } else {
                                 ("agent-msg-image", index * 16 + img_idx)
                             };
+                            let build_preview = {
+                                let all_images = all_images.clone();
+                                move || {
+                                    let items = all_images
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(i, render)| {
+                                            let sz = render.size(0);
+                                            ImagePreviewItem::new(
+                                                render.clone(),
+                                                tf!("Image {}", "图片 {}", i + 1),
+                                                Some((u32::from(sz.width), u32::from(sz.height))),
+                                            )
+                                            .with_save_source(ImageSaveSource::Render(
+                                                render.clone(),
+                                            ))
+                                        })
+                                        .collect();
+                                    ImagePreview::new(items, img_idx)
+                                }
+                            };
+                            let open_preview = build_preview.clone();
                             let on_open = cx.listener(move |s, _, w, cx| {
-                                let items = all_images
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(i, render)| {
-                                        let sz = render.size(0);
-                                        ImagePreviewItem::new(
-                                            render.clone(),
-                                            tf!("Image {}", "图片 {}", i + 1),
-                                            Some((u32::from(sz.width), u32::from(sz.height))),
-                                        )
-                                    })
-                                    .collect();
-                                s.click(
-                                    Click::OpenImagePreview(ImagePreview::new(items, img_idx)),
-                                    w,
-                                    cx,
-                                );
+                                s.click(Click::OpenImagePreview(open_preview()), w, cx);
                             });
+                            let menu_ws = cx.weak_entity();
+                            let menu_preview = build_preview;
+                            let menu_save_source = ImageSaveSource::Render(preview.clone());
+                            let menu_title = tf!("Image {}", "图片 {}", img_idx + 1);
+                            let menu_dir = self.view.work_dir.clone();
                             if is_user {
                                 div()
                                     .id(card_id)
@@ -2007,6 +2022,35 @@ impl Workspace {
                                             .rounded(px(10.))
                                             .object_fit(gpui::ObjectFit::Cover),
                                     )
+                                    .context_menu(move |menu, _, _| {
+                                        let ws = menu_ws.clone();
+                                        let open = menu_preview.clone();
+                                        let menu = menu
+                                            .item(
+                                                PopupMenuItem::new(t(
+                                                    "View Full Image",
+                                                    "查看大图",
+                                                ))
+                                                .icon(gpui::assets::IconName::Maximize)
+                                                .on_click(move |_, w, cx| {
+                                                    let _ = ws.update(cx, |s, cx| {
+                                                        s.click(
+                                                            Click::OpenImagePreview(open()),
+                                                            w,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }),
+                                            )
+                                            .separator();
+                                        append_save_menu_items(
+                                            menu,
+                                            menu_save_source.clone(),
+                                            menu_title.clone(),
+                                            menu_dir.clone(),
+                                        )
+                                    })
+                                    .into_any_element()
                             } else {
                                 let sz = preview.size(0);
                                 let logical_w = (u32::from(sz.width).max(1) as f32) / scale_factor;
@@ -2015,31 +2059,62 @@ impl Workspace {
                                 let draw_w = (logical_w * fit).max(1.0);
                                 let draw_h = (logical_h * fit).max(1.0);
                                 div()
-                                    .id(card_id)
+                                    .w(px(draw_w))
                                     .max_w_full()
-                                    .rounded(px(10.))
-                                    .border_1()
-                                    .border_color(surfaces.line)
-                                    .bg(surfaces.card)
-                                    .overflow_hidden()
-                                    .cursor_pointer()
-                                    .hover(|s| s.border_color(cx.theme().ring))
-                                    .tooltip(|w, cx| {
-                                        Tooltip::new(t("Click to view full image", "点击查看大图"))
-                                            .build(w, cx)
-                                    })
-                                    .on_mouse_down(MouseButton::Left, |_, w, cx| {
-                                        gpui::base::TextSelection::end(w, cx);
-                                        cx.stop_propagation();
-                                    })
-                                    .on_click(on_open)
+                                    .aspect_ratio(draw_w / draw_h)
                                     .child(
                                         img(preview.clone())
-                                            .w(px(draw_w))
-                                            .max_w_full()
-                                            .aspect_ratio((draw_w / draw_h).max(0.01))
-                                            .object_fit(gpui::ObjectFit::Contain),
+                                            .id(card_id)
+                                            .size_full()
+                                            .rounded(px(10.))
+                                            .border_1()
+                                            .border_color(surfaces.line)
+                                            .bg(surfaces.card)
+                                            .object_fit(gpui::ObjectFit::Cover)
+                                            .cursor_pointer()
+                                            .hover(|s| s.border_color(cx.theme().ring))
+                                            .tooltip(|w, cx| {
+                                                Tooltip::new(t(
+                                                    "Click to view full image",
+                                                    "点击查看大图",
+                                                ))
+                                                .build(w, cx)
+                                            })
+                                            .on_mouse_down(MouseButton::Left, |_, w, cx| {
+                                                gpui::base::TextSelection::end(w, cx);
+                                                cx.stop_propagation();
+                                            })
+                                            .on_click(on_open),
                                     )
+                                    .context_menu(move |menu, _, _| {
+                                        let ws = menu_ws.clone();
+                                        let open = menu_preview.clone();
+                                        let menu = menu
+                                            .item(
+                                                PopupMenuItem::new(t(
+                                                    "View Full Image",
+                                                    "查看大图",
+                                                ))
+                                                .icon(gpui::assets::IconName::Maximize)
+                                                .on_click(move |_, w, cx| {
+                                                    let _ = ws.update(cx, |s, cx| {
+                                                        s.click(
+                                                            Click::OpenImagePreview(open()),
+                                                            w,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }),
+                                            )
+                                            .separator();
+                                        append_save_menu_items(
+                                            menu,
+                                            menu_save_source.clone(),
+                                            menu_title.clone(),
+                                            menu_dir.clone(),
+                                        )
+                                    })
+                                    .into_any_element()
                             }
                         })),
                 )
@@ -2106,10 +2181,15 @@ impl Workspace {
                         .min_w_0()
                         .child(crate::ui::appearance::markdown_accent(
                             crate::ui::markdown_image::attach_text_view(
-                                message_view(&md_state, streaming, &surfaces, cx)
-                                    .on_link_click(Self::chat_link_handler(cx))
-                                    .min_w_0()
-                                    .max_w_full(),
+                                message_view(
+                                    &md_state,
+                                    streaming,
+                                    is_user,
+                                    transcript_width,
+                                    &surfaces,
+                                    cx,
+                                )
+                                .on_link_click(Self::chat_link_handler(cx)),
                                 self.session_work_dir(slug),
                                 Some(self.image_preview_callback(cx)),
                             ),
@@ -2471,11 +2551,7 @@ impl Workspace {
         }
         let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
         let status_badge: AnyElement = if active_tools > 0 || is_live_tail {
-            gpui::component::spinner::Spinner::new()
-                .icon(Icon::new(gpui::assets::IconName::LoaderCircle))
-                .with_size(px(15.))
-                .color(cx.theme().ring)
-                .into_any_element()
+            effects::running_icon(px(15.), cx.theme().ring)
         } else if failed > 0 {
             Icon::new(gpui::assets::IconName::CircleAlert)
                 .with_size(px(15.))
@@ -2636,26 +2712,13 @@ impl Workspace {
             None
         };
         let can_preview_file = self.panels.files.is_some();
-        group = if !helpers.is_empty() {
-            group
-                .when(subagent_actions > 0, |d| {
-                    d.child(subagents.card(&surfaces, can_preview_file, cx))
-                })
-                .child(
-                    self.helper_card(&helpers, &surfaces, cx)
-                        .child(heading)
-                        .children(details),
-                )
-        } else if subagent_actions > 0 {
-            group.child(
-                subagents
-                    .card(&surfaces, can_preview_file, cx)
-                    .child(heading)
-                    .children(details),
-            )
-        } else {
-            group.child(heading).children(details)
-        };
+        if subagent_actions > 0 {
+            group = group.child(subagents.card(&surfaces, can_preview_file, cx).mb_2());
+        }
+        if !helpers.is_empty() {
+            group = group.child(self.helper_card(&helpers, &surfaces, cx).mb_2());
+        }
+        group = group.child(heading).children(details);
         if show_footer {
             let anchor_index = row_end.saturating_sub(1);
             let footer_timing = turn_timing(chat, row_end);
@@ -3151,7 +3214,7 @@ impl Transcript {
         text: &str,
         user: bool,
         streaming: bool,
-        surfaces: &Surfaces,
+        transcript_width: f32,
         cx: &mut Context<V>,
     ) -> Div {
         let format = if streaming {
@@ -3169,8 +3232,9 @@ impl Transcript {
             format,
             cx,
         );
+        let surfaces = Surfaces::for_mode(false, cx);
         let bubble = if user {
-            user_message_column(user_message_bubble(surfaces))
+            user_message_column(user_message_bubble(&surfaces))
         } else {
             col().min_w_0().w_full().py_2()
         };
@@ -3186,7 +3250,7 @@ impl Transcript {
                 })
                 .min_w_0()
                 .child(appearance::markdown_accent(
-                    message_view(&state, streaming, surfaces, cx),
+                    message_view(&state, streaming, user, transcript_width, &surfaces, cx),
                     cx,
                 )),
         )
@@ -3196,11 +3260,26 @@ impl Transcript {
 fn message_view(
     state: &Entity<TextViewState>,
     streaming: bool,
+    user: bool,
+    transcript_width: f32,
     surfaces: &Surfaces,
     cx: &App,
 ) -> TextView {
-    TextView::new(state)
-        .markdown_extensions(crate::ui::math::extensions())
+    let mut table = StyleRefinement::default().bg(surfaces.over);
+    let mut view = TextView::new(state).min_w_0();
+    if !user {
+        table.overflow.x = Some(Overflow::Scroll);
+    }
+    if !user && transcript_width > CHAT_COLUMN_MAX_WIDTH {
+        // Expand the hitbox with the table, but keep prose inside the reading column.
+        let outset = px((transcript_width - CHAT_COLUMN_MAX_WIDTH) / 2.);
+        view = view.mx(-outset).px(outset);
+        // GPUI positions the scroll area's corner masks at the original column edges.
+        table = table.w_auto().mx(-outset).rounded(px(0.));
+    } else {
+        view = view.max_w_full();
+    }
+    view.markdown_extensions(crate::ui::math::extensions())
         .style(
             TextViewStyle::default()
                 .code_block(
@@ -3214,7 +3293,7 @@ fn message_view(
                         .border_color(surfaces.line)
                         .line_height(rems(1.55)),
                 )
-                .table(StyleRefinement::default().bg(surfaces.over))
+                .table(table)
                 .table_head(crate::ui::appearance::markdown_table_head_style(cx)),
         )
         .scrollable(false)
@@ -3918,11 +3997,7 @@ fn render_steer_status(
 ) -> Stateful<Div> {
     let (icon, text_color): (AnyElement, Hsla) = match steer {
         SteerStatus::Pending => (
-            gpui::component::spinner::Spinner::new()
-                .icon(Icon::new(gpui::assets::IconName::LoaderCircle))
-                .with_size(px(12.))
-                .color(cx.theme().ring)
-                .into_any_element(),
+            effects::running_icon(px(12.), cx.theme().ring),
             surfaces.sub,
         ),
         SteerStatus::Confirmed => (
@@ -4835,10 +4910,7 @@ fn should_insert_hard_break(cur: &str, next: &str) -> bool {
     }
     let cur_quote = cur_trim.starts_with('>');
     let next_quote = next_trim.starts_with('>');
-    if next_quote && (!cur_quote || next_trim == ">") {
-        return false;
-    }
-    true
+    !next_quote || (cur_quote && next_trim != ">")
 }
 
 #[cfg(test)]
@@ -4849,6 +4921,101 @@ mod tests {
         ToolCallUpdateFields,
     };
     use std::time::Duration;
+
+    #[gpui::test]
+    fn reply_table_uses_both_gutters_and_keeps_cells_selectable(cx: &mut gpui::TestAppContext) {
+        use super::*;
+        use gpui::component::text::CaretAffinity::{Downstream, Upstream};
+
+        const SOURCE: &str = "正文\n\n\
+            | 阶段 | 截止月份 | 项数 | 具体事项 | 里程碑 |\n\
+            |---|---|---|---|---:|\n\
+            | Alpha | 2027/01 | 3 | 第一阶段 | Finish |\n\
+            | 第二阶段 | 2027/02 | 2 | 完成需求分析与原型开发并组织第一轮用户测试 | 完成第二轮测试并整理反馈，提交最终评审报告 |\n\n后文";
+
+        struct Reply {
+            state: Entity<TextViewState>,
+            list: ListState,
+        }
+
+        impl Render for Reply {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let width = transcript_width_for_center(window.viewport_size().width.into());
+                let render = cx.processor(move |view, _, _, cx| {
+                    let surfaces = Surfaces::for_mode(false, cx);
+                    let text = message_view(&view.state, false, false, width, &surfaces, cx);
+                    div()
+                        .w_full()
+                        .child(chat_column().child(div().child(text)))
+                        .into_any_element()
+                });
+                chat_surface().size_full().child(transcript_list(
+                    transcript_area(ChatSurface::Main),
+                    &self.list,
+                    width,
+                    render,
+                    |_| {},
+                    cx,
+                ))
+            }
+        }
+
+        cx.update(gpui::init);
+        let state = cx.new(|cx| TextViewState::markdown(SOURCE, cx).hit_testable(true));
+        let (_, cx) = cx.add_window_view(|w, cx| {
+            let reply = cx.new(|_| Reply {
+                state: state.clone(),
+                list: ListState::new(1, ListAlignment::Top, px(0.)),
+            });
+            gpui::base::Root::new(reply, w, cx)
+        });
+        let first = SOURCE.find("Alpha").unwrap();
+        let last = SOURCE.find("Finish").unwrap() + "Finish".len();
+        for width in [1400., 960., 380.] {
+            cx.simulate_resize(size(px(width), px(480.)));
+            cx.run_until_parked();
+            cx.update(|w, cx| w.draw(cx).clear(cx));
+            let (start, end) = state.read_with(cx, |state, _| {
+                let caret = |i, affinity| {
+                    state
+                        .bounds_for_source_offset(i, affinity)
+                        .unwrap()
+                        .center()
+                };
+                let body = caret(0, Downstream);
+                let left = caret(first, Downstream);
+                let right = caret(last, Upstream);
+                assert_eq!(body.x, caret(SOURCE.find("后文").unwrap(), Downstream).x);
+                assert!(state.bounds().size.width <= px(CHAT_COLUMN_MAX_WIDTH));
+                if width > CHAT_COLUMN_MAX_WIDTH {
+                    assert!(((left.x + right.x) / 2. - px(width / 2.)).abs() < px(2.));
+                    assert!(left.x < body.x && right.x > state.bounds().right());
+                } else {
+                    assert!(left.x > body.x && right.x > state.bounds().right());
+                }
+                (left, caret(first + "Alpha".len(), Upstream))
+            });
+            cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+            cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
+            cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+            assert_eq!(
+                cx.update(gpui::base::TextSelection::selected_text).trim(),
+                "Alpha"
+            );
+            if width < CHAT_COLUMN_MAX_WIDTH {
+                cx.simulate_event(ScrollEvent {
+                    position: point(px(width / 2.), start.y),
+                    delta: ScrollDelta::Pixels(point(px(-1000.), px(0.))),
+                    ..Default::default()
+                });
+                cx.update(|w, cx| w.draw(cx).clear(cx));
+                state.read_with(cx, |state, _| {
+                    let end = state.bounds_for_source_offset(last, Upstream).unwrap();
+                    assert!(state.bounds().contains(&end.center()));
+                });
+            }
+        }
+    }
 
     #[test]
     fn repeated_acp_replies_restore_their_own_timing() -> anyhow::Result<()> {

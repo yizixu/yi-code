@@ -44,6 +44,11 @@ pub fn open(
 ) -> Result<(Session, async_channel::Receiver<Delivery>)> {
     let id = resume.unwrap_or_else(Uuid::new_v4);
     let (session, inbox, ack) = Session::connected(id);
+    if resume.is_some()
+        && let (Some(connection), Some(host)) = (session.connection(), &host)
+    {
+        connection.set_extensions(host.cli.extensions.clone());
+    }
     let (events, output) = async_channel::unbounded();
     std::thread::Builder::new()
         .name("session-client".into())

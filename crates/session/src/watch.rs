@@ -12,14 +12,15 @@ pub struct Subscriptions {
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum Topic {
-    Session {
-        slug: String,
-        history: bool,
-    },
-    List {
-        workspace: Option<String>,
-        archived: bool,
-    },
+    Session { slug: String, history: bool },
+    List(ListScope),
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub enum ListScope {
+    Directory,
+    Workspace { id: String, archived: bool },
+    All,
 }
 
 struct Feed {

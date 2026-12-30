@@ -1040,12 +1040,7 @@ impl Workspace {
             .text_xs()
             .font_weight(FontWeight::MEDIUM)
             .text_color(theme.ring)
-            .child(
-                Spinner::new()
-                    .icon(Icon::new(IconName::LoaderCircle))
-                    .with_size(px(12.))
-                    .color(theme.ring),
-            )
+            .child(effects::running_icon(px(12.), theme.ring))
             .child(tf!("{count} running", "{count} 个运行中"));
 
         let collapsed_summary = (!expanded).then(|| {

@@ -534,6 +534,7 @@ impl Workspace {
         };
         let draft = ScheduleDraft {
             id,
+            delegated: false,
             name: self.schedule_editor.name.read(cx).value().to_string(),
             enabled: self.schedule_editor.enabled,
             trigger,
@@ -2205,6 +2206,8 @@ impl Workspace {
                             ),
                             cx,
                         )
+                        .px(px(9.))
+                        .gap(px(5.))
                         .when(!disabled && !active, |d| {
                             d.on_click(cx.listener(move |s, _, w, cx| {
                                 s.schedule_editor.agent = agent;
@@ -2781,8 +2784,7 @@ mod tests {
                 model: Some("gpt-5.2".into()),
                 effort: DefaultThoughtLevel::High,
                 fast: Some(true),
-                skills: None,
-                tools: None,
+                ..Default::default()
             },
         };
         store.save_global_bot(bot.clone())?;

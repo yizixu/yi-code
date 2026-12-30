@@ -112,6 +112,25 @@ pub(super) fn mount_fade(
     t * t * (3. - 2. * t)
 }
 
+/// Keep long-running indicators on the same cadence so their redraws can coalesce.
+fn looping_animation(period_ms: u64) -> Animation {
+    Animation::new(Duration::from_millis(period_ms))
+        .repeat_synced()
+        .with_max_fps(24.)
+}
+
+pub(super) fn running_icon(size: Pixels, color: Hsla) -> AnyElement {
+    Icon::new(gpui::assets::IconName::LoaderCircle)
+        .with_size(size)
+        .text_color(color)
+        .with_animation(
+            "running-icon",
+            looping_animation(800).with_easing(ease_in_out),
+            |icon, t| icon.rotate(percentage(t)),
+        )
+        .into_any_element()
+}
+
 /// A slow, synced "breathing" opacity loop for live status text.
 pub(super) fn breathe<E>(el: E, id: impl Into<ElementId>, min: f32) -> AnimationElement<E>
 where
@@ -119,9 +138,7 @@ where
 {
     el.with_animation(
         id,
-        Animation::new(Duration::from_millis(2200))
-            .repeat_synced()
-            .with_easing(pulsating_between(min, 1.)),
+        looping_animation(2200).with_easing(pulsating_between(min, 1.)),
         |el, alpha| el.opacity(alpha),
     )
 }
@@ -140,10 +157,10 @@ pub(super) fn border_comet(
     dark: bool,
 ) -> AnimationElement<Div> {
     let intensity = intensity.clamp(0., 1.);
-    div().absolute().inset_0().with_animation(
-        id,
-        Animation::new(Duration::from_millis(3200)).repeat_synced(),
-        move |el, t| {
+    div()
+        .absolute()
+        .inset_0()
+        .with_animation(id, looping_animation(3200), move |el, t| {
             el.child(
                 canvas(
                     |_, _, _| {},
@@ -156,8 +173,7 @@ pub(super) fn border_comet(
                 )
                 .size_full(),
             )
-        },
-    )
+        })
 }
 
 /// Centerline geometry of a 1px rounded-rectangle border, parameterized by
@@ -458,7 +474,6 @@ fn paint_comet_layer(
     gamma: f32,
     window: &mut Window,
 ) {
-    let solid_st = (point(0., 1.), point(0., 1.), point(0., 1.));
     for pair in samples.windows(2) {
         let (p0, n0, w0) = pair[0];
         let (p1, n1, w1) = pair[1];
@@ -474,10 +489,11 @@ fn paint_comet_layer(
         let o1 = point(p1.x + px(n1.0 * hw1), p1.y + px(n1.1 * hw1));
         let i1 = point(p1.x - px(n1.0 * hw1), p1.y - px(n1.1 * hw1));
 
-        let mut path = Path::new(o0);
-        path.push_triangle((o0, o1, i1), solid_st);
-        path.push_triangle((o0, i1, i0), solid_st);
-        window.paint_path(path, color.opacity(alpha));
+        let mut path = PathBuilder::fill();
+        path.add_polygon(&[o0, o1, i1, i0], true);
+        if let Ok(path) = path.build() {
+            window.paint_path(path, color.opacity(alpha));
+        }
     }
 }
 
@@ -1012,9 +1028,7 @@ where
 {
     el.with_animation(
         id,
-        Animation::new(Duration::from_millis(2800))
-            .repeat_synced()
-            .with_easing(pulsating_between(0.4, 1.0)),
+        looping_animation(2800).with_easing(pulsating_between(0.4, 1.0)),
         move |el, pulse| {
             let alpha = if dark { 0.34 } else { 0.24 } * pulse;
             el.shadow(vec![BoxShadow {
@@ -1041,7 +1055,7 @@ pub(super) fn progress_sheen(
     let anim = if oneshot {
         Animation::new(Duration::from_millis(700))
     } else {
-        Animation::new(Duration::from_millis(1700)).repeat_synced()
+        looping_animation(1700)
     };
     div()
         .absolute()
@@ -1123,7 +1137,7 @@ pub(super) fn pulse_beacon(id: impl Into<ElementId>, color: Hsla, size_px: f32) 
                 .justify_center()
                 .child(div().rounded_full().with_animation(
                     id,
-                    Animation::new(Duration::from_millis(2000)).repeat_synced(),
+                    looping_animation(2000),
                     move |ring, t| {
                         // Hold briefly at rest before emitting the next ripple.
                         let p = (t / 0.72).clamp(0., 1.);
@@ -1159,9 +1173,7 @@ where
 {
     el.with_animation(
         id,
-        Animation::new(Duration::from_millis(2600))
-            .repeat_synced()
-            .with_easing(pulsating_between(0.18, 0.46)),
+        looping_animation(2600).with_easing(pulsating_between(0.18, 0.46)),
         move |el, pulse| {
             let mut shadows = composer_glass_shadows(base_shadows.clone(), pulse, dark);
             shadows.push(BoxShadow {

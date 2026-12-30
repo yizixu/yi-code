@@ -652,6 +652,7 @@ impl Workspace {
         } else {
             px(288.)
         };
+        let weak_open = cx.weak_entity();
         let weak_content = cx.weak_entity();
         let popover = Popover::new("titlebar-update-popover")
             .anchor(Anchor::TopRight)
@@ -663,6 +664,12 @@ impl Workspace {
             .border_1()
             .border_color(line)
             .shadow(shadow)
+            .on_open_change(move |open, window, cx| {
+                let open = *open;
+                let _ = weak_open.update(cx, |s, cx| {
+                    s.set_browser_overlay_open("titlebar-update", open, window, cx);
+                });
+            })
             .trigger(trigger)
             .content(move |_, _, cx| {
                 let popover = cx.weak_entity();

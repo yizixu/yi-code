@@ -2,19 +2,17 @@ use super::acp_chat::{segment_group, segment_pill_item};
 use super::*;
 use crate::store::{Bot, BotDefaults, DefaultThoughtLevel};
 use clap::ValueEnum;
-use gpui::component::{checkbox::Checkbox, popover::Popover};
-use yi_engine::skills::{self, Skill};
+use yi_engine::extensions::ExtensionSelection;
 
 pub(super) struct BotEditor {
     name: Entity<InputState>,
     prompt: Entity<TextareaState>,
-    agent: Agent,
+    pub(super) agent: Agent,
     model: Entity<InputState>,
     effort: DefaultThoughtLevel,
     fast: Option<bool>,
-    available_skills: anyhow::Result<Vec<Skill>>,
-    skills: Option<Vec<String>>,
-    tools: Option<Vec<String>>,
+    /// Skills / MCP servers / workbench tools mounted on this Bot (default: none).
+    pub(super) extensions: ExtensionSelection,
 }
 
 impl BotEditor {
@@ -26,9 +24,11 @@ impl BotEditor {
             ))
         });
         let prompt = cx.new(|cx| {
+            // `gpui-base` renders textarea placeholders by splitting on explicit `\n` rather than
+            // soft-wrapping them, so keep each example line comfortably within the modal width.
             TextareaState::new(window, cx).placeholder(t(
-                "e.g. You are my personal assistant skilled at weekly reports, tracking tasks, and polishing emails. Keep replies concise and lead with key takeaways.",
-                "例如：你是我的私人工作秘书，擅长整理周报、追踪待办和润色邮件。回答精炼直接，重要事项先给结论。",
+                "e.g. You are my personal work assistant.\nHelp with weekly reports, tracking tasks, and emails.\nKeep replies concise and lead with key takeaways.",
+                "例如：你是我的私人工作秘书，\n擅长整理周报、追踪待办和润色邮件。\n回答精炼直接，重要事项先给结论。",
             ))
         });
         cx.subscribe_in(&prompt, window, |_, input, event: &InputEvent, w, cx| {
@@ -59,93 +59,7 @@ impl BotEditor {
             model,
             effort: DefaultThoughtLevel::Auto,
             fast: None,
-            available_skills: Ok(Vec::new()),
-            skills: None,
-            tools: None,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum BotPicker {
-    Skills,
-    Tools,
-}
-
-impl BotPicker {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Skills => t("Skills", "技能"),
-            Self::Tools => t("Workbench Tools", "工作台工具"),
-        }
-    }
-
-    fn selected(self, editor: &BotEditor) -> &Option<Vec<String>> {
-        match self {
-            Self::Skills => &editor.skills,
-            Self::Tools => &editor.tools,
-        }
-    }
-
-    fn selected_mut(self, editor: &mut BotEditor) -> &mut Option<Vec<String>> {
-        match self {
-            Self::Skills => &mut editor.skills,
-            Self::Tools => &mut editor.tools,
-        }
-    }
-
-    fn options(self, editor: &BotEditor) -> Vec<(&str, &str, &str)> {
-        match self {
-            Self::Skills => editor
-                .available_skills
-                .iter()
-                .flatten()
-                .map(|skill| {
-                    let name = skill.name.as_str();
-                    let label = match name {
-                        "yi-code" => t("Workbench Operations", "工作台操作"),
-                        "yi-orchestration" => t("Multi-Agent Collaboration", "多智能体协作"),
-                        "yi-code-review" => t("Code Review", "代码审查"),
-                        "yi-advisor" => t("Second Opinion", "第二意见"),
-                        "yi-committee" => t("Committee Consultation", "委员会会诊"),
-                        "yi-handoff" => t("Task Handoff", "任务交接"),
-                        other => other,
-                    };
-                    (name, label, skill.description.as_str())
-                })
-                .collect(),
-            Self::Tools => skills::TOOL_GROUPS
-                .iter()
-                .map(|&(key, label)| {
-                    let display = match key {
-                        "workspace" => t("Workbench", "工作台"),
-                        "session" => t("Session", "会话"),
-                        "bot" => t("Bot", "Bot"),
-                        "group" => t("Group Chat", "群聊"),
-                        "schedule" => t("Schedules", "定时任务"),
-                        "memory" => t("Memory", "记忆"),
-                        _ => label,
-                    };
-                    (key, display, "")
-                })
-                .collect(),
-        }
-    }
-
-    fn set_checked(self, editor: &mut BotEditor, key: &str, checked: bool) {
-        if self.selected(editor).is_none() {
-            let keys = self
-                .options(editor)
-                .into_iter()
-                .map(|(key, _, _)| key.to_owned())
-                .collect();
-            *self.selected_mut(editor) = Some(keys);
-        }
-        let selected = self.selected_mut(editor).as_mut().unwrap();
-        if !checked {
-            selected.retain(|selected_key| selected_key != key);
-        } else if !selected.iter().any(|selected_key| selected_key == key) {
-            selected.push(key.to_owned());
+            extensions: ExtensionSelection::default(),
         }
     }
 }
@@ -176,9 +90,9 @@ impl Workspace {
         let defaults = bot.map(|b| b.defaults.clone()).unwrap_or_default();
         self.bot_editor.effort = defaults.effort;
         self.bot_editor.fast = defaults.fast;
-        self.bot_editor.available_skills = skills::list(&self.ui_state_dir);
-        self.bot_editor.skills = defaults.skills;
-        self.bot_editor.tools = defaults.tools;
+        // New Bots start empty; the picker reloads the catalog and prunes stale names.
+        self.bot_editor.extensions = defaults.extensions;
+        self.extension_picker.close();
         self.bot_editor.model.update(cx, |input, cx| {
             input.set_value(defaults.model.unwrap_or_default(), window, cx);
         });
@@ -209,8 +123,7 @@ impl Workspace {
                 model: Some(model.to_string()),
                 effort: self.bot_editor.effort,
                 fast,
-                skills: self.bot_editor.skills.clone(),
-                tools: self.bot_editor.tools.clone(),
+                extensions: self.bot_editor.extensions.clone(),
             },
         };
         if let Err(error) = self.validate_bot_change(&bot) {
@@ -510,119 +423,6 @@ impl Workspace {
             })
     }
 
-    fn bot_picker(&self, picker: BotPicker, cx: &Context<Self>) -> Div {
-        let label = picker.label();
-        let summary = match picker.selected(&self.bot_editor) {
-            None => t("All", "全部").to_owned(),
-            Some(keys) if keys.is_empty() => t("None", "全关").to_owned(),
-            Some(keys) => tf!("{} selected", "已选 {} 项", keys.len()),
-        };
-        let busy = self.is_processing();
-        let trigger = Button::new(label)
-            .w_full()
-            .h(px(ACTION_HEIGHT))
-            .dropdown_caret(true)
-            .accessibility_label(tf!(
-                "Select Bot {label}, {summary}",
-                "选择 Bot {label}，{summary}"
-            ))
-            .label(summary)
-            .when(matches!(picker, BotPicker::Tools), |button| {
-                button.tooltip(t(
-                    "Select workbench MCP tool groups exposed to the model",
-                    "选择向模型提供的工作台 MCP 工具组",
-                ))
-            })
-            .disabled(busy);
-        let field = col().flex_1().min_w_0().gap_1p5().child(hint(label, cx));
-        if busy {
-            return field.child(trigger);
-        }
-
-        let weak = cx.weak_entity();
-        field.child(
-            Popover::new(label)
-                .anchor(Anchor::BottomRight)
-                .w(px(280.))
-                .trigger_style(StyleRefinement::default().w_full())
-                .trigger(trigger)
-                .content(move |_, _, cx| {
-                    weak.upgrade().map_or_else(div, |workspace| {
-                        workspace.read(cx).bot_picker_panel(picker, &weak, cx)
-                    })
-                }),
-        )
-    }
-
-    fn bot_picker_panel(&self, picker: BotPicker, weak: &WeakEntity<Self>, cx: &App) -> Div {
-        let label = picker.label();
-        let selected = picker.selected(&self.bot_editor);
-        let options = picker.options(&self.bot_editor);
-        let all = selected.is_none();
-        let off = selected.as_ref().is_some_and(Vec::is_empty);
-        let actions = [
-            (t("Select All", "全选"), all, None),
-            (t("Clear All", "全关"), off, Some(Vec::new())),
-        ];
-        let panel = col().gap_2().child(row().gap_2().children(actions.map(
-            |(action, active, value)| {
-                let weak = weak.clone();
-                Button::new(action)
-                    .small()
-                    .label(action)
-                    .accessibility_label(format!("{action} Bot {label}"))
-                    .disabled(active)
-                    .on_click(move |_, _, cx| {
-                        let _ = weak.update(cx, |workspace, cx| {
-                            *picker.selected_mut(&mut workspace.bot_editor) = value.clone();
-                            cx.notify();
-                        });
-                    })
-            },
-        )));
-
-        if options.is_empty() {
-            let message = match picker {
-                BotPicker::Skills if self.bot_editor.available_skills.is_err() => {
-                    t("Failed to load skills", "读取技能失败")
-                }
-                BotPicker::Skills => t("No skills available", "暂无可选技能"),
-                BotPicker::Tools => t("No workbench tools available", "暂无可选工作台工具"),
-            };
-            return panel.child(hint(message, cx));
-        }
-
-        panel.child(
-            scroll_edges::VerticalScroll::new(col().id("choices").gap_1().pr_2().children(
-                options.into_iter().map(|(key, name, description)| {
-                    let weak = weak.clone();
-                    let checked = selected
-                        .as_ref()
-                        .is_none_or(|keys| keys.iter().any(|selected_key| selected_key == key));
-                    let key = SharedString::from(key.to_owned());
-                    Checkbox::new((ElementId::from("choice"), key.clone()))
-                        .w_full()
-                        .flex_shrink_0()
-                        .py_1()
-                        .label(SharedString::from(name.to_owned()))
-                        .accessibility_label(format!("Bot {label} · {name}"))
-                        .checked(checked)
-                        .when(!description.is_empty(), |checkbox| {
-                            checkbox.tooltip(description.to_owned())
-                        })
-                        .on_change(move |checked, _, cx| {
-                            let _ = weak.update(cx, |workspace, cx| {
-                                picker.set_checked(&mut workspace.bot_editor, &key, *checked);
-                                cx.notify();
-                            });
-                        })
-                }),
-            ))
-            .max_h(px(200.))
-            .scrollbar(),
-        )
-    }
-
     pub(super) fn bot_form(&self, editing: Option<Uuid>, cx: &Context<Self>) -> Div {
         let busy = self.is_processing();
         let agents = segment_group(cx).self_start().flex_wrap().children(
@@ -684,12 +484,7 @@ impl Workspace {
             )
             .child(self.bot_model_field(cx))
             .child(self.bot_preferences(cx))
-            .child(
-                row()
-                    .gap_3()
-                    .child(self.bot_picker(BotPicker::Skills, cx))
-                    .child(self.bot_picker(BotPicker::Tools, cx)),
-            )
+            .child(self.bot_extension_field(cx))
             .child(
                 col()
                     .gap_1p5()
@@ -727,4 +522,6 @@ fn bot_segment_pill(
     cx: &App,
 ) -> Stateful<Div> {
     segment_pill_item(id, label, Some(icon), selected, disabled, aria, cx)
+        .px(px(9.))
+        .gap(px(5.))
 }

@@ -50,7 +50,9 @@ mod replay;
 mod replies;
 mod transcript;
 use attachments::{AttachmentSource, DraftAttachment};
-pub(super) use attachments::{ImagePreview, ImagePreviewItem};
+pub(super) use attachments::{
+    ImagePreview, ImagePreviewItem, ImageSaveSource, append_save_menu_items, prompt_save_image,
+};
 use composer::{LocalCommand, PopupAction, PopupItem, PopupState, WorkspaceEntry};
 pub(super) use transcript::Transcript;
 use transcript::{Entry, MessageDetails, ReplyKeys, RoleInChat, SteerStatus, Tool};
@@ -383,27 +385,43 @@ pub(super) fn select_pending_queue<T: Ord + Copy>(
         .filter(|(_, item)| item.severity == PendingSeverity::Running)
         .count();
 
-    let current_idx = active_target
-        .and_then(|active| entries.iter().position(|(_, item)| &item.target == active))
-        .or_else(|| {
-            secondary_active_target
-                .and_then(|active| entries.iter().position(|(_, item)| &item.target == active))
-        });
-
-    let next = if let Some(idx) = current_idx {
-        if entries.len() <= 1 {
+    let pick_next_in_tier = |tier: &[(PendingSortKey<T>, PendingItem)]| -> Option<PendingItem> {
+        let is_viewed = |target: &PendingTarget| {
+            active_target == Some(target) || secondary_active_target == Some(target)
+        };
+        if !tier.iter().any(|(_, item)| !is_viewed(&item.target)) {
             return None;
         }
-        entries[(idx + 1) % entries.len()].1.clone()
-    } else {
-        let top_severity = entries[0].1.severity;
-        entries
-            .iter()
-            .find(|(_, item)| item.severity == top_severity && item.same_workspace)
-            .unwrap_or(&entries[0])
-            .1
-            .clone()
+        let current_idx = active_target
+            .and_then(|active| tier.iter().position(|(_, item)| &item.target == active))
+            .or_else(|| {
+                secondary_active_target
+                    .and_then(|active| tier.iter().position(|(_, item)| &item.target == active))
+            });
+        if let Some(idx) = current_idx {
+            for offset in 1..tier.len() {
+                let cand = &tier[(idx + offset) % tier.len()].1;
+                if !is_viewed(&cand.target) {
+                    return Some(cand.clone());
+                }
+            }
+            None
+        } else {
+            let top_severity = tier[0].1.severity;
+            Some(
+                tier.iter()
+                    .find(|(_, item)| item.severity == top_severity && item.same_workspace)
+                    .unwrap_or(&tier[0])
+                    .1
+                    .clone(),
+            )
+        }
     };
+
+    let running_split =
+        entries.partition_point(|(_, item)| item.severity != PendingSeverity::Running);
+    let (actionable, running) = entries.split_at(running_split);
+    let next = pick_next_in_tier(actionable).or_else(|| pick_next_in_tier(running))?;
 
     Some(PendingQueueSummary {
         total,
@@ -717,9 +735,11 @@ struct Chat {
     attachment_import: Option<Uuid>,
     attachment_error: Option<String>,
     available_commands: Vec<AvailableCommand>,
+    workbench_skills: Vec<AvailableCommand>,
     usage: acp::ContextUsage,
     injected_prompt: Option<String>,
     connected_at: Option<chrono::DateTime<chrono::Local>>,
+    background_idle_since: Option<Instant>,
     transcript: Transcript,
     reading: ReadingState,
     unread_completed_at: Option<chrono::DateTime<chrono::Local>>,
@@ -1479,6 +1499,7 @@ impl Chat {
     }
 
     fn release_connection(&mut self) {
+        self.background_idle_since = None;
         self.generation = Uuid::new_v4();
         self.attachment_import = None;
         self.core.release();
@@ -1858,6 +1879,9 @@ impl Chat {
     fn send_recorded(&mut self, input: acp::Input, posted: Option<Posted>) -> bool {
         match self.core.send(input, posted) {
             Ok(accepted) => {
+                if accepted {
+                    self.background_idle_since = None;
+                }
                 if self.core.phase == Phase::Cancelling {
                     self.question_cards.clear();
                 }
@@ -2159,14 +2183,18 @@ impl Chats {
 
     pub(super) fn release_provider(&mut self, library: &Library, agent: Agent) {
         for task in library.sessions().filter(|task| task.agent == agent) {
-            if let Some(chat) = self.tasks.get_mut(&task.slug)
-                && chat.core.phase == Phase::Idle
-            {
-                if let Some(writer) = &self.session_cache {
-                    writer.save_chat(&task.slug, chat, task.acp.as_ref());
-                }
-                chat.release_connection();
+            self.release_idle_connection(task);
+        }
+    }
+
+    fn release_idle_connection(&mut self, task: &Conversation) {
+        if let Some(chat) = self.tasks.get_mut(&task.slug)
+            && chat.core.phase == Phase::Idle
+        {
+            if let Some(writer) = &self.session_cache {
+                writer.save_chat(&task.slug, chat, task.acp.as_ref());
             }
+            chat.release_connection();
         }
     }
 
@@ -3305,14 +3333,10 @@ impl Workspace {
         let Some(chat) = self.chats.tasks.get(&task.slug) else {
             return;
         };
-        let has_payload = !self
-            .chat_surface_input(surface)
-            .read(cx)
-            .value()
-            .trim()
-            .is_empty()
-            || !chat.draft_attachments.is_empty();
+        let text = self.chat_surface_input(surface).read(cx).value();
+        let has_payload = !text.trim().is_empty() || !chat.draft_attachments.is_empty();
         let steer_input = has_payload
+            && !text.contains("[skill:")
             && self.settings.general.send_key == SendKey::Enter
             && chat.can_steer(task.agent)
             && !task.draft;
@@ -3982,6 +4006,17 @@ impl Workspace {
         }));
     }
 
+    pub(super) fn sync_session_extensions(&self, previous: &crate::store::Library) {
+        for (slug, chat) in &self.chats.tasks {
+            if let Some(connection) = chat.core.connection() {
+                let selection = self.view.library.session_extensions(slug);
+                if selection != previous.session_extensions(slug) {
+                    connection.set_extensions(selection);
+                }
+            }
+        }
+    }
+
     pub(super) fn open_chat(&mut self, slug: &str, w: &mut Window, cx: &mut Context<Self>) {
         let Some((project, workspace, task)) = self.view.library.session_workspace(slug) else {
             return;
@@ -4011,6 +4046,7 @@ impl Workspace {
         let actively_viewed = self.is_session_actively_viewed(&slug, w);
         let host = self.chat_host(&slug);
         let chat = self.chats.tasks.entry(slug.clone()).or_default();
+        chat.background_idle_since = None;
         if chat.core.phase != Phase::Offline {
             return;
         }
@@ -5669,6 +5705,7 @@ impl Workspace {
                     index,
                     item_count,
                     surface,
+                    transcript_width,
                     window,
                     cx,
                 )
@@ -5843,6 +5880,7 @@ impl Workspace {
                         t("Saving session", "正在保存会话").into()
                     } else if enqueue {
                         if chat.can_steer(task.agent)
+                            && !input_entity.read(cx).value().contains("[skill:")
                             && self.settings.general.send_key == SendKey::Enter
                         {
                             tf!(
@@ -5923,11 +5961,8 @@ impl Workspace {
             window,
             cx,
         );
-        // Keep the calm idle swell alive only while the window is focused; a
-        // running turn (or its wind-down) always animates.
-        let floor_animate = !self.hidden_to_tray
-            && !cx.reduce_motion()
-            && (floor_energy > 0.001 || window.is_window_active());
+        let floor_animate =
+            !self.hidden_to_tray && !cx.reduce_motion() && window.is_window_active();
         let composer_ring = cx.theme().ring;
         let composer_dark = cx.theme().is_dark();
         let composer_radius = px(18.);
@@ -6101,14 +6136,13 @@ impl Workspace {
             .child(
                 row()
                     .gap_1p5()
-                    .items_end()
+                    .items_center()
                     .child(
                         row()
                             .flex_1()
                             .min_w_0()
                             .min_h(px(34.))
-                            .flex_wrap()
-                            .content_center()
+                            .items_center()
                             .gap_1()
                             .when_some(chat.filter(|_| *phase != Phase::Offline), |d, chat| {
                                 let action =
@@ -6157,6 +6191,7 @@ impl Workspace {
                                 )
                                 .child(div().w(px(1.)).h(px(16.)).mx_1().bg(surfaces.line))
                             })
+                            .child(self.session_extension_button(&task.slug, cx))
                             .child(self.model_selector(
                                 task,
                                 chat,
@@ -6184,20 +6219,13 @@ impl Workspace {
                                             ),
                                     )
                                 },
-                            )
-                            .when_some(
-                                self.thought_selector(task, chat, send_ready, compact, cx),
-                                |d, el| d.child(el),
-                            )
-                            .when_some(
-                                self.speed_selector(task, chat, send_ready, compact, cx),
-                                |d, el| d.child(el),
                             ),
                     )
                     .child(
                         row()
                             .flex_shrink_0()
                             .min_h(px(34.))
+                            .items_center()
                             .gap_1p5()
                             .when_some(
                                 self.mode_selector(task, chat, send_ready, compact, cx),
@@ -6847,6 +6875,23 @@ impl Workspace {
         let name = models
             .map(|m| m.current_name())
             .filter(|name| !name.is_empty());
+        let thoughts = (!is_connecting)
+            .then(|| {
+                chat.and_then(|c| c.thoughts.as_ref())
+                    .filter(|t| !t.choices.is_empty())
+            })
+            .flatten();
+        let thought_name = thoughts.map(|t| t.current_name()).filter(|n| !n.is_empty());
+        let speeds = (!is_connecting)
+            .then(|| {
+                chat.and_then(|c| c.speeds.as_ref())
+                    .filter(|s| s.choices.len() > 1)
+            })
+            .flatten();
+        let speed_name = speeds.map(|s| s.current_name()).filter(|n| !n.is_empty());
+        let fast_on = speeds.is_some_and(|s| s.current.0.as_ref() != "default");
+        let has_popover_options =
+            models.is_some_and(|m| !m.choices.is_empty()) || thoughts.is_some() || speeds.is_some();
         let trigger_state = model_selector_trigger_state(
             display_agent,
             phase,
@@ -6855,54 +6900,110 @@ impl Workspace {
             is_switching_model,
             name,
             can_switch_provider,
-            enabled && models.is_some_and(|m| !m.choices.is_empty()),
+            enabled && has_popover_options,
         );
+        let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
+        let mut detail_parts = vec![display_agent.name().to_owned(), trigger_state.label.clone()];
+        if let Some(thought) = thought_name {
+            detail_parts.push(tf!("Thinking: {thought}", "思考：{thought}"));
+        }
+        if let Some(speed) = speed_name {
+            detail_parts.push(tf!("Speed: {speed}", "速度：{speed}"));
+        }
+        let detail_summary = detail_parts.join(" · ");
         let tooltip = if can_switch_provider {
+            if thoughts.is_some() || speeds.is_some() {
+                tf!(
+                    "{detail_summary} (Click to switch provider, model, or reasoning)",
+                    "{detail_summary}（点击切换供应商、模型或推理设置）"
+                )
+            } else {
+                tf!(
+                    "{detail_summary} (Click to switch provider or model)",
+                    "{detail_summary}（点击切换供应商或模型）"
+                )
+            }
+        } else if thoughts.is_some() || speeds.is_some() {
             tf!(
-                "{} · {} (Click to switch provider or model)",
-                "{} · {}（点击切换供应商或模型）",
-                display_agent.name(),
-                trigger_state.label
+                "{detail_summary} (Click to adjust model or reasoning)",
+                "{detail_summary}（点击切换模型或推理设置）"
             )
         } else {
-            format!("{} · {}", display_agent.name(), trigger_state.label)
+            detail_summary.clone()
         };
+        let disabled = !trigger_state.can_open;
+        let trigger_icon = agent_icon(display_agent, cx)
+            .with_size(px(15.))
+            .flex_shrink_0()
+            .when(disabled, |icon| icon.opacity(0.45));
         let trigger = Button::new(SharedString::from(format!("chat-model-{}", task.slug)))
             .debug_selector(|| "chat-model-trigger".into())
             .small()
             .ghost()
-            .icon(agent_icon(display_agent, cx).with_size(px(15.)))
             .child(
                 row()
                     .items_center()
                     .gap_1p5()
                     .min_w_0()
+                    .child(trigger_icon)
                     .child(
-                        div()
-                            .max_w(px(180.))
-                            .truncate()
-                            .child(trigger_state.label.clone()),
+                        row()
+                            .items_center()
+                            .gap_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .max_w(px(if compact { 84. } else { 184. }))
+                                    .truncate()
+                                    .child(trigger_state.label.clone()),
+                            )
+                            .when_some(thought_name, |r, thought| {
+                                r.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .when(!disabled, |d| d.text_color(surfaces.sub))
+                                        .child("·"),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .when(!disabled, |d| d.text_color(surfaces.soft))
+                                        .child(thought.to_owned()),
+                                )
+                            })
+                            .when(fast_on, |r| {
+                                r.child(
+                                    Icon::new(gpui::assets::IconName::Zap)
+                                        .with_size(px(12.))
+                                        .flex_shrink_0()
+                                        .when(!disabled, |icon| icon.text_color(cx.theme().ring)),
+                                )
+                            })
+                            .when(trigger_state.loading, |r| {
+                                r.child(Spinner::new().xsmall().color(cx.theme().ring))
+                            }),
                     )
-                    .when(trigger_state.loading, |r| {
-                        r.child(Spinner::new().xsmall().color(cx.theme().ring))
-                    }),
+                    .child(
+                        Icon::new(gpui::assets::IconName::ChevronDown)
+                            .with_size(px(12.))
+                            .flex_shrink_0()
+                            .when(!disabled, |icon| icon.text_color(surfaces.sub)),
+                    ),
             )
             .accessibility_label(tf!(
-                "Select model · {}",
-                "选择模型 · {}",
-                trigger_state.label
+                "Select model · {detail_summary}",
+                "选择模型 · {detail_summary}"
             ))
-            .tooltip(tooltip)
-            .dropdown_caret(true);
+            .tooltip(tooltip);
 
-        if !trigger_state.can_open {
+        if disabled {
             return trigger.disabled(true).into_any_element();
         }
 
         let slug = task.slug.clone();
         let slug_open = task.slug.clone();
         let default_open = self.chats.model_popover_open.as_deref() == Some(task.slug.as_str());
-        let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
         let popover_bg = cx.theme().popover;
         let line = surfaces.line;
         let shadow = Surfaces::pane_shadow(cx);
@@ -7026,16 +7127,14 @@ impl Workspace {
         let model_id = models.id.clone();
         let selected = choice.value == models.current;
         let next_val = choice.value.clone();
-        let popover = self.chats.model_popover_view.borrow_mut().take();
-        self.chats.model_popover_open = None;
         if !selected {
             let action = ChatAction::SetConfig(slug, generation, model_id, next_val);
             self.click(Click::Chat(action), window, cx);
         }
-        if let Some(popover) = popover {
-            cx.defer_in(window, move |_, window, cx| {
-                let _ = popover.update(cx, |st, cx| st.dismiss(window, cx));
-            });
+        if !query.is_empty() {
+            self.chats
+                .model_search_input
+                .update(cx, |i, cx| i.set_value("", window, cx));
         }
     }
 
@@ -7208,6 +7307,26 @@ impl Workspace {
             && self.form.is_none()
             && provider_available
             && !is_switching_model;
+
+        let thoughts = (!is_connecting)
+            .then(|| {
+                chat.and_then(|c| c.thoughts.as_ref())
+                    .filter(|t| !t.choices.is_empty())
+            })
+            .flatten();
+        let speeds = (!is_connecting)
+            .then(|| {
+                chat.and_then(|c| c.speeds.as_ref())
+                    .filter(|s| s.choices.len() > 1)
+            })
+            .flatten();
+        let footer_reserve = match (thoughts.is_some(), speeds.is_some()) {
+            (true, true) => 112.,
+            (true, false) => 68.,
+            (false, true) => 46.,
+            (false, false) => 0.,
+        };
+        let list_max_h = (max_body_h - 40. - footer_reserve).max(112.);
 
         let query = self.chats.model_search_input.read(cx).value().to_string();
         let slug_owned = slug.to_owned();
@@ -7494,7 +7613,7 @@ impl Workspace {
                             .opacity(0.6)
                             .children(rows),
                     )
-                    .max_h(px((max_body_h - 40.).max(120.)))
+                    .max_h(px(list_max_h))
                     .into_any_element()
                 };
                 col()
@@ -7553,7 +7672,6 @@ impl Workspace {
                     let tip_name = name.clone();
                     let tip_value = choice.value.0.to_string();
                     let weak_click = weak.clone();
-                    let pop_click = popover.clone();
                     let slug_click = slug_owned.clone();
                     let model_id_click = model_id.clone();
                     div()
@@ -7582,7 +7700,6 @@ impl Workspace {
                         .when(can_select_model, |d| {
                             d.cursor_pointer().hover(|s| s.bg(surfaces.tint)).on_click(
                                 move |_, w, cx| {
-                                    let _ = pop_click.update(cx, |st, cx| st.dismiss(w, cx));
                                     if !selected {
                                         let action = ChatAction::SetConfig(
                                             slug_click.clone(),
@@ -7615,7 +7732,7 @@ impl Workspace {
                         .gap_0p5()
                         .children(rows),
                 )
-                .max_h(px((max_body_h - 40.).max(120.)))
+                .max_h(px(list_max_h))
                 .into_any_element()
             };
             col()
@@ -7733,6 +7850,19 @@ impl Workspace {
             )
         };
 
+        let reasoning_footer = chat.and_then(|chat| {
+            self.render_model_popover_reasoning_footer(
+                &slug_owned,
+                chat.generation,
+                thoughts,
+                speeds,
+                can_select_model,
+                &surfaces,
+                weak,
+                cx,
+            )
+        });
+
         col()
             .debug_selector(|| "model-popover-content".into())
             .w_full()
@@ -7741,140 +7871,238 @@ impl Workspace {
             })
             .child(header)
             .child(body)
+            .children(reasoning_footer)
     }
 
-    fn thought_selector(
+    #[allow(clippy::too_many_arguments)]
+    fn render_model_popover_reasoning_footer(
         &self,
-        task: &Conversation,
-        chat: Option<&Chat>,
-        enabled: bool,
-        compact: bool,
-        cx: &Context<Self>,
-    ) -> Option<AnyElement> {
-        let chat = chat?;
-        let thoughts = chat.thoughts.as_ref().filter(|t| !t.choices.is_empty())?;
-        let name = thoughts
-            .choices
-            .iter()
-            .find(|c| c.value == thoughts.current)
-            .map_or(thoughts.current.0.as_ref(), |c| c.name.as_str());
-        let button = Button::new(SharedString::from(format!("chat-thought-{}", task.slug)))
-            .small()
-            .ghost()
-            .icon(gpui::assets::IconName::Brain)
-            .label(name.to_owned())
-            .accessibility_label(tf!(
-                "Select thinking effort · {name}",
-                "选择思考程度 · {name}"
-            ))
-            .tooltip(tf!("Thinking effort · {name}", "思考程度 · {name}"))
-            .dropdown_caret(true);
-        if !enabled {
-            return Some(button.disabled(true).into_any_element());
+        slug: &str,
+        generation: Uuid,
+        thoughts: Option<&Arc<SelectConfig>>,
+        speeds: Option<&Arc<SelectConfig>>,
+        can_select: bool,
+        surfaces: &Surfaces,
+        weak: WeakEntity<Self>,
+        cx: &App,
+    ) -> Option<Div> {
+        if thoughts.is_none() && speeds.is_none() {
+            return None;
         }
-        let thoughts = thoughts.clone();
-        let slug = task.slug.clone();
-        let generation = chat.generation;
-        let workspace = cx.weak_entity();
-        Some(
-            button
-                .dropdown_menu_with_anchor(
-                    if compact {
-                        Anchor::BottomRight
-                    } else {
-                        Anchor::BottomLeft
-                    },
-                    move |mut menu, _, _| {
-                        menu = menu.scrollable(true).max_h(px(220.));
-                        for choice in &thoughts.choices {
-                            let action = ChatAction::SetConfig(
-                                slug.clone(),
-                                generation,
-                                thoughts.id.clone(),
-                                choice.value.clone(),
-                            );
-                            let workspace = workspace.clone();
-                            menu = menu.item(
-                                PopupMenuItem::new(choice.name.clone())
-                                    .checked(choice.value == thoughts.current)
-                                    .on_click(move |_, w, cx| {
-                                        let _ = workspace.update(cx, |s, cx| {
-                                            s.click(Click::Chat(action.clone()), w, cx)
-                                        });
-                                    }),
-                            );
-                        }
-                        menu
-                    },
-                )
-                .into_any_element(),
-        )
-    }
 
-    fn speed_selector(
-        &self,
-        task: &Conversation,
-        chat: Option<&Chat>,
-        enabled: bool,
-        compact: bool,
-        cx: &Context<Self>,
-    ) -> Option<AnyElement> {
-        let chat = chat?;
-        let speeds = chat.speeds.as_ref().filter(|s| s.choices.len() > 1)?;
-        let name = speeds
-            .choices
-            .iter()
-            .find(|c| c.value == speeds.current)
-            .map_or(speeds.current.0.as_ref(), |c| c.name.as_str());
-        let fast_on = speeds.current.0.as_ref() != "default";
-        let button = Button::new(SharedString::from(format!("chat-speed-{}", task.slug)))
-            .small()
-            .ghost()
-            .selected(fast_on)
-            .icon(gpui::assets::IconName::Zap)
-            .child(name.to_owned())
-            .accessibility_label(tf!("Select speed mode · {name}", "选择速度模式 · {name}"))
-            .tooltip(tf!("Speed mode · {name}", "速度模式 · {name}"))
-            .dropdown_caret(true);
-        if !enabled {
-            return Some(button.disabled(true).into_any_element());
-        }
-        let speeds = speeds.clone();
-        let slug = task.slug.clone();
-        let generation = chat.generation;
-        let workspace = cx.weak_entity();
-        Some(
-            button
-                .dropdown_menu_with_anchor(
-                    if compact {
-                        Anchor::BottomRight
-                    } else {
-                        Anchor::BottomLeft
-                    },
-                    move |mut menu, _, _| {
-                        menu = menu.scrollable(true).max_h(px(220.));
-                        for choice in &speeds.choices {
+        let thought_section = thoughts.map(|thoughts| {
+            let wrap = thoughts.choices.len() > 5;
+            let config_id = thoughts.id.clone();
+            let current = thoughts.current.clone();
+            let pills = thoughts.choices.iter().enumerate().map(|(idx, choice)| {
+                let selected = choice.value == current;
+                let value = choice.value.clone();
+                let name = choice.name.clone();
+                let weak_click = weak.clone();
+                let slug_click = slug.to_owned();
+                let config_id_click = config_id.clone();
+                div()
+                    .id(("model-popover-thought", idx))
+                    .debug_selector(move || format!("model-popover-thought-{idx}"))
+                    .role(Role::Tab)
+                    .aria_label(tf!("Thinking effort · {name}", "思考程度 · {name}"))
+                    .when(!wrap, |d| d.flex_1().min_w_0())
+                    .h(px(26.))
+                    .px_2()
+                    .rounded(px(6.5))
+                    .border_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_xs()
+                    .whitespace_nowrap()
+                    .when(selected, |d| {
+                        d.bg(cx.theme().ring.opacity(0.15))
+                            .border_color(cx.theme().ring.opacity(0.28))
+                            .text_color(cx.theme().foreground)
+                            .font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .when(!selected, |d| {
+                        d.border_color(transparent_black())
+                            .text_color(surfaces.soft)
+                            .when(can_select, |d| {
+                                d.cursor_pointer().hover(|s| {
+                                    s.bg(surfaces.tint).text_color(cx.theme().foreground)
+                                })
+                            })
+                    })
+                    .when(!can_select, |d| d.opacity(0.55))
+                    .when(can_select && !selected, |d| {
+                        d.on_click(move |_, w, cx| {
                             let action = ChatAction::SetConfig(
-                                slug.clone(),
+                                slug_click.clone(),
                                 generation,
-                                speeds.id.clone(),
-                                choice.value.clone(),
+                                config_id_click.clone(),
+                                value.clone(),
                             );
-                            let workspace = workspace.clone();
-                            menu = menu.item(
-                                PopupMenuItem::new(choice.name.clone())
-                                    .checked(choice.value == speeds.current)
-                                    .on_click(move |_, w, cx| {
-                                        let _ = workspace.update(cx, |s, cx| {
-                                            s.click(Click::Chat(action.clone()), w, cx)
-                                        });
-                                    }),
-                            );
-                        }
-                        menu
-                    },
+                            let _ = weak_click.update(cx, |s, cx| {
+                                s.click(Click::Chat(action.clone()), w, cx);
+                            });
+                        })
+                    })
+                    .child(div().min_w_0().truncate().child(name))
+            });
+
+            col()
+                .debug_selector(|| "model-popover-thoughts".into())
+                .w_full()
+                .gap_1p5()
+                .child(
+                    row()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            Icon::new(gpui::assets::IconName::Brain)
+                                .with_size(px(13.))
+                                .text_color(surfaces.sub),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(surfaces.soft)
+                                .child(t("Thinking Effort", "思考程度")),
+                        ),
                 )
-                .into_any_element(),
+                .child(
+                    row()
+                        .w_full()
+                        .p(px(3.))
+                        .gap(px(2.))
+                        .rounded(px(9.))
+                        .bg(surfaces.inset)
+                        .border_1()
+                        .border_color(surfaces.line)
+                        .when(wrap, |r| r.flex_wrap())
+                        .children(pills),
+                )
+        });
+
+        let speed_section = speeds.map(|speeds| {
+            let inline = speeds.choices.len() == 2;
+            let fast_on = speeds.current.0.as_ref() != "default";
+            let config_id = speeds.id.clone();
+            let current = speeds.current.clone();
+            let pills = speeds.choices.iter().enumerate().map(|(idx, choice)| {
+                let selected = choice.value == current;
+                let value = choice.value.clone();
+                let name = choice.name.clone();
+                let weak_click = weak.clone();
+                let slug_click = slug.to_owned();
+                let config_id_click = config_id.clone();
+                div()
+                    .id(("model-popover-speed", idx))
+                    .debug_selector(move || format!("model-popover-speed-{idx}"))
+                    .role(Role::Tab)
+                    .aria_label(tf!("Speed mode · {name}", "速度模式 · {name}"))
+                    .when(!inline, |d| d.flex_1().min_w_0())
+                    .h(px(if inline { 24. } else { 26. }))
+                    .px_2p5()
+                    .rounded(px(6.5))
+                    .border_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_xs()
+                    .whitespace_nowrap()
+                    .when(selected, |d| {
+                        d.bg(cx.theme().ring.opacity(0.15))
+                            .border_color(cx.theme().ring.opacity(0.28))
+                            .text_color(cx.theme().foreground)
+                            .font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .when(!selected, |d| {
+                        d.border_color(transparent_black())
+                            .text_color(surfaces.soft)
+                            .when(can_select, |d| {
+                                d.cursor_pointer().hover(|s| {
+                                    s.bg(surfaces.tint).text_color(cx.theme().foreground)
+                                })
+                            })
+                    })
+                    .when(!can_select, |d| d.opacity(0.55))
+                    .when(can_select && !selected, |d| {
+                        d.on_click(move |_, w, cx| {
+                            let action = ChatAction::SetConfig(
+                                slug_click.clone(),
+                                generation,
+                                config_id_click.clone(),
+                                value.clone(),
+                            );
+                            let _ = weak_click.update(cx, |s, cx| {
+                                s.click(Click::Chat(action.clone()), w, cx);
+                            });
+                        })
+                    })
+                    .child(div().min_w_0().truncate().child(name))
+            });
+
+            let label = row()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    Icon::new(gpui::assets::IconName::Zap)
+                        .with_size(px(13.))
+                        .text_color(if fast_on {
+                            cx.theme().ring
+                        } else {
+                            surfaces.sub
+                        }),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(surfaces.soft)
+                        .child(t("Speed", "速度模式")),
+                );
+            let track = row()
+                .p(px(3.))
+                .gap(px(2.))
+                .rounded(px(9.))
+                .bg(surfaces.inset)
+                .border_1()
+                .border_color(surfaces.line)
+                .when(!inline, |r| r.w_full())
+                .children(pills);
+
+            if inline {
+                row()
+                    .debug_selector(|| "model-popover-speeds".into())
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(label)
+                    .child(track)
+                    .into_any_element()
+            } else {
+                col()
+                    .debug_selector(|| "model-popover-speeds".into())
+                    .w_full()
+                    .gap_1p5()
+                    .child(label)
+                    .child(track)
+                    .into_any_element()
+            }
+        });
+
+        Some(
+            col()
+                .debug_selector(|| "model-popover-reasoning-footer".into())
+                .w_full()
+                .px_3()
+                .py_2p5()
+                .gap_2()
+                .border_t_1()
+                .border_color(surfaces.line)
+                .children(thought_section)
+                .children(speed_section),
         )
     }
 
@@ -7892,7 +8120,8 @@ impl Workspace {
             .choices
             .iter()
             .find(|choice| choice.value == modes.current);
-        let warning = Surfaces::new(cx).warning;
+        let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
+        let warning = surfaces.warning;
         let (name, icon) = mode_presentation(
             modes.current.0.as_ref(),
             current.map(|c| c.name.as_str()),
@@ -7906,14 +8135,28 @@ impl Workspace {
                     "选择当前会话的权限模式",
                 )
             });
+        let mode_icon = icon
+            .with_size(px(14.))
+            .flex_shrink_0()
+            .when(!enabled, |icon| icon.opacity(0.45));
         let button = Button::new(SharedString::from(format!("chat-mode-{}", task.slug)))
             .small()
             .ghost()
-            .icon(icon)
-            .child(div().max_w(px(104.)).truncate().child(name.to_owned()))
+            .child(
+                row()
+                    .items_center()
+                    .gap_1p5()
+                    .child(mode_icon)
+                    .child(div().max_w(px(104.)).truncate().child(name.to_owned()))
+                    .child(
+                        Icon::new(gpui::assets::IconName::ChevronDown)
+                            .with_size(px(12.))
+                            .flex_shrink_0()
+                            .when(enabled, |icon| icon.text_color(surfaces.sub)),
+                    ),
+            )
             .accessibility_label(tf!("Permission mode · {name}", "权限模式 · {name}"))
-            .tooltip(tooltip.to_owned())
-            .dropdown_caret(true);
+            .tooltip(tooltip.to_owned());
         if !enabled {
             return Some(button.disabled(true).into_any_element());
         }
@@ -8251,7 +8494,7 @@ fn user_message_bubble(surfaces: &Surfaces) -> Div {
         .bg(surfaces.bubble)
 }
 
-pub(super) const CHAT_COLUMN_MAX_WIDTH: f32 = 820.;
+const CHAT_COLUMN_MAX_WIDTH: f32 = 820.;
 
 pub(super) fn chat_column() -> Div {
     chat_column_for(ChatSurface::Main)
@@ -8710,10 +8953,12 @@ fn tool_status(status: ToolCallStatus) -> &'static str {
 }
 
 pub(super) fn segment_group(cx: &App) -> Div {
+    // Fixed 16px radius matches `rounded_full()` on a single 32px row (26px pill + 2×3px padding)
+    // and stays concentric with inner `rounded_full()` pills if `flex_wrap()` wraps to multiple rows.
     row()
         .p(px(3.))
         .gap(px(2.))
-        .rounded_full()
+        .rounded(px(16.))
         .bg(cx.theme().foreground.opacity(0.06))
         .border_1()
         .border_color(cx.theme().foreground.opacity(0.08))
@@ -8739,6 +8984,7 @@ pub(super) fn segment_pill_item(
         .flex()
         .items_center()
         .gap_1p5()
+        .whitespace_nowrap()
         .text_size(rems(0.78125))
         .when(selected, |d| {
             d.bg(cx.theme().ring.opacity(0.15))
@@ -8938,6 +9184,12 @@ impl Workspace {
             let input = input.read(cx);
             (input.value(), input.cursor())
         };
+        let slash_open = self
+            .chats
+            .popup
+            .trigger
+            .as_ref()
+            .is_some_and(|t| t.kind == composer::TriggerKind::Slash);
         self.chats.popup.sync(&value, cursor);
         if self.chats.popup.is_open() {
             self.chats
@@ -8951,6 +9203,20 @@ impl Workspace {
             .as_ref()
             .map(|trigger| trigger.kind)
         {
+            Some(composer::TriggerKind::Slash) if !slash_open => {
+                use yi_engine::extensions::Extensions;
+                let slug = self
+                    .chat_surface_task(surface)
+                    .map(|task| task.slug.clone());
+                if let Some(chat) = slug.and_then(|slug| self.chats.tasks.get_mut(&slug)) {
+                    chat.workbench_skills = Extensions::load(&self.ui_state_dir)
+                        .and_then(|config| config.enabled_skills(&self.ui_state_dir, None))
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|s| AvailableCommand::new(s.name, s.description))
+                        .collect();
+                }
+            }
             Some(composer::TriggerKind::Mention) => self.sync_references(cx),
             Some(composer::TriggerKind::Context) => self.ensure_workspace_file_index(cx),
             _ => {}
@@ -9018,16 +9284,15 @@ impl Workspace {
             return Default::default();
         };
         if trigger.kind == composer::TriggerKind::Slash {
-            let commands = self
-                .chats
-                .tasks
-                .get(&task.slug)
-                .map_or(&[][..], |c| c.available_commands.as_slice());
+            let Some(chat) = self.chats.tasks.get(&task.slug) else {
+                return Default::default();
+            };
             return ready(composer::build_slash_items(
                 &trigger.query,
                 task.agent,
                 self.view.is_git,
-                commands,
+                &chat.available_commands,
+                &chat.workbench_skills,
             ));
         }
         let workspace = self.view.library.workspace();
@@ -9538,8 +9803,7 @@ const MAX_FORK_CONTEXT_CHARS: usize = 16_000;
 const MAX_FORK_MESSAGE_CHARS: usize = 3_000;
 const FORK_CONTEXT_HEADER: &str = "[会话分叉上下文]\n";
 const FORK_CONTEXT_HEADER_EN: &str = "[Forked Session Context]\n";
-const FORK_PROMPT_DELIMITER: &str = "\n\n[分叉后的新消息]\n";
-const FORK_PROMPT_DELIMITER_EN: &str = "\n\n[New Message After Fork]\n";
+use yi_engine::session_messages::{FORK_PROMPT_DELIMITER, FORK_PROMPT_DELIMITER_EN};
 
 fn fork_prompt_delimiter() -> &'static str {
     t(FORK_PROMPT_DELIMITER_EN, FORK_PROMPT_DELIMITER)
@@ -10247,6 +10511,192 @@ mod unread_tests {
         .unwrap();
         assert_eq!(
             from_idle.next.target,
+            PendingTarget::Session("run-1".into())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pending_queue_prefers_unread_and_attention_while_viewing_running_sessions()
+    -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let project_dir = temp.path().join("demo");
+        std::fs::create_dir(&project_dir)?;
+        let mut store = Store::open(temp.path().join("data"))?;
+        store.add_with_name(&project_dir, None)?;
+        let p = store.library.selected.unwrap();
+
+        store.create_workspace(p, "开发".into(), Checkout::Project)?;
+        let ws0 = store.library.workspace().unwrap().id.clone();
+        store.create_session(
+            &ws0,
+            "idle".into(),
+            "空闲会话".into(),
+            Agent::CodexChat,
+            SessionLaunch::Active,
+        )?;
+        store.create_session(
+            &ws0,
+            "run-1".into(),
+            "进行中一".into(),
+            Agent::CodexChat,
+            SessionLaunch::Regular { activate: false },
+        )?;
+        store.create_session(
+            &ws0,
+            "run-2".into(),
+            "进行中二".into(),
+            Agent::CodexChat,
+            SessionLaunch::Regular { activate: false },
+        )?;
+        store.create_session(
+            &ws0,
+            "run-3".into(),
+            "进行中三".into(),
+            Agent::CodexChat,
+            SessionLaunch::Regular { activate: false },
+        )?;
+        store.create_session(
+            &ws0,
+            "side-run".into(),
+            "边栏运行".into(),
+            Agent::CodexChat,
+            SessionLaunch::Background,
+        )?;
+        store.create_session(
+            &ws0,
+            "ws0-unread".into(),
+            "本工作区已完成".into(),
+            Agent::CodexChat,
+            SessionLaunch::Regular { activate: false },
+        )?;
+
+        store.create_workspace(p, "移动端".into(), Checkout::Project)?;
+        let ws1 = store.library.workspace().unwrap().id.clone();
+        store.create_session(
+            &ws1,
+            "ws1-unread".into(),
+            "跨工作区已完成".into(),
+            Agent::CodexChat,
+            SessionLaunch::Regular { activate: false },
+        )?;
+        store.create_session(
+            &ws1,
+            "ws1-approval".into(),
+            "跨工作区待审批".into(),
+            Agent::CodexChat,
+            SessionLaunch::Regular { activate: false },
+        )?;
+
+        store.select_session("run-1")?;
+        let empty_mentions = BTreeSet::new();
+
+        // 1. Viewing a Running session when another session is Unread must still prioritize Unread
+        //    (not cycle to run-2 and display "Running (3)").
+        let statuses = HashMap::from([
+            ("run-1".to_owned(), (SessionStatus::Running, Some(10u64))),
+            ("run-2".to_owned(), (SessionStatus::Running, Some(20u64))),
+            ("run-3".to_owned(), (SessionStatus::Running, Some(30u64))),
+            (
+                "ws1-unread".to_owned(),
+                (SessionStatus::Unread, Some(15u64)),
+            ),
+            (
+                "ws0-unread".to_owned(),
+                (SessionStatus::Unread, Some(25u64)),
+            ),
+        ]);
+        let from_run1 = select_pending_queue(
+            &store.library,
+            Some(&PendingTarget::Session("run-1".into())),
+            None,
+            &empty_mentions,
+            |s| statuses.get(&s.slug).copied(),
+        )
+        .unwrap();
+        assert_eq!(from_run1.next.severity, PendingSeverity::Unread);
+        assert_eq!(
+            from_run1.next.target,
+            PendingTarget::Session("ws0-unread".into())
+        );
+
+        // 2. Viewing idle in main pane with a Running side chat must still prioritize Unread.
+        store.select_session("idle")?;
+        let side_statuses = HashMap::from([
+            ("side-run".to_owned(), (SessionStatus::Running, Some(10u64))),
+            ("run-2".to_owned(), (SessionStatus::Running, Some(20u64))),
+            ("run-3".to_owned(), (SessionStatus::Running, Some(30u64))),
+            (
+                "ws1-unread".to_owned(),
+                (SessionStatus::Unread, Some(15u64)),
+            ),
+        ]);
+        let from_side_run = select_pending_queue(
+            &store.library,
+            Some(&PendingTarget::Session("idle".into())),
+            Some(&PendingTarget::Session("side-run".into())),
+            &empty_mentions,
+            |s| side_statuses.get(&s.slug).copied(),
+        )
+        .unwrap();
+        assert_eq!(from_side_run.next.severity, PendingSeverity::Unread);
+        assert_eq!(
+            from_side_run.next.target,
+            PendingTarget::Session("ws1-unread".into())
+        );
+
+        // 3. Cycling actionable items stays within actionable items instead of dropping into Running.
+        let mixed_actionable = HashMap::from([
+            (
+                "ws1-approval".to_owned(),
+                (SessionStatus::Approval, Some(10u64)),
+            ),
+            (
+                "ws0-unread".to_owned(),
+                (SessionStatus::Unread, Some(20u64)),
+            ),
+            ("run-1".to_owned(), (SessionStatus::Running, Some(5u64))),
+            ("run-2".to_owned(), (SessionStatus::Running, Some(6u64))),
+        ]);
+        store.select_session("ws0-unread")?;
+        let from_last_actionable = select_pending_queue(
+            &store.library,
+            Some(&PendingTarget::Session("ws0-unread".into())),
+            None,
+            &empty_mentions,
+            |s| mixed_actionable.get(&s.slug).copied(),
+        )
+        .unwrap();
+        assert_eq!(
+            from_last_actionable.next.severity,
+            PendingSeverity::NeedsAttention
+        );
+        assert_eq!(
+            from_last_actionable.next.target,
+            PendingTarget::Session("ws1-approval".into())
+        );
+
+        // 4. When the only actionable item is already being viewed, fall back to Running cycling.
+        let single_actionable_and_running = HashMap::from([
+            (
+                "ws1-approval".to_owned(),
+                (SessionStatus::Approval, Some(10u64)),
+            ),
+            ("run-1".to_owned(), (SessionStatus::Running, Some(20u64))),
+            ("run-2".to_owned(), (SessionStatus::Running, Some(30u64))),
+        ]);
+        store.select_session("ws1-approval")?;
+        let fallback_to_running = select_pending_queue(
+            &store.library,
+            Some(&PendingTarget::Session("ws1-approval".into())),
+            None,
+            &empty_mentions,
+            |s| single_actionable_and_running.get(&s.slug).copied(),
+        )
+        .unwrap();
+        assert_eq!(fallback_to_running.next.severity, PendingSeverity::Running);
+        assert_eq!(
+            fallback_to_running.next.target,
             PendingTarget::Session("run-1".into())
         );
         Ok(())
@@ -11673,6 +12123,29 @@ mod unread_tests {
         });
         cx.run_until_parked();
 
+        workspace.update(cx, |ws, _| {
+            ws.ui_state_dir = root.path().to_owned();
+            yi_engine::skills::create(
+                &ws.ui_state_dir,
+                "---\nname: briefing\ndescription: 生成每日简报\n---\n\n生成简报",
+            )
+            .unwrap();
+        });
+        cx.simulate_input("/简报");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        workspace.read_with(cx, |ws, cx| {
+            assert_eq!(ws.chats.input.read(cx).value(), "[skill:briefing] ");
+            assert!(!ws.chats.popup.is_open());
+        });
+        assert!(inbox.try_recv_input().is_none());
+        cx.update(|w, cx| {
+            let input = workspace.read(cx).chats.input.clone();
+            input.update(cx, |s, cx| s.set_value("", w, cx));
+        });
+        cx.run_until_parked();
+
         // 1. Typing `/` and confirming `/compact` closes the popup without reopening it.
         cx.simulate_input("/");
         cx.run_until_parked();
@@ -12732,6 +13205,169 @@ mod unread_tests {
                 "closing the model popover should reset the model search input"
             );
         });
+    }
+
+    #[gpui::test]
+    fn model_popover_embeds_thought_and_speed_controls_and_stays_open_on_toggle(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::{
+            Phase, SelectConfig, SessionConfigOptionCategory, SessionConfigSelectOption, Workspace,
+        };
+        use std::sync::Arc;
+
+        cx.update(|cx| {
+            gpui::init(cx);
+            crate::ui::init(cx);
+        });
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Store::open(root.path().join("library")).unwrap();
+        store.new_session(0, 0, Agent::CodexChat).unwrap();
+        let slug = store.library.session().unwrap().slug.clone();
+        let unavailable_dir = root.path().join("no-backend");
+        std::fs::write(&unavailable_dir, []).unwrap();
+
+        let (core, inbox, _ack) = yi_session::Session::connected(Uuid::new_v4());
+        let (workspace, cx) = cx.add_window_view(|window, cx| {
+            let mut ws = Workspace::new(unavailable_dir, window, cx);
+            ws.view.library = store.library.clone();
+            ws.view.work_dir = Some(root.path().to_path_buf());
+            let chat = ws.chats.tasks.entry(slug.clone()).or_default();
+            chat.core = core;
+            chat.core.phase = Phase::Idle;
+            chat.models = Some(Arc::new(SelectConfig {
+                id: "model".into(),
+                category: SessionConfigOptionCategory::Model,
+                current: "gpt-6.3-astra".into(),
+                choices: vec![
+                    SessionConfigSelectOption::new("gpt-6.3-astra", "GPT-6.3 Astra"),
+                    SessionConfigSelectOption::new("gpt-6.4-nova", "GPT-6.4 Nova"),
+                ],
+            }));
+            chat.thoughts = Some(Arc::new(SelectConfig {
+                id: "reasoning_effort".into(),
+                category: SessionConfigOptionCategory::ThoughtLevel,
+                current: "high".into(),
+                choices: vec![
+                    SessionConfigSelectOption::new("low", "低"),
+                    SessionConfigSelectOption::new("medium", "中"),
+                    SessionConfigSelectOption::new("high", "高"),
+                ],
+            }));
+            chat.speeds = Some(Arc::new(SelectConfig {
+                id: "speed".into(),
+                category: SessionConfigOptionCategory::Other("speed".into()),
+                current: "default".into(),
+                choices: vec![
+                    SessionConfigSelectOption::new("default", "标准"),
+                    SessionConfigSelectOption::new("fast", "快速"),
+                ],
+            }));
+            ws
+        });
+        for _ in 0..3 {
+            cx.run_until_parked();
+            cx.update(|w, cx| w.draw(cx).clear(cx));
+        }
+
+        let trigger = cx
+            .debug_bounds("chat-model-trigger")
+            .expect("unified model trigger should be painted");
+        cx.simulate_click(trigger.center(), Default::default());
+        for _ in 0..3 {
+            cx.run_until_parked();
+            cx.update(|w, cx| w.draw(cx).clear(cx));
+        }
+
+        assert!(cx.debug_bounds("model-popover-content").is_some());
+        assert!(cx.debug_bounds("model-popover-reasoning-footer").is_some());
+        assert!(cx.debug_bounds("model-popover-thoughts").is_some());
+        assert!(cx.debug_bounds("model-popover-speeds").is_some());
+
+        // Clicking a model choice sends SetConfig and keeps the popover open so reasoning options can still be adjusted.
+        let model_opt = cx
+            .debug_bounds("model-popover-choice-1")
+            .expect("second model choice should be painted");
+        cx.simulate_click(model_opt.center(), Default::default());
+        for _ in 0..3 {
+            cx.run_until_parked();
+            cx.update(|w, cx| w.draw(cx).clear(cx));
+        }
+        assert!(
+            cx.debug_bounds("model-popover-content").is_some(),
+            "selecting a model should keep model popover open for reasoning adjustments"
+        );
+        let req = inbox.try_recv().expect("model SetConfig should be sent");
+        assert!(matches!(
+            req,
+            yi_session::worker::Request::Send(
+                crate::acp::Input::SetConfig(id, val, SessionConfigOptionCategory::Model),
+                _,
+            ) if id.0.as_ref() == "model" && val.0.as_ref() == "gpt-6.4-nova"
+        ));
+        workspace.update(cx, |ws, cx| {
+            let chat = ws.chats.tasks.get_mut(&slug).unwrap();
+            chat.core.phase = Phase::Idle;
+            cx.notify();
+        });
+        for _ in 0..3 {
+            cx.run_until_parked();
+            cx.update(|w, cx| w.draw(cx).clear(cx));
+        }
+
+        // Clicking a thought level sends SetConfig and keeps the popover open.
+        let thought_opt = cx
+            .debug_bounds("model-popover-thought-0")
+            .expect("thought option should be painted");
+        cx.simulate_click(thought_opt.center(), Default::default());
+        for _ in 0..3 {
+            cx.run_until_parked();
+            cx.update(|w, cx| w.draw(cx).clear(cx));
+        }
+        assert!(
+            cx.debug_bounds("model-popover-content").is_some(),
+            "selecting thought effort should keep model popover open"
+        );
+        let req = inbox.try_recv().expect("thought SetConfig should be sent");
+        assert!(matches!(
+            req,
+            yi_session::worker::Request::Send(
+                crate::acp::Input::SetConfig(id, val, SessionConfigOptionCategory::ThoughtLevel),
+                _,
+            ) if id.0.as_ref() == "reasoning_effort" && val.0.as_ref() == "low"
+        ));
+
+        // Simulate backend acknowledging the thought update, then toggle speed mode.
+        workspace.update(cx, |ws, cx| {
+            let chat = ws.chats.tasks.get_mut(&slug).unwrap();
+            chat.core.phase = Phase::Idle;
+            cx.notify();
+        });
+        for _ in 0..3 {
+            cx.run_until_parked();
+            cx.update(|w, cx| w.draw(cx).clear(cx));
+        }
+
+        let speed_opt = cx
+            .debug_bounds("model-popover-speed-1")
+            .expect("speed option should be painted");
+        cx.simulate_click(speed_opt.center(), Default::default());
+        for _ in 0..3 {
+            cx.run_until_parked();
+            cx.update(|w, cx| w.draw(cx).clear(cx));
+        }
+        assert!(
+            cx.debug_bounds("model-popover-content").is_some(),
+            "toggling speed mode should keep model popover open"
+        );
+        let req = inbox.try_recv().expect("speed SetConfig should be sent");
+        assert!(matches!(
+            req,
+            yi_session::worker::Request::Send(
+                crate::acp::Input::SetConfig(id, val, SessionConfigOptionCategory::Other(ref cat)),
+                _,
+            ) if id.0.as_ref() == "speed" && val.0.as_ref() == "fast" && cat == "speed"
+        ));
     }
 
     #[gpui::test]

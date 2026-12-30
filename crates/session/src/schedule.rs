@@ -341,6 +341,9 @@ impl Completion {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScheduledTask {
     pub id: Uuid,
+    /// 跨机派单标记在创建时确定，编辑任务或重启后仍沿用原权限边界。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delegated: bool,
     pub name: String,
     pub enabled: bool,
     pub trigger: ScheduleTrigger,
@@ -393,6 +396,7 @@ impl ScheduledTask {
 #[derive(Clone, Debug)]
 pub struct ScheduleDraft {
     pub id: Option<Uuid>,
+    pub delegated: bool,
     pub name: String,
     pub enabled: bool,
     pub trigger: ScheduleTrigger,
@@ -567,6 +571,7 @@ impl ScheduleStore {
         } else {
             let mut task = ScheduledTask {
                 id: Uuid::new_v4(),
+                delegated: draft.delegated,
                 name,
                 enabled: draft.enabled,
                 trigger,
@@ -1326,6 +1331,7 @@ mod tests {
     fn interval_draft(every_minutes: u32) -> ScheduleDraft {
         ScheduleDraft {
             id: None,
+            delegated: false,
             name: "巡检".into(),
             enabled: true,
             trigger: ScheduleTrigger::Interval { every_minutes },
@@ -1428,6 +1434,7 @@ mod tests {
             .upsert(
                 ScheduleDraft {
                     id: None,
+                    delegated: false,
                     name: "一次性提醒".into(),
                     enabled: true,
                     trigger: ScheduleTrigger::Once {
@@ -1449,6 +1456,7 @@ mod tests {
             .upsert(
                 ScheduleDraft {
                     id: None,
+                    delegated: false,
                     name: "每小时巡检".into(),
                     enabled: true,
                     trigger: ScheduleTrigger::Interval { every_minutes: 60 },

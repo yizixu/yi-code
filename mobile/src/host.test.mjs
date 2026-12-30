@@ -2,6 +2,10 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createHost } from '../host.js';
 
+const fragment = '#pair=' + Buffer.from(JSON.stringify({
+  v: 2, host: Buffer.alloc(32, 1).toString('base64url'), name: '电脑', invite: Buffer.alloc(32, 2).toString('base64url'),
+})).toString('base64url');
+
 function page(url, scanner) {
   globalThis.location = new URL(url);
   globalThis.window = { YiCodeScanner: scanner };
@@ -16,7 +20,7 @@ function page(url, scanner) {
 }
 
 test('Web host 同步清除片段，配对链接只交付一次', async () => {
-  const link = `https://desktop.test:8443/#pair=${'a'.repeat(43)}`;
+  const link = 'https://desktop.test:8443/' + fragment;
   page(link);
   const host = createHost();
   assert.equal(location.href, 'https://desktop.test:8443/');
@@ -25,14 +29,14 @@ test('Web host 同步清除片段，配对链接只交付一次', async () => {
 });
 
 test('片段清除失败时不交付一次性码', async () => {
-  page(`https://desktop.test/#pair=${'a'.repeat(43)}`);
+  page('https://desktop.test/' + fragment);
   history.replaceState = () => { throw new Error('blocked'); };
   assert.deepEqual(await createHost().call('pair.startup'), { link: null, canScan: false, startupError: true });
 });
 
 test('只有鸿蒙本地顶层页面可调用扫码桥，扫码取消不返回链接', async () => {
   let starts = 0;
-  let result = JSON.stringify({ link: `https://desktop.test/#pair=${'a'.repeat(43)}` });
+  let result = JSON.stringify({ link: 'https://desktop.test/' + fragment });
   const scanner = {
     startScan() { starts++; return true; },
     takeScanResult() { return result; },

@@ -11,7 +11,6 @@
 //! into a quiet, shallow breathing haze.
 
 use super::*;
-use futures_util::FutureExt;
 use image::{Frame, RgbaImage};
 use std::time::Instant;
 
@@ -43,11 +42,25 @@ const TAU: f32 = std::f32::consts::TAU;
 #[derive(Default)]
 struct FloorCache {
     image: Option<Arc<RenderImage>>,
-    pending: Option<Task<Arc<RenderImage>>>,
+    pending: Option<Task<()>>,
     theme_key: Option<ThemeKey>,
-    requested: Option<RenderedParams>,
+    rendered: Option<RenderedParams>,
     last_tick: Option<Instant>,
     time: FloorTime,
+}
+
+impl FloorCache {
+    fn frame_delay(&self, now: Instant, energy: f32) -> Duration {
+        let Some(last) = self.last_tick else {
+            return Duration::ZERO;
+        };
+        let interval = if energy > 0.001 {
+            Duration::from_millis(42)
+        } else {
+            Duration::from_millis(100)
+        };
+        interval.saturating_sub(now.duration_since(last))
+    }
 }
 
 /// Integrate the extra speed while running. Multiplying total uptime by the
@@ -161,10 +174,17 @@ pub(super) fn ambient_floor(
     let energy = energy.clamp(0., 1.);
     let cache = local_view(id, window, cx, |window, cx: &mut Context<FloorCache>| {
         cx.observe_window_visibility(window, |state, visibility, _, cx| {
+            state.pending = None;
             state.last_tick = None;
             if visibility.is_visible() {
                 cx.notify();
             }
+        })
+        .detach();
+        cx.observe_window_activation(window, |state, _, cx| {
+            state.pending = None;
+            state.last_tick = None;
+            cx.notify();
         })
         .detach();
         cx.on_release_in(window, |state, window, _| {
@@ -237,42 +257,51 @@ fn paint_floor(
     let aspect = (w_px / h_px.max(1.)).clamp(1.6, 8.0);
     let theme_key = ThemeKey::new(dark, accent);
     let params = RenderedParams::new(energy, sink, aspect);
-    let now = Instant::now();
     let image = cache.update(cx, |state, cx| {
         if !window.is_visible() {
+            state.pending = None;
             state.last_tick = None;
             return state.image.clone();
         }
-        if let Some(previous) = state.last_tick.take() {
-            state.time.advance(now - previous, energy);
-        }
-        if animate {
-            state.last_tick = Some(now);
+        if !animate {
+            state.last_tick = None;
         }
         if state.theme_key != Some(theme_key) {
             state.pending = None;
-            state.requested = None;
+            state.rendered = None;
             state.theme_key = Some(theme_key);
             if let Some(old) = state.image.take() {
                 let _ = window.drop_image(old);
             }
         }
-        if let Some(next) = state.pending.as_mut().and_then(FutureExt::now_or_never) {
-            state.pending = None;
-            if let Some(old) = state.image.replace(next) {
-                let _ = window.drop_image(old);
-            }
-        }
-        if state.pending.is_none() && (animate || state.requested != Some(params)) {
-            let time = state.time;
-            state.requested = Some(params);
-            state.pending = Some(cx.background_executor().spawn(async move {
-                render_floor_image(w_px, h_px, accent, energy, dark, sink, time)
+        if state.pending.is_none() && (animate || state.rendered != Some(params)) {
+            // Pace texture generation independently of input, scrolling and display refresh.
+            let delay = state.frame_delay(cx.background_executor().now(), energy);
+            let previous = state.last_tick;
+            let mut time = state.time;
+            state.pending = Some(cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(delay).await;
+                let now = cx.background_executor().now();
+                if let Some(previous) = previous {
+                    time.advance(now - previous, energy);
+                }
+                let image = cx
+                    .background_executor()
+                    .spawn(async move {
+                        render_floor_image(w_px, h_px, accent, energy, dark, sink, time)
+                    })
+                    .await;
+                let _ = this.update_in(cx, |state, window, cx| {
+                    state.pending = None;
+                    state.rendered = Some(params);
+                    state.last_tick = animate.then_some(now);
+                    state.time = time;
+                    if let Some(old) = state.image.replace(image) {
+                        let _ = window.drop_image(old);
+                    }
+                    cx.notify();
+                });
             }));
-        }
-        if state.pending.is_some() {
-            let id = cx.entity_id();
-            window.on_next_frame(move |_, cx| cx.notify(id));
         }
         state.image.clone()
     });
@@ -892,11 +921,58 @@ fn fbm3(mut x: f32, mut y: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ::core::prelude::v1::test;
 
     fn sample_time(seconds: f32, energy: f32) -> FloorTime {
         let mut time = FloorTime::default();
         time.advance(Duration::from_secs_f32(seconds), energy);
         time
+    }
+
+    #[gpui::test]
+    fn input_repaints_do_not_advance_the_floor_deadline(cx: &mut gpui::TestAppContext) {
+        struct FloorView {
+            cache: Entity<FloorCache>,
+            energy: f32,
+        }
+        impl Render for FloorView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                floor_canvas(
+                    self.cache.clone(),
+                    hsla(0.6, 0.7, 0.5, 1.),
+                    self.energy,
+                    true,
+                    true,
+                    1.,
+                )
+            }
+        }
+
+        for (energy, interval) in [(0., 100), (1., 42)] {
+            let window = cx.open_window(size(px(480.), px(200.)), |_, cx| FloorView {
+                cache: cx.new(|_| FloorCache::default()),
+                energy,
+            });
+            cx.run_until_parked();
+            let image_id = |cx: &gpui::TestAppContext| {
+                window
+                    .read_with(cx, |view, cx| {
+                        view.cache.read(cx).image.as_ref().unwrap().id
+                    })
+                    .unwrap()
+            };
+            let first = image_id(cx);
+            for _ in 0..3 {
+                cx.executor().advance_clock(Duration::from_millis(10));
+                window.update(cx, |_, _, cx| cx.notify()).unwrap();
+                cx.run_until_parked();
+                assert_eq!(image_id(cx), first);
+            }
+            cx.executor()
+                .advance_clock(Duration::from_millis(interval - 25));
+            cx.run_until_parked();
+            assert_ne!(image_id(cx), first);
+        }
     }
 
     #[::core::prelude::v1::test]

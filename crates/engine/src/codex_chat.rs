@@ -16,7 +16,7 @@ use agent_client_protocol::v1::schema::{
 use anyhow::{Context, Result, anyhow, ensure};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     process::Stdio,
     sync::{
@@ -662,17 +662,17 @@ async fn probe_async<T>(query: impl AsyncFnOnce(&Rpc) -> Result<T>) -> Result<T>
     probed
 }
 
-fn yi_mcp_config(executable: &str, args: &[String], env: &BTreeMap<String, String>) -> String {
-    // TOML basic strings accept JSON escapes and also require escaping DEL.
-    let command = json!(executable);
-    let args = json!(args);
-    let env = env
-        .iter()
-        .map(|(name, value)| format!("{}={}", json!(name), json!(value)))
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!("mcp_servers.yi-code={{command={command}, args={args}, env={{{env}}}, enabled=true}}")
-        .replace('\u{7f}', "\\u007f")
+fn mcp_config(servers: &[(String, crate::extensions::Transport)]) -> Value {
+    let mut config = json!({});
+    for (name, server) in servers {
+        config[format!("mcp_servers.{name}")] = match server {
+            crate::extensions::Transport::Stdio { .. } => json!(server),
+            crate::extensions::Transport::Http { url, headers } => {
+                json!({"url":url,"http_headers":headers})
+            }
+        };
+    }
+    config
 }
 
 pub(crate) async fn connect(
@@ -692,8 +692,6 @@ pub(crate) async fn connect(
     ]);
     if let Some(host) = host {
         host.cli.configure(&mut command);
-        let (executable, args, env) = host.cli.mcp_command()?;
-        command.args(["-c", &yi_mcp_config(&executable, &args, &env)]);
     }
 
     let job = command::process_job().context(t(
@@ -842,6 +840,8 @@ pub(crate) async fn connect(
     };
     if let Some(host) = host {
         params["developerInstructions"] = json!(host.cli.instructions(None));
+        // Keep server arguments and environment out of the app-server command line.
+        params["config"] = mcp_config(&host.cli.servers);
     }
     let load_thread = async {
         let response = rpc.request(method, params, Duration::from_secs(30)).await?;
@@ -1029,6 +1029,13 @@ pub(crate) async fn connect(
             }
         };
         match input {
+            Input::Extensions(_) => {
+                // An untouched draft has no thread on disk yet for thread/resume.
+                if pending_draft {
+                    persist_thread().await?;
+                }
+                break;
+            }
             Input::Prompt(mut text, attachments) => {
                 if let Some(slash) = parse_codex_slash_command(&text, &custom_prompts) {
                     match slash {
@@ -1177,7 +1184,7 @@ pub(crate) async fn connect(
                             let (mcp, goal) = tokio::join!(
                                 rpc.request(
                                     "mcpServerStatus/list",
-                                    json!({"limit": 100}),
+                                    json!({"threadId": thread_id, "limit": 100}),
                                     Duration::from_secs(5),
                                 ),
                                 rpc.request(
@@ -1213,7 +1220,7 @@ pub(crate) async fn connect(
                             match rpc
                                 .request(
                                     "mcpServerStatus/list",
-                                    json!({"limit": 100}),
+                                    json!({"threadId": thread_id, "limit": 100}),
                                     Duration::from_secs(10),
                                 )
                                 .await
@@ -3430,25 +3437,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn yi_mcp_override_targets_one_server_and_escapes_windows_paths() {
-        let executable = r"C:\yi tools\yi.exe";
-        let env = BTreeMap::from([
-            ("YI_CODE_CLI".into(), executable.into()),
+    fn mcp_overrides_target_individual_servers_and_preserve_arguments() {
+        let builtin = json!({"command": r"C:\yi tools\yi.exe", "args": ["mcp"], "env": {"YI_CODE_SESSION_ID":"chat-42"}});
+        let reports = json!({"command":"node", "args":["a b"], "env":{"DIR":"C:\\数据目录\\\"引号\"\n\u{7f}"}});
+        let config = mcp_config(&[
             (
-                "YI_CODE_DATA_DIR".into(),
-                "C:\\数据目录\\\"引号\"\n\u{7f}".into(),
+                "yi-code".into(),
+                serde_json::from_value(builtin.clone()).unwrap(),
             ),
-            ("YI_CODE_SESSION_ID".into(), "chat-42".into()),
-            ("YI_CODE_WORKSPACE_ID".into(), "workspace-42".into()),
+            (
+                "reports".into(),
+                serde_json::from_value(reports.clone()).unwrap(),
+            ),
+            (
+                "docs".into(),
+                crate::extensions::Transport::Http {
+                    url: "https://example.org/mcp".into(),
+                    headers: [("X-Test".into(), "yes".into())].into(),
+                },
+            ),
         ]);
         assert_eq!(
-            yi_mcp_config(executable, &["mcp".into()], &env),
-            concat!(
-                r#"mcp_servers.yi-code={command="C:\\yi tools\\yi.exe", args=["mcp"], env={"#,
-                r#""YI_CODE_CLI"="C:\\yi tools\\yi.exe", "#,
-                r#""YI_CODE_DATA_DIR"="C:\\数据目录\\\"引号\"\n\u007f", "#,
-                r#""YI_CODE_SESSION_ID"="chat-42", "YI_CODE_WORKSPACE_ID"="workspace-42"}, enabled=true}"#,
-            ),
+            config,
+            json!({
+                "mcp_servers.yi-code": builtin,
+                "mcp_servers.reports": reports,
+                "mcp_servers.docs": {"url":"https://example.org/mcp", "http_headers":{"X-Test":"yes"}}
+            })
         );
     }
 
@@ -3881,6 +3896,7 @@ mod tests {
             allow_delegation: false,
             side_chat: false,
             schedule_id: None,
+            extensions: None,
         };
         let (conn, rx) = acp::Connection::open(task, temp.path().to_path_buf(), None)?;
         let mut ready = false;

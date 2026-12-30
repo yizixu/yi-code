@@ -255,14 +255,6 @@ impl HorizontalTabRevealGuard {
     }
 }
 
-impl IntoElement for HorizontalTabRevealGuard {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for HorizontalTabRevealGuard {
     type RequestLayoutState = ();
     type PrepaintState = ();

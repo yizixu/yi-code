@@ -55,7 +55,8 @@ impl ScheduleHost for Desktop<'_, '_> {
                 title,
                 agent,
             } => {
-                let cmd = Command::CreateSession(workspace, slug.clone(), title, agent, launch);
+                let cmd =
+                    Command::CreateSession(workspace, slug.clone(), title, agent, launch, None);
                 (slug, cmd)
             }
             Preparation::RunBot {

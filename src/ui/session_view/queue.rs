@@ -6,7 +6,7 @@ impl SessionView {
         let header = row()
             .justify_between()
             .child(tf!("Queued · {}", "待发 · {}", snapshot.queue.len()))
-            .when(!snapshot.running(), |d| {
+            .when(self.show_writes() && !snapshot.running(), |d| {
                 d.child(
                     self.action(
                         "resume",
@@ -28,18 +28,13 @@ impl SessionView {
             .children(snapshot.queue.iter().enumerate().map(|(index, item)| {
                 let message = item.id;
                 let count = item.attachment_count;
-                let editable = self.composer.is_some() && !item.notification;
+                let show_writes = self.show_writes();
+                let editable = show_writes && self.composer.is_some() && !item.notification;
                 let turn = snapshot
                     .active_messages
                     .first()
                     .copied()
                     .filter(|_| editable && snapshot.can_steer);
-                let remove = self.action(
-                    message,
-                    t("Remove", "移除"),
-                    move |id| Session::Dequeue { id, message },
-                    cx,
-                );
                 row()
                     .gap_2()
                     .flex_shrink_0()
@@ -99,7 +94,17 @@ impl SessionView {
                             )),
                         )
                     })
-                    .child(remove.ghost())
+                    .when(show_writes, |d| {
+                        d.child(
+                            self.action(
+                                message,
+                                t("Remove", "移除"),
+                                move |id| Session::Dequeue { id, message },
+                                cx,
+                            )
+                            .ghost(),
+                        )
+                    })
             }))
     }
 }

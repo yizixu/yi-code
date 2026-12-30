@@ -63,7 +63,7 @@ impl SessionView {
         }
 
         let keyword = keyword.to_owned();
-        let dir = self.dir.clone();
+        let client = self.client.clone();
         let query = cx.background_executor().spawn(async move {
             let action = Session::Read {
                 id,
@@ -71,7 +71,7 @@ impl SessionView {
                 search: Some(keyword.clone()),
                 since: None,
             };
-            let rows = cli::call_connected(&dir, cli::Command::Session { action })?;
+            let rows = client.call_connected(cli::Command::Session { action })?;
             let messages: Vec<Message> = serde_json::from_value(rows)?;
             let pattern = yi_engine::session_messages::matcher(&keyword);
             let hits = messages

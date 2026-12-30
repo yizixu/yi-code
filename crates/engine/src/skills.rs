@@ -3,7 +3,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsStr,
-    fs::{self, File, Metadata},
+    fs::{self, File},
     io::{self, Read, Write},
     path::{self, Component, Path, PathBuf, Prefix},
 };
@@ -15,10 +15,10 @@ use std::{
 };
 #[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
-    FILE_LIST_DIRECTORY, FILE_RENAME_INFO, FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo,
-    FileRenameInfo, GetFileInformationByHandle, SetFileInformationByHandle,
+    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_LIST_DIRECTORY, FILE_RENAME_INFO,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FileRenameInfo, GetFileInformationByHandle,
+    SetFileInformationByHandle,
 };
 
 pub const TOOL_GROUPS: &[(&str, &str)] = &[
@@ -28,6 +28,7 @@ pub const TOOL_GROUPS: &[(&str, &str)] = &[
     ("group", "Group"),
     ("schedule", "Schedule"),
     ("memory", "Memory"),
+    ("fleet", "Fleet"),
 ];
 
 pub fn tool_group_label(id: &str) -> &'static str {
@@ -38,6 +39,7 @@ pub fn tool_group_label(id: &str) -> &'static str {
         "group" => t("Group", "群聊"),
         "schedule" => t("Schedule", "定时任务"),
         "memory" => t("Memory", "记忆"),
+        "fleet" => t("Fleet", "跨机派单"),
         _ => "",
     }
 }
@@ -67,7 +69,7 @@ const BUILT_INS: &[(&str, &str)] = &[
     ),
 ];
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Skill {
     pub name: String,
     pub description: String,
@@ -98,26 +100,53 @@ pub fn list(dir: &Path) -> Result<Vec<Skill>> {
     Ok(skills)
 }
 
+pub(crate) fn summary(dir: &Path, name: &str) -> Result<Skill> {
+    load(dir, name).map(|(skill, _)| skill)
+}
+
 pub fn read(dir: &Path, name: &str) -> Result<String> {
+    load(dir, name).map(|(_, text)| text)
+}
+
+fn load(dir: &Path, name: &str) -> Result<(Skill, String)> {
     validate_name(name)?;
     if let Some(text) = built_in(name) {
-        return Ok(text.to_owned());
+        return Ok((parse_named(name, text)?, text.to_owned()));
     }
     let root = Directory::open(&dir.join("skills"), false)?
         .with_context(|| crate::tf!("Skill not installed: {name}", "未安装技能 {name}"))?;
-    load_user_skill(&root, name).map(|(_, text)| text)
+    load_user_skill(&root, name)
 }
 
 pub fn install(dir: &Path, source: &Path) -> Result<Skill> {
     let source = path::absolute(source)?;
-    let text = read_source(&source)?;
-    let skill = parse(&text).with_context(|| {
-        crate::tf!(
-            "Invalid skill source: {}",
-            "技能来源无效 {}",
-            source.display()
+    let (parent, name) = file_location(&source)?;
+    let path = parent.path.join(name);
+    if fs::symlink_metadata(&path)?.is_dir() {
+        let package = Directory::open(&path, false)?
+            .context(t("Skill directory missing", "找不到技能目录"))?;
+        let text = read_regular_file(&package.path.join(SKILL_FILE))?;
+        return install_package(dir, &text, Some(&package));
+    }
+    ensure!(
+        ends_in(&source, name)
+            && path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("md")),
+        t(
+            "Select a Markdown file or a directory containing SKILL.md",
+            "请选择 Markdown 文件或包含 SKILL.md 的目录"
         )
-    })?;
+    );
+    create(dir, &read_regular_file(&path)?)
+}
+
+pub fn create(dir: &Path, text: &str) -> Result<Skill> {
+    install_package(dir, text, None)
+}
+
+fn install_package(dir: &Path, text: &str, source: Option<&Directory>) -> Result<Skill> {
+    let skill = parse(text)?;
     ensure!(
         built_in(&skill.name).is_none(),
         crate::tf!(
@@ -129,9 +158,28 @@ pub fn install(dir: &Path, source: &Path) -> Result<Skill> {
 
     let root = Directory::open(&dir.join("skills"), true)?
         .context(t("Failed to create skills directory", "无法创建技能目录"))?;
+    publish_directory(&root, OsStr::new(&skill.name), text, source)?;
+    Ok(skill)
+}
+
+fn publish_directory(
+    parent: &Directory,
+    name: &OsStr,
+    text: &str,
+    source: Option<&Directory>,
+) -> Result<()> {
+    if let Some(source) = source {
+        ensure!(
+            !parent.path.starts_with(&source.path),
+            t(
+                "Destination is inside the skill directory",
+                "目标位于技能目录内"
+            )
+        );
+    }
     let staged = tempfile::Builder::new()
         .prefix(".install-")
-        .tempdir_in(&root.path)?;
+        .tempdir_in(&parent.path)?;
     {
         #[cfg(windows)]
         let staging_handle = open_directory(staged.path(), DELETE)?;
@@ -139,25 +187,84 @@ pub fn install(dir: &Path, source: &Path) -> Result<Skill> {
         output.write_all(text.as_bytes())?;
         output.sync_all()?;
         drop(output);
+        if let Some(source) = source {
+            walk_resources(&source.path, Path::new(""), &mut |relative, file| {
+                let target = staged.path().join(relative);
+                if let Some(mut input) = file {
+                    let mut output = File::create_new(target)?;
+                    io::copy(&mut input, &mut output)?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let executable = input.metadata()?.permissions().mode() & 0o111;
+                        let mut permissions = output.metadata()?.permissions();
+                        permissions.set_mode(permissions.mode() | executable);
+                        output.set_permissions(permissions)?;
+                    }
+                    output.sync_all()?;
+                } else {
+                    fs::create_dir(target)?;
+                }
+                Ok(())
+            })?;
+        }
+        let target = parent.path.join(name);
         #[cfg(windows)]
-        let result = rename_new(&staging_handle, &root.path.join(&skill.name));
+        let result = rename_new(&staging_handle, &target);
         #[cfg(unix)]
-        let result = rename_new(staged.path(), &root.path.join(&skill.name));
+        let result = rename_new(staged.path(), &target);
         result.with_context(|| {
             crate::tf!(
-                "Failed to install skill {}; destination must not exist",
-                "无法安装技能 {}，目标须为空缺",
-                skill.name
+                "Failed to create skill directory {}, destination must be new",
+                "无法创建技能目录 {}，目标须为空缺",
+                target.display()
             )
         })?;
     }
     let _ = staged.keep();
-    Ok(skill)
+    Ok(())
+}
+
+pub fn update(dir: &Path, name: &str, original: &str, text: &str) -> Result<()> {
+    validate_name(name)?;
+    ensure!(
+        built_in(name).is_none(),
+        t("Built-in skills are read-only", "内置技能只读")
+    );
+    parse_named(name, text)?;
+    let root = Directory::open(&dir.join("skills"), false)?
+        .context(t("Skills directory missing", "找不到技能目录"))?;
+    let directory = root.path.join(name);
+    let _handle = open_directory(&directory, 0)?;
+    let target = directory.join(SKILL_FILE);
+    let mut staged = tempfile::NamedTempFile::new_in(&root.path)?;
+    staged.write_all(text.as_bytes())?;
+    staged.as_file().sync_all()?;
+    ensure!(
+        read_regular_file(&target)? == original,
+        t(
+            "Skill changed. Reopen it before saving.",
+            "技能已变更，请重新打开后再保存。"
+        )
+    );
+    staged.persist(target)?;
+    Ok(())
 }
 
 pub fn export(dir: &Path, name: &str, destination: &Path) -> Result<()> {
     let text = read(dir, name)?;
     let (parent, file_name) = file_location(destination)?;
+    if !destination
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+    {
+        let source = if built_in(name).is_some() {
+            None
+        } else {
+            Some(installed_directory(dir, name)?)
+        };
+        return publish_directory(&parent, file_name, &text, source.as_ref());
+    }
     ensure!(
         ends_in(destination, file_name),
         t(
@@ -198,8 +305,16 @@ pub fn remove(dir: &Path, name: &str) -> Result<()> {
         let skill_handle = open_directory(&skill_dir, DELETE)?;
         #[cfg(unix)]
         let _handle = open_directory(&skill_dir, 0)?;
-        // 内容损坏的单文件技能也可以卸载。
-        open_regular_file(&single_skill_file(&skill_dir)?, 0)?;
+        // 仅允许损坏的单文件技能直接卸载，带资源的目录须确认技能身份。
+        let text = read_regular_file(&skill_dir.join(SKILL_FILE))?;
+        let mut has_resources = false;
+        walk_resources(&skill_dir, Path::new(""), &mut |_, _| {
+            has_resources = true;
+            Ok(())
+        })?;
+        if has_resources {
+            parse_named(name, &text)?;
+        }
         #[cfg(windows)]
         let result = rename_new(&skill_handle, &removed);
         #[cfg(unix)]
@@ -207,31 +322,7 @@ pub fn remove(dir: &Path, name: &str) -> Result<()> {
         result
             .with_context(|| crate::tf!("Failed to remove skill {name}", "无法卸载技能 {name}"))?;
     }
-    let cleanup = || -> Result<()> {
-        #[cfg(unix)]
-        fs::remove_file(single_skill_file(&removed)?)?;
-        #[cfg(windows)]
-        {
-            let _removed_handle = open_directory(&removed, 0)?;
-            let file = open_regular_file(&single_skill_file(&removed)?, DELETE)?;
-            let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
-            // 删除已校验的文件句柄对应的文件，避免重新按路径打开。
-            if unsafe {
-                SetFileInformationByHandle(
-                    file.as_raw_handle(),
-                    FileDispositionInfo,
-                    (&raw const disposition).cast(),
-                    size_of::<FILE_DISPOSITION_INFO>() as u32,
-                )
-            } == 0
-            {
-                return Err(io::Error::last_os_error().into());
-            }
-        }
-        fs::remove_dir(&removed)?;
-        Ok(())
-    };
-    cleanup().with_context(|| {
+    fs::remove_dir_all(&removed).with_context(|| {
         crate::tf!(
             "Skill removed, but failed to clean up directory {}",
             "技能已卸载，清理目录失败 {}",
@@ -240,54 +331,90 @@ pub fn remove(dir: &Path, name: &str) -> Result<()> {
     })
 }
 
-fn read_source(source: &Path) -> Result<String> {
-    if source.file_name().is_none() {
-        let source = Directory::open(source, false)?.context(t(
-            "Skill source directory does not exist",
-            "技能来源目录不存在",
-        ))?;
-        return read_regular_file(&single_skill_file(&source.path)?);
+// Open each directory before descending and keep its handle live while visiting children.
+fn walk_resources(
+    root: &Path,
+    relative: &Path,
+    visit: &mut impl FnMut(&Path, Option<File>) -> Result<()>,
+) -> Result<()> {
+    for entry in fs::read_dir(root.join(relative))? {
+        let entry = entry?;
+        let name = entry.file_name();
+        check_component(&name)?;
+        let path = relative.join(name);
+        if path == Path::new(SKILL_FILE) {
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            let _handle = open_directory(&entry.path(), 0)?;
+            visit(&path, None)?;
+            walk_resources(root, &path, visit)?;
+        } else {
+            visit(&path, Some(open_regular_file(&entry.path(), 0)?))?;
+        }
     }
-    let (parent, source_name) = file_location(source)?;
-    let path = parent.path.join(source_name);
-    let metadata = fs::symlink_metadata(&path).with_context(|| {
-        crate::tf!(
-            "Failed to read skill source {}",
-            "无法读取技能来源 {}",
-            path.display()
-        )
-    })?;
-    ensure!(
-        plain(&metadata),
-        crate::tf!(
-            "Skill source cannot be a link: {}",
-            "技能来源是链接 {}",
-            path.display()
-        )
-    );
-    if metadata.is_dir() {
-        let _source_handle = open_directory(&path, 0)?;
-        return read_regular_file(&single_skill_file(&path)?);
-    }
-    ensure!(
-        ends_in(source, source_name),
-        t(
-            "Skill file path must end with a file name",
-            "技能文件路径须以文件名结尾"
-        )
-    );
-    ensure!(
-        path.extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("md")),
-        crate::tf!(
-            "Skill source must be a .md file or a directory containing only {SKILL_FILE}",
-            "技能来源须为 .md 文件或仅含 {SKILL_FILE} 的目录"
-        )
-    );
-    read_regular_file(&path)
+    Ok(())
 }
 
-fn built_in(name: &str) -> Option<&'static str> {
+fn installed_directory(dir: &Path, name: &str) -> Result<Directory> {
+    validate_name(name)?;
+    Directory::open(&dir.join("skills").join(name), false)?
+        .with_context(|| crate::tf!("Skill not installed: {name}", "未安装技能 {name}"))
+}
+
+#[derive(Serialize)]
+pub struct Document {
+    name: String,
+    pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    directory: Option<PathBuf>,
+    pub files: Vec<String>,
+}
+
+pub fn document(dir: &Path, name: &str) -> Result<Document> {
+    let content = read(dir, name)?;
+    let mut files = Vec::new();
+    let directory = if built_in(name).is_some() {
+        None
+    } else {
+        let package = installed_directory(dir, name)?;
+        walk_resources(&package.path, Path::new(""), &mut |path, file| {
+            if file.is_some() {
+                files.push(
+                    path.to_str()
+                        .context(t("Invalid file name", "文件名无效"))?
+                        .replace('\\', "/"),
+                );
+            }
+            Ok(())
+        })?;
+        files.sort_unstable();
+        Some(dunce::simplified(&package.path).to_owned())
+    };
+    Ok(Document {
+        name: name.to_owned(),
+        content,
+        directory,
+        files,
+    })
+}
+
+pub(crate) fn read_resource(dir: &Path, name: &str, relative: &str) -> Result<Vec<u8>> {
+    let package = installed_directory(dir, name)?;
+    ensure!(
+        relative.split('/').all(|part| !part.is_empty()
+            && part != "."
+            && check_component(OsStr::new(part)).is_ok()),
+        t("Invalid resource path", "技能资源路径无效")
+    );
+    let target = package.path.join(relative);
+    let (parent, file) = file_location(&target)?;
+    let mut data = Vec::new();
+    open_regular_file(&parent.path.join(file), 0)?.read_to_end(&mut data)?;
+    Ok(data)
+}
+
+pub fn built_in(name: &str) -> Option<&'static str> {
     BUILT_INS
         .iter()
         .find(|&&(key, _)| key == name)
@@ -344,6 +471,14 @@ fn parse_named(name: &str, text: &str) -> Result<Skill> {
     Ok(skill)
 }
 
+pub(crate) fn mentions(text: &str) -> std::collections::BTreeSet<&str> {
+    text.split("[skill:")
+        .skip(1)
+        .filter_map(|token| token.split_once(']').map(|(name, _)| name))
+        .filter(|name| validate_name(name).is_ok())
+        .collect()
+}
+
 fn validate_name(name: &str) -> Result<()> {
     let reserved = matches!(name, "con" | "prn" | "aux" | "nul")
         || matches!(
@@ -367,7 +502,7 @@ fn validate_name(name: &str) -> Result<()> {
 fn load_user_skill(root: &Directory, name: &str) -> Result<(Skill, String)> {
     let path = root.path.join(name);
     let _handle = open_directory(&path, 0)?;
-    let text = read_regular_file(&single_skill_file(&path)?)?;
+    let text = read_regular_file(&path.join(SKILL_FILE))?;
     let skill = parse_named(name, &text).with_context(|| {
         crate::tf!(
             "Installed skill is invalid: {name}",
@@ -375,23 +510,6 @@ fn load_user_skill(root: &Directory, name: &str) -> Result<(Skill, String)> {
         )
     })?;
     Ok((skill, text))
-}
-
-fn single_skill_file(directory: &Path) -> Result<PathBuf> {
-    let mut entries = fs::read_dir(directory)?;
-    let first = entries.next().transpose()?.context(t(
-        "Skill directory is missing SKILL.md",
-        "技能目录缺少 SKILL.md",
-    ))?;
-    ensure!(
-        first.file_name() == SKILL_FILE && entries.next().transpose()?.is_none(),
-        crate::tf!(
-            "Skill directory must contain only {SKILL_FILE} with no attachments or scripts: {}",
-            "技能目录须只含 {SKILL_FILE}，且不能包含附件或脚本 {}",
-            directory.display()
-        )
-    );
-    Ok(first.path())
 }
 
 fn file_location(path: &Path) -> Result<(Directory, &OsStr)> {
@@ -421,7 +539,7 @@ fn ends_in(path: &Path, name: &OsStr) -> bool {
 }
 
 #[cfg(windows)]
-fn plain(metadata: &Metadata) -> bool {
+fn plain(metadata: &fs::Metadata) -> bool {
     metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
 }
 
@@ -483,11 +601,6 @@ fn open_regular_file(path: &Path, extra_access: u32) -> Result<File> {
         )
     );
     Ok(file)
-}
-
-#[cfg(unix)]
-fn plain(metadata: &Metadata) -> bool {
-    !metadata.is_symlink()
 }
 
 #[cfg(unix)]
@@ -721,6 +834,21 @@ mod tests {
     }
 
     #[test]
+    fn updates_validate_identity_and_preserve_concurrent_changes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        let name = create(dir, DOCUMENT)?.name;
+        let edited = DOCUMENT.replace("第一行", "新描述");
+        update(dir, &name, DOCUMENT, &edited)?;
+        assert!(update(dir, &name, DOCUMENT, DOCUMENT).is_err());
+        assert!(update(dir, &name, &edited, &edited.replace(&name, "another")).is_err());
+        assert!(update(dir, "yi-code", "", &edited).is_err());
+        assert_eq!(read(dir, &name)?, edited);
+        assert_eq!(list(dir)?[0].description, "新描述 第二行");
+        Ok(())
+    }
+
+    #[test]
     fn install_export_remove_and_reinstall_keep_the_original_bytes() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let dir = temp.path().join("data");
@@ -773,7 +901,8 @@ mod tests {
         let package = root.join("attached");
         let attachment = package.join(".support");
         fs::write(&attachment, "附属内容")?;
-        assert!(install(dir, &package).is_err());
+        assert!(install(dir, &package).is_ok());
+        remove(dir, "sample-skill")?;
         let occupied = root.join("sample-skill");
         fs::create_dir(&occupied)?;
         assert!(install(dir, &root.join("mismatch")).is_err());
@@ -785,6 +914,41 @@ mod tests {
         assert_eq!(fs::read_to_string(attachment)?, "附属内容");
         remove(dir, "broken")?;
         assert!(!root.join("broken").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn package_resources_survive_edit_and_export_and_reject_links() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        let package = dir.join("package");
+        fs::create_dir_all(package.join("assets/图片"))?;
+        fs::create_dir_all(package.join("scripts"))?;
+        fs::write(package.join(SKILL_FILE), DOCUMENT)?;
+        let asset = "assets/图片/icon.bin";
+        fs::write(package.join(asset), [0, 255, 1])?;
+        fs::write(package.join("scripts/run.py"), "print(1)")?;
+        let name = install(dir, &package)?.name;
+        update(dir, &name, DOCUMENT, &DOCUMENT.replace("第一行", "编辑"))?;
+        let doc = document(dir, &name)?;
+        assert_eq!(doc.files, [asset, "scripts/run.py"]);
+        assert!(doc.content.contains("编辑"));
+        assert!(read_resource(dir, &name, "../sample-skill/SKILL.md").is_err());
+        let dest = dir.join("export");
+        export(dir, &name, &dest)?;
+        assert_eq!(fs::read(dest.join(asset))?, [0, 255, 1]);
+        assert!(export(dir, &name, &dest).is_err());
+        let installed = doc.directory.unwrap();
+        assert!(export(dir, &name, &installed.join("copy")).is_err());
+        let link = installed.join("scripts/link");
+        fs::hard_link(package.join(SKILL_FILE), &link)?;
+        assert!(document(dir, &name).is_err());
+        assert!(remove(dir, &name).is_err());
+        assert!(export(dir, &name, &dir.join("invalid")).is_err());
+        assert!(!dir.join("invalid").exists());
+        fs::remove_file(link)?;
+        remove(dir, &name)?;
+        assert!(!installed.exists());
         Ok(())
     }
 

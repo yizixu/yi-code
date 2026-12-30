@@ -16,7 +16,7 @@ assert root.is_dir()
 assert cwd.is_relative_to(root.parent)
 key = os.environ["YI_CODE_ACP_TEST_SESSION"]
 assert Path(key).name == key
-resume = key.startswith("resume-")
+resume = key.startswith("resume-") or (root / f"{key}.resume").exists()
 unsupported = key.startswith("none-") or (root / f"{key}.disable").exists()
 auth = key.startswith("auth-") or (root / "auth-required").exists()
 saved = root / f"{key}.json"
@@ -118,24 +118,36 @@ for line in sys.stdin:
     method = request.get("method")
     params = request.get("params", {})
     request_id = request.get("id")
-    if method in {"session/new", "session/load", "session/resume"} and "YI_CODE_CLI" in os.environ:
-        server, = params["mcpServers"]
-        assert server["name"] == "yi-code" and server["args"] == ["--mcp-worker"]
-        assert Path(server["command"]).is_file()
-        supplied = {entry["name"]: entry["value"] for entry in server["env"]}
-        for name in ("YI_CODE_SESSION_ID", "YI_CODE_WORKSPACE_ID", "YI_CODE_DATA_DIR", "YI_CODE_CLI"):
-            assert supplied[name] == os.environ[name]
+    if method in {"session/new", "session/load", "session/resume"}:
+        servers = params.get("mcpServers") or []
+        yi_servers = [item for item in servers if item.get("name") == "yi-code"]
+        assert len(yi_servers) <= 1, servers
+        if yi_servers:
+            server = yi_servers[0]
+            assert server["args"] == ["--mcp-worker"]
+            assert Path(server["command"]).is_file()
+            supplied = {entry["name"]: entry["value"] for entry in server["env"]}
+            assert supplied["YI_CODE_SESSION_ID"] == key
+            for name in ("YI_CODE_SESSION_ID", "YI_CODE_WORKSPACE_ID", "YI_CODE_DATA_DIR", "YI_CODE_CLI"):
+                if name in os.environ:
+                    assert supplied[name] == os.environ[name]
+                else:
+                    assert supplied.get(name)
     if method == "session/prompt" and params["prompt"][0].get("text", "").startswith("[yi-code CLI]\n"):
         instructions, text = params["prompt"][0]["text"].split("\n[/yi-code CLI]\n\n", 1)
-        assert "YI_CODE_CLI" in instructions
-        assert os.environ["YI_CODE_SESSION_ID"] == key
-        identity = subprocess.check_output(
-            [os.environ["YI_CODE_CLI"], "whoami", "--json"],
-            encoding="utf-8", timeout=8, creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-        )
-        identity = json.loads(identity)["result"]
-        assert identity["session_id"] == key
-        record(cli_injected=True, workspace=identity["workspace_id"], instructions=instructions)
+        assert f"session_id={key}" in instructions and "workspace_id=" in instructions, instructions
+        if "YI_CODE_SESSION_ID" in os.environ:
+            assert os.environ["YI_CODE_SESSION_ID"] == key
+        workspace = os.environ.get("YI_CODE_WORKSPACE_ID")
+        if "YI_CODE_CLI" in os.environ:
+            identity = subprocess.check_output(
+                [os.environ["YI_CODE_CLI"], "whoami", "--json"],
+                encoding="utf-8", timeout=8, creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
+            identity = json.loads(identity)["result"]
+            assert identity["session_id"] == key
+            workspace = identity["workspace_id"]
+        record(cli_injected=True, workspace=workspace, instructions=instructions)
         params["prompt"][0]["text"] = text
     if method == "session/prompt" and params["prompt"][0].get("text", "").startswith("[yi-code 群聊]\n"):
         context, text = params["prompt"][0]["text"].split("\n[/yi-code 群聊]\n\n", 1)
@@ -154,6 +166,7 @@ for line in sys.stdin:
                 "protocolVersion": 1,
                 "agentInfo": {"name": "yi-fixture", "version": "1"},
                 "agentCapabilities": {
+                    "mcpCapabilities": {"http": True},
                     "loadSession": not resume and not unsupported,
                     "sessionCapabilities": {"resume": {}}
                     if resume and not unsupported

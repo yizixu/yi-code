@@ -1,4 +1,5 @@
-import type { SyncRequest } from "./sync";
+import type { PageReader, SyncRequest } from "./sync";
+import type { Transport } from "./transport";
 
 export type Session = {
   id: string;
@@ -54,46 +55,19 @@ export type SessionConfig = Session & {
 type ConfigChange = { action: "connect" } | { version: string; field: ConfigField; value: string };
 
 export type Client = {
-  projects(sync: SyncRequest): Promise<Project[]>;
-  workspace(wid: string, archived: boolean, sync: SyncRequest): Promise<Workspace>;
+  projects: PageReader<Project[]>;
+  workspace(wid: string, archived: boolean, sync: SyncRequest<Workspace>): Promise<void>;
   setArchived(wid: string, id: string, archived: boolean): Promise<string | undefined>;
   markRead(wid: string, id: string): Promise<{ id: string; status: string }>;
-  read(wid: string, id: string, sync: SyncRequest): Promise<Conversation>;
-  config(wid: string, id: string, change?: ConfigChange, sync?: SyncRequest): Promise<SessionConfig>;
+  read(wid: string, id: string, sync: SyncRequest<Conversation>): Promise<void>;
+  readConfig(wid: string, id: string, sync: SyncRequest<SessionConfig>): Promise<void>;
+  config(wid: string, id: string, change: ConfigChange): Promise<SessionConfig>;
   providers(): Promise<Provider[]>;
   create(wid: string, options: SessionOptions, text: string): Promise<{ id: string }>;
   send(wid: string, id: string, text: string): Promise<{ state: string }>;
-  tasks(wid: string, id: string, sync: SyncRequest): Promise<TaskState>;
+  tasks(wid: string, id: string, sync: SyncRequest<TaskState>): Promise<void>;
   control(wid: string, id: string, version: string, action: TaskAction, message?: string): Promise<void>;
 };
-
-const REQUEST_TIMEOUT_MS = 15_000;
-const PAIR_SECRET = /^[A-Za-z0-9_-]{43}$/;
-
-function parseOrigin(address: string): string {
-  const invalidAddress = "请输入有效的服务器地址，只填写协议、主机和可选端口。";
-  if (typeof address !== "string") throw new Error(invalidAddress);
-  const match = /^https?:\/\/(\[[0-9a-f:.]+\]|[a-z0-9.-]+)(?::[0-9]{1,5})?\/?$/i.exec(address);
-  if (!match) throw new Error(invalidAddress);
-
-  let url: URL;
-  try {
-    url = new URL(address);
-  } catch {
-    throw new Error(invalidAddress);
-  }
-
-  const host = match[1].toLowerCase();
-  // URL 会把缩写、八进制和十六进制 IPv4 转成普通点分十进制。
-  if (!host.startsWith("[") && (host !== url.hostname || /^\.|\.\.|\.$/.test(host))) {
-    throw new Error(invalidAddress);
-  }
-  const loopback = host === "localhost" || url.hostname === "[::1]" || /^127\.(?:\d+\.){2}\d+$/.test(host);
-  if (url.protocol !== "https:" && !loopback) {
-    throw new Error("服务器地址必须使用 HTTPS，本机回环测试可使用 HTTP。");
-  }
-  return url.origin;
-}
 
 function workspacePath(wid: string): string {
   if (!wid || wid === "." || wid === "..") throw new Error("无效的工作区 ID。");
@@ -170,152 +144,21 @@ function isMessage(value: unknown): value is Message {
     && (value.timestamp === undefined || (typeof value.timestamp === "string" && Number.isFinite(Date.parse(value.timestamp))));
 }
 
-function applyDelta(sync: SyncRequest, data: Record<string, unknown>) {
-  if (sync.list) {
-    const field = Array.isArray(data.projects) ? "projects" : "sessions";
-    const { offset, remove } = data;
-    const items = data[field];
-    if (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0
-      || typeof remove !== "number" || !Number.isSafeInteger(remove) || remove < 0
-      || offset + remove > sync.list.length || !Array.isArray(items)) throw new Error("列表增量无效。");
-    data[field] = sync.list.slice(0, offset).concat(items, sync.list.slice(offset + remove));
-  } else {
-    const { drop, keep, append, messages } = data;
-    const previous = sync.messages;
-    if (!previous || typeof drop !== "number" || !Number.isSafeInteger(drop) || drop < 0
-      || typeof keep !== "number" || !Number.isSafeInteger(keep) || keep < 0 || drop + keep > previous.length
-      || !Array.isArray(messages) || !messages.every(isMessage)) throw new Error("消息增量已过期，正在重新同步。");
-    const result = previous.slice(drop, drop + keep);
-    if (append !== undefined) {
-      const partial = previous[drop + keep];
-      if (!partial || typeof append !== "string") throw new Error("消息增量无效。");
-      result.push({ ...partial, text: partial.text + append });
-    }
-    data.messages = result.concat(messages);
-  }
+function parseConfig(id: string, data: unknown) {
+  if (!isSessionConfig(data) || data.id !== id) throw new Error("工作台返回的会话配置无效，请刷新确认。");
+  return data;
 }
 
-export type Credentials = { origin: string; token: string };
-
-export async function pair(link: string): Promise<Credentials> {
-  // The fragment is never part of an HTTP request. Only the code goes in the POST body.
-  const match = /^https:\/\/([^/?#]+)\/#pair=([A-Za-z0-9_-]{43})$/.exec(link);
-  if (!match || match[0] !== link) throw new Error("配对链接无效，请扫描或粘贴完整的 HTTPS 配对链接。");
-  const origin = parseOrigin(`https://${match[1]}`);
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-  let data: unknown;
-  try {
-    const response = await fetch(`${origin}/v1/pair`, {
-      method: "POST",
-      headers: { Accept: "application/json", "Content-Type": "application/json" },
-      body: JSON.stringify({ code: match[2] }),
-      redirect: "error",
-      credentials: "omit",
-      cache: "no-store",
-      signal: controller.signal,
-    });
-    if (!response.ok) throw new Error("pair rejected");
-    data = await response.json();
-  } catch {
-    // A failed or timed out exchange may already have consumed the one-time code.
-    throw new Error("配对失败，请获取新的二维码或配对链接后重试。");
-  } finally {
-    clearTimeout(timer);
-  }
-  if (!isRecord(data) || typeof data.token !== "string" || data.token.length !== 43 || !PAIR_SECRET.test(data.token)) {
-    throw new Error("服务器返回的配对令牌无效，请重新配对。");
-  }
-  return { origin, token: data.token };
-}
-
-export function connect(credentials: Credentials, onUnauthorized: () => void): Client {
-  const origin = parseOrigin(credentials.origin);
-  const token = credentials.token;
-  if (typeof token !== "string" || !/^[A-Za-z0-9._~+/-]+=*$/.test(token)) {
-    throw new Error("请输入有效的访问令牌。");
-  }
-
-  async function request(path: string, payload?: Record<string, string | undefined>, timeout = REQUEST_TIMEOUT_MS, sync?: SyncRequest): Promise<unknown> {
-    while (true) {
-      const result = await fetchPage(path, payload, sync ? 30_000 : timeout, sync);
-      if (result !== undefined || !sync?.cursor) return result;
-    }
-  }
-
-  async function fetchPage(path: string, payload: Record<string, string | undefined> | undefined, timeout: number, sync?: SyncRequest): Promise<unknown> {
-    const headers: Record<string, string> = {
-      Accept: "application/json",
-      Authorization: `Bearer ${token}`,
-    };
-    if (payload) headers["Content-Type"] = "application/json";
-    if (sync) headers["X-Yi-Sync"] = sync.cursor ?? "start";
-
-    const controller = sync?.controller ?? new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeout);
-    let response: Response;
-    let body: string;
-    try {
-      response = await fetch(`${origin}${path}`, {
-        method: payload ? "POST" : "GET",
-        headers,
-        body: payload ? JSON.stringify(payload) : undefined,
-        redirect: "error",
-        credentials: "omit",
-        cache: "no-store",
-        signal: controller.signal,
-      });
-      body = await response.text();
-    } catch (error) {
-      if (controller.signal.aborted) {
-        throw new Error(payload ? "请求超时，提交结果未知，请先刷新确认。" : "请求超时，请稍后重试。");
-      }
-      if (error instanceof Error && "code" in error && error.code === "ERR_ACCESS_DENIED") {
-        throw new Error("应用的网络权限未放行此服务器。");
-      }
-      if (payload) throw new Error("网络请求失败，提交结果未知，请先刷新确认。");
-      throw new Error("无法连接服务器或读取响应，请检查网络和服务器地址。");
-    } finally {
-      clearTimeout(timer);
-    }
-
-    if (controller.signal.aborted) throw new Error("同步请求已取消。");
-    if (response.status === 204 && sync?.cursor) return undefined;
-    let data: unknown;
-    try {
-      data = JSON.parse(body);
-    } catch {
-      if (response.ok) throw new Error("服务器返回的内容不是有效的 JSON。");
-    }
-    if (!response.ok) {
-      if (response.status === 401) onUnauthorized();
-      const message = isRecord(data) && typeof data.error === "string" && data.error.trim();
-      throw new Error(message || `请求失败（HTTP ${response.status}）。`);
-    }
-    if (sync) {
-      if (!isRecord(data) || typeof data.cursor !== "string" || !data.cursor || data.cursor === sync.cursor) {
-        throw new Error("工作台返回的同步游标无效。");
-      }
-      if (data.base !== undefined) {
-        if (data.base !== sync.cursor) throw new Error("同步版本已过期，正在重新同步。");
-        applyDelta(sync, data);
-      }
-      sync.cursor = data.cursor;
-    }
-    return data;
-  }
-
+export function connect(transport: Transport): Client {
+  const request = transport.request.bind(transport);
   return {
-    async projects(sync) {
-      const data = await request("/v1/workspaces", undefined, undefined, sync);
+    projects: (sync) => transport.watch("/v1/workspaces", sync, (data) => {
       if (!isRecord(data) || !Array.isArray(data.projects) || !data.projects.every(isProject)) {
         throw new Error("服务器返回的项目与工作区目录格式无效。");
       }
-      sync.list = data.projects;
       return data.projects;
-    },
-    async workspace(wid, archived, sync) {
-      const data = await request(workspacePath(wid) + (archived ? "/archived" : ""), undefined, undefined, sync);
+    }),
+    workspace: (wid, archived, sync) => transport.watch(workspacePath(wid) + (archived ? "/archived" : ""), sync, (data) => {
       if (!isRecord(data) || typeof data.id !== "string" || typeof data.name !== "string"
         || typeof data.project !== "string" || !Array.isArray(data.sessions) || !data.sessions.every(isSession)) {
         throw new Error("服务器返回的工作区数据格式无效。");
@@ -324,9 +167,8 @@ export function connect(credentials: Credentials, onUnauthorized: () => void): C
       if (data.sessions.some((session) => (session.status === "archived") !== archived)) {
         throw new Error("工作台返回的会话归档状态不匹配。");
       }
-      sync.list = data.sessions;
       return { id: data.id, name: data.name, project: data.project, sessions: data.sessions };
-    },
+    }),
     async setArchived(wid, id, archived) {
       const data = await request(`${sessionPath(wid, id)}/archive`, { action: archived ? "archive" : "restore" });
       if (!isRecord(data) || data.id !== id || data.archived !== archived
@@ -342,13 +184,11 @@ export function connect(credentials: Credentials, onUnauthorized: () => void): C
       }
       return { id: data.id, status: data.status };
     },
-    async read(wid, id, sync) {
-      const data = await request(sessionPath(wid, id), undefined, undefined, sync);
+    read: (wid, id, sync) => transport.watch(sessionPath(wid, id), sync, (data) => {
       const messages = isRecord(data) ? data.messages : undefined;
       if (!isSession(data) || data.id !== id || !Array.isArray(messages) || messages.length > 60 || !messages.every(isMessage)) {
         throw new Error("服务器返回的会话数据格式无效。");
       }
-      sync.messages = messages;
       return {
         id: data.id,
         name: data.name,
@@ -359,17 +199,16 @@ export function connect(credentials: Credentials, onUnauthorized: () => void): C
         error: data.error,
         messages,
       };
-    },
-    async config(wid, id, change, sync) {
-      const data = await request(`${sessionPath(wid, id)}/config`, change, change ? 75_000 : REQUEST_TIMEOUT_MS, sync);
-      if (!isSessionConfig(data) || data.id !== id) throw new Error("工作台返回的会话配置无效，请刷新确认。");
-      if (change && "field" in change && !data.fields.some((item) => item.field === change.field && item.current === change.value)) {
+    }),
+    readConfig: (wid, id, sync) => transport.watch(sessionPath(wid, id) + "/config", sync, (data) => parseConfig(id, data)),
+    async config(wid, id, change) {
+      const data = parseConfig(id, await request(sessionPath(wid, id) + "/config", change, 75_000));
+      if ("field" in change && !data.fields.some((item) => item.field === change.field && item.current === change.value)) {
         throw new Error("工作台尚未确认该选项，请刷新配置。");
       }
       return data;
     },
-    async tasks(wid, id, sync) {
-      const data = await request(`${sessionPath(wid, id)}/tasks`, undefined, undefined, sync);
+    tasks: (wid, id, sync) => transport.watch(sessionPath(wid, id) + "/tasks", sync, (data) => {
       if (!isRecord(data) || data.id !== id || typeof data.name !== "string" || typeof data.status !== "string"
         || typeof data.canSteer !== "boolean" || (data.activeTurnId !== null && typeof data.activeTurnId !== "string")
         || typeof data.version !== "string" || !Array.isArray(data.queue) || !data.queue.every(isQueueEntry)
@@ -378,7 +217,7 @@ export function connect(credentials: Credentials, onUnauthorized: () => void): C
       }
       const { name, status, canSteer, activeTurnId, version, queue, approvals } = data;
       return { id, name, status, canSteer, activeTurnId, version, queue, approvals };
-    },
+    }),
     async control(wid, id, version, action, message) {
       const data = await request(`${sessionPath(wid, id)}/tasks`, { version, action, message });
       if (!isRecord(data) || data.accepted !== true) throw new Error("操作结果未知，请刷新任务状态。");

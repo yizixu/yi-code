@@ -7,6 +7,7 @@
 在 `mobile/` 执行。`nsh` 使用 v0.9.0，`-o` 指定父目录，NSH 按 `nsh.json` 的 `name` 追加 `yi-code`。若已有最新 Web 产物，直接从同步命令开始。
 
 ```powershell
+npm ci
 nsh package --target web -o .nsh/out/web
 node harmony/scripts/sync-web.mjs .nsh/out/web/yi-code
 ```
@@ -35,7 +36,7 @@ hdc -t $device shell aa start -a EntryAbility -b io.github.yizixu.yicode
 ## ArkWeb 加载和连接
 
 - `https://yi-code.invalid/` 是包内资源的固定源。ArkWeb 拦截该源的请求并读取 HAP 的 `rawfile/nsh-web/`，按实际产物返回 MIME。Wasm 使用 `application/wasm`，ES 模块使用 `text/javascript`，缺失文件返回 `404`。
-- 业务请求使用 HTTPS。远端服务的证书需要由设备信任，跨域响应须按浏览器 CORS 规则允许 `https://yi-code.invalid`。ArkWeb 拦截外部页面导航并关闭多窗口，文件系统访问和 HTTP 混合内容均关闭。
+- 业务连接使用 WSS，手机通过 Noise IK 与工作台进行端到端加密通信。中继的证书需要由设备信任，WebSocket 握手须允许 `https://yi-code.invalid` 来源。ArkWeb 拦截外部页面导航并关闭多窗口，文件系统访问和 HTTP 混合内容均关闭。
 - Stage 主窗口使用沉浸式布局，状态栏和导航栏透明，图标颜色跟随系统外观。ArkWeb 将背景延伸至上下系统栏，NSH 通过 `viewport-fit=cover` 和系统安全区为标题、列表末项及输入栏留出空间。软键盘弹出时 ArkWeb 调整内容视口。
 
 ## 本地验证

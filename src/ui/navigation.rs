@@ -13,7 +13,6 @@ use gpui::{
     component::{
         popover::{Popover, PopoverState},
         scroll::ScrollableMask,
-        spinner::Spinner,
     },
 };
 
@@ -333,8 +332,6 @@ fn compute_tab_max_width(strip_width: f32) -> f32 {
     }
 }
 
-const PENDING_BUTTON_RESERVE_WIDTH: f32 = 120.0;
-
 fn pending_queue_button_style(
     next_severity: PendingSeverity,
     surfaces: &Surfaces,
@@ -367,17 +364,34 @@ fn pending_queue_button_label(
     attention_count: usize,
     unread_count: usize,
     running_count: usize,
+    compact: bool,
 ) -> String {
     match next_severity {
-        PendingSeverity::Running => tf!("Running ({running_count})", "进行中（{running_count}）"),
+        PendingSeverity::Running => {
+            if compact {
+                running_count.to_string()
+            } else {
+                tf!("Running ({running_count})", "进行中（{running_count}）")
+            }
+        }
         PendingSeverity::NeedsAttention | PendingSeverity::Unread => {
-            tf!(
-                "Pending ({})",
-                "待处理（{}）",
-                attention_count + unread_count
-            )
+            let count = attention_count + unread_count;
+            if compact {
+                count.to_string()
+            } else {
+                tf!("Pending ({count})", "待处理（{count}）")
+            }
         }
     }
+}
+
+pub(super) fn pending_queue_button_compact(
+    viewport_width: f32,
+    brand_width: f32,
+    has_update_button: bool,
+) -> bool {
+    let update_reserve = if has_update_button { 96.0 } else { 0.0 };
+    (viewport_width - brand_width - update_reserve) < 620.0
 }
 
 pub(super) fn status_icon(status: SessionStatus, size: Pixels, cx: &App) -> AnyElement {
@@ -388,11 +402,7 @@ pub(super) fn status_icon(status: SessionStatus, size: Pixels, cx: &App) -> AnyE
             (Asset::CircleAlert, surfaces.warning)
         }
         SessionStatus::Running | SessionStatus::Connecting => {
-            return Spinner::new()
-                .icon(Icon::new(Asset::LoaderCircle))
-                .with_size(size)
-                .color(cx.theme().ring)
-                .into_any_element();
+            return effects::running_icon(size, cx.theme().ring);
         }
         SessionStatus::Queued => (Asset::Clock, muted),
         SessionStatus::Unread => (Asset::CircleCheck, surfaces.positive_badge_fg),
@@ -435,11 +445,7 @@ fn group_glyph(group: WorkspaceStatusGroup, color: Hsla) -> AnyElement {
             .with_size(px(14.))
             .text_color(color)
             .into_any_element(),
-        WorkspaceStatusGroup::Running => Spinner::new()
-            .icon(Icon::new(Asset::LoaderCircle))
-            .with_size(px(14.))
-            .color(color)
-            .into_any_element(),
+        WorkspaceStatusGroup::Running => effects::running_icon(px(14.), color),
         WorkspaceStatusGroup::Unread => Icon::new(Asset::CircleCheck)
             .with_size(px(14.))
             .text_color(color)
@@ -3167,16 +3173,29 @@ impl Workspace {
     pub(super) fn pending_queue_button(
         &self,
         surfaces: &Surfaces,
+        compact: bool,
         cx: &Context<Self>,
     ) -> Option<Button> {
         let summary = self.pending_queue_summary()?;
         let next = summary.next;
-        let label = pending_queue_button_label(
+        let full_label = pending_queue_button_label(
             next.severity,
             summary.attention_count,
             summary.unread_count,
             summary.running_count,
+            false,
         );
+        let label = if compact {
+            pending_queue_button_label(
+                next.severity,
+                summary.attention_count,
+                summary.unread_count,
+                summary.running_count,
+                true,
+            )
+        } else {
+            full_label.clone()
+        };
         let target = next.target;
         let status_label = match next.status {
             SessionStatus::Approval => t("Pending approval", "待审批"),
@@ -3223,34 +3242,29 @@ impl Workspace {
         };
         let (icon, fg, bg, border) = pending_queue_button_style(next.severity, surfaces, cx);
         let leading_icon: AnyElement = if next.severity == PendingSeverity::Running {
-            Spinner::new()
-                .icon(Icon::new(icon))
-                .with_size(px(14.))
-                .color(fg)
-                .into_any_element()
+            effects::running_icon(px(14.), fg)
         } else {
             Icon::new(icon).with_size(px(14.)).into_any_element()
         };
         Some(
             Button::new("next-unread-session")
                 .ghost()
-                .small()
-                .h(px(30.))
-                .px_2p5()
+                .h(px(32.))
+                .px(if compact { px(8.) } else { px(10.) })
                 .flex_shrink_0()
-                .rounded(px(9.))
+                .rounded(px(10.))
                 .bg(bg)
                 .border_1()
                 .border_color(border)
                 .disabled(self.is_processing())
                 .tooltip(tip)
                 .accessibility_label(tf!(
-                    "{label} (Ctrl+J) · {status_label} · {target_display}",
-                    "{label}（Ctrl+J）· {status_label} · {target_display}"
+                    "{full_label} (Ctrl+J) · {status_label} · {target_display}",
+                    "{full_label}（Ctrl+J）· {status_label} · {target_display}"
                 ))
                 .child(
                     row()
-                        .gap_1p5()
+                        .gap(if compact { px(4.) } else { px(6.) })
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(fg)
@@ -3308,7 +3322,6 @@ impl Workspace {
                 )
             })
             .child(div().flex_1())
-            .children(self.pending_queue_button(&surfaces, cx))
             .when_some(active, |d, session| {
                 d.child(self.session_details_button(session, cx))
             })
@@ -3390,7 +3403,6 @@ impl Workspace {
                 }
             });
 
-        let next_unread = self.pending_queue_button(&surfaces, cx);
         let open_sessions: Vec<_> = workspace.open_tabs().collect();
         let open_count = open_sessions.len();
         let active_index = active.and_then(|selected| {
@@ -3402,12 +3414,7 @@ impl Workspace {
             + 34.0
             + 36.0
             + if active.is_some() { 36.0 } else { 0.0 }
-            + if has_sessions { 36.0 } else { 0.0 }
-            + if next_unread.is_some() {
-                PENDING_BUTTON_RESERVE_WIDTH
-            } else {
-                0.0
-            };
+            + if has_sessions { 36.0 } else { 0.0 };
         let estimated_strip_w = (center_width - reserved_right).max(80.0);
         let tab_max_w = compute_tab_max_width(estimated_strip_w);
 
@@ -3652,7 +3659,7 @@ impl Workspace {
             .w_full()
             .min_w_0()
             .flex_shrink_0()
-            .px_3()
+            .px(px(8.))
             .gap_1p5()
             .border_b_1()
             .border_color(surfaces.line)
@@ -3765,7 +3772,6 @@ impl Workspace {
                             })),
                     ),
             )
-            .children(next_unread)
             .child(self.workspace_scripts_button(project, &workspace_id, &surfaces, cx))
             .when_some(active, |r, session| {
                 r.child(self.session_details_button(session, cx))
@@ -5274,8 +5280,8 @@ mod tests {
     #[gpui::test]
     fn pending_queue_button_style_follows_next_item_severity(cx: &mut gpui::TestAppContext) {
         use super::{
-            Asset, PendingSeverity, Surfaces, pending_queue_button_label,
-            pending_queue_button_style,
+            Asset, PendingSeverity, Surfaces, pending_queue_button_compact,
+            pending_queue_button_label, pending_queue_button_style,
         };
         use gpui::component::ActiveTheme as _;
 
@@ -5306,17 +5312,28 @@ mod tests {
             assert_eq!(running_border, cx.theme().ring.opacity(0.28));
 
             assert_eq!(
-                pending_queue_button_label(PendingSeverity::NeedsAttention, 1, 2, 3),
+                pending_queue_button_label(PendingSeverity::NeedsAttention, 1, 2, 3, false),
                 "Pending (3)"
             );
             assert_eq!(
-                pending_queue_button_label(PendingSeverity::Unread, 0, 2, 3),
+                pending_queue_button_label(PendingSeverity::Unread, 0, 2, 3, false),
                 "Pending (2)"
             );
             assert_eq!(
-                pending_queue_button_label(PendingSeverity::Running, 0, 0, 2),
+                pending_queue_button_label(PendingSeverity::Running, 0, 0, 2, false),
                 "Running (2)"
             );
+            assert_eq!(
+                pending_queue_button_label(PendingSeverity::NeedsAttention, 1, 2, 3, true),
+                "3"
+            );
+            assert_eq!(
+                pending_queue_button_label(PendingSeverity::Running, 0, 0, 2, true),
+                "2"
+            );
+            assert!(!pending_queue_button_compact(1024.0, 300.0, false));
+            assert!(pending_queue_button_compact(860.0, 300.0, false));
+            assert!(pending_queue_button_compact(960.0, 300.0, true));
         });
     }
 
@@ -5496,6 +5513,7 @@ mod tests {
             allow_delegation: false,
             side_chat: false,
             schedule_id: None,
+            extensions: None,
         };
         let scope = "yi-code / 移动端 · Sol · 鸿蒙设计与交付";
 

@@ -1,10 +1,11 @@
 import {
   Canvas, cleanup, Clipboard, colorScheme, effect, Keyboard, keyboardFrame, List, platform, safeArea, Scroll, signal, Text, untracked, View,
-  type InputRef, type JSX, type ListRef, type ViewStyle,
+  type JSX, type ListRef, type ViewStyle,
 } from "nsh";
 import { Button, Input, NavPage, Select, TextView } from "nsh/base";
 import type { Choice, Client, ConfigField, Conversation, Project, Provider, Session, SessionConfig, SessionOptions, Workspace, WorkspaceEntry, WorkspaceStatus } from "./api";
-import { pageSync, type PageReader, type SyncRequest } from "./sync";
+import type { Workbench } from "./channel";
+import { pageSync, type PageReader } from "./sync";
 import { color, field, layout, type } from "./styles";
 
 const paths = {
@@ -45,11 +46,21 @@ const paths = {
 
 type IconName = keyof typeof paths | "brand";
 
-function Icon(props: { name: IconName; size?: number; tint?: string }) {
+function Icon(props: { name: IconName; size?: number; tint?: string; spin?: boolean }) {
+  const spinning = () => props.name === "loader" || props.spin === true;
   return (
     <Canvas
       accessible={false}
-      style={{ width: props.size ?? 20, height: props.size ?? 20, flexShrink: 0, pointerEvents: "none" }}
+      style={{
+        width: props.size ?? 20,
+        height: props.size ?? 20,
+        flexShrink: 0,
+        pointerEvents: "none",
+        animationName: spinning() ? "spin" : "none",
+        animationDuration: 900,
+        animationTimingFunction: "linear",
+        animationIterationCount: "infinite",
+      }}
       draw={(ctx, size) => {
         ctx.scale(size.width / 24, size.height / 24);
         ctx.lineCap = "round";
@@ -159,7 +170,7 @@ export function Action(props: {
       disabledStyle={layout.disabled}
       focusVisibleStyle={{ borderWidth: 2, borderColor: color.accent }}
     >
-      {props.icon && <Icon name={props.icon} tint={foreground()} />}
+      {props.icon && <Icon name={props.icon} tint={foreground()} spin={props.busy && props.icon === "refresh"} />}
       {!props.iconOnly && <Text style={{ ...type.label, color: foreground(), textAlign: "center", flexShrink: 1 }}>{props.label}</Text>}
     </Button>
   );
@@ -187,99 +198,77 @@ function EmptyState(props: { icon: IconName; title: string; description?: string
   );
 }
 
+const roleNames = { viewer: "只读", operator: "可操作" };
+
 export function ConnectionScreen(props: {
   pending: boolean;
   error: string;
   canScan: boolean;
-  onConnect: (address: string, token: string) => Promise<void>;
+  devices: Workbench[];
+  onSelect: (device: Workbench) => Promise<void>;
+  onForget: (device: Workbench) => Promise<void>;
   onPastePair: (link?: string) => Promise<void>;
   onScan: () => Promise<void>;
 }) {
-  const address = signal("");
-  const token = signal("");
-  let tokenField: InputRef | undefined;
-  const canConnect = () => !props.pending && !!address().trim() && !!token().trim();
-  const submit = () => { if (canConnect()) void props.onConnect(address(), token()); };
-
+  const link = signal("");
+  const removing = signal("");
+  const submit = () => {
+    if (!link().trim() || props.pending) return;
+    void props.onPastePair(link());
+    link.set("");
+  };
   return (
     <Screen title="连接工作台" avoidKeyboard>
-      <Scroll
-        style={layout.flex}
-        contentStyle={{ flexGrow: 1, paddingTop: safeArea().top }}
-        keyboardShouldPersistTaps="handled"
-        keyboardDismissMode="on-drag"
-      >
+      <Scroll style={layout.flex} contentStyle={{ flexGrow: 1, paddingTop: safeArea().top }}
+        keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag">
         <View style={{ ...layout.formColumn, gap: 22, paddingTop: 36, paddingBottom: 24 + (keyboardFrame().height > 0 ? 0 : safeArea().bottom) }}>
           <View style={{ ...layout.row, gap: 11 }}>
             <Tile icon="brand" size={36} iconSize={30} />
             <Text style={type.wordmark}>yi-code</Text>
           </View>
-          <View style={{ gap: 8 }}>
-            <Text role="header" style={type.hero}>连接工作台</Text>
-            <Text style={type.muted}>打开电脑端「设置 → 移动端」，生成配对二维码或链接。</Text>
-          </View>
-          <View style={{ gap: 16 }}>
-            <View style={{ gap: 6 }}>
-              {props.canScan ? <Action label="扫描配对二维码" primary disabled={props.pending} onPress={() => { void props.onScan(); }} /> : null}
-              <Action label="粘贴配对链接" primary={!props.canScan} disabled={props.pending} onPress={() => { void props.onPastePair(); }} />
-              {!props.canScan && <Text style={type.small}>也可以用系统相机扫码，打开网页自动连接。</Text>}
-            </View>
-            <View style={{ ...layout.row, gap: 12 }}>
-              <View style={{ flex: 1, height: 1, backgroundColor: color.line }} />
-              <Text style={type.small}>手动连接</Text>
-              <View style={{ flex: 1, height: 1, backgroundColor: color.line }} />
-            </View>
-            <View style={{ gap: 7 }}>
-              <Text style={type.label}>工作台地址</Text>
-              <Input
-                accessibilityLabel="工作台地址"
-                testID="workspace-address"
-                value={address()}
-                onChange={({ value }) => {
-                  if (/#pair=[A-Za-z0-9_-]{43}$/.test(value)) {
-                    address.set("");
-                    void props.onPastePair(value);
-                  } else address.set(value);
-                }}
-                onSubmit={() => tokenField?.focus()}
-                submitBehavior="submit"
-                placeholder="https://"
-                keyboardType="url"
-                returnKeyType="next"
-                autoCorrect={false}
-                autoCapitalize="none"
-                autoComplete="off"
-                readonly={props.pending}
-                focusStyle={layout.focus}
-                style={field}
-              />
-            </View>
-            <View style={{ gap: 7 }}>
-              <Text style={type.label}>访问令牌</Text>
-              <Input
-                ref={(ref) => { tokenField = ref; }}
-                accessibilityLabel="访问令牌"
-                testID="access-token"
-                value={token()}
-                onChange={({ value }) => token.set(value)}
-                onSubmit={submit}
-                submitBehavior="submit"
-                placeholder="粘贴网关生成的令牌"
-                masked
-                returnKeyType="go"
-                autoCorrect={false}
-                autoCapitalize="none"
-                autoComplete="off"
-                readonly={props.pending}
-                focusStyle={layout.focus}
-                style={field}
-              />
-            </View>
+          <Text role="header" style={type.hero}>连接工作台</Text>
+          {props.devices.length ? <View style={{ gap: 10 }}>
+            <Text style={type.label}>已配对的电脑</Text>
+            {props.devices.map((item) => (
+              <View style={{ ...layout.card, padding: 10, gap: 8 }}>
+                <View style={{ ...layout.row, gap: 8 }}>
+                  <Button accessibilityLabel={"连接 " + item.name} disabled={props.pending} onPress={() => { void props.onSelect(item); }}
+                    style={{ ...layout.row, flex: 1, minHeight: 48, gap: 10, paddingHorizontal: 4 }} activeStyle={{ backgroundColor: color.accentWash }}>
+                    <Tile icon="terminal" size={36} iconSize={20} />
+                    <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+                      <Text style={{ ...type.label, numberOfLines: 1 }}>{item.name}</Text>
+                      <Text style={{ ...type.small, numberOfLines: 1 }}>{roleNames[item.role] + " · " + new URL(item.origin).host}</Text>
+                    </View>
+                  </Button>
+                  <Action label={"移除 " + item.name} icon="close" iconOnly disabled={props.pending}
+                    onPress={() => removing.set(removing() === item.host ? "" : item.host)} />
+                </View>
+                {removing() === item.host ? <View style={{ gap: 6 }}>
+                  <Text style={type.muted}>移除会清除这台电脑的本机密钥和缓存，再次连接需要重新配对。</Text>
+                  <View style={{ ...layout.row, justifyContent: "flex-end" }}>
+                    <Action label="取消" onPress={() => removing.set("")} />
+                    <Action label="确认移除" danger disabled={props.pending} onPress={() => { removing.set(""); void props.onForget(item); }} />
+                  </View>
+                </View> : null}
+              </View>
+            ))}
+          </View> : null}
+          <View style={{ gap: 12 }}>
+            <Text style={type.muted}>在电脑端「设置 → 多机同步」生成配对二维码或链接。</Text>
+            {props.canScan ? <Action label="扫描配对二维码" primary disabled={props.pending} onPress={() => { void props.onScan(); }} /> : null}
+            <Action label="粘贴配对链接" primary={!props.canScan} disabled={props.pending} onPress={() => { void props.onPastePair(); }} />
+            {!props.canScan && <Text style={type.small}>也可以用系统相机扫码，打开网页自动连接。</Text>}
+            <Input accessibilityLabel="配对链接" testID="pair-link" value={link()} masked
+              onChange={({ value }) => link.set(value)} onSubmit={submit} submitBehavior="submit"
+              placeholder="输入配对链接" keyboardType="url" returnKeyType="go"
+              autoCorrect={false} autoCapitalize="none" autoComplete="off" readonly={props.pending}
+              focusStyle={layout.focus} style={field} />
+            {props.pending || link().trim() ? <Action label={props.pending ? "正在连接…" : "连接工作台"}
+              primary disabled={props.pending} busy={props.pending} onPress={submit} /> : null}
             {props.error ? <Notice message={props.error} /> : null}
-            <Action label={props.pending ? "正在连接…" : "连接工作台"} primary disabled={!canConnect()} busy={props.pending} onPress={submit} />
-            <View style={{ ...layout.row, gap: 6, justifyContent: "center" }}>
+            <View style={{ ...layout.row, gap: 6 }}>
               <Icon name="lock" size={16} tint={color.secondary} />
-              <Text style={{ ...type.small, flexShrink: 1 }}>本机记住 HTTPS 连接，断开连接时清除令牌。</Text>
+              <Text style={{ ...type.small, flexShrink: 1 }}>端到端加密。配对密钥与最近查看的页面保存在本机。</Text>
             </View>
           </View>
         </View>
@@ -489,6 +478,7 @@ function projectHeaderLabel(name: string, expanded: boolean, occurrence: number,
 }
 
 export function DirectoryScreen(props: {
+  name: string; role: Workbench["role"]; online: boolean;
   projects: Project[] | null;
   currentId: string | null;
   refreshing: boolean;
@@ -574,9 +564,15 @@ export function DirectoryScreen(props: {
       <View style={layout.header}>
         <View style={{ ...layout.column, ...layout.row, minHeight: 60, paddingRight: 6 }}>
           <Tile icon="brand" size={29} iconSize={24} />
-          <Text role="header" style={{ ...type.heading, flex: 1, marginLeft: 10 }}>项目与工作区</Text>
-          <Action label={props.refreshing ? "正在刷新" : "刷新目录"} icon="refresh" iconOnly disabled={props.refreshing} onPress={props.onRefresh} />
-          <Action label="断开连接" icon="leave" iconOnly onPress={props.onDisconnect} />
+          <View style={{ flex: 1, marginLeft: 10, minWidth: 0 }}>
+            <Text role="header" style={type.heading}>项目与工作区</Text>
+            <View style={{ ...layout.row, gap: 4, minWidth: 0 }}>
+              <Text style={{ ...type.small, flexShrink: 1, minWidth: 0, numberOfLines: 1 }}>{props.name}</Text>
+              <Text style={{ ...type.small, flexShrink: 0 }}>{props.online ? "· " + roleNames[props.role] : "· 离线 · 只读缓存"}</Text>
+            </View>
+          </View>
+          <Action label={props.refreshing ? "正在刷新" : "刷新目录"} icon="refresh" iconOnly disabled={props.refreshing} busy={props.refreshing} onPress={props.onRefresh} />
+          <Action label="切换工作台" icon="leave" iconOnly onPress={props.onDisconnect} />
         </View>
         <View style={{ ...layout.column, gap: 8, paddingBottom: 12 }}>
           <SearchField id="workspace-search" label="搜索项目或工作区" value={query()} onChange={(value) => query.set(value)} />
@@ -744,6 +740,7 @@ function CopySessionIdButton(props: { busy: boolean; feedback: string; onPress: 
 }
 
 function SessionActionPanel(props: {
+  writable: boolean;
   session: Session | null;
   archived: boolean;
   hasDraft: boolean;
@@ -785,7 +782,9 @@ function SessionActionPanel(props: {
           <Action label="关闭会话操作" icon="close" iconOnly disabled={props.busy} onPress={props.onClose} />
         </View>
         {props.error ? <Notice message={props.error} /> : null}
-        {props.archived ? (
+        {!props.writable ? (
+          <CopySessionIdButton busy={props.busy} feedback={props.copyFeedback} onPress={props.onCopyId} />
+        ) : props.archived ? (
           <View style={{ gap: 8 }}>
             {props.session?.helper && <Text style={type.small}>此协助会话恢复后将变为普通会话。</Text>}
             <CopySessionIdButton busy={props.busy} feedback={props.copyFeedback} onPress={props.onCopyId} />
@@ -845,6 +844,7 @@ function SessionActionPanel(props: {
 }
 
 export function WorkspaceScreen(props: {
+  writable: boolean; online: boolean;
   name: string;
   workspace: Workspace | null;
   initialFilter?: SessionFilter;
@@ -979,15 +979,15 @@ export function WorkspaceScreen(props: {
           <View style={{ flex: 1, minWidth: 0, gap: 2, marginRight: 8 }}>
             <Text role="header" style={{ ...type.heading, lineHeight: 23, numberOfLines: 2 }}>{props.workspace?.name ?? props.name}</Text>
             <View style={{ ...layout.row, gap: 4 }}>
-              <Text style={{ ...type.small, flexShrink: 1, numberOfLines: 1 }}>{props.workspace?.project ?? "工作区"}</Text>
+              <Text style={{ ...type.small, flexShrink: 1, numberOfLines: 1 }}>{props.online ? props.workspace?.project ?? "工作区" : "离线 · 只读缓存"}</Text>
               {props.workspace && (
                 <Text style={type.small}>{`· ${props.workspace.sessions.length} ${props.archived ? "个已归档" : "个会话"}`}</Text>
               )}
             </View>
           </View>
           <Action label="切换工作区" onPress={props.onBack} style={{ paddingHorizontal: 8, backgroundColor: color.neutral }} />
-          <Action label={props.refreshing ? "正在刷新" : "刷新工作区"} icon="refresh" iconOnly disabled={props.refreshing} onPress={props.onRefresh} />
-          <Action label="断开连接" icon="leave" iconOnly onPress={props.onDisconnect} />
+          <Action label={props.refreshing ? "正在刷新" : "刷新工作区"} icon="refresh" iconOnly disabled={props.refreshing} busy={props.refreshing} onPress={props.onRefresh} />
+          <Action label="切换工作台" icon="leave" iconOnly onPress={props.onDisconnect} />
         </View>
         <View style={{ ...layout.column, gap: 8, paddingBottom: 10 }}>
           <View style={{ ...layout.row, gap: 2, backgroundColor: color.neutral, borderRadius: 12, padding: 3 }}>
@@ -1178,6 +1178,7 @@ export function WorkspaceScreen(props: {
       </List>
       {currentTarget() ? (
         <SessionActionPanel
+          writable={props.writable}
           session={currentTarget()}
           archived={props.archived}
           hasDraft={targetHasDraft()}
@@ -1203,7 +1204,7 @@ export function WorkspaceScreen(props: {
             if (target) void runArchive(target.id, false);
           }}
         />
-      ) : !props.archived ? (
+      ) : props.writable && !props.archived ? (
         <View style={layout.dock}>
           <View style={{ ...layout.column, paddingTop: 10, paddingBottom: 10 + (keyboardFrame().height > 0 ? 0 : safeArea().bottom) }}>
             <Action label="新建会话" icon="new" primary disabled={!props.workspace} onPress={props.onNew}
@@ -1399,6 +1400,7 @@ function SessionSelect(props: {
 const parameters = [ ["model", "模型"], ["effort", "思考强度"], ["speed", "速度"] ] as const;
 
 export function NewSessionScreen(props: Omit<ComposerProps, "onSend"> & {
+  writable: boolean;
   workspaceName: string; providers: Client["providers"]; initial?: SessionOptions;
   onChange: (options: SessionOptions) => void; onSend: (options: SessionOptions) => void; onBack: () => void;
 }) {
@@ -1450,9 +1452,9 @@ export function NewSessionScreen(props: Omit<ComposerProps, "onSend"> & {
             onChange={({ value }) => update({ ...options(), name: value || undefined })} />
           <View style={{ ...layout.row, justifyContent: "space-between", marginTop: 4 }}>
             <Text style={type.label}>会话配置</Text>
-            <Action label={loading() ? "加载中…" : "刷新选项"} icon="refresh" style={{ paddingHorizontal: 4, gap: 4 }} disabled={loading() || props.sending()} onPress={() => { void load(); }} />
+            <Action label={loading() ? "加载中…" : "刷新选项"} icon="refresh" style={{ paddingHorizontal: 4, gap: 4 }} disabled={loading() || props.sending()} busy={loading()} onPress={() => { void load(); }} />
           </View>
-          {error() ? <Notice message={error()} /> : null}
+          {error() ? <Notice message={error()} /> : !props.writable ? <Notice message="工作台离线，点刷新选项重新连接。" /> : null}
           {selected() ? (
             <View style={layout.card}>
               <SessionSelect label="智能体" items={providers().map((item) => ({ value: item.agent, title: item.name }))}
@@ -1470,7 +1472,7 @@ export function NewSessionScreen(props: Omit<ComposerProps, "onSend"> & {
           {selected() && !selected()!.model.length ? <Text style={type.muted}>工作台暂未提供模型列表，将使用默认模型。</Text> : null}
         </View>
       </Scroll>
-      <Composer {...props} creating onSend={() => props.onSend(options())} disabled={!selected() || loading() || !!error()} />
+      <Composer {...props} creating onSend={() => props.onSend(options())} disabled={!props.writable || !selected() || loading() || !!error()} />
     </Screen>
   );
 }
@@ -1623,7 +1625,7 @@ function sameMessage(first: Message, second: Message) {
 
 type MessageRowData = { key: string; message: Message };
 
-// The gateway sends a bounded tail with no message IDs. Keep the keys of the overlapping rows.
+// The host sends a bounded tail with no message IDs. Keep the keys of the overlapping rows.
 function updateRows(previous: MessageRowData[], next: Message[], key: () => string): MessageRowData[] {
   for (let removed = 0; removed < previous.length; removed++) {
     const remaining = previous.length - removed;
@@ -1641,6 +1643,7 @@ function updateRows(previous: MessageRowData[], next: Message[], key: () => stri
 }
 
 export function SessionScreen(props: ComposerProps & {
+  writable: boolean; online: boolean;
   summary?: Session;
   active: () => boolean;
   read: PageReader<Conversation>;
@@ -1685,8 +1688,10 @@ export function SessionScreen(props: ComposerProps & {
     });
   }
 
+  const cached = signal(true);
   const watcher = pageSync(props.read,
-    (conversation) => {
+    (conversation, isCached) => {
+      cached.set(isCached);
       const { messages, ...session } = conversation;
       const previous = rows();
       const next = updateRows(previous, messages, () => String(++rowKey));
@@ -1702,21 +1707,20 @@ export function SessionScreen(props: ComposerProps & {
       summary.set(session);
       props.onRead(conversation);
     },
-    (error) => readError.set(error instanceof Error && error.message.trim() ? error.message : "无法加载会话。"),
+    (error) => {
+      if (!props.online) cached.set(true);
+      readError.set(error instanceof Error && error.message.trim() ? error.message : "无法加载会话。");
+    },
     refreshing.set,
   );
 
-  let paused: SyncRequest | undefined;
   effect(() => {
     if (!props.active()) return;
-    untracked(() => {
-      if (paused && !readError()) watcher.resume(paused);
-      else watcher.start(!summary());
-    });
-    cleanup(() => { paused = watcher.stop(); });
+    untracked(() => watcher.start(!summary()));
+    cleanup(watcher.stop);
   });
   effect(() => {
-    if (props.active() && following() && summary()?.status === "unread") {
+    if (props.writable && !cached() && props.active() && following() && summary()?.status === "unread") {
       untracked(triggerMarkRead);
     }
   });
@@ -1812,7 +1816,9 @@ export function SessionScreen(props: ComposerProps & {
           />
         )}
       </View>
-      <Composer {...props} />
+      {props.writable && !cached() ? <Composer {...props} /> : <View style={{ ...layout.column, paddingVertical: 12, paddingBottom: 12 + safeArea().bottom }}>
+        <Text style={{ ...type.muted, textAlign: "center" }}>{props.online && !cached() ? "当前设备仅有查看权限" : "离线 · 只读缓存"}</Text>
+      </View>}
     </Screen>
   );
 }
@@ -1832,6 +1838,7 @@ function configStatusHint(current: SessionConfig) {
 }
 
 export function SessionConfigScreen(props: {
+  writable: boolean; online: boolean;
   active: () => boolean;
   onBack: () => void;
   read: PageReader<SessionConfig>;
@@ -1860,7 +1867,7 @@ export function SessionConfigScreen(props: {
   async function load(operation: () => Promise<SessionConfig>, progress: string, success = "") {
     if (!props.active() || busy()) return;
     const request = ++revision;
-    const previous = watcher.stop();
+    watcher.stop();
     pending.set(progress);
     error.set("");
     notice.set("");
@@ -1875,7 +1882,7 @@ export function SessionConfigScreen(props: {
     } finally {
       if (request === revision) {
         pending.set("");
-        if (!error()) watcher.resume(previous);
+        if (!error()) watcher.start(false);
       }
     }
   }
@@ -1919,8 +1926,8 @@ export function SessionConfigScreen(props: {
                   </View>
                   <Status value={config()!.status} />
                 </View>
-                <Text style={type.muted}>{configStatusHint(config()!)}</Text>
-                {config()!.status === "offline" ? (
+                <Text style={type.muted}>{props.writable ? configStatusHint(config()!) : props.online ? "当前设备仅有查看权限" : "离线 · 只读缓存"}</Text>
+                {props.writable && config()!.status === "offline" ? (
                   <Action
                     label="连接会话"
                     primary
@@ -1939,7 +1946,7 @@ export function SessionConfigScreen(props: {
                         items={entry.options}
                         value={entry.current}
                         emptyText="未设置"
-                        disabled={busy() || !!error() || !config()?.editable}
+                        disabled={!props.writable || busy() || !!error() || !config()?.editable}
                         onChange={(value) => {
                           const current = config();
                           if (!current?.editable || value === entry.current || !value) return;

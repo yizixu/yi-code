@@ -16,7 +16,7 @@ impl ManagementAction {
         }
     }
 
-    fn submit(self, dir: &std::path::Path, id: &str) -> anyhow::Result<Option<String>> {
+    fn submit(self, client: &Client, id: &str) -> anyhow::Result<Option<String>> {
         let action = match self {
             Self::Archive => Session::Archive {
                 ids: vec![id.to_owned()],
@@ -27,7 +27,7 @@ impl ManagementAction {
                 confirm: true,
             },
         };
-        let receipt = cli::call_connected(dir, cli::Command::Session { action })?;
+        let receipt = client.call_connected(cli::Command::Session { action })?;
         let applied = if self == Self::Archive {
             if let Some(reason) = receipt["skipped"]
                 .as_array()
@@ -52,6 +52,10 @@ impl ManagementAction {
 }
 
 impl ConnectedWorkspace {
+    fn can_manage_sessions(&self) -> bool {
+        self.can_write() && (!self.show_archived || self.host_id.is_none() || self.archived_live)
+    }
+
     fn manage_session(
         &mut self,
         id: String,
@@ -59,7 +63,8 @@ impl ConnectedWorkspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if self.loading
+        if !self.can_manage_sessions()
+            || self.loading
             || self.chat_busy(cx)
             || !self
                 .current_sessions(self.show_archived)
@@ -92,15 +97,15 @@ impl ConnectedWorkspace {
                 return;
             }
         }
-        self.set_loading(true, cx);
-        let dir = self.dir.clone();
+        self.set_loading(true, window, cx);
+        let client = self.client.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { (action.submit(&dir, &id), id) });
+            .spawn(async move { (action.submit(&client, &id), id) });
         cx.spawn_in(window, async move |this, cx| {
             let (result, id) = task.await;
             let _ = this.update_in(cx, |workspace, window, cx| {
-                workspace.set_loading(false, cx);
+                workspace.set_loading(false, window, cx);
                 match result {
                     Ok(warning) => {
                         if let Some(lists) = workspace
@@ -123,7 +128,7 @@ impl ConnectedWorkspace {
                             workspace.select_first(window, cx);
                         }
                         if action == ManagementAction::Delete {
-                            workspace.drafts.remove(&id);
+                            workspace.drafts.remove(&(workspace.host_id.clone(), id));
                         }
                         workspace.warning = warning;
                     }
@@ -149,9 +154,10 @@ impl ConnectedWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.loading || self.chat_busy(cx) {
+        if !self.can_manage_sessions() || self.loading || self.chat_busy(cx) {
             return;
         }
+        let generation = self.host_generation;
         let answer = window.prompt(
             PromptLevel::Warning,
             &tf!("Delete session \"{name}\"?", "删除会话「{name}」？"),
@@ -165,7 +171,9 @@ impl ConnectedWorkspace {
         cx.spawn_in(window, async move |this, cx| {
             if answer.await == Ok(1) {
                 let _ = this.update_in(cx, |workspace, window, cx| {
-                    workspace.manage_session(id, ManagementAction::Delete, window, cx);
+                    if workspace.host_generation == generation {
+                        workspace.manage_session(id, ManagementAction::Delete, window, cx);
+                    }
                 });
             }
         })
@@ -182,8 +190,15 @@ impl ConnectedWorkspace {
                     return;
                 }
                 workspace.show_archived = !workspace.show_archived;
+                workspace.archived_live = false;
                 workspace.refresh_task = None;
                 workspace.scroll = UniformListScrollHandle::default();
+                if workspace.show_archived
+                    && !workspace.can_write()
+                    && workspace.current_sessions(true).is_empty()
+                {
+                    workspace.show_cached_archives();
+                }
                 workspace.refresh(window, cx);
             }));
         let toolbar = row().px_3().pb_2().gap_1();
@@ -197,7 +212,9 @@ impl ConnectedWorkspace {
                 .child(div().text_sm().child(t("Archived", "已归档")))
         } else {
             toolbar
-                .child(self.new_session_button(cx))
+                .when(self.can_write(), |toolbar| {
+                    toolbar.child(self.new_session_button(cx))
+                })
                 .child(toggle.icon(Asset::Archive).label(t("Archived", "已归档")))
         }
     }
@@ -209,8 +226,10 @@ impl ConnectedWorkspace {
             return div()
                 .px_3()
                 .child(hint(
-                    if self.refresh_task.is_some() {
+                    if self.refresh_task.is_some() && self.refresh_error.is_none() {
                         t("Loading archived sessions…", "正在读取归档…")
+                    } else if !self.can_manage_sessions() {
+                        t("No cached archived sessions", "暂无缓存的归档会话")
                     } else {
                         t("No archived sessions", "暂无已归档会话")
                     },
@@ -236,6 +255,7 @@ impl ConnectedWorkspace {
 
     fn session_row(&self, item: &SessionItem, surfaces: &Surfaces, cx: &Context<Self>) -> Div {
         let archived = self.show_archived;
+        let generation = self.host_generation;
         let id = item.id.clone();
         let active = self
             .chat
@@ -244,7 +264,9 @@ impl ConnectedWorkspace {
             .filter(|view| !archived && view.session_key() == &id);
         let selected = active.is_some();
         let snapshot = active
-            .filter(|view| view.connected)
+            .filter(|view| {
+                view.connected || (self.host_id.is_some() && !view.snapshot.session_id.is_empty())
+            })
             .map(|view| &view.snapshot);
         let unread = snapshot.map_or(item.unread, |snapshot| snapshot.unread);
         let name = snapshot.map_or(&item.name, |snapshot| &snapshot.name);
@@ -272,6 +294,7 @@ impl ConnectedWorkspace {
                     .child(details),
             );
         let mut line = row()
+            .w_full()
             .h(px(58.))
             .px_3()
             .py_2()
@@ -294,7 +317,14 @@ impl ConnectedWorkspace {
                         .when(unread, |entry| entry.aria_description(t("Unread", "未读")))
                         .cursor_pointer()
                         .on_click(cx.listener(move |workspace, _, window, cx| {
-                            if !workspace.loading && !workspace.chat_busy(cx) {
+                            if workspace.host_generation == generation
+                                && !workspace.loading
+                                && !workspace.chat_busy(cx)
+                                && workspace
+                                    .current_sessions(false)
+                                    .iter()
+                                    .any(|item| item.id == target)
+                            {
                                 workspace.error = None;
                                 workspace.warning = None;
                                 workspace.select(Some(target.clone()), window, cx);
@@ -313,7 +343,7 @@ impl ConnectedWorkspace {
             );
         }
         line = line.child(self.session_menu(item, cx));
-        if archived || selected {
+        if self.can_manage_sessions() && (archived || selected) {
             let action = if archived {
                 ManagementAction::Restore
             } else {
@@ -324,7 +354,9 @@ impl ConnectedWorkspace {
                 .ghost()
                 .disabled(self.loading || self.chat_busy(cx))
                 .on_click(cx.listener(move |workspace, _, window, cx| {
-                    workspace.manage_session(id.clone(), action, window, cx);
+                    if workspace.host_generation == generation {
+                        workspace.manage_session(id.clone(), action, window, cx);
+                    }
                 }));
             line = line.child(if archived {
                 button.label(t("Restore", "恢复")).accessibility_label(tf!(
@@ -346,6 +378,8 @@ impl ConnectedWorkspace {
         let id = item.id.clone();
         let name = item.name.clone();
         let weak = cx.weak_entity();
+        let generation = self.host_generation;
+        let can_write = self.can_manage_sessions();
         Button::new(SharedString::from(format!("manage-{id}")))
             .small()
             .ghost()
@@ -365,16 +399,19 @@ impl ConnectedWorkspace {
                             cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
                         }),
                 )
-                .separator()
-                .item(
-                    PopupMenuItem::new(t("Delete Session", "删除会话"))
-                        .icon(Asset::Trash)
-                        .on_click(move |_, window, cx| {
-                            let _ = weak.update(cx, |workspace, cx| {
-                                workspace.confirm_delete(delete.clone(), &name, window, cx)
-                            });
-                        }),
-                )
+                .when(can_write, |menu| {
+                    menu.separator().item(
+                        PopupMenuItem::new(t("Delete Session", "删除会话"))
+                            .icon(Asset::Trash)
+                            .on_click(move |_, window, cx| {
+                                let _ = weak.update(cx, |workspace, cx| {
+                                    if workspace.host_generation == generation {
+                                        workspace.confirm_delete(delete.clone(), &name, window, cx);
+                                    }
+                                });
+                            }),
+                    )
+                })
             })
     }
 }

@@ -901,6 +901,7 @@ pub(super) struct BrowserPane {
     last_detected_services: Vec<WorkspaceLocalService>,
     creating_tasks: HashMap<Uuid, Task<()>>,
     pub(super) editor_menu_open: bool,
+    pub(super) open_overlays: HashSet<&'static str>,
     pub(super) annotating_tab: Option<Uuid>,
     pub(super) annotation_capture_task: Option<Task<()>>,
 }
@@ -972,6 +973,7 @@ impl BrowserPane {
             last_detected_services: Vec::new(),
             creating_tasks: HashMap::new(),
             editor_menu_open: false,
+            open_overlays: HashSet::new(),
             annotating_tab: None,
             annotation_capture_task: None,
         }
@@ -1133,14 +1135,6 @@ struct BrowserSurfaceElement {
 impl BrowserSurfaceElement {
     fn new(webview: Rc<NativeWebView>) -> Self {
         Self { webview }
-    }
-}
-
-impl IntoElement for BrowserSurfaceElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
     }
 }
 
@@ -1386,6 +1380,26 @@ impl Workspace {
             .update(cx, |input, cx| input.set_value(value, window, cx));
     }
 
+    pub(super) fn set_browser_overlay_open(
+        &mut self,
+        key: &'static str,
+        open: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = if open {
+            self.browser.open_overlays.insert(key)
+        } else {
+            self.browser.open_overlays.remove(key)
+        };
+        if changed {
+            if open {
+                self.reconcile_browser_visibility(false, window, cx);
+            }
+            cx.notify();
+        }
+    }
+
     pub(super) fn browser_surface_allowed(&self, right_progress: f32) -> bool {
         !self.settings.open
             && self.panels.open
@@ -1397,6 +1411,7 @@ impl Workspace {
             && self.context_menu.is_none()
             && self.sidebar_resize.is_none()
             && !self.browser.editor_menu_open
+            && self.browser.open_overlays.is_empty()
     }
 
     pub(super) fn reconcile_browser_visibility(
@@ -2852,7 +2867,7 @@ impl Workspace {
             .min_w_0()
             .flex_shrink_0()
             .gap_1p5()
-            .px_3()
+            .px(px(8.))
             .border_b_1()
             .border_color(surfaces.line)
             .on_children_prepainted(cx.processor(move |s, _, window, cx| {
@@ -4227,5 +4242,45 @@ mod tests {
             )
             .is_ok()
         );
+    }
+}
+
+#[cfg(test)]
+mod overlay_tests {
+    use super::{SideTab, Workspace};
+
+    #[gpui::test]
+    fn browser_surface_hides_while_right_activity_popovers_are_open(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            gpui::init(cx);
+            crate::ui::init(cx);
+        });
+        let temp = tempfile::tempdir().unwrap();
+        let unavailable_dir = temp.path().join("no-backend");
+        std::fs::write(&unavailable_dir, []).unwrap();
+
+        let (workspace, cx) = cx.add_window_view(|w, cx| {
+            let mut ws = Workspace::new(unavailable_dir, w, cx);
+            ws.error = None;
+            ws.panels.open = true;
+            ws.panels.select(SideTab::Browser);
+            ws
+        });
+
+        workspace.update_in(cx, |ws, w, cx| {
+            assert!(ws.browser_surface_allowed(1.0));
+
+            ws.set_browser_overlay_open("sidebar-quota", true, w, cx);
+            assert!(!ws.browser_surface_allowed(1.0));
+
+            ws.set_browser_overlay_open("operation-notices", true, w, cx);
+            assert!(!ws.browser_surface_allowed(1.0));
+
+            ws.set_browser_overlay_open("sidebar-quota", false, w, cx);
+            assert!(!ws.browser_surface_allowed(1.0));
+
+            ws.set_browser_overlay_open("operation-notices", false, w, cx);
+            assert!(ws.browser_surface_allowed(1.0));
+        });
     }
 }

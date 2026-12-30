@@ -11,6 +11,15 @@ use std::{collections::HashMap, fs, path::Path};
 pub const MAX_MESSAGES: usize = 100;
 const MAX_TEXT_CHARS: usize = 25_000;
 
+pub const FORK_PROMPT_DELIMITER: &str = "\n\n[分叉后的新消息]\n";
+pub const FORK_PROMPT_DELIMITER_EN: &str = "\n\n[New Message After Fork]\n";
+
+pub fn after_fork(text: &str) -> &str {
+    text.rsplit_once(FORK_PROMPT_DELIMITER)
+        .or_else(|| text.rsplit_once(FORK_PROMPT_DELIMITER_EN))
+        .map_or(text, |(_, message)| message)
+}
+
 pub struct RawMessage<'a> {
     pub is_user: bool,
     pub text: &'a str,

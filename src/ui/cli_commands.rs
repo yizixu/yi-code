@@ -86,7 +86,6 @@ impl Workspace {
                 return;
             }
         };
-        crate::mobile_gateway::start(&dir, cx);
         self.cli_dir = Some(dir);
         cx.observe_self(|s, cx| {
             if s.watch_update_pending || s.session_watches.is_empty() {
@@ -113,6 +112,7 @@ impl Workspace {
                         action: cli::Session::New { .. }
                             | cli::Session::Send { .. }
                             | cli::Session::BatchClose { .. }
+                            | cli::Session::Extensions { .. }
                     } | cli::Command::Bot {
                         action: cli::Bot::Run { .. }
                     } | cli::Command::Group {
@@ -150,8 +150,11 @@ impl Workspace {
     }
 
     pub(super) fn publish_sessions(&mut self) {
-        self.session_watches
-            .publish(|topic| self.chats.watch_snapshot(topic, &self.view.library).ok());
+        self.session_watches.publish(|topic| {
+            self.chats
+                .watch_snapshot(topic, &self.view.library, &self.settings)
+                .ok()
+        });
     }
 
     fn dispatch_cli(
@@ -176,7 +179,10 @@ impl Workspace {
                 action,
                 &self.view.library,
                 |task| self.chats.session_id(task),
-                |topic| self.chats.watch_snapshot(topic, &self.view.library),
+                |topic| {
+                    self.chats
+                        .watch_snapshot(topic, &self.view.library, &self.settings)
+                },
             );
             let _ = reply.send(result);
             return;
@@ -238,7 +244,12 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let result = match (pending.result, error) {
+        let Pending {
+            reply: cli_reply,
+            result,
+            setup,
+        } = pending;
+        let result = match (result, error) {
             (Err(creation), Some(cleanup)) => Err(creation.context(tf!(
                 "Failed to clean up new session: {cleanup}",
                 "清理新会话失败：{cleanup}"
@@ -249,14 +260,14 @@ impl Workspace {
         let mut value = match result {
             Ok(value) => value,
             Err(error) => {
-                let _ = pending.reply.send(Err(error));
+                let _ = cli_reply.send(Err(error));
                 return;
             }
         };
         if let Command::CreateSession(_, slug, ..) | Command::RunGlobalBot(_, _, slug, _) = command
         {
             let Some((_, _, session)) = self.view.library.session_workspace(slug) else {
-                let _ = pending.reply.send(Err(anyhow::anyhow!(t(
+                let _ = cli_reply.send(Err(anyhow::anyhow!(t(
                     "Newly created session not found",
                     "找不到新建的会话",
                 ))));
@@ -264,14 +275,14 @@ impl Workspace {
             };
             session_commands::finish_creation(&mut value, session);
         }
-        if let Some(setup) = pending.setup {
+        if let Some(setup) = setup {
             let CliSessionSetup {
                 slug,
                 sender,
                 configs,
                 first_message_id,
+                ..
             } = *setup;
-            let cli_reply = pending.reply;
             let (reply, result) = tokio::sync::oneshot::channel();
             self.chats.start_cli_config_job(
                 &slug,
@@ -320,7 +331,7 @@ impl Workspace {
                 .map_or(value, |(p, w)| workspace_value(p, w)),
             _ => value,
         };
-        let _ = pending.reply.send(Ok(value));
+        let _ = cli_reply.send(Ok(value));
     }
 
     fn handle_cli(
@@ -352,7 +363,11 @@ impl Workspace {
                 action: Work::Show { id },
             } => Outcome::Now(session_commands::workspace(library, &id)?),
             Request::Whoami => Outcome::Now(cli::identity()),
-            Request::Serve | Request::Mcp | Request::Skill { .. } => {
+            Request::Serve(_)
+            | Request::Mcp { .. }
+            | Request::Skill { .. }
+            | Request::Host { .. }
+            | Request::Fleet { .. } => {
                 anyhow::bail!(t(
                     "Run this action in the local yi process",
                     "请在本地 yi 进程中执行此操作",
@@ -505,6 +520,7 @@ impl Workspace {
                 batch,
                 allow_delegation,
                 activate,
+                extensions,
                 ..
             } => {
                 self.cli_available()?;
@@ -532,15 +548,30 @@ impl Workspace {
                     standalone,
                     has_callback,
                 )?;
+                session_commands::check_skill_mentions(
+                    &self.view.library,
+                    sender,
+                    message.text.as_deref().unwrap_or_default(),
+                )?;
+                let extensions = session_commands::new_session_extensions(
+                    &self.view.library,
+                    &self.ui_state_dir,
+                    sender,
+                    &extensions,
+                )?;
                 let slug = format!("chat-{}", Uuid::new_v4().simple());
                 let callback = self.callback_request(sender, notify, batch)?;
-                let (first_message_id, value) = session_commands::creation_receipt(
+                let (first_message_id, mut value) = session_commands::creation_receipt(
                     self.chats.message_queues()?,
                     &workspace,
                     &slug,
                     *message,
                     callback,
                 )?;
+                let extensions = extensions.map(|(selection, linked)| {
+                    session_commands::add_extensions_receipt(&mut value, &selection, &linked);
+                    selection
+                });
                 let setup = (!pairs.is_empty() || wait).then(|| {
                     Box::new(CliSessionSetup {
                         slug: slug.clone(),
@@ -550,12 +581,36 @@ impl Workspace {
                     })
                 });
                 return Ok(Outcome::Backend(
-                    Command::CreateSession(workspace, slug, name, agent, launch),
+                    Command::CreateSession(workspace, slug, name, agent, launch, extensions),
                     value,
                     setup,
                 ));
             }
             S::Archive { ids } => return self.cli_archive_sessions(ids, cx),
+            S::Extensions { action } => {
+                if !matches!(action, cli::SessionExtensions::List { .. }) {
+                    self.cli_available()?;
+                }
+                let command = session_commands::prepare_extensions(
+                    library,
+                    &self.ui_state_dir,
+                    sender,
+                    action,
+                    |id| self.resolve_cli_session(id),
+                )?;
+                return Ok(match command {
+                    session_commands::ExtensionsCommand::Now(value) => Outcome::Now(value),
+                    session_commands::ExtensionsCommand::Save {
+                        slug,
+                        selection,
+                        receipt,
+                    } => Outcome::Backend(
+                        Command::SetSessionExtensions(slug, selection),
+                        receipt,
+                        None,
+                    ),
+                });
+            }
             S::Watch { .. } | S::WatchList { .. } => unreachable!("订阅已在命令入口处理"),
             S::Show { ref id }
             | S::Read { ref id, .. }

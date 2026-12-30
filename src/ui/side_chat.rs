@@ -359,6 +359,7 @@ impl Workspace {
                 title,
                 agent,
                 SessionLaunch::CliActive,
+                None,
             ),
             cx,
         );
@@ -892,7 +893,7 @@ impl Workspace {
             .child(self.render_chat_surface(
                 session,
                 ChatSurface::Side,
-                width.max(240.),
+                transcript_width_for_center(width.max(240.)),
                 window,
                 cx,
             ))
@@ -1901,7 +1902,7 @@ mod tests {
                 .try_recv()
                 .expect("should emit CreateSession command");
             match cmd {
-                Command::CreateSession(ws_id, slug, title, _, SessionLaunch::CliActive) => {
+                Command::CreateSession(ws_id, slug, title, _, SessionLaunch::CliActive, _) => {
                     assert_eq!(ws_id, "scratch");
                     assert_eq!(title, "Ask · NavigationStarting 同步执行");
                     assert_eq!(

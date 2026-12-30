@@ -1,7 +1,8 @@
-use super::acp_chat::{ImagePreview, ImagePreviewItem};
+use super::acp_chat::{ImagePreview, ImagePreviewItem, ImageSaveSource, append_save_menu_items};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use gpui::{
     component::{
+        menu::{ContextMenuExt, PopupMenuItem},
         text::{
             MarkdownExtensions, MarkdownNode, MarkdownParseContext, TextView, markdown_ast::Node,
         },
@@ -94,6 +95,7 @@ struct RenderedMarkdownImage {
     display_width: f32,
     display_height: f32,
     is_logical_size: bool,
+    save_source: ImageSaveSource,
 }
 
 #[derive(Clone)]
@@ -145,13 +147,15 @@ pub(super) fn attach_text_view(
     on_preview: Option<PreviewCallback>,
 ) -> TextView {
     let block_base = base_dir.clone();
-    let inline_base = base_dir;
+    let inline_base = base_dir.clone();
+    let diagram_base = base_dir;
     let diagram_preview = on_preview.clone();
     super::diagram::attach_text_view(
         view.markdown_block_renderer(IMAGE_BLOCK_NODE_NAME, move |node, window, cx| {
             render_image_block(node, block_base.as_deref(), on_preview.clone(), window, cx)
         })
         .image_source(move |uri| inline_image_source(uri, inline_base.as_deref())),
+        diagram_base,
         diagram_preview,
     )
 }
@@ -367,32 +371,41 @@ fn render_image_block(
             };
             let draw_w = (logical_w * height_scale).max(1.0);
             let draw_h = (logical_h * height_scale).max(1.0);
-            let aspect = (draw_w / draw_h).max(0.01);
+            let aspect = draw_w / draw_h;
 
-            let mut frame = div()
+            // Paint the rounded image, card backdrop, and 1px border on the exact same
+            // element bounds so GPUI's quad SDF and polychrome sprite SDF share identical
+            // corners and edges without rectangular overflow bleed or subpixel border gaps.
+            // The outer sizing wrapper owns `w + max_w_full + aspect_ratio` so narrow
+            // panes shrink height proportionally instead of triggering Img's auto-height
+            // pixel lock and letterboxing.
+            let offset = block.offset;
+            let mut image_el = img(rendered.image.clone())
                 .id(SharedString::from(format!(
                     "md-img-{}-{}",
                     block.offset, block.url
                 )))
-                .max_w_full()
+                .debug_selector(move || format!("md-img-el-{offset}"))
+                .size_full()
                 .rounded(px(10.))
                 .border_1()
                 .border_color(border_color)
                 .bg(card_bg)
-                .overflow_hidden()
-                .child(
-                    img(rendered.image.clone())
-                        .w(px(draw_w))
-                        .max_w_full()
-                        .aspect_ratio(aspect)
-                        .object_fit(ObjectFit::Contain),
-                );
+                .object_fit(ObjectFit::Cover);
+
+            let save_source = rendered.save_source.clone();
+            let menu_save_source = save_source.clone();
+            let menu_title = label.to_owned();
+            let menu_dir = base_dir.map(Path::to_path_buf);
+            let menu_preview_cb = on_preview.clone();
+            let menu_preview_image = rendered.image.clone();
+            let menu_preview_dims = Some((rendered.orig_width, rendered.orig_height));
 
             if let Some(preview_cb) = on_preview {
                 let preview_image = rendered.image.clone();
                 let preview_title = label.to_owned();
                 let preview_dims = Some((rendered.orig_width, rendered.orig_height));
-                frame = frame
+                image_el = image_el
                     .cursor_pointer()
                     .hover(move |s| s.border_color(hover_border))
                     .tooltip(|w, cx| {
@@ -406,16 +419,59 @@ fn render_image_block(
                         gpui::base::TextSelection::end(window, cx);
                         cx.stop_propagation();
                         let preview = ImagePreview::new(
-                            vec![ImagePreviewItem::new(
-                                preview_image.clone(),
-                                preview_title.clone(),
-                                preview_dims,
-                            )],
+                            vec![
+                                ImagePreviewItem::new(
+                                    preview_image.clone(),
+                                    preview_title.clone(),
+                                    preview_dims,
+                                )
+                                .with_save_source(save_source.clone()),
+                            ],
                             0,
                         );
                         preview_cb(preview, window, cx);
                     });
             }
+
+            let frame = div()
+                .debug_selector(move || format!("md-img-frame-{offset}"))
+                .w(px(draw_w))
+                .max_w_full()
+                .aspect_ratio(aspect)
+                .child(image_el)
+                .context_menu(move |mut menu, _, _| {
+                    if let Some(preview_cb) = menu_preview_cb.clone() {
+                        let preview_image = menu_preview_image.clone();
+                        let preview_title = menu_title.clone();
+                        let preview_save = menu_save_source.clone();
+                        menu = menu
+                            .item(
+                                PopupMenuItem::new(t("View Full Image", "查看大图"))
+                                    .icon(gpui::assets::IconName::Maximize)
+                                    .on_click(move |_, window, cx| {
+                                        let preview = ImagePreview::new(
+                                            vec![
+                                                ImagePreviewItem::new(
+                                                    preview_image.clone(),
+                                                    preview_title.clone(),
+                                                    menu_preview_dims,
+                                                )
+                                                .with_save_source(preview_save.clone()),
+                                            ],
+                                            0,
+                                        );
+                                        preview_cb(preview, window, cx);
+                                    }),
+                            )
+                            .separator();
+                    }
+                    append_save_menu_items(
+                        menu,
+                        menu_save_source.clone(),
+                        menu_title.clone(),
+                        menu_dir.clone(),
+                    )
+                });
 
             div().w_full().my_2().flex().child(frame).into_any_element()
         }
@@ -734,7 +790,9 @@ fn load_local_image(path: &Path) -> Result<RenderedMarkdownImage, String> {
     if bytes.len() > MAX_IMAGE_BYTES {
         return Err(t("Image exceeds 20 MiB", "图片超过 20 MiB").to_owned());
     }
-    decode_image_bytes(&bytes, Some(path), None)
+    let mut rendered = decode_image_bytes(&bytes, Some(path), None)?;
+    rendered.save_source = ImageSaveSource::FilePath(path.to_path_buf());
+    Ok(rendered)
 }
 
 fn load_data_url_image(url: &str) -> Result<RenderedMarkdownImage, String> {
@@ -859,6 +917,19 @@ fn looks_like_svg(bytes: &[u8], path: Option<&Path>, mime: Option<&str>) -> bool
     trimmed.starts_with("<svg") || (trimmed.starts_with("<?xml") && trimmed.contains("<svg"))
 }
 
+fn extension_for_format(format: ImageFormat) -> &'static str {
+    match format {
+        ImageFormat::Png => "png",
+        ImageFormat::Jpeg => "jpg",
+        ImageFormat::WebP => "webp",
+        ImageFormat::Gif => "gif",
+        ImageFormat::Bmp => "bmp",
+        ImageFormat::Tiff => "tiff",
+        ImageFormat::Ico => "ico",
+        _ => "png",
+    }
+}
+
 fn decode_image_bytes(
     bytes: &[u8],
     path: Option<&Path>,
@@ -874,6 +945,10 @@ fn decode_image_bytes(
             display_width: logical_w,
             display_height: logical_h,
             is_logical_size: true,
+            save_source: ImageSaveSource::Raw {
+                bytes: Arc::from(bytes.to_vec()),
+                extension: "svg".to_owned(),
+            },
         });
     }
 
@@ -883,8 +958,13 @@ fn decode_image_bytes(
         .or_else(|| path.and_then(|p| ImageFormat::from_path(p).ok()))
         .ok_or_else(|| t("Unsupported image format", "不支持的图片格式").to_owned())?;
 
+    let save_source = ImageSaveSource::Raw {
+        bytes: Arc::from(bytes.to_vec()),
+        extension: extension_for_format(format).to_owned(),
+    };
+
     if format == ImageFormat::Gif
-        && let Ok(rendered) = decode_gif_frames(bytes)
+        && let Ok(rendered) = decode_gif_frames(bytes, save_source.clone())
     {
         return Ok(rendered);
     }
@@ -908,6 +988,7 @@ fn decode_image_bytes(
         display_width: orig_width as f32,
         display_height: orig_height as f32,
         is_logical_size: false,
+        save_source,
     })
 }
 
@@ -924,7 +1005,10 @@ fn format_from_mime(mime: &str) -> Option<ImageFormat> {
     }
 }
 
-fn decode_gif_frames(bytes: &[u8]) -> Result<RenderedMarkdownImage, String> {
+fn decode_gif_frames(
+    bytes: &[u8],
+    save_source: ImageSaveSource,
+) -> Result<RenderedMarkdownImage, String> {
     let decoder = GifDecoder::new(Cursor::new(bytes))
         .map_err(|_| t("Failed to decode GIF", "GIF 解码失败").to_owned())?;
     let mut frames = Vec::new();
@@ -961,6 +1045,7 @@ fn decode_gif_frames(bytes: &[u8]) -> Result<RenderedMarkdownImage, String> {
         display_width: orig_width as f32,
         display_height: orig_height as f32,
         is_logical_size: false,
+        save_source,
     })
 }
 
@@ -1258,6 +1343,77 @@ mod tests {
         assert!(
             !cx.update(TextSelection::has_selection),
             "moving mouse after clicking image must not select text"
+        );
+    }
+
+    #[gpui::test]
+    fn markdown_image_clips_rounded_corners_matching_border_and_scales_proportionally(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{
+            Context, Entity, Render, Window,
+            component::text::{TextView, TextViewState},
+            div,
+            prelude::*,
+            px,
+        };
+
+        cx.update(gpui::init);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("wide-border-test.png");
+        // 600x300 (2:1) image rendered inside a 300px wide container -> must shrink to 300x150.
+        let img = image::RgbaImage::from_pixel(600, 300, image::Rgba([60, 140, 220, 255]));
+        DynamicImage::ImageRgba8(img)
+            .save_with_format(&file, ImageFormat::Png)
+            .unwrap();
+        let file_str = file.to_string_lossy().replace('\\', "/");
+        let md = format!("![宽图]({file_str})");
+
+        struct NarrowView {
+            state: Entity<TextViewState>,
+            base_dir: PathBuf,
+        }
+
+        impl Render for NarrowView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().w(px(300.)).h(px(400.)).child(super::attach_text_view(
+                    TextView::new(&self.state).markdown_extensions(crate::ui::math::extensions()),
+                    Some(self.base_dir.clone()),
+                    None,
+                ))
+            }
+        }
+
+        let base_dir = dir.path().to_path_buf();
+        let (_, cx) = cx.add_window_view(move |_, cx| {
+            let state = cx.new(|cx| TextViewState::markdown(&md, cx));
+            NarrowView { state, base_dir }
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+
+        // Verify frame and image bounds coincide and preserve the 2:1 aspect ratio
+        // when clamped by a 300px wide container (no fixed-height letterboxing).
+        let frame_bounds = cx
+            .debug_bounds("md-img-frame-0")
+            .expect("markdown image frame should render");
+        let img_bounds = cx
+            .debug_bounds("md-img-el-0")
+            .expect("markdown image element should render");
+        assert_eq!(img_bounds, frame_bounds);
+        let width = f32::from(img_bounds.size.width);
+        let height = f32::from(img_bounds.size.height);
+        assert!(
+            (width - 300.0).abs() < 1.0,
+            "expected width clamped to 300px, got {:?}",
+            img_bounds.size
+        );
+        let ratio = width / height;
+        assert!(
+            (ratio - 2.0).abs() < 0.05,
+            "expected proportional 2:1 image bounds (~300x150), got {:?} (ratio {ratio})",
+            img_bounds.size
         );
     }
 }

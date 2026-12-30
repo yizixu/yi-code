@@ -162,6 +162,21 @@ impl Emulator {
             .scroll_viewport(ScrollViewport::Delta(lines as isize));
     }
 
+    pub fn scroll_to_offset(&mut self, offset: u64) {
+        let Ok(sb) = self.terminal.scrollbar() else {
+            return;
+        };
+        let max_offset = sb.total.saturating_sub(sb.len);
+        if max_offset == 0 || offset >= max_offset {
+            self.terminal.scroll_viewport(ScrollViewport::Bottom);
+        } else if offset == 0 {
+            self.terminal.scroll_viewport(ScrollViewport::Top);
+        } else {
+            self.terminal
+                .scroll_viewport(ScrollViewport::Row(offset as usize));
+        }
+    }
+
     pub fn scroll_to_bottom(&mut self) {
         self.terminal.scroll_viewport(ScrollViewport::Bottom);
     }
@@ -342,5 +357,30 @@ mod tests {
         let restored = emu.screen().unwrap();
         assert_eq!(restored.scroll.offset, bottom.scroll.offset);
         assert!(restored.text.contains("line-20"));
+
+        // Absolute row scrolling used by scrollbar dragging/clicking.
+        emu.scroll_to_offset(0);
+        let top = emu.screen().unwrap();
+        assert_eq!(top.scroll.offset, 0);
+        assert!(top.text.contains("line-01"));
+
+        let mid = bottom.scroll.offset / 2;
+        emu.scroll_to_offset(mid);
+        let middle = emu.screen().unwrap();
+        assert_eq!(middle.scroll.offset, mid);
+
+        // Scrolling to or past max_offset snaps to the live bottom and resumes tailing.
+        emu.scroll_to_offset(bottom.scroll.offset + 5);
+        let snapped = emu.screen().unwrap();
+        assert_eq!(snapped.scroll.offset, bottom.scroll.offset);
+        assert!(snapped.text.contains("line-20"));
+
+        let _ = emu.feed(b"line-21\r\n");
+        let tailed = emu.screen().unwrap();
+        assert!(tailed.text.contains("line-21"));
+        assert_eq!(
+            tailed.scroll.offset,
+            tailed.scroll.total.saturating_sub(tailed.scroll.len)
+        );
     }
 }

@@ -11,7 +11,7 @@ members = ["crates/engine", "crates/session"]
 default-members = [".", "crates/engine", "crates/session"]
 
 [workspace.package]
-version = "0.4.0-beta.1"
+version = "0.4.0-beta.2"
 license = "Apache-2.0"
 
 [workspace.dependencies]
@@ -59,7 +59,7 @@ tokio.workspace = true
 portable-pty = "0.9"
 regex.workspace = true
 async-channel.workspace = true
-gpui-kit = { version = "=0.8.1", features = ["syntect"] }
+gpui-kit = { version = "=0.13.0", features = ["syntect"] }
 ignore = "0.4"
 image.workspace = true
 latex-rust = "2.1.1"
@@ -67,9 +67,10 @@ mermaid-rs-renderer = { version = "0.3.1", default-features = false }
 mermaid-svg = "0.8.0"
 ortho-router = "0.1.1"
 percent-encoding = "2"
+qrcode = { version = "0.14", default-features = false, features = ["image"] }
 raw-window-handle = "0.6"
 rayon = "1"
-resvg = { version = "0.46", default-features = false, features = ["text", "system-fonts"] }
+resvg = { version = "0.46", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
 ring = "0.17"
 serde.workspace = true
 serde_json.workspace = true
@@ -83,12 +84,11 @@ tree-sitter-python = "0.25"
 tree-sitter-rust = "0.24"
 tree-sitter-typescript = "0.23"
 url.workspace = true
-ureq = { version = "3.6", default-features = false }
 uuid.workspace = true
 tempfile.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
-gpui-pre-macos = { version = "=0.3.10", default-features = false, features = ["runtime_shaders"] }
+gpui-pre-macos = { version = "=0.3.16", default-features = false, features = ["runtime_shaders"] }
 libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
@@ -138,7 +138,7 @@ windows-sys = { version = "0.61.2", features = [
 winreg.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]
-gpui-pre-windows = { version = "=0.3.10", features = ["test-support"] }
+gpui-pre-windows = { version = "=0.3.16", features = ["test-support"] }
 
 [profile.dev]
 debug = 0

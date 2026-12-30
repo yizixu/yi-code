@@ -167,7 +167,13 @@ fn session_history_is_loaded(task: &Conversation, chat: Option<&Chat>) -> bool {
 }
 
 fn format_tokens(count: u64) -> String {
-    if count >= 1_000_000 {
+    if count >= 10_000_000_000 {
+        format!("{:.1}B", count as f64 / 1_000_000_000.0)
+    } else if count >= 1_000_000_000 {
+        format!("{:.2}B", count as f64 / 1_000_000_000.0)
+    } else if count >= 10_000_000 {
+        format!("{:.1}M", count as f64 / 1_000_000.0)
+    } else if count >= 1_000_000 {
         format!("{:.2}M", count as f64 / 1_000_000.0)
     } else if count >= 10_000 {
         format!("{:.1}k", count as f64 / 1_000.0)
@@ -556,38 +562,70 @@ fn kv_row(
         )
 }
 
-fn metric_chip(label: &'static str, value: String, surfaces: &Surfaces, cx: &App) -> Div {
+fn metric_chip(
+    id: impl Into<SharedString>,
+    label: &'static str,
+    value: String,
+    tooltip: Option<String>,
+    surfaces: &Surfaces,
+    cx: &App,
+) -> Stateful<Div> {
+    let tip = tooltip.unwrap_or_else(|| tf!("{label}: {value}", "{label}：{value}"));
+    let chip_id = SharedString::from(format!("details-metric-{}", id.into()));
+    let debug_id = chip_id.clone();
     col()
+        .id(chip_id)
+        .debug_selector(move || debug_id.to_string())
         .flex_1()
-        .min_w(px(72.))
-        .px_2()
+        .min_w(px(74.))
+        .px_1p5()
         .py_1p5()
         .gap_0p5()
         .rounded(px(8.))
         .bg(surfaces.inset)
         .border_1()
         .border_color(surfaces.line)
+        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
         .child(
             div()
                 .text_size(px(11.))
                 .text_color(surfaces.mut_fg)
+                .truncate()
                 .child(label),
         )
-        .child({
-            let tip = tf!("{label}: {value}", "{label}：{value}");
+        .child(
             div()
-                .id(SharedString::from(format!("details-metric-{label}")))
                 .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
                 .font_family(cx.theme().mono_font_family.clone())
                 .text_color(cx.theme().foreground)
                 .truncate()
-                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                .child(value)
-        })
+                .child(value),
+        )
+}
+
+fn token_metric_chip(
+    id: impl Into<SharedString>,
+    label: &'static str,
+    count: u64,
+    surfaces: &Surfaces,
+    cx: &App,
+) -> Stateful<Div> {
+    let compact = format_tokens(count);
+    let exact = format_tokens_exact(count);
+    let tip = if count >= 1_000 {
+        tf!(
+            "{label}: {compact} ({exact} tokens)",
+            "{label}：{compact}（{exact} tokens）"
+        )
+    } else {
+        tf!("{label}: {exact} tokens", "{label}：{exact} tokens")
+    };
+    metric_chip(id, label, compact, Some(tip), surfaces, cx)
 }
 
 fn token_breakdown_grid(
+    scope: &'static str,
     title: &'static str,
     breakdown: &TokenBreakdown,
     surfaces: &Surfaces,
@@ -605,42 +643,48 @@ fn token_breakdown_grid(
                 .w_full()
                 .flex_wrap()
                 .gap_1p5()
-                .child(metric_chip(
+                .child(token_metric_chip(
+                    format!("{scope}-total"),
                     t("Total", "总计"),
-                    format_tokens(breakdown.total),
+                    breakdown.total,
                     surfaces,
                     cx,
                 ))
-                .child(metric_chip(
+                .child(token_metric_chip(
+                    format!("{scope}-input"),
                     t("Input", "输入"),
-                    format_tokens(breakdown.input),
+                    breakdown.input,
                     surfaces,
                     cx,
                 ))
-                .child(metric_chip(
+                .child(token_metric_chip(
+                    format!("{scope}-cache-read"),
                     t("Cache read", "缓存读"),
-                    format_tokens(breakdown.cached_input),
+                    breakdown.cached_input,
                     surfaces,
                     cx,
                 ))
                 .when(breakdown.cache_write > 0, |d| {
-                    d.child(metric_chip(
+                    d.child(token_metric_chip(
+                        format!("{scope}-cache-write"),
                         t("Cache write", "缓存写"),
-                        format_tokens(breakdown.cache_write),
+                        breakdown.cache_write,
                         surfaces,
                         cx,
                     ))
                 })
-                .child(metric_chip(
+                .child(token_metric_chip(
+                    format!("{scope}-output"),
                     t("Output", "输出"),
-                    format_tokens(breakdown.output),
+                    breakdown.output,
                     surfaces,
                     cx,
                 ))
                 .when(breakdown.reasoning > 0, |d| {
-                    d.child(metric_chip(
+                    d.child(token_metric_chip(
+                        format!("{scope}-reasoning"),
                         t("Reasoning", "思考"),
-                        format_tokens(breakdown.reasoning),
+                        breakdown.reasoning,
                         surfaces,
                         cx,
                     ))
@@ -794,7 +838,8 @@ impl Workspace {
         {
             return Some((prompt.clone(), true));
         }
-        let host = self.chat_host(slug)?;
+        let mut host = self.chat_host(slug)?;
+        host.cli.prepare_extensions().ok()?;
         let memory = host.memory.prompt_section().ok()?;
         let text = match agent {
             Agent::CodexChat => host.cli.instructions(Some(&memory)),
@@ -1392,28 +1437,32 @@ impl Workspace {
                             .w_full()
                             .flex_wrap()
                             .gap_1p5()
-                            .child(metric_chip(
+                            .child(token_metric_chip(
+                                "overview-total-input",
                                 t("Total input", "累计输入"),
-                                format_tokens(total.input),
+                                total.input,
                                 surfaces,
                                 cx,
                             ))
-                            .child(metric_chip(
+                            .child(token_metric_chip(
+                                "overview-cache-hits",
                                 t("Cache hits", "缓存命中"),
-                                format_tokens(total.cached_input),
+                                total.cached_input,
                                 surfaces,
                                 cx,
                             ))
-                            .child(metric_chip(
+                            .child(token_metric_chip(
+                                "overview-total-output",
                                 t("Total output", "累计输出"),
-                                format_tokens(total.output),
+                                total.output,
                                 surfaces,
                                 cx,
                             ))
                             .when(total.reasoning > 0, |d| {
-                                d.child(metric_chip(
+                                d.child(token_metric_chip(
+                                    "overview-reasoning",
                                     t("Reasoning tokens", "思考 Token"),
-                                    format_tokens(total.reasoning),
+                                    total.reasoning,
                                     surfaces,
                                     cx,
                                 ))
@@ -1455,6 +1504,7 @@ impl Workspace {
                 }
                 if let Some(total) = usage.total.as_ref() {
                     card = card.child(token_breakdown_grid(
+                        "overview-compacted-total",
                         t("Session Cumulative Usage", "会话累计消耗"),
                         total,
                         surfaces,
@@ -1464,6 +1514,7 @@ impl Workspace {
             } else if let Some(breakdown) = usage.and_then(|u| u.total.as_ref().or(u.last.as_ref()))
             {
                 card = card.child(token_breakdown_grid(
+                    "overview-unreported",
                     t(
                         "Token Usage (window limit unreported)",
                         "Token 用量（未上报窗口上限）",
@@ -1483,30 +1534,41 @@ impl Workspace {
                     .child(
                         row()
                             .w_full()
+                            .flex_wrap()
                             .gap_1p5()
                             .child(metric_chip(
+                                "overview-est-tokens",
                                 t("Local estimate", "本地估算"),
                                 format!("~{} tok", format_tokens(est_tokens)),
+                                Some(tf!(
+                                    "Local estimate: ~{} tokens",
+                                    "本地估算：约 {} tokens",
+                                    format_tokens_exact(est_tokens)
+                                )),
                                 surfaces,
                                 cx,
                             ))
                             .child(metric_chip(
+                                "overview-session-chars",
                                 t("Session text", "会话文本"),
                                 tf!(
                                     "{} chars",
                                     "{} 字",
                                     format_tokens_exact(total_chars as u64)
                                 ),
+                                None,
                                 surfaces,
                                 cx,
                             ))
                             .child(metric_chip(
+                                "overview-injected-chars",
                                 t("Injected prompt", "注入提示词"),
                                 tf!(
                                     "{} chars",
                                     "{} 字",
                                     format_tokens_exact(injected_chars as u64)
                                 ),
+                                None,
                                 surfaces,
                                 cx,
                             )),
@@ -1765,24 +1827,37 @@ impl Workspace {
                     .flex_wrap()
                     .gap_1p5()
                     .child(metric_chip(
+                        "stats-prompts",
                         t("Prompts", "提问"),
                         stats.user_messages.to_string(),
+                        None,
                         surfaces,
                         cx,
                     ))
                     .child(metric_chip(
+                        "stats-replies",
                         t("Replies", "回复"),
                         stats.agent_messages.to_string(),
+                        None,
                         surfaces,
                         cx,
                     ))
                     .child(metric_chip(
+                        "stats-thoughts",
                         t("Thoughts", "思考"),
                         stats.thought_blocks.to_string(),
+                        None,
                         surfaces,
                         cx,
                     ))
-                    .child(metric_chip(t("Tools", "工具"), tool_value, surfaces, cx)),
+                    .child(metric_chip(
+                        "stats-tools",
+                        t("Tools", "工具"),
+                        tool_value,
+                        None,
+                        surfaces,
+                        cx,
+                    )),
             )
             .when(
                 pending_approvals > 0
@@ -1859,6 +1934,7 @@ impl Workspace {
             let mut card = details_card(surfaces);
             if let Some(last) = &usage.last {
                 card = card.child(token_breakdown_grid(
+                    "context-last",
                     t("Last Turn Context", "最近一轮上下文"),
                     last,
                     surfaces,
@@ -1867,6 +1943,7 @@ impl Workspace {
             }
             if let Some(total) = &usage.total {
                 card = card.child(token_breakdown_grid(
+                    "context-total",
                     t("Session Cumulative Usage", "会话累计消耗"),
                     total,
                     surfaces,
@@ -2042,7 +2119,7 @@ impl Workspace {
                 )),
                 surfaces,
             ));
-            for draft in drafts {
+            for (idx, draft) in drafts.iter().enumerate() {
                 let (label, detail) = match &draft.kind {
                     DraftKind::Image(img, _) => (
                         img.name.clone(),
@@ -2068,7 +2145,9 @@ impl Workspace {
                         .child({
                             let tip = label.clone();
                             div()
-                                .id(SharedString::from(format!("details-draft-att-{label}")))
+                                .id(SharedString::from(format!(
+                                    "details-draft-att-{idx}-{label}"
+                                )))
                                 .min_w_0()
                                 .truncate()
                                 .text_color(surfaces.soft)
@@ -2897,6 +2976,7 @@ mod tests {
             allow_delegation: false,
             side_chat: false,
             schedule_id: None,
+            extensions: None,
         };
         let mut chat = Chat::default();
         let long_prompt = format!("{}完整提示词末尾", "汉".repeat(4_001));
@@ -2997,6 +3077,9 @@ mod tests {
         assert_eq!(format_tokens(18_420), "18.4k");
         assert_eq!(format_tokens(272_000), "272.0k");
         assert_eq!(format_tokens(1_250_000), "1.25M");
+        assert_eq!(format_tokens(357_240_000), "357.2M");
+        assert_eq!(format_tokens(1_250_000_000), "1.25B");
+        assert_eq!(format_tokens(12_500_000_000), "12.5B");
 
         assert_eq!(format_tokens_exact(0), "0");
         assert_eq!(format_tokens_exact(999), "999");
@@ -3101,5 +3184,111 @@ mod tests {
         let (clipped_chars, truncated_chars) = preview_lines(&long_line, 5, 10);
         assert!(truncated_chars);
         assert_eq!(clipped_chars, format!("{}…", "x".repeat(10)));
+    }
+}
+
+#[cfg(test)]
+mod details_tooltip_tests {
+    use super::{ContextUsage, DetailsTab, TokenBreakdown};
+    use crate::agent::Agent;
+    use crate::store::Store;
+    use crate::ui::Workspace;
+    use crate::ui::acp_chat::Phase;
+    use gpui::{AppContext as _, Context, IntoElement, ParentElement as _, Render, Styled, Window};
+
+    #[gpui::test]
+    fn context_tab_cumulative_metric_chips_have_unique_ids_and_show_tooltips(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui::init(cx);
+            crate::ui::init(cx);
+        });
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Store::open(root.path().join("library")).unwrap();
+        store.new_session(0, 0, Agent::CodexChat).unwrap();
+        let slug = store.library.session().unwrap().slug.clone();
+        let unavailable_dir = root.path().join("no-backend");
+        std::fs::write(&unavailable_dir, []).unwrap();
+
+        struct DetailsHarness {
+            workspace: gpui::Entity<Workspace>,
+            slug: String,
+        }
+
+        impl Render for DetailsHarness {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let weak = self.workspace.downgrade();
+                let ws = self.workspace.read(cx);
+                gpui::div()
+                    .w(gpui::px(464.))
+                    .child(ws.render_session_details(&self.slug, weak, 480., cx))
+            }
+        }
+
+        let (_view, cx) = cx.add_window_view(|w, cx| {
+            let workspace = cx.new(|cx| {
+                let mut ws = Workspace::new(unavailable_dir, w, cx);
+                ws.error = None;
+                ws.view.library = store.library.clone();
+                ws.view.work_dir = store.library.directory().map(std::path::Path::to_path_buf);
+                ws.chats.details_tab = DetailsTab::Context;
+                let chat = ws.chats.tasks.entry(slug.clone()).or_default();
+                chat.core.phase = Phase::Idle;
+                chat.usage = ContextUsage {
+                    last: Some(TokenBreakdown {
+                        total: 165_200,
+                        input: 164_800,
+                        cached_input: 164_700,
+                        cache_write: 0,
+                        output: 353,
+                        reasoning: 15,
+                    }),
+                    total: Some(TokenBreakdown {
+                        total: 357_240_000,
+                        input: 356_520_000,
+                        cached_input: 337_810_000,
+                        cache_write: 0,
+                        output: 731_700,
+                        reasoning: 125_000,
+                    }),
+                    ..Default::default()
+                };
+                ws
+            });
+            DetailsHarness {
+                workspace,
+                slug: slug.clone(),
+            }
+        });
+
+        for _ in 0..4 {
+            cx.run_until_parked();
+            cx.update(|w, cx| w.draw(cx).clear(cx));
+        }
+
+        let last_total = cx
+            .debug_bounds("details-metric-context-last-total")
+            .expect("last turn total chip should render");
+        let cumulative_total = cx
+            .debug_bounds("details-metric-context-total-total")
+            .expect("cumulative total chip should render");
+        assert!(
+            cumulative_total.top() > last_total.bottom(),
+            "cumulative chips should render in their own row below last turn chips"
+        );
+
+        // Hovering the second row's total chip must display a tooltip (fails if IDs collide).
+        cx.simulate_mouse_move(cumulative_total.center(), None, Default::default());
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        for _ in 0..4 {
+            cx.run_until_parked();
+            cx.update(|w, cx| w.draw(cx).clear(cx));
+        }
+        assert!(
+            cx.debug_bounds("tooltip-popup").is_some(),
+            "hovering a cumulative token metric chip should display its tooltip"
+        );
     }
 }

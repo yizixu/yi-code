@@ -16,6 +16,7 @@ const receipts: Record<TaskAction, string> = {
 type Confirmation = { action: "cancel" | "dequeue" | "steer"; item?: QueueEntry };
 
 export function TaskScreen(props: {
+  writable: boolean; online: boolean;
   active: () => boolean;
   onBack: () => void;
   read: PageReader<TaskState>;
@@ -46,6 +47,7 @@ export function TaskScreen(props: {
       confirm.set(null);
       return;
     }
+    if (confirm() && !props.writable) confirm.set(null);
     if (confirm() || submitting()) return;
     untracked(() => watcher.start(!state()));
     cleanup(watcher.stop);
@@ -53,7 +55,7 @@ export function TaskScreen(props: {
 
   async function submit(action: TaskAction, item?: QueueEntry) {
     const current = state();
-    if (!current || !props.active() || loading() || submitting() || error()) return;
+    if (!props.writable || !current || !props.active() || loading() || submitting() || error()) return;
     submitting.set(true);
     confirm.set(null);
     notice.set("");
@@ -76,7 +78,7 @@ export function TaskScreen(props: {
             <Text role="header" style={type.heading}>任务与队列</Text>
             <Text style={{ ...type.small, numberOfLines: 1 }}>{state()?.name || "当前会话"}</Text>
           </View>
-          <Action label="刷新任务" icon="refresh" iconOnly disabled={loading() || submitting() || !!confirm()}
+          <Action label="刷新任务" icon="refresh" iconOnly disabled={loading() || submitting() || !!confirm()} busy={loading()}
             onPress={() => { notice.set(""); watcher.start(); }} />
         </View>
       </View>
@@ -84,6 +86,7 @@ export function TaskScreen(props: {
         estimatedItemSize={138} contentStyle={{ paddingTop: 16, paddingBottom: 16 + safeArea().bottom }}
         header={() => (
           <View style={{ ...layout.column, gap: 12, paddingBottom: 12 }}>
+            {!props.online ? <Text style={type.muted}>离线 · 只读缓存</Text> : null}
             {error() ? <Notice message={error()} /> : null}
             {notice() ? <Notice message={notice()} /> : null}
             {state() ? (
@@ -95,14 +98,14 @@ export function TaskScreen(props: {
                 {state()!.approvals.map((title) => <Text style={type.body}>{title}</Text>)}
                 {pending() ? <Text style={type.muted}>{state()!.status === "awaiting_approval"
                   ? "在电脑端查看操作详情并确认或拒绝。" : "在电脑端填写智能体的提问表单。"}</Text> : null}
-                {pending() ? <Action label="在电脑打开" primary disabled={disabled()} onPress={() => { void submit("open"); }} /> : null}
-                {running() || pending() ? <Action label="中断当前轮" danger disabled={disabled()}
+                {props.writable && pending() ? <Action label="在电脑打开" primary disabled={disabled()} onPress={() => { void submit("open"); }} /> : null}
+                {props.writable && (running() || pending()) ? <Action label="中断当前轮" danger disabled={disabled()}
                   style={{ backgroundColor: color.neutral }} onPress={() => confirm.set({ action: "cancel" })} /> : null}
               </View>
             ) : null}
             {state() ? <View style={{ ...layout.row, justifyContent: "space-between" }}>
               <Text style={type.label}>{`待发消息 · ${state()!.queue.length}`}</Text>
-              {state()!.queue.length && !pending() && !running() && state()!.status !== "connecting" ? (
+              {props.writable && state()!.queue.length && !pending() && !running() && state()!.status !== "connecting" ? (
                 <Action label="继续发送" disabled={disabled()} onPress={() => { void submit("resume"); }} />
               ) : null}
             </View> : null}
@@ -117,7 +120,7 @@ export function TaskScreen(props: {
               <Text style={type.small}>{`${index() + 1} · ${item().notification ? "协作通知" : "待发送"}`}</Text>
               {item().text ? <Text class="select-text" style={type.body}>{item().text}</Text> : null}
               {item().attachments ? <Text style={type.small}>{`${item().attachments} 个附件`}</Text> : null}
-              {!item().notification ? <View style={{ ...layout.row, justifyContent: "flex-end", flexWrap: "wrap", gap: 4, borderTopWidth: 1, borderColor: color.line }}>
+              {props.writable && !item().notification ? <View style={{ ...layout.row, justifyContent: "flex-end", flexWrap: "wrap", gap: 4, borderTopWidth: 1, borderColor: color.line }}>
                 {index() > 0 ? <Action label="移到队首" style={{ paddingHorizontal: 6 }} disabled={disabled()}
                   onPress={() => { void submit("move-to-front", item()); }} /> : null}
                 {canSteer() ? <Action label="插入当前轮" style={{ paddingHorizontal: 6 }} disabled={disabled()}

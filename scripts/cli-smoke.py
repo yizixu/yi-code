@@ -2231,7 +2231,10 @@ def check_memory_bot(root, data, run, yi, history, restart_app):
     save_bot = ("bot", "save", "--name", "甲助手", "--agent", "antigravity", "--text", persona_a)
     assert run(*save_bot, sender=source_a)[0] != 0
     bot_a = yi(*save_bot, "--model", "deep", "--effort", "high", "--fast")["bot_id"]
-    defaults = {"model": "deep", "effort": "high", "fast": True}
+    defaults = {
+        "model": "deep", "effort": "high", "fast": True,
+        "extensions": {"skills": [], "mcp_servers": [], "tools": []},
+    }
     assert yi("bot", "show", bot_a)["defaults"] == defaults
     assert run(*save_bot, "--id", bot_a, sender=source_a)[0] != 0
     bot_b = yi("bot", "save", "--name", "乙助手", "--agent", "antigravity", "--text", persona_b)["bot_id"]
@@ -3117,7 +3120,8 @@ def main():
 
         def start_app(*args):
             with (root / "app.log").open("ab") as log:
-                return subprocess.Popen([exe, *args], cwd=root, env=env, stdout=log, stderr=log)
+                # 会话 Worker 可能比桌面存活更久，避免它继承并锁定临时目录。
+                return subprocess.Popen([exe, *args], cwd=exe.parent, env=env, stdout=log, stderr=log)
 
         def open_app(*, enabled=("antigravity",)):
             nonlocal app, handle

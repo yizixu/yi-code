@@ -1,7 +1,8 @@
 use super::*;
+use serde::de::DeserializeOwned;
 
-const RETRY_DELAY: Duration = Duration::from_secs(1);
-const MAX_RETRY_DELAY: Duration = Duration::from_secs(8);
+pub(super) const RETRY_DELAY: Duration = Duration::from_secs(1);
+pub(super) const MAX_RETRY_DELAY: Duration = Duration::from_secs(8);
 
 pub(super) struct SessionUpdated {
     pub(super) refresh_list: bool,
@@ -9,17 +10,17 @@ pub(super) struct SessionUpdated {
 
 impl EventEmitter<SessionUpdated> for SessionView {}
 
-fn watch(
-    dir: PathBuf,
-    id: String,
+fn watch<T: DeserializeOwned + Send + 'static>(
+    client: Client,
+    action: Session,
 ) -> (
     async_channel::Sender<()>,
-    async_channel::Receiver<Result<Snapshot, String>>,
+    async_channel::Receiver<Result<T, String>>,
 ) {
     let (tx, rx) = async_channel::bounded(1);
     let (stop, stopped) = async_channel::bounded(1);
     std::thread::spawn(move || {
-        let result = cli::watch_connected(&dir, id, stopped, |snapshot| {
+        let result = client.watch_connected(action, stopped, |snapshot| {
             let snapshot = serde_json::from_value(snapshot)?;
             // 慢帧只需保留最新一份完整快照。
             tx.force_send(Ok(snapshot))
@@ -36,65 +37,78 @@ fn watch(
     (stop, rx)
 }
 
-impl SessionView {
-    pub(super) fn stop_watching(&mut self) {
-        self.subscription = None;
-        self.connected = false;
-        self.cancel_config_load();
-    }
-
-    pub(super) fn subscribe(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let dir = self.dir.clone();
-        let mut id = self.session_key().clone();
-        // 切换会话、手动重连或关窗时，释放任务会唤醒空闲中的 IPC 读取。
-        self.subscription = Some(cx.spawn_in(window, async move |this, cx| {
-            let mut delay = RETRY_DELAY;
+// 视图持有任务。切换会话、手动重连或关窗时，释放任务会唤醒空闲中的订阅读取。
+pub(super) fn subscribe<V: 'static, T: DeserializeOwned + Send + 'static>(
+    client: Client,
+    action: impl Fn(&V) -> Session + 'static,
+    apply: impl Fn(&mut V, Result<T, String>, &mut Window, &mut Context<V>) + 'static,
+    window: &Window,
+    cx: &Context<V>,
+) -> Task<()> {
+    cx.spawn_in(window, async move |this, cx| {
+        let mut delay = RETRY_DELAY;
+        loop {
+            let Ok(next) = this.read_with(cx, |view, _| action(view)) else {
+                return;
+            };
+            let (_stop, rx) = watch(client.clone(), next);
             loop {
-                let (_stop, rx) = watch(dir.clone(), id.clone());
-                let error = loop {
-                    match rx.recv().await {
-                        Ok(Ok(snapshot)) => {
-                            if id != snapshot.session_id {
-                                id.clone_from(&snapshot.session_id);
-                            }
-                            if this
-                                .update_in(cx, |view, window, cx| {
-                                    view.apply_snapshot(snapshot, window, cx);
-                                })
-                                .is_err()
-                            {
-                                return;
-                            }
-                            delay = RETRY_DELAY;
-                            cx.background_executor()
-                                .timer(Duration::from_millis(40))
-                                .await;
-                        }
-                        Ok(Err(error)) => break error,
-                        Err(_) => {
-                            break t("Host ended subscription", "宿主已结束订阅").to_owned();
-                        }
-                    }
-                };
+                let event = rx
+                    .recv()
+                    .await
+                    .unwrap_or_else(|_| Err(t("Host ended subscription", "宿主已结束订阅").into()));
+                let disconnected = event.is_err();
                 if this
-                    .update_in(cx, |view, _, cx| {
-                        let changed = view.connected;
-                        view.connected = false;
-                        view.cancel_config_load();
-                        view.watch_error = Some(error);
-                        if changed {
-                            cx.emit(SessionUpdated { refresh_list: true });
-                        }
-                        cx.notify();
-                    })
+                    .update_in(cx, |view, window, cx| apply(view, event, window, cx))
                     .is_err()
                 {
                     return;
                 }
-                cx.background_executor().timer(delay).await;
-                delay = (delay * 2).min(MAX_RETRY_DELAY);
+                if disconnected {
+                    cx.background_executor().timer(delay).await;
+                    delay = (delay * 2).min(MAX_RETRY_DELAY);
+                    break;
+                }
+                delay = RETRY_DELAY;
+                cx.background_executor()
+                    .timer(Duration::from_millis(40))
+                    .await;
             }
-        }));
+        }
+    })
+}
+
+impl SessionView {
+    pub(super) fn stop_watching(&mut self) {
+        self.subscription = None;
+        self.connected = false;
+        self.history = None;
+        self.cancel_config_load();
+    }
+
+    pub(super) fn subscribe(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.subscription = Some(subscribe(
+            self.client.clone(),
+            |view| Session::Watch {
+                id: view.session_key().clone(),
+                history: false,
+            },
+            |view, event, window, cx| match event {
+                Ok(snapshot) => view.apply_snapshot(snapshot, window, cx),
+                Err(error) => {
+                    let changed = view.connected;
+                    view.connected = false;
+                    view.cancel_config_load();
+                    view.watch_error = Some(error);
+                    if changed {
+                        cx.emit(SessionUpdated { refresh_list: true });
+                    }
+                    cx.notify();
+                }
+            },
+            window,
+            cx,
+        ));
     }
 
     fn apply_snapshot(&mut self, snapshot: Snapshot, window: &mut Window, cx: &mut Context<Self>) {
@@ -126,7 +140,8 @@ impl SessionView {
             } else {
                 ""
             };
-            window.set_window_title(&format!("{prefix}{}", snapshot.title(&self.id)));
+            let title = format!("{prefix}{}", snapshot.title(&self.id));
+            window.set_window_title(&window_title(&self.client, &title));
         }
         let next = snapshot.questions.first();
         if self.question.as_ref().map(|card| card.token) != next.map(|q| q.id) {
@@ -144,7 +159,7 @@ impl SessionView {
     }
 
     pub(super) fn can_mark_read(&self, window: &Window) -> bool {
-        self.connected
+        self.can_write()
             && self.snapshot.unread
             && !self.busy
             && !self.read_pending
@@ -159,11 +174,11 @@ impl SessionView {
         self.read_requested = true;
         self.read_pending = true;
         self.read_error = None;
-        let dir = self.dir.clone();
+        let client = self.client.clone();
         let id = self.snapshot.session_id.clone();
         let task = cx.background_executor().spawn(async move {
             let action = Session::MarkRead { id: id.clone() };
-            let receipt = cli::call_connected(&dir, cli::Command::Session { action })?;
+            let receipt = client.call_connected(cli::Command::Session { action })?;
             anyhow::ensure!(
                 receipt["id"] == id && receipt["cleared"].is_boolean(),
                 "{}",

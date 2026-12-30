@@ -20,8 +20,18 @@ MISSING_ID = "00000000-0000-0000-0000-000000000000"
 TOOLS = {
     "yi_catalog": ("", ""),
     "yi_status": ("", ""),
+    "yi_fleet_hosts": ("", ""),
+    "yi_fleet_catalog": ("host", ""),
+    "yi_fleet_sessions": ("host", "workspace"),
+    "yi_fleet_create": ("host workspace agent text", "name model"),
+    "yi_fleet_send": ("host id text", ""),
+    "yi_fleet_bots": ("host", ""),
+    "yi_fleet_bot": ("host workspace id", ""),
+    "yi_fleet_read": ("host id", "limit since search"),
+    "yi_fleet_wait": ("host id message_id", "timeout"),
+    "yi_fleet_schedule": ("host action", ""),
     "yi_session_list": ("", "workspace archived side_chat parent since"),
-    "yi_session_create": ("agent", "workspace name text model effort speed standalone notify batch allow_delegation"),
+    "yi_session_create": ("agent", "workspace name text model effort speed standalone notify batch allow_delegation skills mcp_servers tools"),
     "yi_session_send": ("id text", "notify batch"),
     "yi_session_batch_close": ("batch", ""),
     "yi_session_read": ("id", "limit since search"),
@@ -288,31 +298,363 @@ def check_identity(mcp, yi, workspace, session, headless):
     assert host["background"] is current["background"] is headless and isinstance(host["busy"], bool), status
 
 
-def check_bot_selection(yi, cli, root, env, workspace, fixture):
-    source = root / "简报.md"
+def read_trace(fixture, slug):
+    path = fixture / f"{slug}.jsonl"
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def open_requests(trace, methods=("session/new", "session/load", "session/resume")):
+    return [
+        (request["method"], request["params"].get("mcpServers") or [])
+        for event in trace
+        if (request := event.get("request", {})).get("method") in methods
+    ]
+
+
+def check_extensions_state(result, slug, *, skills=(), mcp_servers=(), tools=(),
+                           custom=None, bot_id=None, changed=None):
+    assert result["session_id"] == slug, result
+    assert result["skills"] == sorted(skills), result
+    assert result["mcp_servers"] == sorted(mcp_servers), result
+    assert result["tools"] == sorted(tools), result
+    assert result["count"] == len(skills) + len(mcp_servers) + len(tools), result
+    if custom is not None:
+        assert result["custom"] is custom, result
+    if bot_id is not None:
+        assert result["bot_id"] == bot_id, result
+    if changed is not None:
+        assert result["changed"] is changed, result
+
+
+def check_fleet(yi, cli, root, env, workspace, fixture):
+    assert yi("fleet", "hosts") == []
+    seed = yi("session", "new", workspace, "--agent", "antigravity", "--tools", "fleet", "--text", "跨机派单验收")
+    source = seed["session_id"]
+    assert yi("session", "wait", source, seed["message_id"], "--timeout", "10")["state"] == "completed"
+    check_extensions_state(yi("session", "extensions", "list", source), source, tools=["fleet"])
+    server, = open_requests(read_trace(fixture, source))[-1][1]
+    with open_mcp(cli, root, env, workspace, source, server) as mcp:
+        tools = mcp.request("tools/list", {})["result"]["tools"]
+        assert {tool["name"] for tool in tools} == {name for name in TOOLS if name.startswith("yi_fleet_")}, tools
+        assert mcp.items("yi_fleet_hosts") == []
+        before = yi("session", "list", "--workspace", workspace)
+        mcp.rejected("yi_fleet_create", host="offline", workspace=workspace, agent="antigravity", text="禁止本机代跑",
+                     reason="forbidden")
+        mcp.rejected("yi_fleet_schedule", host="offline", action={"operation": "save", "name": "禁止本机调度",
+                     "workspace": workspace, "agent": "antigravity", "daily": "15:00", "text": "验收"}, reason="forbidden")
+        assert {row["id"] for row in yi("session", "list", "--workspace", workspace)} == {row["id"] for row in before}
+        yi("session", "extensions", "remove", source, "--tool", "fleet")
+        mcp.rejected("yi_fleet_hosts", reason="forbidden")
+    print("跨机派单工具隔离、未授权主机拒绝和撤销挂载即时生效通过。", flush=True)
+
+
+def check_session_extensions(yi, run, cli, root, env, workspace, fixture):
+    # 1. session new 默认空：不注册 yi-code MCP，但保留基本身份与记忆前缀
+    plain_seed = yi("session", "new", workspace, "--agent", "antigravity", "--name", "会话扩展动态验收",
+                    "--text", "默认无扩展首条消息")
+    plain = plain_seed["session_id"]
+    assert yi("session", "wait", plain, plain_seed["message_id"], "--timeout", "10")["state"] == "completed"
+    check_extensions_state(yi("session", "extensions", "list", plain), plain, custom=False)
+    trace = read_trace(fixture, plain)
+    opened = open_requests(trace, ("session/new",))
+    assert len(opened) == 1 and opened[0][1] == [], opened
+    injected = next(event for event in trace if event.get("cli_injected"))
+    assert injected["workspace"] == workspace and f"session_id={plain}" in injected["instructions"], injected
+    assert "MCP 记忆增查 · 中文 🌏 已更新" in injected["instructions"], injected["instructions"]
+    assert "生成每日简报" not in injected["instructions"] and "yi_skill_read" not in injected["instructions"], injected["instructions"]
+
+    assert run("session", "extensions", "add", plain, "--skill", "yi-code").returncode != 0
+    assert run("session", "extensions", "add", plain, "--mcp", "disabled").returncode != 0
+    assert run("session", "extensions", "remove", plain, "--tool", "memory").returncode != 0
+
+    # 2. 首条发消息后仅挂载外部 MCP：触发重连，不注册 yi-code MCP，仅发送 reports
+    offset = len(read_trace(fixture, plain))
+    check_extensions_state(
+        yi("session", "extensions", "add", plain, "--mcp", "reports"),
+        plain, mcp_servers=["reports"], custom=True, changed=True,
+    )
+    check_extensions_state(yi("session", "extensions", "list", plain), plain, mcp_servers=["reports"], custom=True)
+    sent = yi("session", "send", plain, "--text", "仅挂载外部MCP消息")
+    assert yi("session", "wait", plain, sent["message_id"], "--timeout", "10")["state"] == "completed"
+    reopened = open_requests(read_trace(fixture, plain)[offset:], ("session/load", "session/resume"))
+    assert reopened and [item["name"] for item in reopened[-1][1]] == ["reports"], reopened
+
+    # 3. 叠加技能（含内置技能联动工具）、工具组与 HTTP MCP：重连发送 yi-code + remote + reports
+    offset = len(read_trace(fixture, plain))
+    added = yi("session", "extensions", "add", plain,
+               "--skill", "briefing", "--skill", "yi-advisor", "--mcp", "remote", "--tool", "memory")
+    check_extensions_state(
+        added, plain,
+        skills=["briefing", "yi-advisor"],
+        mcp_servers=["remote", "reports"],
+        tools=["memory", "session", "workspace"],
+        custom=True, changed=True,
+    )
+    assert set(added["added_tools"]) == {"workspace", "session"}, added
+    assert run("session", "extensions", "remove", plain, "--tool", "session").returncode != 0
+    sent = yi("session", "send", plain, "--text", "挂载技能工具与远端MCP消息")
+    assert yi("session", "wait", plain, sent["message_id"], "--timeout", "10")["state"] == "completed"
+    reopened = open_requests(read_trace(fixture, plain)[offset:], ("session/load", "session/resume"))
+    assert reopened, "修改扩展后未通过 session/load 或 session/resume 重连"
+    servers = {item["name"]: item for item in reopened[-1][1]}
+    assert len(reopened[-1][1]) == 3 and set(servers) == {"yi-code", "remote", "reports"}, reopened[-1]
+    yi_env = {pair["name"]: pair["value"] for pair in servers["yi-code"]["env"]}
+    assert sorted(json.loads(yi_env["YI_CODE_SKILLS"])) == ["briefing", "yi-advisor"], yi_env
+    assert sorted(json.loads(yi_env["YI_CODE_TOOLS"])) == ["memory", "session", "workspace"], yi_env
+    with open_mcp(cli, root, env, workspace, plain, servers["yi-code"]) as mcp:
+        listed = {tool["name"] for tool in mcp.request("tools/list", {})["result"]["tools"]}
+        assert {"yi_skill_list", "yi_skill_read", "yi_memory_search", "yi_memory_write",
+                "yi_catalog", "yi_status", "yi_session_list"}.issubset(listed), listed
+        assert "yi_bot_run" not in listed and "yi_group_list" not in listed, listed
+        assert sorted(row["name"] for row in mcp.items("yi_skill_list")) == ["briefing", "yi-advisor"]
+
+    # 4. remove 移除技能、联动工具和远端 MCP：重连仅保留 yi-code(memory) + reports
+    offset = len(read_trace(fixture, plain))
+    check_extensions_state(
+        yi("session", "extensions", "remove", plain,
+           "--skill", "briefing", "--skill", "yi-advisor",
+           "--tool", "workspace", "--tool", "session", "--mcp", "remote"),
+        plain, mcp_servers=["reports"], tools=["memory"], custom=True, changed=True,
+    )
+    sent = yi("session", "send", plain, "--text", "移除技能与远端后消息")
+    assert yi("session", "wait", plain, sent["message_id"], "--timeout", "10")["state"] == "completed"
+    reopened = open_requests(read_trace(fixture, plain)[offset:], ("session/load", "session/resume"))
+    assert reopened, "移除扩展后未重连"
+    servers = {item["name"]: item for item in reopened[-1][1]}
+    assert len(reopened[-1][1]) == 2 and set(servers) == {"yi-code", "reports"}, reopened[-1]
+    yi_env = {pair["name"]: pair["value"] for pair in servers["yi-code"]["env"]}
+    assert json.loads(yi_env["YI_CODE_SKILLS"]) == [], yi_env
+    assert json.loads(yi_env["YI_CODE_TOOLS"]) == ["memory"], yi_env
+    with open_mcp(cli, root, env, workspace, plain, servers["yi-code"]) as mcp:
+        listed = {tool["name"] for tool in mcp.request("tools/list", {})["result"]["tools"]}
+        assert listed == {"yi_memory_search", "yi_memory_write"}, listed
+
+    # 5. clear 清空扩展：重连后关闭全部 mcpServers；reset 清除自定义标记
+    offset = len(read_trace(fixture, plain))
+    check_extensions_state(yi("session", "extensions", "clear", plain), plain, custom=True, changed=True)
+    sent = yi("session", "send", plain, "--text", "清空扩展后关闭MCP消息")
+    assert yi("session", "wait", plain, sent["message_id"], "--timeout", "10")["state"] == "completed"
+    reopened = open_requests(read_trace(fixture, plain)[offset:], ("session/load", "session/resume"))
+    assert reopened and reopened[-1][1] == [], reopened
+    check_extensions_state(yi("session", "extensions", "reset", plain), plain, custom=False, changed=True)
+
+    # 单次技能只在点名的轮次挂载，下一条恢复创建时的选择。
+    once = yi("session", "new", workspace, "--agent", "antigravity", "--skills", "briefing",
+              "--mcp-servers", "reports", "--tools", "memory", "--text", "使用预设")
+    slug = once["session_id"]
+    assert yi("session", "wait", slug, once["message_id"], "--timeout", "10")["state"] == "completed"
+    opened = open_requests(read_trace(fixture, slug))
+    assert len(opened) == 1 and [s["name"] for s in opened[0][1]] == ["yi-code", "reports"], opened
+    for text, skills in [("[skill:yi-advisor] 请核对", ["briefing", "yi-advisor"]), ("继续", ["briefing"])]:
+        sent = yi("session", "send", slug, "--text", text)
+        assert yi("session", "wait", slug, sent["message_id"], "--timeout", "10")["state"] == "completed"
+        trace = read_trace(fixture, slug)
+        server = open_requests(trace)[-1][1][0]
+        values = {pair["name"]: pair["value"] for pair in server["env"]}
+        assert json.loads(values["YI_CODE_SKILLS"]) == skills
+        instructions = [e["instructions"] for e in trace if e.get("cli_injected")][-1]
+        assert ("yi-advisor" in instructions) == ("yi-advisor" in skills)
+        check_extensions_state(yi("session", "extensions", "list", slug), slug,
+                               skills=["briefing"], mcp_servers=["reports"], tools=["memory"], custom=True)
+
+    # 6. 会话可能已经预连接，检查首条消息实际使用的最后一次连接。
+    pre = yi("session", "new", workspace, "--agent", "antigravity", "--name", "首条前配置扩展")["session_id"]
+    check_extensions_state(yi("session", "extensions", "list", pre), pre, custom=False)
+    check_extensions_state(
+        yi("session", "extensions", "add", pre, "--skill", "briefing", "--mcp", "remote"),
+        pre, skills=["briefing"], mcp_servers=["remote"], custom=True, changed=True,
+    )
+    sent = yi("session", "send", pre, "--text", "首条即挂载技能与远端MCP")
+    assert yi("session", "wait", pre, sent["message_id"], "--timeout", "10")["state"] == "completed"
+    trace = read_trace(fixture, pre)
+    first_prompt = next(i for i, event in enumerate(trace) if event.get("request", {}).get("method") == "session/prompt")
+    opened = open_requests(trace[:first_prompt])
+    servers = {item["name"]: item for item in opened[-1][1]}
+    assert len(opened[-1][1]) == 2 and set(servers) == {"yi-code", "remote"}, opened[-1]
+    yi_env = {pair["name"]: pair["value"] for pair in servers["yi-code"]["env"]}
+    assert json.loads(yi_env["YI_CODE_SKILLS"]) == ["briefing"], yi_env
+    assert json.loads(yi_env["YI_CODE_TOOLS"]) == [], yi_env
+    with open_mcp(cli, root, env, workspace, pre, servers["yi-code"]) as mcp:
+        listed = {tool["name"] for tool in mcp.request("tools/list", {})["result"]["tools"]}
+        assert listed == {"yi_skill_list", "yi_skill_read"}, listed
+
+    # 7. session/resume 续接路径：首条空 -> 后续添加外部 MCP -> 清空关闭
+    resumed = yi("session", "new", workspace, "--agent", "antigravity", "--name", "续接扩展验收")["session_id"]
+    (fixture / f"{resumed}.resume").touch()
+    m1 = yi("session", "send", resumed, "--text", "续接首条无扩展")
+    assert yi("session", "wait", resumed, m1["message_id"], "--timeout", "10")["state"] == "completed"
+    opened = open_requests(read_trace(fixture, resumed), ("session/new",))
+    assert len(opened) == 1 and opened[0][1] == [], opened
+
+    offset = len(read_trace(fixture, resumed))
+    check_extensions_state(
+        yi("session", "extensions", "add", resumed, "--mcp", "reports"),
+        resumed, mcp_servers=["reports"], custom=True, changed=True,
+    )
+    m2 = yi("session", "send", resumed, "--text", "续接挂载外部MCP")
+    assert yi("session", "wait", resumed, m2["message_id"], "--timeout", "10")["state"] == "completed"
+    reopened = open_requests(read_trace(fixture, resumed)[offset:], ("session/resume",))
+    assert reopened and [item["name"] for item in reopened[-1][1]] == ["reports"], reopened
+
+    offset = len(read_trace(fixture, resumed))
+    check_extensions_state(yi("session", "extensions", "clear", resumed), resumed, custom=True, changed=True)
+    m3 = yi("session", "send", resumed, "--text", "续接清空MCP")
+    assert yi("session", "wait", resumed, m3["message_id"], "--timeout", "10")["state"] == "completed"
+    reopened = open_requests(read_trace(fixture, resumed)[offset:], ("session/resume",))
+    assert reopened and reopened[-1][1] == [], reopened
+
+    # 8. Bot 继承、跟随更新、add/remove/clear 覆盖、reset 恢复继承
+    inherit_bot = yi(
+        "bot", "save", "--name", "继承覆盖助手", "--agent", "antigravity", "--text", "验证 Bot 继承",
+        "--skills", "briefing", "--mcp-servers", "reports", "--tools", "memory",
+    )["bot_id"]
+    try:
+        bot_run = yi("bot", "run", workspace, inherit_bot)
+        bot_slug = bot_run["session_id"]
+        assert yi("session", "wait", bot_slug, bot_run["message_id"], "--timeout", "10")["state"] == "completed"
+        check_extensions_state(
+            yi("session", "extensions", "list", bot_slug),
+            bot_slug, skills=["briefing"], mcp_servers=["reports"], tools=["memory"],
+            custom=False, bot_id=inherit_bot,
+        )
+        opened = open_requests(read_trace(fixture, bot_slug), ("session/new",))
+        assert len(opened) == 1 and {item["name"] for item in opened[0][1]} == {"yi-code", "reports"}, opened
+
+        yi(
+            "bot", "save", "--id", inherit_bot, "--name", "继承覆盖助手", "--agent", "antigravity",
+            "--text", "验证 Bot 继承", "--skills", "briefing", "--mcp-servers", "remote", "--tools", "memory",
+        )
+        check_extensions_state(
+            yi("session", "extensions", "list", bot_slug),
+            bot_slug, skills=["briefing"], mcp_servers=["remote"], tools=["memory"],
+            custom=False, bot_id=inherit_bot,
+        )
+
+        check_extensions_state(
+            yi("session", "extensions", "add", bot_slug, "--mcp", "reports"),
+            bot_slug, skills=["briefing"], mcp_servers=["remote", "reports"], tools=["memory"],
+            custom=True, bot_id=inherit_bot, changed=True,
+        )
+        assert yi("bot", "show", inherit_bot)["defaults"]["extensions"] == {
+            "skills": ["briefing"], "mcp_servers": ["remote"], "tools": ["memory"],
+        }
+
+        offset = len(read_trace(fixture, bot_slug))
+        check_extensions_state(
+            yi("session", "extensions", "remove", bot_slug,
+               "--skill", "briefing", "--tool", "memory", "--mcp", "reports"),
+            bot_slug, mcp_servers=["remote"], custom=True, bot_id=inherit_bot, changed=True,
+        )
+        m1 = yi("session", "send", bot_slug, "--text", "覆盖Bot后仅保留远端MCP")
+        assert yi("session", "wait", bot_slug, m1["message_id"], "--timeout", "10")["state"] == "completed"
+        reopened = open_requests(read_trace(fixture, bot_slug)[offset:], ("session/load", "session/resume"))
+        assert reopened and [item["name"] for item in reopened[-1][1]] == ["remote"], reopened
+
+        offset = len(read_trace(fixture, bot_slug))
+        check_extensions_state(
+            yi("session", "extensions", "clear", bot_slug),
+            bot_slug, custom=True, bot_id=inherit_bot, changed=True,
+        )
+        m2 = yi("session", "send", bot_slug, "--text", "覆盖Bot后清空扩展")
+        assert yi("session", "wait", bot_slug, m2["message_id"], "--timeout", "10")["state"] == "completed"
+        reopened = open_requests(read_trace(fixture, bot_slug)[offset:], ("session/load", "session/resume"))
+        assert reopened and reopened[-1][1] == [], reopened
+
+        offset = len(read_trace(fixture, bot_slug))
+        check_extensions_state(
+            yi("session", "extensions", "reset", bot_slug),
+            bot_slug, skills=["briefing"], mcp_servers=["remote"], tools=["memory"],
+            custom=False, bot_id=inherit_bot, changed=True,
+        )
+        m3 = yi("session", "send", bot_slug, "--text", "重置后恢复继承Bot")
+        assert yi("session", "wait", bot_slug, m3["message_id"], "--timeout", "10")["state"] == "completed"
+        reopened = open_requests(read_trace(fixture, bot_slug)[offset:], ("session/load", "session/resume"))
+        assert reopened, "重置 Bot 继承后未重连"
+        servers = {item["name"]: item for item in reopened[-1][1]}
+        assert len(reopened[-1][1]) == 2 and set(servers) == {"yi-code", "remote"}, reopened[-1]
+        yi_env = {pair["name"]: pair["value"] for pair in servers["yi-code"]["env"]}
+        assert json.loads(yi_env["YI_CODE_SKILLS"]) == ["briefing"], yi_env
+        assert json.loads(yi_env["YI_CODE_TOOLS"]) == ["memory"], yi_env
+    finally:
+        yi("bot", "delete", inherit_bot, "--confirm")
+    print("会话默认空挂载、extensions add/remove/list/clear/reset、Bot 继承覆盖与动态重连通过。", flush=True)
+
+
+def check_bot_selection(yi, run, cli, root, env, workspace, fixture):
+    description = '整理简报: "今日" #1'
+    skill = yi("skill", "create", "daily", "--description", description, "--text", "先读今日待办。")
+    assert skill == {"name": "daily", "description": description}, skill
+    assert yi("skill", "read", "daily")["content"].endswith("先读今日待办。")
+    yi("skill", "remove", "daily")
+    package = root / "简报"
+    (package / "references").mkdir(parents=True)
+    (package / "references" / "内容 #1.md").write_text("简报内容", encoding="utf-8")
+    (package / "assets").mkdir()
+    (package / "assets" / "icon.bin").write_bytes(bytes([0, 255, 1]))
+    source = package / "SKILL.md"
     source.write_text("---\nname: briefing\ndescription: 生成每日简报\n---\n先读今日待办。", encoding="utf-8")
-    assert yi("skill", "install", source)["name"] == "briefing"
+    assert yi("skill", "install", package)["name"] == "briefing"
+    exported = root / "导出"
+    yi("skill", "export", "briefing", exported)
+    assert (exported / "assets" / "icon.bin").read_bytes() == bytes([0, 255, 1])
     exported = root / "导出.md"
     yi("skill", "export", "briefing", exported)
     assert exported.read_bytes() == source.read_bytes()
+    extensions = Path(env["YI_CODE_DATA_DIR"]) / "extensions.json"
+    extensions.write_text(json.dumps({
+        "disabledSkills": [],
+        "mcpServers": {
+            "other": {"command": "other-server"},
+            "disabled": {"command": "disabled-server"},
+        },
+    }), encoding="utf-8")
+    reports = yi("mcp", "create", "reports", "--command", "report-server", "--arg", "--file",
+                 "--arg", "简报 1", "--env", "LANG", "zh")
+    remote = yi("mcp", "create", "remote", "--url", "https://example.org/mcp", "--header", "X-Test", "ok")
+    assert reports == {"name": "reports", "type": "stdio", "enabled": True}, reports
+    assert remote == {"name": "remote", "type": "http", "enabled": True}, remote
     bot = yi("bot", "save", "--name", "简报助手", "--agent", "antigravity", "--text", "生成简报",
-             "--tools", "memory", "--skills", "briefing")["bot_id"]
-    run = yi("bot", "run", workspace, bot)
-    slug = run["session_id"]
-    assert yi("session", "wait", slug, run["message_id"], "--timeout", "10")["state"] == "completed"
-    trace = [json.loads(line) for line in (fixture / f"{slug}.jsonl").read_text(encoding="utf-8").splitlines()]
-    server, = next(event["request"]["params"]["mcpServers"] for event in trace
-                   if event.get("request", {}).get("method") == "session/new")
+             "--tools", "memory", "--skills", "briefing,yi-code", "--mcp-servers", "reports,remote,disabled")["bot_id"]
+    stored_extensions = json.loads(extensions.read_text(encoding="utf-8"))
+    stored_extensions["disabledSkills"] = ["yi-code"]
+    stored_extensions["mcpServers"]["disabled"]["enabled"] = False
+    extensions.write_text(json.dumps(stored_extensions), encoding="utf-8")
+    launched = yi("bot", "run", workspace, bot)
+    slug = launched["session_id"]
+    assert yi("session", "wait", slug, launched["message_id"], "--timeout", "10")["state"] == "completed"
+    trace = read_trace(fixture, slug)
+    opened = open_requests(trace, ("session/new",))
+    assert len(opened) == 1, opened
+    servers = {item["name"]: item for item in opened[0][1]}
+    assert len(opened[0][1]) == 3 and set(servers) == {"yi-code", "remote", "reports"}, opened[0]
+    server, remote, reports = servers["yi-code"], servers["remote"], servers["reports"]
+    assert remote == {"name": "remote", "type": "http", "url": "https://example.org/mcp",
+                      "headers": [{"name": "X-Test", "value": "ok"}]}, remote
+    assert reports["name"] == "reports" and reports["command"] == "report-server", reports
+    assert reports["args"] == ["--file", "简报 1"] and reports["env"] == [{"name": "LANG", "value": "zh"}], reports
+    instructions = next(event["instructions"] for event in trace if event.get("cli_injected"))
+    assert "生成每日简报" in instructions and "先读今日待办" not in instructions, instructions
     server_env = {pair["name"]: pair["value"] for pair in server["env"]}
+    assert json.loads(server_env["YI_CODE_SKILLS"]) == ["briefing"], server_env
+    assert json.loads(server_env["YI_CODE_TOOLS"]) == ["memory", "workspace"], server_env
     assert Path(server_env["YI_CODE_CLI"]).resolve() == cli, server
     with open_mcp(cli, root, env, workspace, slug, server) as mcp:
         tools = mcp.request("tools/list", {})["result"]["tools"]
-        assert {tool["name"] for tool in tools} == {"yi_skill_list", "yi_skill_read", "yi_memory_search", "yi_memory_write"}
+        assert {tool["name"] for tool in tools} == {"yi_skill_list", "yi_skill_read", "yi_memory_search", "yi_memory_write",
+                                                    "yi_catalog", "yi_status", "yi_provider_models"}
         mcp.rejected("yi_session_list")
         mcp.rejected("yi_skill_read", name="yi-code")
         assert mcp.call("yi_memory_search", target="self")["entries"] == []
         assert mcp.items("yi_skill_list")[0]["name"] == "briefing"
-        resource, = mcp.request("resources/list", {})["result"]["resources"]
+        skill = mcp.call("yi_skill_read", name="briefing")
+        assert skill["files"] == ["assets/icon.bin", "references/内容 #1.md"]
+        assert (Path(skill["directory"]) / "SKILL.md").read_bytes() == source.read_bytes()
+        resource, binary, reference = mcp.request("resources/list", {})["result"]["resources"]
+        assert mcp.request("resources/read", {"uri": binary["uri"]})["result"]["contents"][0]["blob"] == "AP8B"
+        assert mcp.request("resources/read", {"uri": reference["uri"]})["result"]["contents"][0]["text"] == "简报内容"
+        assert "error" in mcp.request("resources/read", {"uri": "skill://briefing/../yi-code/SKILL.md"})
         manifest, = mcp.request("skills/list", {})["result"]["skills"]
         assert manifest["uri"] == resource["uri"] and manifest["frontmatter"]["name"] == "briefing"
         assert mcp.request("skills/get", {"uri": resource["uri"]})["result"]["skill"] == manifest
@@ -320,8 +662,9 @@ def check_bot_selection(yi, cli, root, env, workspace, fixture):
         doc = mcp.request("resources/read", {"uri": resource["uri"]})["result"]["contents"][0]
         assert doc["text"] == source.read_bytes().decode("utf-8"), doc
         assert "error" in mcp.request("resources/read", {"uri": "skill://yi-code/SKILL.md"})
+    print("托管 MCP 后台进程、Bot 工具组与第三方 stdio/HTTP 筛选、技能目录与资源读写通过。", flush=True)
+    check_session_extensions(yi, run, cli, root, env, workspace, fixture)
     assert yi("skill", "remove", "briefing")["removed"] == "briefing"
-    print("托管 MCP 后台进程、Bot 工具组和技能筛选、技能安装导出卸载通过。", flush=True)
 
 
 def check_sessions(mcp, yi, fixture, workspace, source, scratch, bot, bot_text):
@@ -343,6 +686,8 @@ def check_sessions(mcp, yi, fixture, workspace, source, scratch, bot, bot_text):
     mcp.rejected("yi_session_read", id="missing-session", reason="找不到指定会话")
     mcp.rejected("yi_session_create", agent="codex", reason="供应商当前不可用")
     mcp.rejected("yi_session_create", agent="antigravity", permission="full-access")
+    mcp.rejected("yi_session_create", agent="antigravity", skills=["yi-advisor"], reason="自身已挂载")
+    mcp.rejected("yi_session_create", agent="antigravity", text="[skill:yi-advisor] 需要协助", reason="自身已挂载")
     assert {row["id"] for row in mcp.items("yi_session_list", workspace=workspace)} == {row["id"] for row in rows}
 
     first_text = "队列等待"
@@ -360,6 +705,7 @@ def check_sessions(mcp, yi, fixture, workspace, source, scratch, bot, bot_text):
         }, created
         UUID(created["message_id"])
         wait_for(lambda: reply(created, timeout=0)["state"] == "running", "MCP 首条消息未进入运行状态")
+        yi("session", "extensions", "add", target, "--tool", "memory")
         sent = mcp.call("yi_session_send", id=target, text=second_text)
         assert sent["session_id"] == target and sent["message_id"] != created["message_id"], sent
         assert sent["state"] == "queued", sent
@@ -382,6 +728,11 @@ def check_sessions(mcp, yi, fixture, workspace, source, scratch, bot, bot_text):
     second = reply(sent)
     forwarded = f"来自 yi-code 会话「MCP 发件人」({source}) 的消息\n\n{second_text}"
     assert second["state"] == "completed" and second["replies"][-1] == "流式后段 · " + forwarded, second
+    trace = read_trace(fixture, target)
+    opened = open_requests(trace)
+    assert opened[0][1] == [] and len(opened) == 2, opened
+    assert [s["name"] for s in opened[-1][1]] == ["yi-code"], opened
+    assert [event["prompt_model"] for event in trace if "prompt_model" in event] == ["deep", "deep"]
     assert reply(sent, timeout=0) == second
     archived = wait_for(lambda: next((row for row in mcp.items("yi_session_list", workspace=workspace, archived=True, side_chat=True, parent=source)
                                       if row["id"] == target and row["status"] == "archived"), None),
@@ -491,7 +842,7 @@ def check_schedule(mcp, workspace):
     print("MCP 定时任务沿用托管会话工作区，暂停、手动执行、结果和删除通过。", flush=True)
 
 
-def check_memory_bot(mcp, workspace, bot, bot_text, source):
+def check_memory_bot(mcp, fixture, workspace, bot, bot_text, source):
     assert mcp.call("yi_memory_search", target="global")["entries"] == []
     mcp.rejected("yi_memory_search", target="self", reason="不是 Bot 会话")
     note = "MCP 记忆增查 · 中文 🌏"
@@ -515,6 +866,11 @@ def check_memory_bot(mcp, workspace, bot, bot_text, source):
     assert launched["workspace_id"] == workspace and launched["scope"] == "global", launched
     reply = mcp.call("yi_session_wait", id=launched["session_id"], message_id=launched["message_id"], timeout=8)
     assert reply["state"] == "completed" and reply["replies"][-1] == "流式后段 · " + bot_text, reply
+    bot_trace = read_trace(fixture, launched["session_id"])
+    bot_opened = open_requests(bot_trace, ("session/new",))
+    assert len(bot_opened) == 1 and bot_opened[0][1] == [], bot_opened
+    bot_injected = next(event for event in bot_trace if event.get("cli_injected"))
+    assert new_note in bot_injected["instructions"], bot_injected["instructions"]
     print("记忆新增、更新、搜索和 Bot 运行通过。", flush=True)
 
 
@@ -626,6 +982,13 @@ def main():
             source = seed["session_id"]
             seeded = yi("session", "wait", source, seed["message_id"], "--timeout", "8")
             assert seeded["state"] == "completed" and seeded["replies"][-1] == "流式后段 · MCP 模拟身份验收", seeded
+            check_extensions_state(yi("session", "extensions", "list", source), source, custom=False)
+            source_trace = read_trace(fixture, source)
+            source_opened = open_requests(source_trace, ("session/new",))
+            assert len(source_opened) == 1 and source_opened[0][1] == [], source_opened
+            source_injected = next(event for event in source_trace if event.get("cli_injected"))
+            assert source_injected["workspace"] == workspace and f"session_id={source}" in source_injected["instructions"], source_injected
+            assert "yi_skill_read" not in source_injected["instructions"], source_injected["instructions"]
             if not options.headless:
                 assert source != main_session and yi("status")["session_id"] == main_session
             bot_text = "MCP Bot 首条消息"
@@ -637,6 +1000,7 @@ def main():
 
             with open_mcp(cli, root, env, workspace, source) as mcp:
                 mcp.check_tools()
+                mcp.rejected("yi_fleet_hosts", reason="forbidden")
                 check_identity(mcp, yi, workspace, source, options.headless)
                 catalog = mcp.call("yi_catalog")
                 assert catalog == yi("catalog"), catalog
@@ -647,7 +1011,7 @@ def main():
                 assert skill["name"] == "yi-code" and "yi_session_create" in skill["content"], skill
                 mcp.rejected("yi_skill_read", name="missing-mcp-smoke-skill")
                 check_sessions(mcp, yi, fixture, workspace, source, scratch, bot, bot_text)
-                check_memory_bot(mcp, workspace, bot, bot_text, source)
+                check_memory_bot(mcp, fixture, workspace, bot, bot_text, source)
                 check_schedule(mcp, workspace)
                 listed_groups = {row["group_id"] for row in mcp.items("yi_group_list", workspace=workspace)}
                 assert {group_id, other_group}.issubset(listed_groups), listed_groups
@@ -679,7 +1043,8 @@ def main():
             with open_mcp(cli, root, env, workspace, first) as mcp:
                 check_identity(mcp, yi, workspace, first, options.headless)
                 check_group(mcp, yi, fixture, workspace, scratch, group_id, first, second, other_group)
-            check_bot_selection(yi, cli, root, env, workspace, fixture)
+            check_fleet(yi, cli, root, env, workspace, fixture)
+            check_bot_selection(yi, run, cli, root, env, workspace, fixture)
     print("MCP 无窗口验收通过。" if options.headless else "MCP 独立桌面验收通过。", flush=True)
 
 

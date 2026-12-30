@@ -1,7 +1,65 @@
 use super::*;
 use agent_client_protocol::v1::schema::StopReason;
 
+const BACKGROUND_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
 impl Workspace {
+    fn can_suspend_chat(&self, task: &Conversation, chat: &Chat, cx: &App) -> bool {
+        let slug = &task.slug;
+        matches!(
+            chat.restore,
+            Some(acp::Restore::Load | acp::Restore::Resume)
+        ) && task.acp.is_some()
+            && task.acp == chat.session
+            && !self.is_session_visible(slug)
+            && !chat.send_on_connect
+            && chat.group_turn.is_none()
+            && chat.subagent_poll.is_none()
+            && self.session_archive_blocker(slug, cx).is_none()
+            && self
+                .chats
+                .queues
+                .as_ref()
+                .is_ok_and(|q| !q.awaiting_callbacks(slug))
+            && !self.view.library.member_group(slug).is_some_and(|group| {
+                self.groups.ready(group.id, slug) || self.groups.running(group.id, slug).is_some()
+            })
+    }
+
+    pub(in crate::ui) fn release_idle_chats(&mut self, now: Instant, cx: &mut Context<Self>) {
+        let mut released = false;
+        for task in self.view.library.sessions() {
+            let slug = &task.slug;
+            let Some(chat) = self.chats.tasks.get(slug) else {
+                continue;
+            };
+            if chat.core.connection().is_none() {
+                continue;
+            }
+            let eligible = chat.core.phase == Phase::Idle && self.can_suspend_chat(task, chat, cx);
+            let chat = self.chats.tasks.get_mut(slug).unwrap();
+            if !eligible {
+                chat.background_idle_since = None;
+                continue;
+            }
+            // Saved conversation timestamps can predate this connection by days.
+            let since = *chat.background_idle_since.get_or_insert(now);
+            if now.duration_since(since) < BACKGROUND_IDLE_TIMEOUT {
+                continue;
+            }
+            // Checking the transcript for daemon tasks is only needed before release.
+            if chat.has_running_background_tasks() {
+                chat.background_idle_since = None;
+                continue;
+            }
+            self.chats.release_idle_connection(task);
+            released = true;
+        }
+        if released {
+            cx.notify();
+        }
+    }
+
     pub(in crate::ui) fn detach_chats(&mut self) -> anyhow::Result<()> {
         self.save_callback_results()?;
         let mut clients = Vec::new();
@@ -352,5 +410,86 @@ impl Chat {
             };
         self.entries
             .push(Entry::Message(RoleInChat::Agent, None, text, None));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[gpui::test]
+    fn idle_release_requires_a_full_background_interval_and_preserves_history(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::*;
+
+        cx.update(|cx| {
+            gpui::init(cx);
+            crate::ui::init(cx);
+        });
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Store::open(root.path().join("library")).unwrap();
+        store.new_session(0, 0, Agent::CodexChat).unwrap();
+        let slug = store.library.session().unwrap().slug.clone();
+        let saved = acp::SavedSession {
+            id: SessionId::new("saved"),
+            cwd: root.path().into(),
+        };
+        store.commit_draft(&slug, None).unwrap();
+        store.save_acp(&slug, saved.clone()).unwrap();
+        let backend = root.path().join("no-backend");
+        std::fs::write(&backend, []).unwrap();
+        let (workspace, cx) = cx.add_window_view(|w, cx| Workspace::new(backend, w, cx));
+        workspace.update(cx, |ws, cx| {
+            ws.view.library = store.library.clone();
+            ws.chats.queues = Ok(store.open_message_queues().unwrap());
+            let dir = store.session_cache_dir();
+            ws.chats.session_cache = Some(cache::CacheWriter::new(dir.clone()));
+            let (mut core, inbox, _ack) = Session::connected(Uuid::new_v4());
+            core.phase = Phase::Idle;
+            let chat = ws.chats.tasks.entry(slug.clone()).or_default();
+            chat.core = core;
+            chat.session = Some(saved.clone());
+            chat.restore = Some(acp::Restore::Load);
+            chat.entries.push(Entry::Message(
+                RoleInChat::Agent,
+                None,
+                "已完成".into(),
+                None,
+            ));
+            let start = Instant::now();
+            ws.release_idle_chats(start, cx);
+            assert!(ws.chats.tasks[&slug].background_idle_since.is_none());
+
+            store.new_session(0, 0, Agent::CodexChat).unwrap();
+            ws.view.library = store.library.clone();
+            let message = ws
+                .chats
+                .queue_first_prompt_with_attachments(&slug, "待发送".into(), Attachments::default())
+                .unwrap();
+            ws.release_idle_chats(start, cx);
+            assert!(ws.chats.tasks[&slug].background_idle_since.is_none());
+            ws.chats.cli_dequeue(&slug, message).unwrap();
+            ws.chats.tasks.get_mut(&slug).unwrap().restore = Some(acp::Restore::Unavailable);
+            ws.release_idle_chats(start, cx);
+            assert!(ws.chats.tasks[&slug].background_idle_since.is_none());
+            ws.chats.tasks.get_mut(&slug).unwrap().restore = Some(acp::Restore::Load);
+            ws.release_idle_chats(start, cx);
+            assert_eq!(ws.chats.tasks[&slug].background_idle_since, Some(start));
+            let deadline = start + BACKGROUND_IDLE_TIMEOUT;
+            ws.release_idle_chats(deadline - Duration::from_millis(1), cx);
+            assert!(!inbox.is_closed());
+            ws.chats.tasks.get_mut(&slug).unwrap().draft = "草稿".into();
+            ws.release_idle_chats(deadline, cx);
+            assert!(!inbox.is_closed());
+            ws.chats.tasks.get_mut(&slug).unwrap().draft.clear();
+            ws.release_idle_chats(deadline, cx);
+            assert!(!inbox.is_closed());
+            ws.release_idle_chats(deadline + BACKGROUND_IDLE_TIMEOUT, cx);
+            assert!(inbox.is_closed());
+            assert!(ws.chats.session_offline(&slug));
+            ws.chats.flush_session_cache();
+            assert!(cache::load(&dir, &slug, &saved.id).is_some());
+            assert!(ws.hydrate_cached_chat(&slug, &saved, cx));
+            assert_eq!(ws.chats.tasks[&slug].entries.len(), 1);
+        });
     }
 }

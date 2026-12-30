@@ -32,11 +32,11 @@ impl SessionView {
             self.config = SessionConfig::default();
             return;
         }
-        let dir = self.dir.clone();
+        let client = self.client.clone();
         let id = self.snapshot.session_id.clone();
         let query = cx.background_executor().spawn(async move {
             let action = Session::Show { id };
-            let mut details = cli::call_connected(&dir, cli::Command::Session { action })?;
+            let mut details = client.call_connected(cli::Command::Session { action })?;
             let slots: Vec<Slot> = serde_json::from_value(details["config"].take())?;
             anyhow::Ok(slots.into_iter().map(Arc::new).collect())
         });

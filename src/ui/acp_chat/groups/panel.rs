@@ -1,8 +1,5 @@
 use super::*;
-use gpui::{
-    assets::IconName as Asset,
-    component::{spinner::Spinner, text::TextView},
-};
+use gpui::{assets::IconName as Asset, component::text::TextView};
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct GroupScrollFollow {
@@ -834,7 +831,6 @@ impl Workspace {
                             .child(mode),
                     ),
             )
-            .children(self.pending_queue_button(&surfaces, cx))
             .when(running, |d| d.child(self.group_stop_button(id, None, cx)))
             .child(
                 self.toolbar_button(
@@ -1138,12 +1134,7 @@ impl Workspace {
                             .text_color(surfaces.warning),
                     )
                 } else {
-                    d.child(
-                        Spinner::new()
-                            .icon(Icon::new(Asset::LoaderCircle))
-                            .with_size(px(12.))
-                            .color(cx.theme().ring),
-                    )
+                    d.child(effects::running_icon(px(12.), cx.theme().ring))
                 }
             })
             .when_some(display.header_badge, |d, badge| d.child(hint(badge, cx)));
@@ -1231,11 +1222,7 @@ impl Workspace {
                     if reply.state == State::Queued {
                         let queued_icon: AnyElement = if activity == MemberLiveActivity::Connecting
                         {
-                            Spinner::new()
-                                .icon(Icon::new(Asset::LoaderCircle))
-                                .with_size(px(12.))
-                                .color(cx.theme().ring)
-                                .into_any_element()
+                            effects::running_icon(px(12.), cx.theme().ring)
                         } else {
                             Icon::new(Asset::Clock)
                                 .with_size(px(12.))

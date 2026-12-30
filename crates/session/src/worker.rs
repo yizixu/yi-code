@@ -59,6 +59,12 @@ pub struct Connection {
 }
 
 impl Connection {
+    pub fn set_extensions(&self, selection: crate::ExtensionSelection) {
+        let _ = self
+            .requests
+            .try_send(Request::Send(Input::Extensions(selection), None));
+    }
+
     pub fn detach(&self, park: bool) {
         let _ = self
             .requests

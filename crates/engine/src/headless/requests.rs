@@ -103,7 +103,15 @@ impl Host {
                     action,
                     library,
                     |task| provider_id(chats, task),
-                    |topic| session::watch_snapshot(topic, library, chats, &self.queues),
+                    |topic| {
+                        session::watch_snapshot(
+                            topic,
+                            library,
+                            chats,
+                            &self.queues,
+                            self.settings.providers,
+                        )
+                    },
                 )
             }
             Command::Session { action } => self.session(action, sender.as_deref()),
@@ -261,6 +269,7 @@ impl Host {
             notify,
             batch,
             allow_delegation,
+            extensions,
             ..
         } = action
         else {
@@ -308,14 +317,30 @@ impl Host {
             standalone,
             notify || batch.is_some(),
         )?;
+        commands::check_skill_mentions(
+            &self.store.library,
+            sender,
+            message.text.as_deref().unwrap_or_default(),
+        )?;
+        let extensions =
+            commands::new_session_extensions(&self.store.library, &self.dir, sender, &extensions)?;
         let callback = self.callback_request(sender, notify, batch)?;
         let slug = format!("chat-{}", Uuid::new_v4().simple());
         let (first, mut receipt) =
             commands::creation_receipt(&mut self.queues, &workspace, &slug, *message, callback)?;
-        if let Err(error) = self
-            .store
-            .create_session(&workspace, slug.clone(), name, agent, launch)
-        {
+        let (selection, linked) = extensions.unzip();
+        if let Some(selection) = &selection {
+            commands::add_extensions_receipt(&mut receipt, selection, &linked.unwrap_or_default());
+        }
+        // 建会话时一并写入所选扩展，首条消息发送前即可按此注入。
+        if let Err(error) = self.store.create_session_with_extensions(
+            &workspace,
+            slug.clone(),
+            name,
+            agent,
+            launch,
+            selection,
+        ) {
             if let Some(id) = first {
                 self.queues.rollback_dispatch(&slug, id)?;
             }
@@ -424,6 +449,36 @@ impl Host {
         Ok(slug)
     }
 
+    fn session_extensions(
+        &mut self,
+        action: cli::SessionExtensions,
+        sender: Option<&str>,
+    ) -> Result<Value> {
+        let library = &self.store.library;
+        let chats = &self.chats;
+        let command = commands::prepare_extensions(library, &self.dir, sender, action, |id| {
+            commands::resolve_session(library, id, |task| provider_id(chats, task))
+        })?;
+        match command {
+            commands::ExtensionsCommand::Now(value) => Ok(value),
+            commands::ExtensionsCommand::Save {
+                slug,
+                selection,
+                receipt,
+            } => {
+                self.store.set_session_extensions(&slug, selection)?;
+                if let Some(connection) = self
+                    .chats
+                    .get(&slug)
+                    .and_then(|chat| chat.core.connection())
+                {
+                    connection.set_extensions(self.store.library.session_extensions(&slug));
+                }
+                Ok(receipt)
+            }
+        }
+    }
+
     fn session(&mut self, action: Action, sender: Option<&str>) -> Result<Value> {
         let id = match &action {
             Action::BatchClose { batch } => {
@@ -437,6 +492,12 @@ impl Host {
             }
             Action::List { .. } => {
                 return commands::list(&self.store.library, action, |task| self.info(task));
+            }
+            Action::Extensions { .. } => {
+                let Action::Extensions { action } = action else {
+                    unreachable!()
+                };
+                return self.session_extensions(action, sender);
             }
             Action::Read { id, .. }
             | Action::Approve { id, .. }

@@ -183,10 +183,14 @@ impl Workspace {
                     .border_1()
                     .border_color(surfaces.line)
                     .shadow(Surfaces::pane_shadow(cx))
-                    .on_open_change(move |open, _, cx| {
-                        if *open {
-                            let _ = weak_open.update(cx, |s, cx| s.ensure_quota_fresh(cx));
-                        }
+                    .on_open_change(move |open, window, cx| {
+                        let open = *open;
+                        let _ = weak_open.update(cx, |s, cx| {
+                            s.set_browser_overlay_open("sidebar-quota", open, window, cx);
+                            if open {
+                                s.ensure_quota_fresh(cx);
+                            }
+                        });
                     })
                     .trigger(quota_trigger)
                     .content(move |_, window, cx| {

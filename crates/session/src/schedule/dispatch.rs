@@ -13,7 +13,7 @@ use uuid::Uuid;
 pub trait Catalog {
     fn has_workspace(&self, id: &str) -> bool;
     fn session(&self, slug: &str) -> Option<SessionInfo<'_>>;
-    fn bot(&self, id: Uuid) -> Option<(Agent, &str)>;
+    fn bot(&self, id: Uuid, delegated: bool) -> Result<(Agent, &str)>;
     fn can_use(&self, agent: Agent) -> bool;
 }
 
@@ -41,6 +41,8 @@ impl SessionInfo<'_> {
 pub struct PendingRun {
     pub id: Uuid,
     pub task_id: Uuid,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    delegated: bool,
     pub name: String,
     pub target: ScheduleTarget,
     prompt: String,
@@ -97,6 +99,7 @@ impl PendingRun {
         Self {
             id: Uuid::new_v4(),
             task_id: task.id,
+            delegated: task.delegated,
             name: task.name.clone(),
             target: task.target.clone(),
             prompt: task.prompt.clone(),
@@ -260,10 +263,7 @@ impl ScheduleStore {
                 bot_id,
                 reuse_session,
             } => {
-                let (agent, prompt) = catalog.bot(*bot_id).context(t(
-                    "Target bot does not exist or has been deleted",
-                    "目标 Bot 不存在或已被删除",
-                ))?;
+                let (agent, prompt) = catalog.bot(*bot_id, run.delegated)?;
                 if text.is_empty() {
                     text = prompt.trim();
                 }

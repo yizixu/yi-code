@@ -16,7 +16,9 @@ pub mod worker;
 
 pub use error::{CommandError, ErrorCode};
 pub use outcome::{ReplyOutcome, network_interruption};
-pub use protocol::{ContextUsage, Event, Input, Restore, SavedSession, TokenBreakdown};
+pub use protocol::{
+    ContextUsage, Event, ExtensionSelection, Input, Restore, SavedSession, TokenBreakdown,
+};
 pub use queue::{
     Batch, CallbackRequest, Completion, Dispatch, MessageQueues, QueuedMessage, TaskState,
 };

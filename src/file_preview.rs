@@ -784,7 +784,7 @@ pub(super) fn system_fontdb() -> Arc<usvg::fontdb::Database> {
         .clone()
 }
 
-pub fn render_svg_sized(data: &[u8], max_scale: f32) -> Result<(Arc<RenderImage>, f32, f32)> {
+pub fn render_svg_rgba_sized(data: &[u8], max_scale: f32) -> Result<(image::RgbaImage, f32, f32)> {
     let fontdb = system_fontdb();
     let options = usvg::Options {
         fontdb,
@@ -814,14 +814,30 @@ pub fn render_svg_sized(data: &[u8], max_scale: f32) -> Result<(Arc<RenderImage>
         tiny_skia::Transform::from_scale(scale, scale),
         &mut pixmap.as_mut(),
     );
-    let mut bgra = pixmap.take();
-    for pixel in bgra.as_chunks_mut::<4>().0 {
-        gpui::swap_rgba_pa_to_bgra(pixel);
+    let mut rgba = pixmap.take();
+    // tiny_skia produces premultiplied RGBA; un-premultiply so standard PNG/image encoders
+    // and GPUI BGRA conversion both get accurate straight-alpha channels.
+    for pixel in rgba.as_chunks_mut::<4>().0 {
+        let a = pixel[3];
+        if a > 0 && a < 255 {
+            let a_u32 = u32::from(a);
+            pixel[0] = ((u32::from(pixel[0]) * 255 + a_u32 / 2) / a_u32).min(255) as u8;
+            pixel[1] = ((u32::from(pixel[1]) * 255 + a_u32 / 2) / a_u32).min(255) as u8;
+            pixel[2] = ((u32::from(pixel[2]) * 255 + a_u32 / 2) / a_u32).min(255) as u8;
+        }
     }
-    let buffer = image::RgbaImage::from_raw(width, height, bgra)
+    let buffer = image::RgbaImage::from_raw(width, height, rgba)
         .context(t("Invalid SVG image", "SVG 图像无效"))?;
+    Ok((buffer, logical_w, logical_h))
+}
+
+pub fn render_svg_sized(data: &[u8], max_scale: f32) -> Result<(Arc<RenderImage>, f32, f32)> {
+    let (mut bgra, logical_w, logical_h) = render_svg_rgba_sized(data, max_scale)?;
+    for pixel in bgra.pixels_mut() {
+        pixel.0.swap(0, 2);
+    }
     Ok((
-        Arc::new(RenderImage::new([Frame::new(buffer)])),
+        Arc::new(RenderImage::new([Frame::new(bgra)])),
         logical_w,
         logical_h,
     ))

@@ -372,31 +372,38 @@ impl Chats {
         &self,
         topic: &yi_session::watch::Topic,
         library: &crate::store::Library,
+        settings: &Settings,
     ) -> Result<Value> {
         crate::session_commands::watch_snapshot(
             topic,
             library,
             |task, history| self.session_snapshot(task, history),
-            |workspace, archived| self.list_snapshot(library, workspace, archived),
+            |scope| self.list_snapshot(library, scope, settings),
         )
     }
 
     fn list_snapshot(
         &self,
         library: &crate::store::Library,
-        workspace: Option<&str>,
-        archived: bool,
+        scope: &yi_session::watch::ListScope,
+        settings: &Settings,
     ) -> Result<Value> {
         let queues = self.queues.as_ref().map_err(|error| anyhow!("{error}"))?;
-        crate::session_commands::list_snapshot(library, workspace, archived, |task| {
-            let chat = self.tasks.get(&task.slug);
-            (
-                self.session_status_str(task),
-                queues.get(&task.slug).map_or(0, |q| q.len()),
-                self.last_activity_at(&task.slug),
-                chat.and_then(|c| c.error.as_deref().or(c.queue_error.as_deref())),
-            )
-        })
+        crate::session_commands::list_snapshot(
+            library,
+            scope,
+            |agent| settings.can_use_provider(agent),
+            |task| {
+                let chat = self.tasks.get(&task.slug);
+                crate::session_commands::ListState {
+                    status: self.session_status_str(task),
+                    queue_count: queues.get(&task.slug).map_or(0, |q| q.len()),
+                    updated_at: chat.and_then(|c| c.last_activity_at),
+                    error: chat.and_then(|c| c.error.as_deref().or(c.queue_error.as_deref())),
+                    unread: chat.is_some_and(|c| c.unread_completed_at.is_some()),
+                }
+            },
+        )
     }
 
     fn session_snapshot(&self, task: &Conversation, history: bool) -> Result<Value> {

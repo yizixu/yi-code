@@ -671,14 +671,14 @@ impl Workspace {
             .border_1()
             .border_color(line)
             .shadow(shadow)
-            .on_open_change(move |open, _, cx| {
-                if *open {
-                    let _ = weak_open.update(cx, |s, cx| {
-                        if s.notices.dismiss_toast(None) {
-                            cx.notify();
-                        }
-                    });
-                }
+            .on_open_change(move |open, window, cx| {
+                let open = *open;
+                let _ = weak_open.update(cx, |s, cx| {
+                    s.set_browser_overlay_open("operation-notices", open, window, cx);
+                    if open && s.notices.dismiss_toast(None) {
+                        cx.notify();
+                    }
+                });
             })
             .trigger(trigger)
             .content(move |_, window, cx| {

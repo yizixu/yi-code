@@ -39,6 +39,7 @@ mod cli_commands;
 mod diagram;
 mod drag_sort;
 mod effects;
+mod extension_picker;
 mod file_preview;
 mod file_tree;
 mod group_editor;
@@ -90,13 +91,14 @@ const RIGHT_SIDEBAR_RATIO_MIN: f32 = 0.15;
 const RIGHT_SIDEBAR_RATIO_MAX: f32 = 0.72;
 const LEGACY_RIGHT_SIDEBAR_MAX_SHARE: f32 = 0.55;
 const SIDEBAR_SPRING: Spring = Spring::new(Duration::from_millis(331)).with_epsilon(0.001);
+const SIDEBAR_ICON_SPRING: Spring = Spring::new(Duration::from_millis(310))
+    .with_damping(0.84)
+    .with_epsilon(0.001);
 const ACTION_HEIGHT: f32 = 36.;
+const TRANSCRIPT_MAX_WIDTH: f32 = 1200.;
 
 fn transcript_width_for_center(center_width: f32) -> f32 {
-    center_width
-        .min(acp_chat::CHAT_COLUMN_MAX_WIDTH)
-        .floor()
-        .max(1.)
+    center_width.floor().clamp(1., TRANSCRIPT_MAX_WIDTH)
 }
 
 fn mono_font(cx: &App) -> SharedString {
@@ -450,6 +452,7 @@ pub struct Workspace {
     focus: FocusHandle,
     chats: Chats,
     bot_editor: BotEditor,
+    extension_picker: extension_picker::ExtensionPicker,
     group_editor: group_editor::GroupEditor,
     script_editor: scripts::ScriptEditorState,
     schedules: crate::schedule::Runtime,
@@ -640,6 +643,7 @@ impl Workspace {
             focus,
             chats,
             bot_editor: BotEditor::new(window, cx),
+            extension_picker: Default::default(),
             group_editor: group_editor::GroupEditor::new(window, cx),
             script_editor: scripts::ScriptEditorState::new(window, cx),
             schedules,
@@ -942,7 +946,7 @@ impl Workspace {
                                     s.worktree_lookup = None;
                                 }
                                 Command::RunGlobalBot(_, _, _, launch)
-                                | Command::CreateSession(_, _, _, _, launch)
+                                | Command::CreateSession(_, _, _, _, launch, _)
                                     if launch.activates() =>
                                 {
                                     s.clear_forms(w, cx);
@@ -1260,7 +1264,7 @@ impl Workspace {
                                     Command::Add(..)
                                         | Command::NewWorkspace(..)
                                         | Command::RunGlobalBot(_, _, _, SessionLaunch::Active | SessionLaunch::CliActive | SessionLaunch::Regular { activate: true })
-                                        | Command::CreateSession(_, _, _, _, SessionLaunch::CliActive | SessionLaunch::Regular { activate: true })
+                                        | Command::CreateSession(_, _, _, _, SessionLaunch::CliActive | SessionLaunch::Regular { activate: true }, _)
                                         | Command::ForkSession(..)
                                         | Command::SelectWorkspace(..)
                                         | Command::Archive(_, false)
@@ -1308,12 +1312,18 @@ impl Workspace {
                             None
                         };
                         let previous = std::mem::replace(&mut s.view, view);
+                        if matches!(cmd,
+                            Command::SetSessionExtensions(..) | Command::SaveGlobalBot(_)
+                            | Command::DeleteGlobalBot(_) | Command::AssignSessionBot(..)
+                        ) {
+                            s.sync_session_extensions(&previous.library);
+                        }
                         s.sync_active_side_chat(w, cx);
                         if error.is_none() {
                             let side_chat_to_open = match &cmd {
                                 Command::SelectSession(slug)
                                 | Command::Archive(slug, false)
-                                | Command::CreateSession(_, slug, _, _, SessionLaunch::CliActive)
+                                | Command::CreateSession(_, slug, _, _, SessionLaunch::CliActive, _)
                                 | Command::RunGlobalBot(_, _, slug, SessionLaunch::CliActive) => {
                                     Some(slug.clone())
                                 }
@@ -1496,7 +1506,7 @@ impl Workspace {
         this.run(Command::Refresh, cx);
         this.start_auto_update_check(cx);
         this.start_quota_prewarm(cx);
-        this.start_merged_workspace_monitor(window, cx);
+        this.start_workspace_monitor(window, cx);
         this
     }
     pub(super) fn refresh_git_async(&mut self, cx: &mut Context<Self>) {
@@ -1706,6 +1716,23 @@ impl Workspace {
                 }
             });
         }));
+    }
+
+    fn apply_session_extensions(
+        &mut self,
+        slug: &str,
+        selection: Option<yi_engine::extensions::ExtensionSelection>,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.tx.is_some() && self.pending_command.is_none(),
+            t("Workspace busy", "工作区正忙")
+        );
+        self.run(
+            Command::SetSessionExtensions(slug.to_owned(), selection),
+            cx,
+        );
+        Ok(())
     }
 
     fn run(&mut self, cmd: Command, cx: &mut Context<Self>) {
@@ -2547,13 +2574,14 @@ impl Workspace {
         .detach();
     }
 
-    fn start_merged_workspace_monitor(&self, window: &mut Window, cx: &mut Context<Self>) {
+    fn start_workspace_monitor(&self, window: &mut Window, cx: &mut Context<Self>) {
         cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_secs(30))
                     .await;
                 let alive = this.update(cx, |s, cx| {
+                    s.release_idle_chats(std::time::Instant::now(), cx);
                     s.refresh_merged_workspaces(false, cx);
                 });
                 if alive.is_err() {
@@ -3652,7 +3680,7 @@ impl Render for TrackedTooltip {
                 .child(builder(window, cx))
                 .into_any_element(),
         };
-        let tooltip = div();
+        let tooltip = div().debug_selector(|| "tooltip-popup".into());
         #[cfg(windows)]
         let tooltip = tooltip.on_children_prepainted(move |bounds, window, _| {
             if let (Some(owner), Some(pill_bounds)) = (owner, bounds.first().copied()) {
@@ -4427,6 +4455,226 @@ impl RenderOnce for AppTitleBar {
     }
 }
 
+const SIDEBAR_ICON_BOX: f32 = 16.;
+const SIDEBAR_ICON_FRAME_W: f32 = 15.;
+const SIDEBAR_ICON_FRAME_H: f32 = 12.5;
+const SIDEBAR_ICON_STROKE: f32 = 1.35;
+const SIDEBAR_ICON_RADIUS: f32 = 2.8;
+const SIDEBAR_ICON_DIVIDER_W: f32 = 1.25;
+const SIDEBAR_ICON_CLOSED_OFFSET: f32 = 3.5;
+const SIDEBAR_ICON_OPEN_OFFSET: f32 = 5.6;
+
+#[derive(Clone, Copy, Debug)]
+struct SidebarIconRect {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SidebarIconBar {
+    rect: SidebarIconRect,
+    radius: f32,
+    opacity: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SidebarToggleIconGeometry {
+    frame: SidebarIconRect,
+    divider: SidebarIconRect,
+    divider_opacity: f32,
+    pane_fill: Option<(SidebarIconRect, Corners<Pixels>, f32)>,
+    bars: [Option<SidebarIconBar>; 2],
+}
+
+impl SidebarToggleIconGeometry {
+    fn compute(side: SidebarSide, progress: f32) -> Self {
+        let motion = progress.clamp(-0.12, 1.12);
+        let alpha = progress.clamp(0., 1.);
+        let frame_x = (SIDEBAR_ICON_BOX - SIDEBAR_ICON_FRAME_W) * 0.5;
+        let frame_y = (SIDEBAR_ICON_BOX - SIDEBAR_ICON_FRAME_H) * 0.5;
+        let frame = SidebarIconRect {
+            x: frame_x,
+            y: frame_y,
+            w: SIDEBAR_ICON_FRAME_W,
+            h: SIDEBAR_ICON_FRAME_H,
+        };
+
+        let divider_offset = SIDEBAR_ICON_CLOSED_OFFSET
+            + (SIDEBAR_ICON_OPEN_OFFSET - SIDEBAR_ICON_CLOSED_OFFSET) * motion;
+        let divider_x = match side {
+            SidebarSide::Left => frame_x + divider_offset,
+            SidebarSide::Right => {
+                frame_x + SIDEBAR_ICON_FRAME_W - divider_offset - SIDEBAR_ICON_DIVIDER_W
+            }
+        };
+        let divider = SidebarIconRect {
+            x: divider_x,
+            y: frame_y + 0.85,
+            w: SIDEBAR_ICON_DIVIDER_W,
+            h: SIDEBAR_ICON_FRAME_H - 1.7,
+        };
+        let divider_opacity = 0.80 + 0.20 * alpha;
+
+        let pane_inset = 0.9;
+        let pane_fill = (alpha > 0.005).then(|| {
+            let (x, w, corners) = match side {
+                SidebarSide::Left => {
+                    let left = frame_x + pane_inset;
+                    let right = divider_x + 0.35;
+                    (
+                        left,
+                        (right - left).max(0.),
+                        Corners {
+                            top_left: px(2.0),
+                            bottom_left: px(2.0),
+                            top_right: px(0.),
+                            bottom_right: px(0.),
+                        },
+                    )
+                }
+                SidebarSide::Right => {
+                    let left = divider_x + SIDEBAR_ICON_DIVIDER_W - 0.35;
+                    let right = frame_x + SIDEBAR_ICON_FRAME_W - pane_inset;
+                    (
+                        left,
+                        (right - left).max(0.),
+                        Corners {
+                            top_left: px(0.),
+                            bottom_left: px(0.),
+                            top_right: px(2.0),
+                            bottom_right: px(2.0),
+                        },
+                    )
+                }
+            };
+            (
+                SidebarIconRect {
+                    x,
+                    y: frame_y + pane_inset,
+                    w,
+                    h: SIDEBAR_ICON_FRAME_H - pane_inset * 2.,
+                },
+                corners,
+                0.24 * alpha,
+            )
+        });
+
+        let (slot_left, slot_right) = match side {
+            SidebarSide::Left => (frame_x + SIDEBAR_ICON_STROKE, divider_x),
+            SidebarSide::Right => (
+                divider_x + SIDEBAR_ICON_DIVIDER_W,
+                frame_x + SIDEBAR_ICON_FRAME_W - SIDEBAR_ICON_STROKE,
+            ),
+        };
+        let slot_w = (slot_right - slot_left).max(0.);
+        let bar_h = 1.1;
+        let bar_specs = [
+            (frame_y + 4.35, 2.2_f32, 0.12_f32),
+            (frame_y + 7.05, 1.65_f32, 0.24_f32),
+        ];
+        let bars = bar_specs.map(|(y, target_w, delay)| {
+            let t = ((alpha - delay) / (1. - delay)).clamp(0., 1.);
+            if t <= 0.005 {
+                return None;
+            }
+            let max_w = (slot_w - 1.2).max(0.);
+            let w = (target_w * (0.35 + 0.65 * t)).min(max_w);
+            if w <= 0.2 {
+                return None;
+            }
+            let slide = (1. - t) * 0.6;
+            let x = match side {
+                SidebarSide::Left => slot_left + 1.0 - slide,
+                SidebarSide::Right => slot_right - 1.0 - w + slide,
+            };
+            Some(SidebarIconBar {
+                rect: SidebarIconRect { x, y, w, h: bar_h },
+                radius: bar_h * 0.5,
+                opacity: 0.76 * t,
+            })
+        });
+
+        Self {
+            frame,
+            divider,
+            divider_opacity,
+            pane_fill,
+            bars,
+        }
+    }
+}
+
+#[derive(IntoElement)]
+struct SidebarToggleIcon {
+    id: ElementId,
+    side: SidebarSide,
+    open: bool,
+}
+
+impl SidebarToggleIcon {
+    fn new(id: impl Into<ElementId>, side: SidebarSide, open: bool) -> Self {
+        Self {
+            id: id.into(),
+            side,
+            open,
+        }
+    }
+}
+
+impl RenderOnce for SidebarToggleIcon {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let progress = spring(
+            self.id,
+            if self.open { 1.0_f32 } else { 0.0_f32 },
+            SIDEBAR_ICON_SPRING,
+            window,
+            cx,
+        );
+        let geom = SidebarToggleIconGeometry::compute(self.side, progress);
+        canvas(
+            |_, _, _| (),
+            move |bounds, (), window, _| {
+                let fg = window.text_style().color;
+                let ox = f32::from(bounds.origin.x);
+                let oy = f32::from(bounds.origin.y);
+                let to_bounds = |r: SidebarIconRect| {
+                    Bounds::new(point(px(ox + r.x), px(oy + r.y)), size(px(r.w), px(r.h)))
+                };
+
+                if let Some((rect, corners, opacity)) = geom.pane_fill {
+                    let mut quad = gpui::fill(to_bounds(rect), fg.opacity(opacity));
+                    quad.corner_radii = corners;
+                    window.paint_quad(quad);
+                }
+
+                for bar in geom.bars.into_iter().flatten() {
+                    let mut quad = gpui::fill(to_bounds(bar.rect), fg.opacity(bar.opacity));
+                    quad.corner_radii = Corners::all(px(bar.radius));
+                    window.paint_quad(quad);
+                }
+
+                window.paint_quad(gpui::fill(
+                    to_bounds(geom.divider),
+                    fg.opacity(geom.divider_opacity),
+                ));
+
+                window.paint_quad(gpui::quad(
+                    to_bounds(geom.frame),
+                    Corners::all(px(SIDEBAR_ICON_RADIUS)),
+                    transparent_black(),
+                    gpui::Edges::all(px(SIDEBAR_ICON_STROKE)),
+                    fg,
+                    BorderStyle::Solid,
+                ));
+            },
+        )
+        .flex_shrink_0()
+        .size(px(SIDEBAR_ICON_BOX))
+    }
+}
+
 fn window_title_bar(title_bar: AppTitleBar) -> Div {
     div()
         .flex_shrink_0()
@@ -4566,44 +4814,53 @@ impl Workspace {
     }
 
     fn sidebar_toggle(&self, side: SidebarSide, cx: &Context<Self>) -> Button {
-        let (id, label, icon, action) = match (side, self.left_sidebar_open, self.panels.open) {
-            (SidebarSide::Left, true, _) => (
+        let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
+        let open = match side {
+            SidebarSide::Left => self.left_sidebar_open && !self.is_right_sidebar_expanded(),
+            SidebarSide::Right => self.panels.open,
+        };
+        let (id, icon_id, label, action) = match (side, open) {
+            (SidebarSide::Left, true) => (
                 "toggle-left-sidebar",
+                "left-sidebar-toggle-icon",
                 t("Collapse Left Sidebar", "收起左侧栏"),
-                gpui::assets::IconName::PanelLeft,
                 Click::ToggleLeftSidebar,
             ),
-            (SidebarSide::Left, false, _) => (
+            (SidebarSide::Left, false) => (
                 "toggle-left-sidebar",
+                "left-sidebar-toggle-icon",
                 t("Expand Left Sidebar", "展开左侧栏"),
-                gpui::assets::IconName::PanelLeft,
                 Click::ToggleLeftSidebar,
             ),
-            (SidebarSide::Right, _, true) => (
+            (SidebarSide::Right, true) => (
                 "toggle-right-sidebar",
+                "right-sidebar-toggle-icon",
                 t("Collapse Right Sidebar", "收起右侧栏"),
-                gpui::assets::IconName::PanelRight,
                 Click::ToggleSidebar,
             ),
-            (SidebarSide::Right, _, false) => (
+            (SidebarSide::Right, false) => (
                 "toggle-right-sidebar",
+                "right-sidebar-toggle-icon",
                 t("Expand Right Sidebar", "展开右侧栏"),
-                gpui::assets::IconName::PanelRight,
                 Click::ToggleSidebar,
             ),
         };
+        let disabled = side == SidebarSide::Right && (self.is_processing() || self.tx.is_none());
         Button::new(id)
             .ghost()
             .size(px(32.))
+            .px_0()
             .rounded(px(9.))
-            .icon(icon)
+            .when(!disabled, |b| b.text_color(surfaces.soft))
+            .toggled(open)
+            .child(SidebarToggleIcon::new(icon_id, side, open))
             .accessibility_label(label)
             .tooltip(if side == SidebarSide::Left {
                 tf!("{label} (Ctrl+B)", "{label}（Ctrl+B）")
             } else {
                 label.to_owned()
             })
-            .disabled(side == SidebarSide::Right && (self.is_processing() || self.tx.is_none()))
+            .disabled(disabled)
             .on_click(cx.listener(move |s, _, w, cx| s.click(action.clone(), w, cx)))
     }
 
@@ -4697,6 +4954,12 @@ impl Workspace {
             "Current branch · {branch_label}",
             "当前分支 · {branch_label}"
         ));
+        let update_button = self.titlebar_update_button(&surfaces, cx);
+        let compact_pending = navigation::pending_queue_button_compact(
+            f32::from(window.viewport_size().width),
+            brand_width,
+            update_button.is_some(),
+        );
         AppTitleBar::new()
             .controls_divider(true)
             .child(
@@ -4815,7 +5078,8 @@ impl Workspace {
                     .pl_2()
                     .pr_1p5()
                     .gap_1p5()
-                    .children(self.titlebar_update_button(&surfaces, cx))
+                    .children(self.pending_queue_button(&surfaces, compact_pending, cx))
+                    .children(update_button)
                     .child(self.open_in_editor(cx))
                     .child(div().w(px(1.)).h(px(18.)).mx_0p5().bg(surfaces.line))
                     .child(self.sidebar_toggle(SidebarSide::Right, cx)),
@@ -5363,7 +5627,7 @@ impl Render for Workspace {
         let center_width =
             (viewport_w - 2. * PANEL_GAP - 2. * ACTIVITY_BAR_RESERVE - left_extent - right_extent)
                 .max(240.);
-        let transcript_width = transcript_width_for_center((center_width - 2.).max(1.));
+        let transcript_width = transcript_width_for_center(center_width - 2.);
         let in_inline_view = self.in_schedule_view();
         let in_scheduled_session = v
             .library
@@ -5374,10 +5638,8 @@ impl Render for Workspace {
             .project()
             .filter(|p| !p.scratch && !in_group && !in_inline_view && !in_scheduled_session)
             .and_then(|p| p.workspace());
-        let show_standalone_strip = group.is_none()
-            && !in_inline_view
-            && project_workspace.is_none()
-            && (chat.is_some() || self.pending_queue_summary().is_some());
+        let show_standalone_strip =
+            group.is_none() && !in_inline_view && project_workspace.is_none() && chat.is_some();
         col()
             .size_full()
             .bg(self.settings.appearance.window_backdrop(cx))
@@ -6010,35 +6272,20 @@ mod tooltip_tests {
     }
 
     #[test]
-    fn transcript_width_tracks_center_width_smoothly_and_caps_at_column_max() {
+    fn transcript_width_tracks_center_width_up_to_the_table_limit() {
         use super::transcript_width_for_center;
 
-        // Wide window: stays pinned at CHAT_COLUMN_MAX_WIDTH (820px) every frame.
-        for center in [1080.3, 1125.7, 1210.4, 1336.0] {
-            assert_eq!(transcript_width_for_center(center), 820.0);
-        }
-
-        // Collapsing sidebar (604 -> 870): smoothly tracks width each frame and caps at 820px.
-        let expected_expand = [
+        for (center, expected) in [
             (612.4, 612.0),
-            (660.2, 660.0),
             (740.8, 740.0),
-            (855.1, 820.0),
-            (870.0, 820.0),
-        ];
-        for (center, expected) in expected_expand {
-            assert_eq!(transcript_width_for_center(center), expected);
-        }
-
-        // Expanding sidebar (870 -> 604): smoothly narrows each frame once below 820px.
-        let expected_narrow = [
-            (855.9, 820.0),
+            (855.1, 855.0),
+            (1125.7, 1125.0),
+            (1336.0, 1200.0),
+            (1210.4, 1200.0),
+            (855.9, 855.0),
             (780.3, 780.0),
-            (690.1, 690.0),
-            (610.5, 610.0),
             (604.0, 604.0),
-        ];
-        for (center, expected) in expected_narrow {
+        ] {
             assert_eq!(transcript_width_for_center(center), expected);
         }
     }
@@ -6291,5 +6538,47 @@ mod tooltip_tests {
         let restored_split = Workspace::right_sidebar_split_space(1280., left_reserved);
         assert!(restored_split - restored_w >= CENTER_MIN);
         assert!(restored_w <= (restored_split * LEGACY_RIGHT_SIDEBAR_MAX_SHARE).ceil());
+    }
+
+    #[::core::prelude::v1::test]
+    fn sidebar_toggle_icon_geometry_animates_and_mirrors_cleanly() {
+        use super::*;
+
+        let closed_l = SidebarToggleIconGeometry::compute(SidebarSide::Left, 0.0);
+        let open_l = SidebarToggleIconGeometry::compute(SidebarSide::Left, 1.0);
+        assert!(closed_l.pane_fill.is_none());
+        assert!(closed_l.bars.iter().all(Option::is_none));
+        assert!(open_l.divider.x > closed_l.divider.x);
+        assert!(open_l.pane_fill.is_some());
+        assert!(open_l.bars.iter().all(Option::is_some));
+
+        for progress in [-0.15_f32, 0.0, 0.35, 0.7, 1.0, 1.15] {
+            let left = SidebarToggleIconGeometry::compute(SidebarSide::Left, progress);
+            let right = SidebarToggleIconGeometry::compute(SidebarSide::Right, progress);
+            let eps = 1e-4;
+            assert!(
+                ((left.divider.x + left.divider.w) + right.divider.x - SIDEBAR_ICON_BOX).abs()
+                    < eps
+            );
+            assert!(left.divider.x > left.frame.x + SIDEBAR_ICON_STROKE);
+            assert!(
+                left.divider.x + left.divider.w < left.frame.x + left.frame.w - SIDEBAR_ICON_STROKE
+            );
+            assert!((0.0..=1.0).contains(&left.divider_opacity));
+            if let (Some((lr, _, lo)), Some((rr, _, ro))) = (left.pane_fill, right.pane_fill) {
+                assert!((lr.w - rr.w).abs() < eps);
+                assert!(((lr.x + lr.w) + rr.x - SIDEBAR_ICON_BOX).abs() < eps);
+                assert!((lo - ro).abs() < eps);
+                assert!((0.0..=1.0).contains(&lo));
+            }
+            for (lb, rb) in left.bars.into_iter().zip(right.bars) {
+                assert_eq!(lb.is_some(), rb.is_some());
+                if let (Some(lb), Some(rb)) = (lb, rb) {
+                    assert!((lb.rect.w - rb.rect.w).abs() < eps);
+                    assert!(((lb.rect.x + lb.rect.w) + rb.rect.x - SIDEBAR_ICON_BOX).abs() < eps);
+                    assert!((0.0..=1.0).contains(&lb.opacity));
+                }
+            }
+        }
     }
 }

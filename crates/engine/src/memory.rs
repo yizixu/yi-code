@@ -875,7 +875,7 @@ fn replace_memory_file(temp: NamedTempFile, path: &Path) -> Result<()> {
     Ok(())
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct SessionMemory {
     pub store: MemoryStore,
     pub project: Option<(String, String)>,
@@ -924,13 +924,17 @@ struct ProjectPromptContext<'a> {
     pub doc: &'a MemoryDoc,
 }
 
+pub(crate) fn prompt_heading() -> &'static str {
+    t("[Memory System]\n", "[记忆系统]\n")
+}
+
 fn build_memory_prompt_section(
     global_doc: &MemoryDoc,
     project: Option<ProjectPromptContext<'_>>,
     bot: Option<BotPromptContext<'_>>,
 ) -> String {
     let mut out = String::new();
-    out.push_str(t("[Memory System]\n", "[记忆系统]\n"));
+    out.push_str(prompt_heading());
 
     if !global_doc.entries.is_empty() {
         out.push_str(&crate::tf!(

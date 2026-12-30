@@ -1,12 +1,15 @@
 use crate::cli;
+use crate::extensions::{ExtensionSelection, link_required_tools, required_tools};
 use crate::i18n::t;
 use crate::store::{CallbackRequest, Conversation, Library, MessageQueues, Project, WorkArea};
 use crate::{agent::Agent, store::SessionLaunch};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use uuid::Uuid;
 use yi_session::ErrorCode;
-use yi_session::watch::{Subscriptions, Topic};
+use yi_session::watch::{ListScope, Subscriptions, Topic};
 use yi_session::{Input, Session, attachment::Attachments, question::Answer};
 
 pub fn status(library: &Library, background: bool, busy: bool) -> Value {
@@ -22,12 +25,21 @@ pub fn status(library: &Library, background: bool, busy: bool) -> Value {
 
 pub fn project_value(project: &Project) -> Value {
     json!({"name": project.name(), "path": dunce::simplified(&project.dir), "git": project.is_git(),
+        "project_key": project.project_key(),
         "workspace_ids": project.workspaces.iter().map(|w| &w.id).collect::<Vec<_>>()})
 }
 
 pub fn workspace_value(project: &Project, workspace: &WorkArea) -> Value {
+    workspace_value_with_key(project, workspace, project.project_key().as_deref())
+}
+
+fn workspace_value_with_key(
+    project: &Project,
+    workspace: &WorkArea,
+    project_key: Option<&str>,
+) -> Value {
     json!({"id": workspace.id, "name": workspace.name, "project": dunce::simplified(&project.dir),
-        "project_name": project.name(),
+        "project_name": project.name(), "project_key": project_key,
         "directory": dunce::simplified(workspace.directory(project)), "worktree": workspace.worktree.as_deref().map(dunce::simplified),
         "scratch": project.scratch, "sessions": workspace.sessions.len().saturating_sub(workspace.groups.iter().map(|group|group.members.len()).sum()),"groups":workspace.groups.len()})
 }
@@ -281,10 +293,16 @@ pub fn subscribe(
         cli::Session::WatchList {
             workspace,
             archived,
-        } => Topic::List {
-            workspace,
-            archived,
-        },
+            all,
+        } => Topic::List(match (workspace, archived, all) {
+            (None, false, true) => ListScope::All,
+            (None, false, false) => ListScope::Directory,
+            (Some(id), archived, false) => ListScope::Workspace { id, archived },
+            _ => anyhow::bail!(t(
+                "Invalid session list subscription scope",
+                "会话列表订阅范围无效"
+            )),
+        }),
         _ => unreachable!(),
     };
     let initial = snapshot(&topic)?;
@@ -295,13 +313,10 @@ pub fn watch_snapshot(
     topic: &Topic,
     library: &Library,
     session: impl Fn(&Conversation, bool) -> Result<Value>,
-    list: impl Fn(Option<&str>, bool) -> Result<Value>,
+    list: impl Fn(&ListScope) -> Result<Value>,
 ) -> Result<Value> {
     match topic {
-        Topic::List {
-            workspace,
-            archived,
-        } => list(workspace.as_deref(), *archived),
+        Topic::List(scope) => list(scope),
         Topic::Session { slug, history } => {
             let (_, area, task) = library
                 .session_workspace(slug)
@@ -316,23 +331,31 @@ pub fn watch_snapshot(
     }
 }
 
-/// Observe list membership and live metadata without reading any session files or messages.
-/// The directory only needs the workspace names and session statuses for its badges.
+pub struct ListState<'a> {
+    pub status: &'static str,
+    pub queue_count: usize,
+    pub updated_at: Option<chrono::DateTime<chrono::Local>>,
+    pub error: Option<&'a str>,
+    pub unread: bool,
+}
+
+/// 版本只依赖内存中的列表字段。流式正文、历史文件和队列内容由单会话订阅处理。
 pub fn list_snapshot<'a>(
     library: &Library,
-    workspace: Option<&str>,
-    archived: bool,
-    state: impl Fn(
-        &Conversation,
-    ) -> (
-        &'static str,
-        usize,
-        Option<chrono::DateTime<chrono::Local>>,
-        Option<&'a str>,
-    ),
+    scope: &ListScope,
+    provider_available: impl Fn(Agent) -> bool,
+    state: impl Fn(&Conversation) -> ListState<'a>,
 ) -> Result<Value> {
     use std::hash::{DefaultHasher, Hash, Hasher};
+    let (workspace, archived) = match scope {
+        ListScope::Directory => (None, Some(false)),
+        ListScope::Workspace { id, archived } => (Some(id.as_str()), Some(*archived)),
+        ListScope::All => (None, None),
+    };
     let mut revision = DefaultHasher::new();
+    if matches!(scope, ListScope::All) {
+        Agent::ALL.map(provider_available).hash(&mut revision);
+    }
     let mut found = false;
     for project in &library.projects {
         if workspace.is_some_and(|id| !project.workspaces.iter().any(|area| area.id == id)) {
@@ -340,30 +363,52 @@ pub fn list_snapshot<'a>(
         }
         found = true;
         (project.name(), project.scratch).hash(&mut revision);
+        if matches!(scope, ListScope::All) {
+            project.dir.hash(&mut revision);
+            project.project_key().hash(&mut revision);
+        }
         for area in &project.workspaces {
             if workspace.is_some_and(|id| id != area.id) {
                 continue;
             }
             (&area.id, &area.name).hash(&mut revision);
+            if matches!(scope, ListScope::All) {
+                area.worktree.hash(&mut revision);
+            }
             for task in &area.sessions {
-                if task.is_group_member() || task.archived != archived {
+                if task.is_group_member() || archived.is_some_and(|value| task.archived != value) {
                     continue;
                 }
-                let (status, queued, updated, error) = state(task);
-                if workspace.is_some() {
+                let row = state(task);
+                if matches!(scope, ListScope::Directory) {
+                    // 移动端目录只显示工作区状态徽章。
+                    if !matches!(row.status, "offline" | "ready") {
+                        row.status.hash(&mut revision);
+                    }
+                    continue;
+                }
+                (
+                    &task.slug,
+                    &task.name,
+                    task.agent.name(),
+                    &task.helper_for,
+                    row.status,
+                    row.queue_count,
+                    row.updated_at,
+                    row.error,
+                )
+                    .hash(&mut revision);
+                if matches!(scope, ListScope::All) {
+                    // 运行、排队或出错时，状态字符串无法单独反映未读标记。
                     (
-                        &task.slug,
-                        &task.name,
-                        task.agent.name(),
-                        &task.helper_for,
-                        status,
-                        queued,
-                        updated,
-                        error,
+                        task.archived,
+                        task.closed,
+                        task.draft,
+                        task.side_chat,
+                        task.allow_delegation,
+                        !task.archived && row.unread,
                     )
                         .hash(&mut revision);
-                } else if !matches!(status, "offline" | "ready") {
-                    status.hash(&mut revision);
                 }
             }
         }
@@ -692,6 +737,7 @@ pub fn outgoing_message(
     message: cli::SessionMessage,
 ) -> Result<(String, Attachments)> {
     let (mut text, attachments) = message_parts(message)?;
+    check_skill_mentions(library, sender, &text)?;
     if let Some(sender) = sender {
         ensure!(
             sender != id,
@@ -748,8 +794,14 @@ pub fn projects(library: &Library) -> Value {
 pub fn workspaces(library: &Library) -> Value {
     Value::Array(
         library
-            .workspaces()
-            .map(|(p, w)| workspace_value(p, w))
+            .projects
+            .iter()
+            .flat_map(|project| {
+                let key = project.project_key();
+                project.workspaces.iter().map(move |workspace| {
+                    workspace_value_with_key(project, workspace, key.as_deref())
+                })
+            })
             .collect(),
     )
 }
@@ -775,6 +827,7 @@ pub fn catalog(library: &Library, desktop: bool) -> Value {
         "capabilities": {
             "session_watch": true,
             "session_watch_list": true,
+            "session_watch_list_all": true,
             "session_mark_read": true,
             "session_steer_turn": true,
             "group_member_approve": true,
@@ -786,10 +839,444 @@ pub fn catalog(library: &Library, desktop: bool) -> Value {
     })
 }
 
+/// 可挂载扩展的类别。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExtensionKind {
+    Skill,
+    Mcp,
+    Tool,
+}
+
+impl ExtensionKind {
+    const ALL: [Self; 3] = [Self::Skill, Self::Mcp, Self::Tool];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Skill => t("skill", "技能"),
+            Self::Mcp => t("MCP server", "MCP 服务"),
+            Self::Tool => t("tool group", "工具组"),
+        }
+    }
+
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Skill => "skill",
+            Self::Mcp => "mcp",
+            Self::Tool => "tool",
+        }
+    }
+
+    fn get(self, selection: &ExtensionSelection) -> &BTreeSet<String> {
+        match self {
+            Self::Skill => &selection.skills,
+            Self::Mcp => &selection.mcp_servers,
+            Self::Tool => &selection.tools,
+        }
+    }
+
+    fn get_mut(self, selection: &mut ExtensionSelection) -> &mut BTreeSet<String> {
+        match self {
+            Self::Skill => &mut selection.skills,
+            Self::Mcp => &mut selection.mcp_servers,
+            Self::Tool => &mut selection.tools,
+        }
+    }
+
+    fn names(self, names: &cli::ExtensionNames) -> &[String] {
+        match self {
+            Self::Skill => &names.skills,
+            Self::Mcp => &names.mcp_servers,
+            Self::Tool => &names.tools,
+        }
+    }
+}
+
+/// 当前可挂载的技能、MCP 服务和工具组，用于校验名称并展开 all。
+struct ExtensionCatalog {
+    skills: BTreeSet<String>,
+    disabled_skills: BTreeSet<String>,
+    mcp_servers: BTreeMap<String, bool>,
+}
+
+impl ExtensionCatalog {
+    fn load(dir: &Path) -> Result<Self> {
+        let config = crate::extensions::Extensions::load(dir)?;
+        Ok(Self {
+            skills: crate::skills::list(dir)?
+                .into_iter()
+                .map(|skill| skill.name)
+                .collect(),
+            disabled_skills: config.disabled_skills,
+            mcp_servers: config
+                .mcp_servers
+                .into_iter()
+                .map(|(name, server)| (name, server.enabled))
+                .collect(),
+        })
+    }
+
+    fn enabled(&self, kind: ExtensionKind, name: &str) -> bool {
+        match kind {
+            ExtensionKind::Skill => {
+                self.skills.contains(name) && !self.disabled_skills.contains(name)
+            }
+            ExtensionKind::Mcp => self.mcp_servers.get(name).copied().unwrap_or(false),
+            ExtensionKind::Tool => crate::skills::TOOL_GROUPS.iter().any(|(id, _)| *id == name),
+        }
+    }
+
+    /// 全选时保存当前全部可用项的具体名称。
+    fn all(&self, kind: ExtensionKind) -> BTreeSet<String> {
+        match kind {
+            ExtensionKind::Skill => self
+                .skills
+                .difference(&self.disabled_skills)
+                .cloned()
+                .collect(),
+            ExtensionKind::Mcp => self
+                .mcp_servers
+                .iter()
+                .filter(|(_, enabled)| **enabled)
+                .map(|(name, _)| name.clone())
+                .collect(),
+            ExtensionKind::Tool => crate::skills::TOOL_GROUPS
+                .iter()
+                .map(|(id, _)| (*id).to_owned())
+                .collect(),
+        }
+    }
+
+    /// 解析逗号分隔的名称，支持 all 和 none。
+    fn parse(&self, kind: ExtensionKind, value: &str) -> Result<BTreeSet<String>> {
+        match value.trim() {
+            "all" => Ok(self.all(kind)),
+            "none" => Ok(BTreeSet::new()),
+            value => value
+                .split(',')
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(|name| {
+                    let label = kind.label();
+                    ensure!(
+                        self.enabled(kind, name),
+                        crate::tf!(
+                            "Unknown or disabled {label}: {name}",
+                            "未知或已停用的{label}：{name}"
+                        )
+                    );
+                    Ok(name.to_owned())
+                })
+                .collect(),
+        }
+    }
+}
+
+fn difference(left: &ExtensionSelection, right: &ExtensionSelection) -> ExtensionSelection {
+    let mut result = ExtensionSelection::default();
+    for kind in ExtensionKind::ALL {
+        *kind.get_mut(&mut result) = kind
+            .get(left)
+            .difference(kind.get(right))
+            .cloned()
+            .collect();
+    }
+    result
+}
+
+fn describe(selection: &ExtensionSelection) -> String {
+    ExtensionKind::ALL
+        .into_iter()
+        .flat_map(|kind| {
+            kind.get(selection)
+                .iter()
+                .map(move |name| format!("{}:{name}", kind.prefix()))
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// 托管会话只能授予自身已挂载的扩展，新增项须在发起会话的选择内。
+fn ensure_no_escalation(
+    library: &Library,
+    sender: Option<&str>,
+    before: &ExtensionSelection,
+    after: &ExtensionSelection,
+) -> Result<()> {
+    let Some(sender) = sender else {
+        return Ok(());
+    };
+    let extra = difference(
+        &difference(after, before),
+        &library.session_extensions(sender),
+    );
+    let names = describe(&extra);
+    ensure!(
+        extra.count() == 0,
+        ErrorCode::Forbidden.message(crate::tf!(
+            "A managed session can only grant extensions it already has; ask the user to mount them in the app or a regular terminal: {names}",
+            "托管会话只能授予自身已挂载的扩展，请由用户在应用或普通终端中挂载：{names}"
+        ))
+    );
+    Ok(())
+}
+
+pub fn check_skill_mentions(library: &Library, sender: Option<&str>, text: &str) -> Result<()> {
+    if sender.is_some() && text.contains("[skill:") {
+        let mut requested = ExtensionSelection::default();
+        requested
+            .skills
+            .extend(crate::skills::mentions(text).into_iter().map(str::to_owned));
+        link_required_tools(&mut requested);
+        ensure_no_escalation(library, sender, &ExtensionSelection::default(), &requested)?;
+    }
+    Ok(())
+}
+
+/// 按 all、none 或逗号分隔名称替换传入的类别，并为内置技能补齐所需工具组。
+pub fn update_selection(
+    dir: &Path,
+    selection: &mut ExtensionSelection,
+    skills: Option<&str>,
+    mcp_servers: Option<&str>,
+    tools: Option<&str>,
+) -> Result<Vec<String>> {
+    let values = [
+        (ExtensionKind::Skill, skills),
+        (ExtensionKind::Mcp, mcp_servers),
+        (ExtensionKind::Tool, tools),
+    ];
+    if values.iter().all(|(_, value)| value.is_none()) {
+        return Ok(Vec::new());
+    }
+    let catalog = ExtensionCatalog::load(dir)?;
+    for (kind, value) in values {
+        if let Some(value) = value {
+            *kind.get_mut(selection) = catalog.parse(kind, value)?;
+        }
+    }
+    Ok(link_required_tools(selection))
+}
+
+/// 解析 session new 的扩展参数。三项都未传时返回 None，新会话跟随默认。
+pub fn new_session_extensions(
+    library: &Library,
+    dir: &Path,
+    sender: Option<&str>,
+    args: &cli::ExtensionArgs,
+) -> Result<Option<(ExtensionSelection, Vec<String>)>> {
+    if args.is_empty() {
+        return Ok(None);
+    }
+    let mut selection = ExtensionSelection::default();
+    let linked = update_selection(
+        dir,
+        &mut selection,
+        args.skills.as_deref(),
+        args.mcp_servers.as_deref(),
+        args.tools.as_deref(),
+    )?;
+    ensure_no_escalation(library, sender, &ExtensionSelection::default(), &selection)?;
+    Ok(Some((selection, linked)))
+}
+
+pub fn add_extensions_receipt(
+    receipt: &mut Value,
+    selection: &ExtensionSelection,
+    linked: &[String],
+) {
+    receipt["extensions"] = json!(selection);
+    receipt["added_tools"] = json!(linked);
+}
+
+pub enum ExtensionsCommand {
+    Now(Value),
+    Save {
+        slug: String,
+        selection: Option<ExtensionSelection>,
+        receipt: Value,
+    },
+}
+
+fn extensions_value(
+    slug: &str,
+    task: &Conversation,
+    custom: bool,
+    selection: &ExtensionSelection,
+    linked: &[String],
+) -> Value {
+    json!({
+        "session_id": slug,
+        "bot_id": task.bot_id,
+        "custom": custom,
+        "skills": selection.skills,
+        "mcp_servers": selection.mcp_servers,
+        "tools": selection.tools,
+        "count": selection.count(),
+        "added_tools": linked,
+    })
+}
+
+/// 校验 session extensions 子命令并算出要保存的选择，由宿主用 Store 持久化。
+pub fn prepare_extensions(
+    library: &Library,
+    dir: &Path,
+    sender: Option<&str>,
+    action: cli::SessionExtensions,
+    resolve: impl FnOnce(&str) -> Result<String>,
+) -> Result<ExtensionsCommand> {
+    use cli::SessionExtensions as E;
+    let (E::List { id }
+    | E::Add { id, .. }
+    | E::Remove { id, .. }
+    | E::Clear { id }
+    | E::Reset { id }) = &action;
+    let slug = resolve(id)?;
+    let (_, _, task) = library
+        .session_workspace(&slug)
+        .context(ErrorCode::SessionNotFound.message(t("Session not found", "找不到指定会话")))?;
+    ensure!(
+        !task.is_group_member() && library.member_group(&slug).is_none(),
+        t(
+            "Access group member sessions via the group command",
+            "群成员会话请通过 group 命令访问"
+        )
+    );
+    let current = library.session_extensions(&slug);
+    let custom = task.extensions.is_some();
+    if matches!(action, E::List { .. }) {
+        return Ok(ExtensionsCommand::Now(extensions_value(
+            &slug,
+            task,
+            custom,
+            &current,
+            &[],
+        )));
+    }
+    ensure!(
+        !task.archived,
+        ErrorCode::SessionNotFound.message(t("Session is archived", "会话已归档"))
+    );
+    ensure!(
+        sender != Some(slug.as_str()),
+        ErrorCode::Forbidden.message(t(
+            "A managed session cannot change its own extensions; ask the user to change them in the app or a regular terminal",
+            "托管会话不能修改自身扩展，请由用户在应用或普通终端中修改"
+        ))
+    );
+    let mut linked = Vec::new();
+    let next = match action {
+        E::Add { names, .. } => {
+            let catalog = ExtensionCatalog::load(dir)?;
+            let mut next = current.clone();
+            for kind in ExtensionKind::ALL {
+                for value in kind.names(&names) {
+                    let parsed = catalog.parse(kind, value)?;
+                    kind.get_mut(&mut next).extend(parsed);
+                }
+            }
+            linked = link_required_tools(&mut next);
+            Some(next)
+        }
+        E::Remove { names, .. } => {
+            let mut next = current.clone();
+            for kind in ExtensionKind::ALL {
+                for value in kind.names(&names) {
+                    if value.trim() == "all" {
+                        kind.get_mut(&mut next).clear();
+                        continue;
+                    }
+                    for name in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        let label = kind.label();
+                        ensure!(
+                            kind.get(&current).contains(name),
+                            crate::tf!("{label} is not mounted: {name}", "未挂载该{label}：{name}")
+                        );
+                        kind.get_mut(&mut next).remove(name);
+                    }
+                }
+            }
+            for skill in &next.skills {
+                for tool in required_tools(skill) {
+                    ensure!(
+                        next.tools.contains(*tool) || !current.tools.contains(*tool),
+                        crate::tf!(
+                            "Skill {skill} requires tool group {tool}; remove the skill as well or keep the tool group",
+                            "技能 {skill} 依赖工具组 {tool}，请同时移除该技能或保留该工具组"
+                        )
+                    );
+                }
+            }
+            Some(next)
+        }
+        E::Clear { .. } => Some(ExtensionSelection::default()),
+        E::Reset { .. } => None,
+        E::List { .. } => unreachable!(),
+    };
+    // None 跟随 Bot 默认，普通会话为空。
+    let effective = next.clone().unwrap_or_else(|| {
+        task.bot_id
+            .and_then(|id| library.global_bot(id))
+            .map(|bot| bot.defaults.extensions.clone())
+            .unwrap_or_default()
+    });
+    ensure_no_escalation(library, sender, &current, &effective)?;
+    let mut receipt = extensions_value(&slug, task, next.is_some(), &effective, &linked);
+    receipt["changed"] = json!(effective != current || next.is_some() != custom);
+    Ok(ExtensionsCommand::Save {
+        slug,
+        selection: next,
+        receipt,
+    })
+}
+
 #[cfg(test)]
 mod watch_tests {
     use super::*;
     use crate::store::{Checkout, Store};
+
+    fn revision(library: &Library, scope: &ListScope, status: &'static str) -> Result<Value> {
+        list_snapshot(
+            library,
+            scope,
+            |_| true,
+            |_| ListState {
+                status,
+                queue_count: 0,
+                updated_at: None,
+                error: None,
+                unread: false,
+            },
+        )
+    }
+
+    #[test]
+    fn only_all_lists_track_available_providers_even_without_sessions() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let store = Store::open(data.path().to_owned())?;
+        let library = &store.library;
+        let snapshot = |scope: &ListScope, enabled| {
+            list_snapshot(
+                library,
+                scope,
+                |agent| agent != Agent::PiChat || enabled,
+                |_| unreachable!(),
+            )
+        };
+        assert_ne!(
+            snapshot(&ListScope::All, true)?,
+            snapshot(&ListScope::All, false)?
+        );
+        for scope in [
+            ListScope::Directory,
+            ListScope::Workspace {
+                id: "scratch".into(),
+                archived: false,
+            },
+        ] {
+            assert_eq!(snapshot(&scope, true)?, snapshot(&scope, false)?);
+        }
+        Ok(())
+    }
 
     #[test]
     fn list_revision_is_scoped_to_visible_sessions_and_directory_badges() -> Result<()> {
@@ -800,12 +1287,13 @@ mod watch_tests {
         let project = store.library.selected.unwrap();
         store.create_workspace(project, "开发".into(), Checkout::Project)?;
         let id = store.library.workspace().unwrap().id.clone();
-        let revision = |library: &Library, workspace: Option<&str>, archived, status| {
-            list_snapshot(library, workspace, archived, |_| (status, 0, None, None))
+        let workspace = |archived| ListScope::Workspace {
+            id: id.clone(),
+            archived,
         };
-        let directory = revision(&store.library, None, false, "ready")?;
-        let active = revision(&store.library, Some(&id), false, "ready")?;
-        let archived = revision(&store.library, Some(&id), true, "ready")?;
+        let directory = revision(&store.library, &ListScope::Directory, "ready")?;
+        let active = revision(&store.library, &workspace(false), "ready")?;
+        let archived = revision(&store.library, &workspace(true), "ready")?;
         store.create_session(
             &id,
             "one".into(),
@@ -813,20 +1301,282 @@ mod watch_tests {
             Agent::CodexChat,
             SessionLaunch::Active,
         )?;
-        assert_eq!(directory, revision(&store.library, None, false, "ready")?);
-        assert_ne!(directory, revision(&store.library, None, false, "unread")?);
-        assert_ne!(active, revision(&store.library, Some(&id), false, "ready")?);
+        assert_eq!(
+            directory,
+            revision(&store.library, &ListScope::Directory, "ready")?
+        );
+        assert_ne!(
+            directory,
+            revision(&store.library, &ListScope::Directory, "unread")?
+        );
+        assert_ne!(
+            active,
+            revision(&store.library, &workspace(false), "ready")?
+        );
         assert_eq!(
             archived,
-            revision(&store.library, Some(&id), true, "ready")?
+            revision(&store.library, &workspace(true), "ready")?
         );
         store.archive("one", true)?;
-        assert_eq!(active, revision(&store.library, Some(&id), false, "ready")?);
+        assert_eq!(
+            active,
+            revision(&store.library, &workspace(false), "ready")?
+        );
         assert_ne!(
             archived,
-            revision(&store.library, Some(&id), true, "archived")?
+            revision(&store.library, &workspace(true), "archived")?
         );
-        assert!(revision(&store.library, Some("missing"), false, "ready").is_err());
+        store.delete_workspace(&id)?;
+        assert!(revision(&store.library, &workspace(false), "ready").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn all_lists_track_idle_and_archived_sessions_across_workspaces() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let repo = tempfile::tempdir()?;
+        let mut store = Store::open(data.path().to_owned())?;
+        let all = |store: &Store| revision(&store.library, &ListScope::All, "offline");
+        let initial = all(&store)?;
+        store.add_with_name(repo.path(), Some("项目".into()))?;
+        let project = store.library.selected.unwrap();
+        let empty_project = all(&store)?;
+        assert_ne!(initial, empty_project);
+        store.create_workspace(project, "开发".into(), Checkout::Project)?;
+        let empty_workspace = all(&store)?;
+        assert_ne!(empty_project, empty_workspace);
+        let id = store.library.workspace().unwrap().id.clone();
+        store.edit_workspace(&id, "测试".into(), Checkout::Project)?;
+        let renamed_workspace = all(&store)?;
+        assert_ne!(empty_workspace, renamed_workspace);
+        store.create_session(
+            "scratch",
+            "one".into(),
+            "对话".into(),
+            Agent::CodexChat,
+            SessionLaunch::Active,
+        )?;
+        let scratch = all(&store)?;
+        assert_ne!(renamed_workspace, scratch);
+        store.create_session(
+            &id,
+            "two".into(),
+            "新会话".into(),
+            Agent::CodexChat,
+            SessionLaunch::Regular { activate: false },
+        )?;
+        let active = all(&store)?;
+        assert_ne!(scratch, active);
+        store.rename_session("two", "会话改名".into())?;
+        let renamed = all(&store)?;
+        assert_ne!(active, renamed);
+        store.archive("two", true)?;
+        let archived = all(&store)?;
+        assert_ne!(renamed, archived);
+        store.archive("two", false)?;
+        assert_eq!(renamed, all(&store)?);
+        store.delete_session("two")?;
+        assert_eq!(scratch, all(&store)?);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod extension_tests {
+    use super::*;
+    use crate::store::{Checkout, Store};
+    use cli::SessionExtensions as E;
+
+    fn names(skills: &[&str], tools: &[&str]) -> cli::ExtensionNames {
+        cli::ExtensionNames {
+            skills: skills.iter().map(|name| (*name).to_owned()).collect(),
+            mcp_servers: Vec::new(),
+            tools: tools.iter().map(|name| (*name).to_owned()).collect(),
+        }
+    }
+
+    fn prepare(
+        store: &Store,
+        dir: &Path,
+        sender: Option<&str>,
+        action: cli::SessionExtensions,
+    ) -> Result<ExtensionsCommand> {
+        prepare_extensions(&store.library, dir, sender, action, |id| Ok(id.to_owned()))
+    }
+
+    #[test]
+    fn session_extensions_link_tools_and_block_escalation() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let repo = tempfile::tempdir()?;
+        let dir = data.path();
+        let mut store = Store::open(dir.to_owned())?;
+        store.add_with_name(repo.path(), Some("项目".into()))?;
+        let project = store.library.selected.unwrap();
+        store.create_workspace(project, "开发".into(), Checkout::Project)?;
+        let id = store.library.workspace().unwrap().id.clone();
+        for slug in ["chat-a", "chat-b"] {
+            store.create_session(
+                &id,
+                slug.into(),
+                "会话".into(),
+                Agent::CodexChat,
+                SessionLaunch::Active,
+            )?;
+        }
+        let skill = "yi-orchestration";
+        let required = required_tools(skill);
+
+        // 终端用户挂载内置技能时联动补齐所需工具组。
+        let ExtensionsCommand::Save {
+            slug,
+            selection,
+            receipt,
+        } = prepare(
+            &store,
+            dir,
+            None,
+            E::Add {
+                id: "chat-a".into(),
+                names: names(&[skill], &[]),
+            },
+        )?
+        else {
+            panic!("expected save");
+        };
+        let selection = selection.unwrap();
+        assert!(selection.skills.contains(skill));
+        assert!(required.iter().all(|tool| selection.tools.contains(*tool)));
+        assert_eq!(
+            receipt["added_tools"].as_array().unwrap().len(),
+            required.len()
+        );
+        store.set_session_extensions(&slug, Some(selection))?;
+
+        // 托管会话不能修改自身扩展。
+        assert!(
+            prepare(
+                &store,
+                dir,
+                Some("chat-a"),
+                E::Clear {
+                    id: "chat-a".into()
+                }
+            )
+            .is_err()
+        );
+        // 普通会话默认为空，不能授予自身没有的扩展。
+        assert!(
+            prepare(
+                &store,
+                dir,
+                Some("chat-b"),
+                E::Add {
+                    id: "chat-a".into(),
+                    names: names(&["yi-advisor"], &[]),
+                },
+            )
+            .is_err()
+        );
+        // 发起会话可以授予自身已挂载的扩展。
+        assert!(
+            prepare(
+                &store,
+                dir,
+                Some("chat-a"),
+                E::Add {
+                    id: "chat-b".into(),
+                    names: names(&[skill], &[]),
+                },
+            )
+            .is_ok()
+        );
+        // 仍被技能依赖的工具组不能单独移除。
+        if let Some(tool) = required.first() {
+            assert!(
+                prepare(
+                    &store,
+                    dir,
+                    None,
+                    E::Remove {
+                        id: "chat-a".into(),
+                        names: names(&[], &[*tool]),
+                    },
+                )
+                .is_err()
+            );
+        }
+        // 未挂载或未知的名称会被拒绝。
+        assert!(
+            prepare(
+                &store,
+                dir,
+                None,
+                E::Remove {
+                    id: "chat-b".into(),
+                    names: names(&["yi-code"], &[]),
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            prepare(
+                &store,
+                dir,
+                None,
+                E::Add {
+                    id: "chat-a".into(),
+                    names: names(&["missing-skill"], &[]),
+                },
+            )
+            .is_err()
+        );
+
+        // reset 恢复跟随 Bot，普通会话为空。
+        let ExtensionsCommand::Save {
+            selection, receipt, ..
+        } = prepare(
+            &store,
+            dir,
+            None,
+            E::Reset {
+                id: "chat-a".into(),
+            },
+        )?
+        else {
+            panic!("expected save");
+        };
+        assert!(selection.is_none());
+        assert_eq!(receipt["count"], 0);
+        assert_eq!(receipt["custom"], false);
+        Ok(())
+    }
+
+    #[test]
+    fn new_session_extensions_expand_all_and_none() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let store = Store::open(data.path().to_owned())?;
+        let args = cli::ExtensionArgs {
+            skills: Some("all".into()),
+            mcp_servers: Some("none".into()),
+            tools: None,
+        };
+        let (selection, _) =
+            new_session_extensions(&store.library, data.path(), None, &args)?.unwrap();
+        let skills: BTreeSet<String> = crate::skills::list(data.path())?
+            .into_iter()
+            .map(|skill| skill.name)
+            .collect();
+        assert_eq!(selection.skills, skills);
+        assert!(selection.mcp_servers.is_empty());
+        assert!(
+            new_session_extensions(
+                &store.library,
+                data.path(),
+                None,
+                &cli::ExtensionArgs::default()
+            )?
+            .is_none()
+        );
         Ok(())
     }
 }

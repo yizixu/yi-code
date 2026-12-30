@@ -604,6 +604,7 @@ pub(super) fn build_slash_items(
     agent: Agent,
     is_git: bool,
     available_commands: &[AvailableCommand],
+    workbench_skills: &[AvailableCommand],
 ) -> Vec<PopupItem> {
     let mut scored: Vec<(u32, PopupItem)> = Vec::new();
     let is_codex = agent == Agent::CodexChat;
@@ -665,6 +666,23 @@ pub(super) fn build_slash_items(
                     badge: Some(if agent == Agent::PiChat { "Pi" } else { "ACP" }),
                     icon: IconName::Sparkles,
                     action: PopupAction::Insert(format!("/{} ", cmd.name)),
+                },
+            ));
+        }
+    }
+
+    for skill in workbench_skills {
+        let name = &skill.name;
+        let search = format!("{name} {}", skill.description);
+        if let Some(score) = match_score(query, name, &search) {
+            scored.push((
+                score + if empty_query { 12 } else { 2 },
+                PopupItem {
+                    label: format!("[skill:{name}]"),
+                    detail: skill.description.clone(),
+                    badge: Some(t("Skill · This turn", "工作台技能 · 仅本轮")),
+                    icon: IconName::Sparkles,
+                    action: PopupAction::Insert(format!("[skill:{name}] ")),
                 },
             ));
         }
@@ -1032,8 +1050,14 @@ mod tests {
             Agent::AntigravityChat,
             true,
             &[AvailableCommand::new("review-pr", "Review PR")],
+            &[AvailableCommand::new("review-pr", "工作台审查")],
         );
         assert!(slash_items.iter().any(|item| item.label == "/review-pr"));
+        assert!(
+            slash_items
+                .iter()
+                .any(|item| item.action == PopupAction::Insert("[skill:review-pr] ".into()))
+        );
         assert!(slash_items.iter().any(|item| item.label == "/review"));
 
         let context = detect_trigger("#branch", 7).unwrap();
@@ -1066,7 +1090,7 @@ mod tests {
         }
 
         // Empty query ("/"): native Codex commands appear first, not crowded out by 20 skills
-        let all_items = build_slash_items("", Agent::CodexChat, true, &available);
+        let all_items = build_slash_items("", Agent::CodexChat, true, &available, &[]);
         assert_eq!(all_items[0].label, "/compact");
         assert_eq!(all_items[0].badge, Some("Codex"));
         assert_eq!(all_items[0].action, PopupAction::Insert("/compact".into()));
@@ -1078,7 +1102,7 @@ mod tests {
         assert!(all_items.iter().any(|i| i.label == "$skill-19"));
 
         // Filtered query ("/skill-17"): matching skill rises to #1 and inserts "$skill-17 "
-        let filtered = build_slash_items("skill-17", Agent::CodexChat, true, &available);
+        let filtered = build_slash_items("skill-17", Agent::CodexChat, true, &available, &[]);
         assert_eq!(filtered[0].label, "$skill-17");
         assert_eq!(filtered[0].badge, Some("Skill"));
         assert_eq!(filtered[0].action, PopupAction::Insert("$skill-17 ".into()));

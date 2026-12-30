@@ -65,7 +65,7 @@ struct Host {
     events: SelectAll<LocalBoxStream<'static, (String, Uuid, Delivery)>>,
 }
 
-pub fn run(dir: PathBuf) -> Result<()> {
+pub fn run(dir: PathBuf, share: Option<String>) -> Result<()> {
     let lease = Lease::headless(&dir)?.context(t(
         "A workbench or background host is already running for this data directory",
         "此数据目录已有工作台或后台宿主",
@@ -99,6 +99,9 @@ pub fn run(dir: PathBuf) -> Result<()> {
     };
     let (sender, inbox) = async_channel::bounded(16);
     cli::serve(&host.dir, sender)?;
+    let _share = share
+        .map(|device| cli::cloud::Share::start(host.dir.clone(), device))
+        .transpose()?;
     for slug in host
         .handoff
         .background_sessions
@@ -227,7 +230,14 @@ impl Host {
 
     fn publish_sessions(&mut self) {
         self.watches.publish(|topic| {
-            session::watch_snapshot(topic, &self.store.library, &self.chats, &self.queues).ok()
+            session::watch_snapshot(
+                topic,
+                &self.store.library,
+                &self.chats,
+                &self.queues,
+                self.settings.providers,
+            )
+            .ok()
         });
     }
 

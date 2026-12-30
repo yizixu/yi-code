@@ -1,4 +1,6 @@
-use crate::{acp::SavedSession, agent::Agent, command, git, i18n::t};
+use crate::{
+    acp::SavedSession, agent::Agent, command, extensions::ExtensionSelection, git, i18n::t,
+};
 use agent_client_protocol::v1::schema::{SessionConfigId, SessionConfigValueId};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -96,6 +98,9 @@ pub struct Conversation {
     pub permission_mode: Option<PermissionMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bot_id: Option<Uuid>,
+    /// None follows the Bot preset. An explicit empty set disables every extension.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extensions: Option<ExtensionSelection>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub helper_for: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -119,6 +124,7 @@ impl Conversation {
             acp: None,
             permission_mode: None,
             bot_id: None,
+            extensions: None,
             helper_for: None,
             allow_delegation: false,
             side_chat: false,
@@ -181,10 +187,7 @@ pub struct BotDefaults {
     pub model: Option<String>,
     pub effort: DefaultThoughtLevel,
     pub fast: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub skills: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tools: Option<Vec<String>>,
+    pub extensions: ExtensionSelection,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -339,6 +342,13 @@ impl Project {
         crate::memory::project_memory_key(&self.dir)
     }
 
+    pub(crate) fn project_key(&self) -> Option<String> {
+        if self.scratch {
+            return None;
+        }
+        git::project_key(&self.dir)
+    }
+
     pub fn workspace(&self) -> Option<&WorkArea> {
         self.selected.and_then(|i| self.workspaces.get(i))
     }
@@ -437,6 +447,18 @@ pub struct Library {
 }
 
 impl Library {
+    pub fn session_extensions(&self, slug: &str) -> ExtensionSelection {
+        self.session_workspace(slug)
+            .and_then(|(_, _, task)| {
+                task.extensions.as_ref().or_else(|| {
+                    self.global_bot(task.bot_id?)
+                        .map(|bot| &bot.defaults.extensions)
+                })
+            })
+            .cloned()
+            .unwrap_or_default()
+    }
+
     pub fn global_bot(&self, id: Uuid) -> Option<&Bot> {
         self.global_bots.iter().find(|bot| bot.id == id)
     }
@@ -730,6 +752,9 @@ impl Store {
             }
         }
         library.clear_stale_scheduled_selection();
+        for project in &library.projects {
+            let _ = project.project_key();
+        }
         Ok(Self {
             dir,
             library,
@@ -819,7 +844,8 @@ impl Store {
             _ => None,
         };
         let canonical = path.canonicalize()?;
-        let root = if canonical.ancestors().any(|dir| dir.join(".git").exists()) {
+        let is_git = canonical.ancestors().any(|dir| dir.join(".git").exists());
+        let root = if is_git {
             git::root(path)?
         } else {
             std::path::absolute(path)?
@@ -849,7 +875,11 @@ impl Store {
         lib.selected = Some(i);
         lib.group_selection = None;
         lib.scheduled_selection = None;
-        self.save(lib)
+        self.save(lib)?;
+        if is_git {
+            git::prime_project_key(&self.library.projects[i].dir);
+        }
+        Ok(())
     }
 
     pub fn save_project_script(&mut self, project: usize, mut script: ProjectScript) -> Result<()> {
@@ -1390,7 +1420,21 @@ impl Store {
         agent: Agent,
         launch: SessionLaunch,
     ) -> Result<()> {
-        self.create_session_with_bot(workspace_id, slug, title, agent, launch, None)
+        self.create_session_with_extensions(workspace_id, slug, title, agent, launch, None)
+    }
+
+    pub fn create_session_with_extensions(
+        &mut self,
+        workspace_id: &str,
+        slug: String,
+        title: String,
+        agent: Agent,
+        launch: SessionLaunch,
+        extensions: Option<ExtensionSelection>,
+    ) -> Result<()> {
+        let mut session = Conversation::new(slug, title, agent, false);
+        session.extensions = extensions;
+        self.insert_session(workspace_id, session, launch)
     }
 
     pub fn create_session_with_bot(
@@ -1666,6 +1710,16 @@ impl Store {
         Ok(count)
     }
 
+    pub fn set_session_extensions(
+        &mut self,
+        slug: &str,
+        selection: Option<ExtensionSelection>,
+    ) -> Result<()> {
+        let mut lib = self.library.clone();
+        lib.session_mut(slug)?.extensions = selection;
+        self.save(lib)
+    }
+
     pub fn save_acp(&mut self, slug: &str, session: SavedSession) -> Result<()> {
         let mut lib = self.library.clone();
         let conversation = lib.session_mut(slug)?;
@@ -1773,6 +1827,7 @@ impl Store {
         );
         conversation.acp = None;
         conversation.permission_mode = None;
+        conversation.extensions = None;
         match bot {
             Some(bot) => {
                 conversation.bot_id = Some(bot.id);

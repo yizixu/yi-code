@@ -1,7 +1,8 @@
-use super::acp_chat::{ImagePreview, ImagePreviewItem};
+use super::acp_chat::{ImagePreview, ImagePreviewItem, ImageSaveSource, append_save_menu_items};
 use super::markdown_image::PreviewCallback;
 use gpui::{
     component::{
+        menu::{ContextMenuExt, PopupMenuItem},
         text::{
             MarkdownExtensions, MarkdownNode, MarkdownParseContext, TextView, markdown_ast::Node,
         },
@@ -15,6 +16,7 @@ use std::{
     borrow::Cow,
     collections::{HashMap, HashSet, hash_map::DefaultHasher},
     hash::{Hash as _, Hasher as _},
+    path::{Path, PathBuf},
     sync::{
         Arc, LazyLock, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -35,13 +37,17 @@ pub(super) fn register(extensions: MarkdownExtensions) -> MarkdownExtensions {
     extensions
         .block_parser(parse_diagram_block)
         .block_renderer(DIAGRAM_NODE_NAME, |node, window, cx| {
-            render_diagram_block(node, None, window, cx)
+            render_diagram_block(node, None, None, window, cx)
         })
 }
 
-pub(super) fn attach_text_view(view: TextView, on_preview: Option<PreviewCallback>) -> TextView {
+pub(super) fn attach_text_view(
+    view: TextView,
+    base_dir: Option<PathBuf>,
+    on_preview: Option<PreviewCallback>,
+) -> TextView {
     view.markdown_block_renderer(DIAGRAM_NODE_NAME, move |node, window, cx| {
-        render_diagram_block(node, on_preview.clone(), window, cx)
+        render_diagram_block(node, base_dir.as_deref(), on_preview.clone(), window, cx)
     })
 }
 
@@ -121,8 +127,65 @@ struct RenderedDiagram {
     image: Arc<RenderImage>,
     width: f32,
     height: f32,
-    svg: String,
+    svg: Arc<str>,
+    mermaid: String,
+    dark: bool,
     title: (&'static str, &'static str),
+}
+
+/// Renders a standalone Mermaid SVG with an opaque WYSIWYG background (`#0F172A`
+/// in dark mode, `#FFFFFF` in light mode) so exported `.svg` and `.png` files remain
+/// crisp and legible in external viewers regardless of their canvas color.
+pub(super) fn export_mermaid_svg(mermaid: &str, dark: bool) -> Option<String> {
+    std::panic::catch_unwind(|| {
+        let diagram = parse_mermaid(mermaid).ok()?;
+        if !diagram_has_content(&diagram) {
+            return None;
+        }
+        let bg = if dark { "#0F172A" } else { "#FFFFFF" };
+        let mut theme = diagram_theme(dark);
+        theme.bg = Cow::Borrowed(bg);
+        let svg = render_diagram_with(&diagram, &theme).ok()?;
+        Some(inject_svg_background(&svg, bg))
+    })
+    .ok()
+    .flatten()
+}
+
+fn inject_svg_background(svg: &str, bg: &str) -> String {
+    let Some(svg_start) = svg.find("<svg") else {
+        return svg.to_owned();
+    };
+    let Some(rel_end) = svg[svg_start..].find('>') else {
+        return svg.to_owned();
+    };
+    let open_end = svg_start + rel_end + 1;
+    let open_tag = &svg[svg_start..open_end];
+    let rect = if let Some((x, y, w, h)) = parse_svg_viewbox(open_tag) {
+        format!("<rect x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\" fill=\"{bg}\"/>")
+    } else {
+        format!("<rect x=\"0\" y=\"0\" width=\"100%\" height=\"100%\" fill=\"{bg}\"/>")
+    };
+    let mut out = String::with_capacity(svg.len() + rect.len());
+    out.push_str(&svg[..open_end]);
+    out.push_str(&rect);
+    out.push_str(&svg[open_end..]);
+    out
+}
+
+fn parse_svg_viewbox(open_tag: &str) -> Option<(&str, &str, &str, &str)> {
+    let idx = open_tag.find("viewBox=")?;
+    let rest = &open_tag[idx + "viewBox=".len()..];
+    let quote = rest.as_bytes().first().copied()?;
+    if quote != b'"' && quote != b'\'' {
+        return None;
+    }
+    let inner = &rest[1..];
+    let end = inner.find(quote as char)?;
+    let mut parts = inner[..end]
+        .split(|ch: char| ch.is_ascii_whitespace() || ch == ',')
+        .filter(|part| !part.is_empty());
+    Some((parts.next()?, parts.next()?, parts.next()?, parts.next()?))
 }
 
 #[derive(Clone, Hash, PartialEq, Eq)]
@@ -484,7 +547,9 @@ fn render_mermaid_uncached(mermaid: &str, dark: bool) -> Option<Arc<RenderedDiag
             image,
             width,
             height,
-            svg,
+            svg: Arc::from(svg),
+            mermaid: mermaid.to_owned(),
+            dark,
             title,
         }))
     })
@@ -549,6 +614,7 @@ fn render_mermaid_image(mermaid: &str, dark: bool) -> Option<Arc<RenderedDiagram
 
 fn render_diagram_block(
     node: &MarkdownNode,
+    base_dir: Option<&Path>,
     on_preview: Option<PreviewCallback>,
     _: &mut Window,
     cx: &mut App,
@@ -635,8 +701,22 @@ fn render_diagram_block(
                         .aspect_ratio((rendered.width / rendered.height).max(0.01))
                         .object_fit(ObjectFit::Contain),
                 );
+            let save_source = ImageSaveSource::Mermaid {
+                source: rendered.mermaid.clone(),
+                dark: rendered.dark,
+                fallback_svg: rendered.svg.clone(),
+            };
+            let title_str = t(rendered.title.0, rendered.title.1).to_owned();
+            let menu_save_source = save_source.clone();
+            let menu_title = title_str.clone();
+            let menu_dir = base_dir.map(Path::to_path_buf);
+            let menu_preview_cb = on_preview.clone();
+            let menu_rendered = rendered.clone();
+
             if let Some(preview_cb) = on_preview {
                 let preview_rendered = rendered.clone();
+                let preview_save_source = save_source;
+                let preview_title = title_str;
                 card = card
                     .cursor_pointer()
                     .hover(move |s| s.border_color(hover_border))
@@ -655,19 +735,60 @@ fn render_diagram_block(
                             preview_rendered.width.round().max(1.0) as u32,
                             preview_rendered.height.round().max(1.0) as u32,
                         ));
-                        let title = t(preview_rendered.title.0, preview_rendered.title.1);
                         let preview = ImagePreview::new(
                             vec![
-                                ImagePreviewItem::new(image, title, dims)
+                                ImagePreviewItem::new(image, preview_title.clone(), dims)
                                     .with_fit_stage(true)
-                                    .with_drop_on_close(drop_on_close),
+                                    .with_drop_on_close(drop_on_close)
+                                    .with_save_source(preview_save_source.clone()),
                             ],
                             0,
                         );
                         preview_cb(preview, window, cx);
                     });
             }
-            card.into_any_element()
+            card.context_menu(move |mut menu, _, _| {
+                if let Some(preview_cb) = menu_preview_cb.clone() {
+                    let preview_rendered = menu_rendered.clone();
+                    let preview_save = menu_save_source.clone();
+                    let preview_title = menu_title.clone();
+                    menu = menu
+                        .item(
+                            PopupMenuItem::new(t("Enlarge Diagram", "放大查看"))
+                                .icon(gpui::assets::IconName::Maximize)
+                                .on_click(move |_, window, cx| {
+                                    let (image, drop_on_close) =
+                                        render_preview_image(&preview_rendered);
+                                    let dims = Some((
+                                        preview_rendered.width.round().max(1.0) as u32,
+                                        preview_rendered.height.round().max(1.0) as u32,
+                                    ));
+                                    let preview = ImagePreview::new(
+                                        vec![
+                                            ImagePreviewItem::new(
+                                                image,
+                                                preview_title.clone(),
+                                                dims,
+                                            )
+                                            .with_fit_stage(true)
+                                            .with_drop_on_close(drop_on_close)
+                                            .with_save_source(preview_save.clone()),
+                                        ],
+                                        0,
+                                    );
+                                    preview_cb(preview, window, cx);
+                                }),
+                        )
+                        .separator();
+                }
+                append_save_menu_items(
+                    menu,
+                    menu_save_source.clone(),
+                    menu_title.clone(),
+                    menu_dir.clone(),
+                )
+            })
+            .into_any_element()
         }
         Some(CacheEntry::Ready { diagram: None, .. }) => {
             node.as_text().to_owned().into_any_element()

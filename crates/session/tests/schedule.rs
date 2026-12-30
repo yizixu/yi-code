@@ -32,8 +32,10 @@ impl Catalog for Host {
             draft: self.draft,
         })
     }
-    fn bot(&self, id: Uuid) -> Option<(Agent, &str)> {
-        (self.bot == Some(id)).then_some((Agent::CodexChat, "默认指令"))
+    fn bot(&self, id: Uuid, _delegated: bool) -> Result<(Agent, &str)> {
+        (self.bot == Some(id))
+            .then_some((Agent::CodexChat, "默认指令"))
+            .ok_or_else(|| anyhow!("找不到目标 Bot"))
     }
     fn can_use(&self, agent: Agent) -> bool {
         agent == Agent::CodexChat
@@ -43,6 +45,7 @@ impl Catalog for Host {
 fn draft(target: ScheduleTarget) -> ScheduleDraft {
     ScheduleDraft {
         id: None,
+        delegated: false,
         name: "巡检".repeat(40),
         enabled: true,
         trigger: ScheduleTrigger::Interval { every_minutes: 60 },

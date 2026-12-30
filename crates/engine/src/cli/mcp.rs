@@ -1,10 +1,11 @@
 use super::{
     Bot, Command, ConfigOptions, Group, GroupMember, Memory, Provider, ProviderName, Schedule,
-    ScheduleSaveArgs, Session, dispatch,
+    ScheduleSaveArgs, Session, dispatch, fleet,
 };
 use crate::i18n::t;
 use crate::skills;
 use anyhow::{Context, Result, ensure};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rmcp::{
     ErrorData, RoleServer, ServerHandler, ServiceExt,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
@@ -39,6 +40,9 @@ struct Sessions {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Create {
+    skills: Option<Vec<String>>,
+    mcp_servers: Option<Vec<String>>,
+    tools: Option<Vec<String>>,
     workspace: Option<String>,
     agent: ProviderName,
     name: Option<String>,
@@ -232,6 +236,7 @@ struct ScheduleId {
 struct Workbench {
     dir: PathBuf,
     workspace: String,
+    fleet_clients: Arc<fleet::Clients>,
     skills: Arc<Vec<skills::Skill>>,
     tools: ToolRouter<Self>,
 }
@@ -247,10 +252,8 @@ fn response(result: Result<Value>) -> CallToolResult {
 impl Workbench {
     fn new(dir: PathBuf) -> Result<Self> {
         let selected = super::selection(super::SKILLS)?;
-        let mut skills = skills::list(&dir)?;
-        if let Some(names) = selected {
-            skills.retain(|skill| names.contains(&skill.name));
-        }
+        let skills =
+            crate::extensions::Extensions::load(&dir)?.enabled_skills(&dir, selected.as_deref())?;
         let groups = super::selection(super::TOOLS)?;
         let mut tools = Self::tool_router();
         for tool in tools.list_all() {
@@ -273,6 +276,7 @@ impl Workbench {
         Ok(Self {
             dir,
             workspace: std::env::var(super::WORKSPACE_ID).unwrap_or_default(),
+            fleet_clients: Arc::default(),
             skills: Arc::new(skills),
             tools,
         })
@@ -292,6 +296,10 @@ impl Workbench {
 
     async fn session(&self, action: Session) -> CallToolResult {
         response(self.request(Command::Session { action }).await)
+    }
+
+    async fn fleet(&self, action: fleet::Action) -> CallToolResult {
+        response(fleet::execute(&self.dir, action, true, &self.fleet_clients).await)
     }
 
     async fn group(&self, action: Group) -> CallToolResult {
@@ -354,12 +362,12 @@ impl Workbench {
         response(self.request(Command::Schedule { action }).await)
     }
 
-    fn read(&self, name: &str) -> Result<String> {
+    fn read(&self, name: &str) -> Result<skills::Document> {
         ensure!(
             self.skills.iter().any(|skill| skill.name == name),
             t("Enabled skill not found", "找不到已启用的技能")
         );
-        skills::read(&self.dir, name)
+        skills::document(&self.dir, name)
     }
 }
 
@@ -368,6 +376,78 @@ impl Workbench {
     #[tool(description = "List projects, workspace IDs, and provider catalog")]
     async fn yi_catalog(&self) -> CallToolResult {
         response(self.request(Command::Catalog { refresh: false }).await)
+    }
+
+    #[tool(
+        description = "List paired hosts authorized for delegation. Keep the stable host ID for all follow-ups"
+    )]
+    async fn yi_fleet_hosts(&self) -> CallToolResult {
+        self.fleet(fleet::Action::Hosts).await
+    }
+
+    #[tool(description = "Discover workspace IDs and providers on the selected host")]
+    async fn yi_fleet_catalog(&self, Parameters(p): Parameters<fleet::Target>) -> CallToolResult {
+        self.fleet(fleet::Action::Catalog(p)).await
+    }
+
+    #[tool(
+        description = "List active sessions on the selected host, optionally in one remote workspace"
+    )]
+    async fn yi_fleet_sessions(
+        &self,
+        Parameters(p): Parameters<fleet::Sessions>,
+    ) -> CallToolResult {
+        self.fleet(fleet::Action::Sessions(p)).await
+    }
+
+    #[tool(
+        description = "Dispatch text to a new background agent. Use a workspace from yi_fleet_catalog. Keep host_id, session_id and message_id for yi_fleet_wait"
+    )]
+    async fn yi_fleet_create(&self, Parameters(p): Parameters<fleet::Create>) -> CallToolResult {
+        self.fleet(fleet::Action::New(Box::new(p))).await
+    }
+
+    #[tool(
+        description = "Send a follow-up to a remote session by exact session ID. Use the host_id from its receipt"
+    )]
+    async fn yi_fleet_send(&self, Parameters(p): Parameters<fleet::SendMessage>) -> CallToolResult {
+        self.fleet(fleet::Action::Send(p)).await
+    }
+
+    #[tool(description = "List Bots on the selected host")]
+    async fn yi_fleet_bots(&self, Parameters(p): Parameters<fleet::Target>) -> CallToolResult {
+        self.fleet(fleet::Action::Bots(p)).await
+    }
+
+    #[tool(
+        description = "Run a Bot in a workspace on the same host. Use the returned host_id, session_id and message_id with yi_fleet_wait"
+    )]
+    async fn yi_fleet_bot(&self, Parameters(p): Parameters<fleet::RunBot>) -> CallToolResult {
+        self.fleet(fleet::Action::Bot(p)).await
+    }
+
+    #[tool(
+        description = "Read recent messages in a remote session, default 20. Use the receipt's host_id and session_id"
+    )]
+    async fn yi_fleet_read(&self, Parameters(p): Parameters<fleet::Read>) -> CallToolResult {
+        self.fleet(fleet::Action::Read(p)).await
+    }
+
+    #[tool(
+        description = "Check the receipt on the issuing host. Set host to host_id, id to session_id. Timeout in seconds, default 20, 0 checks once"
+    )]
+    async fn yi_fleet_wait(&self, Parameters(p): Parameters<fleet::Wait>) -> CallToolResult {
+        self.fleet(fleet::Action::Wait(p)).await
+    }
+
+    #[tool(
+        description = "Manage scheduled tasks on a host. Use action.operation list, show, run, enable, disable or save. Save starts a fresh agent or Bot in a remote workspace on each run. Pick one cadence using the host's time zone"
+    )]
+    async fn yi_fleet_schedule(
+        &self,
+        Parameters(p): Parameters<fleet::Schedules>,
+    ) -> CallToolResult {
+        self.fleet(fleet::Action::Schedule(p)).await
     }
 
     #[tool(description = "Show caller identity and currently selected window status")]
@@ -428,6 +508,11 @@ impl Workbench {
             permission: None,
             wait: false,
             activate: false,
+            extensions: super::ExtensionArgs {
+                skills: p.skills.map(|names| names.join(",")),
+                mcp_servers: p.mcp_servers.map(|names| names.join(",")),
+                tools: p.tools.map(|names| names.join(",")),
+            },
         })
         .await
     }
@@ -487,13 +572,7 @@ impl Workbench {
     async fn yi_bot_list(&self) -> CallToolResult {
         let result = self.request(Command::Bot { action: Bot::List }).await;
         response(result.map(|mut bots| {
-            if let Some(items) = bots.as_array_mut() {
-                for bot in items {
-                    if let Some(fields) = bot.as_object_mut() {
-                        fields.remove("prompt");
-                    }
-                }
-            }
+            fleet::redact_bot_prompts(&mut bots);
             bots
         }))
     }
@@ -657,12 +736,11 @@ impl Workbench {
         CallToolResult::structured(json!({"items": self.skills.as_ref()}))
     }
 
-    #[tool(description = "Read an enabled SKILL.md by name")]
+    #[tool(
+        description = "Read an enabled SKILL.md and list its local directory and relative resource paths"
+    )]
     fn yi_skill_read(&self, Parameters(p): Parameters<ReadSkill>) -> CallToolResult {
-        response(
-            self.read(&p.name)
-                .map(|content| json!({"name":p.name,"content":content})),
-        )
+        response(self.read(&p.name).map(|document| json!(document)))
     }
 
     #[tool(
@@ -689,6 +767,7 @@ impl Workbench {
             .workspace
             .or_else(|| (p.agent.is_some() || p.bot.is_some()).then(|| self.workspace.clone()));
         self.schedule(Schedule::Save(Box::new(ScheduleSaveArgs {
+            delegated: false,
             id: p.id,
             name: p.name,
             once: p.once,
@@ -737,6 +816,14 @@ impl Workbench {
         })
         .await
     }
+}
+
+fn resource_uri(name: &str, file: &str) -> String {
+    let mut url = url::Url::parse(&format!("skill://{name}")).expect("validated skill name");
+    url.path_segments_mut()
+        .expect("hierarchical URI")
+        .extend(file.split('/'));
+    url.into()
 }
 
 fn manifest(skill: &skills::Skill) -> Skill {
@@ -790,15 +877,20 @@ impl ServerHandler for Workbench {
         _: Option<PaginatedRequestParams>,
         _: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, ErrorData> {
-        let resources = self
-            .skills
-            .iter()
-            .map(|s| {
-                Resource::new(manifest(s).uri, &s.name)
-                    .with_description(&s.description)
-                    .with_mime_type("text/markdown")
-            })
-            .collect();
+        let mut resources = Vec::new();
+        for skill in self.skills.iter() {
+            resources.push(
+                Resource::new(manifest(skill).uri, &skill.name)
+                    .with_description(&skill.description)
+                    .with_mime_type("text/markdown"),
+            );
+            let doc = self
+                .read(&skill.name)
+                .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+            for file in doc.files {
+                resources.push(Resource::new(resource_uri(&skill.name, &file), file));
+            }
+        }
         Ok(ListResourcesResult::with_all_items(resources))
     }
 
@@ -807,15 +899,27 @@ impl ServerHandler for Workbench {
         request: ReadResourceRequestParams,
         _: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, ErrorData> {
-        let skill = self
-            .skills
-            .iter()
-            .find(|s| manifest(s).uri == request.uri)
-            .ok_or_else(|| ErrorData::resource_not_found(request.uri.clone(), None))?;
-        let text = self
-            .read(&skill.name)
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-        let content = ResourceContents::text(text, request.uri).with_mime_type("text/markdown");
+        let missing = || ErrorData::resource_not_found(request.uri.clone(), None);
+        let (name, _) = request
+            .uri
+            .strip_prefix("skill://")
+            .and_then(|uri| uri.split_once('/'))
+            .ok_or_else(missing)?;
+        let doc = self.read(name).map_err(|_| missing())?;
+        let content = if request.uri == format!("skill://{name}/SKILL.md") {
+            ResourceContents::text(doc.content, request.uri).with_mime_type("text/markdown")
+        } else {
+            let file = doc
+                .files
+                .iter()
+                .find(|file| resource_uri(name, file) == request.uri)
+                .ok_or_else(missing)?;
+            let bytes = skills::read_resource(&self.dir, name, file).map_err(|_| missing())?;
+            match String::from_utf8(bytes) {
+                Ok(text) => ResourceContents::text(text, request.uri),
+                Err(err) => ResourceContents::blob(STANDARD.encode(err.as_bytes()), request.uri),
+            }
+        };
         Ok(ReadResourceResult::new(vec![content]).into())
     }
 }

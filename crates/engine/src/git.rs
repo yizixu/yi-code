@@ -3,6 +3,7 @@ use crate::{
     i18n::t,
 };
 use anyhow::{Context, Result, ensure};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
@@ -10,6 +11,9 @@ use std::io::ErrorKind;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{LazyLock, Mutex, mpsc};
+use std::time::{Duration, Instant};
+use url::{Host, Url};
 #[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
@@ -45,6 +49,161 @@ pub fn root(dir: &Path) -> Result<PathBuf> {
     Ok(PathBuf::from(
         path.replace('/', std::path::MAIN_SEPARATOR_STR),
     ))
+}
+
+const PROJECT_KEY_TTL: Duration = Duration::from_secs(60);
+
+struct CachedProjectKey {
+    key: Option<String>,
+    // None 表示这个路径已经有一次后台探测在排队或运行。
+    refresh_after: Option<Instant>,
+}
+
+struct ProjectKeyProbe {
+    dir: PathBuf,
+    done: Option<mpsc::Sender<()>>,
+}
+
+static PROJECT_KEYS: LazyLock<Mutex<HashMap<PathBuf, CachedProjectKey>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static PROJECT_KEY_PROBES: LazyLock<Option<mpsc::Sender<ProjectKeyProbe>>> = LazyLock::new(|| {
+    let (send, receive) = mpsc::channel::<ProjectKeyProbe>();
+    std::thread::Builder::new()
+        .name("git-project-keys".into())
+        .spawn(move || {
+            for ProjectKeyProbe { dir, done } in receive {
+                let key = read_project_key(&dir);
+                PROJECT_KEYS.lock().unwrap().insert(
+                    dir,
+                    CachedProjectKey {
+                        key,
+                        refresh_after: Some(Instant::now() + PROJECT_KEY_TTL),
+                    },
+                );
+                if let Some(done) = done {
+                    let _ = done.send(());
+                }
+            }
+        })
+        .ok()?;
+    Some(send)
+});
+
+pub(crate) fn project_key(dir: &Path) -> Option<String> {
+    let now = Instant::now();
+    let mut keys = PROJECT_KEYS.lock().unwrap();
+    let entry = keys.entry(dir.to_owned()).or_insert(CachedProjectKey {
+        key: None,
+        refresh_after: Some(now),
+    });
+    if entry.refresh_after.is_some_and(|at| at <= now) {
+        let queued = PROJECT_KEY_PROBES.as_ref().is_some_and(|send| {
+            send.send(ProjectKeyProbe {
+                dir: dir.to_owned(),
+                done: None,
+            })
+            .is_ok()
+        });
+        entry.refresh_after = (!queued).then_some(now + PROJECT_KEY_TTL);
+    }
+    entry.key.clone()
+}
+
+// 添加项目已在宿主命令线程执行，等待探测可让添加回执直接带上项目键。
+pub(crate) fn prime_project_key(dir: &Path) {
+    if let Some(send) = PROJECT_KEY_PROBES.as_ref() {
+        let (done, completion) = mpsc::channel();
+        if send
+            .send(ProjectKeyProbe {
+                dir: dir.to_owned(),
+                done: Some(done),
+            })
+            .is_ok()
+        {
+            let _ = completion.recv();
+        }
+    }
+}
+
+fn read_project_key(dir: &Path) -> Option<String> {
+    // 只识别项目自身的仓库，普通目录不能继承外层仓库的 origin。
+    if !dir.join(".git").exists() {
+        return None;
+    }
+    let mut cmd = git(dir).ok()?;
+    let bytes = run(
+        cmd.args([
+            "config",
+            "--local",
+            "--null",
+            "--get-all",
+            "remote.origin.url",
+        ]),
+        None,
+        &[0],
+    )
+    .ok()?;
+    let origin = bytes.split(|&byte| byte == 0).next()?;
+    remote_project_key(std::str::from_utf8(origin).ok()?)
+}
+
+fn remote_project_key(origin: &str) -> Option<String> {
+    let origin = origin.trim();
+    if origin.contains('\\') || origin.chars().any(char::is_control) {
+        return None;
+    }
+    let url = if origin.contains("://") {
+        Url::parse(origin).ok()?
+    } else {
+        // Git 也接受 [user@]host:path，包括带方括号的 IPv6 地址。
+        let (authority, path) = origin
+            .split_once("]:")
+            .filter(|(prefix, _)| prefix.contains('['))
+            .map(|(prefix, path)| (&origin[..=prefix.len()], path))
+            .or_else(|| origin.split_once(':'))?;
+        if authority.contains(['/', '?', '#'])
+            || (authority.len() == 1 && authority.as_bytes()[0].is_ascii_alphabetic())
+            || path.starts_with(':')
+        {
+            return None;
+        }
+        Url::parse(&format!(
+            "ssh://{authority}/{}",
+            path.trim_start_matches('/')
+        ))
+        .ok()?
+    };
+    let default_port = match url.scheme() {
+        "http" => 80,
+        "https" => 443,
+        "ssh" => 22,
+        "git" => 9418,
+        _ => return None,
+    };
+    let host = Host::parse(url.host_str()?.trim_end_matches('.')).ok()?;
+    match &host {
+        Host::Domain(name) if name == "localhost" || name.ends_with(".localhost") => return None,
+        Host::Ipv4(ip) if ip.is_loopback() || ip.is_unspecified() => return None,
+        Host::Ipv6(ip) if ip.is_loopback() || ip.is_unspecified() => return None,
+        _ => {}
+    }
+    let path = url.path().trim_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    if path.is_empty() {
+        return None;
+    }
+    let path = if matches!(&host, Host::Domain(name) if name == "github.com") {
+        path.to_ascii_lowercase().into()
+    } else {
+        std::borrow::Cow::Borrowed(path)
+    };
+    let port = url
+        .port()
+        .filter(|&port| port != default_port)
+        .map_or_else(String::new, |port| format!(":{port}"));
+    // 只散列仓库地址中的主机、非默认端口和路径。URL 的认证、查询和片段不参与。
+    let identity = format!("{host}{port}/{path}");
+    Some(format!("git-{:x}", Sha256::digest(identity.as_bytes())))
 }
 
 pub fn branch(dir: &Path) -> Result<String> {
@@ -1467,6 +1626,93 @@ pub fn check_worktree(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_key_normalizes_remote_identity_and_ignores_credentials() {
+        let key = remote_project_key("https://github.com/acme/demo").unwrap();
+        assert_eq!(key.len(), 68);
+        assert!(key[4..].bytes().all(|byte| byte.is_ascii_hexdigit()));
+        for origin in [
+            "https://fake-user:fake-token@GITHUB.COM.:443/Acme/Demo.git/?token=fake#fragment",
+            "ssh://other-user@github.com:22/acme/demo.git",
+            "git@GitHub.COM:acme/demo.git",
+            "github.com:acme/demo.git?token=fake#fragment",
+        ] {
+            assert_eq!(remote_project_key(origin).as_deref(), Some(key.as_str()));
+        }
+        for origin in [
+            "https://code.example.invalid/acme/demo.git",
+            "https://github.com:8443/acme/demo.git",
+            "https://github.com/other/demo.git",
+        ] {
+            assert!(remote_project_key(origin).is_some_and(|other| other != key));
+        }
+        assert_ne!(
+            remote_project_key("https://code.example.invalid/acme/Demo.git"),
+            remote_project_key("https://code.example.invalid/acme/demo.git")
+        );
+        for origin in [
+            "",
+            "../demo.git",
+            "C:/code/demo.git",
+            "file://server.example.invalid/repo.git",
+            "ext::git-upload-pack /demo.git",
+            "ssh://localhost/acme/demo.git",
+            "https://github.com/?token=fake",
+        ] {
+            assert_eq!(remote_project_key(origin), None);
+        }
+    }
+
+    #[test]
+    fn catalog_uses_origin_for_project_and_workspace_keys() -> Result<()> {
+        use crate::{
+            session_commands,
+            store::{Checkout, Store},
+        };
+
+        let root = tempfile::tempdir()?;
+        let mut store = Store::open(root.path().join("data"))?;
+        let mut project_keys = Vec::new();
+        for (checkout, origin) in [
+            (
+                "first/demo",
+                Some("https://code.example.invalid/team/demo.git"),
+            ),
+            ("other/checkout", Some("git@code.example.invalid:team/demo")),
+            (
+                "third/demo",
+                Some("https://code.example.invalid/other/demo"),
+            ),
+            ("fourth/demo", None),
+        ] {
+            let dir = root.path().join(checkout);
+            fs::create_dir_all(&dir)?;
+            read(&dir, ["init", "-q"])?;
+            if let Some(origin) = origin {
+                read(&dir, ["config", "--local", "remote.origin.url", origin])?;
+            }
+            store.add_with_name(&dir, None)?;
+            let project = store.library.selected.unwrap();
+            store.create_workspace(project, "测试".into(), Checkout::Project)?;
+            project_keys.push(
+                session_commands::project_value(&store.library.projects[project])["project_key"]
+                    .clone(),
+            );
+        }
+        assert!(project_keys[0].is_string());
+        assert_eq!(project_keys[0], project_keys[1]);
+        assert_ne!(project_keys[0], project_keys[2]);
+        assert!(project_keys[3].is_null());
+        let value = session_commands::catalog(&store.library, false);
+        let workspaces = value["workspaces"].as_array().unwrap();
+        assert_eq!(workspaces.len(), 5);
+        assert!(workspaces[0].get("project_key").unwrap().is_null());
+        for (workspace, key) in workspaces[1..].iter().zip(project_keys) {
+            assert_eq!(workspace.get("project_key"), Some(&key));
+        }
+        Ok(())
+    }
 
     fn init_repo(dir: &Path, format: &str) -> Result<()> {
         read(dir, ["init", "-q", "-b", "main", format])?;

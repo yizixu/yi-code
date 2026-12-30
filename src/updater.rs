@@ -146,6 +146,25 @@ pub fn acknowledge_update_startup() -> Result<()> {
     Ok(())
 }
 
+// Cargo 会逐个发布 exe，整次构建成功后才写出所选目标的 .d 文件。
+fn check_cargo_pair(dir: &Path) -> Result<()> {
+    if !dir.join(".cargo-artifact-lock").try_exists()? {
+        return Ok(());
+    }
+    let modified = |name: &str| fs::metadata(dir.join(name))?.modified();
+    let newest_exe = modified("yi-code.exe")?.max(modified("yi.exe")?);
+    ensure!(
+        ["yi-code.d", "yi.d"]
+            .iter()
+            .all(|name| modified(name).is_ok_and(|time| time >= newest_exe)),
+        t(
+            "Wait for cargo build --bins to finish building both yi-code.exe and yi.exe",
+            "请等待 cargo build --bins 完整构建 yi-code.exe 和 yi.exe 后再更新",
+        )
+    );
+    Ok(())
+}
+
 /// Cheap metadata fingerprint for a local update directory (no file hashing).
 /// Returns `None` when the directory does not exist or contains no recognizable update artifact.
 pub fn local_dir_fingerprint(dir: &Path) -> Option<String> {
@@ -182,6 +201,7 @@ pub fn local_dir_fingerprint(dir: &Path) -> Option<String> {
             }
         }
     } else if let Some(exe) = stat(&dir.join("yi-code.exe")) {
+        check_cargo_pair(dir).ok()?;
         parts.push(exe);
         parts.extend(stat(&dir.join("yi.exe")));
     } else if let Ok(Some(zip)) = find_newest_local_zip(dir) {
@@ -323,7 +343,9 @@ fn check_local_dir(dir: &Path, current: &str, current_exe: &Path) -> Result<Upda
         let sha256 = sha256_file(&exe)?;
         info.latest_version = tf!("Local build ({})", "本地构建 ({})", &sha256[..8]);
         info.published_at = format_file_mtime(&exe);
-        local_binary_artifact(exe, dir.join("yi.exe"), sha256)?
+        let artifact = local_binary_artifact(exe, dir.join("yi.exe"), sha256)?;
+        check_cargo_pair(&dir)?;
+        artifact
     } else if let Some(zip) = find_newest_local_zip(&dir)? {
         let sha256 = sha256_file(&zip)?;
         info.latest_version = zip
@@ -1095,6 +1117,29 @@ mod tests {
             Ordering::Greater
         );
         assert_eq!(compare_versions("v0.1.0", "0.1.0+build.5"), Ordering::Equal);
+    }
+
+    #[test]
+    fn cargo_update_waits_for_both_binary_targets() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path();
+        let current = dir.join("installed/yi-code.exe");
+        fs::write(dir.join(".cargo-artifact-lock"), b"")?;
+        fs::write(dir.join("yi-code.exe"), b"old desktop")?;
+        fs::write(dir.join("yi.exe"), b"new engine")?;
+        let desktop_dep = File::create(dir.join("yi-code.d"))?;
+        desktop_dep.set_modified(std::time::UNIX_EPOCH)?;
+        fs::write(dir.join("yi.d"), b"")?;
+
+        assert!(local_dir_fingerprint(dir).is_none());
+        assert!(check_local_dir(dir, "0.1.0", &current).is_err());
+
+        fs::write(dir.join("yi-code.exe"), b"new desktop")?;
+        fs::write(dir.join("yi-code.d"), b"desktop dependencies")?;
+        fs::write(dir.join("yi.d"), b"engine dependencies")?;
+        assert!(local_dir_fingerprint(dir).is_some());
+        assert!(check_local_dir(dir, "0.1.0", &current)?.has_update);
+        Ok(())
     }
 
     #[test]

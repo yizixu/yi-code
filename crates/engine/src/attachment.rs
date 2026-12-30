@@ -3,8 +3,9 @@ use anyhow::{Context as _, Result, anyhow, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use image::{DynamicImage, ImageFormat, ImageReader, Limits, imageops::FilterType};
 use std::{
+    ffi::OsStr,
     fs::File,
-    io::{self, BufReader, Cursor, Read, Write},
+    io::{self, BufReader, Cursor, Seek, Write},
     path::{Path, PathBuf},
 };
 use tempfile::TempDir;
@@ -24,13 +25,7 @@ pub(crate) fn stage_paths(
     let mut attachments = Attachments::default();
     let mut staged = Vec::new();
     for path in paths {
-        match prepare_path(path, directory)? {
-            PreparedAttachment::Image(image, _) => attachments.images.push(image),
-            PreparedAttachment::File(file, dir) => {
-                attachments.files.push(file);
-                staged.push(dir);
-            }
-        }
+        prepare_path(path, directory)?.stage(&mut attachments, &mut staged);
     }
     Ok((attachments, staged))
 }
@@ -53,17 +48,31 @@ pub enum PreparedAttachment {
     File(FileAttachment, TempDir),
 }
 
-pub fn prepare_path(path: &Path, directory: &Path) -> Result<PreparedAttachment> {
-    prepare_file(path, directory).with_context(|| {
-        let name = path
-            .file_name()
-            .unwrap_or(path.as_os_str())
-            .to_string_lossy();
-        crate::tf!("Failed to add \"{name}\"", "无法添加「{name}」")
-    })
+impl PreparedAttachment {
+    pub(crate) fn stage(self, attachments: &mut Attachments, staged: &mut Vec<TempDir>) {
+        match self {
+            Self::Image(image, _) => attachments.images.push(image),
+            Self::File(file, dir) => {
+                attachments.files.push(file);
+                staged.push(dir);
+            }
+        }
+    }
 }
 
-fn prepare_file(path: &Path, directory: &Path) -> Result<PreparedAttachment> {
+pub fn prepare_path(path: &Path, directory: &Path) -> Result<PreparedAttachment> {
+    open_file(path)
+        .and_then(|(filename, file, _)| prepare_file(filename, BufReader::new(file), directory))
+        .with_context(|| {
+            let name = path
+                .file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy();
+            crate::tf!("Failed to add \"{name}\"", "无法添加「{name}」")
+        })
+}
+
+pub(crate) fn open_file(path: &Path) -> Result<(&OsStr, File, u64)> {
     ensure!(
         path.is_file(),
         "{}",
@@ -72,27 +81,43 @@ fn prepare_file(path: &Path, directory: &Path) -> Result<PreparedAttachment> {
     let filename = path
         .file_name()
         .context(t("Failed to get file name", "无法获得文件名"))?;
-    let name = filename.to_string_lossy().into_owned();
     let file = File::open(path)?;
+    let size = file.metadata()?.len();
     ensure!(
-        file.metadata()?.len() <= MAX_FILE_BYTES,
+        size <= MAX_FILE_BYTES,
         "{}",
         t("File exceeds 20 MiB", "文件超过 20 MiB")
     );
 
-    let reader = BufReader::new(file);
-    if let Some(format) = ImageFormat::from_path(path).ok().filter(|format| {
-        matches!(
-            format,
-            ImageFormat::Png
-                | ImageFormat::Jpeg
-                | ImageFormat::WebP
-                | ImageFormat::Gif
-                | ImageFormat::Bmp
-                | ImageFormat::Tiff
-                | ImageFormat::Ico
-        )
-    }) {
+    Ok((filename, file, size))
+}
+
+pub(crate) fn prepare_file(
+    filename: &OsStr,
+    reader: impl io::BufRead + Seek,
+    directory: &Path,
+) -> Result<PreparedAttachment> {
+    ensure!(
+        Path::new(filename).file_name() == Some(filename)
+            && (!cfg!(windows) || !filename.as_encoded_bytes().contains(&b':')),
+        t("Invalid attachment file name", "附件文件名无效")
+    );
+    let name = filename.to_string_lossy().into_owned();
+    if let Some(format) = ImageFormat::from_path(Path::new(filename))
+        .ok()
+        .filter(|format| {
+            matches!(
+                format,
+                ImageFormat::Png
+                    | ImageFormat::Jpeg
+                    | ImageFormat::WebP
+                    | ImageFormat::Gif
+                    | ImageFormat::Bmp
+                    | ImageFormat::Tiff
+                    | ImageFormat::Ico
+            )
+        })
+    {
         return prepare_image(name, decode(reader, format)?);
     }
 

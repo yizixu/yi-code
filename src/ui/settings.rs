@@ -20,9 +20,10 @@ use std::{collections::BTreeMap, io::Write, path::Path};
 
 #[cfg(windows)]
 mod antigravity_accounts;
-mod mobile;
+mod extensions;
 mod pi_relays;
 mod providers;
+mod sync;
 mod updates;
 #[cfg(windows)]
 use antigravity_accounts::AntigravityAccountsState;
@@ -37,7 +38,9 @@ enum Page {
     Appearance,
     Notifications,
     Providers,
-    Mobile,
+    Skills,
+    Mcp,
+    Sync,
     Shortcuts,
     About,
 }
@@ -238,6 +241,9 @@ pub(super) struct Settings {
     #[cfg(windows)]
     antigravity_accounts: AntigravityAccountsState,
     pi_relays: PiRelaysState,
+    extensions: extensions::ExtensionSettings,
+    skill_search: Entity<InputState>,
+    sync: sync::SyncState,
     updates: UpdateState,
     pub(super) codex_models_probing: bool,
     detected_shells: Vec<DetectedShell>,
@@ -337,6 +343,14 @@ impl Settings {
         appearance.apply(w, cx);
         let updates = UpdateState::new(updates, w, cx);
         let provider_terminal = ProviderTerminalPane::new(w, cx);
+        let skill_search =
+            cx.new(|cx| InputState::new(w, cx).placeholder(t("Search skills", "搜索技能")));
+        cx.subscribe(&skill_search, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
         #[cfg(windows)]
         let antigravity_accounts = AntigravityAccountsState::load_from(dir);
         Self {
@@ -353,6 +367,9 @@ impl Settings {
             #[cfg(windows)]
             antigravity_accounts,
             pi_relays: PiRelaysState::default(),
+            extensions: Default::default(),
+            skill_search,
+            sync: sync::SyncState::new(w, cx),
             updates,
             codex_models_probing: false,
             detected_shells: Vec::new(),
@@ -579,6 +596,9 @@ impl Workspace {
     }
 
     fn refresh_localized_inputs(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.settings.skill_search.update(cx, |input, cx| {
+            input.set_placeholder(t("Search skills", "搜索技能"), w, cx);
+        });
         self.chats.search_input.update(cx, |input, cx| {
             input.set_placeholder(
                 t("Search messages in current session…", "搜索当前会话消息…"),
@@ -810,14 +830,27 @@ impl Workspace {
             self.settings.page = page;
         }
         self.settings.previous_focus = w.focused(cx);
+        self.browser.open_overlays.clear();
         self.settings.open = true;
         self.settings.focus.focus(w, cx);
         if self.settings.page == Page::Providers {
             self.on_enter_providers_page(cx);
+        } else if matches!(self.settings.page, Page::Skills | Page::Mcp) {
+            self.reload_extensions();
+        } else if self.settings.page == Page::Sync {
+            self.reload_sync_relay(w, cx);
         } else if self.settings.page == Page::General && !self.settings.shells_scanned {
             self.scan_terminal_shells(cx);
         }
         cx.notify();
+    }
+
+    pub(super) fn open_skills_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings(Some(Page::Skills), w, cx);
+    }
+
+    pub(super) fn open_mcp_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings(Some(Page::Mcp), w, cx);
     }
 
     pub(super) fn open_settings_dialog(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -847,6 +880,7 @@ impl Workspace {
 
     pub(super) fn close_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.close_provider_terminal(true, None, cx);
+        self.browser.open_overlays.clear();
         self.settings.open = false;
         self.settings
             .previous_focus
@@ -862,6 +896,34 @@ impl Workspace {
         let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
         let toast_progress =
             self.toast_animation_progress("settings-notice-toast-spring", window, cx);
+        let page = self.settings.page;
+        let options = match page {
+            Page::General => self.general_options(cx),
+            Page::Appearance => self.appearance_options(cx),
+            Page::Notifications => self.notification_options(cx),
+            Page::Providers => self.provider_options(window, cx),
+            Page::Skills | Page::Mcp => self.extension_options(cx),
+            Page::Sync => self.sync_page(window, cx),
+            Page::Shortcuts => self.shortcuts_options(cx),
+            Page::About => self.about(cx),
+        };
+        let content = if matches!(page, Page::Skills | Page::Mcp) {
+            col()
+                .flex_1()
+                .min_h_0()
+                .p_6()
+                .child(options)
+                .into_any_element()
+        } else {
+            scroll_edges::VerticalScroll::new(
+                col()
+                    .id(("settings-content", page as usize))
+                    .p_6()
+                    .child(options),
+            )
+            .flex_1()
+            .into_any_element()
+        };
         col()
             .size_full()
             .bg(self.settings.appearance.window_backdrop(cx))
@@ -921,7 +983,13 @@ impl Workspace {
                                     IconName::Bell,
                                 ),
                                 (Page::Providers, t("Providers", "供应商"), IconName::Cable),
-                                (Page::Mobile, t("Mobile", "移动端"), IconName::Smartphone),
+                                (Page::Skills, t("Skills", "技能"), IconName::BookOpen),
+                                (Page::Mcp, t("MCP Servers", "MCP 服务"), IconName::Wrench),
+                                (
+                                    Page::Sync,
+                                    t("Multi-device sync", "多机同步"),
+                                    IconName::Monitor,
+                                ),
                                 (
                                     Page::Shortcuts,
                                     t("Shortcuts", "快捷键"),
@@ -977,7 +1045,7 @@ impl Workspace {
                                                 },
                                             ),
                                     )
-                                    .on_click(cx.listener(move |s, _, _, cx| {
+                                    .on_click(cx.listener(move |s, _, w, cx| {
                                         if s.settings.page == page {
                                             return;
                                         }
@@ -987,6 +1055,10 @@ impl Workspace {
                                         s.settings.page = page;
                                         if page == Page::Providers {
                                             s.on_enter_providers_page(cx);
+                                        } else if matches!(page, Page::Skills | Page::Mcp) {
+                                            s.reload_extensions();
+                                        } else if page == Page::Sync {
+                                            s.reload_sync_relay(w, cx);
                                         } else if page == Page::General
                                             && !s.settings.shells_scanned
                                         {
@@ -1007,23 +1079,7 @@ impl Workspace {
                             window,
                             cx,
                         )
-                        .child(
-                            scroll_edges::VerticalScroll::new(
-                                col()
-                                    .id(("settings-content", self.settings.page as usize))
-                                    .p_6()
-                                    .child(match self.settings.page {
-                                        Page::General => self.general_options(cx),
-                                        Page::Appearance => self.appearance_options(cx),
-                                        Page::Notifications => self.notification_options(cx),
-                                        Page::Providers => self.provider_options(window, cx),
-                                        Page::Mobile => mobile::page(window, cx),
-                                        Page::Shortcuts => self.shortcuts_options(cx),
-                                        Page::About => self.about(cx),
-                                    }),
-                            )
-                            .flex_1(),
-                        )
+                        .child(content)
                         .children(self.notification_toast(
                             &surfaces,
                             notices::ToastPlacement::BottomRightPane,

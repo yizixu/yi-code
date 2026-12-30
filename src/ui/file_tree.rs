@@ -647,7 +647,7 @@ impl FileTree {
             .min_w_0()
             .flex_shrink_0()
             .gap_1p5()
-            .px_3()
+            .px(px(8.))
             .border_b_1()
             .border_color(surfaces.line)
             .on_children_prepainted(cx.processor(move |tree, _, window, cx| {

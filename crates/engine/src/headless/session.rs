@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     session_config::{Config, DefaultConfigStep, default_steps},
     session_messages::{RawMessage, format_recent_messages},
-    session_settings::ChatDefaults,
+    session_settings::{ChatDefaults, ProviderPreferences},
     store::{Bot, PermissionMode},
 };
 use agent_client_protocol::v1::schema::{
@@ -73,6 +73,7 @@ pub(super) fn watch_snapshot(
     library: &crate::store::Library,
     chats: &std::collections::HashMap<String, Chat>,
     queues: &MessageQueues,
+    providers: ProviderPreferences,
 ) -> Result<Value> {
     commands::watch_snapshot(
         topic,
@@ -83,17 +84,23 @@ pub(super) fn watch_snapshot(
             value["updated_at"] = json!(chat.and_then(|c| c.updated_at));
             Ok(value)
         },
-        |workspace, archived| {
-            commands::list_snapshot(library, workspace, archived, |task| {
-                let chat = chats.get(&task.slug);
-                let count = queues.get(&task.slug).map_or(0, |q| q.len());
-                (
-                    status(task, chat, count > 0),
-                    count,
-                    chat.and_then(|c| c.updated_at),
-                    chat.and_then(|c| c.turn.last_error.as_deref()),
-                )
-            })
+        |scope| {
+            commands::list_snapshot(
+                library,
+                scope,
+                |agent| providers.enabled(agent),
+                |task| {
+                    let chat = chats.get(&task.slug);
+                    let queue_count = queues.get(&task.slug).map_or(0, |q| q.len());
+                    commands::ListState {
+                        status: status(task, chat, queue_count > 0),
+                        queue_count,
+                        updated_at: chat.and_then(|c| c.updated_at),
+                        error: chat.and_then(|c| c.turn.last_error.as_deref()),
+                        unread: chat.is_some_and(|c| c.unread),
+                    }
+                },
+            )
         },
     )
 }
@@ -645,5 +652,72 @@ impl Chat {
             };
             return Ok(true);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_client_protocol::v1::schema::ContentChunk;
+    use yi_session::watch::Subscriptions;
+
+    #[test]
+    fn watch_list_all_tracks_queue_and_unread_but_ignores_streamed_text() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let mut store = Store::open(data.path().to_owned())?;
+        store.new_session(0, 0, crate::agent::Agent::CodexChat)?;
+        let mut queues = store.open_message_queues()?;
+        let task = store.library.session().unwrap();
+        let slug = task.slug.clone();
+        let chat = Chat::new(
+            Session::new(Phase::Prompting),
+            task,
+            &ChatDefaults::default(),
+            None,
+            false,
+        );
+        let mut chats = HashMap::from([(slug.clone(), chat)]);
+        let mut watches = Subscriptions::default();
+        let providers = ProviderPreferences::default();
+        let (tx, rx) = async_channel::bounded(1);
+        let initial = commands::subscribe(
+            &mut watches,
+            Some(tx),
+            cli::Session::WatchList {
+                workspace: None,
+                archived: false,
+                all: true,
+            },
+            &store.library,
+            |_| None,
+            |topic| watch_snapshot(topic, &store.library, &chats, &queues, providers),
+        )?;
+        assert!(initial["revision"].is_string());
+        let chat = chats.get_mut(&slug).unwrap();
+        let chunk = SessionUpdate::AgentMessageChunk(ContentChunk::new("回复片段".into()));
+        chat.deliver(
+            &slug,
+            Event::Update(Box::new(chunk)).into(),
+            &mut store,
+            &mut queues,
+        )?;
+        assert_eq!(chat.turn.reply_text(), "回复片段");
+        let mut publish = |chats: &HashMap<String, Chat>, queues: &MessageQueues| {
+            watches.publish(|topic| {
+                watch_snapshot(topic, &store.library, chats, queues, providers).ok()
+            });
+        };
+        publish(&chats, &queues);
+        assert!(rx.is_empty());
+        chats.get_mut(&slug).unwrap().unread = true;
+        publish(&chats, &queues);
+        assert_ne!(*rx.try_recv()?, initial);
+        queues.dispatch(&slug, "待处理".into(), Default::default(), None)?;
+        publish(&chats, &queues);
+        assert!(rx.try_recv().is_ok());
+        chats.get_mut(&slug).unwrap().core.phase = Phase::Idle;
+        publish(&chats, &queues);
+        assert!(rx.try_recv().is_ok());
+        Ok(())
     }
 }

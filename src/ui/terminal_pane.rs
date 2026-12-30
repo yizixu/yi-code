@@ -3,7 +3,10 @@ use crate::{
     shells::{DetectedShell, TerminalShell},
     terminal::TerminalTheme,
 };
-use gpui::{assets::IconName as Asset, component::scroll::ScrollableMask};
+use gpui::{
+    assets::IconName as Asset,
+    component::scroll::{ScrollableMask, Scrollbar, ScrollbarHandle},
+};
 use state_store::{SavedTerminalGroup, SavedTerminalTab};
 use std::{
     cell::{Cell, RefCell},
@@ -454,10 +457,299 @@ struct TerminalTabReveal {
     epoch: u64,
 }
 
+const TERMINAL_SCROLLBAR_PENDING_TIMEOUT: Duration = Duration::from_millis(150);
+
+#[derive(Default)]
+struct TerminalScrollbarState {
+    viewport_bounds: Bounds<Pixels>,
+    scroll: crate::terminal::ScrollState,
+    channel: Option<Channel>,
+    dragging: bool,
+    optimistic_offset_y: Option<Pixels>,
+    pending_target_row: Option<u64>,
+    pending_since: Option<Instant>,
+    last_sent_row: Option<u64>,
+}
+
+impl TerminalScrollbarState {
+    fn clear_optimistic(&mut self) {
+        self.optimistic_offset_y = None;
+        self.pending_target_row = None;
+        self.pending_since = None;
+        self.last_sent_row = None;
+    }
+
+    fn max_rows(&self) -> u64 {
+        self.scroll.total.saturating_sub(self.scroll.len)
+    }
+
+    fn extent_f64(&self) -> f64 {
+        let viewport_h = f32::from(self.viewport_bounds.size.height) as f64;
+        if viewport_h <= 0.0 || !self.scroll.has_scrollback() {
+            return 0.0;
+        }
+        viewport_h * (self.max_rows() as f64 / self.scroll.len as f64)
+    }
+
+    fn offset_y_for_row(&self, row: u64) -> Pixels {
+        let extent = self.extent_f64();
+        let max_rows = self.max_rows();
+        if extent <= 0.0 || max_rows == 0 {
+            return px(0.);
+        }
+        let progress = (row.min(max_rows) as f64 / max_rows as f64).clamp(0.0, 1.0);
+        px(-(progress * extent) as f32)
+    }
+
+    fn row_for_offset_y(&self, offset_y: Pixels) -> u64 {
+        let extent = self.extent_f64();
+        let max_rows = self.max_rows();
+        if extent <= 0.0 || max_rows == 0 {
+            return 0;
+        }
+        let progress = ((-f32::from(offset_y)) as f64 / extent).clamp(0.0, 1.0);
+        (progress * max_rows as f64)
+            .round()
+            .clamp(0.0, max_rows as f64) as u64
+    }
+}
+
+#[derive(Clone, Default)]
+pub(in crate::ui) struct TerminalScrollbarHandle(Rc<RefCell<TerminalScrollbarState>>);
+
+impl TerminalScrollbarHandle {
+    pub(in crate::ui) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(in crate::ui) fn reset(&self) {
+        let mut state = self.0.borrow_mut();
+        state.scroll = crate::terminal::ScrollState::default();
+        state.channel = None;
+        state.dragging = false;
+        state.clear_optimistic();
+    }
+
+    fn clear_optimistic(&self) {
+        let mut state = self.0.borrow_mut();
+        if !state.dragging {
+            state.clear_optimistic();
+        }
+    }
+
+    fn sync(&self, scroll: crate::terminal::ScrollState, channel: Option<Channel>) {
+        let mut state = self.0.borrow_mut();
+        let same_session = match (&state.channel, &channel) {
+            (Some(a), Some(b)) => a.same_session(b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same_session {
+            state.dragging = false;
+            state.clear_optimistic();
+        }
+        state.channel = channel;
+        state.scroll = scroll;
+
+        if !scroll.has_scrollback() || state.channel.is_none() {
+            state.dragging = false;
+            state.clear_optimistic();
+            return;
+        }
+
+        if state.dragging {
+            let max_extent = px(state.extent_f64() as f32);
+            if let Some(y) = state.optimistic_offset_y.as_mut() {
+                *y = (*y).clamp(-max_extent, px(0.));
+            }
+            return;
+        }
+
+        if let Some(target_row) = state.pending_target_row {
+            let clamped_target = target_row.min(state.max_rows());
+            let timed_out = state
+                .pending_since
+                .is_some_and(|at| at.elapsed() >= TERMINAL_SCROLLBAR_PENDING_TIMEOUT);
+            if scroll.offset == clamped_target || timed_out {
+                state.clear_optimistic();
+            }
+        }
+    }
+
+    fn set_viewport_bounds(&self, bounds: Bounds<Pixels>) {
+        let mut state = self.0.borrow_mut();
+        let prev_h = f32::from(state.viewport_bounds.size.height) as f64;
+        let next_h = f32::from(bounds.size.height) as f64;
+        state.viewport_bounds = bounds;
+        let max_extent = px(state.extent_f64() as f32);
+        if let Some(y) = state.optimistic_offset_y.as_mut() {
+            if prev_h > 0.0 && next_h > 0.0 && (next_h - prev_h).abs() > 0.01 {
+                *y = px(((f32::from(*y) as f64) * (next_h / prev_h)) as f32);
+            }
+            *y = (*y).clamp(-max_extent, px(0.));
+        }
+    }
+}
+
+impl ScrollbarHandle for TerminalScrollbarHandle {
+    fn viewport_bounds(&self) -> Bounds<Pixels> {
+        self.0.borrow().viewport_bounds
+    }
+
+    fn offset(&self) -> Point<Pixels> {
+        let state = self.0.borrow();
+        let extent = state.extent_f64();
+        if extent <= 0.0 {
+            return point(px(0.), px(0.));
+        }
+        if let Some(y) = state.optimistic_offset_y {
+            let expired = !state.dragging
+                && state
+                    .pending_since
+                    .is_some_and(|at| at.elapsed() >= TERMINAL_SCROLLBAR_PENDING_TIMEOUT);
+            if !expired {
+                return point(px(0.), y.clamp(px(-(extent as f32)), px(0.)));
+            }
+        }
+        point(px(0.), state.offset_y_for_row(state.scroll.offset))
+    }
+
+    fn set_offset(&self, offset: Point<Pixels>) {
+        let mut state = self.0.borrow_mut();
+        let extent = state.extent_f64();
+        let max_rows = state.max_rows();
+        if extent <= 0.0 || max_rows == 0 {
+            return;
+        }
+        let Some(channel) = state.channel.clone() else {
+            return;
+        };
+        let clamped_y = offset.y.clamp(px(-(extent as f32)), px(0.));
+        let target_row = state.row_for_offset_y(clamped_y);
+        state.optimistic_offset_y = Some(if state.dragging {
+            clamped_y
+        } else {
+            state.offset_y_for_row(target_row)
+        });
+        state.pending_target_row = Some(target_row);
+        state.pending_since = Some(Instant::now());
+
+        let should_send = state.last_sent_row != Some(target_row)
+            || (!state.dragging && state.scroll.offset != target_row);
+        if should_send {
+            state.last_sent_row = Some(target_row);
+            let input = if target_row >= max_rows {
+                TerminalInput::ScrollToBottom
+            } else {
+                TerminalInput::ScrollTo(target_row)
+            };
+            let _ = channel.send(input);
+        }
+    }
+
+    fn content_size(&self) -> gpui::Size<Pixels> {
+        let state = self.0.borrow();
+        let viewport = state.viewport_bounds.size;
+        let extent = state.extent_f64();
+        if extent <= 0.0 {
+            viewport
+        } else {
+            size(
+                viewport.width,
+                px((f32::from(viewport.height) as f64 + extent) as f32),
+            )
+        }
+    }
+
+    fn start_drag(&self) {
+        let mut state = self.0.borrow_mut();
+        if state.channel.is_some() && state.scroll.has_scrollback() {
+            state.dragging = true;
+            state.last_sent_row = Some(state.scroll.offset);
+        }
+    }
+
+    fn end_drag(&self) {
+        let mut state = self.0.borrow_mut();
+        state.dragging = false;
+        state.last_sent_row = None;
+        if state.pending_target_row.is_some() {
+            state.pending_since = Some(Instant::now());
+        }
+    }
+}
+
+struct TerminalScrollbarOverlay {
+    handle: TerminalScrollbarHandle,
+    child: AnyElement,
+}
+
+impl TerminalScrollbarOverlay {
+    fn new(id: impl Into<ElementId>, handle: TerminalScrollbarHandle) -> Self {
+        let child = div()
+            .absolute()
+            .inset_0()
+            .debug_selector(|| "terminal-scrollbar-overlay".to_string())
+            .child(Scrollbar::vertical(&handle).id(id).viewport_from_layout())
+            .into_any_element();
+        Self { handle, child }
+    }
+}
+
+impl Element for TerminalScrollbarOverlay {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        self.handle.set_viewport_bounds(bounds);
+        self.child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        _: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+    }
+}
+
 pub(super) struct Pane {
     pub focus: FocusHandle,
     marked: Rc<RefCell<String>>,
     scroll_remainder: Cell<f32>,
+    scrollbar: TerminalScrollbarHandle,
     channel: Option<Channel>,
     updates: TerminalUpdate,
     watcher: Option<Task<()>>,
@@ -480,6 +772,7 @@ impl Pane {
             focus,
             marked: Default::default(),
             scroll_remainder: Cell::new(0.),
+            scrollbar: TerminalScrollbarHandle::new(),
             channel: None,
             updates: TerminalUpdate::default(),
             watcher: None,
@@ -501,6 +794,7 @@ impl Pane {
         self.updates = TerminalUpdate::default();
         self.marked.borrow_mut().clear();
         self.scroll_remainder.set(0.);
+        self.scrollbar.reset();
     }
 
     fn is_session(&self, channel: &Channel) -> bool {
@@ -1532,7 +1826,7 @@ impl Workspace {
                         .h(STRIP_HEIGHT)
                         .w_full()
                         .flex_shrink_0()
-                        .px_3()
+                        .px(px(8.))
                         .justify_end()
                         .items_center()
                         .child(self.panel_expand_button(
@@ -1731,7 +2025,7 @@ impl Workspace {
                     .min_w_0()
                     .flex_shrink_0()
                     .gap_1p5()
-                    .px_3()
+                    .px(px(8.))
                     .border_b_1()
                     .border_color(surfaces.line)
                     .on_children_prepainted(cx.processor(move |s, _, window, cx| {
@@ -1998,6 +2292,13 @@ impl Workspace {
         }
     }
 
+    fn terminal_target_scrollbar(&self, target: TerminalTarget) -> &TerminalScrollbarHandle {
+        match target {
+            TerminalTarget::Side => &self.terminal.scrollbar,
+            TerminalTarget::Provider => &self.settings.provider_terminal.scrollbar,
+        }
+    }
+
     fn terminal_grid(
         &self,
         session: &Session,
@@ -2026,6 +2327,11 @@ impl Workspace {
         let focus = self.terminal_target_focus(target);
         let size_tx = session.size.clone();
         let grid = updates.screen.as_deref();
+        let scrollbar_handle = self.terminal_target_scrollbar(target).clone();
+        scrollbar_handle.sync(
+            grid.map_or_default(|g| g.scroll),
+            self.terminal_target_input(target).cloned(),
+        );
         let (font_family, font_size, cell_w, cell_h) = self.terminal_metrics(target, window, cx);
         let (col_idx, row_idx) = grid.and_then(|g| g.cursor).unwrap_or_default();
         let caret = point(
@@ -2077,8 +2383,10 @@ impl Workspace {
                         .saturating_sub(1)
                         .max(1) as i32;
                     let delta = if k.key == "pageup" { -page } else { page };
+                    s.terminal_target_scrollbar(target).clear_optimistic();
                     channel.send(TerminalInput::Scroll(delta))
                 } else {
+                    s.terminal_target_scrollbar(target).clear_optimistic();
                     channel.send(TerminalInput::Key {
                         keystroke: k.clone(),
                         repeat: event.is_held,
@@ -2116,6 +2424,7 @@ impl Workspace {
                 let lines = accumulate_terminal_scroll_lines(&mut rem, dy, cell_h);
                 remainder_cell.set(rem);
                 if lines != 0 {
+                    s.terminal_target_scrollbar(target).clear_optimistic();
                     let _ = channel.send(TerminalInput::Scroll(lines));
                 }
                 cx.stop_propagation();
@@ -2148,6 +2457,12 @@ impl Workspace {
                 window,
                 cx,
             ))
+            .when(!window.is_inspector_picking(cx), |d| {
+                d.child(TerminalScrollbarOverlay::new(
+                    (ElementId::Name(id.into()), "scrollbar"),
+                    scrollbar_handle,
+                ))
+            })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2213,30 +2528,6 @@ impl Workspace {
                         hint(message.to_owned(), cx).into_any_element()
                     })
             })
-            .when_some(
-                grid.filter(|g| g.scroll.has_scrollback())
-                    .map(|g| terminal_scrollbar_geometry(g.scroll)),
-                |d, (top_ratio, thumb_ratio)| {
-                    d.child(
-                        div()
-                            .absolute()
-                            .top_1()
-                            .bottom_1()
-                            .right(px(2.))
-                            .w(px(4.))
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left_0()
-                                    .right_0()
-                                    .top(relative(top_ratio))
-                                    .h(relative(thumb_ratio))
-                                    .rounded_full()
-                                    .bg(cx.theme().muted_foreground.opacity(0.45)),
-                            ),
-                    )
-                },
-            )
             .when_some(input_channel, |d, channel| {
                 let workspace = cx.weak_entity();
                 let composition = marked.borrow().clone();
@@ -2293,21 +2584,6 @@ fn accumulate_terminal_scroll_lines(remainder: &mut f32, dy_px: f32, cell_h: f32
     let whole = remainder.trunc() as i32;
     *remainder -= whole as f32;
     whole
-}
-
-fn terminal_scrollbar_geometry(scroll: crate::terminal::ScrollState) -> (f32, f32) {
-    let total = scroll.total.max(1) as f32;
-    let len = (scroll.len as f32).clamp(1., total);
-    let max_offset = (total - len).max(0.);
-    let offset = (scroll.offset as f32).clamp(0., max_offset);
-    let thumb_ratio = (len / total).clamp(0.08, 1.);
-    let progress = if max_offset > 0. {
-        offset / max_offset
-    } else {
-        1.
-    };
-    let top_ratio = progress * (1. - thumb_ratio);
-    (top_ratio, thumb_ratio)
 }
 
 fn build_terminal_tab_menu_items(
@@ -2682,21 +2958,193 @@ pub(super) mod tests {
             super::accumulate_terminal_scroll_lines(&mut rem, -60., 20.),
             3
         );
+    }
 
-        let (top_at_bottom, thumb) =
-            super::terminal_scrollbar_geometry(crate::terminal::ScrollState {
-                total: 100,
-                offset: 80,
-                len: 20,
-            });
-        assert!((thumb - 0.2).abs() < 1e-4);
-        assert!((top_at_bottom - 0.8).abs() < 1e-4);
+    #[gpui::test]
+    fn terminal_scrollbar_supports_dragging_thumb_and_clicking_track(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::{TerminalScrollbarHandle, TerminalScrollbarOverlay};
+        use crate::{
+            stream::{Channel, Input as TerminalInput},
+            terminal::ScrollState,
+        };
+        use gpui::{
+            Context, InteractiveElement as _, IntoElement, Modifiers, MouseButton, MouseDownEvent,
+            MouseMoveEvent, MouseUpEvent, ParentElement as _, Render,
+            StatefulInteractiveElement as _, Styled as _, Window, canvas,
+            component::scroll::{ScrollbarHandle as _, ScrollbarMode},
+            div, point, px,
+        };
+        use std::{cell::Cell, rc::Rc};
 
-        let (top_at_start, _) = super::terminal_scrollbar_geometry(crate::terminal::ScrollState {
-            total: 100,
-            offset: 0,
-            len: 20,
+        struct ScrollbarHarness {
+            handle: TerminalScrollbarHandle,
+            scroll: ScrollState,
+            channel: Channel,
+            parent_clicks: Rc<Cell<usize>>,
+        }
+
+        impl Render for ScrollbarHarness {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.handle.sync(self.scroll, Some(self.channel.clone()));
+                let parent_clicks = self.parent_clicks.clone();
+                div()
+                    .id("test-terminal-grid")
+                    .relative()
+                    .overflow_hidden()
+                    .w(px(300.))
+                    .h(px(200.))
+                    .px(px(super::SIDE_PANEL_INSET))
+                    .py_2()
+                    .on_click(move |_, _, _| {
+                        parent_clicks.set(parent_clicks.get() + 1);
+                    })
+                    .child(
+                        div()
+                            .relative()
+                            .size_full()
+                            .overflow_hidden()
+                            .child(canvas(|_, _, _| (), |_, _, _, _| ()).absolute().inset_0()),
+                    )
+                    .child(TerminalScrollbarOverlay::new(
+                        "test-terminal-scrollbar",
+                        self.handle.clone(),
+                    ))
+            }
+        }
+
+        cx.update(|cx| {
+            gpui::component::init(cx);
+            gpui::component::Theme::set_scrollbar_mode(ScrollbarMode::Hover, cx);
         });
-        assert!((top_at_start - 0.0).abs() < 1e-4);
+
+        let (channel, mut rx) = Channel::test_channel();
+        let handle = TerminalScrollbarHandle::new();
+        let parent_clicks = Rc::new(Cell::new(0));
+        let initial_scroll = ScrollState {
+            total: 100,
+            offset: 80,
+            len: 20,
+        };
+
+        let (view, cx) = cx.add_window_view({
+            let handle = handle.clone();
+            let parent_clicks = parent_clicks.clone();
+            move |_, _| ScrollbarHarness {
+                handle,
+                scroll: initial_scroll,
+                channel,
+                parent_clicks,
+            }
+        });
+
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+            });
+        };
+
+        draw(cx);
+
+        // At bottom: content_size = 200 * (100 / 20) = 1000, offset.y = -800.
+        assert!((f32::from(handle.content_size().height) - 1000.0).abs() < 0.5);
+        assert!((f32::from(handle.offset().y) - (-800.0)).abs() < 0.5);
+
+        // Hover over the right-edge track first (verifies Windows Hover auto-hide mode too).
+        let thumb_pos = point(px(294.), px(180.));
+        cx.simulate_event(MouseMoveEvent {
+            position: thumb_pos,
+            pressed_button: None,
+            modifiers: Modifiers::default(),
+        });
+        draw(cx);
+
+        // Press on the thumb near the bottom right and drag upward toward the top.
+        cx.simulate_event(MouseDownEvent {
+            position: thumb_pos,
+            button: MouseButton::Left,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        draw(cx);
+
+        let mid_pos = point(px(294.), px(100.));
+        cx.simulate_event(MouseMoveEvent {
+            position: mid_pos,
+            pressed_button: Some(MouseButton::Left),
+            modifiers: Modifiers::default(),
+        });
+        draw(cx);
+
+        let dragged_mid_y = f32::from(handle.offset().y);
+        assert!(
+            dragged_mid_y > -600.0 && dragged_mid_y < -200.0,
+            "dragging thumb upward should update offset immediately, got {dragged_mid_y}"
+        );
+
+        let top_pos = point(px(294.), px(10.));
+        cx.simulate_event(MouseMoveEvent {
+            position: top_pos,
+            pressed_button: Some(MouseButton::Left),
+            modifiers: Modifiers::default(),
+        });
+        cx.simulate_event(MouseUpEvent {
+            position: top_pos,
+            button: MouseButton::Left,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        });
+        draw(cx);
+
+        assert_eq!(
+            parent_clicks.get(),
+            0,
+            "scrollbar drag should stop propagation and not trigger grid on_click"
+        );
+
+        let mut received = Vec::new();
+        while let Ok(input) = rx.try_recv() {
+            received.push(input);
+        }
+        assert!(
+            received
+                .iter()
+                .any(|i| matches!(i, TerminalInput::ScrollTo(r) if *r < 80)),
+            "dragging thumb upward should send ScrollTo commands"
+        );
+        assert!(
+            matches!(received.last(), Some(TerminalInput::ScrollTo(0))),
+            "dragging to top should settle at row 0"
+        );
+
+        // Backend catches up to row 0.
+        view.update(cx, |this, cx| {
+            this.scroll.offset = 0;
+            cx.notify();
+        });
+        draw(cx);
+        assert!(f32::from(handle.offset().y).abs() < 0.5);
+
+        // Clicking near the bottom of the track jumps straight back to the bottom.
+        cx.simulate_event(MouseDownEvent {
+            position: point(px(294.), px(190.)),
+            button: MouseButton::Left,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        draw(cx);
+
+        let mut after_click = Vec::new();
+        while let Ok(input) = rx.try_recv() {
+            after_click.push(input);
+        }
+        assert!(
+            matches!(after_click.last(), Some(TerminalInput::ScrollToBottom)),
+            "clicking bottom of track should send ScrollToBottom"
+        );
     }
 }

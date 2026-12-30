@@ -1,3 +1,4 @@
+use crate::extensions::{ExtensionSelection, Extensions, Transport};
 use crate::i18n::t;
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Duration as ChronoDuration, Local, NaiveDate, NaiveDateTime, TimeZone};
@@ -6,6 +7,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     io::Read,
     path::{Path, PathBuf},
     sync::Arc,
@@ -19,6 +21,8 @@ use tokio::{
 use uuid::Uuid;
 
 pub mod background;
+pub mod cloud;
+pub mod fleet;
 pub mod ipc;
 use ipc::ServerStream;
 #[cfg(windows)]
@@ -26,11 +30,20 @@ use tokio::net::windows::named_pipe::ServerOptions;
 pub mod mcp;
 
 #[derive(Parser)]
-#[command(name = "yi", version = crate::VERSION, about = "Control the local yi-code workbench and background sessions")]
+#[command(name = "yi", version = crate::VERSION, about = "Control a yi-code workbench or standalone engine")]
 pub struct Arguments {
-    /// Application data directory (defaults to YI_CODE_DATA_DIR, adjacent data/ directory, or system app data directory)
+    /// Local application data directory (defaults to YI_CODE_DATA_DIR or app data directory)
     #[arg(long, global = true)]
     pub data_dir: Option<PathBuf>,
+    /// Connect to a paired host by name or stable host ID
+    #[arg(
+        long,
+        global = true,
+        value_name = "DEVICE",
+        allow_hyphen_values = true,
+        conflicts_with = "data_dir"
+    )]
+    pub cloud: Option<String>,
     /// Output machine-readable JSON response
     #[arg(long, global = true)]
     pub json: bool,
@@ -40,11 +53,24 @@ pub struct Arguments {
 
 #[derive(Subcommand, Serialize, Deserialize)]
 pub enum Command {
-    /// Start the standalone session engine and handle local requests
-    Serve,
-    /// Start the yi-code MCP server over stdio
-    Mcp,
-    /// List, read, install, export, or remove workbench skills
+    /// Start the standalone session engine
+    Serve(ServeOptions),
+    /// Pair computers and phones, manage hosts and revoke individual devices
+    Host {
+        #[command(subcommand)]
+        action: cloud::Action,
+    },
+    /// Delegate work to a paired host
+    Fleet {
+        #[command(subcommand)]
+        action: fleet::Action,
+    },
+    /// Start the yi-code stdio server or manage workbench MCP servers
+    Mcp {
+        #[command(subcommand)]
+        action: Option<Mcp>,
+    },
+    /// List, read, create, install, export, or remove workbench skills
     Skill {
         #[command(subcommand)]
         action: Skill,
@@ -138,15 +164,86 @@ pub enum Command {
     },
 }
 
+#[derive(clap::Args, Serialize, Deserialize)]
+pub struct ServeOptions {
+    /// Share this engine through the relay configured in relay.json while it is running
+    #[arg(
+        long,
+        value_name = "DEVICE",
+        allow_hyphen_values = true,
+        conflicts_with = "cloud"
+    )]
+    pub share: Option<String>,
+}
+
+#[derive(Subcommand, Serialize, Deserialize)]
+pub enum Mcp {
+    /// Register and enable a stdio or Streamable HTTP server from a regular terminal
+    #[command(group(clap::ArgGroup::new("transport").required(true).args(["command", "url"])))]
+    Create {
+        name: String,
+        /// Executable for a local stdio server
+        #[arg(long)]
+        command: Option<String>,
+        /// One command argument, repeat in order
+        #[arg(
+            long = "arg",
+            value_name = "ARG",
+            conflicts_with = "url",
+            allow_hyphen_values = true
+        )]
+        args: Vec<String>,
+        /// Environment variable for the command, repeat for each variable
+        #[arg(
+            long,
+            conflicts_with = "url",
+            num_args = 2,
+            value_names = ["NAME", "VALUE"],
+            allow_hyphen_values = true
+        )]
+        env: Vec<String>,
+        /// Streamable HTTP endpoint
+        #[arg(long)]
+        url: Option<String>,
+        /// HTTP header, repeat for each header
+        #[arg(
+            long = "header",
+            conflicts_with = "command",
+            num_args = 2,
+            value_names = ["NAME", "VALUE"],
+            allow_hyphen_values = true
+        )]
+        headers: Vec<String>,
+    },
+}
+
 #[derive(Subcommand, Serialize, Deserialize)]
 pub enum Skill {
     #[command(about = "List available skills and when to use them")]
     List,
-    #[command(about = "Read the SKILL.md body of a skill")]
+    #[command(about = "Read SKILL.md and list the skill directory and resources")]
     Read { name: String },
-    #[command(about = "Install a local .md file or directory containing only SKILL.md")]
+    /// Create a workbench skill from a Markdown body in a regular terminal
+    #[command(group(clap::ArgGroup::new("body").required(true).args(["text", "file"])))]
+    Create {
+        name: String,
+        /// Describe when to use this skill
+        #[arg(long)]
+        description: String,
+        /// Markdown body without YAML frontmatter
+        #[arg(long, allow_hyphen_values = true)]
+        text: Option<String>,
+        /// UTF-8 file containing the Markdown body without YAML frontmatter
+        #[arg(long)]
+        file: Option<PathBuf>,
+    },
+    #[command(
+        about = "Install a local .md file or directory containing SKILL.md and its resources"
+    )]
     Install { source: PathBuf },
-    #[command(about = "Export raw skill markdown to a new file")]
+    #[command(
+        about = "Export the complete skill to a new directory, or just SKILL.md to a .md file"
+    )]
     Export { name: String, destination: PathBuf },
     #[command(about = "Remove a user-installed skill")]
     Remove { name: String },
@@ -419,6 +516,74 @@ pub struct SessionMessage {
     pub attachments: yi_session::attachment::Attachments,
 }
 
+/// Extensions mounted on a new session; omit all three to mount nothing
+#[derive(clap::Args, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExtensionArgs {
+    #[arg(
+        long,
+        value_name = "NAMES",
+        help = "Comma-separated skill names to mount, all, or none (built-in skills add the tool groups they need)"
+    )]
+    pub skills: Option<String>,
+    #[arg(
+        long,
+        value_name = "NAMES",
+        help = "Comma-separated MCP server names to mount, all, or none"
+    )]
+    pub mcp_servers: Option<String>,
+    #[arg(
+        long,
+        value_name = "GROUPS",
+        help = "MCP tool groups (workspace,session,bot,group,schedule,memory,fleet), all, or none"
+    )]
+    pub tools: Option<String>,
+}
+
+impl ExtensionArgs {
+    pub fn is_empty(&self) -> bool {
+        self.skills.is_none() && self.mcp_servers.is_none() && self.tools.is_none()
+    }
+}
+
+/// Names to mount or unmount; each value may be one name, a comma-separated list, or all
+#[derive(clap::Args, Clone, Default, Serialize, Deserialize)]
+#[group(required = true, multiple = true)]
+#[serde(default)]
+pub struct ExtensionNames {
+    /// Skill name (repeatable)
+    #[arg(long = "skill", value_name = "NAME")]
+    pub skills: Vec<String>,
+    /// MCP server name (repeatable)
+    #[arg(long = "mcp", value_name = "NAME")]
+    pub mcp_servers: Vec<String>,
+    /// MCP tool group: workspace, session, bot, group, schedule, memory or fleet (repeatable)
+    #[arg(long = "tool", value_name = "GROUP")]
+    pub tools: Vec<String>,
+}
+
+#[derive(Subcommand, Serialize, Deserialize)]
+pub enum SessionExtensions {
+    /// Show the skills, MCP servers, and tool groups mounted on a session
+    List { id: String },
+    /// Mount skills, MCP servers, or tool groups (built-in skills add the tool groups they need; applied before the next message)
+    Add {
+        id: String,
+        #[command(flatten)]
+        names: ExtensionNames,
+    },
+    /// Unmount skills, MCP servers, or tool groups (applied before the next message)
+    Remove {
+        id: String,
+        #[command(flatten)]
+        names: ExtensionNames,
+    },
+    /// Unmount everything and keep the empty custom selection
+    Clear { id: String },
+    /// Drop the custom selection and follow the Bot defaults again (regular sessions mount nothing)
+    Reset { id: String },
+}
+
 #[derive(Subcommand, Serialize, Deserialize)]
 pub enum Session {
     /// List sessions and their status
@@ -451,10 +616,13 @@ pub enum Session {
         #[arg(long)]
         history: bool,
     },
-    /// Watch the project directory or one workspace's session list
+    /// Watch the project directory, one workspace's session list, or all lists
     WatchList {
         #[arg(long)]
         workspace: Option<String>,
+        /// Watch all workspaces and their active and archived session lists
+        #[arg(long, conflicts_with_all = ["workspace", "archived"])]
+        all: bool,
         /// Watch archived sessions only
         #[arg(long, requires = "workspace")]
         archived: bool,
@@ -501,6 +669,9 @@ pub enum Session {
         wait: bool,
         #[command(flatten)]
         message: Box<SessionMessage>,
+        #[command(flatten)]
+        #[serde(default)]
+        extensions: ExtensionArgs,
         #[arg(long)]
         activate: bool,
         #[arg(
@@ -525,6 +696,11 @@ pub enum Session {
             help = "Join the calling session's named batch (implies --notify; finish dispatching with batch-close)"
         )]
         batch: Option<String>,
+    },
+    /// List or change the skills, MCP servers, and tool groups mounted on a session
+    Extensions {
+        #[command(subcommand)]
+        action: SessionExtensions,
     },
     /// Connect to a session in the background and load existing history
     Connect { id: String },
@@ -860,11 +1036,16 @@ pub enum Bot {
         /// Use fast mode
         #[arg(long, num_args = 0..=1, default_missing_value = "true")]
         fast: Option<bool>,
-        #[arg(long, help = "Comma-separated skill names, all, or none")]
-        skills: Option<String>,
         #[arg(
             long,
-            help = "MCP tool groups (workspace,session,bot,group,schedule,memory), all, or none"
+            help = "Comma-separated skill names, all, or none (built-in skills add the tool groups they need)"
+        )]
+        skills: Option<String>,
+        #[arg(long, help = "Comma-separated MCP server names, all, or none")]
+        mcp_servers: Option<String>,
+        #[arg(
+            long,
+            help = "MCP tool groups (workspace,session,bot,group,schedule,memory,fleet), all, or none"
         )]
         tools: Option<String>,
         #[arg(long, required_unless_present = "file", conflicts_with = "file")]
@@ -905,6 +1086,10 @@ pub enum Bot {
 
 #[derive(clap::Args, Serialize, Deserialize)]
 pub struct ScheduleSaveArgs {
+    /// Set by the host for a task received through the fleet tools.
+    #[arg(skip)]
+    #[serde(default)]
+    pub delegated: bool,
     #[arg(long)]
     pub id: Option<Uuid>,
     #[arg(long)]
@@ -1263,15 +1448,20 @@ const TOOLS: &str = "YI_CODE_TOOLS";
 const INSTRUCTIONS_EN: &str = "This session is managed by yi-code. Use enabled workbench tools as authorized by the user and leave approvals to the user. See `& $env:YI_CODE_CLI --help` for CLI help.";
 const INSTRUCTIONS_ZH: &str = "本会话由 yi-code 托管。按用户授权使用已启用的工作台工具，审批交给用户。CLI 帮助见 `& $env:YI_CODE_CLI --help`。";
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct HostContext {
     executable: PathBuf,
     data_dir: PathBuf,
     workspace: String,
     session: String,
     persona_section: Option<String>,
-    skills: Option<Vec<String>>,
-    tools: Option<Vec<String>>,
+    pub(crate) extensions: ExtensionSelection,
+    #[serde(skip)]
+    pub(crate) refresh_prompt: bool,
+    #[serde(skip)]
+    pub(crate) servers: Vec<(String, Transport)>,
+    #[serde(skip)]
+    pub(crate) skill_summaries: Vec<crate::skills::Skill>,
 }
 
 impl HostContext {
@@ -1283,8 +1473,10 @@ impl HostContext {
             workspace: workspace.to_owned(),
             session: session.to_owned(),
             persona_section: None,
-            skills: None,
-            tools: None,
+            extensions: ExtensionSelection::default(),
+            refresh_prompt: false,
+            servers: Vec::new(),
+            skill_summaries: Vec::new(),
         })
     }
 
@@ -1296,9 +1488,46 @@ impl HostContext {
         self
     }
 
-    pub fn set_capabilities(&mut self, skills: Option<Vec<String>>, tools: Option<Vec<String>>) {
-        self.skills = skills;
-        self.tools = tools;
+    // Server environment values stay out of the worker handoff.
+    pub fn prepare_extensions(&mut self) -> Result<()> {
+        self.servers.clear();
+        self.skill_summaries.clear();
+        if self.extensions.count() == 0 {
+            return Ok(());
+        }
+        let config = Extensions::load(&self.data_dir)?;
+        let skills: Vec<_> = self.extensions.skills.iter().cloned().collect();
+        self.skill_summaries = config.enabled_skills(&self.data_dir, Some(&skills))?;
+        if !self.skill_summaries.is_empty() || !self.extensions.tools.is_empty() {
+            self.servers
+                .push(("yi-code".into(), self.workbench_server()?));
+        }
+        self.servers.extend(
+            config
+                .mcp_servers
+                .into_iter()
+                .filter(|(name, server)| {
+                    server.enabled && self.extensions.mcp_servers.contains(name)
+                })
+                .map(|(name, server)| (name, server.transport)),
+        );
+        Ok(())
+    }
+
+    fn workbench_server(&self) -> Result<Transport> {
+        Ok(Transport::Stdio {
+            command: std::env::current_exe()?
+                .into_os_string()
+                .into_string()
+                .map_err(|_| {
+                    anyhow::anyhow!(t(
+                        "Background process path cannot be passed to the agent",
+                        "后台进程路径无法传给智能体"
+                    ))
+                })?,
+            args: vec![background::MCP_FLAG.into()],
+            env: self.environment(),
+        })
     }
 
     fn environment(&self) -> std::collections::BTreeMap<String, String> {
@@ -1314,43 +1543,14 @@ impl HostContext {
             (WORKSPACE_ID.to_owned(), self.workspace.clone()),
             (SESSION_ID.to_owned(), self.session.clone()),
         ]);
-        for (key, selected) in [(SKILLS, &self.skills), (TOOLS, &self.tools)] {
-            if let Some(names) = selected {
-                env.insert(key.to_owned(), json!(names).to_string());
-            }
-        }
+        let skills: Vec<_> = self.skill_summaries.iter().map(|s| &s.name).collect();
+        env.insert(SKILLS.to_owned(), json!(skills).to_string());
+        env.insert(TOOLS.to_owned(), json!(self.extensions.tools).to_string());
         env
     }
 
-    pub fn mcp_command(
-        &self,
-    ) -> Result<(
-        String,
-        Vec<String>,
-        std::collections::BTreeMap<String, String>,
-    )> {
-        // 会话 Worker 已从引擎副本启动，复用它可避免托管 MCP 占用安装目录。
-        let worker = std::env::current_exe()?
-            .into_os_string()
-            .into_string()
-            .map_err(|_| {
-                anyhow::anyhow!(t(
-                    "Background process path cannot be passed to the agent",
-                    "后台进程路径无法传给智能体"
-                ))
-            })?;
-        Ok((
-            worker,
-            vec![background::MCP_FLAG.into()],
-            self.environment(),
-        ))
-    }
-
     pub fn configure(&self, command: &mut std::process::Command) {
-        command
-            .env_remove(SKILLS)
-            .env_remove(TOOLS)
-            .envs(self.environment());
+        command.envs(self.environment());
     }
 
     pub fn instructions(&self, memory: Option<&str>) -> String {
@@ -1367,13 +1567,26 @@ impl HostContext {
             self.session,
             t(INSTRUCTIONS_EN, INSTRUCTIONS_ZH),
         ));
-        if self.skills.as_ref().is_none_or(|skills| !skills.is_empty()) {
+        if !self.skill_summaries.is_empty() {
             parts.push(
                 t(
-                    "When operating the workbench or reviewing code, use yi_skill_list to discover applicable skills and yi_skill_read to load them as needed. When the user requests assistance from another agent, model, or Bot, or asks for asynchronous/multi-threaded work, read yi-orchestration and use workbench collaboration. For a second opinion, two-party consultation, or task handoff, read yi-advisor, yi-committee, or yi-handoff respectively. Use native subagents for internal work within the current session.",
-                    "操作工作台或代码审查时，用 yi_skill_list 发现适用技能，按需用 yi_skill_read 读取。用户指定智能体、模型、Bot 协助或要求异步、多线程时，读取 yi-orchestration，使用工作台协作。要第二意见、两方会诊或交接任务时，分别读取 yi-advisor、yi-committee、yi-handoff。原生子代理用于当前会话内部工作。",
+                    "Read and follow matching or explicitly named [skill:name] skills via yi_skill_read (CLI: skill read <name>). Resolve paths from the skill directory. Currently available skills:",
+                    "用 yi_skill_read（CLI：skill read <名称>）读取并遵循匹配任务或用户点名的 [skill:名称]，相对路径以技能目录为准。当前可用技能：",
                 )
                 .into(),
+            );
+            parts.push(
+                self.skill_summaries
+                    .iter()
+                    .map(|skill| {
+                        format!(
+                            "- {}: {}",
+                            skill.name,
+                            skill.description.replace(['\n', '\r'], " ")
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
             );
         }
         if let Some(section) = memory
@@ -1382,6 +1595,18 @@ impl HostContext {
             parts.push(section.trim().to_owned());
         }
         parts.join("\n\n")
+    }
+
+    pub(crate) fn prompt_needed(&self, previous: Option<&str>) -> bool {
+        // Match the complete instructions, including the end of the skill list.
+        let Some(prefix) = previous else { return true };
+        let expected = format!("[yi-code CLI]\n{}", self.instructions(None));
+        !prefix.strip_prefix(&expected).is_some_and(|tail| {
+            tail.starts_with("\n[/yi-code CLI]")
+                || tail
+                    .strip_prefix("\n\n")
+                    .is_some_and(|section| section.starts_with(crate::memory::prompt_heading()))
+        })
     }
 
     pub fn prompt_prefix(&self, memory: &str) -> String {
@@ -1493,19 +1718,67 @@ fn selection(key: &str) -> Result<Option<Vec<String>>> {
         .transpose()
 }
 
-fn skill_command(dir: &Path, action: Skill) -> Result<Value> {
-    use crate::skills;
-    if matches!(
-        action,
-        Skill::Install { .. } | Skill::Export { .. } | Skill::Remove { .. }
-    ) {
+fn require_user_terminal() -> Result<()> {
+    ensure!(
+        std::env::var_os(SESSION_ID).is_none(),
+        t(
+            "Run skill and MCP management commands in a regular terminal",
+            "请在普通终端中执行技能和 MCP 管理命令"
+        )
+    );
+    Ok(())
+}
+
+fn named_values(fields: Vec<String>) -> Result<BTreeMap<String, String>> {
+    let mut values = BTreeMap::new();
+    let mut fields = fields.into_iter();
+    while let Some(name) = fields.next() {
+        let value = fields.next().context(t("Missing value", "缺少值"))?;
         ensure!(
-            std::env::var_os(SESSION_ID).is_none(),
+            values.insert(name, value).is_none(),
             t(
-                "Installing, exporting, and removing skills must be run by the user in a regular terminal",
-                "安装、导出和移除技能由用户在普通终端中执行"
+                "Duplicate environment variable or header",
+                "环境变量或请求头名称重复"
             )
         );
+    }
+    Ok(values)
+}
+
+fn mcp_command(dir: &Path, action: Mcp) -> Result<Value> {
+    require_user_terminal()?;
+    let Mcp::Create {
+        name,
+        command,
+        args,
+        env,
+        url,
+        headers,
+    } = action;
+    let transport = match (command, url) {
+        (Some(command), None) => Transport::Stdio {
+            command: command.trim().to_owned(),
+            args,
+            env: named_values(env)?,
+        },
+        (None, Some(url)) => Transport::Http {
+            url: url.trim().to_owned(),
+            headers: named_values(headers)?,
+        },
+        _ => bail!(t(
+            "Specify either --command or --url",
+            "请在 --command 和 --url 中选择一项"
+        )),
+    };
+    let kind = transport.kind();
+    Extensions::update(dir, |config| config.create_server(name.clone(), transport))?;
+    Ok(json!({"name": name, "type": kind, "enabled": true}))
+}
+
+fn skill_command(dir: &Path, action: Skill) -> Result<Value> {
+    use crate::skills;
+    if !matches!(action, Skill::List | Skill::Read { .. }) {
+        require_user_terminal()?;
     }
     let selected = selection(SKILLS)?;
     let enabled = |name: &str| {
@@ -1514,21 +1787,42 @@ fn skill_command(dir: &Path, action: Skill) -> Result<Value> {
             .is_none_or(|names| names.iter().any(|n| n == name))
     };
     match action {
-        Skill::List => Ok(json!(
-            skills::list(dir)?
-                .into_iter()
-                .filter(|s| enabled(&s.name))
-                .collect::<Vec<_>>()
-        )),
+        Skill::List => Ok(json!(match selected {
+            Some(names) => Extensions::load(dir)?.enabled_skills(dir, Some(&names))?,
+            None => skills::list(dir)?,
+        })),
         Skill::Read { name } => {
             ensure!(
-                enabled(&name),
+                enabled(&name)
+                    && (selected.is_none()
+                        || !Extensions::load(dir)?.disabled_skills.contains(&name)),
                 t(
-                    "This skill is not enabled for the current Bot",
-                    "当前 Bot 未启用此技能"
+                    "This skill is not mounted in the current session",
+                    "当前会话未挂载此技能"
                 )
             );
-            Ok(json!({"name": name, "content": skills::read(dir, &name)?}))
+            Ok(json!(skills::document(dir, &name)?))
+        }
+        Skill::Create {
+            name,
+            description,
+            text,
+            file,
+        } => {
+            let body = match file {
+                Some(path) => read_task_file(&path)?,
+                None => text.unwrap_or_default(),
+            };
+            ensure!(
+                !body.trim().is_empty(),
+                t("Skill body cannot be empty", "技能正文不能为空")
+            );
+            let content = format!(
+                "---\nname: {}\ndescription: {}\n---\n\n{body}",
+                json!(name),
+                json!(description)
+            );
+            Ok(json!(skills::create(dir, &content)?))
         }
         Skill::Install { source } => Ok(json!(skills::install(dir, &source)?)),
         Skill::Export { name, destination } => {
@@ -1555,21 +1849,23 @@ struct Request {
     sender: Option<String>,
 }
 
+impl Command {
+    fn is_watch(&self) -> bool {
+        matches!(
+            self,
+            Command::Session {
+                action: Session::Watch { .. } | Session::WatchList { .. }
+            }
+        )
+    }
+}
+
 impl Request {
     fn new(command: Command) -> Self {
         Self {
             command,
             sender: std::env::var(SESSION_ID).ok(),
         }
-    }
-
-    fn is_watch(&self) -> bool {
-        matches!(
-            self.command,
-            Command::Session {
-                action: Session::Watch { .. } | Session::WatchList { .. }
-            }
-        )
     }
 
     async fn invoke(
@@ -1659,104 +1955,168 @@ fn read_task_file(path: &Path) -> Result<String> {
     Ok(text)
 }
 
-pub fn call(dir: Option<&Path>, command: Command) -> Result<Value> {
-    let default = default_data_dir();
-    let dir = dir.unwrap_or(&default);
-    if let Command::Skill { action } = command {
-        return skill_command(dir, action);
+/// 连接目标由调用方显式选择。云端请求只能访问主机主动共享的工作台。
+#[derive(Clone)]
+pub enum Client {
+    Local(PathBuf),
+    Cloud(cloud::Device),
+}
+
+impl Client {
+    pub fn local(dir: PathBuf) -> Self {
+        Self::Local(dir)
     }
-    call_ipc(dir, command, true)
-}
 
-/// 在调用线程向已运行的宿主发送命令。宿主缺席时返回连接错误。
-pub fn call_connected(dir: &Path, command: Command) -> Result<Value> {
-    call_ipc(dir, command, false)
-}
+    pub fn cloud(device: String) -> Result<Self> {
+        Ok(Self::Cloud(cloud::Device::new(
+            device,
+            &default_data_dir(),
+        )?))
+    }
 
-fn call_ipc(dir: &Path, command: Command, allow_start: bool) -> Result<Value> {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?
-        .block_on(dispatch(dir, command, allow_start))
-}
-
-/// 在调用线程持续接收完整会话快照，回调返回错误时断开订阅。
-pub fn watch(dir: &Path, action: Session, on_event: impl FnMut(Value) -> Result<()>) -> Result<()> {
-    watch_until(dir, action, on_event, std::future::pending())
-}
-
-/// 在调用线程订阅已运行宿主。收到停止信号或所有发送端释放时断开并成功返回。
-pub fn watch_connected(
-    dir: &Path,
-    id: String,
-    stop: async_channel::Receiver<()>,
-    on_event: impl FnMut(Value) -> Result<()>,
-) -> Result<()> {
-    watch_until(
-        dir,
-        Session::Watch { id, history: false },
-        on_event,
-        async {
-            let _ = stop.recv().await;
-        },
-    )
-}
-
-fn watch_until(
-    dir: &Path,
-    action: Session,
-    mut on_event: impl FnMut(Value) -> Result<()>,
-    stop: impl Future<Output = ()>,
-) -> Result<()> {
-    let subscription = async {
-        let pipe = pipe_name(dir)?;
-        let request = Request::new(Command::Session { action });
-        let (mut stream, mut reply) = timeout(DEADLINE, async {
-            let mut stream = open_request(&pipe, &request, None).await?;
-            let reply: Reply = read_packet(&mut stream).await?;
-            Result::<_>::Ok((stream, reply))
-        })
-        .await
-        .context(ErrorCode::Timeout.message(t(
-            "Timed out waiting for initial session snapshot",
-            "等待会话首份快照超时",
-        )))??;
-        loop {
-            on_event(reply.map_err(anyhow::Error::new)?)?;
-            // 消费完才确认，慢客户端等待期间只保留最新的待发快照。
-            stream.write_u8(1).await?;
-            reply = read_packet(&mut stream).await.context(
-                ErrorCode::Disconnected
-                    .message(t("Session subscription disconnected", "会话订阅已断开")),
-            )?;
+    pub fn cloud_device(&self) -> Option<&str> {
+        match self {
+            Self::Local(_) => None,
+            Self::Cloud(device) => Some(&device.host.name),
         }
-    };
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?
-        .block_on(async {
-            tokio::select! {
-                biased;
-                _ = stop => Ok(()),
-                result = subscription => result,
-            }
+    }
+
+    pub fn cloud_id(&self) -> Option<&str> {
+        match self {
+            Self::Local(_) => None,
+            Self::Cloud(device) => Some(&device.host.id),
+        }
+    }
+
+    pub fn cached(&self, command: &Command) -> Option<Value> {
+        match self {
+            Self::Local(_) => None,
+            Self::Cloud(device) => device.cached(command),
+        }
+    }
+
+    pub fn call(&self, command: Command) -> Result<Value> {
+        match (self, command) {
+            (Self::Local(dir), Command::Host { action }) => cloud::run(dir, action),
+            (Self::Local(dir), Command::Fleet { action }) => fleet::run(dir, action),
+            (Self::Local(dir), Command::Skill { action }) => skill_command(dir, action),
+            (
+                Self::Local(dir),
+                Command::Mcp {
+                    action: Some(action),
+                },
+            ) => mcp_command(dir, action),
+            (Self::Local(_), Command::Whoami) => Ok(identity()),
+            (_, command) => self.request(command, true),
+        }
+    }
+
+    /// 连接窗口只向已运行的宿主发送命令。
+    pub fn call_connected(&self, command: Command) -> Result<Value> {
+        self.request(command, false)
+    }
+
+    fn request(&self, command: Command, allow_start: bool) -> Result<Value> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(self.request_async(command, allow_start))
+    }
+
+    async fn request_async(&self, command: Command, allow_start: bool) -> Result<Value> {
+        match self {
+            Self::Local(dir) => dispatch(dir, command, allow_start).await,
+            Self::Cloud(device) => device.request(command).await,
+        }
+    }
+
+    pub fn watch(&self, action: Session, on_event: impl FnMut(Value) -> Result<()>) -> Result<()> {
+        self.watch_until(action, on_event, std::future::pending())
+    }
+
+    /// 收到停止信号或所有发送端释放时断开订阅，包括仍在等待首帧的连接。
+    pub fn watch_connected(
+        &self,
+        action: Session,
+        stop: async_channel::Receiver<()>,
+        on_event: impl FnMut(Value) -> Result<()>,
+    ) -> Result<()> {
+        self.watch_until(action, on_event, async {
+            let _ = stop.recv().await;
         })
+    }
+
+    fn watch_until(
+        &self,
+        action: Session,
+        on_event: impl FnMut(Value) -> Result<()>,
+        stop: impl Future<Output = ()>,
+    ) -> Result<()> {
+        let subscription = async {
+            let command = Command::Session { action };
+            ensure!(
+                command.is_watch(),
+                t("Expected a subscription command", "需要订阅命令")
+            );
+            match self {
+                Self::Cloud(device) => device.watch(command, on_event).await,
+                Self::Local(dir) => {
+                    let pipe = pipe_name(dir)?;
+                    let request = Request::new(command);
+                    let (stream, reply) = timeout(DEADLINE, async {
+                        let mut stream = open_request(&pipe, &request, None).await?;
+                        let reply = read_packet(&mut stream).await?;
+                        Result::<_>::Ok((stream, reply))
+                    })
+                    .await
+                    .context(ErrorCode::Timeout.message(t(
+                        "Timed out waiting for initial session snapshot",
+                        "等待会话首份快照超时",
+                    )))??;
+                    watch_stream(stream, reply, on_event).await
+                }
+            }
+        };
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                tokio::select! {
+                    biased;
+                    _ = stop => Ok(()),
+                    result = subscription => result,
+                }
+            })
+    }
 }
 
-async fn dispatch(dir: &Path, mut command: Command, allow_start: bool) -> Result<Value> {
-    let pipe = pipe_name(dir)?;
-    let mut staged = Vec::new();
-    match &mut command {
+async fn watch_stream(
+    mut stream: impl AsyncReadExt + AsyncWriteExt + Unpin,
+    mut reply: Reply,
+    mut on_event: impl FnMut(Value) -> Result<()>,
+) -> Result<()> {
+    loop {
+        on_event(reply.map_err(anyhow::Error::new)?)?;
+        // 消费完才确认，慢客户端等待期间只保留最新的待发快照。
+        stream.write_u8(1).await?;
+        stream.flush().await?;
+        reply = read_packet(&mut stream).await.context(
+            ErrorCode::Disconnected
+                .message(t("Session subscription disconnected", "会话订阅已断开")),
+        )?;
+    }
+}
+
+/// --file 和 --attach 从调用端读取。项目与工作树路径留给宿主解析。
+fn prepare_inputs(command: &mut Command) -> Result<Vec<PathBuf>> {
+    match command {
         Command::Session {
             action: Session::New { message, .. } | Session::Send { message, .. },
         } => {
             if let Some(path) = message.file.take() {
                 message.text = Some(read_task_file(&path)?);
             }
-            if !message.attach.is_empty() {
-                (message.attachments, staged) =
-                    crate::attachment::stage_paths(&message.attach, &dir.join("attachments"))?;
-            }
+            return Ok(std::mem::take(&mut message.attach));
         }
         Command::Session {
             action: Session::Answer { file, values, .. },
@@ -1794,6 +2154,32 @@ async fn dispatch(dir: &Path, mut command: Command, allow_start: bool) -> Result
                 args.text = Some(read_task_file(&path)?);
             }
         }
+        _ => {}
+    }
+    Ok(Vec::new())
+}
+
+async fn dispatch(dir: &Path, mut command: Command, allow_start: bool) -> Result<Value> {
+    let paths = prepare_inputs(&mut command)?;
+    let mut staged = Vec::new();
+    if !paths.is_empty()
+        && let Command::Session {
+            action: Session::New { message, .. } | Session::Send { message, .. },
+        } = &mut command
+    {
+        (message.attachments, staged) =
+            crate::attachment::stage_paths(&paths, &dir.join("attachments"))?;
+    }
+    dispatch_prepared(dir, command, allow_start, staged).await
+}
+
+async fn dispatch_prepared(
+    dir: &Path,
+    mut command: Command,
+    allow_start: bool,
+    staged: Vec<tempfile::TempDir>,
+) -> Result<Value> {
+    match &mut command {
         Command::Project {
             action: Project::Add { path, .. },
         } => *path = std::path::absolute(&*path)?,
@@ -1816,7 +2202,20 @@ async fn dispatch(dir: &Path, mut command: Command, allow_start: bool) -> Result
         } => *path = std::path::absolute(&*path)?,
         _ => {}
     }
-    let wait = match &command {
+    let pipe = pipe_name(dir)?;
+    let wait = wait_duration(&command);
+    let launch_dir =
+        (allow_start && !command.is_watch() && command.background_capable()).then_some(dir);
+    let request = Request::new(command);
+    if wait.is_zero() {
+        call_pipe(&pipe, &request, launch_dir, staged).await
+    } else {
+        wait_for_reply(&pipe, &request, launch_dir, wait).await
+    }
+}
+
+fn wait_duration(command: &Command) -> Duration {
+    match command {
         Command::Session {
             action: Session::Wait { timeout, .. },
         }
@@ -1824,14 +2223,6 @@ async fn dispatch(dir: &Path, mut command: Command, allow_start: bool) -> Result
             action: Group::Wait { timeout, .. },
         } => Duration::from_secs(u64::from(*timeout)),
         _ => Duration::ZERO,
-    };
-    let request = Request::new(command);
-    let launch_dir =
-        (allow_start && !request.is_watch() && request.command.background_capable()).then_some(dir);
-    if wait.is_zero() {
-        call_pipe(&pipe, &request, launch_dir, staged).await
-    } else {
-        wait_for_reply(&pipe, &request, launch_dir, wait).await
     }
 }
 
@@ -1885,25 +2276,25 @@ async fn call_pipe(
     pipe: &str,
     request: &Request,
     launch_dir: Option<&Path>,
-    staged: Vec<tempfile::TempDir>,
+    mut staged: Vec<tempfile::TempDir>,
 ) -> Result<Value> {
-    let mut submitted = false;
-    let result = timeout(DEADLINE, async {
+    timeout(DEADLINE, async {
         let mut stream = open_request(pipe, request, launch_dir).await?;
-        submitted = true;
+        // 写完后即使共享关闭、任务取消或丢失回执，宿主也可能已保存消息。
+        for directory in &mut staged {
+            directory.disable_cleanup(true);
+        }
         let reply: Reply = read_packet(&mut stream).await?;
-        submitted = reply.is_ok();
+        if reply.is_err() {
+            for directory in &mut staged {
+                directory.disable_cleanup(false);
+            }
+        }
         stream.write_u8(1).await?;
         reply.map_err(anyhow::Error::new)
     })
-    .await;
-    // 请求写完后丢失回执时，宿主可能已持久化消息，必须保留附件。
-    if submitted {
-        for directory in staged {
-            let _ = directory.keep();
-        }
-    }
-    result.context(ErrorCode::Timeout.message(t(
+    .await
+    .context(ErrorCode::Timeout.message(t(
         "Timed out waiting for command result; check status before retrying",
         "命令结果等待超时，请先查询状态再决定是否重试",
     )))?
@@ -2050,7 +2441,7 @@ async fn handle(
 ) -> Result<()> {
     let deadline = Instant::now() + DEADLINE + Duration::from_secs(2);
     let request: Request = timeout_at(deadline, read_packet(&mut stream)).await??;
-    if !request.is_watch() {
+    if !request.command.is_watch() {
         return timeout_at(deadline, async {
             let result = request.invoke(inbox, None).await?;
             send_reply(&mut stream, result).await
@@ -2133,7 +2524,9 @@ mod tests {
                 },
             },
         ] {
-            let error = call_connected(dir.path(), command).unwrap_err();
+            let error = Client::local(dir.path().to_owned())
+                .call_connected(command)
+                .unwrap_err();
             assert_eq!(
                 error
                     .downcast_ref::<std::io::Error>()
@@ -2156,15 +2549,12 @@ mod tests {
             tokio::spawn(async move { handle(listener.accept().await?, inbox, slot).await });
         let data_dir = dir.path().to_owned();
         let client = tokio::task::spawn_blocking(move || {
-            call_connected(
-                &data_dir,
-                Command::Project {
-                    action: Project::Add {
-                        path: "project".into(),
-                        name: None,
-                    },
+            Client::local(data_dir).call_connected(Command::Project {
+                action: Project::Add {
+                    path: "project".into(),
+                    name: None,
                 },
-            )
+            })
         });
 
         timeout(Duration::from_secs(5), async {
@@ -2198,7 +2588,11 @@ mod tests {
             let (done, finished) = oneshot::channel();
             let data_dir = dir.path().to_owned();
             let client = std::thread::spawn(move || {
-                let result = watch_connected(&data_dir, "session".into(), stopped, |snapshot| {
+                let action = Session::Watch {
+                    id: "session".into(),
+                    history: false,
+                };
+                let result = Client::local(data_dir).watch_connected(action, stopped, |snapshot| {
                     events.try_send(snapshot)?;
                     Ok(())
                 });
@@ -2258,6 +2652,21 @@ mod tests {
             assert!(server.await?.is_err());
         }
         Ok(())
+    }
+
+    #[test]
+    fn mcp_create_rejects_mixed_transport_options() {
+        for options in [
+            &["--command", "cmd", "--header", "X-Test", "value"][..],
+            &["--url", "https://example.org", "--env", "LANG", "zh"],
+            &["--url", "https://example.org", "--arg", "-y"],
+            &["--url", "https://example.org", "--command", "cmd"],
+        ] {
+            let args = ["yi", "mcp", "create", "demo"]
+                .into_iter()
+                .chain(options.iter().copied());
+            assert!(Arguments::try_parse_from(args).is_err(), "{options:?}");
+        }
     }
 
     #[test]
@@ -2349,6 +2758,78 @@ mod tests {
     }
 
     #[test]
+    fn parses_session_extension_arguments() {
+        let parsed = Arguments::try_parse_from([
+            "yi",
+            "session",
+            "new",
+            "ws-1",
+            "--agent",
+            "codex",
+            "--skills",
+            "yi-code,yi-advisor",
+            "--mcp-servers",
+            "none",
+            "--tools",
+            "all",
+        ])
+        .unwrap();
+        let Command::Session {
+            action: Session::New { extensions, .. },
+        } = parsed.command
+        else {
+            panic!("expected session new");
+        };
+        assert_eq!(extensions.skills.as_deref(), Some("yi-code,yi-advisor"));
+        assert_eq!(extensions.mcp_servers.as_deref(), Some("none"));
+        assert_eq!(extensions.tools.as_deref(), Some("all"));
+        assert!(!extensions.is_empty());
+
+        let parsed = Arguments::try_parse_from([
+            "yi",
+            "session",
+            "extensions",
+            "add",
+            "chat-1",
+            "--skill",
+            "yi-code",
+            "--skill",
+            "yi-advisor",
+            "--mcp",
+            "files",
+            "--tool",
+            "memory",
+        ])
+        .unwrap();
+        let Command::Session {
+            action:
+                Session::Extensions {
+                    action: SessionExtensions::Add { id, names },
+                },
+        } = parsed.command
+        else {
+            panic!("expected session extensions add");
+        };
+        assert_eq!(id, "chat-1");
+        assert_eq!(names.skills, ["yi-code", "yi-advisor"]);
+        assert_eq!(names.mcp_servers, ["files"]);
+        assert_eq!(names.tools, ["memory"]);
+
+        for action in ["add", "remove"] {
+            assert!(
+                Arguments::try_parse_from(["yi", "session", "extensions", action, "chat-1"])
+                    .is_err()
+            );
+        }
+        for action in ["list", "clear", "reset"] {
+            assert!(
+                Arguments::try_parse_from(["yi", "session", "extensions", action, "chat-1"])
+                    .is_ok()
+            );
+        }
+    }
+
+    #[test]
     fn parses_session_config_legacy_and_multi_pair() {
         let legacy = Arguments::try_parse_from([
             "yi",
@@ -2414,16 +2895,20 @@ mod tests {
         let legacy = "[yi-code CLI]\n旧版提示\n[/yi-code CLI]\n\n实际消息";
         assert_eq!(user_text(legacy), "实际消息");
 
-        let host = HostContext {
+        let data = tempfile::tempdir().unwrap();
+        let mut host = HostContext {
             executable: PathBuf::from("yi.exe"),
-            data_dir: PathBuf::from("data"),
+            data_dir: data.path().to_owned(),
             workspace: "ws-42".into(),
             session: "chat-99".into(),
             persona_section: None,
-            skills: None,
-            tools: None,
+            extensions: ExtensionSelection::default(),
+            refresh_prompt: false,
+            servers: Vec::new(),
+            skill_summaries: Vec::new(),
         }
         .with_persona_section("[Bot 角色设定]\n当前身份：秘书\n回答简洁直接。");
+        host.prepare_extensions().unwrap();
         let prefixed = format!("{}你好世界", host.prompt_prefix("当前项目记忆"));
         assert!(prefixed.contains("当前项目记忆"));
         assert!(prefixed.contains("[Bot 角色设定]"));
@@ -2431,12 +2916,28 @@ mod tests {
         assert!(prefixed.contains("session_id=chat-99"));
         assert!(prefixed.contains("YI_CODE_CLI"));
         assert_eq!(user_text(&prefixed), "你好世界");
-        assert!(prefixed.contains("yi_skill_read"));
-        let mut host = host;
-        host.set_capabilities(Some(Vec::new()), Some(vec!["memory".into()]));
+        assert!(host.servers.is_empty());
+        assert!(!prefixed.contains("yi_skill_read"));
+        host.extensions.skills.insert("yi-code".into());
+        host.prepare_extensions().unwrap();
+        assert!(host.instructions(None).contains("yi_skill_read"));
+        assert_eq!(host.skill_summaries.len(), 1);
+        let previous = host.prompt_prefix(&format!("{}记忆", crate::memory::prompt_heading()));
+        assert!(!host.prompt_needed(Some(&previous)));
+        host.extensions.skills.clear();
+        host.extensions.tools.insert("memory".into());
+        host.prepare_extensions().unwrap();
         assert!(!host.instructions(None).contains("yi_skill_read"));
-        let (_, args, environment) = host.mcp_command().unwrap();
-        assert_eq!(args, [background::MCP_FLAG]);
+        assert!(host.prompt_needed(Some(&previous)));
+        let Transport::Stdio {
+            env: environment,
+            args,
+            ..
+        } = &host.servers[0].1
+        else {
+            panic!()
+        };
+        assert_eq!(args.as_slice(), [background::MCP_FLAG]);
         assert_eq!(environment[SESSION_ID], "chat-99");
         assert_eq!(environment[SKILLS], "[]");
         assert_eq!(environment[TOOLS], r#"["memory"]"#);

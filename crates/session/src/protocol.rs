@@ -10,6 +10,20 @@ use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, time::Duration};
 use uuid::Uuid;
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExtensionSelection {
+    pub skills: std::collections::BTreeSet<String>,
+    pub mcp_servers: std::collections::BTreeSet<String>,
+    pub tools: std::collections::BTreeSet<String>,
+}
+
+impl ExtensionSelection {
+    pub fn count(&self) -> usize {
+        self.skills.len() + self.mcp_servers.len() + self.tools.len()
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct SavedSession {
     pub id: SessionId,
@@ -25,6 +39,7 @@ pub enum Restore {
 
 #[derive(Serialize, Deserialize)]
 pub enum Input {
+    Extensions(ExtensionSelection),
     Prompt(String, Attachments),
     Steer {
         entry: usize,

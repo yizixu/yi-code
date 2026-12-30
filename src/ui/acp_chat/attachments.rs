@@ -2,11 +2,14 @@ use super::composer::{decode_base64, encode_base64};
 use super::*;
 use crate::attachment::{Attachments, ContextAttachment, FileAttachment, ImageAttachment};
 use anyhow::{Context as _, Result, anyhow, ensure};
-use gpui::{ClipboardEntry, ClipboardItem, ImageFormat as GpuiImageFormat, RenderImage};
+use gpui::{
+    ClipboardEntry, ClipboardItem, ImageFormat as GpuiImageFormat, RenderImage,
+    component::menu::ContextMenuExt,
+};
 use image::{DynamicImage, Frame, ImageDecoder, ImageFormat, codecs::bmp::BmpDecoder};
 use std::{
     fs::File,
-    io::{Cursor, Read},
+    io::{Cursor, Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -24,6 +27,456 @@ pub(super) struct DraftAttachment {
     pub(super) kind: DraftKind,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::ui) enum ImageSaveFormat {
+    Original,
+    Png,
+    Svg,
+}
+
+#[derive(Clone)]
+pub(in crate::ui) enum ImageSaveSource {
+    /// Original encoded file bytes (PNG/JPEG/WebP/GIF/SVG/etc.) with normalized extension.
+    Raw { bytes: Arc<[u8]>, extension: String },
+    /// Local image file on disk (preserves lossless original bytes without duplicating RAM).
+    FilePath(PathBuf),
+    /// Mermaid diagram: exports crisp opaque-background PNG or vector SVG.
+    Mermaid {
+        source: String,
+        dark: bool,
+        fallback_svg: Arc<str>,
+    },
+    /// Fallback: encode directly from an in-memory GPUI `RenderImage` (BGRA8).
+    Render(Arc<RenderImage>),
+}
+
+impl ImageSaveSource {
+    pub(in crate::ui) fn supports_svg_export(&self) -> bool {
+        match self {
+            Self::Mermaid { .. } => true,
+            Self::Raw { extension, .. } => extension.eq_ignore_ascii_case("svg"),
+            Self::FilePath(path) => path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("svg")),
+            Self::Render(_) => false,
+        }
+    }
+
+    pub(in crate::ui) fn default_format(&self) -> ImageSaveFormat {
+        match self {
+            Self::Mermaid { .. } | Self::Render(_) => ImageSaveFormat::Png,
+            Self::Raw { .. } | Self::FilePath(_) => ImageSaveFormat::Original,
+        }
+    }
+
+    pub(in crate::ui) fn default_extension(&self, format: ImageSaveFormat) -> String {
+        match format {
+            ImageSaveFormat::Svg => "svg".to_owned(),
+            ImageSaveFormat::Png => "png".to_owned(),
+            ImageSaveFormat::Original => match self {
+                Self::Raw { extension, .. } => {
+                    normalize_image_ext(extension).unwrap_or("png").to_owned()
+                }
+                Self::FilePath(path) => path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .and_then(normalize_image_ext)
+                    .unwrap_or("png")
+                    .to_owned(),
+                Self::Mermaid { .. } | Self::Render(_) => "png".to_owned(),
+            },
+        }
+    }
+
+    pub(in crate::ui) fn encode_for_path(
+        &self,
+        target_path: &Path,
+        preferred: ImageSaveFormat,
+    ) -> Result<Vec<u8>> {
+        let target_ext = target_path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .and_then(normalize_image_ext)
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| self.default_extension(preferred));
+
+        if target_ext == "svg" {
+            return match self {
+                Self::Mermaid {
+                    source,
+                    dark,
+                    fallback_svg,
+                } => Ok(crate::ui::diagram::export_mermaid_svg(source, *dark)
+                    .unwrap_or_else(|| fallback_svg.to_string())
+                    .into_bytes()),
+                Self::Raw { bytes, extension } if extension.eq_ignore_ascii_case("svg") => {
+                    Ok(bytes.to_vec())
+                }
+                Self::FilePath(path)
+                    if path
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("svg")) =>
+                {
+                    std::fs::read(path)
+                        .with_context(|| tf!("Unable to read {}", "无法读取 {}", path.display()))
+                }
+                _ => Err(anyhow!(
+                    "{}",
+                    t(
+                        "Cannot convert raster image to SVG",
+                        "无法将位图直接保存为 SVG"
+                    )
+                )),
+            };
+        }
+
+        // Fast lossless path when the source already matches the target format.
+        match self {
+            Self::Raw { bytes, extension }
+                if normalize_image_ext(extension) == Some(target_ext.as_str()) =>
+            {
+                return Ok(bytes.to_vec());
+            }
+            Self::FilePath(path)
+                if path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .and_then(normalize_image_ext)
+                    == Some(target_ext.as_str()) =>
+            {
+                return std::fs::read(path)
+                    .with_context(|| tf!("Unable to read {}", "无法读取 {}", path.display()));
+            }
+            _ => {}
+        }
+
+        let (dynamic, opaque_bg) = match self {
+            Self::Mermaid {
+                source,
+                dark,
+                fallback_svg,
+            } => {
+                let svg = crate::ui::diagram::export_mermaid_svg(source, *dark)
+                    .unwrap_or_else(|| fallback_svg.to_string());
+                let (rgba, _, _) = crate::file_preview::render_svg_rgba_sized(svg.as_bytes(), 3.0)?;
+                let bg = if *dark { [15, 23, 42] } else { [255, 255, 255] };
+                (DynamicImage::ImageRgba8(rgba), bg)
+            }
+            Self::Raw { bytes, extension } => {
+                if extension.eq_ignore_ascii_case("svg") {
+                    let (rgba, _, _) = crate::file_preview::render_svg_rgba_sized(bytes, 3.0)?;
+                    (DynamicImage::ImageRgba8(rgba), [255, 255, 255])
+                } else {
+                    let img = image::load_from_memory(bytes)
+                        .context(t("Failed to decode image", "图片解码失败"))?;
+                    (img, [255, 255, 255])
+                }
+            }
+            Self::FilePath(path) => {
+                let bytes = std::fs::read(path)
+                    .with_context(|| tf!("Unable to read {}", "无法读取 {}", path.display()))?;
+                if path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
+                {
+                    let (rgba, _, _) = crate::file_preview::render_svg_rgba_sized(&bytes, 3.0)?;
+                    (DynamicImage::ImageRgba8(rgba), [255, 255, 255])
+                } else {
+                    let img = image::load_from_memory(&bytes)
+                        .context(t("Failed to decode image", "图片解码失败"))?;
+                    (img, [255, 255, 255])
+                }
+            }
+            Self::Render(render) => (render_image_to_dynamic(render)?, [255, 255, 255]),
+        };
+
+        encode_dynamic_image(&dynamic, &target_ext, opaque_bg)
+    }
+}
+
+fn normalize_image_ext(raw: &str) -> Option<&'static str> {
+    match raw
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "png" => Some("png"),
+        "jpg" | "jpeg" => Some("jpg"),
+        "webp" => Some("webp"),
+        "gif" => Some("gif"),
+        "bmp" => Some("bmp"),
+        "tif" | "tiff" => Some("tiff"),
+        "ico" => Some("ico"),
+        "svg" => Some("svg"),
+        _ => None,
+    }
+}
+
+pub(in crate::ui) fn extension_from_mime(mime: &str) -> &'static str {
+    match mime.trim().to_ascii_lowercase().as_str() {
+        "image/png" => "png",
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "image/bmp" => "bmp",
+        "image/tiff" => "tiff",
+        "image/x-icon" | "image/vnd.microsoft.icon" => "ico",
+        "image/svg+xml" => "svg",
+        _ => "png",
+    }
+}
+
+fn render_image_to_dynamic(render: &RenderImage) -> Result<DynamicImage> {
+    ensure!(
+        render.frame_count() > 0,
+        "{}",
+        t("Image has no frames", "图片没有可用帧")
+    );
+    let size = render.size(0);
+    let width = u32::try_from(size.width.0).unwrap_or(0);
+    let height = u32::try_from(size.height.0).unwrap_or(0);
+    ensure!(
+        width > 0 && height > 0,
+        "{}",
+        t("Invalid image dimensions", "图片尺寸无效")
+    );
+    let mut rgba = render
+        .as_bytes(0)
+        .context(t("Image pixel data unavailable", "图片像素数据不可用"))?
+        .to_vec();
+    for pixel in rgba.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    let buffer = image::RgbaImage::from_raw(width, height, rgba)
+        .context(t("Invalid image pixel buffer", "图片像素缓冲无效"))?;
+    Ok(DynamicImage::ImageRgba8(buffer))
+}
+
+fn encode_dynamic_image(
+    image: &DynamicImage,
+    target_ext: &str,
+    opaque_bg: [u8; 3],
+) -> Result<Vec<u8>> {
+    let format = match target_ext {
+        "jpg" => ImageFormat::Jpeg,
+        "webp" => ImageFormat::WebP,
+        "gif" => ImageFormat::Gif,
+        "bmp" => ImageFormat::Bmp,
+        "tiff" => ImageFormat::Tiff,
+        "ico" => ImageFormat::Ico,
+        _ => ImageFormat::Png,
+    };
+    let mut out = Cursor::new(Vec::new());
+    if format == ImageFormat::Jpeg {
+        let rgba = image.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        let mut rgb = image::RgbImage::new(w, h);
+        for (x, y, px) in rgba.enumerate_pixels() {
+            let a = u16::from(px[3]);
+            let inv = 255 - a;
+            let r = ((u16::from(px[0]) * a + u16::from(opaque_bg[0]) * inv + 127) / 255) as u8;
+            let g = ((u16::from(px[1]) * a + u16::from(opaque_bg[1]) * inv + 127) / 255) as u8;
+            let b = ((u16::from(px[2]) * a + u16::from(opaque_bg[2]) * inv + 127) / 255) as u8;
+            rgb.put_pixel(x, y, image::Rgb([r, g, b]));
+        }
+        DynamicImage::ImageRgb8(rgb)
+            .write_to(&mut out, ImageFormat::Jpeg)
+            .context(t("Failed to encode JPEG", "JPEG 编码失败"))?;
+    } else {
+        image
+            .write_to(&mut out, format)
+            .context(t("Failed to encode image", "图片编码失败"))?;
+    }
+    Ok(out.into_inner())
+}
+
+pub(in crate::ui) fn suggested_save_filename(
+    title: &str,
+    source: &ImageSaveSource,
+    format: ImageSaveFormat,
+) -> String {
+    let ext = source.default_extension(format);
+    let raw_name = if !title.trim().is_empty() {
+        title.trim().to_owned()
+    } else if let ImageSaveSource::FilePath(path) = source {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("")
+            .to_owned()
+    } else {
+        String::new()
+    };
+
+    // Strip a known image extension so changing formats (e.g. diagram.svg -> diagram.png)
+    // does not produce double extensions like `diagram.svg.png`.
+    let without_ext = match raw_name.rsplit_once('.') {
+        Some((stem, suffix)) if !stem.is_empty() && normalize_image_ext(suffix).is_some() => stem,
+        _ => raw_name.as_str(),
+    };
+
+    let mut clean = String::with_capacity(without_ext.len());
+    let mut prev_sep = false;
+    for ch in without_ext.chars() {
+        if ch.is_control() || matches!(ch, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+            if !prev_sep && !clean.is_empty() {
+                clean.push('-');
+                prev_sep = true;
+            }
+        } else if ch.is_whitespace() {
+            if !prev_sep && !clean.is_empty() {
+                clean.push(' ');
+                prev_sep = true;
+            }
+        } else {
+            clean.push(ch);
+            prev_sep = false;
+        }
+    }
+    let stem = clean.trim_matches(|ch: char| ch == '.' || ch == '-' || ch.is_whitespace());
+    let fallback = match source {
+        ImageSaveSource::Mermaid { .. } => "mermaid-diagram",
+        _ => "image",
+    };
+    let stem = if stem.is_empty() { fallback } else { stem };
+    format!("{stem}.{ext}")
+}
+
+fn default_save_directory(preferred: Option<PathBuf>) -> PathBuf {
+    if let Some(dir) = preferred.filter(|p| p.is_dir()) {
+        return dir;
+    }
+    if let Some(home) = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .filter(|v| !v.is_empty())
+    {
+        let home_path = PathBuf::from(home);
+        let downloads = home_path.join("Downloads");
+        if downloads.is_dir() {
+            return downloads;
+        }
+        if home_path.is_dir() {
+            return home_path;
+        }
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+pub(in crate::ui) fn prompt_save_image(
+    source: ImageSaveSource,
+    title: impl Into<String>,
+    format: ImageSaveFormat,
+    default_dir: Option<PathBuf>,
+    cx: &mut App,
+) {
+    let title = title.into();
+    let dir = default_save_directory(default_dir);
+    let suggested = suggested_save_filename(&title, &source, format);
+    let fallback_ext = source.default_extension(format);
+    let receive_path = cx.prompt_for_new_path(&dir, Some(&suggested));
+    cx.spawn(async move |cx| {
+        let result: Result<Option<PathBuf>, String> = match receive_path.await {
+            Ok(Ok(Some(mut path))) => {
+                if path.extension().is_none() {
+                    path.set_extension(&fallback_ext);
+                }
+                let save_path = path.clone();
+                cx.background_executor()
+                    .spawn(async move {
+                        let bytes = source.encode_for_path(&save_path, format)?;
+                        let directory = save_path.parent().unwrap_or_else(|| Path::new("."));
+                        let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+                        temporary.write_all(&bytes)?;
+                        temporary.persist(&save_path).map_err(|error| error.error)?;
+                        Ok::<PathBuf, anyhow::Error>(save_path)
+                    })
+                    .await
+                    .map(Some)
+                    .map_err(|error| error.to_string())
+            }
+            Ok(Ok(None)) => Ok(None),
+            Ok(Err(error)) => Err(error.to_string()),
+            Err(_) => Err(t("Save dialog returned no result", "保存对话框未返回结果").to_owned()),
+        };
+
+        cx.update(|cx| match result {
+            Ok(Some(path)) => {
+                notices::push_global_notice(
+                    notices::NoticeLevel::Success,
+                    tf!("Saved to {}", "已保存到 {}", path.display()),
+                    cx,
+                );
+            }
+            Ok(None) => {}
+            Err(error) => {
+                notices::push_global_notice(
+                    notices::NoticeLevel::Error,
+                    tf!("Save failed ({error})", "保存失败（{error}）"),
+                    cx,
+                );
+            }
+        });
+    })
+    .detach();
+}
+
+pub(in crate::ui) fn append_save_menu_items(
+    menu: gpui::component::menu::PopupMenu,
+    source: ImageSaveSource,
+    title: String,
+    default_dir: Option<PathBuf>,
+) -> gpui::component::menu::PopupMenu {
+    if source.supports_svg_export() {
+        let png_source = source.clone();
+        let png_title = title.clone();
+        let png_dir = default_dir.clone();
+        menu.item(
+            PopupMenuItem::new(t("Save as PNG…", "另存为 PNG…"))
+                .icon(gpui::assets::IconName::Download)
+                .on_click(move |_, _, cx| {
+                    prompt_save_image(
+                        png_source.clone(),
+                        png_title.clone(),
+                        ImageSaveFormat::Png,
+                        png_dir.clone(),
+                        cx,
+                    );
+                }),
+        )
+        .item(
+            PopupMenuItem::new(t("Save as SVG…", "另存为 SVG…"))
+                .icon(gpui::assets::IconName::Download)
+                .on_click(move |_, _, cx| {
+                    prompt_save_image(
+                        source.clone(),
+                        title.clone(),
+                        ImageSaveFormat::Svg,
+                        default_dir.clone(),
+                        cx,
+                    );
+                }),
+        )
+    } else {
+        let format = source.default_format();
+        menu.item(
+            PopupMenuItem::new(t("Save As…", "另存为…"))
+                .icon(gpui::assets::IconName::Download)
+                .on_click(move |_, _, cx| {
+                    prompt_save_image(
+                        source.clone(),
+                        title.clone(),
+                        format,
+                        default_dir.clone(),
+                        cx,
+                    );
+                }),
+        )
+    }
+}
+
 #[derive(Clone)]
 pub(in crate::ui) struct ImagePreviewItem {
     pub(in crate::ui) image: Arc<RenderImage>,
@@ -35,6 +488,8 @@ pub(in crate::ui) struct ImagePreviewItem {
     /// Ephemeral high-res renders (e.g. diagram preview SVGs) should release
     /// their GPU atlas tile when the modal closes.
     pub(in crate::ui) drop_on_close: bool,
+    /// Optional lossless/vector source used by "Save As". Falls back to encoding `image`.
+    pub(in crate::ui) save_source: Option<ImageSaveSource>,
 }
 
 impl ImagePreviewItem {
@@ -49,6 +504,7 @@ impl ImagePreviewItem {
             dimensions,
             fit_stage: false,
             drop_on_close: false,
+            save_source: None,
         }
     }
 
@@ -60,6 +516,17 @@ impl ImagePreviewItem {
     pub(in crate::ui) fn with_drop_on_close(mut self, drop_on_close: bool) -> Self {
         self.drop_on_close = drop_on_close;
         self
+    }
+
+    pub(in crate::ui) fn with_save_source(mut self, save_source: ImageSaveSource) -> Self {
+        self.save_source = Some(save_source);
+        self
+    }
+
+    pub(in crate::ui) fn resolved_save_source(&self) -> ImageSaveSource {
+        self.save_source
+            .clone()
+            .unwrap_or_else(|| ImageSaveSource::Render(self.image.clone()))
     }
 }
 
@@ -925,11 +1392,23 @@ impl Workspace {
                                         if item.id == preview_id {
                                             active_index = items.len();
                                         }
-                                        items.push(ImagePreviewItem::new(
-                                            render.clone(),
-                                            img_meta.name.clone(),
-                                            Some((img_meta.width, img_meta.height)),
-                                        ));
+                                        let save_source = decode_base64(&img_meta.data)
+                                            .map(|bytes| ImageSaveSource::Raw {
+                                                bytes: Arc::from(bytes),
+                                                extension: extension_from_mime(&img_meta.mime_type)
+                                                    .to_owned(),
+                                            })
+                                            .unwrap_or_else(|| {
+                                                ImageSaveSource::Render(render.clone())
+                                            });
+                                        items.push(
+                                            ImagePreviewItem::new(
+                                                render.clone(),
+                                                img_meta.name.clone(),
+                                                Some((img_meta.width, img_meta.height)),
+                                            )
+                                            .with_save_source(save_source),
+                                        );
                                     }
                                 }
                                 if !items.is_empty() {
@@ -1230,6 +1709,81 @@ impl Workspace {
         let is_grabbing = preview.pan_drag.is_some();
         let modal_focus = preview.focus.clone();
         let title_tip = current.title.clone();
+        let save_source = current.resolved_save_source();
+        let save_title = current.title.clone();
+        let save_dir = self.view.work_dir.clone();
+        let save_supports_svg = save_source.supports_svg_export();
+        let save_shortcut_tip = if cfg!(target_os = "macos") {
+            t("Save As (⌘S)", "另存为 (⌘S)")
+        } else {
+            t("Save As (Ctrl+S)", "另存为 (Ctrl+S)")
+        };
+        let save_button: AnyElement = if save_supports_svg {
+            let menu_source = save_source.clone();
+            let menu_title = save_title.clone();
+            let menu_dir = save_dir.clone();
+            Button::new("image-preview-save")
+                .debug_selector(|| "image-preview-save".into())
+                .ghost()
+                .xsmall()
+                .h(px(28.))
+                .px_2p5()
+                .rounded_full()
+                .bg(surfaces.over)
+                .border_1()
+                .border_color(surfaces.line)
+                .accessibility_label(t("Save As", "另存为"))
+                .tooltip(save_shortcut_tip)
+                .child(
+                    row()
+                        .items_center()
+                        .gap_1()
+                        .child(Icon::new(gpui::assets::IconName::Download).with_size(px(13.)))
+                        .child(t("Save As", "另存为"))
+                        .child(Icon::new(IconName::ChevronDown).with_size(px(11.))),
+                )
+                .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                    append_save_menu_items(
+                        menu,
+                        menu_source.clone(),
+                        menu_title.clone(),
+                        menu_dir.clone(),
+                    )
+                })
+                .into_any_element()
+        } else {
+            let click_source = save_source.clone();
+            let click_title = save_title.clone();
+            let click_dir = save_dir.clone();
+            let click_format = click_source.default_format();
+            Button::new("image-preview-save")
+                .debug_selector(|| "image-preview-save".into())
+                .ghost()
+                .xsmall()
+                .h(px(28.))
+                .px_2p5()
+                .rounded_full()
+                .bg(surfaces.over)
+                .border_1()
+                .border_color(surfaces.line)
+                .icon(Icon::new(gpui::assets::IconName::Download).with_size(px(13.)))
+                .label(t("Save As", "另存为"))
+                .accessibility_label(t("Save As", "另存为"))
+                .tooltip(save_shortcut_tip)
+                .on_click(move |_, _, cx| {
+                    prompt_save_image(
+                        click_source.clone(),
+                        click_title.clone(),
+                        click_format,
+                        click_dir.clone(),
+                        cx,
+                    );
+                })
+                .into_any_element()
+        };
+        let stage_menu_source = save_source;
+        let stage_menu_title = save_title;
+        let stage_menu_dir = save_dir;
         let reset_tip = if total > 1 {
             t(
                 "Reset view (Ctrl+0) · Ctrl+Scroll to zoom, Scroll to switch images, drag to pan",
@@ -1350,7 +1904,16 @@ impl Workspace {
                             };
                             let bounds = preview.stage_bounds.get();
                             let (base_w, base_h) = preview.base_size.get();
-                            if no_alt && (k.key == "=" || k.key == "+") {
+                            if primary && no_alt && !k.modifiers.shift && k.key.eq_ignore_ascii_case("s") {
+                                if let Some(item) = preview.items.get(preview.index) {
+                                    let source = item.resolved_save_source();
+                                    let format = source.default_format();
+                                    let title = item.title.clone();
+                                    let dir = s.view.work_dir.clone();
+                                    prompt_save_image(source, title, format, dir, cx);
+                                }
+                                cx.stop_propagation();
+                            } else if no_alt && (k.key == "=" || k.key == "+") {
                                 if preview.zoom_at(
                                     file_preview::ZOOM_STEP_FACTOR,
                                     None,
@@ -1635,6 +2198,7 @@ impl Workspace {
                                                     ),
                                             )
                                         })
+                                        .child(save_button)
                                         .child(
                                             Button::new("image-preview-close")
                                                 .ghost()
@@ -1734,7 +2298,15 @@ impl Workspace {
                                                 el.opacity(0.35 + 0.65 * ease)
                                             },
                                         ),
-                                ),
+                                )
+                                .context_menu(move |menu, _, _| {
+                                    append_save_menu_items(
+                                        menu,
+                                        stage_menu_source.clone(),
+                                        stage_menu_title.clone(),
+                                        stage_menu_dir.clone(),
+                                    )
+                                }),
                         )
                         .with_animation(
                             "image-preview-card-enter",
@@ -2167,6 +2739,153 @@ mod tests {
         assert!(
             shrunk_scale < 1.0,
             "scrolling down should zoom out below 100%, got {shrunk_scale}"
+        );
+    }
+
+    #[test]
+    fn image_save_as_encodes_render_bgra_and_mermaid_svg_png_cleanly() {
+        use super::{
+            Arc, Frame, ImageSaveFormat, ImageSaveSource, Path, RenderImage,
+            suggested_save_filename,
+        };
+        use image::{ImageFormat, Rgba};
+
+        // RenderImage holds BGRA8: BGRA(30, 140, 220, 255) == RGB(220, 140, 30).
+        let render = Arc::new(RenderImage::new([Frame::new(
+            image::RgbaImage::from_pixel(16, 12, Rgba([30, 140, 220, 255])),
+        )]));
+        let render_src = ImageSaveSource::Render(render);
+        assert!(!render_src.supports_svg_export());
+        assert_eq!(
+            suggested_save_filename("shot:1/2?.png", &render_src, ImageSaveFormat::Original),
+            "shot-1-2.png"
+        );
+        let png_bytes = render_src
+            .encode_for_path(Path::new("out.png"), ImageSaveFormat::Png)
+            .expect("render image should encode to PNG");
+        assert_eq!(image::guess_format(&png_bytes).ok(), Some(ImageFormat::Png));
+        let decoded = image::load_from_memory(&png_bytes).unwrap().to_rgba8();
+        assert_eq!(decoded.dimensions(), (16, 12));
+        assert_eq!(*decoded.get_pixel(0, 0), Rgba([220, 140, 30, 255]));
+
+        // JPEG conversion should flatten alpha cleanly without failing.
+        let jpg_bytes = render_src
+            .encode_for_path(Path::new("out.jpg"), ImageSaveFormat::Original)
+            .expect("render image should convert to JPEG");
+        assert_eq!(
+            image::guess_format(&jpg_bytes).ok(),
+            Some(ImageFormat::Jpeg)
+        );
+
+        // Mermaid source supports both opaque-background SVG and high-res PNG export.
+        let mermaid_src = ImageSaveSource::Mermaid {
+            source: "flowchart TD\n  A[Start] --> B[Done]\n".to_owned(),
+            dark: true,
+            fallback_svg: Arc::from("<svg/>"),
+        };
+        assert!(mermaid_src.supports_svg_export());
+        assert_eq!(
+            suggested_save_filename("Mermaid 流程图", &mermaid_src, ImageSaveFormat::Png),
+            "Mermaid 流程图.png"
+        );
+        assert_eq!(
+            suggested_save_filename("Mermaid 流程图.png", &mermaid_src, ImageSaveFormat::Svg),
+            "Mermaid 流程图.svg"
+        );
+
+        let svg_bytes = mermaid_src
+            .encode_for_path(Path::new("chart.svg"), ImageSaveFormat::Svg)
+            .expect("mermaid should export SVG");
+        let svg_text = std::str::from_utf8(&svg_bytes).expect("exported SVG must be UTF-8");
+        assert!(svg_text.contains("<svg"), "expected valid SVG output");
+        assert!(
+            svg_text.contains("#0F172A"),
+            "dark-mode Mermaid export should include opaque dark backdrop"
+        );
+
+        let diagram_png = mermaid_src
+            .encode_for_path(Path::new("chart.png"), ImageSaveFormat::Png)
+            .expect("mermaid should export PNG");
+        assert_eq!(
+            image::guess_format(&diagram_png).ok(),
+            Some(ImageFormat::Png)
+        );
+        let decoded_diagram = image::load_from_memory(&diagram_png).unwrap().to_rgba8();
+        assert!(decoded_diagram.width() > 50 && decoded_diagram.height() > 50);
+        assert_eq!(
+            decoded_diagram.get_pixel(0, 0)[3],
+            255,
+            "exported Mermaid PNG should have an opaque background"
+        );
+    }
+
+    #[gpui::test]
+    fn image_preview_modal_renders_save_as_button_for_images_and_mermaid(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::{
+            Arc, Click, Frame, ImagePreview, ImagePreviewItem, ImageSaveSource, RenderImage,
+        };
+        use crate::ui::Workspace;
+        use image::Rgba;
+
+        cx.update(gpui::init);
+        let dir = tempfile::tempdir().unwrap();
+        let unavailable_dir = dir.path().join("missing-yi-code-dir");
+        let (workspace, cx) = cx.add_window_view(|w, cx| {
+            let mut workspace = Workspace::new(unavailable_dir, w, cx);
+            workspace.error = None;
+            workspace
+        });
+
+        let img = Arc::new(RenderImage::new([Frame::new(
+            image::RgbaImage::from_pixel(320, 200, Rgba([30, 50, 90, 255])),
+        )]));
+
+        // 1. Plain raster image preview shows the Save As button.
+        workspace.update_in(cx, |ws, w, cx| {
+            ws.click(
+                Click::OpenImagePreview(ImagePreview::new(
+                    vec![ImagePreviewItem::new(
+                        img.clone(),
+                        "shot.png",
+                        Some((320, 200)),
+                    )],
+                    0,
+                )),
+                w,
+                cx,
+            );
+        });
+        cx.update(|w, cx| w.draw(cx).clear(cx));
+        assert!(
+            cx.debug_bounds("image-preview-save").is_some(),
+            "image preview modal should render Save As button for raster images"
+        );
+
+        // 2. Mermaid diagram preview also renders the Save As button (PNG/SVG dropdown).
+        workspace.update_in(cx, |ws, w, cx| {
+            ws.click(
+                Click::OpenImagePreview(ImagePreview::new(
+                    vec![
+                        ImagePreviewItem::new(img, "Mermaid 流程图", Some((600, 300)))
+                            .with_fit_stage(true)
+                            .with_save_source(ImageSaveSource::Mermaid {
+                                source: "flowchart LR\n  A --> B\n".to_owned(),
+                                dark: true,
+                                fallback_svg: Arc::from("<svg/>"),
+                            }),
+                    ],
+                    0,
+                )),
+                w,
+                cx,
+            );
+        });
+        cx.update(|w, cx| w.draw(cx).clear(cx));
+        assert!(
+            cx.debug_bounds("image-preview-save").is_some(),
+            "image preview modal should render Save As dropdown for Mermaid diagrams"
         );
     }
 }

@@ -530,7 +530,7 @@ pub(crate) async fn connect(
             .await;
     }
 
-    let mut saw_cli_prefix = false;
+    let mut cli_prefix = None;
     if task.acp.is_some() {
         if let Ok(messages_data) = rpc
             .request(json!({"type": "get_messages"}), Duration::from_secs(20))
@@ -538,7 +538,7 @@ pub(crate) async fn connect(
             && let Some(messages) = messages_data.get("messages").and_then(Value::as_array)
             && !messages.is_empty()
         {
-            saw_cli_prefix = replay_messages(messages, &cwd, events);
+            cli_prefix = replay_messages(messages, &cwd, events);
             let _ = events.try_send(Event::HistoryLoaded);
         }
         if let Ok(stats) = rpc
@@ -583,7 +583,7 @@ pub(crate) async fn connect(
         (!config.is_empty()).then_some(config),
     ));
 
-    let mut pending_host = if saw_cli_prefix { None } else { host };
+    let mut pending_host = host.filter(|host| host.cli.prompt_needed(cli_prefix.as_deref()));
 
     loop {
         tokio::select! {
@@ -687,6 +687,7 @@ pub(crate) async fn connect(
                     break;
                 };
                 match input {
+                    Input::Extensions(_) => unreachable!("handled by the session worker"),
                     Input::Prompt(text, attachments) => {
                         if let Some(instructions) = acp::parse_compact_command(&text) {
                             if !attachments.images.is_empty() || !attachments.files.is_empty() {
@@ -1686,8 +1687,12 @@ fn build_tool_call_end_update(
     ToolCallUpdate::new(ToolCallId::new(call_id), fields)
 }
 
-fn replay_messages(messages: &[Value], cwd: &Path, events: &async_channel::Sender<Event>) -> bool {
-    let mut saw_cli_prefix = false;
+fn replay_messages(
+    messages: &[Value],
+    cwd: &Path,
+    events: &async_channel::Sender<Event>,
+) -> Option<String> {
+    let mut cli_prefix = None;
     let mut tool_calls: HashMap<String, (String, Value)> = HashMap::new();
     let mut resolved_tools: HashSet<String> = HashSet::new();
 
@@ -1699,21 +1704,23 @@ fn replay_messages(messages: &[Value], cwd: &Path, events: &async_channel::Sende
             "user" => {
                 let user_msg_id = format!("pi-user-{msg_idx}");
                 if let Some(text) = msg.get("content").and_then(Value::as_str) {
-                    if emit_replayed_user_text(text, Some(user_msg_id.as_str()), events) {
-                        saw_cli_prefix = true;
+                    if let Some(prefix) =
+                        emit_replayed_user_text(text, Some(user_msg_id.as_str()), events)
+                    {
+                        cli_prefix = Some(prefix);
                     }
                 } else if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
                     for block in blocks {
                         match block.get("type").and_then(Value::as_str) {
                             Some("text") => {
                                 if let Some(text) = block.get("text").and_then(Value::as_str)
-                                    && emit_replayed_user_text(
+                                    && let Some(prefix) = emit_replayed_user_text(
                                         text,
                                         Some(user_msg_id.as_str()),
                                         events,
                                     )
                                 {
-                                    saw_cli_prefix = true;
+                                    cli_prefix = Some(prefix);
                                 }
                             }
                             Some("image") => {
@@ -1869,7 +1876,7 @@ fn replay_messages(messages: &[Value], cwd: &Path, events: &async_channel::Sende
         }
     }
 
-    saw_cli_prefix
+    cli_prefix
 }
 
 fn start_compaction_tool(
@@ -1917,19 +1924,13 @@ fn emit_replayed_user_text(
     text: &str,
     message_id: Option<&str>,
     events: &async_channel::Sender<Event>,
-) -> bool {
-    let mut saw_prefix = false;
-    let display_text = if text.contains("[yi-code CLI]") {
-        saw_prefix = true;
-        let clean = crate::cli::user_text(text);
-        if clean.len() < text.len() {
-            let prefix = &text[..text.len() - clean.len()];
-            let _ = events.try_send(Event::InjectedPrompt(prefix.to_owned()));
-        }
-        clean
-    } else {
-        text
-    };
+) -> Option<String> {
+    let display_text = crate::cli::user_text(text);
+    let prefix = (display_text.len() < text.len())
+        .then(|| text[..text.len() - display_text.len()].to_owned());
+    if let Some(prefix) = &prefix {
+        let _ = events.try_send(Event::InjectedPrompt(prefix.clone()));
+    }
     if !display_text.is_empty() {
         let mut chunk = ContentChunk::new(ContentBlock::Text(TextContent::new(display_text)));
         if let Some(id) = message_id {
@@ -1939,7 +1940,7 @@ fn emit_replayed_user_text(
             chunk,
         ))));
     }
-    saw_prefix
+    prefix
 }
 
 fn parse_extension_ui_question(method: &str, msg: &Value) -> Option<(UiMethod, Question)> {
@@ -2231,7 +2232,7 @@ mod tests {
                 "isError": false
             }),
         ];
-        assert!(!replay_messages(&messages, Path::new("D:/repo"), &tx));
+        assert!(replay_messages(&messages, Path::new("D:/repo"), &tx).is_none());
         let mut count = 0;
         while rx.try_recv().is_ok() {
             count += 1;

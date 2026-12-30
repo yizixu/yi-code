@@ -38,9 +38,19 @@ impl<F: Fn(Agent) -> bool> Catalog for ScheduleCatalog<'_, F> {
         })
     }
 
-    fn bot(&self, id: Uuid) -> Option<(Agent, &str)> {
-        let bot = self.library.global_bot(id)?;
-        Some((bot.agent, &bot.prompt))
+    fn bot(&self, id: Uuid, delegated: bool) -> Result<(Agent, &str)> {
+        let bot = self.library.global_bot(id).context(t(
+            "Target bot does not exist or has been deleted",
+            "目标 Bot 不存在或已被删除",
+        ))?;
+        ensure!(
+            !delegated || !bot.defaults.extensions.tools.contains("fleet"),
+            yi_session::ErrorCode::Forbidden.message(t(
+                "A delegated schedule cannot run a Bot with the fleet tool group",
+                "跨机派单计划不能运行挂载了 fleet 工具组的 Bot",
+            ))
+        );
+        Ok((bot.agent, &bot.prompt))
     }
 
     fn can_use(&self, agent: Agent) -> bool {
@@ -142,6 +152,7 @@ fn build_draft(
 ) -> Result<ScheduleDraft> {
     let cli::ScheduleSaveArgs {
         id,
+        delegated,
         name,
         once,
         every,
@@ -189,6 +200,7 @@ fn build_draft(
     )?;
     Ok(ScheduleDraft {
         id,
+        delegated,
         name: name
             .or_else(|| existing.map(|t| t.name.clone()))
             .context(t(
@@ -578,6 +590,73 @@ mod tests {
     };
 
     #[test]
+    fn delegated_bot_rechecks_live_tools_when_a_due_run_resumes() -> Result<()> {
+        use crate::schedule::{Action, Preparation};
+        use crate::store::Bot;
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::open(dir.path().to_owned())?;
+        let mut bot = Bot {
+            id: Uuid::new_v4(),
+            name: "巡检".into(),
+            agent: Agent::CodexChat,
+            prompt: "检查构建".into(),
+            defaults: Default::default(),
+        };
+        store.save_global_bot(bot.clone())?;
+        let mut schedules = ScheduleStore::load(dir.path());
+        let now = Local::now();
+        let mut draft = ScheduleDraft {
+            id: None,
+            delegated: true,
+            name: "巡检".into(),
+            enabled: true,
+            trigger: ScheduleTrigger::Interval { every_minutes: 1 },
+            target: ScheduleTarget::Bot {
+                workspace_id: "scratch".into(),
+                bot_id: bot.id,
+                reuse_session: false,
+            },
+            prompt: String::new(),
+            catch_up: false,
+        };
+        let task = schedules.upsert(draft.clone(), now)?;
+        draft.delegated = false;
+        draft.id = Some(task.id);
+        assert!(schedules.upsert(draft, now)?.delegated);
+        let mut schedules = ScheduleStore::load(dir.path());
+        schedules.poll(now)?;
+        assert_eq!(
+            schedules.poll(now + chrono::Duration::minutes(1))?,
+            [task.id]
+        );
+        let schedules = ScheduleStore::load(dir.path());
+        let mut queues = store.open_message_queues()?;
+        let catalog = ScheduleCatalog {
+            library: &store.library,
+            can_use: |_: Agent| true,
+        };
+        assert!(
+            matches!(schedules.dispatch_next(&catalog, &mut queues, None)?,
+            Action::Prepare(Preparation::RunBot {bot_id, ..}) if bot_id == bot.id)
+        );
+        bot.defaults.extensions.tools.insert("fleet".into());
+        store.save_global_bot(bot.clone())?;
+        let catalog = ScheduleCatalog {
+            library: &store.library,
+            can_use: |_: Agent| true,
+        };
+        assert!(catalog.bot(bot.id, false).is_ok());
+        let denied = schedules
+            .dispatch_next(&catalog, &mut queues, None)
+            .unwrap_err();
+        assert_eq!(
+            yi_session::CommandError::from_error(&denied).code,
+            yi_session::ErrorCode::Forbidden
+        );
+        Ok(())
+    }
+
+    #[test]
     fn manual_run_response_reports_the_persisted_record() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut store = Store::open(dir.path().to_owned())?;
@@ -596,6 +675,7 @@ mod tests {
             |_| true,
             ScheduleDraft {
                 id: None,
+                delegated: false,
                 name: "巡检".into(),
                 enabled: false,
                 trigger: ScheduleTrigger::Interval { every_minutes: 60 },

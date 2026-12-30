@@ -1,6 +1,5 @@
 use super::*;
 use anyhow::{Context as _, Result, ensure};
-use std::path::Path;
 use yi_engine::cli::Workspace as Work;
 
 #[derive(Clone, Deserialize)]
@@ -28,10 +27,6 @@ pub(super) struct WorkspaceForm {
     error: Option<String>,
 }
 
-fn workspace_command(dir: &Path, action: Work) -> Result<Value> {
-    cli::call_connected(dir, cli::Command::Workspace { action })
-}
-
 impl WorkspaceTarget {
     fn title(&self) -> &'static str {
         match self {
@@ -44,7 +39,8 @@ impl WorkspaceTarget {
         !name.is_empty() && !matches!(self, Self::Rename { name: current, .. } if current == name)
     }
 
-    fn submit(&mut self, dir: &Path, name: String) -> Result<WorkspaceUpdate> {
+    fn submit(&mut self, client: &Client, name: String) -> Result<WorkspaceUpdate> {
+        let workspace_command = |action| client.call_connected(cli::Command::Workspace { action });
         match self {
             Self::Create { project, add } => {
                 let just_added = *add;
@@ -53,7 +49,8 @@ impl WorkspaceTarget {
                         path: project.path.clone(),
                         name: None,
                     };
-                    let receipt = cli::call_connected(dir, cli::Command::Project { action })
+                    let receipt = client
+                        .call_connected(cli::Command::Project { action })
                         .context(t("Failed to add project", "添加项目失败"))?;
                     // 宿主可能把所选目录归一到 Git 根目录，重试也使用该路径。
                     *project = serde_json::from_value(receipt).context(t(
@@ -68,7 +65,7 @@ impl WorkspaceTarget {
                     new_worktree: false,
                     worktree: None,
                 };
-                let id = workspace_command(dir, action)
+                let id = workspace_command(action)
                     .and_then(|receipt| {
                         receipt["id"]
                             .as_str()
@@ -89,7 +86,7 @@ impl WorkspaceTarget {
                             t("Failed to create workspace", "创建工作区失败")
                         }
                     })?;
-                let warning = workspace_command(dir, Work::Select { id: id.clone() })
+                let warning = workspace_command(Work::Select { id: id.clone() })
                     .and_then(|receipt| {
                         ensure!(
                             receipt["applied"] == true,
@@ -115,7 +112,7 @@ impl WorkspaceTarget {
                     worktree: None,
                     project_dir: false,
                 };
-                let receipt = workspace_command(dir, action)
+                let receipt = workspace_command(action)
                     .context(t("Failed to rename workspace", "重命名工作区失败"))?;
                 ensure!(
                     receipt["applied"] == true,
@@ -135,26 +132,34 @@ impl ConnectedWorkspace {
         weak: WeakEntity<Self>,
         cx: &App,
     ) -> PopupMenu {
-        if !self.catalog.workspaces.is_empty() {
+        if !self.can_write() {
+            return menu;
+        }
+        if self.has_host_navigation() || !self.catalog.workspaces.is_empty() {
             menu = menu.separator();
         }
+        let generation = self.host_generation;
         let busy = self.loading || self.chat_busy(cx);
-        let add = weak.clone();
+        if self.client.cloud_device().is_none() {
+            let add = weak.clone();
+            menu = menu.item(
+                PopupMenuItem::new(t(
+                    "Add Project & Create Workspace…",
+                    "添加项目并新建工作区…",
+                ))
+                .icon(Asset::FolderPlus)
+                .disabled(busy)
+                .on_click(move |_, window, cx| {
+                    let _ = add.update(cx, |workspace, cx| {
+                        if workspace.host_generation == generation {
+                            workspace.choose_project_folder(window, cx);
+                        }
+                    });
+                }),
+            );
+        }
         let create = weak.clone();
         menu.item(
-            PopupMenuItem::new(t(
-                "Add Project & Create Workspace…",
-                "添加项目并新建工作区…",
-            ))
-            .icon(Asset::FolderPlus)
-            .disabled(busy)
-            .on_click(move |_, window, cx| {
-                let _ = add.update(cx, |workspace, cx| {
-                    workspace.choose_project_folder(window, cx)
-                });
-            }),
-        )
-        .item(
             PopupMenuItem::new(t(
                 "New Workspace in Existing Project…",
                 "在已有项目新建工作区…",
@@ -162,7 +167,11 @@ impl ConnectedWorkspace {
             .icon(Asset::Plus)
             .disabled(busy)
             .on_click(move |_, window, cx| {
-                let _ = create.update(cx, |workspace, cx| workspace.load_projects(window, cx));
+                let _ = create.update(cx, |workspace, cx| {
+                    if workspace.host_generation == generation {
+                        workspace.load_projects(window, cx);
+                    }
+                });
             }),
         )
         .when(self.workspace_for_rename().is_some(), |menu| {
@@ -172,8 +181,10 @@ impl ConnectedWorkspace {
                     .disabled(busy)
                     .on_click(move |_, window, cx| {
                         let _ = weak.update(cx, |_, cx| {
-                            cx.defer_in(window, |workspace, window, cx| {
-                                workspace.rename_workspace(window, cx);
+                            cx.defer_in(window, move |workspace, window, cx| {
+                                if workspace.host_generation == generation {
+                                    workspace.rename_workspace(window, cx);
+                                }
                             });
                         });
                     }),
@@ -189,14 +200,14 @@ impl ConnectedWorkspace {
     }
 
     fn can_open_workspace_form(&self, cx: &App) -> bool {
-        !self.loading && !self.chat_busy(cx)
+        self.can_write() && !self.loading && !self.chat_busy(cx)
     }
 
     fn choose_project_folder(&mut self, window: &Window, cx: &mut Context<Self>) {
         if !self.can_open_workspace_form(cx) {
             return;
         }
-        self.set_loading(true, cx);
+        self.set_loading(true, window, cx);
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -206,7 +217,7 @@ impl ConnectedWorkspace {
         cx.spawn_in(window, async move |this, cx| {
             let result = paths.await;
             let _ = this.update_in(cx, |workspace, window, cx| {
-                workspace.set_loading(false, cx);
+                workspace.set_loading(false, window, cx);
                 match result {
                     Ok(Ok(Some(paths))) => {
                         if let Some(path) = paths.into_iter().next() {
@@ -242,17 +253,17 @@ impl ConnectedWorkspace {
         if !self.can_open_workspace_form(cx) {
             return;
         }
-        self.set_loading(true, cx);
-        let dir = self.dir.clone();
+        self.set_loading(true, window, cx);
+        let client = self.client.clone();
         let task = cx.background_executor().spawn(async move {
             let action = cli::Project::List;
-            let value = cli::call_connected(&dir, cli::Command::Project { action })?;
+            let value = client.call_connected(cli::Command::Project { action })?;
             Ok::<Vec<ProjectItem>, anyhow::Error>(serde_json::from_value(value)?)
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |workspace, window, cx| {
-                workspace.set_loading(false, cx);
+                workspace.set_loading(false, window, cx);
                 match result {
                     Ok(projects) => {
                         let current = workspace
@@ -278,13 +289,19 @@ impl ConnectedWorkspace {
                                 cx,
                             );
                         } else {
-                            workspace.error = Some(
+                            let message = if let Some(device) = workspace.client.cloud_device() {
+                                tf!(
+                                    "Add a project on {device} first.",
+                                    "请先在设备「{device}」上添加项目",
+                                )
+                            } else {
                                 t(
                                     "No projects yet. Choose a folder to add a project first.",
                                     "暂无项目，请先选择目录添加项目",
                                 )
-                                .into(),
-                            );
+                                .to_owned()
+                            };
+                            workspace.error = Some(message);
                         }
                     }
                     Err(error) => {
@@ -324,6 +341,9 @@ impl ConnectedWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.can_write() {
+            return;
+        }
         let input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(t("Enter workspace name", "输入工作区名称"))
         });
@@ -360,7 +380,7 @@ impl ConnectedWorkspace {
             previous_focus,
             error: None,
         });
-        self.set_loading(false, cx);
+        self.set_loading(false, window, cx);
     }
 
     fn close_workspace_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -368,7 +388,7 @@ impl ConnectedWorkspace {
             return;
         }
         if let Some(form) = self.workspace_form.take() {
-            self.set_loading(false, cx);
+            self.set_loading(false, window, cx);
             if let Some(focus) = form.previous_focus {
                 focus.focus(window, cx);
             }
@@ -376,7 +396,7 @@ impl ConnectedWorkspace {
     }
 
     fn submit_workspace_form(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.loading {
+        if !self.can_write() || self.loading {
             return;
         }
         let Some(form) = &mut self.workspace_form else {
@@ -390,16 +410,16 @@ impl ConnectedWorkspace {
         let name = name.to_owned();
         let mut target = form.target.clone();
         form.error = None;
-        self.set_loading(true, cx);
-        let dir = self.dir.clone();
+        self.set_loading(true, window, cx);
+        let client = self.client.clone();
         let task = cx.background_executor().spawn(async move {
-            let result = target.submit(&dir, name);
+            let result = target.submit(&client, name);
             (target, result)
         });
         cx.spawn_in(window, async move |this, cx| {
             let (target, result) = task.await;
             let _ = this.update_in(cx, |workspace, window, cx| {
-                workspace.set_loading(false, cx);
+                workspace.set_loading(false, window, cx);
                 match result {
                     Ok(update) => {
                         workspace.close_workspace_form(window, cx);
@@ -435,7 +455,7 @@ impl ConnectedWorkspace {
             WorkspaceTarget::Rename { .. } => t("Save Changes", "保存修改"),
         };
         let name = form.input.read(cx).value();
-        let can_submit = !self.loading && form.target.accepts_name(name.trim());
+        let can_submit = self.can_write() && !self.loading && form.target.accepts_name(name.trim());
         div()
             .id("connected-workspace-backdrop")
             .absolute()
@@ -484,7 +504,7 @@ impl ConnectedWorkspace {
                                 Input::new(&form.input)
                                     .h(px(ACTION_HEIGHT))
                                     .aria_label(t("Workspace name", "工作区名称"))
-                                    .disabled(self.loading),
+                                    .disabled(self.loading || !self.can_write()),
                             ),
                     )
                     .child(
@@ -499,16 +519,18 @@ impl ConnectedWorkspace {
                                         workspace.close_workspace_form(window, cx);
                                     })),
                             )
-                            .child(
-                                Button::new("submit-workspace-form")
-                                    .primary()
-                                    .label(label)
-                                    .loading(self.loading)
-                                    .disabled(!can_submit)
-                                    .on_click(cx.listener(|workspace, _, window, cx| {
-                                        workspace.submit_workspace_form(window, cx)
-                                    })),
-                            ),
+                            .when(self.can_write(), |d| {
+                                d.child(
+                                    Button::new("submit-workspace-form")
+                                        .primary()
+                                        .label(label)
+                                        .loading(self.loading)
+                                        .disabled(!can_submit)
+                                        .on_click(cx.listener(|workspace, _, window, cx| {
+                                            workspace.submit_workspace_form(window, cx)
+                                        })),
+                                )
+                            }),
                     ),
             )
     }
@@ -555,7 +577,7 @@ impl ConnectedWorkspace {
                             "选择项目 · {}",
                             project.name
                         ))
-                        .disabled(self.loading)
+                        .disabled(self.loading || !self.can_write())
                         .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
                             menu = menu.scrollable(true).max_h(px(280.)).max_w(px(440.));
                             for project in projects.iter().cloned() {

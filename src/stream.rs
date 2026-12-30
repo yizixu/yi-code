@@ -49,6 +49,8 @@ pub enum Input {
         repeat: bool,
     },
     Scroll(i32),
+    ScrollTo(u64),
+    ScrollToBottom,
     Paste(String),
     Text(String),
 }
@@ -81,6 +83,12 @@ impl Channel {
 
     pub fn same_session(&self, other: &Self) -> bool {
         self.0.same_channel(&other.0)
+    }
+
+    #[cfg(test)]
+    pub fn test_channel() -> (Self, mpsc::Receiver<Input>) {
+        let (tx, rx) = mpsc::channel(64);
+        (Self(tx), rx)
     }
 }
 
@@ -475,6 +483,16 @@ async fn run(
                     Input::Paste(text) => emulator.paste(text)?,
                     Input::Scroll(lines) => {
                         emulator.scroll(lines);
+                        dirty = true;
+                        continue;
+                    }
+                    Input::ScrollTo(offset) => {
+                        emulator.scroll_to_offset(offset);
+                        dirty = true;
+                        continue;
+                    }
+                    Input::ScrollToBottom => {
+                        emulator.scroll_to_bottom();
                         dirty = true;
                         continue;
                     }

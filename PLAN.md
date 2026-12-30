@@ -1,12 +1,12 @@
 # yi-code 架构改造计划
 
-目标是让桌面、CLI、MCP 和移动网关共用业务规则，让会话与调度能在普通 Rust 测试中运行。沿用现有 Command、Event、Worker 和 Store，按一条可验证的业务流程逐步迁移。
+目标是让桌面、CLI、MCP 和手机端共用主机业务规则，让会话与调度能在普通 Rust 测试中运行。沿用现有 Command、Event、Worker 和 Store，按一条可验证的业务流程逐步迁移。
 
 | 顺序 | 改造范围 | 验收条件 |
 | --- | --- | --- |
 | 1（已完成） | 定时任务的创建、编辑、启停、删除统一由存储模块提交 | 模拟写入失败，CLI 返回错误，桌面保留原状态。恢复写入后重试并重新加载，结果一致 |
 | 2（已完成） | 提取单轮会话结束判定，实时处理和后台回放共用规则 | 普通 Rust 测试覆盖完成、取消、拒绝、限额和网络中断。GPUI 测试验证队列、通知和取消回放 |
-| 3（本地通过，待远端验证） | 清理格式和 Clippy 存量问题，接入 Windows 持续集成 | 合入主分支前，GitHub Actions 的 Rust 与移动网关及 Web 宿主两项检查均通过 |
+| 3（本地通过，待远端验证） | 清理格式和 Clippy 存量问题，接入 Windows 持续集成 | 合入主分支前，GitHub Actions 的 Rust、手机 Web 和云中继检查均通过 |
 | 4（本地通过，待 Linux CI 验证） | 将会话状态、队列、协作回执和 Worker 传输提取为独立的 `yi-session` 包 | 无 GPUI 验证发送、审批、取消、断线恢复、重试与前端接管。桌面、CLI、MCP 共用会话规则 |
 | 5（本地通过，待 Linux CI 验证） | 将触发时间计算、轮询、持久队列和四种目标的分发提取到 `yi-session` | 重启恢复已推进计划的任务，按执行 ID 补写已投递记录。验证模型配置失败、会话复用、群聊轮次去重及 CLI、MCP 入口 |
 | 6.1（普通会话本地通过） | 通过 `yi serve` 在 Tokio 中直接驱动会话引擎 | 空目录启动、CLI 和 MCP 跨端收发、断线后重连、桌面双向接管，核对消息 ID 和投递次数 |
@@ -21,18 +21,20 @@
 | 7.3（Windows 本地通过） | 主聊天区通过宿主读取并修改会话模型、思考强度和速度 | 核对客户端和 CLI 双向同步、忙碌禁用、拒绝后保留实际值，以及桌面接管后客户端重连 |
 | 7.4（Windows 本地通过） | 主聊天区通过宿主将待发消息移到队首或插入当前轮 | 两种宿主按消息 ID 验证队列顺序、过期轮次、拒绝后的独立回执与取消权限，以及并发插话只投递一次 |
 | 7.5（Windows 本地通过） | 主聊天区通过宿主归档和恢复会话 | 两种宿主验证归档与恢复后的侧栏、选中项、草稿及附件归属，核对跨端刷新、审批阻止和恢复后的清理警告 |
-| 7.6（Windows 本地通过） | 移动网关和移动端按引擎返回的插话能力和轮次操作队列 | 运行时不支持插话或等待审批、回答时隐藏入口。跨轮提交被拒后保留原队列，并发操作只投递一次 |
+| 7.6（Windows 本地通过） | 手机端按引擎返回的插话能力和轮次操作队列 | 运行时不支持插话或等待审批、回答时隐藏入口。跨轮提交被拒后保留原队列，并发操作只投递一次 |
 | 7.7（Windows 本地通过） | 跨端未读同步 | list、show 和 watch 同步 unread，前台可见的主聊天区标记已读，多个订阅者收到同一结果 |
 | 7.8（Windows 本地通过） | 会话管理和回执 | 主聊天区可复制 ID、确认删除，归档失败显示原因，恢复成功后的清理警告送达移动端 |
 | 8.1（Windows 本地通过） | 工作区和项目 | 连接客户端添加项目、新建工作区和改名。独立宿主支持工作区管理、Git 和项目脚本管理 |
 | 8.2（Windows 本地通过） | 群聊、Bot 和回传 | 两种宿主共用成员创建与变更检查，终端用户可确认成员审批。待发通知失败后可重试 |
 | 8.3（Windows 本地通过） | 调度管理和通知 | 任务保存、启停、手动触发和执行回执由引擎处理，记录补写成功后只通知一次 |
 | 8.4（Windows 本地通过） | 会话默认值和供应商 | 独立宿主查询本地安装、模型，启停供应商，保存新会话默认值并保留桌面设置 |
-| 9.1（Windows 本地通过） | 命令、快照和错误 | catalog 声明宿主能力，CLI 与 MCP 提供错误码，移动网关按错误码处理 |
+| 9.1（Windows 本地通过） | 命令、快照和错误 | catalog 声明宿主能力，CLI 与 MCP 提供错误码，手机端按错误码处理 |
 | 9.2（Windows 本地通过） | 订阅与重连 | 交接后连接客户端自动重订阅，恢复会话和配置，重复写入由调用方核对回执 |
 | 9.3（Windows 本地通过） | 独立客户端示例 | Python 只读客户端可显示完整快照，断线重连，归档后退出 |
 | 10.1（Windows 本地通过） | 依赖边界与去重 | 工作区后端、脚本与 Git 操作移入 yi-engine，单独构建引擎并验证依赖树 |
 | 10.2（本地通过，跨平台由 CI 验证） | 集成验收 | Windows 双宿主、双程序发行构建和本地更新，Linux 会话测试，macOS 引擎测试与 CLI、MCP 冒烟，多读端持续验收 |
+| 11.1（Windows 多进程与手机 Web 通过） | 多台电脑与手机共用可自托管的 WSS 中继和主机引擎 | 一次性配对、角色与工作区授权、撤销、跨主机项目归组、附件与已读同步、断线只读、按游标补齐订阅及写入投递次数 |
+| 11.2（Windows 多进程通过） | CLI 和 MCP 跨机派单 | 校验目标主机与工具组权限，验证智能体、Bot、回执和计划调度，执行前重新检查 Bot 挂载 |
 
 ## 前端与引擎边界
 
@@ -64,6 +66,16 @@
 
 [工作区后端](crates/engine/src/workspace.rs)在引擎包中管理工作目录和 Git 快照。桌面和独立宿主共用[工作区命令](crates/engine/src/workspace/commands.rs)、[脚本管理](crates/engine/src/workspace/scripts.rs)、[群成员规则](crates/engine/src/group_history/management.rs)及[调度管理](crates/engine/src/schedule_commands.rs)。桌面负责窗口、剪贴板、终端交互、供应商登录与安装确认。前端可通过 [catalog 和订阅协议](README.md#独立客户端和宿主能力)识别当前宿主支持的操作。
 
+## 多机同步与云中继
+
+桌面与 CLI 通过 `yi_engine::cli::Client` 按已配对主机的稳定 ID 或无冲突名称选定目标。电脑和手机凭 120 秒的一次性链接或二维码配对。主机与客户端通过 `Noise_IK_25519_ChaChaPoly_BLAKE2s` 建立端到端加密通道。主机按设备公钥执行角色、工作区与撤销检查。每个数据目录由在线的单写引擎持有 Store、队列和 Worker。[连接实现](crates/engine/src/cli/cloud.rs) · [操作步骤](README.md#多机同步)
+
+`yi-code --connect` 的侧栏跨主机归组项目。客户端按主机持久化有界快照，断线时先切换到只读，重连后通过订阅按游标补齐增量。消息、审批与队列沿用 `session watch`。断线前的写入不会自动重放，回执丢失时由调用方查询主机确认投递结果。[多主机侧栏](src/ui/session_view/connected/hosts.rs) · [快照缓存](crates/engine/src/cli/cloud/cache.rs) · [订阅协议](crates/session/src/watch.rs)
+
+Node.js 24 单实例在内存中按主机公钥维护出站 WSS 注册，转发加密帧，并同源提供 NSH Web 静态文件。仅共享主机读取 `relay.json`，以部署令牌连接 `/v2/host` 和 `/v2/channel`。云端配置令牌摘要，电脑和手机使用 `/v2/client` 配对及连接，无需部署令牌。新旧协议互斥，升级后重新配对。[中继实现](cloud/server.mjs) · [部署说明](cloud/README.md)
+
+跨机派单通过 `fleet` 工具组接入。客户端逐次检查目标主机的派单开关和本机会话的挂载权限。托管会话按稳定主机 ID 选择目标。主机核对操作范围和实际目标，调度器在执行与恢复跨机计划时再次检查 Bot 的工具组。回执中的主机、会话和消息 ID 共同定位执行结果。[派单规则](crates/engine/src/cli/fleet.rs) · [调度分发](crates/session/src/schedule/dispatch.rs)
+
 ## 本地复验
 
 在仓库根目录执行以下命令。定时任务测试在临时数据目录内模拟写入失败，会话测试使用本地事件回放。
@@ -86,13 +98,17 @@ cargo build --locked --bins
 cargo build --locked --release --bins
 ```
 
-[持续集成](.github/workflows/ci.yml) 在面向 `main` 的拉取请求和推送到 `main` 时运行。Linux 单独测试会话引擎，macOS 测试独立引擎及 CLI、MCP，Windows 先核对独立引擎依赖并单独验收 CLI 和 MCP，再验证整个 Rust 工作区。移动网关和 Web 宿主单独测试。Rust 1.98.1 和 Node.js 24 分别使用 `Cargo.lock` 和 `mobile/gateway/package-lock.json` 锁定依赖。
+[持续集成](.github/workflows/ci.yml) 在面向 `main` 的拉取请求和推送到 `main` 时运行。Linux 单独测试会话引擎，macOS 测试独立引擎及 CLI、MCP，Windows 先核对独立引擎依赖并单独验收 CLI 和 MCP，再验证整个 Rust 工作区。手机侧运行 Web 宿主与 NSH 测试并构建静态文件，云中继独立运行 Node.js 测试。Rust 1.100.1 和 Node.js 24 分别使用 `Cargo.lock` 和各自的 `package-lock.json` 锁定依赖。
 
 ```powershell
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked -- --test-threads=2
 
-npm ci --prefix mobile/gateway
-node --test mobile/gateway/*.test.mjs mobile/src/host.test.mjs
+npm ci --prefix mobile
+node --test mobile/src/host.test.mjs
+npm ci --prefix cloud
+npm test --prefix cloud
 ```
+
+安装 Native Shell 0.9.0 后，在 `mobile/` 运行 `nsh test` 和 `nsh package --target web -o .nsh/out/cloud`。
