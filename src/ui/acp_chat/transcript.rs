@@ -2187,6 +2187,7 @@ impl Workspace {
                                     is_user,
                                     transcript_width,
                                     &surfaces,
+                                    window,
                                     cx,
                                 )
                                 .on_link_click(Self::chat_link_handler(cx)),
@@ -3208,6 +3209,7 @@ impl Transcript {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::ui) fn subscribed_message<V: 'static>(
         &self,
         index: usize,
@@ -3215,6 +3217,7 @@ impl Transcript {
         user: bool,
         streaming: bool,
         transcript_width: f32,
+        window: &Window,
         cx: &mut Context<V>,
     ) -> Div {
         let format = if streaming {
@@ -3250,7 +3253,15 @@ impl Transcript {
                 })
                 .min_w_0()
                 .child(appearance::markdown_accent(
-                    message_view(&state, streaming, user, transcript_width, &surfaces, cx),
+                    message_view(
+                        &state,
+                        streaming,
+                        user,
+                        transcript_width,
+                        &surfaces,
+                        window,
+                        cx,
+                    ),
                     cx,
                 )),
         )
@@ -3263,21 +3274,48 @@ fn message_view(
     user: bool,
     transcript_width: f32,
     surfaces: &Surfaces,
+    window: &Window,
     cx: &App,
 ) -> TextView {
     let mut table = StyleRefinement::default().bg(surfaces.over);
+    let mut head = crate::ui::appearance::markdown_table_head_style(cx);
+    let mut cell = StyleRefinement::default();
     let mut view = TextView::new(state).min_w_0();
-    if !user {
-        table.overflow.x = Some(Overflow::Scroll);
-    }
-    if !user && transcript_width > CHAT_COLUMN_MAX_WIDTH {
-        // Expand the hitbox with the table, but keep prose inside the reading column.
-        let outset = px((transcript_width - CHAT_COLUMN_MAX_WIDTH) / 2.);
-        view = view.mx(-outset).px(outset);
-        // GPUI positions the scroll area's corner masks at the original column edges.
-        table = table.w_auto().mx(-outset).rounded(px(0.));
-    } else {
+    if user {
         view = view.max_w_full();
+    } else {
+        let rem = window.rem_size();
+        let padding = window.pixel_snap(CHAT_COLUMN_PADDING.to_pixels(rem)) * 2.;
+        let available = px(transcript_width) - padding;
+        let body_width = px(transcript_width.min(CHAT_COLUMN_MAX_WIDTH)) - padding;
+        let outset = (available - body_width) / 2.;
+        // Match the layout engine's per-edge rounding when measuring cell text.
+        let cell_padding = window.pixel_snap(rem * 0.75);
+        cell = cell.px(cell_padding);
+        if outset > px(0.) {
+            // Keep the selection hitbox as wide as the table and inset the prose.
+            view = view.mx(-outset).px(outset);
+            table = table.w_auto().mx(-outset).rounded(px(0.));
+        }
+        let rendered = state.read(cx).rendered_text();
+        let min_column_width = rem * 4. + cell_padding * 2.;
+        if table_needs_scroll(rendered.source(), available, min_column_width) {
+            table.overflow.x = Some(Overflow::Scroll);
+        } else if outset > px(0.) {
+            // Every row shares one intrinsic track. The header sets its minimum
+            // to the reading column, and longer cells can use the side margins.
+            head = head.min_w(body_width);
+            table = table
+                .grid()
+                .grid_cols_max_content(1)
+                .justify_center()
+                .bg(transparent_black())
+                .border_0();
+            // GPUI caps each cell at its column's measured width.
+            cell = cell.w(available).bg(surfaces.over);
+            cell.overflow.x = Some(Overflow::Clip);
+            cell.overflow.y = Some(Overflow::Clip);
+        }
     }
     view.markdown_extensions(crate::ui::math::extensions())
         .style(
@@ -3294,7 +3332,8 @@ fn message_view(
                         .line_height(rems(1.55)),
                 )
                 .table(table)
-                .table_head(crate::ui::appearance::markdown_table_head_style(cx)),
+                .table_cell(cell)
+                .table_head(head),
         )
         .scrollable(false)
         .selectable(true)
@@ -4858,13 +4897,27 @@ fn is_setext_underline(line: &str) -> bool {
         && (trimmed.bytes().all(|b| b == b'=') || trimmed.bytes().all(|b| b == b'-'))
 }
 
+fn is_table_separator(line: &str) -> bool {
+    line.contains('|')
+        && line
+            .bytes()
+            .all(|c| matches!(c, b'|' | b'-' | b':' | b' ' | b'\t'))
+}
+
 fn is_table_line(line: &str) -> bool {
     let trimmed = line.trim();
-    trimmed.starts_with('|')
-        || (trimmed.contains('|')
-            && trimmed
-                .chars()
-                .all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t')))
+    trimmed.starts_with('|') || is_table_separator(trimmed)
+}
+
+fn table_needs_scroll(source: &str, available: Pixels, column_width: Pixels) -> bool {
+    if !source.contains('|') {
+        return false;
+    }
+    source
+        .lines()
+        .map(str::trim)
+        .filter(|line| is_table_separator(line))
+        .any(|line| column_width * line.trim_matches('|').split('|').count() as f32 > available)
 }
 
 fn is_link_ref_def(line: &str) -> bool {
@@ -4923,15 +4976,27 @@ mod tests {
     use std::time::Duration;
 
     #[gpui::test]
-    fn reply_table_uses_both_gutters_and_keeps_cells_selectable(cx: &mut gpui::TestAppContext) {
+    fn reply_tables_fit_their_own_content_and_keep_cells_selectable(cx: &mut gpui::TestAppContext) {
         use super::*;
         use gpui::component::text::CaretAffinity::{Downstream, Upstream};
 
-        const SOURCE: &str = "正文\n\n\
+        let source = format!(
+            "正文\n\n\
+            | 参数 | 参数化球幕 | 标准球幕 |\n\
+            |---|---|---:|\n\
+            | 水平覆盖角 | 可调 | 可切换至参数化 |\n\n\
             | 阶段 | 截止月份 | 项数 | 具体事项 | 里程碑 |\n\
             |---|---|---|---|---:|\n\
             | Alpha | 2027/01 | 3 | 第一阶段 | Finish |\n\
-            | 第二阶段 | 2027/02 | 2 | 完成需求分析与原型开发并组织第一轮用户测试 | 完成第二轮测试并整理反馈，提交最终评审报告 |\n\n后文";
+            | 第二阶段 | 2027/02 | 2 | {} | {} |\n\n\
+            | 阶段 | 详细说明 |\n\
+            |---|---:|\n\
+            | Giant | Final |\n\
+            | 验收 | {} |\n\n后文",
+            "需求评审".repeat(10),
+            "验收准备".repeat(10),
+            "里程碑".repeat(60),
+        );
 
         struct Reply {
             state: Entity<TextViewState>,
@@ -4941,15 +5006,16 @@ mod tests {
         impl Render for Reply {
             fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
                 let width = transcript_width_for_center(window.viewport_size().width.into());
-                let render = cx.processor(move |view, _, _, cx| {
+                let render = cx.processor(move |view, _, window, cx| {
                     let surfaces = Surfaces::for_mode(false, cx);
-                    let text = message_view(&view.state, false, false, width, &surfaces, cx);
+                    let text =
+                        message_view(&view.state, false, false, width, &surfaces, window, cx);
                     div()
                         .w_full()
                         .child(chat_column().child(div().child(text)))
                         .into_any_element()
                 });
-                chat_surface().size_full().child(transcript_list(
+                chat_surface().size_full().text_sm().child(transcript_list(
                     transcript_area(ChatSurface::Main),
                     &self.list,
                     width,
@@ -4961,7 +5027,7 @@ mod tests {
         }
 
         cx.update(gpui::init);
-        let state = cx.new(|cx| TextViewState::markdown(SOURCE, cx).hit_testable(true));
+        let state = cx.new(|cx| TextViewState::markdown(&source, cx).hit_testable(true));
         let (_, cx) = cx.add_window_view(|w, cx| {
             let reply = cx.new(|_| Reply {
                 state: state.clone(),
@@ -4969,12 +5035,29 @@ mod tests {
             });
             gpui::base::Root::new(reply, w, cx)
         });
-        let first = SOURCE.find("Alpha").unwrap();
-        let last = SOURCE.find("Finish").unwrap() + "Finish".len();
-        for width in [1400., 960., 380.] {
-            cx.simulate_resize(size(px(width), px(480.)));
+        let first = source.find("Alpha").unwrap();
+        let last = source.find("Finish").unwrap() + "Finish".len();
+        for (width, scale, font_size) in [
+            (1400., 1., 14),
+            (1400., 1.5, 17),
+            (960., 1.25, 16),
+            (820., 1.5, 17),
+            (380., 1., 14),
+        ] {
+            cx.simulate_scale_factor_change(scale);
+            cx.update(|window, cx| {
+                Appearance {
+                    size: font_size,
+                    ..Appearance::default()
+                }
+                .apply(window, cx);
+            });
+            cx.simulate_resize(size(px(width), px(800.)));
             cx.run_until_parked();
-            cx.update(|w, cx| w.draw(cx).clear(cx));
+            let cell_padding = cx.update(|w, cx| {
+                w.draw(cx).clear(cx);
+                w.pixel_snap(w.rem_size() * 0.75)
+            });
             let (start, end) = state.read_with(cx, |state, _| {
                 let caret = |i, affinity| {
                     state
@@ -4985,11 +5068,33 @@ mod tests {
                 let body = caret(0, Downstream);
                 let left = caret(first, Downstream);
                 let right = caret(last, Upstream);
-                assert_eq!(body.x, caret(SOURCE.find("后文").unwrap(), Downstream).x);
+                let cell_edges = |label: &str| {
+                    let offset = source.find(label).unwrap();
+                    (
+                        caret(offset, Downstream),
+                        caret(offset + label.len(), Upstream),
+                    )
+                };
+                let (small_left, _) = cell_edges("水平覆盖角");
+                let (_, small_right) = cell_edges("可切换至参数化");
+                assert_eq!(body.x, caret(source.find("后文").unwrap(), Downstream).x);
                 assert!(state.bounds().size.width <= px(CHAT_COLUMN_MAX_WIDTH));
-                if width > CHAT_COLUMN_MAX_WIDTH {
+                for label in ["参数化球幕", "水平覆盖角", "可切换至参数化"] {
+                    let (start, end) = cell_edges(label);
+                    assert_eq!(start.y, end.y, "{label} at {scale}x, {font_size}px");
+                }
+                // The short table lines up with both edges of the surrounding prose.
+                assert!((small_left.x - body.x - cell_padding).abs() < px(2.));
+                assert!((state.bounds().right() - small_right.x - cell_padding).abs() < px(2.));
+                if width >= CHAT_COLUMN_MAX_WIDTH {
+                    let (giant_left, _) = cell_edges("Giant");
+                    let (_, giant_right) = cell_edges("Final");
                     assert!(((left.x + right.x) / 2. - px(width / 2.)).abs() < px(2.));
-                    assert!(left.x < body.x && right.x > state.bounds().right());
+                    assert!(giant_left.x > px(0.) && giant_right.x < px(width));
+                    if width > TRANSCRIPT_MAX_WIDTH {
+                        assert!(left.x < body.x && right.x > state.bounds().right());
+                        assert!(giant_left.x < left.x && giant_right.x > right.x);
+                    }
                 } else {
                     assert!(left.x > body.x && right.x > state.bounds().right());
                 }

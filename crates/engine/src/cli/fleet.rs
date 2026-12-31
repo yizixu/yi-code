@@ -31,8 +31,11 @@ fn has_fleet(tools: &Value) -> Result<bool> {
 
 // 每次派单都询问当前单宿主，确保移除工具组后已经启动的 MCP 也立即失去权限。
 async fn check_sender(dir: &Path) -> Result<()> {
-    let id = std::env::var(super::SESSION_ID).unwrap_or_default();
-    let workspace = std::env::var(super::WORKSPACE_ID).unwrap_or_default();
+    let id = super::active_session_id().unwrap_or_default();
+    let env_workspace = std::env::var(super::WORKSPACE_ID)
+        .ok()
+        .filter(|s| !s.is_empty());
+    let env_tools = super::selection(super::TOOLS)?;
     let denied = || {
         ErrorCode::Forbidden.message(t(
             "A managed session needs the fleet tool group and permission to delegate",
@@ -41,15 +44,20 @@ async fn check_sender(dir: &Path) -> Result<()> {
     };
     ensure!(
         !id.is_empty()
-            && !workspace.is_empty()
-            && super::selection(super::TOOLS)?
-                .is_some_and(|tools| tools.iter().any(|key| key == "fleet")),
+            && env_tools
+                .as_ref()
+                .is_none_or(|tools| tools.iter().any(|key| key == "fleet")),
         denied()
     );
     let info = dispatch(dir, session(Session::Show { id: id.clone() }), false).await?;
     ensure!(
         info["id"] == id
-            && info["workspace_id"] == workspace
+            && info["workspace_id"].as_str().is_some_and(|ws| {
+                !ws.is_empty()
+                    && env_workspace
+                        .as_deref()
+                        .is_none_or(|expected| expected == ws)
+            })
             && info["status"] != "archived"
             && (info["helper_for"].is_null() || info["allow_delegation"] == true),
         denied()
@@ -69,7 +77,7 @@ pub fn run(dir: &Path, action: Action) -> Result<Value> {
         .block_on(execute(
             dir,
             action,
-            std::env::var_os(super::SESSION_ID).is_some(),
+            super::is_managed_runtime(),
             &Clients::default(),
         ))
 }

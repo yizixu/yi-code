@@ -177,7 +177,7 @@ impl Workspace {
                     .anchor(Anchor::RightCenter)
                     .offset(px(10.))
                     .p_0()
-                    .w(px(312.))
+                    .w(px(368.))
                     .bg(cx.theme().popover)
                     .rounded(px(14.))
                     .border_1()

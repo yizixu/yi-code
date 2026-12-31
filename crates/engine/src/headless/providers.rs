@@ -39,19 +39,19 @@ impl Host {
                 return;
             }
             Provider::Enable { agent } | Provider::Disable { agent } => {
-                provider_commands::set_enabled(
-                    sender,
-                    agent,
-                    matches!(action, Provider::Enable { .. }),
-                    |agent, enabled| {
-                        let mut next = self.settings.providers;
-                        next.set_enabled(agent, enabled);
-                        SessionSettings::save_section(&self.dir, "providers", &next)
-                            .context(t("Failed to save provider settings", "保存供应商设置失败"))?;
-                        self.settings.providers = next;
-                        Ok(())
-                    },
-                )
+                let enable = matches!(action, Provider::Enable { .. });
+                let dir = self.dir.clone();
+                provider_commands::set_enabled(sender, agent, enable, |agent, enabled| {
+                    let mut next = self.settings.providers;
+                    next.set_enabled(agent, enabled);
+                    SessionSettings::save_section(&self.dir, "providers", &next)
+                        .context(t("Failed to save provider settings", "保存供应商设置失败"))?;
+                    self.settings.providers = next;
+                    if !enabled {
+                        crate::acp::mux::shutdown_agent_async(dir, agent);
+                    }
+                    Ok(())
+                })
             }
             Provider::Refresh | Provider::Manage { .. } => Err(ErrorCode::Unsupported
                 .message(t(

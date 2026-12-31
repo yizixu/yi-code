@@ -308,6 +308,40 @@ fn format_quota_reset(
     }
 }
 
+fn format_quota_reset_compact(
+    time: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
+    dimmed: bool,
+    checking: bool,
+) -> (String, String) {
+    let local = time.with_timezone(&chrono::Local);
+    let now_local = now.with_timezone(&chrono::Local);
+    let formatted = local.format("%m/%d %H:%M").to_string();
+    if dimmed && time <= now {
+        let label = if checking {
+            t("Updating", "更新中").to_owned()
+        } else {
+            t("Expired", "已到期").to_owned()
+        };
+        let tip = tf!(
+            "Scheduled to reset at {formatted}, waiting for latest data",
+            "原定 {formatted} 自动重置，等待最新数据"
+        );
+        (label, tip)
+    } else {
+        let label = if local.date_naive() == now_local.date_naive() {
+            local.format("%H:%M").to_string()
+        } else {
+            local.format("%m/%d").to_string()
+        };
+        let tip = tf!(
+            "Resets automatically at {formatted}",
+            "将于 {formatted} 自动重置"
+        );
+        (label, tip)
+    }
+}
+
 fn is_transient_quota_failure(agent: Agent, next: &Status) -> bool {
     if !agent.supports_quota()
         || next.installation == Installation::Missing
@@ -1429,8 +1463,13 @@ impl Workspace {
         let popover_reset = popover.clone();
         let weak_manage = weak;
 
+        let tile_bg = if cx.theme().is_dark() {
+            surfaces.inset
+        } else {
+            cx.theme().popover
+        };
         let body = if enabled.is_empty() {
-            col().w_full().px_3p5().py_3p5().child(hint(
+            col().w_full().px_3().py_3().child(hint(
                 t(
                     "No providers enabled. Click the settings icon in the top right to enable one.",
                     "未启用任何供应商，点击右上角设置图标开启。",
@@ -1440,11 +1479,11 @@ impl Workspace {
         } else {
             col()
                 .w_full()
-                .px_3p5()
-                .pt_3()
-                .pb_3p5()
-                .gap_3p5()
-                .children(enabled.into_iter().enumerate().map(|(idx, agent)| {
+                .px_2p5()
+                .pt_2()
+                .pb_2p5()
+                .gap_2()
+                .children(enabled.into_iter().map(|agent| {
                 let card = &self.settings.provider_cards[agent as usize];
                 let status = card.status.as_ref();
                 let dimmed = card.is_dimmed();
@@ -1489,18 +1528,57 @@ impl Workspace {
                     (identity_sub.clone(), identity_sub)
                 };
 
-                col()
-                    .gap_3()
-                    .when(idx > 0, |section| {
-                        section.pt_3p5().border_t_1().border_color(surfaces.line)
+                #[cfg(windows)]
+                let agy_switcher = if agent == Agent::AntigravityChat && status.is_some() {
+                    self.quota_popover_agy_switcher(
+                        weak_agy.clone(),
+                        subtitle.as_deref(),
+                        &surfaces,
+                    )
+                } else {
+                    None
+                };
+                #[cfg(not(windows))]
+                let agy_switcher: Option<Div> = None;
+
+                let header_right = agy_switcher.or_else(|| {
+                    subtitle.map(|text| {
+                        let tip = subtitle_tip.unwrap_or_else(|| text.clone());
+                        div()
+                            .id(SharedString::from(format!(
+                                "quota-sub-{}",
+                                agent.name()
+                            )))
+                            .max_w(px(152.))
+                            .truncate()
+                            .text_size(px(11.))
+                            .text_color(surfaces.mut_fg)
+                            .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                            .child(text)
+                            .into_any_element()
                     })
+                    .map(|el| div().min_w_0().flex_shrink_1().child(el))
+                });
+
+                col()
+                    .w_full()
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(surfaces.line)
+                    .bg(surfaces.over)
+                    .px_2p5()
+                    .py_2()
+                    .gap_2()
                     .child(
                         row()
+                            .w_full()
                             .justify_between()
+                            .items_center()
                             .gap_2()
                             .child(
                                 row()
                                     .min_w_0()
+                                    .items_center()
                                     .gap_1p5()
                                     .child(agent_icon(agent, cx).with_size(px(14.)))
                                     .child(
@@ -1522,8 +1600,8 @@ impl Workspace {
                                                     .px_1p5()
                                                     .py(px(1.))
                                                     .rounded(px(5.))
-                                                    .bg(surfaces.over)
-                                                    .text_xs()
+                                                    .bg(surfaces.on)
+                                                    .text_size(px(10.5))
                                                     .text_color(if dimmed {
                                                         surfaces.mut_fg
                                                     } else {
@@ -1538,45 +1616,53 @@ impl Workspace {
                                         },
                                     ),
                             )
-                            .when_some(subtitle, |r, text| {
-                                let tip = subtitle_tip.unwrap_or_else(|| text.clone());
-                                r.child(
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "quota-sub-{}",
-                                            agent.name()
-                                        )))
-                                        .max_w(px(130.))
-                                        .truncate()
-                                        .text_xs()
-                                        .text_color(surfaces.mut_fg)
-                                        .tooltip(move |w, cx| {
-                                            Tooltip::new(tip.clone()).build(w, cx)
-                                        })
-                                        .child(text),
-                                )
-                            }),
+                            .when_some(header_right, |r, right| r.child(right)),
                     )
                     .child(match status {
-                        None => col()
-                            .gap_2()
-                            .children((0..2).map(|_| {
-                                col()
-                                    .gap_1()
-                                    .child(
-                                        row()
-                                            .justify_between()
-                                            .child(Skeleton::new().h(px(10.)).w_1_3().rounded_sm())
-                                            .child(Skeleton::new().h(px(10.)).w_8().rounded_sm()),
-                                    )
-                                    .child(Skeleton::new().h(px(5.)).rounded_full())
-                            })),
-                        Some(info) if info.installation == Installation::Missing => {
-                            col().child(hint(t("CLI not installed", "尚未安装 CLI"), cx))
-                        }
-                        Some(info) if info.signed_in == Some(false) => {
-                            col().child(hint(t("Not signed in", "尚未登录账号"), cx))
-                        }
+                        None => row().w_full().gap_1p5().children((0..2).map(|_| {
+                            col()
+                                .flex_1()
+                                .min_w_0()
+                                .rounded(px(8.))
+                                .border_1()
+                                .border_color(surfaces.line)
+                                .bg(tile_bg)
+                                .px_2()
+                                .py_1p5()
+                                .gap_1p5()
+                                .child(
+                                    row()
+                                        .justify_between()
+                                        .child(Skeleton::new().h(px(9.)).w(px(40.)).rounded_sm())
+                                        .child(Skeleton::new().h(px(9.)).w(px(28.)).rounded_sm()),
+                                )
+                                .child(Skeleton::new().h(px(14.)).w(px(44.)).rounded_sm())
+                                .child(Skeleton::new().h(px(5.)).rounded_full())
+                        })),
+                        Some(info) if info.installation == Installation::Missing => col()
+                            .w_full()
+                            .rounded(px(8.))
+                            .bg(tile_bg)
+                            .px_2()
+                            .py_1p5()
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(surfaces.mut_fg)
+                                    .child(t("CLI not installed", "尚未安装 CLI")),
+                            ),
+                        Some(info) if info.signed_in == Some(false) => col()
+                            .w_full()
+                            .rounded(px(8.))
+                            .bg(tile_bg)
+                            .px_2()
+                            .py_1p5()
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(surfaces.mut_fg)
+                                    .child(t("Not signed in", "尚未登录账号")),
+                            ),
                         Some(info) if info.groups.is_empty() => {
                             let message = if card.checking {
                                 t("Refreshing quota…", "正在刷新额度…")
@@ -1593,124 +1679,277 @@ impl Workspace {
                                     "暂时无法获取额度，请稍后刷新",
                                 )
                             };
-                            col().child(hint(message, cx))
+                            col()
+                                .w_full()
+                                .rounded(px(8.))
+                                .bg(tile_bg)
+                                .px_2()
+                                .py_1p5()
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(surfaces.mut_fg)
+                                        .child(message.to_owned()),
+                                )
                         }
                         Some(info) => {
-                            let show_group_name = info.groups.len() > 1;
-                            col()
-                                .gap_3p5()
-                                .children(info.groups.iter().enumerate().map(|(gi, group)| {
-                                    col()
-                                        .gap_2p5()
-                                        .when(show_group_name, |g| {
-                                            g.child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(if dimmed {
+                            let mut content = col().w_full().gap_1p5();
+                            if info.groups.len() > 1 {
+                                for (row_idx, group_pair) in info.groups.chunks(2).enumerate() {
+                                    content = content.child(
+                                        row()
+                                            .w_full()
+                                            .gap_1p5()
+                                            .items_stretch()
+                                            .children(group_pair.iter().enumerate().map(
+                                                |(offset, group)| {
+                                                    let gi = row_idx * 2 + offset;
+                                                    col()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .rounded(px(8.))
+                                                        .border_1()
+                                                        .border_color(surfaces.line)
+                                                        .bg(tile_bg)
+                                                        .px_2()
+                                                        .py_1p5()
+                                                        .gap_1p5()
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(11.))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .truncate()
+                                                                .text_color(if dimmed {
+                                                                    surfaces.mut_fg
+                                                                } else {
+                                                                    surfaces.soft
+                                                                })
+                                                                .child(group.name.clone()),
+                                                        )
+                                                        .children(
+                                                            group.windows.iter().enumerate().map(
+                                                                |(wi, quota)| {
+                                                                    let percent =
+                                                                        format_quota_percent(
+                                                                            quota.remaining,
+                                                                        );
+                                                                    let color = quota_color(
+                                                                        quota.remaining,
+                                                                        dimmed,
+                                                                        &surfaces,
+                                                                        cx,
+                                                                    );
+                                                                    let label_color = if dimmed {
+                                                                        surfaces.mut_fg
+                                                                    } else {
+                                                                        surfaces.sub
+                                                                    };
+                                                                    let value_color = if dimmed {
+                                                                        surfaces.sub
+                                                                    } else if quota.remaining <= 20.
+                                                                    {
+                                                                        color
+                                                                    } else {
+                                                                        cx.theme().foreground
+                                                                    };
+                                                                    col()
+                                                                        .gap_1()
+                                                                        .child(
+                                                                            row()
+                                                                                .w_full()
+                                                                                .justify_between()
+                                                                                .items_baseline()
+                                                                                .gap_1()
+                                                                                .child(
+                                                                                    div()
+                                                                                        .min_w_0()
+                                                                                        .truncate()
+                                                                                        .text_size(px(11.))
+                                                                                        .text_color(label_color)
+                                                                                        .child(quota.label.clone()),
+                                                                                )
+                                                                                .child(
+                                                                                    row()
+                                                                                        .flex_shrink_0()
+                                                                                        .items_baseline()
+                                                                                        .gap_1()
+                                                                                        .when_some(
+                                                                                            quota.resets_at,
+                                                                                            |r, time| {
+                                                                                                let (label, tip) =
+                                                                                                    format_quota_reset_compact(
+                                                                                                        time,
+                                                                                                        now,
+                                                                                                        dimmed,
+                                                                                                        card.checking,
+                                                                                                    );
+                                                                                                r.child(
+                                                                                                    div()
+                                                                                                        .id(SharedString::from(format!(
+                                                                                                            "quota-reset-at-{}-{gi}-{wi}",
+                                                                                                            agent.name()
+                                                                                                        )))
+                                                                                                        .text_size(px(10.))
+                                                                                                        .text_color(surfaces.mut_fg)
+                                                                                                        .tooltip(move |w, cx| {
+                                                                                                            Tooltip::new(tip.clone()).build(w, cx)
+                                                                                                        })
+                                                                                                        .child(label),
+                                                                                                )
+                                                                                            },
+                                                                                        )
+                                                                                        .child(
+                                                                                            div()
+                                                                                                .text_size(px(11.5))
+                                                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                                                .text_color(value_color)
+                                                                                                .child(percent.clone()),
+                                                                                        ),
+                                                                                ),
+                                                                        )
+                                                                        .child(
+                                                                            Progress::new(
+                                                                                SharedString::from(
+                                                                                    format!(
+                                                                                        "hover-quota-{}-{gi}-{wi}",
+                                                                                        agent.name()
+                                                                                    ),
+                                                                                ),
+                                                                            )
+                                                                            .small()
+                                                                            .value(quota.remaining)
+                                                                            .color(color)
+                                                                            .accessibility_label(tf!(
+                                                                                "{} {} left {percent}",
+                                                                                "{} {}剩余 {percent}",
+                                                                                group.name,
+                                                                                quota.label
+                                                                            )),
+                                                                        )
+                                                                },
+                                                            ),
+                                                        )
+                                                },
+                                            )),
+                                    );
+                                }
+                            } else if let Some(group) = info.groups.first() {
+                                let cols = if group.windows.len() <= 3 {
+                                    group.windows.len().max(1)
+                                } else {
+                                    2
+                                };
+                                for (row_idx, win_row) in group.windows.chunks(cols).enumerate() {
+                                    content = content.child(
+                                        row()
+                                            .w_full()
+                                            .gap_1p5()
+                                            .items_stretch()
+                                            .children(win_row.iter().enumerate().map(
+                                                |(offset, quota)| {
+                                                    let wi = row_idx * cols + offset;
+                                                    let percent =
+                                                        format_quota_percent(quota.remaining);
+                                                    let color = quota_color(
+                                                        quota.remaining,
+                                                        dimmed,
+                                                        &surfaces,
+                                                        cx,
+                                                    );
+                                                    let label_color = if dimmed {
                                                         surfaces.mut_fg
                                                     } else {
-                                                        surfaces.soft
-                                                    })
-                                                    .child(group.name.clone()),
-                                            )
-                                        })
-                                        .children(group.windows.iter().enumerate().map(
-                                            |(wi, quota)| {
-                                                let percent = format_quota_percent(quota.remaining);
-                                                let color = quota_color(
-                                                    quota.remaining,
-                                                    dimmed,
-                                                    &surfaces,
-                                                    cx,
-                                                );
-                                                let label_color = if dimmed {
-                                                    surfaces.mut_fg
-                                                } else {
-                                                    surfaces.sub
-                                                };
-                                                let value_color = if dimmed {
-                                                    surfaces.sub
-                                                } else if quota.remaining <= 20. {
-                                                    color
-                                                } else {
-                                                    cx.theme().foreground
-                                                };
-                                                col()
-                                                    .gap_1p5()
-                                                    .child(
-                                                        row()
-                                                            .justify_between()
-                                                            .gap_2()
-                                                            .text_xs()
-                                                            .child(
-                                                                div()
-                                                                    .text_color(label_color)
-                                                                    .child(tf!(
-                                                                        "{} left",
-                                                                        "{}剩余",
-                                                                        quota.label
-                                                                    )),
-                                                            )
-                                                            .child(
-                                                                row()
-                                                                    .gap_1p5()
-                                                                    .when_some(
-                                                                        quota.resets_at,
-                                                                        |r, time| {
-                                                                            let (label, tip) =
-                                                                                format_quota_reset(
-                                                                                    time,
-                                                                                    now,
-                                                                                    dimmed,
-                                                                                    card.checking,
-                                                                                    false,
-                                                                                );
-                                                                            r.child(
-                                                                                div()
-                                                                                    .id(SharedString::from(format!(
-                                                                                        "quota-reset-at-{}-{gi}-{wi}",
-                                                                                        agent.name()
-                                                                                    )))
-                                                                                    .text_color(
-                                                                                        surfaces
-                                                                                            .mut_fg,
-                                                                                    )
-                                                                                    .tooltip(move |w, cx| {
-                                                                                        Tooltip::new(tip.clone()).build(w, cx)
-                                                                                    })
-                                                                                    .child(label),
-                                                                            )
-                                                                        },
-                                                                    )
-                                                                    .child(
-                                                                        div()
-                                                                            .font_weight(
-                                                                                FontWeight::SEMIBOLD,
-                                                                            )
-                                                                            .text_color(value_color)
-                                                                            .child(percent.clone()),
-                                                                    ),
-                                                            ),
-                                                    )
-                                                    .child(
-                                                        Progress::new(SharedString::from(format!(
-                                                            "hover-quota-{}-{gi}-{wi}",
-                                                            agent.name()
-                                                        )))
-                                                        .small()
-                                                        .value(quota.remaining)
-                                                        .color(color)
-                                                        .accessibility_label(tf!(
-                                                            "{} {} left {percent}",
-                                                            "{} {}剩余 {percent}",
-                                                            group.name,
-                                                            quota.label
-                                                        )),
-                                                    )
-                                            },
-                                        ))
-                                }))
+                                                        surfaces.sub
+                                                    };
+                                                    let value_color = if dimmed {
+                                                        surfaces.sub
+                                                    } else if quota.remaining <= 20. {
+                                                        color
+                                                    } else {
+                                                        cx.theme().foreground
+                                                    };
+                                                    col()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .rounded(px(8.))
+                                                        .border_1()
+                                                        .border_color(surfaces.line)
+                                                        .bg(tile_bg)
+                                                        .px_2()
+                                                        .py_1p5()
+                                                        .gap_1()
+                                                        .child(
+                                                            row()
+                                                                .w_full()
+                                                                .justify_between()
+                                                                .items_center()
+                                                                .gap_1()
+                                                                .child(
+                                                                    div()
+                                                                        .min_w_0()
+                                                                        .truncate()
+                                                                        .text_size(px(11.))
+                                                                        .text_color(label_color)
+                                                                        .child(quota.label.clone()),
+                                                                )
+                                                                .when_some(
+                                                                    quota.resets_at,
+                                                                    |r, time| {
+                                                                        let (label, tip) =
+                                                                            format_quota_reset_compact(
+                                                                                time,
+                                                                                now,
+                                                                                dimmed,
+                                                                                card.checking,
+                                                                            );
+                                                                        r.child(
+                                                                            div()
+                                                                                .id(SharedString::from(format!(
+                                                                                    "quota-reset-at-{}-0-{wi}",
+                                                                                    agent.name()
+                                                                                )))
+                                                                                .flex_shrink_0()
+                                                                                .text_size(px(10.))
+                                                                                .text_color(surfaces.mut_fg)
+                                                                                .tooltip(move |w, cx| {
+                                                                                    Tooltip::new(tip.clone()).build(w, cx)
+                                                                                })
+                                                                                .child(label),
+                                                                        )
+                                                                    },
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_sm()
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(value_color)
+                                                                .child(percent.clone()),
+                                                        )
+                                                        .child(
+                                                            Progress::new(SharedString::from(
+                                                                format!(
+                                                                    "hover-quota-{}-0-{wi}",
+                                                                    agent.name()
+                                                                ),
+                                                            ))
+                                                            .small()
+                                                            .value(quota.remaining)
+                                                            .color(color)
+                                                            .accessibility_label(tf!(
+                                                                "{} {} left {percent}",
+                                                                "{} {}剩余 {percent}",
+                                                                group.name,
+                                                                quota.label
+                                                            )),
+                                                        )
+                                                },
+                                            )),
+                                    );
+                                }
+                            }
+
+                            content
                                 .when(
                                     agent == Agent::CodexChat && info.reset_credits > 0,
                                     |section| {
@@ -1720,18 +1959,23 @@ impl Workspace {
                                         let popover_reset = popover_reset.clone();
                                         section.child(
                                             row()
+                                                .w_full()
                                                 .justify_between()
                                                 .items_center()
                                                 .gap_2()
-                                                .pt_0p5()
-                                                .child(hint(
-                                                    tf!(
-                                                        "Reset credits {}",
-                                                        "可用重置次数 {}",
-                                                        info.reset_credits
-                                                    ),
-                                                    cx,
-                                                ))
+                                                .pt_1p5()
+                                                .border_t_1()
+                                                .border_color(surfaces.line)
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.))
+                                                        .text_color(surfaces.mut_fg)
+                                                        .child(tf!(
+                                                            "Reset credits {}",
+                                                            "可用重置次数 {}",
+                                                            info.reset_credits
+                                                        )),
+                                                )
                                                 .when_some(info.resets.first(), |r, credit| {
                                                     let credit = credit.clone();
                                                     let tip = credit_dates(&credit);
@@ -1739,7 +1983,7 @@ impl Workspace {
                                                         Button::new("popover-reset-codex-limits")
                                                             .xsmall()
                                                             .outline()
-                                                            .rounded(px(7.))
+                                                            .rounded(px(6.))
                                                             .label(t("Reset", "重置"))
                                                             .accessibility_label(t(
                                                                 "Reset Codex quota",
@@ -1773,23 +2017,12 @@ impl Workspace {
                                 .when(card.refresh_failed && !card.checking, |section| {
                                     section.child(
                                         div()
-                                            .text_xs()
+                                            .text_size(px(11.))
                                             .text_color(surfaces.warning)
                                             .child(format_stale_age(card.updated_at, now)),
                                     )
                                 })
                         }
-                    })
-                    .map(|section| {
-                        #[cfg(windows)]
-                        if agent == Agent::AntigravityChat {
-                            return section.children(self.quota_popover_agy_switcher(
-                                weak_agy.clone(),
-                                &surfaces,
-                                cx,
-                            ));
-                        }
-                        section
                     })
             }))
         };
@@ -1799,13 +2032,14 @@ impl Workspace {
             .child(
                 row()
                     .w_full()
-                    .px_3p5()
-                    .pt_3()
-                    .pb_2p5()
+                    .px_3()
+                    .py_2()
                     .justify_between()
+                    .items_center()
                     .gap_2()
                     .child(
                         row()
+                            .items_center()
                             .gap_1p5()
                             .child(
                                 Icon::new(gpui::assets::IconName::Gauge)
@@ -1829,7 +2063,7 @@ impl Workspace {
                                 Button::new("quota-hover-refresh")
                                     .ghost()
                                     .small()
-                                    .size(px(26.))
+                                    .size(px(24.))
                                     .rounded(px(7.))
                                     .icon(IconName::RefreshCw)
                                     .loading(checking)
@@ -1845,7 +2079,7 @@ impl Workspace {
                                 Button::new("quota-hover-manage")
                                     .ghost()
                                     .small()
-                                    .size(px(26.))
+                                    .size(px(24.))
                                     .rounded(px(7.))
                                     .icon(IconName::Settings)
                                     .accessibility_label(t(
@@ -3917,7 +4151,8 @@ impl Workspace {
 mod tests {
     use super::{
         Agent, Installation, ProviderCard, QuotaCacheUpdate, Status, apply_probe_status,
-        format_quota_reset, format_relative_updated, format_stale_age, providers,
+        format_quota_reset, format_quota_reset_compact, format_relative_updated, format_stale_age,
+        providers,
     };
     use chrono::Duration as ChronoDuration;
 
@@ -4077,6 +4312,27 @@ mod tests {
 
         let (label_idle, _) = format_quota_reset(past, now, true, false, false);
         assert_eq!(label_idle, "Expired");
+
+        let same_day = now + ChronoDuration::minutes(30);
+        let same_day_local = same_day.with_timezone(&chrono::Local);
+        let (compact_same, compact_same_tip) =
+            format_quota_reset_compact(same_day, now, false, false);
+        if same_day_local.date_naive() == now.with_timezone(&chrono::Local).date_naive() {
+            assert_eq!(compact_same, same_day_local.format("%H:%M").to_string());
+        } else {
+            assert_eq!(compact_same, same_day_local.format("%m/%d").to_string());
+        }
+        assert!(compact_same_tip.contains(&same_day_local.format("%m/%d %H:%M").to_string()));
+
+        let next_week = now + ChronoDuration::days(4);
+        let next_week_local = next_week.with_timezone(&chrono::Local);
+        let (compact_future, _) = format_quota_reset_compact(next_week, now, false, false);
+        assert_eq!(compact_future, next_week_local.format("%m/%d").to_string());
+
+        let (compact_expired_checking, _) = format_quota_reset_compact(past, now, true, true);
+        assert_eq!(compact_expired_checking, "Updating");
+        let (compact_expired, _) = format_quota_reset_compact(past, now, true, false);
+        assert_eq!(compact_expired, "Expired");
     }
 
     #[test]

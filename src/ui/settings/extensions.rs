@@ -442,10 +442,7 @@ impl Workspace {
             }
             items = items.child(card().child(option_row_with_hint(
                 "yi-code",
-                t(
-                    "Workbench tools and skill discovery",
-                    "工作台工具与技能发现",
-                ),
+                t("Built-in tools and skill discovery", "内置工具与技能发现"),
                 hint(t("Built-in", "内置"), cx),
                 cx,
             )));

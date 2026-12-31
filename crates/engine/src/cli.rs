@@ -44,6 +44,9 @@ pub struct Arguments {
         conflicts_with = "data_dir"
     )]
     pub cloud: Option<String>,
+    /// Originating session ID when calling from a shared managed runtime
+    #[arg(long = "caller-session", global = true, value_name = "SESSION_ID")]
+    pub caller_session: Option<String>,
     /// Output machine-readable JSON response
     #[arg(long, global = true)]
     pub json: bool,
@@ -1443,8 +1446,11 @@ pub const DATA_DIR: &str = "YI_CODE_DATA_DIR";
 pub const SESSION_ID: &str = "YI_CODE_SESSION_ID";
 pub const WORKSPACE_ID: &str = "YI_CODE_WORKSPACE_ID";
 pub const CLI_PATH: &str = "YI_CODE_CLI";
-const SKILLS: &str = "YI_CODE_SKILLS";
-const TOOLS: &str = "YI_CODE_TOOLS";
+pub const MANAGED_RUNTIME: &str = "YI_CODE_MANAGED";
+pub(crate) const SKILLS_ENV: &str = "YI_CODE_SKILLS";
+pub(crate) const TOOLS_ENV: &str = "YI_CODE_TOOLS";
+const SKILLS: &str = SKILLS_ENV;
+const TOOLS: &str = TOOLS_ENV;
 const INSTRUCTIONS_EN: &str = "This session is managed by yi-code. Use enabled workbench tools as authorized by the user and leave approvals to the user. See `& $env:YI_CODE_CLI --help` for CLI help.";
 const INSTRUCTIONS_ZH: &str = "本会话由 yi-code 托管。按用户授权使用已启用的工作台工具，审批交给用户。CLI 帮助见 `& $env:YI_CODE_CLI --help`。";
 
@@ -1486,6 +1492,14 @@ impl HostContext {
             self.persona_section = Some(section);
         }
         self
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub fn executable(&self) -> &Path {
+        &self.executable
     }
 
     // Server environment values stay out of the worker handoff.
@@ -1705,8 +1719,78 @@ pub fn default_data_dir() -> PathBuf {
     )
 }
 
+static CALLER_SESSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+pub fn set_caller_session(session_id: String) -> Result<()> {
+    let trimmed = session_id.trim();
+    ensure!(
+        !trimmed.is_empty(),
+        t(
+            "Caller session ID cannot be empty",
+            "调用方会话 ID 不能为空"
+        )
+    );
+    let _ = CALLER_SESSION.set(trimmed.to_owned());
+    Ok(())
+}
+
+pub fn active_session_id() -> Option<String> {
+    CALLER_SESSION.get().cloned().or_else(|| {
+        std::env::var(SESSION_ID)
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    })
+}
+
+pub fn is_managed_runtime() -> bool {
+    active_session_id().is_some()
+        || std::env::var_os(MANAGED_RUNTIME).is_some_and(|v| !v.is_empty())
+}
+
+pub fn ensure_managed_caller_identified() -> Result<()> {
+    if is_managed_runtime() && active_session_id().is_none() {
+        bail!(t(
+            "Shared runtime requires --caller-session <SESSION_ID> (see session_id in [yi-code CLI])",
+            "共享运行时中请传入 --caller-session <SESSION_ID>（见 [yi-code CLI] 中的 session_id）",
+        ));
+    }
+    Ok(())
+}
+
+fn read_library_snapshot(dir: &Path) -> Option<crate::store::Library> {
+    let path = dir.join("library").join("workspace.json");
+    path.is_file()
+        .then(|| crate::command::read_json(&path).ok())
+        .flatten()
+}
+
+fn identity_for_dir(dir: Option<&Path>) -> Value {
+    let session_id = active_session_id();
+    let workspace_id = std::env::var(WORKSPACE_ID)
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let (dir, sid) = (dir?, session_id.as_deref()?);
+            if let Ok(info) = Client::local(dir.to_owned()).request(
+                Command::Session {
+                    action: Session::Show { id: sid.to_owned() },
+                },
+                false,
+            ) && let Some(ws) = info["workspace_id"].as_str()
+                && !ws.is_empty()
+            {
+                return Some(ws.to_owned());
+            }
+            read_library_snapshot(dir)?
+                .session_workspace(sid)
+                .map(|(_, ws, _)| ws.id.clone())
+        });
+    json!({"session_id": session_id, "workspace_id": workspace_id})
+}
+
 pub fn identity() -> Value {
-    json!({"session_id": std::env::var(SESSION_ID).ok(), "workspace_id": std::env::var(WORKSPACE_ID).ok()})
+    identity_for_dir(None)
 }
 
 fn selection(key: &str) -> Result<Option<Vec<String>>> {
@@ -1718,9 +1802,42 @@ fn selection(key: &str) -> Result<Option<Vec<String>>> {
         .transpose()
 }
 
+fn mounted_session_skills(dir: &Path, session_id: &str) -> Result<Vec<String>> {
+    if let Ok(mounted) = Client::local(dir.to_owned()).request(
+        Command::Session {
+            action: Session::Extensions {
+                action: SessionExtensions::List {
+                    id: session_id.to_owned(),
+                },
+            },
+        },
+        false,
+    ) && let Some(skills) = mounted["skills"].as_array()
+    {
+        return Ok(skills
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect());
+    }
+    let library = read_library_snapshot(dir).context(t(
+        "Failed to resolve mounted skills for caller session",
+        "无法解析当前会话已挂载的技能列表",
+    ))?;
+    ensure!(
+        library.session_workspace(session_id).is_some(),
+        t("Current session not found", "找不到当前会话")
+    );
+    Ok(library
+        .session_extensions(session_id)
+        .skills
+        .into_iter()
+        .collect())
+}
+
 fn require_user_terminal() -> Result<()> {
     ensure!(
-        std::env::var_os(SESSION_ID).is_none(),
+        !is_managed_runtime(),
         t(
             "Run skill and MCP management commands in a regular terminal",
             "请在普通终端中执行技能和 MCP 管理命令"
@@ -1780,7 +1897,13 @@ fn skill_command(dir: &Path, action: Skill) -> Result<Value> {
     if !matches!(action, Skill::List | Skill::Read { .. }) {
         require_user_terminal()?;
     }
-    let selected = selection(SKILLS)?;
+    let selected = match selection(SKILLS)? {
+        Some(names) => Some(names),
+        None => match active_session_id() {
+            Some(id) => Some(mounted_session_skills(dir, &id)?),
+            None => None,
+        },
+    };
     let enabled = |name: &str| {
         selected
             .as_ref()
@@ -1864,7 +1987,7 @@ impl Request {
     fn new(command: Command) -> Self {
         Self {
             command,
-            sender: std::env::var(SESSION_ID).ok(),
+            sender: active_session_id(),
         }
     }
 
@@ -1996,6 +2119,7 @@ impl Client {
     }
 
     pub fn call(&self, command: Command) -> Result<Value> {
+        ensure_managed_caller_identified()?;
         match (self, command) {
             (Self::Local(dir), Command::Host { action }) => cloud::run(dir, action),
             (Self::Local(dir), Command::Fleet { action }) => fleet::run(dir, action),
@@ -2006,7 +2130,7 @@ impl Client {
                     action: Some(action),
                 },
             ) => mcp_command(dir, action),
-            (Self::Local(_), Command::Whoami) => Ok(identity()),
+            (Self::Local(dir), Command::Whoami) => Ok(identity_for_dir(Some(dir))),
             (_, command) => self.request(command, true),
         }
     }
@@ -2031,6 +2155,7 @@ impl Client {
     }
 
     pub fn watch(&self, action: Session, on_event: impl FnMut(Value) -> Result<()>) -> Result<()> {
+        ensure_managed_caller_identified()?;
         self.watch_until(action, on_event, std::future::pending())
     }
 
@@ -2942,6 +3067,21 @@ mod tests {
         assert_eq!(environment[SKILLS], "[]");
         assert_eq!(environment[TOOLS], r#"["memory"]"#);
         assert_eq!(user_text("普通消息"), "普通消息");
+    }
+
+    #[test]
+    fn parses_global_caller_session_flag_before_or_after_subcommand() {
+        let before =
+            Arguments::try_parse_from(["yi", "--caller-session", "chat-42", "status"]).unwrap();
+        assert_eq!(before.caller_session.as_deref(), Some("chat-42"));
+        assert!(matches!(before.command, Command::Status));
+
+        let after =
+            Arguments::try_parse_from(["yi", "whoami", "--caller-session", "chat-77", "--json"])
+                .unwrap();
+        assert_eq!(after.caller_session.as_deref(), Some("chat-77"));
+        assert!(after.json);
+        assert!(matches!(after.command, Command::Whoami));
     }
 
     #[test]

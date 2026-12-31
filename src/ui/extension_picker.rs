@@ -8,7 +8,6 @@
 //! - `PickerOwner::Session` calls `Workspace::apply_session_extensions`
 //!   (`None` follows the Bot, `Some` is an explicit custom selection).
 
-use super::acp_chat::{segment_group, segment_pill_item};
 use super::*;
 use gpui::assets::IconName;
 use gpui::component::{checkbox::Checkbox, popover::Popover, popover::PopoverState};
@@ -35,7 +34,7 @@ impl PickerTab {
         match self {
             Self::Skills => t("Skills", "技能"),
             Self::Servers => t("MCP", "MCP"),
-            Self::Tools => t("Tools", "工作台工具"),
+            Self::Tools => t("Tools", "工具"),
         }
     }
 
@@ -43,7 +42,7 @@ impl PickerTab {
         match self {
             Self::Skills => t("Skills", "技能"),
             Self::Servers => t("MCP Servers", "MCP 服务"),
-            Self::Tools => t("Workbench Tools", "工作台工具"),
+            Self::Tools => t("Built-in Tools", "内置工具"),
         }
     }
 
@@ -432,6 +431,7 @@ impl Workspace {
             t("Extensions", "扩展").into()
         };
         let trigger = Button::new(SharedString::from(format!("session-extensions-btn-{slug}")))
+            .debug_selector(|| "session-extensions-trigger".into())
             .ghost()
             .small()
             .h(px(30.))
@@ -469,8 +469,8 @@ impl Workspace {
             .disabled(self.is_processing());
         let detail = if count == 0 {
             t(
-                "New Bots start with no skills, MCP servers, or workbench tools.",
-                "新建 Bot 默认不启用任何技能、MCP 服务或工作台工具。",
+                "New Bots start with no skills, MCP servers, or built-in tools.",
+                "新建 Bot 默认不启用任何技能、MCP 服务或内置工具。",
             )
             .to_owned()
         } else {
@@ -571,7 +571,8 @@ impl Workspace {
         let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
         let is_session = matches!(owner, PickerOwner::Session(_));
         let follow = picker.follow;
-        let tab = if picker.visible_tabs().contains(&picker.tab) {
+        let visible_tabs = picker.visible_tabs();
+        let tab = if visible_tabs.contains(&picker.tab) {
             picker.tab
         } else {
             PickerTab::Skills
@@ -642,33 +643,28 @@ impl Workspace {
             });
 
         let follow_row = picker.bot_selection.is_some().then(|| {
-            let pill = |id: &'static str, label: &'static str, active: bool, value: bool| {
-                let weak = weak.clone();
-                segment_pill_item(id, label, None, active, false, label, cx)
-                    .flex_1()
-                    .justify_center()
-                    .on_click(move |_, _, cx| {
-                        let _ = weak.update(cx, |s, cx| {
-                            s.extension_picker.set_follow(value);
-                            cx.notify();
-                        });
-                    })
-            };
+            let modes = [
+                ("ext-follow-bot", t("Follow Bot", "跟随 Bot"), true),
+                ("ext-custom", t("Custom", "自定义"), false),
+            ];
+            let mode_tabs = segmented_tabs("ext-mode-tabs", &surfaces)
+                .aria_label(t("Extension source", "扩展来源"))
+                .children(modes.into_iter().enumerate().map(|(index, (id, label, value))| {
+                    let weak = weak.clone();
+                    segmented_tab(id, label, follow == value, &surfaces, cx)
+                        .set_position(index + 1, modes.len())
+                        .on_click(move |_, _, cx| {
+                            let _ = weak.update(cx, |s, cx| {
+                                s.extension_picker.set_follow(value);
+                                cx.notify();
+                            });
+                        })
+                }));
             col()
                 .px_3()
                 .pb_2()
                 .gap_1()
-                .child(
-                    segment_group(cx)
-                        .w_full()
-                        .child(pill(
-                            "ext-follow-bot",
-                            t("Follow Bot", "跟随 Bot"),
-                            follow,
-                            true,
-                        ))
-                        .child(pill("ext-custom", t("Custom", "自定义"), !follow, false)),
-                )
+                .child(mode_tabs)
                 .child(hint(
                     if follow {
                         t(
@@ -685,38 +681,41 @@ impl Workspace {
                 ))
         });
 
-        let tabs = segment_group(cx)
-            .w_full()
-            .children(picker.visible_tabs().into_iter().map(|candidate| {
-                let weak = weak.clone();
-                let label = format!(
-                    "{} {}",
-                    candidate.short_label(),
-                    picker.set(candidate).len()
-                );
-                segment_pill_item(
-                    ("ext-tab", candidate as usize),
-                    label.clone(),
-                    None,
-                    candidate == tab,
-                    false,
-                    label,
-                    cx,
-                )
-                .flex_1()
-                .min_w_0()
-                .justify_center()
-                .px_1p5()
-                .on_click(move |_, window, cx| {
-                    let _ = weak.update(cx, |s, cx| {
-                        if let Some(search) = &s.extension_picker.search {
-                            search.update(cx, |input, cx| input.set_value("", window, cx));
-                        }
-                        s.extension_picker.tab = candidate;
-                        cx.notify();
-                    });
-                })
-            }));
+        let tabs = segmented_tabs("ext-category-tabs", &surfaces)
+            .aria_label(t("Extension category", "扩展分类"))
+            .children(
+                visible_tabs
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .map(|(index, candidate)| {
+                        let weak = weak.clone();
+                        let label = candidate.short_label();
+                        let count = picker.set(candidate).len();
+                        segmented_tab(
+                            ("ext-tab", candidate as usize),
+                            label,
+                            candidate == tab,
+                            &surfaces,
+                            cx,
+                        )
+                        .debug_selector(move || format!("ext-tab-{}", candidate.id()))
+                        .set_position(index + 1, visible_tabs.len())
+                        .accessibility_label(format!("{label} {count}"))
+                        .px_1()
+                        .gap_1()
+                        .child(div().flex_shrink_0().child(count.to_string()))
+                        .on_click(move |_, window, cx| {
+                            let _ = weak.update(cx, |s, cx| {
+                                if let Some(search) = &s.extension_picker.search {
+                                    search.update(cx, |input, cx| input.set_value("", window, cx));
+                                }
+                                s.extension_picker.tab = candidate;
+                                cx.notify();
+                            });
+                        })
+                    }),
+            );
 
         let search = picker.search.as_ref().map(|search| {
             Input::new(search)
@@ -779,6 +778,10 @@ impl Workspace {
                     )),
             );
 
+        let list = col()
+            .id(SharedString::from(format!("ext-list-{}", tab.id())))
+            .gap_0p5()
+            .px_3();
         let list = if visible.is_empty() {
             let message = if !query.is_empty() {
                 t("No matches", "没有匹配项")
@@ -795,14 +798,10 @@ impl Workspace {
                         "No MCP servers yet. Add one in Settings → MCP Servers.",
                         "暂无 MCP 服务，请先在设置 → MCP 服务中添加。",
                     ),
-                    PickerTab::Tools => t("No workbench tools available", "暂无可选工作台工具"),
+                    PickerTab::Tools => t("No built-in tools available", "暂无可选内置工具"),
                 }
             };
-            div()
-                .px_3()
-                .py_4()
-                .child(hint(message, cx).text_center())
-                .into_any_element()
+            list.justify_center().child(hint(message, cx).text_center())
         } else {
             let children = visible.into_iter().map(|item| {
                 let weak = weak.clone();
@@ -906,18 +905,11 @@ impl Workspace {
                         )
                     })
             });
-            scroll_edges::VerticalScroll::new(
-                col()
-                    .id(SharedString::from(format!("ext-list-{}", tab.id())))
-                    .gap_0p5()
-                    .px_3()
-                    .pr_4()
-                    .children(children),
-            )
-            .max_h(px(list_height))
-            .scrollbar()
-            .into_any_element()
+            list.pr_4().children(children)
         };
+        let list = scroll_edges::VerticalScroll::new(list)
+            .h(px(list_height))
+            .scrollbar();
 
         let manage = match tab {
             PickerTab::Skills | PickerTab::Servers => {
@@ -961,6 +953,7 @@ impl Workspace {
             let weak = weak.clone();
             let popover = popover.clone();
             Button::new("ext-apply")
+                .debug_selector(|| "ext-apply".into())
                 .primary()
                 .small()
                 .label(t("Apply", "应用"))
@@ -984,8 +977,8 @@ impl Workspace {
             .when(is_session, |d| {
                 d.child(hint(
                     t(
-                        "Changes take effect from the next message you send.",
-                        "更改将在下次发送时生效。",
+                        "Changes apply automatically on the next turn.",
+                        "更改将在下一轮对话自动生效。",
                     ),
                     cx,
                 ))
@@ -1001,6 +994,7 @@ impl Workspace {
             );
 
         col()
+            .debug_selector(|| "extension-panel".into())
             .w(px(width))
             .child(header)
             .children(follow_row)
@@ -1009,5 +1003,60 @@ impl Workspace {
             .child(toolbar)
             .child(div().pb_2().child(list))
             .child(footer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Agent, PickerTab, Skill, Workspace};
+
+    #[gpui::test]
+    fn extension_tabs_keep_panel_and_actions_in_place(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            gpui::init(cx);
+            crate::ui::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let root = tempfile::tempdir().unwrap();
+        let mut store = crate::store::Store::open(root.path().join("library")).unwrap();
+        store.new_session(0, 0, Agent::CodexChat).unwrap();
+        let backend = root.path().join("no-backend");
+        std::fs::write(&backend, []).unwrap();
+        let (workspace, cx) = cx.add_window_view(|w, cx| {
+            let mut ws = Workspace::new(backend, w, cx);
+            ws.error = None;
+            ws.view.library = store.library.clone();
+            ws.view.work_dir = Some(root.path().into());
+            ws
+        });
+        cx.run_until_parked();
+        let trigger = cx.debug_bounds("session-extensions-trigger").unwrap();
+        cx.simulate_click(trigger.center(), Default::default());
+        workspace.update(cx, |ws, cx| {
+            let catalog = &mut ws.extension_picker.catalog;
+            catalog.skills = (0..20)
+                .map(|i| Skill {
+                    name: format!("skill-{i}"),
+                    description: String::new(),
+                })
+                .collect();
+            catalog.servers.clear();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let panel = cx.debug_bounds("extension-panel").unwrap();
+        let apply = cx.debug_bounds("ext-apply").unwrap();
+        for (selector, tab) in [
+            ("ext-tab-mcp", PickerTab::Servers),
+            ("ext-tab-tools", PickerTab::Tools),
+            ("ext-tab-skills", PickerTab::Skills),
+        ] {
+            let button = cx.debug_bounds(selector).unwrap();
+            cx.simulate_click(button.center(), Default::default());
+            cx.run_until_parked();
+            workspace.read_with(cx, |ws, _| assert!(ws.extension_picker.tab == tab));
+            assert_eq!(cx.debug_bounds("extension-panel"), Some(panel));
+            assert_eq!(cx.debug_bounds("ext-apply"), Some(apply));
+        }
     }
 }

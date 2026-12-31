@@ -3,7 +3,6 @@ use crate::acp::{ContextUsage, TokenBreakdown};
 use gpui::{
     ClipboardItem,
     assets::IconName as Asset,
-    base::{Tab as BaseTab, Tabs as BaseTabs},
     component::{
         clipboard::Clipboard,
         popover::Popover,
@@ -1246,70 +1245,40 @@ impl Workspace {
                             .child(status.label()),
                     ),
             )
-            .child(
-                BaseTabs::new("session-details-tabs")
-                    .flex()
-                    .items_center()
-                    .w_full()
-                    .p_0p5()
-                    .gap_1()
-                    .rounded(px(9.))
-                    .bg(surfaces.inset)
-                    .border_1()
-                    .border_color(surfaces.line)
-                    .children(DetailsTab::ALL.into_iter().enumerate().map(|(index, tab)| {
-                        let selected = active_tab == tab;
-                        let weak = weak.clone();
-                        let label = match tab {
-                            DetailsTab::Prompts if !stats.prompts.is_empty() => {
-                                format!("{} ({})", tab.label(), stats.prompts.len())
-                            }
-                            DetailsTab::Context
-                                if !stats.touched_files.is_empty()
-                                    || !self.chats.instruction_files.is_empty() =>
-                            {
-                                let count =
-                                    stats.touched_files.len() + self.chats.instruction_files.len();
-                                format!("{} ({count})", tab.label())
-                            }
-                            _ => tab.label().to_owned(),
-                        };
-                        let hover_bg = surfaces.over;
-                        let soft_fg = surfaces.soft;
-                        BaseTab::new(("session-details-tab", index))
-                            .selected(selected)
-                            .set_position(index + 1, DetailsTab::ALL.len())
-                            .accessibility_label(label.clone())
-                            .flex_1()
-                            .h(px(26.))
-                            .px_2()
-                            .rounded(px(7.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_xs()
-                            .line_height(relative(1.45))
-                            .cursor_pointer()
-                            .when(selected, |d| {
-                                d.bg(surfaces.tint)
-                                    .border_1()
-                                    .border_color(surfaces.accent_edge)
-                                    .text_color(cx.theme().ring)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                            })
-                            .when(!selected, |d| {
-                                d.text_color(surfaces.sub)
-                                    .hover(move |s| s.bg(hover_bg).text_color(soft_fg))
-                            })
-                            .on_click(move |_, _, cx| {
-                                let _ = weak.update(cx, |workspace, cx| {
-                                    workspace.chats.details_tab = tab;
-                                    cx.notify();
-                                });
-                            })
-                            .child(label)
-                    })),
-            );
+            .child(segmented_tabs("session-details-tabs", &surfaces).children(
+                DetailsTab::ALL.into_iter().enumerate().map(|(index, tab)| {
+                    let selected = active_tab == tab;
+                    let weak = weak.clone();
+                    let label = match tab {
+                        DetailsTab::Prompts if !stats.prompts.is_empty() => {
+                            format!("{} ({})", tab.label(), stats.prompts.len())
+                        }
+                        DetailsTab::Context
+                            if !stats.touched_files.is_empty()
+                                || !self.chats.instruction_files.is_empty() =>
+                        {
+                            let count =
+                                stats.touched_files.len() + self.chats.instruction_files.len();
+                            format!("{} ({count})", tab.label())
+                        }
+                        _ => tab.label().to_owned(),
+                    };
+                    segmented_tab(
+                        ("session-details-tab", index),
+                        label,
+                        selected,
+                        &surfaces,
+                        cx,
+                    )
+                    .set_position(index + 1, DetailsTab::ALL.len())
+                    .on_click(move |_, _, cx| {
+                        let _ = weak.update(cx, |workspace, cx| {
+                            workspace.chats.details_tab = tab;
+                            cx.notify();
+                        });
+                    })
+                }),
+            ));
 
         let body_content = match active_tab {
             DetailsTab::Overview => self.render_details_overview(

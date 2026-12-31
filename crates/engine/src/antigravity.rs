@@ -75,6 +75,7 @@ pub fn install() -> Result<()> {
 }
 
 pub fn update() -> Result<()> {
+    crate::acp::mux::shutdown(&crate::cli::default_data_dir());
     let manifest = fetch_manifest()?;
     let bin = installation_dir(&local_app_data()?, true)?;
     let target = bin.join("agy.exe");
@@ -91,6 +92,7 @@ pub fn update() -> Result<()> {
 }
 
 pub fn uninstall() -> Result<()> {
+    crate::acp::mux::shutdown(&crate::cli::default_data_dir());
     let verified = installed()?;
     let path = verified.path.clone();
     drop(verified);

@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
+    pin::Pin,
     process::Stdio,
     sync::{
         Arc, Mutex,
@@ -26,8 +27,8 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    process::{ChildStdin, Command},
+    io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader},
+    process::Command,
     sync::oneshot,
     time::timeout,
 };
@@ -162,15 +163,15 @@ struct State {
 type RpcWaiter = oneshot::Sender<Result<Value, String>>;
 
 struct Rpc {
-    stdin: Arc<tokio::sync::Mutex<ChildStdin>>,
+    stdin: Arc<tokio::sync::Mutex<Pin<Box<dyn AsyncWrite + Send>>>>,
     next_id: AtomicI64,
     pending: Arc<Mutex<HashMap<i64, RpcWaiter>>>,
 }
 
 impl Rpc {
-    fn new(stdin: ChildStdin) -> Self {
+    fn new(stdin: impl AsyncWrite + Send + 'static) -> Self {
         Self {
-            stdin: Arc::new(tokio::sync::Mutex::new(stdin)),
+            stdin: Arc::new(tokio::sync::Mutex::new(Box::pin(stdin))),
             next_id: AtomicI64::new(1),
             pending: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -683,55 +684,19 @@ pub(crate) async fn connect(
     host: Option<&acp::ChatHost>,
 ) -> Result<()> {
     let (cwd, canonical) = acp::resolve_cwd(&task, &directory)?;
-    let mut command = command::codex_command()?;
-    command.args([
-        "--enable",
-        "default_mode_request_user_input",
-        "app-server",
-        "--stdio",
-    ]);
-    if let Some(host) = host {
-        host.cli.configure(&mut command);
-    }
-
-    let job = command::process_job().context(t(
-        "Failed to create Codex process job",
-        "无法创建 Codex 进程作业",
-    ))?;
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut command, 0);
-    let mut child = Command::from(command)
-        .current_dir(&cwd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .context(t(
-            "Failed to start Codex app-server",
-            "无法启动 Codex app-server",
-        ))?;
-    command::assign_child_job(&job, &child).context(t(
-        "Failed to bind Codex process to session lifecycle",
-        "无法将 Codex 进程绑定到会话生命周期",
-    ))?;
-
-    let stdin = child
-        .stdin
-        .take()
-        .context(t("Codex is missing standard input", "Codex 缺少标准输入"))?;
-    let stdout = child
-        .stdout
-        .take()
-        .context(t("Codex is missing standard output", "Codex 缺少标准输出"))?;
-    let (stderr_tail, stderr_handle) = spawn_stderr_collector(child.stderr.take());
+    let data_dir = host.map_or_else(crate::cli::default_data_dir, |h| {
+        h.cli.data_dir().to_owned()
+    });
+    let cli_exe = host.map(|h| h.cli.executable());
+    let stream = acp::mux::connect_kind(&data_dir, cli_exe, acp::mux::MuxKind::Codex).await?;
+    let (stdout, stdin) = tokio::io::split(stream);
     let rpc = Arc::new(Rpc::new(stdin));
     let state = Arc::new(Mutex::new(State::default()));
+    let (eof_tx, mut eof_rx) = oneshot::channel::<()>();
 
     let reader_rpc = rpc.clone();
     let reader_state = state.clone();
     let reader_events = events.clone();
-    let reader_stderr = stderr_tail.clone();
     let reader_handle = tokio::spawn(async move {
         let mut reader = BufReader::new(stdout);
         let mut buf = Vec::new();
@@ -792,15 +757,8 @@ pub(crate) async fn connect(
                 }
             }
         }
-        // Fail any outstanding RPCs when stdout closes.
-        let detail = format_codex_stderr(&reader_stderr);
-        let close_msg = match detail {
-            Some(detail) => crate::tf!(
-                "Codex service connection closed ({detail})",
-                "Codex 服务连接已关闭（{detail}）"
-            ),
-            None => t("Codex service connection closed", "Codex 服务连接已关闭").into(),
-        };
+        // Fail any outstanding RPCs when the shared service stream closes.
+        let close_msg: String = t("Codex service connection closed", "Codex 服务连接已关闭").into();
         let waiters: Vec<_> = reader_rpc
             .pending
             .lock()
@@ -812,6 +770,7 @@ pub(crate) async fn connect(
             let _ = tx.send(Err(close_msg.clone()));
         }
         let _ = reader_events.try_send(Event::Disconnected(close_msg));
+        let _ = eof_tx.send(());
     });
 
     rpc.request(
@@ -988,41 +947,7 @@ pub(crate) async fn connect(
     loop {
         let input = tokio::select! {
             biased;
-            status = child.wait() => {
-                if let Some(handle) = stderr_handle {
-                    let _ = timeout(Duration::from_millis(100), handle).await;
-                }
-                reader_handle.abort();
-                let code = status
-                    .ok()
-                    .and_then(|s| s.code())
-                    .map(|c| crate::tf!("exit code {c}", "退出码 {c}"));
-                let detail = format_codex_stderr(&stderr_tail);
-                match (code, detail) {
-                    (Some(c), Some(d)) => anyhow::bail!(
-                        "{}",
-                        crate::tf!(
-                            "Codex process exited ({c}; {d})",
-                            "Codex 进程已退出（{c}；{d}）"
-                        )
-                    ),
-                    (Some(c), None) => anyhow::bail!(
-                        "{}",
-                        crate::tf!("Codex process exited ({c})", "Codex 进程已退出（{c}）")
-                    ),
-                    (None, Some(d)) => anyhow::bail!(
-                        "{}",
-                        crate::tf!("Codex process exited ({d})", "Codex 进程已退出（{d}）")
-                    ),
-                    (None, None) => anyhow::bail!(
-                        "{}",
-                        t(
-                            "Codex process exited and disconnected",
-                            "Codex 进程已退出，连接已断开",
-                        )
-                    ),
-                }
-            }
+            _ = &mut eof_rx => return Ok(()),
             next = commands.recv() => match next {
                 Ok(input) => input,
                 Err(_) => break,
@@ -1467,10 +1392,6 @@ pub(crate) async fn connect(
     }
 
     reader_handle.abort();
-    if let Some(handle) = stderr_handle {
-        handle.abort();
-    }
-    let _ = child.start_kill();
     Ok(())
 }
 

@@ -1,4 +1,4 @@
-use super::acp_chat::{SessionStatus, segment_group, segment_pill_item};
+use super::acp_chat::SessionStatus;
 use super::navigation::{
     format_short_time, shows_session_status_icon, sidebar_reveal_panel, sidebar_reveal_progress,
     status_icon,
@@ -1963,26 +1963,24 @@ impl Workspace {
             Err(err) => (false, format!("{err:#}")),
         };
 
-        let trigger_tabs = segment_group(cx).self_start().flex_wrap().children(
-            TriggerKind::ALL.into_iter().enumerate().map(|(idx, kind)| {
+        let trigger_tabs = segmented_tabs("schedule-triggers", &surfaces)
+            .aria_label(t("Schedule", "触发计划"))
+            .children(TriggerKind::ALL.into_iter().enumerate().map(|(idx, kind)| {
                 let active = editor.trigger_kind == kind;
-                segment_pill_item(
+                segmented_tab(
                     ("schedule-trigger-kind", idx),
                     kind.label(),
-                    None,
                     active,
-                    false,
-                    tf!("Schedule · {}", "触发计划 · {}", kind.label()),
+                    &surfaces,
                     cx,
                 )
-                .when(!active, |d| {
-                    d.on_click(cx.listener(move |s, _, _, cx| {
-                        s.schedule_editor.trigger_kind = kind;
-                        cx.notify();
-                    }))
-                })
-            }),
-        );
+                .set_position(idx + 1, TriggerKind::ALL.len())
+                .accessibility_label(tf!("Schedule · {}", "触发计划 · {}", kind.label()))
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    s.schedule_editor.trigger_kind = kind;
+                    cx.notify();
+                }))
+            }));
 
         let trigger_controls = match editor.trigger_kind {
             TriggerKind::Once => {
@@ -2095,34 +2093,39 @@ impl Workspace {
                 ];
                 col()
                     .gap_2()
-                    .child(segment_group(cx).self_start().flex_wrap().children(
-                        days.into_iter().map(|(day, label)| {
-                            let active = editor.weekdays.contains(&day);
-                            segment_pill_item(
-                                ("schedule-weekday", usize::from(day)),
-                                label,
-                                None,
-                                active,
-                                false,
-                                tf!("Weekly trigger · {label}", "每周触发 · {label}"),
-                                cx,
-                            )
-                            .cursor_pointer()
-                            .on_click(cx.listener(
-                                move |s, _, _, cx| {
-                                    if let Some(pos) =
-                                        s.schedule_editor.weekdays.iter().position(|d| *d == day)
-                                    {
-                                        s.schedule_editor.weekdays.remove(pos);
+                    .child(
+                        segmented_toggles("schedule-weekdays", &surfaces)
+                            .w_full()
+                            .aria_label(t("Weekly trigger", "每周触发"))
+                            .children(days.into_iter().map(|(day, label)| {
+                                let update = cx.listener(move |s, checked: &bool, _, cx| {
+                                    let weekdays = &mut s.schedule_editor.weekdays;
+                                    if *checked {
+                                        weekdays.push(day);
+                                        weekdays.sort_unstable();
                                     } else {
-                                        s.schedule_editor.weekdays.push(day);
-                                        s.schedule_editor.weekdays.sort_unstable();
+                                        weekdays.retain(|&selected| selected != day);
                                     }
                                     cx.notify();
-                                },
-                            ))
-                        }),
-                    ))
+                                });
+                                segmented_toggle(
+                                    ("schedule-weekday", usize::from(day)),
+                                    editor.weekdays.contains(&day),
+                                    &surfaces,
+                                    cx,
+                                )
+                                .flex_1()
+                                .px_1()
+                                .accessibility_label(tf!(
+                                    "Weekly trigger · {label}",
+                                    "每周触发 · {label}"
+                                ))
+                                .child(label)
+                                .on_change(
+                                    move |checked, _, window, cx| update(&checked, window, cx),
+                                )
+                            })),
+                    )
                     .child(
                         Input::new(&editor.time_hhmm)
                             .h(px(ACTION_HEIGHT))
@@ -2159,65 +2162,45 @@ impl Workspace {
             }
         };
 
-        let target_tabs = segment_group(cx).self_start().flex_wrap().children(
-            TargetKind::ALL.into_iter().enumerate().map(|(idx, kind)| {
-                let active = editor.target_kind == kind;
+        let target_tabs = segmented_tabs("schedule-targets", &surfaces)
+            .aria_label(t("Target", "执行目标"))
+            .children(TargetKind::ALL.into_iter().enumerate().map(|(idx, kind)| {
                 let icon = match kind {
-                    TargetKind::Agent => Icon::new(Asset::Sparkles),
-                    TargetKind::Bot => Icon::new(Asset::Bot),
-                    TargetKind::Session => Icon::new(Asset::MessageSquare),
-                    TargetKind::Group => Icon::new(Asset::BotMessageSquare),
+                    TargetKind::Agent => Asset::Sparkles,
+                    TargetKind::Bot => Asset::Bot,
+                    TargetKind::Session => Asset::MessageSquare,
+                    TargetKind::Group => Asset::BotMessageSquare,
                 };
-                segment_pill_item(
+                icon_tab(
                     ("schedule-target-kind", idx),
                     kind.label(),
-                    Some(icon),
-                    active,
-                    false,
-                    tf!("Target · {}", "执行目标 · {}", kind.label()),
+                    Icon::new(icon),
+                    editor.target_kind == kind,
+                    &surfaces,
                     cx,
                 )
-                .when(!active, |d| {
-                    d.on_click(cx.listener(move |s, _, _, cx| {
-                        s.schedule_editor.target_kind = kind;
-                        cx.notify();
-                    }))
-                })
-            }),
-        );
+                .set_position(idx + 1, TargetKind::ALL.len())
+                .accessibility_label(tf!("Target · {}", "执行目标 · {}", kind.label()))
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    s.schedule_editor.target_kind = kind;
+                    cx.notify();
+                }))
+            }));
 
         let target_controls = match editor.target_kind {
             TargetKind::Agent => {
-                let agent_pills = segment_group(cx).self_start().flex_wrap().children(
-                    Agent::ALL.into_iter().enumerate().map(|(idx, agent)| {
-                        let active = editor.agent == agent;
-                        let enabled = self.settings.provider_enabled(agent);
-                        let disabled = !enabled && !active;
-                        segment_pill_item(
-                            ("schedule-agent", idx),
-                            agent.name(),
-                            Some(agent_icon(agent, cx)),
-                            active,
-                            disabled,
-                            tf!(
-                                "Scheduled task agent · {}",
-                                "定时任务智能体 · {}",
-                                agent.name()
-                            ),
-                            cx,
-                        )
-                        .px(px(9.))
-                        .gap(px(5.))
-                        .when(!disabled && !active, |d| {
-                            d.on_click(cx.listener(move |s, _, w, cx| {
-                                s.schedule_editor.agent = agent;
-                                s.schedule_editor
-                                    .model
-                                    .update(cx, |i, cx| i.set_value("", w, cx));
-                                cx.notify();
-                            }))
-                        })
-                    }),
+                let agents = agent_tabs(
+                    "schedule-agent",
+                    t("Scheduled task agent", "定时任务智能体"),
+                    editor.agent,
+                    |agent| agent != editor.agent && !self.settings.provider_enabled(agent),
+                    |s, agent, window, cx| {
+                        s.schedule_editor.agent = agent;
+                        s.schedule_editor
+                            .model
+                            .update(cx, |input, cx| input.set_value("", window, cx));
+                    },
+                    cx,
                 );
                 col()
                     .gap_2p5()
@@ -2226,7 +2209,7 @@ impl Workspace {
                         col()
                             .gap_1p5()
                             .child(hint(t("Agent", "智能体"), cx))
-                            .child(agent_pills),
+                            .child(agents),
                     )
                     .child(self.schedule_model_field(cx))
                     .child(

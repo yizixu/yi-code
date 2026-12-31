@@ -91,6 +91,7 @@ pub fn install() -> Result<()> {
 }
 
 pub fn update() -> Result<()> {
+    crate::acp::mux::shutdown(&crate::cli::default_data_dir());
     ensure!(
         installed()?.managed,
         "{}",
@@ -103,6 +104,7 @@ pub fn update() -> Result<()> {
 }
 
 pub fn uninstall() -> Result<()> {
+    crate::acp::mux::shutdown(&crate::cli::default_data_dir());
     let cli = installed()?;
     ensure!(
         cli.managed,

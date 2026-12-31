@@ -893,42 +893,29 @@ impl Workspace {
             Some(Ok(info)) if info.has_update && info.artifact.is_some()
         );
 
-        let channel_buttons = row()
-            .gap_1p5()
-            .children(UpdateChannel::ALL.iter().map(|&choice| {
-                let selected = channel == choice;
-                Button::new(SharedString::from(format!(
-                    "update-channel-{}",
-                    choice.label()
-                )))
-                .ghost()
-                .small()
-                .rounded(px(8.))
-                .border_1()
-                .border_color(if selected {
-                    surfaces.accent_edge
-                } else {
-                    surfaces.line
-                })
-                .when(selected, |b| b.bg(surfaces.tint))
-                .disabled(busy)
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(if selected {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(if selected {
-                            theme.foreground
-                        } else {
-                            surfaces.sub
-                        })
-                        .child(choice.label()),
-                )
-                .on_click(cx.listener(move |s, _, _, cx| s.set_update_channel(choice, cx)))
-            }));
+        let channel_label = t("Update channel", "更新渠道");
+        let channel_tabs = segmented_tabs("update-channels", &surfaces)
+            .aria_label(channel_label)
+            .w_auto()
+            .children(
+                UpdateChannel::ALL
+                    .iter()
+                    .enumerate()
+                    .map(|(index, &choice)| {
+                        let label = choice.label();
+                        segmented_tab(
+                            SharedString::from(format!("update-channel-{label}")),
+                            label,
+                            channel == choice,
+                            &surfaces,
+                            cx,
+                        )
+                        .flex_auto()
+                        .set_position(index + 1, UpdateChannel::ALL.len())
+                        .disabled(busy)
+                        .on_click(cx.listener(move |s, _, _, cx| s.set_update_channel(choice, cx)))
+                    }),
+            );
 
         let action_buttons = row()
             .gap_2()
@@ -1238,14 +1225,9 @@ impl Workspace {
                 .min_h(px(64.)),
             )
             .child(
-                option_row_with_hint(
-                    t("Update channel", "更新渠道"),
-                    channel.description(),
-                    channel_buttons,
-                    cx,
-                )
-                .border_t_1()
-                .border_color(theme.border),
+                option_row_with_hint(channel_label, channel.description(), channel_tabs, cx)
+                    .border_t_1()
+                    .border_color(theme.border),
             )
             .children(local_dir_row)
             .children(status_block)

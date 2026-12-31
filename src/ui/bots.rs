@@ -1,4 +1,3 @@
-use super::acp_chat::{segment_group, segment_pill_item};
 use super::*;
 use crate::store::{Bot, BotDefaults, DefaultThoughtLevel};
 use clap::ValueEnum;
@@ -425,31 +424,21 @@ impl Workspace {
 
     pub(super) fn bot_form(&self, editing: Option<Uuid>, cx: &Context<Self>) -> Div {
         let busy = self.is_processing();
-        let agents = segment_group(cx).self_start().flex_wrap().children(
-            Agent::ALL.into_iter().enumerate().map(|(index, agent)| {
-                let selected = self.bot_editor.agent == agent;
-                bot_segment_pill(
-                    ("bot-agent", index),
-                    agent.name(),
-                    agent_icon(agent, cx),
-                    selected,
-                    busy,
-                    tf!("Bot Agent · {}", "Bot 智能体 · {}", agent.name()),
-                    cx,
-                )
-                .when(!busy && !selected, |d| {
-                    d.on_click(cx.listener(move |workspace, _, w, cx| {
-                        workspace.bot_editor.agent = agent;
-                        workspace.bot_editor.fast = None;
-                        workspace
-                            .bot_editor
-                            .model
-                            .update(cx, |i, cx| i.set_value("", w, cx));
-                        workspace.load_bot_models(cx);
-                        cx.notify();
-                    }))
-                })
-            }),
+        let agents = agent_tabs(
+            "bot-agent",
+            t("Bot Agent", "Bot 智能体"),
+            self.bot_editor.agent,
+            |_| busy,
+            |workspace, agent, window, cx| {
+                workspace.bot_editor.agent = agent;
+                workspace.bot_editor.fast = None;
+                workspace
+                    .bot_editor
+                    .model
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                workspace.load_bot_models(cx);
+            },
+            cx,
         );
 
         col()
@@ -510,18 +499,4 @@ impl Workspace {
                     .child(self.action("save-bot", t("Save Bot", "保存 Bot"), Click::Save, cx)),
             )
     }
-}
-
-fn bot_segment_pill(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    icon: Icon,
-    selected: bool,
-    disabled: bool,
-    aria: impl Into<SharedString>,
-    cx: &App,
-) -> Stateful<Div> {
-    segment_pill_item(id, label, Some(icon), selected, disabled, aria, cx)
-        .px(px(9.))
-        .gap(px(5.))
 }

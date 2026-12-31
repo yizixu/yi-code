@@ -1,5 +1,3 @@
-#[cfg(not(feature = "acp-smoke"))]
-use crate::antigravity;
 use crate::cli::HostContext;
 use crate::{
     command,
@@ -27,16 +25,21 @@ use agent_client_protocol::{
 use anyhow::{Context, Result, ensure};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "acp-smoke")]
+use std::process::Stdio;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
-    process::Stdio,
+    pin::Pin,
     sync::{Arc, Mutex},
     time::Duration,
 };
+#[cfg(any(test, feature = "acp-smoke"))]
+use tokio::io::{AsyncBufReadExt, BufReader};
+#[cfg(feature = "acp-smoke")]
+use tokio::process::Command;
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
-    process::Command,
+    io::{AsyncRead, AsyncWrite},
     sync::oneshot,
     time::timeout,
 };
@@ -47,6 +50,7 @@ use yi_session::attachment::Attachments;
 #[cfg(test)]
 mod completion_tests;
 mod mounts;
+pub mod mux;
 pub mod worker;
 pub use yi_session::{ContextUsage, Event, Input, Restore, SavedSession, TokenBreakdown};
 
@@ -385,133 +389,154 @@ async fn connect(
         },
     }
 
-    loop {
-        #[cfg(feature = "acp-smoke")]
-        let mut command = {
-            // Use the fixture only in isolated acceptance builds.
-            let script =
-                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/acp-fixture.py");
-            let mut command = command::command(&command::executable(if cfg!(windows) {
-                "python.exe"
-            } else {
-                "python3"
-            })?);
-            command
-                .arg(script)
-                .env("YI_CODE_ACP_TEST_SESSION", &task.slug);
-            if skip_permissions {
-                command.env("YI_CODE_ACP_SKIP_PERMISSIONS", "1");
-            }
-            command
-        };
-        #[cfg(not(feature = "acp-smoke"))]
-        let (mut command, _official_guard) = match agent {
-            crate::agent::Agent::AntigravityChat => {
-                let official = antigravity::installed()?;
-                let mut command = command::command(&official.path);
-                command.arg("acp");
-                if skip_permissions {
-                    command.arg("--dangerously-skip-permissions");
-                }
-                (command, Some(official))
-            }
-            crate::agent::Agent::OpenCodeChat => {
-                let mut command = command::opencode_command()?;
-                command.arg("acp");
-                let flags =
-                    merge_opencode_todo_flag(std::env::var("OPENCODE_FLAGS").ok().as_deref());
-                command.env("OPENCODE_FLAGS", flags);
-                (command, None)
-            }
-            crate::agent::Agent::CodeBuddyChat => {
-                let mut command = command::codebuddy_command()?;
-                command.arg("--acp");
-                (command, None)
-            }
-            crate::agent::Agent::CodexChat => {
-                anyhow::bail!(
-                    "{}",
-                    t(
-                        "Codex uses the App-Server protocol and is not launched via ACP",
-                        "Codex 使用 App-Server 协议，不通过 ACP 启动",
-                    )
+    match agent {
+        crate::agent::Agent::CodexChat => {
+            anyhow::bail!(
+                "{}",
+                t(
+                    "Codex uses the App-Server protocol and is not launched via ACP",
+                    "Codex 使用 App-Server 协议，不通过 ACP 启动",
                 )
-            }
-            crate::agent::Agent::PiChat => {
-                anyhow::bail!(
-                    "{}",
-                    t(
-                        "Pi uses the RPC protocol and is not launched via ACP",
-                        "Pi 使用 RPC 协议，不通过 ACP 启动",
-                    )
-                )
-            }
-        };
-        if let Some(host) = host {
-            host.cli.configure(&mut command);
+            )
         }
-        let job = crate::command::process_job().context(t(
-            "Failed to create ACP process job",
-            "无法创建 ACP 进程作业",
-        ))?;
-        #[cfg(unix)]
-        std::os::unix::process::CommandExt::process_group(&mut command, 0);
-        let mut child = Command::from(command)
-            .current_dir(&cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .with_context(|| {
-                crate::tf!(
-                    "Failed to start {} ACP",
-                    "无法启动 {} ACP",
-                    task.agent.name()
+        crate::agent::Agent::PiChat => {
+            anyhow::bail!(
+                "{}",
+                t(
+                    "Pi uses the RPC protocol and is not launched via ACP",
+                    "Pi 使用 RPC 协议，不通过 ACP 启动",
                 )
-            })?;
-        #[cfg(not(feature = "acp-smoke"))]
-        drop(_official_guard);
-        crate::command::assign_child_job(&job, &child).context(t(
-            "Failed to bind ACP process to session lifecycle",
-            "无法将 ACP 进程绑定到会话生命周期",
-        ))?;
-        let stdin = child
-            .stdin
-            .take()
-            .context(t("ACP is missing standard input", "ACP 缺少标准输入"))?;
-        let stdout = child
-            .stdout
-            .take()
-            .context(t("ACP is missing standard output", "ACP 缺少标准输出"))?;
+            )
+        }
+        crate::agent::Agent::AntigravityChat
+        | crate::agent::Agent::OpenCodeChat
+        | crate::agent::Agent::CodeBuddyChat => {}
+    }
+
+    struct AcpTransport {
+        stdin: Pin<Box<dyn AsyncWrite + Send>>,
+        stdout: Pin<Box<dyn AsyncRead + Send>>,
+        child: Option<(tokio::process::Child, crate::command::Job)>,
+        stderr_handle: Option<tokio::task::JoinHandle<()>>,
+    }
+
+    loop {
         let stderr_tail = Arc::new(Mutex::new(VecDeque::<String>::with_capacity(24)));
-        let stderr_handle = child.stderr.take().map(|stream| {
-            let tail = stderr_tail.clone();
-            tokio::spawn(async move {
-                let mut reader = BufReader::new(stream);
-                let mut buf = Vec::new();
-                loop {
-                    buf.clear();
-                    match reader.read_until(b'\n', &mut buf).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => {
-                            let line = String::from_utf8_lossy(&buf)
-                                .trim_end_matches(['\r', '\n'])
-                                .trim()
-                                .to_owned();
-                            if !line.is_empty() {
-                                let clipped: String = line.chars().take(240).collect();
-                                let mut guard = tail.lock().unwrap();
-                                if guard.len() >= 20 {
-                                    guard.pop_front();
+        let AcpTransport {
+            stdin,
+            stdout,
+            child: mut spawned_child,
+            stderr_handle,
+        } = {
+            #[cfg(not(feature = "acp-smoke"))]
+            {
+                let kind = match agent {
+                    crate::agent::Agent::AntigravityChat => {
+                        mux::MuxKind::Antigravity { skip_permissions }
+                    }
+                    crate::agent::Agent::OpenCodeChat => mux::MuxKind::OpenCode,
+                    crate::agent::Agent::CodeBuddyChat => mux::MuxKind::CodeBuddy,
+                    crate::agent::Agent::CodexChat | crate::agent::Agent::PiChat => unreachable!(),
+                };
+                let data_dir = host.map_or_else(crate::cli::default_data_dir, |h| {
+                    h.cli.data_dir().to_owned()
+                });
+                let cli_exe = host.map(|h| h.cli.executable());
+                let stream = mux::connect_kind(&data_dir, cli_exe, kind).await?;
+                let (reader, writer) = tokio::io::split(stream);
+                AcpTransport {
+                    stdin: Box::pin(writer),
+                    stdout: Box::pin(reader),
+                    child: None,
+                    stderr_handle: None,
+                }
+            }
+            #[cfg(feature = "acp-smoke")]
+            {
+                // Use the fixture only in isolated acceptance builds.
+                let script =
+                    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/acp-fixture.py");
+                let mut command = command::command(&command::executable(if cfg!(windows) {
+                    "python.exe"
+                } else {
+                    "python3"
+                })?);
+                command
+                    .arg(script)
+                    .env("YI_CODE_ACP_TEST_SESSION", &task.slug);
+                if skip_permissions {
+                    command.env("YI_CODE_ACP_SKIP_PERMISSIONS", "1");
+                }
+                if let Some(host) = host {
+                    host.cli.configure(&mut command);
+                }
+                let job = crate::command::process_job().context(t(
+                    "Failed to create ACP process job",
+                    "无法创建 ACP 进程作业",
+                ))?;
+                #[cfg(unix)]
+                std::os::unix::process::CommandExt::process_group(&mut command, 0);
+                let mut child = Command::from(command)
+                    .current_dir(&cwd)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .kill_on_drop(true)
+                    .spawn()
+                    .with_context(|| {
+                        crate::tf!(
+                            "Failed to start {} ACP",
+                            "无法启动 {} ACP",
+                            task.agent.name()
+                        )
+                    })?;
+                crate::command::assign_child_job(&job, &child).context(t(
+                    "Failed to bind ACP process to session lifecycle",
+                    "无法将 ACP 进程绑定到会话生命周期",
+                ))?;
+                let stdin = child
+                    .stdin
+                    .take()
+                    .context(t("ACP is missing standard input", "ACP 缺少标准输入"))?;
+                let stdout = child
+                    .stdout
+                    .take()
+                    .context(t("ACP is missing standard output", "ACP 缺少标准输出"))?;
+                let stderr_handle = child.stderr.take().map(|stream| {
+                    let tail = stderr_tail.clone();
+                    tokio::spawn(async move {
+                        let mut reader = BufReader::new(stream);
+                        let mut buf = Vec::new();
+                        loop {
+                            buf.clear();
+                            match reader.read_until(b'\n', &mut buf).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {
+                                    let line = String::from_utf8_lossy(&buf)
+                                        .trim_end_matches(['\r', '\n'])
+                                        .trim()
+                                        .to_owned();
+                                    if !line.is_empty() {
+                                        let clipped: String = line.chars().take(240).collect();
+                                        let mut guard = tail.lock().unwrap();
+                                        if guard.len() >= 20 {
+                                            guard.pop_front();
+                                        }
+                                        guard.push_back(clipped);
+                                    }
                                 }
-                                guard.push_back(clipped);
                             }
                         }
-                    }
+                    })
+                });
+                AcpTransport {
+                    stdin: Box::pin(stdin),
+                    stdout: Box::pin(stdout),
+                    child: Some((child, job)),
+                    stderr_handle,
                 }
-            })
-        });
+            }
+        };
         let transport = ByteStreams::new(stdin.compat_write(), stdout.compat());
 
         let route = Arc::new(Mutex::new(Route {
@@ -1049,68 +1074,78 @@ async fn connect(
                     }
                 }
             });
-        let exit = match acp_client_result(client, child.wait()).await {
-            Ok(result) => match result {
-                Ok(Ok(exit)) => exit,
-                Ok(Err(err)) => {
-                    let exit_status = timeout(Duration::from_millis(200), child.wait())
-                        .await
-                        .ok()
-                        .and_then(Result::ok);
-                    if let Some(handle) = stderr_handle {
-                        let _ = timeout(Duration::from_millis(100), handle).await;
-                    }
-                    let detail = format_exit_and_stderr(exit_status, &stderr_tail);
-                    if let Some(detail) = detail {
-                        let base = format!("{err:#}");
-                        if !base.contains(&detail) {
-                            anyhow::bail!(
-                                "{}",
-                                crate::tf!("{base} ({detail})", "{base}（{detail}）")
-                            );
+        let exit = if let Some((ref mut child, _)) = spawned_child {
+            match acp_client_result(client, child.wait()).await {
+                Ok(result) => match result {
+                    Ok(Ok(exit)) => exit,
+                    Ok(Err(err)) => {
+                        let exit_status = timeout(Duration::from_millis(200), child.wait())
+                            .await
+                            .ok()
+                            .and_then(Result::ok);
+                        if let Some(handle) = stderr_handle {
+                            let _ = timeout(Duration::from_millis(100), handle).await;
                         }
+                        let detail = format_exit_and_stderr(exit_status, &stderr_tail);
+                        if let Some(detail) = detail {
+                            let base = format!("{err:#}");
+                            if !base.contains(&detail) {
+                                anyhow::bail!(
+                                    "{}",
+                                    crate::tf!("{base} ({detail})", "{base}（{detail}）")
+                                );
+                            }
+                        }
+                        return Err(err);
                     }
-                    return Err(err);
-                }
-                Err(error) => {
-                    let exit_status = timeout(Duration::from_millis(200), child.wait())
-                        .await
-                        .ok()
-                        .and_then(Result::ok);
+                    Err(error) => {
+                        let exit_status = timeout(Duration::from_millis(200), child.wait())
+                            .await
+                            .ok()
+                            .and_then(Result::ok);
+                        if let Some(handle) = stderr_handle {
+                            let _ = timeout(Duration::from_millis(100), handle).await;
+                        }
+                        let summary = format_exit_and_stderr(exit_status, &stderr_tail);
+                        return Err(protocol_error_with_stderr(
+                            agent,
+                            t("connection", "连接"),
+                            &error,
+                            summary.as_deref(),
+                        ));
+                    }
+                },
+                Err(status) => {
                     if let Some(handle) = stderr_handle {
                         let _ = timeout(Duration::from_millis(100), handle).await;
                     }
-                    let summary = format_exit_and_stderr(exit_status, &stderr_tail);
-                    return Err(protocol_error_with_stderr(
-                        agent,
-                        t("connection", "连接"),
-                        &error,
-                        summary.as_deref(),
-                    ));
+                    let detail = format_exit_and_stderr(status, &stderr_tail);
+                    match detail {
+                        Some(detail) => anyhow::bail!(
+                            "{}",
+                            crate::tf!(
+                                "{} ACP process exited ({detail})",
+                                "{} ACP 进程已退出（{detail}）",
+                                agent.name()
+                            )
+                        ),
+                        None => anyhow::bail!(
+                            "{}",
+                            crate::tf!(
+                                "{} ACP process exited and disconnected",
+                                "{} ACP 进程已退出，连接已断开",
+                                agent.name()
+                            )
+                        ),
+                    }
                 }
-            },
-            Err(status) => {
-                if let Some(handle) = stderr_handle {
-                    let _ = timeout(Duration::from_millis(100), handle).await;
-                }
-                let detail = format_exit_and_stderr(status, &stderr_tail);
-                match detail {
-                    Some(detail) => anyhow::bail!(
-                        "{}",
-                        crate::tf!(
-                            "{} ACP process exited ({detail})",
-                            "{} ACP 进程已退出（{detail}）",
-                            agent.name()
-                        )
-                    ),
-                    None => anyhow::bail!(
-                        "{}",
-                        crate::tf!(
-                            "{} ACP process exited and disconnected",
-                            "{} ACP 进程已退出，连接已断开",
-                            agent.name()
-                        )
-                    ),
+            }
+        } else {
+            match client.await {
+                Ok(Ok(exit)) => exit,
+                Ok(Err(err)) => return Err(err),
+                Err(error) => {
+                    return Err(protocol_error(agent, t("connection", "连接"), &error));
                 }
             }
         };
@@ -1127,8 +1162,10 @@ async fn connect(
                 pending_host: next_pending_host,
                 pending_model: next_pending_model,
             } => {
-                let _ = child.start_kill();
-                let _ = timeout(Duration::from_secs(2), child.wait()).await;
+                if let Some((mut child, _job)) = spawned_child {
+                    let _ = child.start_kill();
+                    let _ = timeout(Duration::from_secs(2), child.wait()).await;
+                }
                 active_session = Some(session_id);
                 skip_permissions = next_skip;
                 target_mode = next_target;

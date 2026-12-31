@@ -1010,6 +1010,49 @@ impl Workspace {
             surfaces.line
         };
 
+        let area_tabs = segmented_tabs("review-area-tabs", surfaces)
+            .aria_label(t("Change groups", "变更分区"))
+            .w_auto()
+            .max_w_full()
+            .flex_wrap()
+            .children(groups.iter().enumerate().map(|(index, (area, items))| {
+                let area = *area;
+                let count = items.len();
+                let selected = area == active_area;
+                let accent = area_accent(area, surfaces);
+                tab_item(
+                    SharedString::from(format!("review-area-tab-{area:?}")),
+                    selected,
+                    surfaces,
+                    cx,
+                )
+                .set_position(index + 1, groups.len())
+                .accessibility_label(format!("{} ({count})", area.title()))
+                .flex_auto()
+                .when(selected && area == Area::Staged, |tab| {
+                    tab.bg(accent.opacity(0.11))
+                        .border_color(accent.opacity(0.32))
+                        .text_color(accent)
+                })
+                .child(div().size(px(6.)).rounded_full().flex_shrink_0().bg(accent))
+                .child(div().min_w_0().truncate().child(area.title()))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .px_1p5()
+                        .py(px(0.5))
+                        .rounded_full()
+                        .bg(accent.opacity(if selected { 0.18 } else { 0.11 }))
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .font_family(mono_font(cx))
+                        .text_color(accent)
+                        .child(count.to_string()),
+                )
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    s.select_review_area(area, cx);
+                }))
+            }));
         let tabs_bar = row()
             .flex_shrink_0()
             .flex_wrap()
@@ -1021,83 +1064,7 @@ impl Workspace {
             .bg(surfaces.inset)
             .border_b_1()
             .border_color(surfaces.line)
-            .child(
-                row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_1()
-                    .children(groups.iter().map(|(area, items)| {
-                        let area = *area;
-                        let count = items.len();
-                        let selected = area == active_area;
-                        let accent = area_accent(area, surfaces);
-                        Button::new(SharedString::from(format!("review-area-tab-{area:?}")))
-                            .ghost()
-                            .xsmall()
-                            .h(px(26.))
-                            .px_1p5()
-                            .rounded(px(7.))
-                            .cursor_pointer()
-                            .border_1()
-                            .border_color(if selected {
-                                if area == Area::Staged {
-                                    surfaces.positive.opacity(0.32)
-                                } else {
-                                    surfaces.accent_edge
-                                }
-                            } else {
-                                transparent_black()
-                            })
-                            .when(selected, |b| {
-                                b.bg(if area == Area::Staged {
-                                    surfaces.positive.opacity(0.11)
-                                } else {
-                                    surfaces.tint
-                                })
-                            })
-                            .child(
-                                row()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .size(px(6.))
-                                            .rounded_full()
-                                            .flex_shrink_0()
-                                            .bg(accent),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(if selected {
-                                                FontWeight::SEMIBOLD
-                                            } else {
-                                                FontWeight::NORMAL
-                                            })
-                                            .text_color(if selected {
-                                                cx.theme().foreground
-                                            } else {
-                                                surfaces.soft
-                                            })
-                                            .child(area.title()),
-                                    )
-                                    .child(
-                                        div()
-                                            .px_1p5()
-                                            .py(px(0.5))
-                                            .rounded_full()
-                                            .bg(accent.opacity(if selected { 0.18 } else { 0.11 }))
-                                            .text_size(px(10.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .font_family(mono_font(cx))
-                                            .text_color(accent)
-                                            .child(count.to_string()),
-                                    ),
-                            )
-                            .on_click(cx.listener(move |s, _, _, cx| {
-                                s.select_review_area(area, cx);
-                            }))
-                    })),
-            )
+            .child(area_tabs)
             .children(self.review_batch_actions(workspace_id, surfaces, cx));
 
         let files_card = active_group.map(|(area, items)| {

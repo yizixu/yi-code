@@ -724,85 +724,105 @@ impl Workspace {
     pub(super) fn quota_popover_agy_switcher(
         &self,
         weak: gpui::WeakEntity<Workspace>,
+        subtitle: Option<&str>,
         surfaces: &Surfaces,
-        cx: &App,
     ) -> Option<Div> {
         let state = &self.settings.antigravity_accounts;
         if state.pool.accounts.len() < 2 {
             return None;
         }
-        let busy = state.is_busy()
-            || self.settings.provider_cards[Agent::AntigravityChat as usize].checking
-            || self.settings.provider_cards[Agent::AntigravityChat as usize]
-                .action
-                .is_some();
+        let card = &self.settings.provider_cards[Agent::AntigravityChat as usize];
+        let busy = state.is_busy() || card.checking || card.action.is_some();
         let active_id = state.pool.active_id;
+        let active_email = active_id
+            .and_then(|id| state.pool.accounts.iter().find(|acc| acc.id == id))
+            .map(|acc| acc.email.clone())
+            .or_else(|| subtitle.map(str::to_owned))
+            .unwrap_or_else(|| t("Switch Account", "切换账号").to_owned());
         let accounts: Vec<(Uuid, String)> = state
             .pool
             .accounts
             .iter()
             .map(|acc| (acc.id, acc.email.clone()))
             .collect();
+        let count = accounts.len();
+        let display_label = if state.is_busy() {
+            t("Switching…", "切换中…").to_owned()
+        } else {
+            active_email.clone()
+        };
+        let tip = if state.is_busy() {
+            t(
+                "Switching Antigravity account…",
+                "正在切换 Antigravity 账号…",
+            )
+            .to_owned()
+        } else {
+            tf!(
+                "{active_email} · {count} saved accounts · Click to switch",
+                "{active_email} · 已保存 {count} 个账号 · 点击切换"
+            )
+        };
 
         Some(
-            row()
-                .w_full()
-                .justify_between()
-                .items_center()
-                .gap_2()
-                .pt_0p5()
-                .child(
-                    hint(
-                        tf!("{} saved accounts", "已保存 {} 个账号", accounts.len()),
-                        cx,
-                    )
-                    .text_xs(),
-                )
-                .child(
-                    row()
-                        .gap_1()
-                        .items_center()
-                        .child(
-                            Button::new("popover-agy-pick-account")
-                                .xsmall()
-                                .outline()
-                                .rounded(px(7.))
-                                .dropdown_caret(true)
-                                .label(t("Switch Account", "切换账号"))
-                                .disabled(busy)
-                                .dropdown_menu_with_anchor(
-                                    Anchor::TopRight,
-                                    move |mut menu, _, _| {
-                                        for (id, email) in &accounts {
-                                            let id = *id;
-                                            let weak = weak.clone();
-                                            menu = menu.item(
-                                                PopupMenuItem::new(email.clone())
-                                                    .checked(active_id == Some(id))
-                                                    .on_click(move |_, _, cx| {
-                                                        if active_id != Some(id) {
-                                                            let _ = weak.update(cx, |s, cx| {
-                                                                s.switch_antigravity_account(
-                                                                    id, cx,
-                                                                );
-                                                            });
-                                                        }
-                                                    }),
-                                            );
-                                        }
-                                        menu
-                                    },
-                                ),
-                        )
-                        .when(state.is_busy(), |r| {
-                            r.child(
+            div().min_w_0().flex_shrink_1().child(
+                Button::new("popover-agy-pick-account")
+                    .xsmall()
+                    .outline()
+                    .h(px(22.))
+                    .px_1p5()
+                    .max_w(px(184.))
+                    .rounded(px(6.))
+                    .dropdown_caret(true)
+                    .disabled(busy)
+                    .tooltip(tip)
+                    .accessibility_label(tf!(
+                        "Switch Antigravity account ({count} saved)",
+                        "切换 Antigravity 账号（已保存 {count} 个）"
+                    ))
+                    .child(
+                        row()
+                            .min_w_0()
+                            .items_center()
+                            .gap_1()
+                            .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(surfaces.mut_fg)
-                                    .child(t("Switching…", "切换中…")),
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(11.))
+                                    .text_color(surfaces.sub)
+                                    .child(display_label),
                             )
-                        }),
-                ),
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px_1()
+                                    .rounded(px(4.))
+                                    .bg(surfaces.on)
+                                    .text_size(px(10.))
+                                    .text_color(surfaces.mut_fg)
+                                    .child(count.to_string()),
+                            ),
+                    )
+                    .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+                        for (id, email) in &accounts {
+                            let id = *id;
+                            let weak = weak.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(email.clone())
+                                    .checked(active_id == Some(id))
+                                    .on_click(move |_, _, cx| {
+                                        if active_id != Some(id) {
+                                            let _ = weak.update(cx, |s, cx| {
+                                                s.switch_antigravity_account(id, cx);
+                                            });
+                                        }
+                                    }),
+                            );
+                        }
+                        menu
+                    }),
+            ),
         )
     }
 }

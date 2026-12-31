@@ -3995,47 +3995,44 @@ impl Workspace {
                 )
             });
 
-        let tab_button = |id: &'static str, label: String, target: SessionListTab| {
-            let active = tab == target;
-            let weak_tab = weak.clone();
-            Button::new(id)
-                .ghost()
-                .xsmall()
-                .h(px(24.))
-                .px_2()
-                .rounded(px(7.))
-                .cursor_pointer()
-                .border_1()
-                .border_color(if active {
-                    surfaces.accent_edge
-                } else {
-                    transparent_black()
-                })
-                .when(active, |b| b.bg(surfaces.tint))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(if active {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(if active {
-                            theme.foreground
-                        } else {
-                            surfaces.sub
-                        })
-                        .child(label),
-                )
-                .on_click(move |_, _, cx| {
-                    let _ = weak_tab.update(cx, |s, cx| {
-                        if s.session_list_tab != target {
-                            s.session_list_tab = target;
-                            cx.notify();
-                        }
-                    });
-                })
-        };
+        let tabs = [
+            (
+                "session-list-tab-open",
+                tf!("Open ({open_count})", "已打开 ({open_count})"),
+                SessionListTab::Open,
+            ),
+            (
+                "session-list-tab-closed",
+                tf!("Closed ({closed_count})", "已关闭 ({closed_count})"),
+                SessionListTab::Closed,
+            ),
+            (
+                "session-list-tab-archived",
+                tf!("Archived ({archived_count})", "已归档 ({archived_count})"),
+                SessionListTab::Archived,
+            ),
+        ];
+        let tab_count = tabs.len();
+        let session_tabs = segmented_tabs("session-list-tabs", &surfaces)
+            .aria_label(t("Session list", "会话列表"))
+            .children(
+                tabs.into_iter()
+                    .enumerate()
+                    .map(|(index, (id, label, target))| {
+                        let weak = weak.clone();
+                        segmented_tab(id, label.clone(), tab == target, &surfaces, cx)
+                            .set_position(index + 1, tab_count)
+                            .tooltip(move |window, cx| wrapped_tooltip(label.clone(), window, cx))
+                            .on_click(move |_, _, cx| {
+                                let _ = weak.update(cx, |s, cx| {
+                                    if s.session_list_tab != target {
+                                        s.session_list_tab = target;
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                    }),
+            );
 
         let visible: Vec<&Conversation> = match tab {
             SessionListTab::Open => open_sessions,
@@ -4357,28 +4354,7 @@ impl Workspace {
         col()
             .w_full()
             .child(header)
-            .child(
-                row()
-                    .w_full()
-                    .px_3()
-                    .pb_2()
-                    .gap_1()
-                    .child(tab_button(
-                        "session-list-tab-open",
-                        tf!("Open ({open_count})", "已打开 ({open_count})"),
-                        SessionListTab::Open,
-                    ))
-                    .child(tab_button(
-                        "session-list-tab-closed",
-                        tf!("Closed ({closed_count})", "已关闭 ({closed_count})"),
-                        SessionListTab::Closed,
-                    ))
-                    .child(tab_button(
-                        "session-list-tab-archived",
-                        tf!("Archived ({archived_count})", "已归档 ({archived_count})"),
-                        SessionListTab::Archived,
-                    )),
-            )
+            .child(div().w_full().px_3().pb_2().child(session_tabs))
             .child(div().h(px(1.)).bg(surfaces.line))
             .child(
                 scroll_edges::VerticalScroll::new(body.id("session-list-popover-scroll"))

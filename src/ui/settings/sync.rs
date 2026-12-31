@@ -492,42 +492,47 @@ impl Workspace {
         if let Some(invite) = &sync.invite {
             return section.child(self.active_invitation(invite, cx));
         }
+        let surfaces = Surfaces::new(cx);
+        let roles = [Access::Operator, Access::Viewer, Access::Owner];
+        let tabs = segmented_tabs("sync-invite-roles", &surfaces)
+            .aria_label(t("Invite a device", "邀请设备"))
+            .children(roles.into_iter().enumerate().map(|(index, role)| {
+                segmented_tab(
+                    ("sync-role", index),
+                    access_label(role),
+                    sync.role == role,
+                    &surfaces,
+                    cx,
+                )
+                .set_position(index + 1, roles.len())
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    s.settings.sync.role = role;
+                    s.settings.sync.error = None;
+                    cx.notify();
+                }))
+            }));
         let computer = sync.role == Access::Owner;
         let valid = sync
             .invite_scope()
             .is_none_or(|id| self.view.library.workspace_by_id(id).is_some());
         section
-            .child(
-                row().gap_2().flex_wrap().children(
-                    [Access::Operator, Access::Viewer, Access::Owner]
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, role)| {
-                            Button::new(("sync-role", i))
-                                .outline()
-                                .selected(sync.role == role)
-                                .label(access_label(role))
-                                .on_click(cx.listener(move |s, _, _, cx| {
-                                    s.settings.sync.role = role;
-                                    s.settings.sync.error = None;
-                                    cx.notify();
-                                }))
-                        }),
-                ),
-            )
-            .when(computer, |section| {
-                let text = t(
-                    "Only invite a trusted computer. It will have full control of all workspaces.",
-                    "仅邀请你信任的电脑。配对后可完全控制所有工作区。",
-                );
-                section.child(hint(text, cx))
-            })
+            .child(tabs)
             .child(
                 row()
                     .gap_2()
                     .flex_wrap()
                     .justify_between()
-                    .when(!computer, |row| row.child(self.workspace_menu(cx)))
+                    .map(|row| {
+                        if computer {
+                            let text = t(
+                                "Only invite a trusted computer. It will have full control of all workspaces.",
+                                "仅邀请你信任的电脑。配对后可完全控制所有工作区。",
+                            );
+                            row.child(hint(text, cx).flex_1().min_w_0())
+                        } else {
+                            row.child(self.workspace_menu(cx))
+                        }
+                    })
                     .child(
                         Button::new("sync-invite")
                             .primary()

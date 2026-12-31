@@ -641,7 +641,7 @@ impl Render for SessionView {
             };
             let width =
                 transcript_width_for_center(f32::from(window.viewport_size().width) - sidebar);
-            let render_row = cx.processor(move |view, index: usize, _, cx| {
+            let render_row = cx.processor(move |view, index: usize, window, cx| {
                 let snapshot = &view.snapshot;
                 let message = &snapshot.messages[index];
                 let user = message.role == "user";
@@ -658,6 +658,7 @@ impl Render for SessionView {
                         user,
                         !user && last && snapshot.running() && view.show_writes(),
                         width,
+                        window,
                         cx,
                     ));
                 div().w_full().child(content).into_any_element()

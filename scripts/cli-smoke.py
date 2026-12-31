@@ -2357,7 +2357,9 @@ def check_memory_bot(root, data, run, yi, history, restart_app):
         control.invoke()
 
     invoke("记忆中心")
-    invoke("历史记录")
+    history_tab = window.child_window(title="历史记录", control_type="TabItem")
+    history_tab.wait("exists enabled", timeout=8)
+    history_tab.select()
     invoke("恢复")
     wait_for(lambda: contents() == [global_note], "删除的记忆未恢复")
     restored = memory_history()[-1]

@@ -642,6 +642,7 @@ pub fn add_account_default(
     data_dir: &Path,
     current_status: Option<&Status>,
 ) -> Result<AddAccountOutcome> {
+    yi_engine::acp::mux::shutdown(data_dir);
     let vault = WindowsCredentialVault;
     let marker = default_session_marker_path()?;
     add_account_with(
@@ -665,6 +666,7 @@ pub fn switch_to_account_default(
     target_id: Uuid,
     current_email: Option<&str>,
 ) -> Result<SwitchAccountOutcome> {
+    yi_engine::acp::mux::shutdown(data_dir);
     let vault = WindowsCredentialVault;
     let marker = default_session_marker_path()?;
     switch_to_account_with(

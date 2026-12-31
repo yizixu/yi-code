@@ -1031,49 +1031,33 @@ impl Workspace {
             );
 
         let plan_switcher = (expanded && chat.plan.plans.len() > 1).then(|| {
-            row()
-                .w_full()
-                .gap_1()
+            segmented_tabs(SharedString::from(format!("plan-tabs-{slug}")), &surfaces)
+                .aria_label(t("Task plans", "任务计划列表"))
+                .self_start()
+                .w_auto()
+                .max_w_full()
                 .flex_wrap()
                 .children(chat.plan.plans.iter().enumerate().map(|(index, plan)| {
-                    let is_active = index == chat.plan.active;
-                    let tab_label = plan.tab_label(index);
-                    let tip = tab_label.clone();
+                    let label = SharedString::from(plan.tab_label(index));
                     let select_slug = slug.clone();
-                    div()
-                        .id(SharedString::from(format!("plan-tab-{slug}-{index}")))
-                        .max_w(px(160.))
-                        .px_2()
-                        .py_1()
-                        .rounded(px(7.))
-                        .cursor_pointer()
-                        .text_xs()
-                        .font_weight(if is_active {
-                            FontWeight::MEDIUM
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .bg(if is_active {
-                            surfaces.tint
-                        } else {
-                            surfaces.over
-                        })
-                        .text_color(if is_active {
-                            theme.foreground
-                        } else {
-                            theme.muted_foreground
-                        })
-                        .hover(|s| s.bg(surfaces.over).text_color(theme.foreground))
-                        .truncate()
-                        .child(tab_label)
-                        .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
-                        .on_click(cx.listener(move |s, _, w, cx| {
-                            s.click(
-                                Click::Chat(ChatAction::SelectPlan(select_slug.clone(), index)),
-                                w,
-                                cx,
-                            );
-                        }))
+                    segmented_tab(
+                        SharedString::from(format!("plan-tab-{slug}-{index}")),
+                        label.clone(),
+                        index == chat.plan.active,
+                        &surfaces,
+                        cx,
+                    )
+                    .set_position(index + 1, chat.plan.plans.len())
+                    .flex_auto()
+                    .max_w(px(160.))
+                    .tooltip(move |w, cx| Tooltip::new(label.clone()).build(w, cx))
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        s.click(
+                            Click::Chat(ChatAction::SelectPlan(select_slug.clone(), index)),
+                            w,
+                            cx,
+                        );
+                    }))
                 }))
         });
 

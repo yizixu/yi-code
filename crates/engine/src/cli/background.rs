@@ -38,17 +38,38 @@ pub fn is_host() -> bool {
 }
 
 pub(super) fn cli_executable() -> Result<PathBuf> {
-    if is_host() || is_mcp_worker() {
+    if is_host()
+        || is_mcp_worker()
+        || crate::acp::worker::worker_id().is_some()
+        || crate::acp::mux::is_mux_worker()
+    {
         return Ok(PathBuf::from(std::env::var_os(CLI_PATH).context(t(
             "Missing workbench CLI path",
             "缺少工作台 CLI 路径",
         ))?));
     }
-    Ok(std::env::current_exe()?.with_file_name(format!("yi{}", std::env::consts::EXE_SUFFIX)))
+    let exe = std::env::current_exe()?;
+    let bin_name = format!("yi{}", std::env::consts::EXE_SUFFIX);
+    let sibling = exe.with_file_name(&bin_name);
+    if !sibling.is_file()
+        && let Some(parent) = exe.parent()
+        && parent.file_name().is_some_and(|n| n == "deps")
+        && let Some(target_dir) = parent.parent()
+    {
+        let candidate = target_dir.join(&bin_name);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    Ok(sibling)
 }
 
 pub(crate) fn engine_worker() -> Result<PathBuf> {
-    if is_host() || is_mcp_worker() {
+    if is_host()
+        || is_mcp_worker()
+        || crate::acp::worker::worker_id().is_some()
+        || crate::acp::mux::is_mux_worker()
+    {
         return Ok(std::env::current_exe()?);
     }
     worker_executable(&cli_executable()?)
@@ -225,6 +246,7 @@ pub(super) fn start(dir: &Path) -> Result<bool> {
         .env(CLI_PATH, cli)
         .env_remove(super::SESSION_ID)
         .env_remove(super::WORKSPACE_ID)
+        .env_remove(super::MANAGED_RUNTIME)
         .env_remove(super::SKILLS)
         .env_remove(super::TOOLS)
         .stdin(Stdio::null())

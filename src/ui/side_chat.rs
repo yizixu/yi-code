@@ -1042,7 +1042,7 @@ impl Workspace {
             );
         }
 
-        let tabs = [
+        let filters = [
             (
                 CollaborationView::Current,
                 t("Current Session", "当前会话"),
@@ -1055,6 +1055,34 @@ impl Workspace {
                 archived_count,
             ),
         ];
+        let tabs =
+            segmented_tabs("collab-filters", &surfaces)
+                .aria_label(t("Collaboration scope", "协作范围"))
+                .children(filters.into_iter().enumerate().map(
+                    |(index, (filter, title, count))| {
+                        let label = if count > 0 {
+                            format!("{title} {count}")
+                        } else {
+                            title.to_owned()
+                        };
+                        segmented_tab(
+                            ("collab-filter", filter as usize),
+                            label.clone(),
+                            view == filter,
+                            &surfaces,
+                            cx,
+                        )
+                        .px_1p5()
+                        .set_position(index + 1, filters.len())
+                        .accessibility_label(tf!("Collaboration · {title}", "协作 · {title}"))
+                        .tooltip(move |window, cx| wrapped_tooltip(label.clone(), window, cx))
+                        .disabled(filter == CollaborationView::Current && current.is_none())
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.panels.collaboration_view = filter;
+                            cx.notify();
+                        }))
+                    },
+                ));
 
         col()
             .flex_1()
@@ -1144,50 +1172,7 @@ impl Workspace {
                                     )),
                             ),
                     )
-                    .child(
-                        row()
-                            .w_full()
-                            .p(px(3.))
-                            .gap_1()
-                            .rounded(px(10.))
-                            .bg(surfaces.over.opacity(0.75))
-                            .border_1()
-                            .border_color(surfaces.line)
-                            .children(tabs.map(|(filter, title, count)| {
-                                let selected = view == filter;
-                                let disabled =
-                                    filter == CollaborationView::Current && current.is_none();
-                                let label = if count > 0 {
-                                    format!("{title} {count}")
-                                } else {
-                                    title.to_owned()
-                                };
-                                Button::new(("collab-filter", filter as usize))
-                                    .ghost()
-                                    .xsmall()
-                                    .flex_1()
-                                    .h(px(26.))
-                                    .px_1p5()
-                                    .rounded(px(7.))
-                                    .when(selected, |b| {
-                                        b.bg(surfaces.card)
-                                            .border_1()
-                                            .border_color(surfaces.line)
-                                            .font_weight(FontWeight::MEDIUM)
-                                    })
-                                    .label(label)
-                                    .accessibility_label(tf!(
-                                        "Collaboration · {title}",
-                                        "协作 · {title}"
-                                    ))
-                                    .selected(selected)
-                                    .disabled(disabled)
-                                    .on_click(cx.listener(move |s, _, _, cx| {
-                                        s.panels.collaboration_view = filter;
-                                        cx.notify();
-                                    }))
-                            })),
-                    ),
+                    .child(tabs),
             )
             .when(empty, |d| {
                 d.child(

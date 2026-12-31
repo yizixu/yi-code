@@ -255,24 +255,29 @@ impl FlowPanel {
             .iter()
             .position(|page| page.name == node.label)
             .filter(|i| *i != self.doc.active);
-        let kinds = [Kind::Step, Kind::Decision, Kind::Terminal]
-            .into_iter()
-            .map(|kind| {
-                let active = edit.kind == kind;
-                Button::new(("flow-kind", kind as usize))
-                    .ghost()
-                    .xsmall()
-                    .label(kind.name())
-                    .px_2()
-                    .rounded(px(6.))
-                    .when(active, |b| b.bg(surfaces.tint).text_color(cx.theme().ring))
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        if let Some(edit) = &mut s.edit {
-                            edit.kind = kind;
-                        }
-                        cx.notify();
-                    }))
-            });
+        let kinds = [Kind::Step, Kind::Decision, Kind::Terminal];
+        let kind_tabs = segmented_tabs("flow-node-kinds", surfaces)
+            .aria_label(t("Node type", "节点类型"))
+            .w_auto()
+            .max_w_full()
+            .flex_wrap()
+            .children(kinds.into_iter().enumerate().map(|(position, kind)| {
+                segmented_tab(
+                    ("flow-kind", kind as usize),
+                    kind.name(),
+                    edit.kind == kind,
+                    surfaces,
+                    cx,
+                )
+                .flex_auto()
+                .set_position(position + 1, kinds.len())
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    if let Some(edit) = &mut s.edit {
+                        edit.kind = kind;
+                    }
+                    cx.notify();
+                }))
+            }));
         let links = edit.exits.iter().enumerate().map(|(i, exit)| {
             row()
                 .w_full()
@@ -319,15 +324,21 @@ impl FlowPanel {
                     ),
                 ),
             )
-            .child(row().gap_1().children(kinds).when_some(module, |r, i| {
-                r.child(
-                    Button::new("flow-open-module")
-                        .ghost()
-                        .xsmall()
-                        .label(t("Open flow", "查看子图"))
-                        .on_click(cx.listener(move |s, _, w, cx| s.switch_page(i, w, cx))),
-                )
-            }))
+            .child(
+                row()
+                    .gap_1()
+                    .flex_wrap()
+                    .child(kind_tabs)
+                    .when_some(module, |r, i| {
+                        r.child(
+                            Button::new("flow-open-module")
+                                .ghost()
+                                .xsmall()
+                                .label(t("Open flow", "查看子图"))
+                                .on_click(cx.listener(move |s, _, w, cx| s.switch_page(i, w, cx))),
+                        )
+                    }),
+            )
             .child(
                 KitInput::new(&edit.label)
                     .small()

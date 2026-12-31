@@ -52,6 +52,7 @@ mod review;
 mod schedules;
 mod scripts;
 mod scroll_edges;
+mod segments;
 pub(crate) mod session_view;
 mod settings;
 mod side_chat;
@@ -67,6 +68,7 @@ use appearance::{
 use bots::BotEditor;
 use browser_pane::BrowserPane;
 use memory_panel::{MemoryAction, MemoryPanelState};
+use segments::*;
 use settings::{SendKey, Settings};
 use side_panels::{SIDE_PANEL_INSET, SidePanels, SideTab};
 pub(crate) use state_store::initial_window_bounds;
@@ -4173,6 +4175,7 @@ fn heading(s: impl Into<SharedString>) -> Stateful<Div> {
         .font_weight(FontWeight::SEMIBOLD)
         .child(s)
 }
+
 fn dot(live: bool, cx: &App) -> Div {
     div().size(px(7.)).rounded_full().bg(if live {
         Surfaces::new(cx).positive

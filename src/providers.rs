@@ -496,6 +496,12 @@ pub fn status(agent: Agent) -> Status {
 }
 
 pub fn perform(agent: Agent, action: Action) -> Result<()> {
+    if matches!(
+        action,
+        Action::Update | Action::Uninstall | Action::Login | Action::Logout
+    ) {
+        yi_engine::acp::mux::shutdown_agent(&yi_engine::cli::default_data_dir(), agent);
+    }
     match (agent, action) {
         (Agent::CodexChat, Action::Install) => {
             npm_package("install", &command::npm_global_prefix()?, "@openai/codex")

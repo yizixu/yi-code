@@ -57,11 +57,11 @@
 
 ## <img src="assets/readme/sec-download.svg" alt="" align="absmiddle"> 下载与安装
 
-从 [官网](https://yicode.dev/#release) 获取安装包，或直接下载测试版 `v0.4.0-beta.2`。
+从 [官网](https://yicode.dev/#release) 获取安装包，或直接下载测试版 `v0.4.0-beta.3`。
 
-<img src="assets/readme/os-windows.svg" alt="" align="absmiddle">&nbsp;**[Windows x64](https://download.yicode.dev/yi-code-Setup-0.4.0-beta.2.exe)**（Windows 10 1809+）运行安装包即可自动配置桌面快捷方式与 `yi` 命令，免管理员权限。
+<img src="assets/readme/os-windows.svg" alt="" align="absmiddle">&nbsp;**[Windows x64](https://download.yicode.dev/yi-code-Setup-0.4.0-beta.3.exe)**（Windows 10 1809+）运行安装包即可自动配置桌面快捷方式与 `yi` 命令，免管理员权限。
 
-<img src="assets/readme/os-macos.svg" alt="" align="absmiddle">&nbsp;**[macOS Intel](https://download.yicode.dev/yi-code-0.4.0-beta.2-macos-intel.dmg)**（macOS 14+）打开 DMG，将 `yi-code.app` 拖入 `Applications`。
+<img src="assets/readme/os-macos.svg" alt="" align="absmiddle">&nbsp;**[macOS Intel](https://download.yicode.dev/yi-code-0.4.0-beta.3-macos-intel.dmg)**（macOS 14+）打开 DMG，将 `yi-code.app` 拖入 `Applications`。
 
 > [!TIP]
 > 在 **设置 → 关于 → 软件更新** 中可切换 **稳定**（仅正式版）或 **测试**（含 Beta 预发布版）渠道。客户端自动校验 Ed25519 签名与 SHA-256 摘要，Windows 支持一键热更新并重启。

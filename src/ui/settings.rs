@@ -1648,47 +1648,41 @@ impl Workspace {
         let prefs = &self.settings.appearance;
         let surfaces = Surfaces::new(cx);
         let dark = cx.theme().is_dark();
-        let theme_choices = row().gap_1().children(
-            [
-                (
-                    ThemeChoice::System,
-                    t("System", "跟随系统"),
-                    Icon::new(IconName::Monitor),
-                ),
-                (ThemeChoice::Light, t("Light", "白天"), sun_icon()),
-                (ThemeChoice::Dark, t("Dark", "黑夜"), moon_icon()),
-            ]
-            .into_iter()
-            .map(|(theme, label, icon)| {
-                let active = theme == prefs.theme;
-                Button::new(("theme", theme as usize))
-                    .small()
-                    .ghost()
-                    .h(px(34.))
-                    .px_2p5()
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(if active {
-                        surfaces.accent_edge
-                    } else {
-                        transparent_black()
-                    })
-                    .when(active, |b| {
-                        b.bg(surfaces.tint).font_weight(FontWeight::MEDIUM)
-                    })
-                    .label(label)
-                    .icon(icon.text_color(if active {
-                        cx.theme().ring
-                    } else {
-                        surfaces.sub
-                    }))
-                    .on_click(cx.listener(move |s, _, w, cx| {
-                        let mut appearance = s.settings.appearance.clone();
-                        appearance.theme = theme;
-                        s.settings.update(appearance, w, cx);
-                    }))
-            }),
-        );
+        let theme_label = t("Theme", "主题");
+        let themes = [
+            (
+                ThemeChoice::System,
+                t("System", "跟随系统"),
+                Icon::new(IconName::Monitor),
+            ),
+            (ThemeChoice::Light, t("Light", "白天"), sun_icon()),
+            (ThemeChoice::Dark, t("Dark", "黑夜"), moon_icon()),
+        ];
+        let theme_count = themes.len();
+        let theme_tabs = segmented_tabs("appearance-theme", &surfaces)
+            .aria_label(theme_label)
+            .w_auto()
+            .children(
+                themes
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (theme, label, icon))| {
+                        icon_tab(
+                            ("theme", theme as usize),
+                            label,
+                            icon,
+                            theme == prefs.theme,
+                            &surfaces,
+                            cx,
+                        )
+                        .set_position(index + 1, theme_count)
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            let mut appearance = s.settings.appearance.clone();
+                            appearance.theme = theme;
+                            s.settings.update(appearance, w, cx);
+                        }))
+                    }),
+            );
         let accent_swatch = |accent: Accent| {
             let label = accent.label();
             let active = prefs.accent == accent;
@@ -1775,7 +1769,7 @@ impl Workspace {
                     .border_1()
                     .border_color(cx.theme().border)
                     .bg(surfaces.card)
-                    .child(option_row(t("Theme", "主题"), theme_choices))
+                    .child(option_row(theme_label, theme_tabs))
                     .child(
                         option_row(t("Frosted glass", "毛玻璃效果"), glass_switch)
                             .border_t_1()

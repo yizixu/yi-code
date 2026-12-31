@@ -1020,48 +1020,6 @@ impl Workspace {
                     }),
             );
 
-        let filter_tab = |id: &'static str, label: String, target: NoticeFilter| {
-            let active = filter == target;
-            let weak_tab = weak.clone();
-            Button::new(id)
-                .ghost()
-                .cursor_pointer()
-                .xsmall()
-                .h(px(24.))
-                .px_2()
-                .rounded(px(7.))
-                .border_1()
-                .border_color(if active {
-                    surfaces.accent_edge
-                } else {
-                    transparent_black()
-                })
-                .when(active, |b| b.bg(surfaces.tint))
-                .child(
-                    div()
-                        .debug_selector(move || id.into())
-                        .text_xs()
-                        .font_weight(if active {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(if active {
-                            theme.foreground
-                        } else {
-                            surfaces.sub
-                        })
-                        .child(label),
-                )
-                .on_click(move |_, _, cx| {
-                    let _ = weak_tab.update(cx, |s, cx| {
-                        if s.notices.set_filter(target) {
-                            cx.notify();
-                        }
-                    });
-                })
-        };
-
         let body = if visible.is_empty() {
             let (empty_icon, empty_text) = if total > 0 && filter == NoticeFilter::Unread {
                 (
@@ -1302,23 +1260,37 @@ impl Workspace {
             .w_full()
             .child(header)
             .when(total > 0, |c| {
-                c.child(
-                    row()
-                        .w_full()
-                        .px_3()
-                        .pb_2()
-                        .gap_1()
-                        .child(filter_tab(
-                            "notices-filter-unread",
-                            tf!("Unread ({unread})", "未读 ({unread})"),
-                            NoticeFilter::Unread,
-                        ))
-                        .child(filter_tab(
-                            "notices-filter-all",
-                            tf!("All ({total})", "全部 ({total})"),
-                            NoticeFilter::All,
-                        )),
-                )
+                let filters = [
+                    (
+                        "notices-filter-unread",
+                        tf!("Unread ({unread})", "未读 ({unread})"),
+                        NoticeFilter::Unread,
+                    ),
+                    (
+                        "notices-filter-all",
+                        tf!("All ({total})", "全部 ({total})"),
+                        NoticeFilter::All,
+                    ),
+                ];
+                let count = filters.len();
+                let tabs = segmented_tabs("notices-filters", &surfaces)
+                    .aria_label(t("Notifications", "通知中心"))
+                    .children(filters.into_iter().enumerate().map(
+                        |(index, (id, label, target))| {
+                            let weak = weak.clone();
+                            segmented_tab(id, label, filter == target, &surfaces, cx)
+                                .debug_selector(move || id.into())
+                                .set_position(index + 1, count)
+                                .on_click(move |_, _, cx| {
+                                    let _ = weak.update(cx, |s, cx| {
+                                        if s.notices.set_filter(target) {
+                                            cx.notify();
+                                        }
+                                    });
+                                })
+                        },
+                    ));
+                c.child(div().w_full().px_3().pb_2().child(tabs))
             })
             .child(div().h(px(1.)).bg(surfaces.line))
             .child(

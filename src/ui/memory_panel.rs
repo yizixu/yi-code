@@ -693,128 +693,43 @@ impl Workspace {
             )
     }
 
-    fn memory_tabs(&self, entry_count: usize, history_count: usize, cx: &Context<Self>) -> Div {
-        let theme = cx.theme();
+    fn memory_tabs(
+        &self,
+        entry_count: usize,
+        history_count: usize,
+        cx: &Context<Self>,
+    ) -> gpui::base::Tabs {
         let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
-        let tab_entries_active = self.memory_panel.tab == MemoryTab::Entries;
-        row()
-            .w_full()
-            .p(px(3.))
-            .gap_1()
-            .rounded(px(11.))
-            .bg(surfaces.over)
-            .border_1()
-            .border_color(surfaces.line)
-            .child(
-                row()
-                    .id("memory-tab-entries")
-                    .role(Role::Button)
-                    .aria_label(t("What It Knows", "它知道的事"))
-                    .flex_1()
-                    .h(px(30.))
-                    .justify_center()
-                    .gap_1p5()
-                    .rounded(px(8.))
-                    .cursor_pointer()
-                    .text_sm()
-                    .font_weight(if tab_entries_active {
-                        FontWeight::MEDIUM
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .when(tab_entries_active, |d| {
-                        d.bg(surfaces.card)
-                            .text_color(theme.foreground)
-                            .border_1()
-                            .border_color(surfaces.line)
-                    })
-                    .when(!tab_entries_active, |d| {
-                        d.text_color(theme.muted_foreground)
-                            .hover(|s| s.text_color(theme.foreground))
-                    })
-                    .on_click(cx.listener(|s, _, w, cx| {
-                        s.click(
-                            Click::Memory(MemoryAction::SetTab(MemoryTab::Entries)),
-                            w,
-                            cx,
-                        );
-                    }))
-                    .child(t("What It Knows", "它知道的事"))
-                    .child(
-                        div()
-                            .px_1p5()
-                            .py(px(0.5))
-                            .rounded_full()
-                            .bg(if tab_entries_active {
-                                theme.primary.opacity(0.14)
-                            } else {
-                                surfaces.card
+        let tabs = [
+            (
+                "memory-tab-entries",
+                MemoryTab::Entries,
+                t("What It Knows", "它知道的事"),
+                Some(entry_count),
+            ),
+            (
+                "memory-tab-history",
+                MemoryTab::History,
+                t("History", "历史记录"),
+                (history_count > 0).then_some(history_count),
+            ),
+        ];
+        segmented_tabs("memory-tabs", &surfaces)
+            .aria_label(t("Memory Center", "记忆中心"))
+            .children(
+                tabs.into_iter()
+                    .enumerate()
+                    .map(|(index, (id, tab, label, count))| {
+                        let selected = self.memory_panel.tab == tab;
+                        segmented_tab(id, label, selected, &surfaces, cx)
+                            .set_position(index + 1, tabs.len())
+                            .gap_1()
+                            .when_some(count, |tab, count| {
+                                tab.child(div().flex_shrink_0().child(format!("({count})")))
                             })
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if tab_entries_active {
-                                theme.primary
-                            } else {
-                                theme.muted_foreground
-                            })
-                            .child(entry_count.to_string()),
-                    ),
-            )
-            .child(
-                row()
-                    .id("memory-tab-history")
-                    .role(Role::Button)
-                    .aria_label(t("History", "历史记录"))
-                    .flex_1()
-                    .h(px(30.))
-                    .justify_center()
-                    .gap_1p5()
-                    .rounded(px(8.))
-                    .cursor_pointer()
-                    .text_sm()
-                    .font_weight(if !tab_entries_active {
-                        FontWeight::MEDIUM
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .when(!tab_entries_active, |d| {
-                        d.bg(surfaces.card)
-                            .text_color(theme.foreground)
-                            .border_1()
-                            .border_color(surfaces.line)
-                    })
-                    .when(tab_entries_active, |d| {
-                        d.text_color(theme.muted_foreground)
-                            .hover(|s| s.text_color(theme.foreground))
-                    })
-                    .on_click(cx.listener(|s, _, w, cx| {
-                        s.click(
-                            Click::Memory(MemoryAction::SetTab(MemoryTab::History)),
-                            w,
-                            cx,
-                        );
-                    }))
-                    .child(t("History", "历史记录"))
-                    .when(history_count > 0, |d| {
-                        d.child(
-                            div()
-                                .px_1p5()
-                                .py(px(0.5))
-                                .rounded_full()
-                                .bg(if !tab_entries_active {
-                                    theme.primary.opacity(0.14)
-                                } else {
-                                    surfaces.card
-                                })
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(if !tab_entries_active {
-                                    theme.primary
-                                } else {
-                                    theme.muted_foreground
-                                })
-                                .child(history_count.to_string()),
-                        )
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                s.click(Click::Memory(MemoryAction::SetTab(tab)), w, cx);
+                            }))
                     }),
             )
     }

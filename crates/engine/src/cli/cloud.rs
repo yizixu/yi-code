@@ -121,7 +121,7 @@ fn check_command(command: &Command) -> Result<()> {
 fn require_operator() -> Result<()> {
     // A managed session cannot act as the human operator of another engine.
     ensure!(
-        std::env::var_os(SESSION_ID).is_none(),
+        !super::is_managed_runtime(),
         ErrorCode::Forbidden.message(t(
             "Use cloud sync from the workbench or a regular terminal",
             "请从工作台或普通终端使用云同步",

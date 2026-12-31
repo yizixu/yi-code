@@ -14,10 +14,23 @@ fn main() -> std::process::ExitCode {
     if let Some(id) = acp::worker::worker_id() {
         return finish(acp::worker::run(id));
     }
+    if let Some((dir, kind)) = acp::mux::mux_args() {
+        return finish(acp::mux::run(dir, kind));
+    }
     if background::is_host() {
         return serve(cli::default_data_dir(), None);
     }
     let args = Arguments::parse();
+    if let Some(caller) = args.caller_session
+        && let Err(error) = cli::set_caller_session(caller)
+    {
+        if args.json {
+            println!("{}", cli::error_response(&error));
+        } else {
+            eprintln!("yi: {error:#}");
+        }
+        return std::process::ExitCode::FAILURE;
+    }
     let client = match args.cloud {
         Some(device) => Client::cloud(device),
         None => {

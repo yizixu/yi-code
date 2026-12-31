@@ -2185,6 +2185,9 @@ impl Chats {
         for task in library.sessions().filter(|task| task.agent == agent) {
             self.release_idle_connection(task);
         }
+        if let Some(data_dir) = self.attachment_dir.parent() {
+            acp::mux::shutdown_agent_async(data_dir.to_owned(), agent);
+        }
     }
 
     fn release_idle_connection(&mut self, task: &Conversation) {
@@ -6529,16 +6532,17 @@ impl Workspace {
                                     bot.agent.name()
                                 )
                             };
-                            self.segment_pill(
-                                ("chat-hero-bot", i),
-                                bot.name.clone(),
-                                Icon::new(gpui::assets::IconName::Bot),
-                                selected,
-                                !can_configure || !self.settings.can_use_provider(bot.agent),
-                                Some(tip),
-                                Click::AssignSessionBot(task.slug.clone(), next),
-                                cx,
-                            )
+                            let action = Click::AssignSessionBot(task.slug.clone(), next);
+                            let assign = cx.listener(move |s, _: &ClickEvent, window, cx| {
+                                s.click(action.clone(), window, cx);
+                            });
+                            segmented_toggle(("chat-hero-bot", i), selected, &surfaces, cx)
+                                .accessibility_label(bot.name.clone())
+                                .disabled(!can_configure || !self.settings.can_use_provider(bot.agent))
+                                .child(Icon::new(gpui::assets::IconName::Bot).xsmall())
+                                .child(bot.name.clone())
+                                .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                                .on_change(move |_, event, window, cx| assign(event, window, cx))
                         });
                     row()
                         .gap_2()
@@ -6546,7 +6550,7 @@ impl Workspace {
                         .justify_center()
                         .items_center()
                         .child(hint(t("As Bot", "以 Bot 身份"), cx).text_xs())
-                        .child(segment_group(cx).flex_wrap().justify_center().children(pills))
+                        .child(segmented_toggles("chat-hero-bots", &surfaces).flex_wrap().justify_center().children(pills))
                 });
                 let hero_icon = if active_bot.is_some() {
                     div()
@@ -6707,63 +6711,6 @@ impl Workspace {
                     ))
                     .child(dock_overlay),
             )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn segment_pill(
-        &self,
-        id: impl Into<ElementId>,
-        label: impl Into<SharedString>,
-        icon: Icon,
-        selected: bool,
-        disabled: bool,
-        tip: Option<String>,
-        action: Click,
-        cx: &Context<Self>,
-    ) -> Stateful<Div> {
-        let label = label.into();
-        let clickable =
-            !disabled && (!selected || matches!(action, Click::AssignSessionBot(_, None)));
-        div()
-            .id(id)
-            .role(Role::Button)
-            .aria_label(label.clone())
-            .h(px(26.))
-            .px_3()
-            .rounded_full()
-            .border_1()
-            .flex()
-            .items_center()
-            .gap_1p5()
-            .text_size(rems(0.78125))
-            .when(selected, |d| {
-                d.bg(cx.theme().ring.opacity(0.15))
-                    .border_color(cx.theme().ring.opacity(0.19))
-                    .text_color(cx.theme().foreground)
-                    .font_weight(FontWeight::SEMIBOLD)
-            })
-            .when(!selected, |d| {
-                d.border_color(transparent_black())
-                    .text_color(cx.theme().muted_foreground)
-                    .when(!disabled, |d| {
-                        d.cursor_pointer()
-                            .hover(|s| {
-                                s.bg(cx.theme().secondary_hover)
-                                    .text_color(cx.theme().foreground)
-                            })
-                            .active(|s| s.bg(cx.theme().button_active))
-                    })
-            })
-            .when(disabled, |d| d.opacity(0.55))
-            .child(icon.xsmall())
-            .child(label)
-            .when(clickable, |d| {
-                d.cursor_pointer()
-                    .on_click(cx.listener(move |s, _, w, cx| s.click(action.clone(), w, cx)))
-            })
-            .when_some(tip, |d, tip| {
-                d.tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
-            })
     }
 
     fn composer_panels(
@@ -8495,6 +8442,7 @@ fn user_message_bubble(surfaces: &Surfaces) -> Div {
 }
 
 const CHAT_COLUMN_MAX_WIDTH: f32 = 820.;
+const CHAT_COLUMN_PADDING: Rems = rems(1.25);
 
 pub(super) fn chat_column() -> Div {
     chat_column_for(ChatSurface::Main)
@@ -8506,7 +8454,7 @@ pub(super) fn chat_column_for(_surface: ChatSurface) -> Div {
         .min_w_0()
         .max_w(px(CHAT_COLUMN_MAX_WIDTH))
         .mx_auto()
-        .px_5()
+        .px(CHAT_COLUMN_PADDING)
 }
 
 pub(super) fn composer_glass_border(
@@ -8950,63 +8898,6 @@ fn tool_status(status: ToolCallStatus) -> &'static str {
         ToolCallStatus::Failed => t("Failed", "失败"),
         _ => t("Unknown", "状态未知"),
     }
-}
-
-pub(super) fn segment_group(cx: &App) -> Div {
-    // Fixed 16px radius matches `rounded_full()` on a single 32px row (26px pill + 2×3px padding)
-    // and stays concentric with inner `rounded_full()` pills if `flex_wrap()` wraps to multiple rows.
-    row()
-        .p(px(3.))
-        .gap(px(2.))
-        .rounded(px(16.))
-        .bg(cx.theme().foreground.opacity(0.06))
-        .border_1()
-        .border_color(cx.theme().foreground.opacity(0.08))
-}
-
-pub(super) fn segment_pill_item(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    icon: Option<Icon>,
-    selected: bool,
-    disabled: bool,
-    aria: impl Into<SharedString>,
-    cx: &App,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(aria)
-        .h(px(26.))
-        .px_3()
-        .rounded_full()
-        .border_1()
-        .flex()
-        .items_center()
-        .gap_1p5()
-        .whitespace_nowrap()
-        .text_size(rems(0.78125))
-        .when(selected, |d| {
-            d.bg(cx.theme().ring.opacity(0.15))
-                .border_color(cx.theme().ring.opacity(0.19))
-                .text_color(cx.theme().foreground)
-                .font_weight(FontWeight::SEMIBOLD)
-        })
-        .when(!selected, |d| {
-            d.border_color(transparent_black())
-                .text_color(cx.theme().muted_foreground)
-                .when(!disabled, |d| {
-                    d.cursor_pointer()
-                        .hover(|s| {
-                            s.bg(cx.theme().secondary_hover)
-                                .text_color(cx.theme().foreground)
-                        })
-                        .active(|s| s.bg(cx.theme().button_active))
-                })
-        })
-        .when(disabled, |d| d.opacity(0.55))
-        .when_some(icon, |d, icon| d.child(icon.xsmall()))
-        .child(label.into())
 }
 
 impl Workspace {

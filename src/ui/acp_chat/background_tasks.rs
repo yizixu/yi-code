@@ -8,10 +8,8 @@ use std::{
     fs::File,
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
-    sync::Arc,
     time::Duration,
 };
-use url::Url;
 
 const BACKGROUND_TASK_MARKER: &str = "Tool is running as a background task with task id:";
 const TASK_DESCRIPTION_PREFIX: &str = "Task Description:";
@@ -19,6 +17,7 @@ const TASK_LOGS_PREFIX: &str = "Task logs are available at:";
 const CREATED_AT_PREFIX: &str = "Created At:";
 const COMPLETED_AT_PREFIX: &str = "Completed At:";
 const BACKGROUND_TASKS_MAX_HEIGHT: f32 = 148.0;
+const TASK_TOOLTIP_DETAIL_MAX_CHARS: usize = 800;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum BackgroundTaskStatus {
@@ -39,7 +38,6 @@ impl BackgroundTaskStatus {
 pub(super) struct TranscriptTaskInfo {
     pub status: BackgroundTaskStatus,
     pub started_at: Option<chrono::DateTime<chrono::Local>>,
-    pub log_path: Option<PathBuf>,
     pub description: Option<String>,
     pub title: Option<String>,
     pub detail: Option<String>,
@@ -66,8 +64,8 @@ pub(super) struct ActiveBackgroundTask {
     pub short_id: String,
     pub title: String,
     pub detail: Option<String>,
+    pub full_detail: Option<String>,
     pub is_daemon: bool,
-    pub log_path: Option<PathBuf>,
     pub started_at: Option<chrono::DateTime<chrono::Local>>,
 }
 
@@ -113,14 +111,13 @@ impl BackgroundTasksState {
 struct SpawnedTaskNotice {
     task_id: String,
     description: Option<String>,
-    log_path: Option<PathBuf>,
     started_at: Option<chrono::DateTime<chrono::Local>>,
 }
 
 fn parse_spawned_background_task(text: &str) -> Option<SpawnedTaskNotice> {
     let mut task_id = None;
-    let mut description = None;
-    let mut log_path = None;
+    let mut description_lines: Vec<&str> = Vec::new();
+    let mut in_description = false;
     let mut started_at = None;
 
     for raw_line in text.lines() {
@@ -150,33 +147,37 @@ fn parse_spawned_background_task(text: &str) -> Option<SpawnedTaskNotice> {
             // framework-generated background task stub.
             return None;
         }
-        if description.is_none()
-            && let Some(rest) = line.strip_prefix(TASK_DESCRIPTION_PREFIX)
-        {
-            let desc = rest.trim();
-            if !desc.is_empty() {
-                description = Some(desc.to_owned());
+        if line.starts_with(TASK_LOGS_PREFIX) || line.starts_with(COMPLETED_AT_PREFIX) {
+            in_description = false;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix(CREATED_AT_PREFIX) {
+            in_description = false;
+            if started_at.is_none() {
+                started_at = parse_timestamp_local(rest.trim());
             }
             continue;
         }
-        if log_path.is_none()
-            && let Some(rest) = line.strip_prefix(TASK_LOGS_PREFIX)
+        if description_lines.is_empty()
+            && let Some(rest) = line.strip_prefix(TASK_DESCRIPTION_PREFIX)
         {
-            let uri = rest.trim();
-            log_path = file_uri_to_path(uri);
+            in_description = true;
+            let first = rest.trim();
+            if !first.is_empty() {
+                description_lines.push(first);
+            }
             continue;
         }
-        if started_at.is_none()
-            && let Some(rest) = line.strip_prefix(CREATED_AT_PREFIX)
-        {
-            started_at = parse_timestamp_local(rest.trim());
+        if in_description {
+            description_lines.push(raw_line.trim_end());
         }
     }
+
+    let description = normalize_multiline_detail(&description_lines.join("\n"));
 
     Some(SpawnedTaskNotice {
         task_id: task_id?,
         description,
-        log_path,
         started_at,
     })
 }
@@ -185,10 +186,6 @@ fn parse_timestamp_local(raw: &str) -> Option<chrono::DateTime<chrono::Local>> {
     chrono::DateTime::parse_from_rfc3339(raw)
         .ok()
         .map(|dt| dt.with_timezone(&chrono::Local))
-}
-
-fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
-    Url::parse(uri).ok()?.to_file_path().ok()
 }
 
 fn unwrap_json_quoted(raw: &str) -> String {
@@ -205,6 +202,38 @@ fn unwrap_json_quoted(raw: &str) -> String {
 
 fn collapse_single_line(raw: &str) -> String {
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn normalize_multiline_detail(raw: &str) -> Option<String> {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines: Vec<&str> = Vec::new();
+    let mut prev_blank = false;
+    for line in normalized.lines() {
+        let trimmed_end = line.trim_end();
+        if trimmed_end.trim().is_empty() {
+            if !lines.is_empty() && !prev_blank {
+                lines.push("");
+                prev_blank = true;
+            }
+        } else {
+            lines.push(trimmed_end);
+            prev_blank = false;
+        }
+    }
+    while lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+fn truncate_tooltip_detail(raw: &str) -> String {
+    let mut iter = raw.chars();
+    let prefix: String = iter.by_ref().take(TASK_TOOLTIP_DETAIL_MAX_CHARS).collect();
+    if iter.next().is_some() {
+        format!("{}…", prefix.trim_end())
+    } else {
+        prefix
+    }
 }
 
 fn tool_output_texts<'a>(tool: &'a Tool, scratch: &'a mut Vec<String>) -> Vec<&'a str> {
@@ -304,9 +333,12 @@ impl Tool {
             .then_some(t)
         };
 
-        let raw_detail = command_input
+        let full_detail = command_input
             .or_else(|| notice.description.clone())
-            .map(|s| collapse_single_line(&s))
+            .and_then(|s| normalize_multiline_detail(&s));
+        let raw_detail = full_detail
+            .as_deref()
+            .map(collapse_single_line)
             .filter(|s| !s.is_empty());
 
         let title = summary_input
@@ -315,6 +347,7 @@ impl Tool {
             .unwrap_or_else(|| short_id.clone());
 
         let detail = raw_detail.filter(|d| d != &title);
+        let full_detail = detail.as_ref().and(full_detail);
 
         Some((
             ActiveBackgroundTask {
@@ -323,8 +356,8 @@ impl Tool {
                 short_id,
                 title,
                 detail,
+                full_detail,
                 is_daemon,
-                log_path: notice.log_path,
                 started_at: notice.started_at,
             },
             notice.description,
@@ -466,10 +499,6 @@ impl Chat {
         }
         let killed = self.killed_background_task_ids_in_chat();
         let session_id = self.antigravity_session_id();
-        let default_tasks_dir = session_id.as_deref().and_then(|sid| {
-            let brain = antigravity_brain_dir()?;
-            is_safe_id(sid).then(|| brain.join(sid).join(".system_generated").join("tasks"))
-        });
 
         let mut active = Vec::new();
         let mut seen_ids = HashSet::new();
@@ -493,15 +522,13 @@ impl Chat {
                 if task.started_at.is_none() {
                     task.started_at = info.started_at;
                 }
-                if task.log_path.is_none() {
-                    task.log_path = info.log_path.clone();
-                }
                 if task.detail.is_none()
-                    && let Some(desc) = &info.description
+                    && let Some(desc) = info.detail.as_deref().or(info.description.as_deref())
                 {
                     let collapsed = collapse_single_line(desc);
                     if !collapsed.is_empty() && collapsed != task.title {
                         task.detail = Some(collapsed);
+                        task.full_detail = normalize_multiline_detail(desc);
                     }
                 }
             }
@@ -518,12 +545,6 @@ impl Chat {
                                 - chrono::Duration::from_std(elapsed).unwrap_or_default()
                         })
                     });
-            }
-            if task.log_path.is_none()
-                && is_safe_id(&task.short_id)
-                && let Some(dir) = &default_tasks_dir
-            {
-                task.log_path = Some(dir.join(format!("{}.log", task.short_id)));
             }
             active.push(task);
         }
@@ -554,8 +575,12 @@ impl Chat {
                 .unwrap_or(task_id)
                 .trim()
                 .to_owned();
-            let desc_collapsed = info
-                .description
+            let raw_desc_full = info
+                .detail
+                .as_deref()
+                .or(info.description.as_deref())
+                .and_then(normalize_multiline_detail);
+            let desc_collapsed = raw_desc_full
                 .as_deref()
                 .map(collapse_single_line)
                 .filter(|s| !s.is_empty());
@@ -564,11 +589,8 @@ impl Chat {
                 .clone()
                 .or_else(|| desc_collapsed.clone())
                 .unwrap_or_else(|| short_id.clone());
-            let detail = info
-                .detail
-                .clone()
-                .or(desc_collapsed)
-                .filter(|d| !d.is_empty() && d != &title);
+            let detail = desc_collapsed.filter(|d| !d.is_empty() && d != &title);
+            let full_detail = detail.as_ref().and(raw_desc_full);
             let started_at = info
                 .started_at
                 .or_else(|| self.background_tasks.started_at_seen.get(task_id).copied())
@@ -579,23 +601,14 @@ impl Chat {
                             - chrono::Duration::from_std(elapsed).unwrap_or_default()
                     })
                 });
-            let log_path = info.log_path.clone().or_else(|| {
-                is_safe_id(&short_id)
-                    .then(|| {
-                        default_tasks_dir
-                            .as_ref()
-                            .map(|d| d.join(format!("{short_id}.log")))
-                    })
-                    .flatten()
-            });
             transcript_only.push(ActiveBackgroundTask {
                 tool_id: ToolCallId::new(format!("transcript:{task_id}")),
                 task_id: task_id.clone(),
                 short_id,
                 title,
                 detail,
+                full_detail,
                 is_daemon: info.is_daemon,
-                log_path,
                 started_at,
             });
         }
@@ -713,6 +726,15 @@ fn transcript_arg_str(args: &Value, keys: &[&str]) -> Option<String> {
             .map(unwrap_json_quoted)
             .map(|s| collapse_single_line(&s))
             .filter(|s| !s.is_empty())
+    })
+}
+
+fn transcript_arg_multiline(args: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| {
+        args.get(*key)
+            .and_then(Value::as_str)
+            .map(unwrap_json_quoted)
+            .and_then(|s| normalize_multiline_detail(&s))
     })
 }
 
@@ -854,8 +876,10 @@ pub(super) fn resolve_antigravity_live_sync_in(
                                     args,
                                     &["toolSummary", "Description", "Prompt"],
                                 );
-                                let detail =
-                                    transcript_arg_str(args, &["CommandLine", "CronExpression"]);
+                                let detail = transcript_arg_multiline(
+                                    args,
+                                    &["CommandLine", "CronExpression"],
+                                );
                                 let is_daemon =
                                     transcript_arg_bool(args, &["IsDaemon", "is_daemon"]);
                                 planned_tool_meta.insert(
@@ -891,7 +915,6 @@ pub(super) fn resolve_antigravity_live_sync_in(
                                 TranscriptTaskInfo {
                                     status: BackgroundTaskStatus::Running,
                                     started_at: created,
-                                    log_path: notice.log_path,
                                     description: notice.description,
                                     title: planned.and_then(|m| m.title.clone()),
                                     detail: planned.and_then(|m| m.detail.clone()),
@@ -948,7 +971,6 @@ pub(super) fn resolve_antigravity_live_sync_in(
                 TranscriptTaskInfo {
                     status: BackgroundTaskStatus::Running,
                     started_at: None,
-                    log_path: None,
                     description: None,
                     title: None,
                     detail: None,
@@ -1027,7 +1049,6 @@ impl Workspace {
         let now = chrono::Local::now();
         let count = tasks.len();
         let slug_owned = slug.to_owned();
-        let can_preview_file = self.view.work_dir.is_some();
 
         let count_badge = row()
             .id(SharedString::from(format!(
@@ -1045,11 +1066,21 @@ impl Workspace {
 
         let collapsed_summary = (!expanded).then(|| {
             let primary = &tasks[0];
+            let elapsed_label = primary
+                .elapsed(now)
+                .map(compact_elapsed_label)
+                .unwrap_or_else(|| t("Running", "运行中").into());
             let elapsed_part = primary
                 .elapsed(now)
                 .map(|d| format!(" · {}", compact_elapsed_label(d)))
                 .unwrap_or_default();
-            format!("{} · {}{elapsed_part}", primary.short_id, primary.title)
+            let text = format!("{} · {}{elapsed_part}", primary.short_id, primary.title);
+            (
+                text,
+                primary.clone(),
+                elapsed_label,
+                count.saturating_sub(1),
+            )
         });
 
         let toggle_slug = slug_owned.clone();
@@ -1083,25 +1114,30 @@ impl Workspace {
                             .child(t("Background tasks", "后台任务")),
                     )
                     .child(count_badge)
-                    .when_some(collapsed_summary, |d, summary| {
-                        let tip = summary.clone();
-                        d.child(
-                            label(
-                                SharedString::from(format!(
-                                    "bg-tasks-summary-{}-{slug}",
-                                    surface.index()
-                                )),
-                                summary,
+                    .when_some(
+                        collapsed_summary,
+                        |d, (summary, primary, elapsed, extra)| {
+                            d.child(
+                                label(
+                                    SharedString::from(format!(
+                                        "bg-tasks-summary-{}-{slug}",
+                                        surface.index()
+                                    )),
+                                    summary,
+                                )
+                                .debug_selector(|| "bg-tasks-summary".into())
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .font_weight(FontWeight::NORMAL)
+                                .text_color(surfaces.sub)
+                                .truncate()
+                                .tooltip(move |w, cx| {
+                                    background_task_tooltip(&primary, &elapsed, extra, w, cx)
+                                }),
                             )
-                            .flex_1()
-                            .min_w_0()
-                            .text_xs()
-                            .font_weight(FontWeight::NORMAL)
-                            .text_color(surfaces.sub)
-                            .truncate()
-                            .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx)),
-                        )
-                    }),
+                        },
+                    ),
             )
             .child(
                 row()
@@ -1179,22 +1215,12 @@ impl Workspace {
                         .elapsed(now)
                         .map(compact_elapsed_label)
                         .unwrap_or_else(|| t("Running", "运行中").into());
-                    let open_log_path = item
-                        .log_path
-                        .as_ref()
-                        .filter(|p| can_preview_file && p.is_file())
-                        .cloned();
                     let stop_slug = slug_owned.clone();
                     let stop_task_id = item.task_id.clone();
+                    let tip_item = item.clone();
+                    let tip_elapsed = elapsed_label.clone();
 
-                    let mut tip_lines = vec![format!("{} · {}", item.short_id, item.title)];
-                    if let Some(detail) = &item.detail {
-                        tip_lines.push(detail.clone());
-                    }
-                    tip_lines.push(tf!("Task ID: {}", "任务 ID：{}", item.task_id));
-                    let row_tip = tip_lines.join("\n");
-
-                    col()
+                    row()
                         .id(SharedString::from(format!(
                             "bg-task-row-{}-{slug}-{index}",
                             surface.index()
@@ -1203,147 +1229,124 @@ impl Workspace {
                         .min_w_0()
                         .px_1p5()
                         .py_1()
-                        .gap_0p5()
+                        .gap_2()
+                        .items_center()
                         .rounded(px(8.))
                         .bg(surfaces.over.opacity(0.55))
-                        .tooltip(move |w, cx| wrapped_tooltip(row_tip.clone(), w, cx))
                         .child(
-                            row()
-                                .w_full()
+                            col()
+                                .id(SharedString::from(format!(
+                                    "bg-task-info-{}-{slug}-{index}",
+                                    surface.index()
+                                )))
+                                .debug_selector(move || format!("bg-task-info-{index}"))
+                                .flex_1()
                                 .min_w_0()
-                                .gap_2()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .px_1p5()
-                                        .py(px(1.))
-                                        .rounded(px(5.))
-                                        .bg(surfaces.tint)
-                                        .border_1()
-                                        .border_color(surfaces.accent_edge)
-                                        .text_size(px(10.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.ring)
-                                        .child(item.short_id.clone()),
-                                )
-                                .when(item.is_daemon, |r| {
-                                    r.child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .px_1p5()
-                                            .py(px(1.))
-                                            .rounded(px(5.))
-                                            .bg(surfaces.over)
-                                            .border_1()
-                                            .border_color(surfaces.line)
-                                            .text_size(px(10.5))
-                                            .text_color(surfaces.sub)
-                                            .child(t("Daemon", "常驻")),
-                                    )
+                                .gap_0p5()
+                                .tooltip(move |w, cx| {
+                                    background_task_tooltip(&tip_item, &tip_elapsed, 0, w, cx)
                                 })
                                 .child(
-                                    div()
-                                        .flex_1()
+                                    row()
+                                        .w_full()
                                         .min_w_0()
-                                        .text_sm()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.foreground)
-                                        .truncate()
-                                        .child(item.title.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .text_xs()
-                                        .text_color(surfaces.sub)
-                                        .child(elapsed_label),
-                                )
-                                .when_some(open_log_path, |r, path| {
-                                    r.child(
-                                        Button::new(SharedString::from(format!(
-                                            "bg-task-log-{}-{slug}-{index}",
-                                            surface.index()
-                                        )))
-                                        .ghost()
-                                        .xsmall()
-                                        .size(px(22.))
-                                        .rounded(px(5.))
-                                        .cursor_pointer()
-                                        .icon(
-                                            Icon::new(IconName::FileText)
-                                                .with_size(px(12.))
-                                                .text_color(surfaces.sub),
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px_1p5()
+                                                .py(px(1.))
+                                                .rounded(px(5.))
+                                                .bg(surfaces.tint)
+                                                .border_1()
+                                                .border_color(surfaces.accent_edge)
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.ring)
+                                                .child(item.short_id.clone()),
                                         )
-                                        .tooltip(t(
-                                            "View task logs in file panel",
-                                            "在右侧文件面板查看任务日志",
-                                        ))
-                                        .accessibility_label(t(
-                                            "View background task logs",
-                                            "查看后台任务日志",
-                                        ))
-                                        .on_click(
-                                            cx.listener(move |workspace, _, window, cx| {
-                                                workspace.click(
-                                                    Click::SideTab(SideTab::Files),
-                                                    window,
-                                                    cx,
-                                                );
-                                                if let Some(tree) = &workspace.panels.files {
-                                                    let file: Arc<Path> = path.clone().into();
-                                                    tree.update(cx, |tree, cx| {
-                                                        tree.open_preview(file, None, cx);
-                                                    });
-                                                }
-                                            }),
+                                        .when(item.is_daemon, |r| {
+                                            r.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px_1p5()
+                                                    .py(px(1.))
+                                                    .rounded(px(5.))
+                                                    .bg(surfaces.over)
+                                                    .border_1()
+                                                    .border_color(surfaces.line)
+                                                    .text_size(px(10.5))
+                                                    .text_color(surfaces.sub)
+                                                    .child(t("Daemon", "常驻")),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_sm()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.foreground)
+                                                .truncate()
+                                                .child(item.title.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_xs()
+                                                .text_color(surfaces.sub)
+                                                .child(elapsed_label),
                                         ),
+                                )
+                                .when_some(item.detail.as_ref(), |c, detail| {
+                                    c.child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .text_color(surfaces.mut_fg)
+                                            .truncate()
+                                            .child(detail.clone()),
                                     )
-                                })
-                                .child(
-                                    Button::new(SharedString::from(format!(
-                                        "bg-task-stop-{}-{slug}-{index}",
-                                        surface.index()
-                                    )))
-                                    .ghost()
-                                    .xsmall()
-                                    .px_1p5()
-                                    .h(px(22.))
-                                    .rounded(px(5.))
-                                    .cursor_pointer()
-                                    .label(t("Stop", "终止"))
-                                    .tooltip(t(
-                                        "Prefill command to stop this background task",
-                                        "在输入框填入终止此后台任务的指令",
-                                    ))
-                                    .accessibility_label(t(
-                                        "Prefill command to stop background task",
-                                        "填入终止后台任务指令",
-                                    ))
-                                    .on_click(cx.listener(move |workspace, _, window, cx| {
-                                        workspace.click(
-                                            Click::Chat(ChatAction::PrefillStopBackgroundTask(
-                                                stop_slug.clone(),
-                                                surface,
-                                                stop_task_id.clone(),
-                                            )),
-                                            window,
-                                            cx,
-                                        );
-                                    })),
-                                ),
+                                }),
                         )
-                        .when_some(item.detail.as_ref(), |c, detail| {
-                            c.child(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .text_xs()
-                                    .text_color(surfaces.mut_fg)
-                                    .truncate()
-                                    .child(detail.clone()),
-                            )
-                        })
+                        .child(
+                            Button::new(SharedString::from(format!(
+                                "bg-task-stop-{}-{slug}-{index}",
+                                surface.index()
+                            )))
+                            .debug_selector(move || format!("bg-task-stop-{index}"))
+                            .ghost()
+                            .xsmall()
+                            .px_1p5()
+                            .h(px(22.))
+                            .flex_shrink_0()
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .label(t("Stop", "终止"))
+                            .tooltip(t(
+                                "Prefill command to stop this background task",
+                                "在输入框填入终止此后台任务的指令",
+                            ))
+                            .accessibility_label(t(
+                                "Prefill command to stop background task",
+                                "填入终止后台任务指令",
+                            ))
+                            .on_click(cx.listener(
+                                move |workspace, _, window, cx| {
+                                    workspace.click(
+                                        Click::Chat(ChatAction::PrefillStopBackgroundTask(
+                                            stop_slug.clone(),
+                                            surface,
+                                            stop_task_id.clone(),
+                                        )),
+                                        window,
+                                        cx,
+                                    );
+                                },
+                            )),
+                        )
                 }));
 
             col().w_full().child(
@@ -1364,6 +1367,132 @@ impl Workspace {
                 .when_some(body, |d, body| d.child(body)),
         )
     }
+}
+
+fn background_task_tooltip(
+    item: &ActiveBackgroundTask,
+    elapsed_label: &str,
+    extra_tasks: usize,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyView {
+    let short_id = item.short_id.clone();
+    let title = item.title.clone();
+    let detail = item
+        .full_detail
+        .as_deref()
+        .or(item.detail.as_deref())
+        .map(truncate_tooltip_detail);
+    let task_id = (item.task_id != item.short_id).then(|| item.task_id.clone());
+    let is_daemon = item.is_daemon;
+    let elapsed = elapsed_label.to_owned();
+    Tooltip::element(move |_, cx| {
+        let theme = cx.theme();
+        let surfaces = Surfaces::new(cx);
+        col()
+            .debug_selector(|| "bg-task-tooltip".into())
+            .w_full()
+            .min_w_0()
+            .gap_1p5()
+            .py_0p5()
+            .child(
+                row()
+                    .w_full()
+                    .min_w_0()
+                    .gap_1p5()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px_1p5()
+                            .py(px(1.))
+                            .rounded(px(5.))
+                            .bg(surfaces.tint)
+                            .border_1()
+                            .border_color(surfaces.accent_edge)
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.ring)
+                            .child(short_id.clone()),
+                    )
+                    .when(is_daemon, |r| {
+                        r.child(
+                            div()
+                                .flex_shrink_0()
+                                .px_1p5()
+                                .py(px(1.))
+                                .rounded(px(5.))
+                                .bg(surfaces.over)
+                                .border_1()
+                                .border_color(surfaces.line)
+                                .text_size(px(10.5))
+                                .text_color(surfaces.sub)
+                                .child(t("Daemon", "常驻")),
+                        )
+                    })
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(surfaces.sub)
+                            .child(elapsed.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.foreground)
+                    .whitespace_normal()
+                    .child(title.clone()),
+            )
+            .when_some(detail.clone(), |c, detail_text| {
+                c.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .px_2()
+                        .py_1p5()
+                        .rounded(px(6.))
+                        .bg(surfaces.inset)
+                        .border_1()
+                        .border_color(surfaces.line)
+                        .text_xs()
+                        .font_family(mono_font(cx))
+                        .text_color(surfaces.soft)
+                        .whitespace_normal()
+                        .child(detail_text),
+                )
+            })
+            .when_some(task_id.clone(), |c, full_id| {
+                c.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_size(px(11.))
+                        .text_color(surfaces.mut_fg)
+                        .whitespace_normal()
+                        .child(tf!("Task ID: {full_id}", "任务 ID：{full_id}")),
+                )
+            })
+            .when(extra_tasks > 0, |c| {
+                c.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_size(px(11.))
+                        .text_color(surfaces.sub)
+                        .child(tf!(
+                            "+{extra_tasks} more running task(s)",
+                            "另有 {extra_tasks} 个运行中任务"
+                        )),
+                )
+            })
+    })
+    .build(window, cx)
 }
 
 #[cfg(test)]
@@ -1676,10 +1805,114 @@ Task Description: Stage 2";
             active[0].title,
             "Stage 2: Internationalize core UI & settings"
         );
-        assert!(active[0].log_path.is_some());
 
         // Cancelling the turn marks transcript-discovered tasks cancelled too.
         chat.mark_running_background_tasks_cancelled();
         assert!(chat.active_background_tasks().is_empty());
+    }
+
+    #[test]
+    fn preserves_multiline_task_description_for_tooltip_while_collapsing_row_preview() {
+        let content = "Created At: 2026-12-30T19:02:28+08:00\n\
+Tool is running as a background task with task id: 1b4db90c-1549-4331-b579-721d4a543d90/task-8\n\
+Task Description: $hits = Get-ChildItem -Path \"C:\\Users\\demo\\brain\" -Recurse\n\
+$hits | ForEach-Object { $_.Path }\n\
+Task logs are available at: file:///C:/Users/demo/task-8.log";
+
+        let notice =
+            super::parse_spawned_background_task(content).expect("should parse multiline task");
+        assert_eq!(
+            notice.task_id,
+            "1b4db90c-1549-4331-b579-721d4a543d90/task-8"
+        );
+        assert_eq!(
+            notice.description.as_deref(),
+            Some(
+                "$hits = Get-ChildItem -Path \"C:\\Users\\demo\\brain\" -Recurse\n$hits | ForEach-Object { $_.Path }"
+            )
+        );
+    }
+
+    #[gpui::test]
+    fn background_task_hover_shows_rich_tooltip_on_info_without_overlapping_stop(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::agent::Agent;
+        use crate::store::Store;
+        use crate::ui::Workspace;
+        use agent_client_protocol::v1::schema::{
+            Content, SessionUpdate, ToolCall, ToolCallContent, ToolCallId, ToolCallStatus, ToolKind,
+        };
+        use serde_json::json;
+        use std::time::Duration;
+
+        cx.update(|cx| {
+            gpui::init(cx);
+            crate::ui::init(cx);
+        });
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Store::open(root.path().join("library")).unwrap();
+        store.new_session(0, 0, Agent::AntigravityChat).unwrap();
+        let slug = store.library.session().unwrap().slug.clone();
+        let unavailable_dir = root.path().join("no-backend");
+        std::fs::write(&unavailable_dir, []).unwrap();
+
+        let (workspace, cx) = cx.add_window_view(|window, cx| {
+            let mut ws = Workspace::new(unavailable_dir, window, cx);
+            ws.error = None;
+            ws.view.library = store.library.clone();
+            ws.view.work_dir = store.library.directory().map(std::path::Path::to_path_buf);
+            let chat = ws.chats.tasks.entry(slug.clone()).or_default();
+            chat.core.phase = Phase::Prompting;
+            chat.background_tasks.expanded = true;
+            let tool = ToolCall::new(ToolCallId::new("cmd-hover"), "run_command")
+                .kind(ToolKind::Execute)
+                .status(ToolCallStatus::Completed)
+                .raw_input(json!({
+                    "CommandLine": "$hits = Get-ChildItem -Path \"C:\\Users\\demo\\brain\" -Recurse\n$hits | ForEach-Object { $_.Path }",
+                    "toolSummary": "Search transcripts and markdown notes across brain"
+                }))
+                .content(vec![ToolCallContent::Content(Content::new(
+                    "Tool is running as a background task with task id: sess-1/task-8\nTask logs are available at: file:///C:/Users/demo/task-8.log",
+                ))]);
+            chat.update(SessionUpdate::ToolCall(tool));
+            ws
+        });
+        let _ = &workspace;
+        for _ in 0..3 {
+            cx.run_until_parked();
+            cx.update(|w, cx| w.draw(cx).clear(cx));
+        }
+
+        let info_bounds = cx
+            .debug_bounds("bg-task-info-0")
+            .expect("background task info area should be painted");
+        let stop_bounds = cx
+            .debug_bounds("bg-task-stop-0")
+            .expect("background task stop button should be painted");
+
+        // Hovering the task title/detail area shows the structured task tooltip.
+        cx.simulate_mouse_move(info_bounds.center(), None, Default::default());
+        cx.executor().advance_clock(Duration::from_secs(1));
+        for _ in 0..3 {
+            cx.run_until_parked();
+            cx.update(|w, cx| w.draw(cx).clear(cx));
+        }
+        assert!(
+            cx.debug_bounds("bg-task-tooltip").is_some(),
+            "hovering background task title/detail should display bg-task-tooltip"
+        );
+
+        // Moving to the Stop button replaces the row tooltip cleanly without overlap.
+        cx.simulate_mouse_move(stop_bounds.center(), None, Default::default());
+        cx.executor().advance_clock(Duration::from_secs(1));
+        for _ in 0..3 {
+            cx.run_until_parked();
+            cx.update(|w, cx| w.draw(cx).clear(cx));
+        }
+        assert!(
+            cx.debug_bounds("bg-task-tooltip").is_none(),
+            "hovering Stop button should not keep bg-task-tooltip open"
+        );
     }
 }
